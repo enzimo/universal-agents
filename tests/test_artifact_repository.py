@@ -410,8 +410,8 @@ def test_departure_hold_restore_and_expiry_purge_in_tx(tmp_path: Path) -> None:
     assert [e for e in repo.list_audit_events(team_id=TEAM) if e.actor_person_id == ALICE] == []
 
 
-def test_bind_by_paths_drops_inactive_and_reconcile_stale_references(tmp_path: Path) -> None:
-    """In-tx path binding binds only active artifacts and reports missing/inactive paths; stale-ref reconciliation cleans dead targets."""
+def test_bind_by_paths_drops_inactive_artifacts(tmp_path: Path) -> None:
+    """In-tx path binding binds only active artifacts and reports missing/inactive paths."""
     repo = _repo(tmp_path)
     p_active = str(tmp_path / "active.txt")
     p_dead = str(tmp_path / "dead.txt")
@@ -432,14 +432,6 @@ def test_bind_by_paths_drops_inactive_and_reconcile_stale_references(tmp_path: P
         )
     assert bound == [p_active]
     assert set(missing) == {p_dead, p_missing}
-
-    # Add a second epoch ref, then reconcile keeping only epoch_99 live.
-    assert repo.add_reference(a_active.artifact_id, ref_kind=REF_KIND_CONTEXT_EPOCH, ref_id="epoch_dead") is True
-    removed = repo.reconcile_stale_references(
-        ref_kind=REF_KIND_CONTEXT_EPOCH,
-        is_live=lambda rid: rid == "epoch_99",
-    )
-    assert removed == 1
     assert [(r.ref_kind, r.ref_id) for r in repo.list_references(a_active.artifact_id)] == [
         (REF_KIND_CONTEXT_EPOCH, "epoch_99")
     ]

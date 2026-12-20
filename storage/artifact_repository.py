@@ -23,7 +23,7 @@ import logging
 import os
 import re
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -594,6 +594,317 @@ def bind_artifact_references_by_paths_in_tx(
         team_id=team_id,
     )
     return bound, [*inactive, *untracked]
+
+
+_TERMINAL_OBJECTIVE_STATUS_VALUES: tuple[str, ...] = (
+    "satisfied",
+    "failed",
+    "cancelled",
+    "abandoned",
+    "deleting",
+    "deleted",
+)
+_TERMINAL_PLAN_STATUS_VALUES: tuple[str, ...] = (
+    "completed",
+    "failed",
+    "cancelled",
+    "abandoned",
+)
+MAX_STANDING_OBJECTIVE_PROTECTED_TASKS = 20
+_BOUNDED_TASK_HORIZONS: frozenset[str] = frozenset({"standing", "recurring"})
+
+
+def _escape_like_literal(value: str) -> str:
+    return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def objective_protected_task_ids(
+    *,
+    horizon: Optional[str],
+    created_by_task_id: Optional[str] = None,
+    promoted_from_task_id: Optional[str] = None,
+    related_task_ids: Sequence[Any] = (),
+    recovery_task_ids: Sequence[Any] = (),
+) -> list[str]:
+    """Return task IDs whose offloaded outputs an Objective protects.
+
+    Finite and long-horizon Objectives protect all linked tasks. Standing and
+    recurring Objectives protect their creation, promotion, and recovery tasks
+    plus the most recent ``MAX_STANDING_OBJECTIVE_PROTECTED_TASKS`` related
+    tasks so older periodic run outputs fall back to normal retention cutoffs.
+    """
+    ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        clean = str(raw or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            ids.append(clean)
+
+    _add(created_by_task_id)
+    _add(promoted_from_task_id)
+    for tid in recovery_task_ids or ():
+        _add(tid)
+
+    dedup_related: list[str] = []
+    seen_rel: set[str] = set()
+    for raw_tid in related_task_ids or ():
+        clean = str(raw_tid or "").strip()
+        if clean and clean not in seen_rel:
+            seen_rel.add(clean)
+            dedup_related.append(clean)
+
+    norm_horizon = str(horizon or "").strip().lower()
+    if norm_horizon in _BOUNDED_TASK_HORIZONS:
+        dedup_related = dedup_related[-MAX_STANDING_OBJECTIVE_PROTECTED_TASKS:]
+    for tid in dedup_related:
+        _add(tid)
+    return ids
+
+
+def plan_protected_task_ids_from_dict(data: Mapping[str, Any]) -> list[str]:
+    """Collect task IDs whose offloaded outputs a Plan protects."""
+    ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Any) -> None:
+        clean = str(raw or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            ids.append(clean)
+
+    _add(data.get("root_task_id"))
+    _add(data.get("active_execution_task_id"))
+    _add(data.get("source_task_id"))
+    for tid in data.get("related_task_ids") or ():
+        _add(tid)
+    for tid in data.get("recovery_task_ids") or ():
+        _add(tid)
+    for step in data.get("plan_steps") or ():
+        if isinstance(step, Mapping):
+            _add(step.get("current_step_task_id"))
+            for stid in step.get("step_task_ids") or ():
+                _add(stid)
+    for action in data.get("plan_actions") or ():
+        if isinstance(action, Mapping):
+            _add(action.get("task_id"))
+            _add(action.get("related_task_id"))
+            _add(action.get("recovery_task_id"))
+    return ids
+
+
+def _discover_live_task_owners_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    task_id: str,
+    team_ids: Sequence[str],
+) -> list[tuple[str, str, str]]:
+    """Find live durable Objective and Plan record IDs that protect ``task_id``."""
+    b = dialect.bind
+    like_pattern = f'%"{_escape_like_literal(task_id)}"%'
+    clean_teams = sorted({str(t or "").strip() for t in team_ids if str(t or "").strip()})
+    targets: list[tuple[str, str, str]] = []
+
+    if table_exists(conn, dialect, "objectives"):
+        term_marks = ", ".join(b for _ in _TERMINAL_OBJECTIVE_STATUS_VALUES)
+        params: list[Any] = list(_TERMINAL_OBJECTIVE_STATUS_VALUES)
+        team_clause = ""
+        if clean_teams:
+            team_marks = ", ".join(b for _ in clean_teams)
+            team_clause = f"AND (COALESCE(team_id, '') = '' OR team_id IN ({team_marks})) "
+            params.extend(clean_teams)
+        params.extend([task_id, task_id, like_pattern])
+        rows = conn.execute(
+            f"""
+            SELECT objective_record_id, team_id, objective_data
+            FROM objectives
+            WHERE status NOT IN ({term_marks})
+              {team_clause}AND (
+                  created_by_task_id = {b}
+                  OR promoted_from_task_id = {b}
+                  OR objective_data LIKE {b} ESCAPE '!'
+              )
+            """,
+            tuple(params),
+        ).fetchall()
+        for row in rows:
+            rec_id = str(_row_val(row, "objective_record_id", 0) or "").strip()
+            row_team = str(_row_val(row, "team_id", 1) or "").strip()
+            raw_json = _row_val(row, "objective_data", 2)
+            if not rec_id or not raw_json:
+                continue
+            try:
+                data = json.loads(str(raw_json))
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "Skipping unreadable objective_data during task artifact handoff. "
+                    "event=artifact_task_handoff_objective_parse_failed record_id=%s error=%s",
+                    rec_id,
+                    exc,
+                )
+                continue
+            if not isinstance(data, Mapping):
+                continue
+            protected = objective_protected_task_ids(
+                horizon=data.get("horizon"),
+                created_by_task_id=data.get("created_by_task_id"),
+                promoted_from_task_id=data.get("promoted_from_task_id"),
+                related_task_ids=data.get("related_task_ids") or (),
+                recovery_task_ids=data.get("recovery_task_ids") or (),
+            )
+            if task_id in protected:
+                targets.append((REF_KIND_OBJECTIVE, rec_id, row_team))
+
+    if table_exists(conn, dialect, "plans"):
+        term_marks = ", ".join(b for _ in _TERMINAL_PLAN_STATUS_VALUES)
+        params = list(_TERMINAL_PLAN_STATUS_VALUES)
+        team_clause = ""
+        if clean_teams:
+            team_marks = ", ".join(b for _ in clean_teams)
+            team_clause = f"AND (COALESCE(team_id, '') = '' OR team_id IN ({team_marks})) "
+            params.extend(clean_teams)
+        params.extend([task_id, like_pattern])
+        rows = conn.execute(
+            f"""
+            SELECT plan_record_id, team_id, plan_data
+            FROM plans
+            WHERE status NOT IN ({term_marks})
+              {team_clause}AND (
+                  root_task_id = {b}
+                  OR plan_data LIKE {b} ESCAPE '!'
+              )
+            """,
+            tuple(params),
+        ).fetchall()
+        for row in rows:
+            rec_id = str(_row_val(row, "plan_record_id", 0) or "").strip()
+            row_team = str(_row_val(row, "team_id", 1) or "").strip()
+            raw_json = _row_val(row, "plan_data", 2)
+            if not rec_id or not raw_json:
+                continue
+            try:
+                data = json.loads(str(raw_json))
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "Skipping unreadable plan_data during task artifact handoff. "
+                    "event=artifact_task_handoff_plan_parse_failed record_id=%s error=%s",
+                    rec_id,
+                    exc,
+                )
+                continue
+            if not isinstance(data, Mapping):
+                continue
+            if task_id in plan_protected_task_ids_from_dict(data):
+                targets.append((REF_KIND_PLAN, rec_id, row_team))
+
+    return targets
+
+
+def _handoff_task_artifacts_to_live_owners_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    task_id: str,
+    team_id: str = "",
+    handoff_targets: Sequence[tuple[str, str]] = (),
+) -> int:
+    """Transfer active artifacts of ``task_id`` to live owning Objectives/Plans inside the write tx."""
+    clean_task = str(task_id or "").strip()
+    if (
+        not clean_task
+        or not table_exists(conn, dialect, _ARTIFACTS_TABLE)
+        or not table_exists(conn, dialect, _ARTIFACT_REFS_TABLE)
+    ):
+        return 0
+    b = dialect.bind
+    clean_team = str(team_id or "").strip()
+    if clean_team:
+        art_rows = conn.execute(
+            f"""
+            SELECT DISTINCT a.artifact_id, a.team_id
+            FROM {_ARTIFACTS_TABLE} a
+            WHERE a.state = {b}
+              AND a.team_id = {b}
+              AND (
+                  a.source_task_id = {b}
+                  OR EXISTS (
+                      SELECT 1 FROM {_ARTIFACT_REFS_TABLE} r
+                      WHERE r.artifact_id = a.artifact_id
+                        AND r.ref_kind = {b}
+                        AND r.ref_id = {b}
+                  )
+              )
+            """,
+            (STATE_ACTIVE, clean_team, clean_task, REF_KIND_TASK, clean_task),
+        ).fetchall()
+    else:
+        art_rows = conn.execute(
+            f"""
+            SELECT DISTINCT a.artifact_id, a.team_id
+            FROM {_ARTIFACTS_TABLE} a
+            WHERE a.state = {b}
+              AND (
+                  a.source_task_id = {b}
+                  OR EXISTS (
+                      SELECT 1 FROM {_ARTIFACT_REFS_TABLE} r
+                      WHERE r.artifact_id = a.artifact_id
+                        AND r.ref_kind = {b}
+                        AND r.ref_id = {b}
+                  )
+              )
+            """,
+            (STATE_ACTIVE, clean_task, REF_KIND_TASK, clean_task),
+        ).fetchall()
+    if not art_rows:
+        return 0
+
+    artifacts = [
+        (str(_row_val(r, "artifact_id", 0)), str(_row_val(r, "team_id", 1) or "").strip())
+        for r in art_rows
+        if _row_val(r, "artifact_id", 0)
+    ]
+    art_teams = [t for _, t in artifacts if t]
+
+    resolved_targets: list[tuple[str, str, str]] = []
+    seen_targets: set[tuple[str, str]] = set()
+    for raw_kind, raw_ref_id in handoff_targets:
+        norm_kind = normalize_ref_kind(raw_kind)
+        clean_ref_id = str(raw_ref_id or "").strip()
+        if clean_ref_id and (norm_kind, clean_ref_id) not in seen_targets:
+            seen_targets.add((norm_kind, clean_ref_id))
+            resolved_targets.append((norm_kind, clean_ref_id, clean_team))
+    for disc_kind, disc_ref_id, disc_team in _discover_live_task_owners_in_tx(
+        conn,
+        dialect,
+        task_id=clean_task,
+        team_ids=[clean_team] if clean_team else art_teams,
+    ):
+        if (disc_kind, disc_ref_id) not in seen_targets:
+            seen_targets.add((disc_kind, disc_ref_id))
+            resolved_targets.append((disc_kind, disc_ref_id, disc_team))
+
+    if not resolved_targets:
+        return 0
+
+    now = utc_now_iso()
+    inserted = 0
+    for aid, art_team in artifacts:
+        for target_kind, target_ref_id, target_team in resolved_targets:
+            if target_team and art_team and target_team != art_team:
+                continue
+            _insert_ref_ignore_in_tx(
+                conn,
+                dialect,
+                artifact_id=aid,
+                ref_kind=target_kind,
+                ref_id=target_ref_id,
+                team_id=target_team or art_team,
+                created_at_utc=now,
+            )
+            inserted += 1
+    return inserted
 
 
 def sync_artifact_references_for_target_in_tx(
@@ -1485,6 +1796,14 @@ class ArtifactRepository(Protocol):
         ref_id: str,
     ) -> int: ...
 
+    def release_task_references_with_handoff(
+        self,
+        task_id: str,
+        *,
+        team_id: str = "",
+        handoff_targets: Sequence[tuple[str, str]] = (),
+    ) -> int: ...
+
     def list_references(self, artifact_id: str) -> list[ArtifactReferenceRow]: ...
 
     def set_retention_class(
@@ -1559,15 +1878,6 @@ class ArtifactRepository(Protocol):
         *,
         include_states: Sequence[str] = PROTECTED_ARTIFACT_STATES,
     ) -> bool: ...
-
-    def reconcile_stale_references(
-        self,
-        *,
-        ref_kind: str,
-        is_live: Callable[[str], bool],
-        team_id: Optional[str] = None,
-        batch_size: int = 500,
-    ) -> int: ...
 
     def reconcile_durable_stale_references(
         self,
@@ -2261,6 +2571,32 @@ class _RelationalArtifactRepository:
                 ref_ids=[ref_id],
             )
 
+    def release_task_references_with_handoff(
+        self,
+        task_id: str,
+        *,
+        team_id: str = "",
+        handoff_targets: Sequence[tuple[str, str]] = (),
+    ) -> int:
+        """Atomically hand off active task artifacts to live owning Objectives/Plans, then release ``(task, task_id)``."""
+        clean_task = str(task_id or "").strip()
+        if not clean_task:
+            return 0
+        with self._write() as conn:
+            _handoff_task_artifacts_to_live_owners_in_tx(
+                conn,
+                self._dialect,
+                task_id=clean_task,
+                team_id=team_id,
+                handoff_targets=handoff_targets,
+            )
+            return release_artifact_references_for_targets_in_tx(
+                conn,
+                self._dialect,
+                ref_kind=REF_KIND_TASK,
+                ref_ids=[clean_task],
+            )
+
     def list_references(self, artifact_id: str) -> list[ArtifactReferenceRow]:
         b = self._dialect.bind
         with self._connect() as conn:
@@ -2749,34 +3085,6 @@ class _RelationalArtifactRepository:
                 break
             cursor = page[-1]
 
-    def reconcile_stale_references(
-        self,
-        *,
-        ref_kind: str,
-        is_live: Callable[[str], bool],
-        team_id: Optional[str] = None,
-        batch_size: int = 500,
-    ) -> int:
-        """Drop references for ``ref_kind`` whose target is no longer live, keyset-paged and optionally team-scoped."""
-        norm_kind = normalize_ref_kind(ref_kind)
-        total_removed = 0
-        for page in self._iter_distinct_ref_ids(
-            ref_kind=norm_kind,
-            team_id=team_id,
-            batch_size=batch_size,
-        ):
-            stale_ids = [rid for rid in page if not is_live(rid)]
-            if not stale_ids:
-                continue
-            with self._write() as conn:
-                total_removed += release_artifact_references_for_targets_in_tx(
-                    conn,
-                    self._dialect,
-                    ref_kind=norm_kind,
-                    ref_ids=stale_ids,
-                )
-        return total_removed
-
     def _stale_durable_ref_ids_for_page(
         self,
         conn: Any,
@@ -2904,15 +3212,22 @@ class _RelationalArtifactRepository:
                 team_id=team_id,
                 batch_size=batch_size,
             ):
-                with self._connect() as read_conn:
+                with self._write() as conn:
                     stale_ids = self._stale_durable_ref_ids_for_page(
-                        read_conn,
+                        conn,
                         ref_kind=kind,
                         ref_ids=page,
                     )
-                if not stale_ids:
-                    continue
-                with self._write() as conn:
+                    if not stale_ids:
+                        continue
+                    if kind == REF_KIND_TASK:
+                        for tid in stale_ids:
+                            _handoff_task_artifacts_to_live_owners_in_tx(
+                                conn,
+                                self._dialect,
+                                task_id=tid,
+                                team_id=str(team_id or ""),
+                            )
                     kind_removed += release_artifact_references_for_targets_in_tx(
                         conn,
                         self._dialect,
@@ -3011,6 +3326,7 @@ __all__ = [
     "ArtifactStateError",
     "ArtifactSweepResult",
     "DEFAULT_SOFT_DELETE_GRACE_DAYS",
+    "MAX_STANDING_OBJECTIVE_PROTECTED_TASKS",
     "PROTECTED_ARTIFACT_STATES",
     "PostgresArtifactRepository",
     "REF_KIND_CONTEXT_EPOCH",
@@ -3043,6 +3359,8 @@ __all__ = [
     "normalize_ref_kind",
     "normalize_retention_class",
     "normalize_storage_path",
+    "objective_protected_task_ids",
+    "plan_protected_task_ids_from_dict",
     "prune_artifact_audit_log_batch_in_tx",
     "purge_held_person_artifacts_in_tx",
     "purge_person_artifacts_for_history_cleanup_in_tx",

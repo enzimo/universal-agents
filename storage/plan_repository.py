@@ -14,6 +14,7 @@ from custom_messages.records.plans import PlanRecord
 from .artifact_repository import (
     REF_KIND_PLAN,
     extract_artifact_paths_from_payload,
+    plan_protected_task_ids_from_dict,
     rebind_artifact_references_target_in_tx,
     release_artifact_references_for_targets_in_tx,
     sync_artifact_references_for_target_in_tx,
@@ -205,8 +206,9 @@ class _RelationalPlanRepository:
                     ref_ids=[record_id],
                 )
             else:
-                paths = extract_artifact_paths_from_payload(plan.model_dump(mode="json"))
-                task_ids = _plan_source_task_ids(plan)
+                plan_payload = plan.model_dump(mode="json")
+                paths = extract_artifact_paths_from_payload(plan_payload)
+                task_ids = plan_protected_task_ids_from_dict(plan_payload)
                 sync_artifact_references_for_target_in_tx(
                     conn,
                     self._dialect,
@@ -347,34 +349,6 @@ def create_plan_repository(
         postgres_cls=PostgresPlanRepository,
         logger=logger,
     )
-
-
-def _plan_source_task_ids(plan: PlanRecord) -> list[str]:
-    """Collect every task ID associated with a Plan so its offloaded outputs stay protected."""
-    ids: list[str] = []
-    seen: set[str] = set()
-
-    def _add(raw: Optional[str]) -> None:
-        clean = str(raw or "").strip()
-        if clean and clean not in seen:
-            seen.add(clean)
-            ids.append(clean)
-
-    _add(plan.root_task_id)
-    _add(plan.active_execution_task_id)
-    _add(getattr(plan, "source_task_id", None))
-    for tid in plan.related_task_ids or ():
-        _add(tid)
-    for tid in plan.recovery_task_ids or ():
-        _add(tid)
-    for step in getattr(plan, "plan_steps", None) or ():
-        _add(getattr(step, "task_id", None))
-        _add(getattr(step, "related_task_id", None))
-        _add(getattr(step, "recovery_task_id", None))
-        _add(getattr(step, "current_step_task_id", None))
-        for stid in getattr(step, "step_task_ids", None) or ():
-            _add(stid)
-    return ids
 
 
 def delete_plan_record_in_tx(conn: Any, dialect: SqlDialect, *, plan_record_id: str) -> int:

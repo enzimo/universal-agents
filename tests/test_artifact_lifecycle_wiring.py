@@ -15,8 +15,9 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
 from custom_messages.enums import ObjectiveHorizon, ObjectiveStatus, PlanStatus
 from custom_messages.records.objectives import ObjectiveRecord, ObjectiveSuccessCriterion
-from custom_messages.records.plans import PlanRecord
+from custom_messages.records.plans import PlanRecord, PlanStepRecord
 from storage.artifact_repository import (
+    MAX_STANDING_OBJECTIVE_PROTECTED_TASKS,
     REF_KIND_CONTEXT_EPOCH,
     REF_KIND_MEMORY,
     REF_KIND_OBJECTIVE,
@@ -647,10 +648,10 @@ def test_objectives_and_plans_protect_task_artifacts_without_paths_in_text_and_h
     assert art_repo.list_references(art_plan.artifact_id) == []
 
 
-def test_durable_stale_reconciliation_keeps_live_durable_tasks_scopes_by_team_and_pages(
+def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_scope_and_paging(
     tmp_path: Path,
 ) -> None:
-    """Durable repair never drops tasks absent from process memory, respects team_id, and keyset-pages past batch_size."""
+    """Durable repair honors live-task guards across all durable tables, repairs all five kinds, respects team_id, and pages."""
     settings = _settings(tmp_path, "durable_reconcile.db")
     log = logging.getLogger("test_durable_reconcile")
     art_repo = create_artifact_repository(settings, logger=log)
@@ -661,8 +662,10 @@ def test_durable_stale_reconciliation_keeps_live_durable_tasks_scopes_by_team_an
         logger=log,
         storage_settings=settings,
     )
+    obj_repo = create_objective_repository(settings, logger=log)
+    plan_repo = create_plan_repository(settings, logger=log)
+    mem_repo = SqlitePinnedMemoryRepository(str(tmp_path / "durable_reconcile.db"), logger=log)
 
-    # Create completed_tasks table (like TaskArchiveRepository) and seed durable task rows.
     with art_repo._write() as conn:
         conn.execute(
             """
@@ -670,6 +673,23 @@ def test_durable_stale_reconciliation_keeps_live_durable_tasks_scopes_by_team_an
                 archive_id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL,
                 status TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS active_task_runtime_records (
+                section TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                PRIMARY KEY (section, record_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS delegated_tasks (
+                task_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL
             )
             """
         )
@@ -682,21 +702,107 @@ def test_durable_stale_reconciliation_keeps_live_durable_tasks_scopes_by_team_an
         owner_agent_name="TeamLead",
         requester_name=ALICE,
         requester_id=ALICE,
-        root_task_id="a_live_1",
+        root_task_id="a_still_active",
     )
 
-    # 4 live tasks sorting BEFORE z_finished_task (proving batch_size=2 keyset pagination reaches z_finished_task!).
     art = art_repo.register_artifact(
         team_id=TEAM,
         storage_path=str(tmp_path / "state" / "tool_results" / "shared" / "manifest.json"),
         owner_canonical_user_id=ALICE,
     )
-    for tid in ("a_live_1", "a_live_2", "a_live_3", "a_live_4"):
+    # 1. Task references:
+    # - a_still_active: has completed_tasks row + terminal conversation_task_links row,
+    #   BUT still exists in active_task_runtime_records -> MUST BE KEPT!
+    # - b_open_delegated: has completed_tasks row, BUT open in delegated_tasks -> MUST BE KEPT!
+    # - c_unfinished_link: has completed_tasks row, BUT unfinished conversation_task_links row -> MUST BE KEPT!
+    # - m_unknown_task: absent from all durable tables (never treat absent-from-memory as dead) -> MUST BE KEPT!
+    # - z_finished_task: in completed_tasks with no live guard, sorts past batch_size=2 -> MUST BE DROPPED!
+    for tid in (
+        "a_still_active",
+        "b_open_delegated",
+        "c_unfinished_link",
+        "m_unknown_task",
+        "z_finished_task",
+    ):
         assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_TASK, ref_id=tid, team_id=TEAM)
-    # Unknown-to-memory task with no completed_tasks row MUST survive!
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_TASK, ref_id="m_worker_running", team_id=TEAM)
-    # Finished task in TEAM -> MUST be dropped even past batch_size=2!
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_TASK, ref_id="z_finished_task", team_id=TEAM)
+
+    # 2. Context epoch references (1 live, 1 stale):
+    live_ep = conv_store.commit_context_epoch(
+        conversation_id="conv_dur",
+        expected_epoch_id=None,
+        through_turn_index=1,
+        preserved_suffix_start_turn=2,
+        summary_markdown="Live epoch",
+        summary_json={"summary_markdown": "Live epoch"},
+        rehydration_manifest=[],
+        compactor_type="heuristic_sliding_window",
+        trigger="post_turn",
+        owner_canonical_user_id=ALICE,
+    )
+    live_ep_id = live_ep["context_epoch_id"]
+    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_CONTEXT_EPOCH, ref_id=live_ep_id, team_id=TEAM)
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_CONTEXT_EPOCH, ref_id="ep_missing_stale", team_id=TEAM
+    )
+
+    # 3. Objective references (1 live, 1 satisfied/terminal, 1 missing):
+    live_obj = ObjectiveRecord(
+        objective_id="obj_live",
+        title="Live objective",
+        desired_outcome="Active outcome",
+        why="Test",
+        horizon=ObjectiveHorizon.FINITE,
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+    )
+    done_obj = ObjectiveRecord(
+        objective_id="obj_done",
+        title="Done objective",
+        desired_outcome="Satisfied outcome",
+        why="Test",
+        horizon=ObjectiveHorizon.FINITE,
+        status=ObjectiveStatus.SATISFIED,
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+    )
+    obj_repo.insert_objective(live_obj)
+    obj_repo.insert_objective(done_obj)
+    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_live", team_id=TEAM)
+    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_done", team_id=TEAM)
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_missing", team_id=TEAM
+    )
+
+    # 4. Plan references (1 live, 1 completed/terminal, 1 missing):
+    live_plan = PlanRecord(
+        plan_id="plan_live",
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        status=PlanStatus.ACTIVE,
+    )
+    done_plan = PlanRecord(
+        plan_id="plan_done",
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        status=PlanStatus.COMPLETED,
+    )
+    plan_repo.save_plan(live_plan)
+    plan_repo.save_plan(done_plan)
+    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_live", team_id=TEAM)
+    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_done", team_id=TEAM)
+    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_missing", team_id=TEAM)
+
+    # 5. Memory references (1 live, 1 stale):
+    live_mem = mem_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        fact_text="Active user fact.",
+        capacity=10,
+    ).fact
+    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_MEMORY, ref_id=live_mem.fact_uuid, team_id=TEAM)
+    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_MEMORY, ref_id="fact_deleted_stale", team_id=TEAM)
 
     # Finished task in ANOTHER team -> MUST NOT be touched when reconciling TEAM!
     other_art = art_repo.register_artifact(
@@ -707,20 +813,295 @@ def test_durable_stale_reconciliation_keeps_live_durable_tasks_scopes_by_team_an
     assert art_repo.add_reference(
         other_art.artifact_id, ref_kind=REF_KIND_TASK, ref_id="z_other_finished", team_id="team_other"
     )
+    now_iso = datetime.now(timezone.utc).isoformat()
     with art_repo._write() as conn:
         conn.execute(
-            "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch1', 'z_finished_task', 'completed')"
+            "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch1', 'a_still_active', 'completed')"
         )
         conn.execute(
-            "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch2', 'z_other_finished', 'completed')"
+            "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch2', 'b_open_delegated', 'completed')"
+        )
+        conn.execute(
+            "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch3', 'c_unfinished_link', 'completed')"
+        )
+        conn.execute(
+            "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch4', 'z_finished_task', 'completed')"
+        )
+        conn.execute(
+            "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch5', 'z_other_finished', 'completed')"
+        )
+        conn.execute(
+            "INSERT INTO active_task_runtime_records (section, record_id) VALUES ('tasks', 'a_still_active')"
+        )
+        conn.execute(
+            "INSERT INTO delegated_tasks (task_id, status) VALUES ('b_open_delegated', 'running')"
+        )
+        conn.execute(
+            """
+            INSERT INTO conversation_task_links
+                (conversation_id, task_id, turn_index, task_status, created_at, updated_at)
+            VALUES ('conv_dur', 'a_still_active', 1, 'completed', ?, ?),
+                   ('conv_dur', 'c_unfinished_link', 2, 'running', ?, ?)
+            """,
+            (now_iso, now_iso, now_iso, now_iso),
         )
 
     removed = reconcile_durable_stale_artifact_references(art_repo, team_id=TEAM, batch_size=2)
-    assert removed == {REF_KIND_TASK: 1}
-    remaining = {r.ref_id for r in art_repo.list_references(art.artifact_id)}
-    assert remaining == {"a_live_1", "a_live_2", "a_live_3", "a_live_4", "m_worker_running"}
+    assert removed == {
+        REF_KIND_TASK: 1,
+        REF_KIND_CONTEXT_EPOCH: 1,
+        REF_KIND_OBJECTIVE: 2,
+        REF_KIND_PLAN: 2,
+        REF_KIND_MEMORY: 1,
+    }
+    remaining = {(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id)}
+    assert remaining == {
+        (REF_KIND_TASK, "a_still_active"),
+        (REF_KIND_TASK, "b_open_delegated"),
+        (REF_KIND_TASK, "c_unfinished_link"),
+        (REF_KIND_TASK, "m_unknown_task"),
+        (REF_KIND_CONTEXT_EPOCH, live_ep_id),
+        (REF_KIND_OBJECTIVE, "lead_1::obj_live"),
+        (REF_KIND_PLAN, "lead_1::plan_live"),
+        (REF_KIND_MEMORY, live_mem.fact_uuid),
+    }
     # Other team's reference is untouched.
     assert [r.ref_id for r in art_repo.list_references(other_art.artifact_id)] == ["z_other_finished"]
+
+
+def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_path: Path) -> None:
+    """Tasks linked into an Objective or Plan BEFORE offloading hand off refs atomically on task archive."""
+    settings = _settings(tmp_path, "real_order_handoff.db")
+    log = logging.getLogger("test_real_order_handoff")
+    art_repo = create_artifact_repository(settings, logger=log)
+    assert isinstance(art_repo, SqliteArtifactRepository)
+    obj_repo = create_objective_repository(settings, logger=log)
+    plan_repo = create_plan_repository(settings, logger=log)
+
+    # 1. Real Objective order: insert Objective with related_task_ids=["T_real_obj"] FIRST.
+    obj = ObjectiveRecord(
+        objective_id="obj_real",
+        title="Monitor vendor pricing",
+        desired_outcome="Collect current pricing tables.",
+        why="User asked",
+        horizon=ObjectiveHorizon.FINITE,
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        related_task_ids=["T_real_obj"],
+        success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+    )
+    obj_repo.insert_objective(obj)
+    # Cross-team Objective listing the same task ID must NEVER receive a handoff ref!
+    other_team_obj = ObjectiveRecord(
+        objective_id="obj_other_team",
+        title="Other team objective",
+        desired_outcome="Unrelated",
+        why="Isolation test",
+        horizon=ObjectiveHorizon.FINITE,
+        owner_agent_id="lead_2",
+        team_id="team_other",
+        related_task_ids=["T_real_obj"],
+        success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+    )
+    obj_repo.insert_objective(other_team_obj)
+
+    # THEN T_real_obj offloads an artifact (Objective is NOT saved again!).
+    art_obj = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(tmp_path / "state" / "tool_results" / "T_real_obj" / "r1" / "manifest.json"),
+        owner_canonical_user_id=ALICE,
+        source_task_id="T_real_obj",
+        retention_class=RETENTION_TASK,
+        initial_refs=[(REF_KIND_TASK, "T_real_obj")],
+        created_at_utc="2025-01-01T00:00:00+00:00",
+    )
+
+    # Archive T_real_obj -> atomic handoff gives (objective, lead_1::obj_real) before dropping (task, T_real_obj).
+    assert release_task_artifacts(art_repo, "T_real_obj") == 1
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_obj.artifact_id)] == [
+        (REF_KIND_OBJECTIVE, "lead_1::obj_real")
+    ]
+    sweep_active = art_repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert sweep_active.soft_deleted_ids == ()
+    assert sweep_active.skipped_referenced_count == 1
+
+    # Mark Objective SATISFIED -> ref released -> sweep soft-deletes art_obj.
+    obj_repo.change_objective(
+        "obj_real",
+        owner_agent_id="lead_1",
+        change=lambda rec: (setattr(rec, "status", ObjectiveStatus.SATISFIED) or True),
+    )
+    assert art_repo.list_references(art_obj.artifact_id) == []
+    sweep_done = art_repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert sweep_done.soft_deleted_ids == (art_obj.artifact_id,)
+
+    # 2. Real Plan step task order: save Plan with step task "T_real_step" FIRST, offload AFTER, archive WITHOUT saving Plan again.
+    plan = PlanRecord(
+        plan_id="plan_real",
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        root_task_id="T_plan_root",
+        plan_steps=[
+            PlanStepRecord(
+                title="Fetch benchmarks",
+                objective="Gather benchmark output",
+                step_task_ids=["T_real_step"],
+                current_step_task_id="T_real_step",
+            )
+        ],
+        status=PlanStatus.ACTIVE,
+    )
+    plan_repo.save_plan(plan)
+    art_plan = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(tmp_path / "state" / "tool_results" / "T_real_step" / "r2" / "manifest.json"),
+        owner_canonical_user_id=ALICE,
+        source_task_id="T_real_step",
+        retention_class=RETENTION_TASK,
+        initial_refs=[(REF_KIND_TASK, "T_real_step")],
+        created_at_utc="2025-01-01T00:00:00+00:00",
+    )
+    assert release_task_artifacts(art_repo, "T_real_step") == 1
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_plan.artifact_id)] == [
+        (REF_KIND_PLAN, "lead_1::plan_real")
+    ]
+    sweep_plan_active = art_repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert sweep_plan_active.soft_deleted_ids == ()
+    plan_repo.save_plan(plan.model_copy(update={"status": PlanStatus.COMPLETED}))
+    assert art_repo.list_references(art_plan.artifact_id) == []
+    sweep_plan_done = art_repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert sweep_plan_done.soft_deleted_ids == (art_plan.artifact_id,)
+
+    # 3. Crash-repair handoff: if task finished without archive callback firing, durable repair hands off to active Objective before dropping task ref.
+    crash_obj = ObjectiveRecord(
+        objective_id="obj_crash",
+        title="Crash survival",
+        desired_outcome="Survive crash before archive callback",
+        why="Resilience",
+        horizon=ObjectiveHorizon.FINITE,
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        related_task_ids=["T_crash"],
+        success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+    )
+    obj_repo.insert_objective(crash_obj)
+    art_crash = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(tmp_path / "state" / "tool_results" / "T_crash" / "r3" / "manifest.json"),
+        owner_canonical_user_id=ALICE,
+        source_task_id="T_crash",
+        retention_class=RETENTION_TASK,
+        initial_refs=[(REF_KIND_TASK, "T_crash")],
+        created_at_utc="2025-01-01T00:00:00+00:00",
+    )
+    with art_repo._write() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS completed_tasks (archive_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch_crash', 'T_crash', 'completed')"
+        )
+    assert reconcile_durable_stale_artifact_references(art_repo, team_id=TEAM) == {REF_KIND_TASK: 1}
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_crash.artifact_id)] == [
+        (REF_KIND_OBJECTIVE, "lead_1::obj_crash")
+    ]
+
+
+def test_standing_and_recurring_objectives_cap_protected_related_tasks(tmp_path: Path) -> None:
+    """Standing and recurring Objectives protect creation/recovery tasks plus only the newest N related tasks."""
+    settings = _settings(tmp_path, "standing_cap.db")
+    log = logging.getLogger("test_standing_cap")
+    art_repo = create_artifact_repository(settings, logger=log)
+    assert isinstance(art_repo, SqliteArtifactRepository)
+    obj_repo = create_objective_repository(settings, logger=log)
+
+    cap = MAX_STANDING_OBJECTIVE_PROTECTED_TASKS
+    related = [f"T_run_{idx:02d}" for idx in range(1, cap + 6)]  # 25 related tasks when cap=20
+    standing_obj = ObjectiveRecord(
+        objective_id="obj_standing",
+        title="Daily inbox triage",
+        desired_outcome="Keep inbox triaged continuously.",
+        why="Standing responsibility",
+        horizon=ObjectiveHorizon.STANDING,
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        created_by_task_id="T_create",
+        recovery_task_ids=["T_recovery"],
+        related_task_ids=related,
+        success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Ongoing")],
+    )
+    obj_repo.insert_objective(standing_obj)
+
+    def _reg_and_archive(tid: str) -> str:
+        row = art_repo.register_artifact(
+            team_id=TEAM,
+            storage_path=str(tmp_path / "state" / "tool_results" / tid / "manifest.json"),
+            owner_canonical_user_id=ALICE,
+            source_task_id=tid,
+            retention_class=RETENTION_TASK,
+            initial_refs=[(REF_KIND_TASK, tid)],
+            created_at_utc="2025-01-01T00:00:00+00:00",
+        )
+        release_task_artifacts(art_repo, tid)
+        return row.artifact_id
+
+    aid_create = _reg_and_archive("T_create")
+    aid_recovery = _reg_and_archive("T_recovery")
+    aid_old_1 = _reg_and_archive(related[0])  # outside newest 20
+    aid_old_5 = _reg_and_archive(related[4])  # outside newest 20
+    aid_keep_first = _reg_and_archive(related[5])  # oldest inside newest 20
+    aid_keep_last = _reg_and_archive(related[-1])  # newest
+
+    for kept_id in (aid_create, aid_recovery, aid_keep_first, aid_keep_last):
+        assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(kept_id)] == [
+            (REF_KIND_OBJECTIVE, "lead_1::obj_standing")
+        ]
+    assert art_repo.list_references(aid_old_1) == []
+    assert art_repo.list_references(aid_old_5) == []
+
+    sweep = art_repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert set(sweep.soft_deleted_ids) == {aid_old_1, aid_old_5}
+
+    # Rolling eviction on a RECURRING Objective: linking a 21st run drops the 1st run's reference.
+    rec_obj = ObjectiveRecord(
+        objective_id="obj_recurring",
+        title="Weekly summary",
+        desired_outcome="Send weekly digest",
+        why="Recurring schedule",
+        horizon=ObjectiveHorizon.RECURRING,
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        related_task_ids=["R_01"],
+        success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Sent")],
+    )
+    obj_repo.insert_objective(rec_obj)
+    aid_r01 = _reg_and_archive("R_01")
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(aid_r01)] == [
+        (REF_KIND_OBJECTIVE, "lead_1::obj_recurring")
+    ]
+    # Link cap more runs (R_02..R_21), pushing R_01 out of the protected window.
+    extra_runs = [f"R_{idx:02d}" for idx in range(2, cap + 2)]
+    obj_repo.change_objective(
+        "obj_recurring",
+        owner_agent_id="lead_1",
+        change=lambda rec: (rec.related_task_ids.extend(extra_runs) or True),
+    )
+    assert art_repo.list_references(aid_r01) == []
 
 
 def test_memory_undo_replace_invalidates_layer2_before_syncing_artifact_refs(

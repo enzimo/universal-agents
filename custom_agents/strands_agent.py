@@ -1460,7 +1460,11 @@ class UniversalAgent(BaseModel):
                         )
             if artifact_repo is not None:
                 try:
-                    release_task_artifacts(artifact_repo, task_id)
+                    release_task_artifacts(
+                        artifact_repo,
+                        task_id,
+                        team_id=str(getattr(self, "team_id", "") or ""),
+                    )
                 except Exception as exc:
                     self.logger.warning(
                         "[%s] Failed to release task artifact references on task archive. "

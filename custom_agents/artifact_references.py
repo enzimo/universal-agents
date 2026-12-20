@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Optional
 
 from storage.artifact_repository import (
     ArtifactRepository,
-    REF_KIND_TASK,
     extract_artifact_paths_from_payload,
 )
 
@@ -19,14 +19,18 @@ def extract_artifact_paths(payload: Any) -> list[str]:
 def release_task_artifacts(
     artifact_repository: Optional[ArtifactRepository],
     task_id: str,
+    *,
+    team_id: str = "",
+    handoff_targets: Sequence[tuple[str, str]] = (),
 ) -> int:
-    """Release all task-scoped artifact references once a task completes, fails, cancels, or archives."""
+    """Hand off active task artifacts to live owning Objectives/Plans, then release task refs."""
     clean_id = str(task_id or "").strip()
     if artifact_repository is None or not clean_id:
         return 0
-    return artifact_repository.release_all_references_for_target(
-        ref_kind=REF_KIND_TASK,
-        ref_id=clean_id,
+    return artifact_repository.release_task_references_with_handoff(
+        clean_id,
+        team_id=team_id,
+        handoff_targets=handoff_targets,
     )
 
 
