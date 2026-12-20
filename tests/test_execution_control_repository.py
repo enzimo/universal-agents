@@ -686,14 +686,14 @@ def test_ssh_delegation_bounds_validation(tmp_path: Path) -> None:
     assert reloaded_010.activation.binds_session(legacy_session, bounds=reloaded_010.bounds)
 
 
-def test_upgrade_from_0_9_sqlite_fixture_preserves_job_service_session_and_interaction_digests(
+def test_upgrade_from_0_10_sqlite_fixture_preserves_job_service_session_and_interaction_digests(
     tmp_path: Path,
 ) -> None:
-    """C13: Opening 0.10 repository on 0.9 schema upgrades columns and keeps every 0.9 digest valid."""
+    """Opening 0.11 repository on 0.10 schema keeps every stored digest valid."""
 
     fixture_statements = [
         stmt
-        for stmt in read_schema_statements(Path("tests/fixtures/upgrade/0.9-sqlite.sql"))
+        for stmt in read_schema_statements(Path("tests/fixtures/upgrade/0.10-sqlite.sql"))
         if not is_vector_table(stmt)
     ]
     db_path = tmp_path / "upgraded-0.9.db"

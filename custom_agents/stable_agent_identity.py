@@ -251,7 +251,8 @@ def _seed_prior_agent_id_for_upgrade(
         return None
     try:
         rows = peek_fn(team_id, named_agent_type)
-    except Exception:
+    except Exception as exc:
+        _LOGGER.debug("Ignoring peek_task_runtime_by_role error for team=%s type=%s: %s", team_id, named_agent_type, exc)
         return None
     candidates: list[str] = []
     for row in rows or ():

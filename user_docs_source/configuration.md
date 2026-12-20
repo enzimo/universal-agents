@@ -1025,7 +1025,7 @@ gateway's and team services' host certificates (managed automatically by the
 installation authority), so no signing keys belong in `team.env` or Docker
 secrets. See
 [Tool access and account links](permissions.md#tool-access-and-account-links)
-and [Upgrading](upgrading.md) if you are upgrading from 0.9.
+and [Upgrading](upgrading.md).
 
 Every secret can also come from a Docker secret file: set `<NAME>_FILE` to the
 mounted file instead of setting `<NAME>`. A secret file beats a `team.env`
@@ -1325,12 +1325,9 @@ NATS login settings above when this repeats.
 Every durable consumer is an authority-owned pull consumer on the team's
 protocol 1 streams: an agent asks for its next message when it can act on it,
 and workers of one type share one pool queue and ask for a task only while they
-are free, so a busy worker never holds tasks another worker could run. When an
-instance upgrades from 0.9 or an earlier 0.10 build, `upgrade gateway-work`
-drains any remaining messages from the legacy `<prefix>_WORK` stream into
-`UA1_DLQ_<team>` and deletes both legacy `<prefix>_WORK` and
-`<prefix>_DEAD_LETTER` streams. The runtime requires NATS Server 2.15.1 or newer
-(see "Surviving a power loss"); the bundled image pins that release.
+are free, so a busy worker never holds tasks another worker could run. The
+runtime requires NATS Server 2.15.1 or newer (see "Surviving a power loss");
+the bundled image pins that release.
 
 ### Surviving a power loss
 

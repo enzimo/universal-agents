@@ -447,21 +447,9 @@ async def test_a_denied_access_request_stops_the_setup(tmp_path: Path, monkeypat
 
 
 def _no_sharing_choices():
-    """A team that has made no sharing choices: every service has its starting sharing."""
+    from tests.shared_test_doubles import no_sharing_choices
 
-    from access_control.account_sharing import TeamAccountSharing
-
-    class _NoChoices:
-        def account_sharing(self, team_id, subject):
-            return None
-
-        def team_account_sharing(self, team_id):
-            return []
-
-        def set_account_sharing(self, record):
-            raise AssertionError("compiling a proposal records no choice")
-
-    return TeamAccountSharing(_NoChoices(), TEAM)
+    return no_sharing_choices(TEAM)
 
 
 # A result whose first handling failed partway (finding F1) --------------------------------

@@ -50,7 +50,7 @@ def _loads_json_opt(raw: Optional[str]) -> Any:
         return None
     try:
         return json.loads(raw)
-    except Exception:  # noqa: BLE001
+    except (json.JSONDecodeError, TypeError, ValueError):
         return None
 
 
@@ -218,12 +218,12 @@ def _extract_active_plan_summary(task_info: Any) -> Optional[str]:
         try:
             dumped = plan.model_dump(mode="json", exclude_none=True)
             return json.dumps(dumped, ensure_ascii=False)[:1500]
-        except Exception:  # noqa: BLE001
+        except (TypeError, ValueError, AttributeError):
             return None
     if isinstance(plan, Mapping):
         try:
             return json.dumps(dict(plan), ensure_ascii=False)[:1500]
-        except Exception:  # noqa: BLE001
+        except (TypeError, ValueError):
             return None
     return None
 
@@ -243,8 +243,8 @@ def _earlier_updates_lines(task_info: Any, ledger: Optional[WorkLedger], root_ta
                         str(ev.summary or ""), fallback="-", max_chars=240
                     )
                     items.append(f"- [{ev.created_at}] {ev.kind}/{ev.effect or '-'}: {safe_summary}")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Ignoring steering activity history lookup error: %s", exc)
     if task_info is not None:
         history = getattr(getattr(task_info, "task", None), "execution_history", None) or ()
         for entry in reversed(history[-30:]):
@@ -572,8 +572,8 @@ def build_worker_intent_context(
                 )
                 if rec is not None:
                     intent_version = max(0, int(getattr(rec, "intent_version", 0) or 0))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Ignoring thread intent version lookup error for task=%s: %s", task_id, exc)
     if not intent_text and intent_version <= 0:
         return None
     lines = [

@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
-import time
 
 import pytest
 import yaml
@@ -40,6 +39,7 @@ from runtime_settings.execution import ExecutionSSHSettings
 from storage.execution_control_repository import SqliteExecutionControlRepository
 from tests.execution_access_support import activation as build_activation
 from tests.execution_access_support import host_key_fingerprint, team_owner
+from tests.ssh_test_support import wait_for_port as _wait_for_port
 
 EXAMPLE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.example.yaml"
 
@@ -373,15 +373,6 @@ def _free_local_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_for_port(port: int, timeout_seconds: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.2)
-            if sock.connect_ex(("127.0.0.1", port)) == 0:
-                return
-        time.sleep(0.05)
-    raise TimeoutError(f"Timed out waiting for local sshd on 127.0.0.1:{port}")
 
 
 def test_real_openssh_pinned_ip_with_host_key_alias_on_non_default_port(

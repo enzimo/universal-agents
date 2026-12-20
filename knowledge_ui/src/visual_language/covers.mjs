@@ -1,6 +1,6 @@
 /**
  * Deterministic seeded SVG cover generators mirroring `visual_language/components.py`
- * and `/home/node/projects/kb-design-concepts/src.html` (C20).
+ * and the reference visual-language cover specification.
  */
 
 import { loadRegistry } from "./registry.mjs";

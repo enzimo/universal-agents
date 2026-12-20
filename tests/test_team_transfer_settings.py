@@ -15,7 +15,7 @@ import yaml
 from internal_credentials import parse_env_file
 from ua_kernel.transfer.container import TransferReader
 from ua_kernel.transfer.crypto import new_key_derivation
-from team_transfer.sections import SECTION_UPGRADES, ExportSource, RecordOutcome, SectionExport, SectionFiles
+from team_transfer.sections import ExportSource, RecordOutcome, SectionExport, SectionFiles
 from team_transfer.service import TransferError, export_source, export_team, import_team
 from team_transfer.settings import SettingsSection, SettingV1
 from default_values import MIB
@@ -222,49 +222,6 @@ def test_a_carried_partition_count_is_refused_with_its_reason(tmp_path: Path) ->
     assert (queues.partitions, queues.warn_at_percent) == (QueueSettings().partitions, 70)
 
 
-def test_this_branchs_pre_release_settings_version_9_imports_unchanged(tmp_path: Path) -> None:
-    """Pre-releases of this branch exported their own settings version 9.
-
-    It had neither the presence setting nor the skill semantic-review settings that main's
-    version 9 carries, so the one step from 9 reads it without changing a record.
-    """
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    records = [
-        SettingV1(path=("heartbeat", "enabled"), value=False),
-        SettingV1(path=("tool_policy", "output_retention_days"), value=0),
-        SettingV1(path=("gateway", "storage_warnings", "person_step_gb"), value=7),
-    ]
-
-    class ExportedAsPreRelease(SettingsSection):
-        schema_version = 9
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            return SectionExport(records=[record.model_dump(mode="json") for record in records])
-
-    dumped = [record.model_dump(mode="json") for record in records]
-    assert SECTION_UPGRADES[(SettingsSection.name, 9, SettingsSection.schema_version)](dumped) == dumped
-    path, _config = _old_instance(tmp_path)
-    target = tmp_path / "new"
-
-    plan = _import(_export(tmp_path, path, ExportedAsPreRelease()), target, dry_run=False)
-
-    assert {(r.key, r.outcome) for r in plan.records} == {
-        ("heartbeat.enabled", RecordOutcome.IMPORT),
-        ("tool_policy.output_retention_days", RecordOutcome.IMPORT),
-        ("gateway.storage_warnings.person_step_gb", RecordOutcome.IMPORT),
-    }
-    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported.heartbeat.enabled is False
-    assert imported.tool_policy.output_retention_days == 0
-    assert imported.gateway.storage_warnings.person_step_gb == 7
-    assert imported.workspace.skill_installation.semantic_review.model_dump() == {
-        "mode": "off",
-        "max_input_bytes": 262144,
-    }
-
-
 def test_a_postgres_team_needs_the_new_database_before_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def postgres(config: Any) -> None:
         document = config.to_yaml_dict()
@@ -320,114 +277,61 @@ def test_a_0_9_instance_exports_no_retired_setting_and_a_reviewed_import_refuses
     assert plan.records == [] and not plan.by_outcome(RecordOutcome.REFUSED)
 
 
-@pytest.mark.parametrize("source_version", [12, 13])
-def test_version_12_and_13_exports_import_with_ssh_guardrail_defaults(
-    tmp_path: Path, source_version: int
-) -> None:
-    """Version 12 and 13 exports have no execution_control.ssh guardrail fields; version 14 fills defaults."""
+def test_current_settings_round_trip_preserves_010_runtime_choices(tmp_path: Path) -> None:
+    """Current settings exports carry customized 0.10 runtime choices cleanly end-to-end."""
 
-    from runtime_settings.instance_config import GatewayInstanceConfig
-    from default_values import DEFAULT_SSH_DENIED_CIDRS
-
-    class ExportedAsOlder(SettingsSection):
-        schema_version = source_version
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("execution_control", "ssh", "enabled"), value=True)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path)
-    target = tmp_path / "new"
-    plan = _import(_export(tmp_path, path, ExportedAsOlder()), target, dry_run=False)
-
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported.execution_control.ssh.enabled is True
-    assert imported.execution_control.ssh.allowed_cidrs == ()
-    assert imported.execution_control.ssh.allowed_domains == ()
-    assert imported.execution_control.ssh.denied_cidrs == DEFAULT_SSH_DENIED_CIDRS
-    assert imported.execution_control.ssh.max_delegation_ttl_seconds == 7200
-    assert imported.execution_control.ssh.allow_password_bootstrap is False
-
-
-def test_version_15_export_upgrades_with_blob_defaults_and_v16_carries_blob_settings(tmp_path: Path) -> None:
-    """Settings v16 adds agent.blob_retention_days and transport.queues.max_bytes.blobs with v15 forward conversion."""
-
+    from runtime_settings.agent_types import AgentTypeRuntimeSettings
     from runtime_settings.instance_config import GatewayInstanceConfig
 
-    class ExportedAsV15(SettingsSection):
-        schema_version = 15
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path)
-    target = tmp_path / "from-v15"
-    plan = _import(_export(tmp_path, path, ExportedAsV15()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v15 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v15.agent.blob_retention_days == 7
-    assert imported_v15.transport.queues.max_bytes.blobs == 512 * MIB
-
-    def customized_blobs(config: Any) -> None:
+    def customize(config: Any) -> None:
         config.agent.blob_retention_days = 14
         config.transport.queues.max_bytes.blobs = 256 * MIB
-
-    path2, _config2 = _old_instance(tmp_path / "src-v16", customized_blobs)
-    out2 = _export(tmp_path / "src-v16", path2)
-    assert {record.dotted: record.value for record in _records(out2)} == {
-        "agent.blob_retention_days": 14,
-        "transport.queues.max_bytes.blobs": 256 * MIB,
-    }
-    target2 = tmp_path / "to-v16"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v16 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v16.agent.blob_retention_days == 14
-    assert imported_v16.transport.queues.max_bytes.blobs == 256 * MIB
-
-
-def test_version_16_export_upgrades_with_wait_limit_defaults_and_v17_carries_the_pair(tmp_path: Path) -> None:
-    """Settings v17 carries both timed-wait limits together and upgrades v16 exports with their defaults.
-
-    The round-trip pair (5, 10) has ``with_approval`` below the default ``without_approval`` (20),
-    so importing proves both settings are applied together before cross-field validation runs.
-    """
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV16(SettingsSection):
-        schema_version = 16
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v16")
-    target = tmp_path / "from-v16"
-    plan = _import(_export(tmp_path / "src-v16", path, ExportedAsV16()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v16 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v16.agent.max_wait_minutes_without_approval == 20
-    assert imported_v16.agent.max_wait_minutes_with_approval == 1440
-
-    def customized_waits(config: Any) -> None:
         config.agent.max_wait_minutes_without_approval = 5
         config.agent.max_wait_minutes_with_approval = 10
+        config.security_layer.credential_catalog.notify_on_agent_capture = False
+        config.agent.tool_presentation = "index"
+        config.agent.schedule_workers.retention_days = 0
+        config.retention.quiet_scheduled_runs_days = 0
+        config.retention.audit_history_days = 180
+        config.retention.activity_events_days = 30
+        config.retention.execution_records_days = 120
+        config.gateway.storage_warnings.team_step_gb = 12
+        config.agent.memory["review"]["fact_summary_min_chars"] = 1000
+        config.agent.memory["review"]["fact_summary_max_chars"] = 300
+        config.agent_types["TeamLead"] = AgentTypeRuntimeSettings.model_validate(
+            {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}
+        )
+        config.agent.allowed_topologies = ["hub_and_spoke", "same_type_peers"]
+        config.agent.unreachable_overdue_seconds = 7_200
+        config.agent.checkpoint_interval_seconds = 120
+        config.agent.cutoff_deadline_action = "stop"
+        config.agent.knowledge.limits.new_pages_per_work = 7
+        config.agent.worker_pools.start_failure_backoff_seconds = 15.0
+        config.agent.worker_pools.start_failure_max_backoff_seconds = 900.0
 
-    path2, _config2 = _old_instance(tmp_path / "src-v17", customized_waits)
-    out2 = _export(tmp_path / "src-v17", path2)
-    assert {record.dotted: record.value for record in _records(out2)} == {
-        "agent.max_wait_minutes_without_approval": 5,
-        "agent.max_wait_minutes_with_approval": 10,
-    }
-    target2 = tmp_path / "to-v17"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v17 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v17.agent.max_wait_minutes_without_approval == 5
-    assert imported_v17.agent.max_wait_minutes_with_approval == 10
+    path, _config = _old_instance(tmp_path / "src", customize)
+    out = _export(tmp_path / "src", path)
+    target = tmp_path / "dst"
+    plan = _import(out, target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported.agent.blob_retention_days == 14
+    assert imported.transport.queues.max_bytes.blobs == 256 * MIB
+    assert imported.agent.max_wait_minutes_without_approval == 5
+    assert imported.agent.max_wait_minutes_with_approval == 10
+    assert imported.security_layer.credential_catalog.notify_on_agent_capture is False
+    assert imported.agent.tool_presentation == "index"
+    assert imported.agent.schedule_workers.retention_days == 0
+    assert imported.retention.audit_history_days == 180
+    assert imported.gateway.storage_warnings.team_step_gb == 12
+    assert imported.agent.memory["review"]["fact_summary_min_chars"] == 1000
+    assert imported.agent_types["TeamLead"].agent.memory["review"]["fact_summary_max_chars"] == 600
+    assert imported.agent.allowed_topologies == ["hub_and_spoke", "same_type_peers"]
+    assert imported.agent.unreachable_overdue_seconds == 7_200
+    assert imported.agent.cutoff_deadline_action == "stop"
+    assert imported.agent.knowledge.limits.new_pages_per_work == 7
+    assert imported.agent.worker_pools.start_failure_backoff_seconds == 15.0
+    assert imported.agent.worker_pools.start_failure_max_backoff_seconds == 900.0
 
 
 def test_an_invalid_wait_limit_pair_refuses_carried_agent_settings(tmp_path: Path) -> None:
@@ -465,580 +369,6 @@ def test_an_invalid_wait_limit_pair_refuses_carried_agent_settings(tmp_path: Pat
     assert imported.agent.blob_retention_days == 7
     assert imported.agent.max_wait_minutes_without_approval == 20
     assert imported.agent.max_wait_minutes_with_approval == 1440
-
-
-def test_version_17_export_upgrades_with_capture_notice_default_and_v18_carries_choice(
-    tmp_path: Path,
-) -> None:
-    """Settings v18 adds security_layer.credential_catalog.notify_on_agent_capture with v17 forward conversion."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV17(SettingsSection):
-        schema_version = 17
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v17")
-    target = tmp_path / "from-v17"
-    plan = _import(_export(tmp_path / "src-v17", path, ExportedAsV17()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v17 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v17.security_layer.credential_catalog.notify_on_agent_capture is True
-
-    # Default instance omits notify_on_agent_capture from exported changed settings.
-    default_path, _default_cfg = _old_instance(tmp_path / "src-default")
-    default_export = _export(tmp_path / "src-default", default_path)
-    assert "security_layer.credential_catalog.notify_on_agent_capture" not in {
-        record.dotted for record in _records(default_export)
-    }
-
-    # Explicit false travels with the team under settings v18.
-    def disable_capture_notice(config: Any) -> None:
-        config.security_layer.credential_catalog.notify_on_agent_capture = False
-
-    path2, _config2 = _old_instance(tmp_path / "src-v18", disable_capture_notice)
-    out2 = _export(tmp_path / "src-v18", path2)
-    assert {record.dotted: record.value for record in _records(out2)} == {
-        "security_layer.credential_catalog.notify_on_agent_capture": False,
-    }
-    target2 = tmp_path / "to-v18"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v18 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v18.security_layer.credential_catalog.notify_on_agent_capture is False
-
-
-def test_version_18_export_upgrades_with_the_default_tool_presentation_and_v19_carries_it(tmp_path: Path) -> None:
-    """Settings v19 adds agent.tool_presentation with v18 forward conversion."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV18(SettingsSection):
-        schema_version = 18
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v18")
-    target = tmp_path / "from-v18"
-    plan = _import(_export(tmp_path / "src-v18", path, ExportedAsV18()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    assert GatewayInstanceConfig.load(target / "instance_config.yaml").agent.tool_presentation == "index_and_scripts"
-
-    def with_index(config: Any) -> None:
-        config.agent.tool_presentation = "index"
-
-    path2, _config2 = _old_instance(tmp_path / "src-v19", with_index)
-    out2 = _export(tmp_path / "src-v19", path2)
-    assert {record.dotted: record.value for record in _records(out2)} == {"agent.tool_presentation": "index"}
-    target2 = tmp_path / "to-v19"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    assert GatewayInstanceConfig.load(target2 / "instance_config.yaml").agent.tool_presentation == "index"
-
-
-def test_version_19_export_drops_retired_ua_attachments_settings_in_v20(tmp_path: Path) -> None:
-    """Settings v20 retires the ua_attachments object-store settings and drops them on import from v19."""
-
-    import yaml
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-    from runtime_settings.interactive_apps import BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID
-
-    class ExportedAsV19WithRetiredAttachments(SettingsSection):
-        schema_version = 19
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            records = [
-                SettingV1(
-                    path=(
-                        "interactive_apps",
-                        "plugins",
-                        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
-                        "settings",
-                        "attachments",
-                        "nats_object_bucket",
-                    ),
-                    value="ua_attachments",
-                ),
-                SettingV1(
-                    path=(
-                        "interactive_apps",
-                        "plugins",
-                        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
-                        "settings",
-                        "attachments",
-                        "nats_object_ttl_seconds",
-                    ),
-                    value=604800,
-                ),
-                SettingV1(
-                    path=(
-                        "interactive_apps",
-                        "plugins",
-                        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
-                        "settings",
-                        "attachments",
-                        "nats_object_max_bytes",
-                    ),
-                    value=10 * 1024 * 1024,
-                ),
-                SettingV1(
-                    path=(
-                        "interactive_apps",
-                        "plugins",
-                        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
-                        "settings",
-                        "attachments",
-                        "remote_copy_enabled",
-                    ),
-                    value=True,
-                ),
-                SettingV1(path=("heartbeat", "enabled"), value=False),
-            ]
-            return SectionExport(records=[record.model_dump(mode="json") for record in records])
-
-    path, _config = _old_instance(tmp_path / "src-v19")
-    target = tmp_path / "to-v20"
-    plan = _import(_export(tmp_path / "src-v19", path, ExportedAsV19WithRetiredAttachments()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported.heartbeat.enabled is False
-
-    # Also verify schema version 15 -> 16 migration on instance_config.yaml drops the 4 retired keys.
-    cfg_path = target / "instance_config.yaml"
-    raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    raw_cfg["schema_version"] = 15
-    raw_cfg["interactive_apps"]["plugins"][BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID]["settings"]["attachments"].update(
-        {
-            "nats_object_bucket": "ua_attachments",
-            "nats_object_ttl_seconds": 86400,
-            "nats_object_max_bytes": 1024 * 1024,
-            "remote_copy_enabled": True,
-        }
-    )
-    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
-    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
-
-    migrated = GatewayInstanceConfig.load(cfg_path)
-    assert migrated.schema_version == INSTANCE_CONFIG_SCHEMA_VERSION
-    att_settings = migrated.interactive_apps.internal_website.attachments
-    for retired in (
-        "nats_object_bucket",
-        "nats_object_ttl_seconds",
-        "nats_object_max_bytes",
-        "remote_copy_enabled",
-    ):
-        assert not hasattr(att_settings, retired)
-
-
-def test_version_20_export_upgrades_with_14_day_schedule_receipt_retention_and_v21_carries_choice(
-    tmp_path: Path,
-) -> None:
-    """Settings v21 lowers agent.schedule_workers.retention_days default from 30 to 14."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV20(SettingsSection):
-        schema_version = 20
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v20")
-    target = tmp_path / "from-v20"
-    plan = _import(_export(tmp_path / "src-v20", path, ExportedAsV20()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v20 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v20.agent.schedule_workers.retention_days == 14
-
-    def set_retention_30(config: Any) -> None:
-        config.agent.schedule_workers.retention_days = 30
-
-    path2, _config2 = _old_instance(tmp_path / "src-v21", set_retention_30)
-    out2 = _export(tmp_path / "src-v21", path2)
-    assert {record.dotted: record.value for record in _records(out2)} == {
-        "agent.schedule_workers.retention_days": 30,
-    }
-    target2 = tmp_path / "to-v21"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v21 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v21.agent.schedule_workers.retention_days == 30
-
-
-def test_version_21_export_upgrades_with_row_retention_defaults_and_v22_carries_choices(
-    tmp_path: Path,
-) -> None:
-    """Settings v22 adds top-level retention.* settings; v21 exports upgrade cleanly to defaults."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV21(SettingsSection):
-        schema_version = 21
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v21")
-    target = tmp_path / "from-v21"
-    plan = _import(_export(tmp_path / "src-v21", path, ExportedAsV21()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v21 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v21.retention.quiet_scheduled_runs_days == 14
-    assert imported_v21.retention.audit_history_days == 90
-    assert imported_v21.retention.activity_events_days == 45
-    assert imported_v21.retention.execution_records_days == 60
-
-    def set_row_retention(config: Any) -> None:
-        config.retention.quiet_scheduled_runs_days = 0
-        config.retention.audit_history_days = 180
-        config.retention.activity_events_days = 30
-        config.retention.execution_records_days = 120
-        config.agent.schedule_workers.retention_days = 0
-
-    path2, _config2 = _old_instance(tmp_path / "src-v22", set_row_retention)
-    out2 = _export(tmp_path / "src-v22", path2)
-    assert {record.dotted: record.value for record in _records(out2)} == {
-        "retention.quiet_scheduled_runs_days": 0,
-        "retention.audit_history_days": 180,
-        "retention.activity_events_days": 30,
-        "retention.execution_records_days": 120,
-        "agent.schedule_workers.retention_days": 0,
-    }
-    target2 = tmp_path / "to-v22"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v22 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v22.retention.quiet_scheduled_runs_days == 0
-    assert imported_v22.retention.audit_history_days == 180
-    assert imported_v22.retention.activity_events_days == 30
-    assert imported_v22.retention.execution_records_days == 120
-    assert imported_v22.agent.schedule_workers.retention_days == 0
-
-
-def test_version_22_export_upgrades_with_team_step_gb_default_and_v23_carries_choice(
-    tmp_path: Path,
-) -> None:
-    """Settings v23 adds gateway.storage_warnings.team_step_gb (default 5 GB, 0 off)."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV22(SettingsSection):
-        schema_version = 22
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("gateway", "storage_warnings", "person_step_gb"), value=9)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v22")
-    target = tmp_path / "from-v22"
-    plan = _import(_export(tmp_path / "src-v22", path, ExportedAsV22()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v22 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v22.gateway.storage_warnings.person_step_gb == 9
-    assert imported_v22.gateway.storage_warnings.team_step_gb == 5
-
-    def set_team_step(config: Any) -> None:
-        config.gateway.storage_warnings.team_step_gb = 12
-
-    path2, _config2 = _old_instance(tmp_path / "src-v23", set_team_step)
-    out2 = _export(tmp_path / "src-v23", path2)
-    assert {record.dotted: record.value for record in _records(out2)} == {
-        "gateway.storage_warnings.team_step_gb": 12,
-    }
-    target2 = tmp_path / "to-v23"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v23 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v23.gateway.storage_warnings.team_step_gb == 12
-
-
-def test_version_23_export_upgrades_with_fact_summary_defaults_and_v24_carries_choices(
-    tmp_path: Path,
-) -> None:
-    """Settings v24 adds agent.memory.review.fact_summary_min_chars and fact_summary_max_chars."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-    from runtime_settings.agent_types import AgentTypeRuntimeSettings
-
-    class ExportedAsV23(SettingsSection):
-        schema_version = 23
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v23")
-    target = tmp_path / "from-v23"
-    plan = _import(_export(tmp_path / "src-v23", path, ExportedAsV23()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v23 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v23.agent.memory["review"]["fact_summary_min_chars"] == 400
-    assert imported_v23.agent.memory["review"]["fact_summary_max_chars"] == 240
-
-    def set_fact_summary_bounds(config: Any) -> None:
-        config.agent.memory["review"]["fact_summary_min_chars"] = 1000
-        config.agent.memory["review"]["fact_summary_max_chars"] = 300
-        config.agent_types["TeamLead"] = AgentTypeRuntimeSettings.model_validate(
-            {"agent": {"memory": {"review": {"fact_summary_max_chars": 600}}}}
-        )
-
-    path2, _config2 = _old_instance(tmp_path / "src-v24", set_fact_summary_bounds)
-    out2 = _export(tmp_path / "src-v24", path2)
-    carried = {record.dotted: record.value for record in _records(out2)}
-    assert carried["agent.memory.review.fact_summary_min_chars"] == 1000
-    assert carried["agent.memory.review.fact_summary_max_chars"] == 300
-    assert carried["agent_types"]["TeamLead"]["agent"]["memory"]["review"]["fact_summary_max_chars"] == 600
-
-    target2 = tmp_path / "to-v24"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v24 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v24.agent.memory["review"]["fact_summary_min_chars"] == 1000
-    assert imported_v24.agent.memory["review"]["fact_summary_max_chars"] == 300
-    assert imported_v24.agent_types["TeamLead"].agent.memory["review"]["fact_summary_max_chars"] == 600
-
-
-def test_version_24_export_drops_retired_nats_auth_settings_in_v25(
-    tmp_path: Path,
-) -> None:
-    """Settings v25 drops retired transport.nats_user, transport.nats_password, and transport.credentials_file."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV24(SettingsSection):
-        schema_version = 24
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            records = [
-                SettingV1(path=("heartbeat", "enabled"), value=False),
-                SettingV1(path=("transport", "nats_user"), value="legacy-user"),
-                SettingV1(path=("transport", "nats_password"), value="legacy-pass"),
-                SettingV1(path=("transport", "credentials_file"), value="/run/secrets/nats.creds"),
-            ]
-            return SectionExport(records=[record.model_dump(mode="json") for record in records])
-
-    path, _config = _old_instance(tmp_path / "src-v24")
-    target = tmp_path / "from-v24"
-    plan = _import(_export(tmp_path / "src-v24", path, ExportedAsV24()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported.heartbeat.enabled is False
-    saved_transport = yaml.safe_load((target / "instance_config.yaml").read_text())["transport"]
-    assert "nats_user" not in saved_transport
-    assert "nats_password" not in saved_transport
-    assert "credentials_file" not in saved_transport
-
-
-def test_version_25_export_upgrades_with_allowed_topologies_default_and_v26_carries_choice(
-    tmp_path: Path,
-) -> None:
-    """Settings v26 adds agent.allowed_topologies (default ['hub_and_spoke']); v25 exports take the default."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV25(SettingsSection):
-        schema_version = 25
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v25")
-    target = tmp_path / "from-v25"
-    plan = _import(_export(tmp_path / "src-v25", path, ExportedAsV25()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v25 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v25.heartbeat.enabled is False
-    assert imported_v25.agent.allowed_topologies == ["hub_and_spoke"]
-
-    def set_allowed_topologies(config: Any) -> None:
-        config.agent.allowed_topologies = ["hub_and_spoke", "same_type_peers"]
-
-    path2, _config2 = _old_instance(tmp_path / "src-v26", set_allowed_topologies)
-    out2 = _export(tmp_path / "src-v26", path2)
-    carried = {record.dotted: record.value for record in _records(out2)}
-    assert carried["agent.allowed_topologies"] == ["hub_and_spoke", "same_type_peers"]
-
-    target2 = tmp_path / "to-v26"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v26 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v26.agent.allowed_topologies == ["hub_and_spoke", "same_type_peers"]
-
-
-def test_version_27_export_upgrades_with_cutoff_waiting_defaults_and_v28_carries_choice(
-    tmp_path: Path,
-) -> None:
-    """Settings v28 adds cut-off waiting rules (unreachable_overdue_seconds, checkpoint_interval_seconds, cutoff_deadline_action)."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV27(SettingsSection):
-        schema_version = 27
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v27")
-    target = tmp_path / "from-v27"
-    plan = _import(_export(tmp_path / "src-v27", path, ExportedAsV27()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported_v27 = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported_v27.heartbeat.enabled is False
-    assert imported_v27.agent.unreachable_overdue_seconds == 86_400
-    assert imported_v27.agent.checkpoint_interval_seconds == 300
-    assert imported_v27.agent.cutoff_deadline_action == "partial_result"
-
-    def set_cutoff_rules(config: Any) -> None:
-        config.agent.unreachable_overdue_seconds = 7_200
-        config.agent.checkpoint_interval_seconds = 120
-        config.agent.cutoff_deadline_action = "stop"
-
-    path2, _config2 = _old_instance(tmp_path / "src-v28", set_cutoff_rules)
-    out2 = _export(tmp_path / "src-v28", path2)
-    carried = {record.dotted: record.value for record in _records(out2)}
-    assert carried["agent.unreachable_overdue_seconds"] == 7_200
-    assert carried["agent.checkpoint_interval_seconds"] == 120
-    assert carried["agent.cutoff_deadline_action"] == "stop"
-
-    target2 = tmp_path / "to-v28"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    imported_v28 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
-    assert imported_v28.agent.unreachable_overdue_seconds == 7_200
-    assert imported_v28.agent.checkpoint_interval_seconds == 120
-    assert imported_v28.agent.cutoff_deadline_action == "stop"
-
-
-def test_version_28_export_takes_the_new_page_limit_default_and_v29_carries_choice(tmp_path: Path) -> None:
-    """Settings v29 raises the default of agent.knowledge.limits.new_pages_per_work from 10 to 20."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-
-    class ExportedAsV28(SettingsSection):
-        schema_version = 28
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path / "src-v28")
-    target = tmp_path / "from-v28"
-    plan = _import(_export(tmp_path / "src-v28", path, ExportedAsV28()), target, dry_run=False)
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    assert GatewayInstanceConfig.load(target / "instance_config.yaml").agent.knowledge.limits.new_pages_per_work == 20
-
-    def set_limit(config: Any) -> None:
-        config.agent.knowledge.limits.new_pages_per_work = 7
-
-    path2, _config2 = _old_instance(tmp_path / "src-v29", set_limit)
-    out2 = _export(tmp_path / "src-v29", path2)
-    assert {record.dotted: record.value for record in _records(out2)}["agent.knowledge.limits.new_pages_per_work"] == 7
-    target2 = tmp_path / "to-v29"
-    plan2 = _import(out2, target2, dry_run=False)
-    assert not plan2.by_outcome(RecordOutcome.REFUSED)
-    assert GatewayInstanceConfig.load(target2 / "instance_config.yaml").agent.knowledge.limits.new_pages_per_work == 7
-
-
-def test_v0915_settings_v9_export_keeps_wait_limits_and_backoff_and_v29_takes_defaults(tmp_path: Path) -> None:
-    """A 0.9.15 settings/9 export carrying non-default wait limits and worker-pool backoff keeps all four;
-    a settings/29 export without backoff keys takes defaults (10.0 / 600.0); settings/30 carries choices."""
-
-    from runtime_settings.instance_config import GatewayInstanceConfig
-    from ua_kernel.instance_layout import InstanceLayout
-    from ua_kernel.transfer.format import SectionDocumentV1
-    from team_transfer.sections import ImportContext, upgrade_records
-    from team_transfer.settings import _upgraded_settings, planned_config
-    from ua_kernel.team_ids import TeamIds
-
-    v9_records = [
-        SettingV1(path=("agent", "max_wait_minutes_without_approval"), value=45).model_dump(mode="json"),
-        SettingV1(path=("agent", "max_wait_minutes_with_approval"), value=720).model_dump(mode="json"),
-        SettingV1(
-            path=("agent", "worker_pools", "start_failure_backoff_seconds"), value=20.0
-        ).model_dump(mode="json"),
-        SettingV1(
-            path=("agent", "worker_pools", "start_failure_max_backoff_seconds"), value=900.0
-        ).model_dump(mode="json"),
-    ]
-    v9_doc = SectionDocumentV1.model_validate(
-        {"section": "settings", "schema_version": 9, "records": v9_records}
-    )
-    upgraded_v9 = upgrade_records(v9_doc, SettingsSection.schema_version)
-    assert upgraded_v9 == _upgraded_settings(v9_records)
-
-    class ExportedAsV9From0915(SettingsSection):
-        schema_version = 9
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            return SectionExport(records=v9_records)
-
-    path_v9, _ = _old_instance(tmp_path / "src-v9")
-    out_v9 = _export(tmp_path / "src-v9", path_v9, ExportedAsV9From0915())
-    target_v9 = tmp_path / "from-v9"
-    with TransferReader.open(out_v9, PASSPHRASE) as reader:
-        ctx = ImportContext(
-            reader=reader,
-            target_root=target_v9,
-            layout=InstanceLayout.at(target_v9),
-            versions={"settings": SettingsSection.schema_version},
-            team_ids=TeamIds.unchanged(reader.manifest.team_id),
-        )
-        section_plan = SettingsSection().plan(upgraded_v9, ctx)
-        assert not [r for r in section_plan if r.outcome is RecordOutcome.REFUSED]
-        planned = planned_config(ctx)
-        assert planned.agent.max_wait_minutes_without_approval == 45
-        assert planned.agent.max_wait_minutes_with_approval == 720
-        assert planned.agent.worker_pools.start_failure_backoff_seconds == 20.0
-        assert planned.agent.worker_pools.start_failure_max_backoff_seconds == 900.0
-
-    plan_v9 = _import(out_v9, target_v9, dry_run=False)
-    assert not plan_v9.by_outcome(RecordOutcome.REFUSED)
-    imported_v9 = GatewayInstanceConfig.load(target_v9 / "instance_config.yaml")
-    assert imported_v9.agent.max_wait_minutes_without_approval == 45
-    assert imported_v9.agent.max_wait_minutes_with_approval == 720
-    assert imported_v9.agent.worker_pools.start_failure_backoff_seconds == 20.0
-    assert imported_v9.agent.worker_pools.start_failure_max_backoff_seconds == 900.0
-
-    class ExportedAsV29(SettingsSection):
-        schema_version = 29
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("heartbeat", "enabled"), value=False)
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path_v29, _ = _old_instance(tmp_path / "src-v29")
-    target_v29 = tmp_path / "from-v29"
-    plan_v29 = _import(_export(tmp_path / "src-v29", path_v29, ExportedAsV29()), target_v29, dry_run=False)
-    assert not plan_v29.by_outcome(RecordOutcome.REFUSED)
-    imported_v29 = GatewayInstanceConfig.load(target_v29 / "instance_config.yaml")
-    assert imported_v29.agent.worker_pools.start_failure_backoff_seconds == 10.0
-    assert imported_v29.agent.worker_pools.start_failure_max_backoff_seconds == 600.0
-
-    def set_backoff(config: Any) -> None:
-        config.agent.worker_pools.start_failure_backoff_seconds = 15.0
-        config.agent.worker_pools.start_failure_max_backoff_seconds = 900.0
-
-    path_v30, _ = _old_instance(tmp_path / "src-v30", set_backoff)
-    out_v30 = _export(tmp_path / "src-v30", path_v30)
-    carried = {record.dotted: record.value for record in _records(out_v30)}
-    assert carried["agent.worker_pools.start_failure_backoff_seconds"] == 15.0
-    assert carried["agent.worker_pools.start_failure_max_backoff_seconds"] == 900.0
-    target_v30 = tmp_path / "to-v30"
-    plan_v30 = _import(out_v30, target_v30, dry_run=False)
-    assert not plan_v30.by_outcome(RecordOutcome.REFUSED)
-    imported_v30 = GatewayInstanceConfig.load(target_v30 / "instance_config.yaml")
-    assert imported_v30.agent.worker_pools.start_failure_backoff_seconds == 15.0
-    assert imported_v30.agent.worker_pools.start_failure_max_backoff_seconds == 900.0
 
 
 def test_transport_tls_settings_stay_behind_on_export_and_are_refused_on_import(

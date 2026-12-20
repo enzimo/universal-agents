@@ -764,7 +764,7 @@ def _cached_people_directory_for_agent(
             return None
     try:
         setattr(agent, "_verified_sender_people_directory", people_store)
-    except Exception:
+    except (AttributeError, TypeError):
         pass
     return people_store
 

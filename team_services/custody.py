@@ -156,7 +156,12 @@ async def holder_host_retired(
             return True
     if records is not None:
         prefix = f"host.{installation}.{runtime}."
+        held_record = getattr(trust.store, "held_record", None)
         for key in await records.keys("certificate", prefix):
+            if callable(held_record):
+                with trust.lock:
+                    if held_record("certificate", key) is not None:
+                        continue
             with contextlib.suppress(FrameRefused):
                 await records.take_trust_record("certificate", key, now=now)
     with trust.lock:
@@ -307,7 +312,7 @@ def live_authority_token(
         return None
     try:
         expires_at = parse_timestamp(raw_exp)
-    except Exception:
+    except (ValueError, TypeError):
         return None
     now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
     if expires_at <= now_utc:

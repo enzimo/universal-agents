@@ -104,15 +104,15 @@ from tests.test_live_message_contract import (
 from tests.test_live_team_services import DEFINITION, until_team_services_serve
 from custom_transport.protocol1.host_partitions import draw_agent_id
 from custom_messages.wire.partitions import OWNED
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-CEDAR_BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
 
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.live,
     pytest.mark.nats,
-    pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)"),
+    needs_cedar,
 ]
 
 TEAM = "team_auth_live"

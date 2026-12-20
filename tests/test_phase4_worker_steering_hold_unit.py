@@ -53,22 +53,13 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_tools.runtime_context import task_work
 from default_values import MAX_STEERING_HOLD_SECONDS
 from storage.protocol1_durable_types import DeliveryRefused
+from tests.shared_test_doubles import MutableClock as _MutableClock
 
 
 class _DummyOutput(BaseModel):
     answer: str
 
 
-class _MutableClock:
-    def __init__(self, start: Optional[datetime] = None) -> None:
-        self.now = start or datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
-
-    def __call__(self) -> datetime:
-        return self.now
-
-    def advance(self, seconds: float) -> datetime:
-        self.now = self.now + timedelta(seconds=seconds)
-        return self.now
 
 
 class _FakeTaskManager:

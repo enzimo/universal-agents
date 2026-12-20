@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "template_version": "1.0.0",
+  "template_repo": "https://github.com/enzimo/agentic_project_template",
+  "template_branch": "main",
+  "check_interval_hours": 48,
+  "template_commit": "5c5953ad80cd03700e3ab3c23efbb56a46b313d4",
+  "excluded_files": [
+    "TODO.md",
+    "tests/test_check_personal_details.py"
+  ],
+  "files": {
+    "managed": [
+      ".github/workflows/personal-details.yml",
+      ".githooks/commit-msg",
+      ".githooks/pre-commit",
+      ".githooks/pre-push",
+      "TEMPLATE_CHANGELOG.md",
+      "docs/legal-compliance.md",
+      "docs/personal-details-cleanup.md",
+      "docs/template-versioning.md",
+      "scripts/check_personal_details.py",
+      "scripts/template_version.py",
+      "tests/test_check_personal_details.py",
+      "tests/test_template_version.py"
+    ],
+    "hybrid": [
+      ".gitignore",
+      ".personal-details-allowlist",
+      "AGENTS.md",
+      "CONTRIBUTING.md",
+      "ui/DESIGN.md"
+    ],
+    "starter": [
+      "GOTCHAS.md",
+      "QUICKSTART.md",
+      "README.md",
+      "TODO.md"
+    ]
+  }
+}

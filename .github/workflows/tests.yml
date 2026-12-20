@@ -129,7 +129,8 @@ jobs:
           "$UA_CI_PYTHON" -m venv .ci-skillspector
           .ci-skillspector/bin/python -m pip install --require-hashes -r requirements.skillspector.lock.txt
           env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector --version
-          .ci-skillspector/bin/skillspector scan custom_agents/skill_templates/runtime-operations-workflows --no-llm --format json >/dev/null
+          env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector scan custom_agents/skill_templates/convert-documents-to-markdown --no-llm --format json \
+            | python -c 'import json, sys; report = json.load(sys.stdin); assert report["risk_assessment"]["recommendation"] == "SAFE", report["risk_assessment"]'
       - name: Run reviewed GitHub skill-installation canary
         if: matrix.profile == 'fast'
         run: >-
@@ -391,18 +392,35 @@ jobs:
           python .github/runner/start_service.py postgres --ssl-dir "$RUNNER_TEMP/pg-ssl"
       - name: Wait for PostgreSQL
         run: |
+          # The official postgres image starts a temporary local-socket-only server
+          # (listen_addresses='') to run /docker-entrypoint-initdb.d scripts and then
+          # restarts. Wait for the final TCP-listening server with SSL enabled so the
+          # next step never races the temporary init server's shutdown.
           for attempt in $(seq 1 30); do
-            if docker exec "$UA_CI_POSTGRES" pg_isready -U postgres -d ua_live_tests; then
+            if docker exec "$UA_CI_POSTGRES" pg_isready -h 127.0.0.1 -U postgres -d ua_live_tests \
+              && docker exec -e PGPASSWORD=postgres "$UA_CI_POSTGRES" \
+                psql -h 127.0.0.1 -U postgres -d ua_live_tests -tAc "SHOW ssl;" 2>/dev/null \
+                | grep -qx "on"; then
               exit 0
             fi
             sleep 2
           done
           docker logs "$UA_CI_POSTGRES"
-          echo "PostgreSQL did not become ready within 60 seconds." >&2
+          echo "PostgreSQL did not become ready over TCP with SSL within 60 seconds." >&2
           exit 1
       - name: Run ua-telemetry live PostgreSQL tests
         run: |
-          docker exec "$UA_CI_POSTGRES" psql -U postgres -d ua_live_tests -c "CREATE SCHEMA IF NOT EXISTS ua_telemetry_ci;"
+          for attempt in $(seq 1 5); do
+            if docker exec -e PGPASSWORD=postgres "$UA_CI_POSTGRES" \
+              psql -h 127.0.0.1 -U postgres -d ua_live_tests -c "CREATE SCHEMA IF NOT EXISTS ua_telemetry_ci;"; then
+              break
+            fi
+            if [ "${attempt}" -eq 5 ]; then
+              docker logs "$UA_CI_POSTGRES"
+              exit 1
+            fi
+            sleep 2
+          done
           UA_TEST_POSTGRES_DSN="${POSTGRES_DSN}?options=-c%20search_path%3Dua_telemetry_ci" \
           UA_TEST_POSTGRES_ROOT_CERT="$RUNNER_TEMP/pg-ssl/ca.crt" \
             cargo test --locked -p ua-telemetry -- --ignored --test-threads=1

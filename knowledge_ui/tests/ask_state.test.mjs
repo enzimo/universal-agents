@@ -4,30 +4,195 @@ import { JSDOM } from "jsdom";
 import createDOMPurify from "dompurify";
 import {
   ASK_QUICK_ACTIONS,
+  SECTION_CHIP_TOOLTIP_FOLLOWING,
+  SECTION_CHIP_TOOLTIP_LOCKED,
+  SECTION_CHIP_TOOLTIP_SELECTION,
+  SECTION_CHIP_TOOLTIP_SHARING_OFF,
   clampFloatingWindowPosition,
   cleanSearchSnippet,
   findNewPageProposals,
   formatSentStamp,
+  getAskSendShortcut,
+  getSectionChipPresentation,
   hasNewTerminalAskReply,
   isDefinitePreAcceptanceRefusal,
   isTerminalAskReply,
   mergeAskTimeline,
   renderAskMessageHtml,
   shouldKeepAskStreamOpen,
+  shouldSendAskOnKeyDown,
 } from "../src/workspace/askState.mjs";
 
 const { window } = new JSDOM("");
 const dompurify = createDOMPurify(window);
 
-test("ASK_QUICK_ACTIONS provides all five brief quick actions", () => {
+test("ASK_QUICK_ACTIONS provides the four current quick actions without Make a checklist", () => {
   const labels = ASK_QUICK_ACTIONS.map(a => a.label);
+  const ids = ASK_QUICK_ACTIONS.map(a => a.id);
   assert.deepEqual(labels, [
     "Explain this",
     "Summarize",
     "Find sources",
     "Suggest an edit",
-    "Make a checklist",
   ]);
+  assert.equal(ids.includes("checklist"), false);
+});
+
+test("getAskSendShortcut detects Apple platforms and falls back to Ctrl+Enter elsewhere", () => {
+  for (const applePlatform of ["MacIntel", "MacARM64", "iPhone", "iPad", "iPod"]) {
+    assert.deepEqual(getAskSendShortcut(applePlatform), {
+      modifier: "metaKey",
+      badgeLabel: "⌘↵",
+      textLabel: "Cmd+Enter",
+      ariaKeyshortcuts: "Meta+Enter",
+    });
+  }
+  for (const otherPlatform of ["Linux x86_64", "Win32", ""]) {
+    assert.deepEqual(getAskSendShortcut(otherPlatform), {
+      modifier: "ctrlKey",
+      badgeLabel: "Ctrl+↵",
+      textLabel: "Ctrl+Enter",
+      ariaKeyshortcuts: "Control+Enter",
+    });
+  }
+});
+
+test("shouldSendAskOnKeyDown matches Web Chat sendModifier, allows newlines on Enter/Shift+Enter, and ignores IME/repeat", () => {
+  // Apple platforms: Cmd+Enter sends; Ctrl+Enter, plain Enter, Shift+Enter do not.
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", metaKey: true }, "MacIntel"), true);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", metaKey: true, shiftKey: true }, "MacIntel"), true);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", ctrlKey: true }, "MacIntel"), false);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter" }, "MacIntel"), false);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", shiftKey: true }, "MacIntel"), false);
+
+  // Non-Apple platforms: Ctrl+Enter sends; Cmd+Enter, plain Enter, Shift+Enter do not.
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", ctrlKey: true }, "Linux x86_64"), true);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", ctrlKey: true, shiftKey: true }, "Win32"), true);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", metaKey: true }, "Linux x86_64"), false);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter" }, "Linux x86_64"), false);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", shiftKey: true }, "Linux x86_64"), false);
+
+  // Non-Enter keys and invalid events never send.
+  assert.equal(shouldSendAskOnKeyDown({ key: "a", ctrlKey: true }, "Linux x86_64"), false);
+  assert.equal(shouldSendAskOnKeyDown({ key: "Process", ctrlKey: true }, "Linux x86_64"), false);
+  assert.equal(shouldSendAskOnKeyDown(null, "Linux x86_64"), false);
+
+  // IME composition (both direct and React synthetic nativeEvent) and key repeats never send.
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", ctrlKey: true, isComposing: true }, "Linux x86_64"), false);
+  assert.equal(
+    shouldSendAskOnKeyDown({ key: "Enter", metaKey: true, nativeEvent: { isComposing: true } }, "MacIntel"),
+    false,
+  );
+  assert.equal(shouldSendAskOnKeyDown({ key: "Enter", ctrlKey: true, repeat: true }, "Linux x86_64"), false);
+  assert.equal(
+    shouldSendAskOnKeyDown({ key: "Enter", metaKey: true, nativeEvent: { repeat: true } }, "MacIntel"),
+    false,
+  );
+});
+
+test("getSectionChipPresentation returns clear labels, lock-icon state, and exact one-line tooltips", () => {
+  assert.deepEqual(
+    getSectionChipPresentation({ title: "Overview", pinned: false, shareView: true }),
+    {
+      titleText: "Section: Overview",
+      statusLabel: "Follows scrolling",
+      fullLabel: "Section: Overview · Follows scrolling",
+      showLockIcon: false,
+      tooltip: SECTION_CHIP_TOOLTIP_FOLLOWING,
+    },
+  );
+  assert.equal(
+    SECTION_CHIP_TOOLTIP_FOLLOWING,
+    "The agent gets the section you're reading. Click to lock it to this section.",
+  );
+
+  assert.deepEqual(
+    getSectionChipPresentation({ title: "Rollback", pinned: true, shareView: true }),
+    {
+      titleText: "Section: Rollback",
+      statusLabel: "Locked",
+      fullLabel: "Section: Rollback · Locked",
+      showLockIcon: true,
+      tooltip: SECTION_CHIP_TOOLTIP_LOCKED,
+    },
+  );
+  assert.equal(
+    SECTION_CHIP_TOOLTIP_LOCKED,
+    "Locked to this section while you scroll. Click to follow your scrolling again.",
+  );
+
+  assert.deepEqual(
+    getSectionChipPresentation({
+      title: "Overview",
+      pinned: false,
+      fromSelection: true,
+      shareView: true,
+    }),
+    {
+      titleText: "Section: Overview",
+      statusLabel: "From your selection",
+      fullLabel: "Section: Overview · From your selection",
+      showLockIcon: false,
+      tooltip: SECTION_CHIP_TOOLTIP_SELECTION,
+    },
+  );
+  assert.equal(
+    SECTION_CHIP_TOOLTIP_SELECTION,
+    "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.",
+  );
+
+  // Locked takes precedence over selection when both are set.
+  assert.deepEqual(
+    getSectionChipPresentation({
+      title: "Rollback",
+      pinned: true,
+      fromSelection: true,
+      shareView: true,
+    }),
+    {
+      titleText: "Section: Rollback",
+      statusLabel: "Locked",
+      fullLabel: "Section: Rollback · Locked",
+      showLockIcon: true,
+      tooltip: SECTION_CHIP_TOOLTIP_LOCKED,
+    },
+  );
+
+  assert.deepEqual(
+    getSectionChipPresentation({ title: "Rollback", pinned: true, shareView: false }),
+    {
+      titleText: "Section: Rollback",
+      statusLabel: "Locked",
+      fullLabel: "Section: Rollback · Locked",
+      showLockIcon: true,
+      tooltip: SECTION_CHIP_TOOLTIP_SHARING_OFF,
+    },
+  );
+  assert.deepEqual(
+    getSectionChipPresentation({
+      title: "Overview",
+      pinned: false,
+      fromSelection: true,
+      shareView: false,
+    }),
+    {
+      titleText: "Section: Overview",
+      statusLabel: "From your selection",
+      fullLabel: "Section: Overview · From your selection",
+      showLockIcon: false,
+      tooltip: SECTION_CHIP_TOOLTIP_SHARING_OFF,
+    },
+  );
+  assert.deepEqual(
+    getSectionChipPresentation({ title: "  ", pinned: false, shareView: false }),
+    {
+      titleText: "Section",
+      statusLabel: "Follows scrolling",
+      fullLabel: "Section · Follows scrolling",
+      showLockIcon: false,
+      tooltip: "View sharing is off",
+    },
+  );
 });
 
 test("shouldKeepAskStreamOpen enforces C09 stream lifecycle strictly", () => {

@@ -21,8 +21,10 @@ import {
   collectVisibleBlocksInSection,
   computeActiveSection,
   extractArticleSelection,
+  isScrolledToBottom,
   parseMessageCitations,
   resolveCitationTarget,
+  resolveVisibleContainerRect,
   syncSelectionHighlight,
 } from "../src/workspace/viewContext.mjs";
 
@@ -176,6 +178,227 @@ test("collectVisibleBlocksInSection enforces 20-block cap and uses exact blockLa
   assert.equal(visible.length, 20);
   assert.deepEqual(visible[0], { id: "b-1", label: "Step 1: Verify item 1" });
   assert.deepEqual(visible[19], { id: "b-20", label: "Step 20: Verify item 20" });
+});
+
+test("resolveVisibleContainerRect clamps document-flow canvas to viewport so scrolled-window section and blocks track accurately", () => {
+  const sections = [
+    { slug: "overview", title: "Overview" },
+    { slug: "reliability-targets", title: "Reliability targets" },
+    { slug: "operations", title: "Operations" },
+  ];
+  const viewportHeight = 800;
+  // Document layout coordinates: .kb-canvas sits below a 58px topbar and grows to 2600px tall.
+  const canvasDocTop = 58;
+  const canvasDocBottom = 2658;
+  const sectionDocRects = {
+    overview: { top: 120, bottom: 700 },
+    "reliability-targets": { top: 740, bottom: 1900 },
+    operations: { top: 1940, bottom: 2500 },
+  };
+  const reliabilityBlocksDoc = [
+    { id: "b-1", top: 760, bottom: 820, label: "Intro paragraph" },
+    { id: "b-2", top: 1000, bottom: 1120, label: "Equation (1)" },
+    { id: "b-3", top: 1450, bottom: 1620, label: "Diagram" },
+    { id: "b-4", top: 1760, bottom: 1860, label: "Code" },
+  ];
+  const blockLabels = Object.fromEntries(reliabilityBlocksDoc.map(b => [b.id, b.label]));
+
+  const atScrollY = scrollY => {
+    const rawCanvasRect = { top: canvasDocTop - scrollY, bottom: canvasDocBottom - scrollY };
+    const visibleContainer = resolveVisibleContainerRect(rawCanvasRect, viewportHeight);
+    const sectionElements = sections.map(({ slug }) => ({
+      getAttribute: name => (name === "data-kb-section" ? slug : null),
+      getBoundingClientRect: () => ({
+        top: sectionDocRects[slug].top - scrollY,
+        bottom: sectionDocRects[slug].bottom - scrollY,
+        height: sectionDocRects[slug].bottom - sectionDocRects[slug].top,
+        width: 720,
+      }),
+    }));
+    const reliabilityEl = {
+      querySelectorAll: () =>
+        reliabilityBlocksDoc.map(b => ({
+          getAttribute: name => (name === "data-kb-block-id" ? b.id : null),
+          getBoundingClientRect: () => ({
+            top: b.top - scrollY,
+            bottom: b.bottom - scrollY,
+            height: b.bottom - b.top,
+            width: 720,
+          }),
+          textContent: b.label,
+        })),
+    };
+    return { visibleContainer, sectionElements, reliabilityEl };
+  };
+
+  // At scrollY=0, top of page: overview is active and canvas rect clamps bottom to viewportHeight.
+  const topState = atScrollY(0);
+  assert.deepEqual(topState.visibleContainer, { top: 58, bottom: 800 });
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: topState.sectionElements,
+      containerRect: topState.visibleContainer,
+    }),
+    "overview",
+  );
+
+  // Scrolled down to reliability-targets (scrollY=880): raw canvas top is -822, clamped top is 0.
+  // Active section switches to reliability-targets, and blocks_in_view excludes b-1 (scrolled above top)
+  // and b-4 (still below bottom of viewport).
+  const midState = atScrollY(880);
+  assert.deepEqual(midState.visibleContainer, { top: 0, bottom: 800 });
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: midState.sectionElements,
+      containerRect: midState.visibleContainer,
+    }),
+    "reliability-targets",
+  );
+  const midVisibleBlocks = collectVisibleBlocksInSection({
+    sectionElement: midState.reliabilityEl,
+    containerRect: midState.visibleContainer,
+    blockLabels,
+  });
+  assert.deepEqual(
+    midVisibleBlocks.map(b => b.id),
+    ["b-2", "b-3"],
+  );
+
+  // Scrolled down to operations (scrollY=1900): active section switches to operations,
+  // unless reliability-targets is locked/pinned.
+  const bottomState = atScrollY(1900);
+  assert.deepEqual(bottomState.visibleContainer, { top: 0, bottom: 758 });
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: bottomState.sectionElements,
+      containerRect: bottomState.visibleContainer,
+    }),
+    "operations",
+  );
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: bottomState.sectionElements,
+      containerRect: bottomState.visibleContainer,
+      pinnedSlug: "reliability-targets",
+    }),
+    "reliability-targets",
+  );
+
+  // Nested scroll container smaller than viewport keeps its own bounds; offscreen container yields zero blocks.
+  assert.deepEqual(
+    resolveVisibleContainerRect({ top: 64, bottom: 620 }, 900),
+    { top: 64, bottom: 620 },
+  );
+  const offscreenRect = resolveVisibleContainerRect({ top: -900, bottom: -40 }, 900);
+  assert.deepEqual(offscreenRect, { top: 0, bottom: 0 });
+  assert.deepEqual(
+    collectVisibleBlocksInSection({
+      sectionElement: midState.reliabilityEl,
+      containerRect: offscreenRect,
+      blockLabels,
+    }),
+    [],
+  );
+});
+
+test("isScrolledToBottom and computeActiveSection reach closing sections at scroll bottom while keeping precedence (F2)", () => {
+  // Non-scrollable pages and top-of-page never report atScrollBottom.
+  assert.equal(isScrolledToBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 700 }), false);
+  assert.equal(isScrolledToBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 900 }), false);
+  assert.equal(isScrolledToBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 1600 }), false);
+  assert.equal(isScrolledToBottom({ scrollTop: 500, clientHeight: 900, scrollHeight: 1600 }), false);
+  // Exact bottom and within default 4px epsilon report true.
+  assert.equal(isScrolledToBottom({ scrollTop: 700, clientHeight: 900, scrollHeight: 1600 }), true);
+  assert.equal(isScrolledToBottom({ scrollTop: 697, clientHeight: 900, scrollHeight: 1600 }), true);
+  assert.equal(isScrolledToBottom({ scrollTop: 695, clientHeight: 900, scrollHeight: 1600 }), false);
+
+  const sections = [
+    { slug: "reliability-targets", title: "Reliability targets" },
+    { slug: "operations", title: "Operations" },
+    { slug: "closing-notes", title: "Closing notes" },
+  ];
+  const makeEl = (slug, top) => ({
+    getAttribute: name => (name === "data-kb-section" ? slug : null),
+    getBoundingClientRect: () => ({ top, bottom: top + 160, height: 160, width: 700 }),
+  });
+  // Closing section sits in view at top=262px (below the 140px line).
+  const elements = [
+    makeEl("reliability-targets", -148),
+    makeEl("operations", 108),
+    makeEl("closing-notes", 262),
+  ];
+  const containerRect = { top: 0, bottom: 920 };
+
+  // Away from bottom, the 140px line selects operations.
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: elements,
+      containerRect,
+      atScrollBottom: false,
+    }),
+    "operations",
+  );
+  // At scroll bottom, the last section whose top is inside the viewport wins.
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: elements,
+      containerRect,
+      atScrollBottom: true,
+    }),
+    "closing-notes",
+  );
+  // A section starting strictly at or below containerRect.bottom is not inside the viewport.
+  const withOffscreen = [...elements, makeEl("below-fold", 920)];
+  assert.equal(
+    computeActiveSection({
+      sections: [...sections, { slug: "below-fold", title: "Below fold" }],
+      sectionElements: withOffscreen,
+      containerRect,
+      atScrollBottom: true,
+    }),
+    "closing-notes",
+  );
+  // When the closing section is tall so its top scrolled above containerRect.top, fallback picks it.
+  assert.equal(
+    computeActiveSection({
+      sections: [
+        { slug: "overview", title: "Overview" },
+        { slug: "tall-closing", title: "Tall closing" },
+      ],
+      sectionElements: [makeEl("overview", -2000), makeEl("tall-closing", -300)],
+      containerRect,
+      atScrollBottom: true,
+    }),
+    "tall-closing",
+  );
+  // Pinned and selection precedence still beat bottom-of-page scroll.
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: elements,
+      containerRect,
+      selectionSectionSlug: "reliability-targets",
+      atScrollBottom: true,
+    }),
+    "reliability-targets",
+  );
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: elements,
+      containerRect,
+      pinnedSlug: "operations",
+      selectionSectionSlug: "reliability-targets",
+      atScrollBottom: true,
+    }),
+    "operations",
+  );
 });
 
 test("extractArticleSelection, syncSelectionHighlight, and buildKnowledgeViewPayload stay within contract bounds", () => {

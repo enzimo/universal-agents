@@ -2049,3 +2049,213 @@ test("a 409 thread_saved send shows a plain refusal message instead of [object O
     "Saved Ask threads cannot be renamed.",
   );
 });
+
+test("live transcript events for an unknown session with unchanged threads_revision do not fabricate a ghost New Chat row", async () => {
+  const { sandbox } = harness();
+  loadFunctions(sandbox, ["applyTranscriptEvent", "createThread", "applyEventToThreadRow"]);
+  await sandbox.fetchSessions();
+  const initialKeys = sandbox.sharedState.threads.map(item => item.sessionKey);
+
+  sandbox.applyTranscriptEvent(
+    {
+      session_key: "archived_sched_1",
+      conversation_id: "conv_archived_1",
+      message_id: "msg_ghost_1",
+      session_sequence: 9,
+      role: "assistant",
+      content: "Internal completion: Read-only Prometheus check.",
+      created_at_utc: "2026-12-19T12:00:00Z",
+    },
+    { allowCreateThread: false },
+  );
+
+  assert.deepEqual(
+    sandbox.sharedState.threads.map(item => item.sessionKey),
+    initialKeys,
+    "unknown session event with unchanged revision must not create a placeholder New Chat row",
+  );
+});
+
+test("opening an archived chat link shows it read-only outside the sidebar and exits cleanly on back or thread switch", async () => {
+  const replacedUrls = [];
+  const announcements = [];
+  const banner = { hidden: true };
+  const bannerText = { textContent: "" };
+  const bannerAttrs = {};
+  const bannerLink = {
+    hidden: true,
+    textContent: "",
+    setAttribute(k, v) { bannerAttrs[k] = String(v); },
+    getAttribute(k) { return bannerAttrs[k]; },
+    removeAttribute(k) { delete bannerAttrs[k]; },
+  };
+  const inputControl = { disabled: false, placeholder: "Type your message here..." };
+  const sendControl = { disabled: false };
+  const parallelControl = { disabled: false, checked: true };
+  const parallelMessage = { textContent: "", hidden: true, classList: { toggle() {} }, setAttribute() {}, removeAttribute() {} };
+  const formClasses = new Set();
+  const form = {
+    classList: { toggle(name, on) { if (on) formClasses.add(name); else formClasses.delete(name); } },
+    querySelectorAll() { return [inputControl, sendControl, parallelControl]; },
+  };
+  const savedLocalStorage = [];
+  const sharedState = {
+    authSessionActive: true,
+    authSessionGeneration: 1,
+    activeThreadId: "alpha",
+    archivedPreviewThread: null,
+    threads: [{
+      id: "alpha",
+      sessionKey: "alpha",
+      conversationId: "conv_alpha",
+      title: "Alpha",
+      titleFull: "Alpha",
+      messages: [],
+      historyLoaded: true,
+      pendingDeliveries: new Map(),
+      parallelThread: true,
+      updatedAt: 100,
+    }],
+    messageForm: form,
+    messageInput: inputControl,
+  };
+  const shellState = {
+    separateRequest: parallelControl,
+    separateRequestMessage: parallelMessage,
+    chatSubmission: { isPreparing: () => false },
+    pendingAttachments: [],
+    SYSTEM_ERROR_SOURCE: { HYDRATE_THREAD: "hydrate_thread" },
+    threadListStatus: { announce(msg) { announcements.push(msg); } },
+    liveProgress: { sync() {} },
+  };
+  const viewSandbox = {
+    URLSearchParams,
+    AbortSignal,
+    Date,
+    NEW_CHAT_TITLE: "New Chat",
+    document: {
+      title: "Web Chat",
+      getElementById(id) {
+        if (id === "thread-saved-banner") return banner;
+        if (id === "thread-saved-banner-text") return bannerText;
+        if (id === "thread-saved-banner-link") return bannerLink;
+        return null;
+      },
+    },
+    window: {
+      location: { pathname: "/webchat", search: "?session=archived_prom_1", hash: "" },
+      history: {
+        replaceState(_state, _title, nextUrl) { replacedUrls.push(nextUrl); },
+      },
+    },
+    sharedState,
+    shellState,
+    requestClient: {
+      async fetch(url) {
+        if (url.startsWith("/api/web-chat/sessions/archived_prom_1/messages")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                status: "ok",
+                session_status: "archived",
+                session_title: "Prometheus alerts",
+                conversation_id: "conv_prom_1",
+                messages: [{
+                  message_id: "m1",
+                  session_key: "archived_prom_1",
+                  session_sequence: 1,
+                  role: "user",
+                  content: "Check Prometheus every hour",
+                  created_at_utc: "2026-12-18T10:00:00Z",
+                }],
+                before_cursor: "",
+                has_more: false,
+              };
+            },
+          };
+        }
+        return { ok: false, status: 404, statusText: "Not Found", async json() { return { error: "Thread not found." }; } };
+      },
+    },
+    stripChatSessionParam(location) {
+      const params = new URLSearchParams(location.search || "");
+      if (!params.has("session")) return "";
+      params.delete("session");
+      const q = params.toString();
+      return location.pathname + (q ? "?" + q : "");
+    },
+    isSavedAskThread: item => Boolean(item && item.savedKnowledgePage),
+    safeSavedKnowledgeUrl: () => "",
+    normalizeMessageList: list => Array.isArray(list) ? list : [],
+    normalizeThreadTitle: value => String(value || "").replace(/\s+/g, " ").trim(),
+    recoveredFullThreadTitle: (_seed, title) => title,
+    applySavedAskState: () => false,
+    mergeTranscriptMessages(thread, rows) { thread.messages.push(...rows); },
+    recordHistoryPageBoundary() {},
+    touchAndEvictHydratedThreads() {},
+    enforceThreadMemoryBudget() {},
+    clearSystemError() {},
+    appendSystemError() {},
+    clearPendingAttachments() {},
+    saveThreads() { savedLocalStorage.push(sharedState.threads.map(t => t.sessionKey)); },
+    renderThreads() {},
+    renderMessages() {
+      viewSandbox.renderSavedThreadState();
+      viewSandbox.renderParallelSwitch();
+    },
+    ensureActiveThreadHistory() { return Promise.resolve(); },
+    authentication: { handleUnauthorizedResponse() {} },
+    errorTextFromPayload: p => (p && p.error) || "",
+    threadIsBusy: () => false,
+  };
+  loadFunctions(viewSandbox, [
+    "threadFromSeed",
+    "threadForSession",
+    "activeThread",
+    "isArchivedReadOnlyThread",
+    "isReadOnlyThread",
+    "clearSessionLinkFromLocation",
+    "exitArchivedPreviewThread",
+    "openRequestedSessionLink",
+    "switchActiveThread",
+    "parseApiResponse",
+    "hydrateThread",
+    "historyRequestIsCurrent",
+    "renderSavedThreadState",
+    "pendingReplyCount",
+    "threadRequestOpen",
+    "renderParallelSwitch",
+  ]);
+
+  const opened = await viewSandbox.openRequestedSessionLink("archived_prom_1");
+  assert.equal(opened, true);
+  assert.equal(sharedState.threads.length, 1, "archived preview must not be added to sidebar threads");
+  assert.equal(savedLocalStorage.length, 0, "archived preview must not be written to localStorage");
+  assert.equal(viewSandbox.activeThread().sessionKey, "archived_prom_1");
+  assert.equal(viewSandbox.activeThread().title, "Prometheus alerts");
+  assert.equal(viewSandbox.activeThread().messages.length, 1);
+  assert.equal(banner.hidden, false);
+  assert.match(bannerText.textContent, /Viewing archived chat "Prometheus alerts" \(read-only\)/);
+  assert.equal(bannerLink.textContent, "Back to active chats");
+  assert.equal(bannerAttrs["data-action"], "exit-archived");
+  assert.equal(formClasses.has("is-read-only"), true);
+  assert.equal(inputControl.disabled, true);
+  assert.equal(parallelControl.disabled, true);
+  assert.equal(parallelMessage.textContent, "Archived chats are read-only.");
+
+  // Exiting returns to active threads and clears ?session= from the address bar.
+  viewSandbox.exitArchivedPreviewThread();
+  assert.equal(sharedState.archivedPreviewThread, null);
+  assert.equal(viewSandbox.activeThread().sessionKey, "alpha");
+  assert.equal(banner.hidden, true);
+  assert.equal(inputControl.disabled, false);
+  assert.deepEqual(replacedUrls, ["/webchat"]);
+
+  // Opening a missing/unauthorized archived link announces an error and stays on active threads.
+  const missing = await viewSandbox.openRequestedSessionLink("archived_missing");
+  assert.equal(missing, false);
+  assert.equal(sharedState.archivedPreviewThread, null);
+  assert.deepEqual(announcements, ["That archived chat could not be found."]);
+});

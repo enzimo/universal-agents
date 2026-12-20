@@ -43,7 +43,10 @@ async function loadElement({ tag, url }) {
 }
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
   const report = {};
   try {
     const context = await browser.newContext({ acceptDownloads: true });

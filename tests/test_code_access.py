@@ -59,11 +59,12 @@ from tests.broker_access_support import (
 from tests.data_folder_support import store_data_folder
 from tests.test_access_request_tools import BINARY, OWNER, TEAM, Context, owner_service
 from tests.test_access_service import spec
+from tests.cedar_test_support import needs_cedar
 
 WORKER_TYPE = "WebResearchAgent"
 WORKER_SUBJECT = ("agent_type", f"{TEAM}/{WORKER_TYPE}")
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 requires_landlock = pytest.mark.skipif(landlock_abi() < 1, reason="Linux Landlock is not available on this kernel")
 requires_network_landlock = pytest.mark.skipif(
     landlock_abi() < code_sandbox.NETWORK_LANDLOCK_ABI, reason="Landlock network limits need ABI 4"

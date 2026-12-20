@@ -65,6 +65,7 @@ from custom_transport.protocol1.live import LiveHost
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from tests import message_contract_support as fixtures
 from tests.test_protocol1_trust_kernel import example_identity
+from tests.shared_test_doubles import nats_subject_matches as _nats_subject_matches
 
 TEAM = "team_example"
 INSTALLATION = "install_example"
@@ -190,17 +191,6 @@ class FakeNatsConnection:
         return {"success": True}
 
 
-def _nats_subject_matches(pattern: str, subject: str) -> bool:
-    pat_tokens = pattern.split(".")
-    sub_tokens = subject.split(".")
-    for idx, pat in enumerate(pat_tokens):
-        if pat == ">":
-            return idx < len(sub_tokens)
-        if idx >= len(sub_tokens):
-            return False
-        if pat != "*" and pat != sub_tokens[idx]:
-            return False
-    return len(pat_tokens) == len(sub_tokens)
 
 
 class FakeDelivery:

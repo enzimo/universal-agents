@@ -83,6 +83,7 @@ from team_services.dead_letters import (
 from tests import message_contract_support as fixtures
 from tests.test_protocol1_dead_letters import FakeDelivery, FakeJetStream, FakeNatsConnection
 from tests.test_protocol1_trust_kernel import example_identity
+from tests.shared_test_doubles import nats_subject_matches as _subject_matches
 
 TEAM = "team_example"
 INSTALLATION = "install_example"
@@ -174,17 +175,6 @@ class DlqFakeNatsConnection(FakeNatsConnection):
         return {"message": msg}
 
 
-def _subject_matches(pattern: str, subject: str) -> bool:
-    pat_tokens = pattern.split(".")
-    sub_tokens = subject.split(".")
-    for idx, pat in enumerate(pat_tokens):
-        if pat == ">":
-            return idx < len(sub_tokens)
-        if idx >= len(sub_tokens):
-            return False
-        if pat != "*" and pat != sub_tokens[idx]:
-            return False
-    return len(pat_tokens) == len(sub_tokens)
 
 
 class RecordingChatSender:

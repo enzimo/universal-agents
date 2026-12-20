@@ -87,7 +87,7 @@ def _inflight_calls(agent: Any) -> dict[tuple[str, str], str]:
         calls = {}
         try:
             agent._inflight_change_review_calls = calls
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError):
             pass
     return calls
 

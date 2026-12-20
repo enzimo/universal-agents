@@ -86,9 +86,10 @@ from tests.task_work_support import acting_as, set_agent_ref
 from tests.test_internal_improvement_runtime import _Manager, _Worker
 from tests.tool_result_support import tool_json
 from ua_kernel.instance_layout import InstanceLayout
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = _Manager.team_id
 # The person who set up the instance: the maintenance schedule's stored owner,
 # whose own schedule and folder the maintenance run must not reach.
@@ -114,7 +115,7 @@ def decide_for(agent, function, arguments):
         return decide_call(agent, function, arguments)
 
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 def _dispatched_maintenance_run(schedules: ScheduleStore, scheduler: Any) -> tuple[ScheduledMessage, object]:

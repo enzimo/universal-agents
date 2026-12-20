@@ -447,7 +447,10 @@ async function signIn(browser, {base}) {
 
 (async () => {
   const options = JSON.parse(process.argv[2]);
-  const browser = await chromium.launch({headless: true});
+  const browser = await chromium.launch({
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
   try {
     const passed = options.mode === "sign_in" ? await signIn(browser, options) : await cards(browser, options);
     console.log(JSON.stringify(passed));

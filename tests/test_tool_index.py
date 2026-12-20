@@ -43,13 +43,13 @@ from runtime_settings.tool_presentation_contract import (
     TOOL_PRESENTATIONS,
 )
 from tests.task_work_support import main_parts
-from tests.test_tool_loading import BINARY, lead_agent, model_view, next_model_call, use
+from tests.test_tool_loading import lead_agent, model_view, next_model_call, use
 from tests.test_tool_loading import storage as loading_storage
+from tests.cedar_test_support import needs_cedar
 
 storage = loading_storage
 CATALOG = load_catalog(None)
 TOOLS = {tool_name(tool): tool for tool in ALL_PROVIDER_TOOLS}
-needs_cedar = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
 
 def an_agent(mode: str | None = None, **attributes):

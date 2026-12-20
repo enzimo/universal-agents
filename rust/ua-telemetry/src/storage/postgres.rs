@@ -4806,6 +4806,66 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
         }
     }
 
+    fn dsn_with_search_path(base_dsn: &str, schema: &str) -> String {
+        let (prefix, query) = match base_dsn.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (base_dsn, ""),
+        };
+        let mut params: Vec<String> = query
+            .split('&')
+            .filter(|part| !part.is_empty())
+            .filter(|part| {
+                let key = part.split_once('=').map(|(k, _)| k).unwrap_or(part);
+                !key.eq_ignore_ascii_case("options")
+            })
+            .map(str::to_string)
+            .collect();
+        params.push(format!("options=-c%20search_path%3D{schema}"));
+        format!("{prefix}?{}", params.join("&"))
+    }
+
+    #[test]
+    fn dsn_with_search_path_replaces_existing_options_and_preserves_other_params() {
+        let bare = "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests";
+        let from_bare = dsn_with_search_path(bare, "ua_isolated");
+        assert_eq!(
+            from_bare,
+            "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?options=-c%20search_path%3Dua_isolated"
+        );
+        parse_postgres_dsn(&from_bare).expect("bare scoped DSN must parse");
+
+        let with_ci_options =
+            "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?options=-c%20search_path%3Dua_telemetry_ci";
+        let replaced = dsn_with_search_path(with_ci_options, "ua_f15_c128_abc");
+        assert_eq!(
+            replaced,
+            "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?options=-c%20search_path%3Dua_f15_c128_abc"
+        );
+        let parsed = parse_postgres_dsn(&replaced).expect("replaced scoped DSN must parse");
+        let opts = parsed
+            .pg_config
+            .get_options()
+            .expect("options must include search_path");
+        assert!(opts.contains("-c search_path=ua_f15_c128_abc"), "got: {opts}");
+        assert!(!opts.contains("ua_telemetry_ci"), "old search_path leaked: {opts}");
+
+        let with_tls_and_options =
+            "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?sslmode=require&options=-c%20search_path%3Dua_telemetry_ci&connect_timeout=5";
+        let preserved = dsn_with_search_path(with_tls_and_options, "ua_f15_c128_def");
+        assert_eq!(
+            preserved,
+            "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?sslmode=require&connect_timeout=5&options=-c%20search_path%3Dua_f15_c128_def"
+        );
+        let parsed_tls =
+            parse_postgres_dsn(&preserved).expect("TLS scoped DSN with replaced options must parse");
+        let opts_tls = parsed_tls
+            .pg_config
+            .get_options()
+            .expect("TLS options must include search_path");
+        assert!(opts_tls.contains("-c search_path=ua_f15_c128_def"), "got: {opts_tls}");
+        assert!(!opts_tls.contains("ua_telemetry_ci"), "old search_path leaked: {opts_tls}");
+    }
+
     #[tokio::test]
     #[ignore = "needs UA_TEST_POSTGRES_DSN"]
     async fn live_postgres_contract_suite_and_span_stamping() {
@@ -4853,10 +4913,7 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
         )
         .expect("python legacy fixture");
 
-        let schema_dsn = dsn_with_query_params(
-            base_dsn.split('?').next().unwrap_or(&base_dsn),
-            &format!("options=-c%20search_path%3D{schema}"),
-        );
+        let schema_dsn = dsn_with_search_path(&base_dsn, &schema);
         let parsed_schema = parse_postgres_dsn(&schema_dsn).unwrap();
         let schema_pool = PostgresStore::build_pool(&parsed_schema).unwrap();
         {
@@ -5400,7 +5457,7 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
             "ua_f15_c128_{}",
             &uuid::Uuid::new_v4().simple().to_string()[..10]
         );
-        let scoped_dsn = format!("{dsn}?options=-c%20search_path%3D{schema}");
+        let scoped_dsn = dsn_with_search_path(&dsn, &schema);
         {
             let parsed = parse_postgres_dsn(&dsn).unwrap();
             let pool = PostgresStore::build_pool(&parsed).unwrap();

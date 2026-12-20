@@ -1278,3 +1278,133 @@ async def test_ask_scheduler_preserves_raw_signed_authority_and_handles_no_autho
     refused = await process.ask_scheduler("run_context.sign", {"request_id": "r2"}, sender_agent="worker_1")
     assert refused == {"outcome": "claim_not_held", "message": "expired"}
     assert "authority" not in refused
+
+
+@pytest.mark.asyncio
+async def test_startup_cleanup_keeps_liveness_running_during_slow_session_cleanup() -> None:
+    process, _ = _process()
+    process.stop_event = asyncio.Event()
+    heartbeat_seen = asyncio.Event()
+    liveness_stopped = asyncio.Event()
+    heartbeats = 0
+
+    async def keep_liveness(stop: asyncio.Event) -> None:
+        nonlocal heartbeats
+        while not stop.is_set():
+            heartbeats += 1
+            heartbeat_seen.set()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=0.01)
+            except asyncio.TimeoutError:
+                pass
+        liveness_stopped.set()
+
+    async def slow_close_earlier_sessions() -> None:
+        await asyncio.wait_for(heartbeat_seen.wait(), timeout=2.0)
+
+    async def remove_earlier_records() -> None:
+        return None
+
+    process.host.keep_liveness = keep_liveness  # type: ignore[attr-defined]
+    process._close_earlier_sessions = slow_close_earlier_sessions  # type: ignore[method-assign]
+    process._remove_earlier_records = remove_earlier_records  # type: ignore[method-assign]
+
+    await process._run_startup_cleanup_with_liveness()
+    assert heartbeats >= 1
+    assert liveness_stopped.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_already_ended_sessions_without_matching_placement() -> None:
+    from datetime import timedelta
+
+    from custom_messages.wire.encoding import format_timestamp
+
+    process, _ = _process()
+    now = datetime(2026, 12, 19, 18, 0, tzinfo=timezone.utc)
+    process.host.clock = lambda: now  # type: ignore[attr-defined]
+
+    started_ended_no_placement = now - timedelta(hours=2)
+    started_ended_stale_placement = now - timedelta(hours=1)
+    started_ended_superseded = now - timedelta(hours=3)
+    started_newer_placement = now - timedelta(minutes=20)
+    started_still_open = now - timedelta(minutes=10)
+
+    sessions = {
+        "s-ended-clean": SimpleNamespace(
+            runtime="lead",
+            agent="old_clean",
+            session="s-ended-clean",
+            started_at=started_ended_no_placement,
+            ends_at=now - timedelta(hours=1),
+        ),
+        "s-ended-stale-placement": SimpleNamespace(
+            runtime="lead",
+            agent="stale_placed",
+            session="s-ended-stale-placement",
+            started_at=started_ended_stale_placement,
+            ends_at=now - timedelta(minutes=30),
+        ),
+        "s-ended-superseded": SimpleNamespace(
+            runtime="lead",
+            agent="stable_lead",
+            session="s-ended-superseded",
+            started_at=started_ended_superseded,
+            ends_at=now - timedelta(hours=2),
+        ),
+        "s-still-open": SimpleNamespace(
+            runtime="lead",
+            agent="open_agent",
+            session="s-still-open",
+            started_at=started_still_open,
+            ends_at=now + timedelta(minutes=50),
+        ),
+    }
+    placements = {
+        f"{TEAM}.stale_placed": SimpleNamespace(
+            record=SimpleNamespace(
+                body=SimpleNamespace(
+                    agent="stale_placed",
+                    host="lead",
+                    placed_at=format_timestamp(started_ended_stale_placement),
+                )
+            )
+        ),
+        f"{TEAM}.stable_lead": SimpleNamespace(
+            record=SimpleNamespace(
+                body=SimpleNamespace(
+                    agent="stable_lead",
+                    host="lead",
+                    placed_at=format_timestamp(started_newer_placement),
+                )
+            )
+        ),
+    }
+    taken_session_keys: list[str] = []
+
+    async def keys(record, prefix, *, team=None):
+        if record == "agent_session":
+            return [prefix + sid for sid in sessions]
+        if record == "placement":
+            return [*placements, f"{TEAM}.partition.3"]
+        return []
+
+    async def take(record, key, *, now):
+        taken_session_keys.append(key.rsplit(".", 1)[-1])
+        return True
+
+    async def read_report(record, key, *, now):
+        assert record == "placement"
+        return placements.get(key)
+
+    process.host.records = SimpleNamespace(keys=keys, take_trust_record=take, read_report=read_report)  # type: ignore[assignment]
+    process.host.live.trust.store.agent_session = lambda installation, team, sid: sessions.get(sid)  # type: ignore[union-attr]
+    answers = _Answers(process, [{"outcome": "ok"}, {"outcome": "ok"}])
+    process._request = answers  # type: ignore[method-assign]
+
+    await process._close_earlier_sessions()
+
+    # Only the ended session with a matching leftover placement and the still-open session are closed.
+    assert [body["session"] for _, body in answers.asked] == ["s-ended-stale-placement", "s-still-open"]
+    # Already-cached ended sessions are not re-fetched from UA1_CERTS; still-open sessions are refreshed.
+    assert taken_session_keys == ["s-still-open"]

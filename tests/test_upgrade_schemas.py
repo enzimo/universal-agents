@@ -32,7 +32,7 @@ POSTGRES_FIXTURE = previous_minor_postgres_fixture()
 
 
 def test_the_previous_minor_versions_tables_load_into_an_empty_database():
-    # What it checks is 0.9's; it changes when UPGRADE_FROM moves to 0.10.
+    # What it checks is 0.10's; it changes when UPGRADE_FROM moves to 0.11.
     statements = read_schema_statements(FIXTURE)
     from storage.memory_graph_repository import sqlite3 as driver
 
@@ -45,13 +45,18 @@ def test_the_previous_minor_versions_tables_load_into_an_empty_database():
     conn.execute("COMMIT")
 
     names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert {"scheduled_messages", "change_ledger", "knowledge_pages", "pinned_memory_facts_active"} <= names
-    # 0.9 ledger entries had no changed_fields; 0.10 adds it when the ledger opens.
-    assert "changed_fields" not in {row[1] for row in conn.execute("PRAGMA table_info(change_ledger)")}
+    assert {
+        "scheduled_messages",
+        "change_ledger",
+        "knowledge_pages",
+        "pinned_memory_facts_active",
+        "team_services_steering_sessions",
+    } <= names
+    # 0.10 ledger entries carry changed_fields.
+    assert "changed_fields" in {row[1] for row in conn.execute("PRAGMA table_info(change_ledger)")}
     assert "memory_graph_vectors" in names
     # Created only by tests that need the Cedar authorizer built.
     assert "tool_setup_runs" in names
-    # Every 0.9 release added these when its stores opened, so every 0.9 database has them.
     assert "embedding_profile_id" in {row[1] for row in conn.execute("PRAGMA table_info(memory_entities)")}
     assert "memory_review_status" in {row[1] for row in conn.execute("PRAGMA table_info(conversation_task_links)")}
     conn.close()
@@ -327,13 +332,13 @@ def test_spawn_only_store_uses_previous_tables_and_is_captured(tmp_path):
 
 
 def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complete():
-    """Phase 0.5 / C10 / C36: 0.9-postgres.sql captures all 0.9 PostgreSQL tables, indexes, and triggers
+    """Verify 0.10-postgres.sql captures all 0.10 PostgreSQL tables, indexes, and triggers
     in valid PostgreSQL replay order."""
     from scripts.capture_postgres_schema import _parse_table_columns, _split_top_level
 
     assert POSTGRES_FIXTURE.is_file(), f"Missing PostgreSQL upgrade fixture: {POSTGRES_FIXTURE}"
     text = POSTGRES_FIXTURE.read_text(encoding="utf-8")
-    assert "v0.9.4" in text and "v0.9.15" in text
+    assert "v0.10.0" in text
     assert "upgrade-postgres" in text
     assert "scripts/capture_postgres_schema.py" in text
     statements = read_schema_statements(POSTGRES_FIXTURE)
@@ -380,7 +385,7 @@ def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complet
                         f"Index {idx} references missing column {tbl}.{col_token}"
                     )
             if where_clause:
-                sql_keywords = {"and", "or", "not", "is", "null", "true", "false"}
+                sql_keywords = {"and", "or", "not", "is", "null", "true", "false", "in"}
                 stripped_literals = re.sub(r"'[^']*'", "", where_clause)
                 for ident in re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", stripped_literals):
                     if ident.lower() not in sql_keywords:
@@ -401,8 +406,8 @@ def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complet
         "memory_entities",
         "conversation_task_links",
     } <= set(table_defs)
-    # 0.9 change_ledger did not have changed_fields; 0.10 adds it via ensure_ledger_tables.
-    assert "changed_fields" not in table_defs["change_ledger"]
+    # 0.10 change_ledger already carries changed_fields.
+    assert "changed_fields" in table_defs["change_ledger"]
     # Every 0.9 release added these columns when its stores opened.
     assert any(
         "embedding_profile_id" in stmt
@@ -432,9 +437,9 @@ def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complet
 
 
 def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driver(tmp_path: Path):
-    """C34 + C39: verify in the hermetic suite that every PostgreSQL initializer imports and opens
-    cleanly, that upgrading the replayed 0.9 fixture produces the exact fresh 0.10 column set for
-    every shared table, and that no storage/*.py module containing CREATE TABLE is silently skipped."""
+    """Verify in the hermetic suite that every PostgreSQL initializer imports and opens cleanly,
+    that upgrading the replayed 0.10 fixture produces the exact fresh 0.11 column set for every
+    shared table, and that no storage/*.py module containing CREATE TABLE is silently skipped."""
     import psycopg
     from psycopg.conninfo import make_conninfo
     from scripts.capture_postgres_schema import open_all_postgres_stores, recording_psycopg_driver
@@ -483,7 +488,7 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
     assert errors_upg == []
     missing_tables = sorted(set(fresh_state.tables_cols) - set(upgraded_state.tables_cols))
     assert missing_tables == [], (
-        f"Upgraded 0.9->0.10 PostgreSQL schema is missing fresh 0.10 tables: {missing_tables}"
+        f"Upgraded 0.10->0.11 PostgreSQL schema is missing fresh 0.11 tables: {missing_tables}"
     )
     missing_fresh_cols = {
         table: sorted(fresh_state.tables_cols[table] - upgraded_state.tables_cols[table])
@@ -491,17 +496,17 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
         if not (fresh_state.tables_cols[table] <= upgraded_state.tables_cols[table])
     }
     assert missing_fresh_cols == {}, (
-        f"Upgraded 0.9->0.10 PostgreSQL schema is missing fresh 0.10 columns: {missing_fresh_cols}"
+        f"Upgraded 0.10->0.11 PostgreSQL schema is missing fresh 0.11 columns: {missing_fresh_cols}"
     )
     shared_tables = sorted(fixture_tables & set(fresh_state.tables_cols))
-    assert len(shared_tables) >= 125
+    assert len(shared_tables) >= 150
     mismatches: dict[str, tuple[set[str], set[str]]] = {}
     for table in shared_tables:
         missing = fresh_state.tables_cols[table] - upgraded_state.tables_cols[table]
         extra = upgraded_state.tables_cols[table] - fresh_state.tables_cols[table]
         if missing or extra:
             mismatches[table] = (missing, extra)
-    assert mismatches == {}, f"Upgraded 0.9->0.10 PostgreSQL columns differ from fresh 0.10: {mismatches}"
+    assert mismatches == {}, f"Upgraded 0.10->0.11 PostgreSQL columns differ from fresh 0.11: {mismatches}"
 
     # 3. C39: Every storage/*.py module containing CREATE TABLE must be opened directly or explicitly
     # accounted for as a helper whose tables another opened store creates (so new stores aren't silently skipped).
@@ -533,8 +538,8 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
 @pytest.mark.live
 @pytest.mark.postgres
 def test_live_postgres_upgrade_from_previous_minor_fixture(tmp_path: Path):
-    """Phase 0.5 / C10 / C34 / C39: replay 0.9-postgres.sql into an isolated schema on live PostgreSQL,
-    open every 0.10 store initializer, and compare every shared table's columns against a fresh 0.10 schema."""
+    """Replay 0.10-postgres.sql into an isolated schema on live PostgreSQL, open every 0.11
+    store initializer, and compare every shared table's columns against a fresh 0.11 schema."""
     dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN") or os.environ.get("POSTGRES_DSN")
     if not dsn:
         pytest.skip("LIVE_TEST_POSTGRES_DSN or POSTGRES_DSN is required for live PostgreSQL upgrade tests")
@@ -544,8 +549,8 @@ def test_live_postgres_upgrade_from_previous_minor_fixture(tmp_path: Path):
     from scripts.capture_postgres_schema import open_all_postgres_stores
 
     token = secrets.token_hex(6)
-    upgraded_schema = f"ua_upg09_{token}"
-    fresh_schema = f"ua_fresh10_{token}"
+    upgraded_schema = f"ua_upg10_{token}"
+    fresh_schema = f"ua_fresh11_{token}"
     upgraded_dsn = make_conninfo(dsn, options=f"-csearch_path={upgraded_schema}")
     fresh_dsn = make_conninfo(dsn, options=f"-csearch_path={fresh_schema}")
     statements = read_schema_statements(POSTGRES_FIXTURE)

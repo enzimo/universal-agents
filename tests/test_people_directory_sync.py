@@ -26,6 +26,7 @@ from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
 from storage.access_repository import AccessRepository
 from tests.people_directory_support import people_directory
+from tests.shared_test_doubles import InMemorySecretsStore as _Secrets
 
 TEAM = "team_1"
 
@@ -38,18 +39,6 @@ class _Clock:
         return self.now
 
 
-class _Secrets:
-    def hash_secret(self, raw_secret: str) -> str:
-        return f"hashed:{raw_secret}"
-
-    def new_web_user_token(self) -> str:
-        return "uauser_x"
-
-    def new_web_user_invite(self) -> str:
-        return "uainvite_x"
-
-    def new_link_code(self) -> str:
-        return "LINKCODE1"
 
 
 def _identity(store: GatewayStateStore, directory: object, clock: _Clock) -> GatewayIdentityService:

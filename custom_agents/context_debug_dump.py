@@ -597,7 +597,7 @@ class ContextDebugDumpWriter:
         if hasattr(value, "model_dump"):
             try:
                 return self._jsonable_tool_specs(value.model_dump(mode="json"))
-            except Exception:
+            except (TypeError, ValueError, AttributeError):
                 pass
         return self._redact_string(repr(value))
 
@@ -618,7 +618,7 @@ class ContextDebugDumpWriter:
             if isinstance(stop, (list, tuple)) and len(stop) == 4:
                 stop_reason, _message, usage, metrics = stop
                 return stop_reason, usage, metrics
-        except Exception:
+        except (KeyError, TypeError, AttributeError, ValueError):
             pass
         return None, None, None
 
@@ -873,7 +873,7 @@ class ContextDebugDumpWriter:
         if hasattr(value, "model_dump"):
             try:
                 return self._redact(value.model_dump(mode="json"))
-            except Exception:
+            except (TypeError, ValueError, AttributeError):
                 pass
         if isinstance(value, dict):
             return self._redact({str(key): self._jsonable(child) for key, child in value.items()})
@@ -894,7 +894,7 @@ class ContextDebugDumpWriter:
         if hasattr(value, "__dict__"):
             try:
                 return self._redact({str(key): self._jsonable(child) for key, child in vars(value).items()})
-            except Exception:
+            except (TypeError, ValueError, AttributeError):
                 pass
         return self._redact(repr(value))
 

@@ -2226,3 +2226,44 @@ async def test_reconcile_loop_logs_single_timeout_as_concise_warning_and_escalat
     run_errs = [r for r in caplog.records if r.levelno == logging.ERROR and "partition_reconcile_failed" in r.getMessage()]
     assert len(run_warns) == 1 and "consecutive_failures=1" in run_warns[0].getMessage() and run_warns[0].exc_info is None
     assert len(run_errs) == 1 and "consecutive_failures=2" in run_errs[0].getMessage() and run_errs[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_load_host_certificates_skips_already_held_epochs_and_loads_new_ones(tmp_path: Path) -> None:
+    cluster = _ClusterFixture(tmp_path, partitions=2)
+    for _ in range(4):
+        cluster.issue_host("worker-1")
+    _sessions, partitions = cluster.make_services(credentials_enforced=False)
+    fresh_trust = PersistentTrustStore.open(
+        BootstrapBundle(INSTALLATION, ((cluster.auth_key_id, cluster.auth_pub),), partitions=2),
+        tmp_path / "fresh_trust",
+        cluster.now,
+    )
+    partitions.trust = fresh_trust
+    cluster.records._trust = fresh_trust
+
+    taken_keys: list[str] = []
+    real_take = partitions.records.take_trust_record
+
+    async def recording_take(record: str, key: str, *, now: datetime) -> bool:
+        if record == "certificate":
+            taken_keys.append(key)
+        return await real_take(record, key, now=now)
+
+    partitions.records.take_trust_record = recording_take  # type: ignore[method-assign]
+
+    first = await partitions._load_host_certificates("worker-1", cluster.now)
+    assert [cert.membership_epoch for cert in first] == [1, 2, 3, 4]
+    assert len(taken_keys) == 4
+
+    # Repeating the load reuses already-held immutable certificates without re-reading them from KV.
+    taken_keys.clear()
+    second = await partitions._load_host_certificates("worker-1", cluster.now)
+    assert [cert.membership_epoch for cert in second] == [1, 2, 3, 4]
+    assert taken_keys == []
+
+    # Issuing a new epoch fetches only the new certificate while returning all epochs.
+    cluster.issue_host("worker-1")
+    third = await partitions._load_host_certificates("worker-1", cluster.now)
+    assert [cert.membership_epoch for cert in third] == [1, 2, 3, 4, 5]
+    assert len(taken_keys) == 1 and taken_keys[0].endswith(".5")

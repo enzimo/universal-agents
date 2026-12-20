@@ -768,18 +768,13 @@ def test_first_start_steps_import_credentials_then_move_adapter_host_files_once(
             )
         ]
 
-    move = ("upgrade step for adapter-host files", ["upgrade", "adapter-host-files", "--config", str(config_path)], gateway_env)
-    assert steps() == [move]
+    assert steps() == []
     handover = config.layout.team_import_credentials_path
     handover.parent.mkdir(parents=True)
     handover.write_text("{}")
     assert steps() == [
         ("first-start credential import", ["team", "finish-import", "--config", str(config_path)], broker_env),
-        move,
     ]
-    marker = config.layout.adapter_host_files_upgrade_path
-    marker.parent.mkdir(parents=True)
-    marker.write_text("{}")
     handover.unlink()
     assert steps() == []
 

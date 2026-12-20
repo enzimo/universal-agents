@@ -8,9 +8,6 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from strands.sandbox.not_a_sandbox_local_environment import (
-    NotASandboxLocalEnvironment,
-)
 
 from custom_agents import agent_requests
 from custom_agents.agent_runtime_state import (
@@ -33,20 +30,13 @@ from access_catalog.skill_manifest import build_skill_tree_manifest
 from custom_messages.skill_catalog import ManagedSkillCatalogChangedV1
 from custom_messages.wire.frame import body_model
 from runtime_settings.instance_config import GatewayInstanceConfig
+from tests.shared_test_doubles import LocalSkillAgent as _LocalSkillAgent
 
 TEAM_ID = "team_skill_catalog"
 INSTALL_CHANGE_ID = "skill_install_0123456789ab"
 TREE_DIGEST = "a" * 64
 
 
-class _LocalSkillAgent:
-    def __init__(self) -> None:
-        self.sandbox = NotASandboxLocalEnvironment()
-        values: dict[str, object] = {}
-        self.state = SimpleNamespace(
-            get=values.get,
-            set=lambda key, value: values.__setitem__(key, value),
-        )
 
 
 def _instance(tmp_path: Path) -> tuple[GatewayInstanceConfig, Path]:

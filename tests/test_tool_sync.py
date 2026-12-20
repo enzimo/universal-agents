@@ -37,10 +37,11 @@ from ua_kernel.provider_contract import tool_name
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from tests.task_work_support import bind_task, install_test_tool_sync, set_agent_ref
 from tests.broker_access_support import signed_task_token
-from tests.test_access_request_tools import BINARY, OWNER, TEAM, make_agent, owner_service
+from tests.test_access_request_tools import OWNER, TEAM, make_agent, owner_service
 from tests.test_access_request_tools import storage as access_storage
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 MEMBER = PersonPrincipal("member-2", TEAM, ("member",))
 LEAD_TYPE = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect")

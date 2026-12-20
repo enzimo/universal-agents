@@ -319,7 +319,6 @@ def test_a_long_team_id_moves_through_the_command_line_under_a_new_id(
     from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
     from custom_agents.schedule_store import ScheduleStore
     from custom_messages.contracts.access_v2 import AccountSharing
-    from instance_upgrades.protocol1_ids import check_ids_before_upgrade, load_saved_for_check
     from mcp_control.registry import MCPConnectionStore, reconcile_instance_mcp_connections, resolve_mcp_connection_paths
     from ua_kernel.instance_layout import InstanceLayout
     from storage.access_repository import AccessRepository
@@ -426,10 +425,8 @@ def test_a_long_team_id_moves_through_the_command_line_under_a_new_id(
     procedures = InstalledPermissionService(paths=resolve_installed_permission_paths(target), registry=registry)
     assert len(procedures.list_installed(team_id=NEW)) == 1
 
-    # The first start: the launcher's id check passes, the manager's maintenance schedule is the imported one,
+    # The first start: the manager's maintenance schedule is the imported one,
     # and the startup reconciliation keeps the MCP records as imported.
-    checked = load_saved_for_check(target / "instance_config.yaml")
-    assert check_ids_before_upgrade(checked, lambda: checked.manager_storage_settings) is None
     assert store.add_if_absent(_maintenance_schedule(NEW)) is False
     before = {record.connection_id: record.record_digest for record in connections.list_records()}
     reconcile_instance_mcp_connections(config)
@@ -499,7 +496,6 @@ def test_a_postgres_team_moves_under_a_new_id_and_no_table_names_the_old_one(
     import team_transfer.review_web as review_web
     import tests.test_team_transfer_schedules as schedule_tests
     from runtime_settings.instance_config import GatewayInstanceConfig
-    from instance_upgrades.protocol1_ids import check_ids_before_upgrade, load_saved_for_check
     from storage.access_repository import AccessRepository
     from storage.gateway_state_repository import create_gateway_state_repository
     from storage.pinned_memory_repository import COREMEM_BANK, create_pinned_memory_repository
@@ -560,8 +556,6 @@ def test_a_postgres_team_moves_under_a_new_id_and_no_table_names_the_old_one(
         facts = create_pinned_memory_repository(config.manager_storage_settings).list_unexpired_facts()
         assert sorted((f.team_id, f.fact_text) for f in facts if f.bank == COREMEM_BANK) == [
             (NEW, "Reports go out on Mondays."), (NEW, "The team ships on Fridays.")]
-        checked = load_saved_for_check(target / "instance_config.yaml")
-        assert check_ids_before_upgrade(checked, lambda: checked.manager_storage_settings) is None
 
         # No table, stored value or file of the new instance names the old id or an id derived from it,
         # while the same search finds the new id there.

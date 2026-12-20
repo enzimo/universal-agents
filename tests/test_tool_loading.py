@@ -17,7 +17,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 from strands.tools.registry import ToolRegistry
 from strands.types.tools import ToolContext
 
@@ -41,8 +40,9 @@ from tests.task_work_support import bind_task, install_test_tool_sync, main_part
 from storage.access_repository import AccessRepository
 from tests.test_access_request_tools import BINARY, make_agent
 from tests.test_access_request_tools import storage as access_storage
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 storage = access_storage  # a manager database and verify keys
 OBJECTIVES = "fn:objectives"

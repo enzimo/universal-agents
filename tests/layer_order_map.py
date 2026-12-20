@@ -399,7 +399,6 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.schedule_changes": "DP4",
     "custom_agents.schedule_conversation_context": "DP4",
     "custom_agents.schedule_definition_identity": "DP4",
-    "custom_agents.schedule_execution_digest_upgrade": "DP4",
     "custom_agents.schedule_fields": "DP4",
     "custom_agents.schedule_install_client": "DP4",
     "custom_agents.schedule_installation": "DP4",
