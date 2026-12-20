@@ -3119,7 +3119,7 @@ a {
   overflow-x: auto;
   overflow-y: hidden;
   margin: 0.45em 0;
-  padding: 2px 0;
+  padding: 4px 2px;
 }
 
 .kb-ask-msg-html span[data-math-mode="inline"] {
@@ -3128,6 +3128,8 @@ a {
   overflow-x: auto;
   overflow-y: hidden;
   vertical-align: bottom;
+  padding: 0.35em 0.25em 0.55em;
+  margin: -0.35em -0.25em -0.55em;
 }
 
 .kb-ask-msg-html [data-vl-component],

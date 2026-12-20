@@ -417,6 +417,7 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
   );
   assert.equal(blockMathDecls["overflow-x"], "auto");
   assert.equal(blockMathDecls["max-width"], "100%");
+  assert.equal(blockMathDecls.padding, "4px 2px", "C10: Block math leaves overhang cushion");
 
   const inlineMathDecls = extractDeclarations(
     findBlock(
@@ -427,6 +428,16 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
   );
   assert.equal(inlineMathDecls["overflow-x"], "auto");
   assert.equal(inlineMathDecls["max-width"], "100%");
+  assert.equal(
+    inlineMathDecls.padding,
+    "0.35em 0.25em 0.55em",
+    "C10: Inline math pads KaTeX italic/sup/sub/sqrt/frac overhang so ordinary formulas do not scroll or clip",
+  );
+  assert.equal(
+    inlineMathDecls.margin,
+    "-0.35em -0.25em -0.55em",
+    "C10: Inline math offsets its overhang padding so line spacing stays unchanged",
+  );
 
   const chipsDecls = extractDeclarations(
     findBlock(blocks, b => b.selector === ".kb-ask-chips", ".kb-ask-chips").body,

@@ -1106,6 +1106,7 @@ def _build_ask_reply_text(
             "python3 scripts/verify_release_bundle.py --workspace /srv/universal-agents/production/knowledge --check-manifest --check-contrast --verbose-output --timeout-seconds 300\n"
             "```\n\n"
             "$$\\text{TotalLatency}_{p99} = \\sum_{i=0}^{24} (\\text{queue}_i + \\text{parse}_i + \\text{render}_i + \\text{verify}_i + \\text{publish}_i)$$\n\n"
+            "Ordinary inline math: $x^{2^n}_{i_j}$, $\\sqrt{\\frac{a}{b}}$, $\\sum_{i=0}^{24} x_i$, $\\frac{1}{99.99}$, and $\\left(\\frac{\\frac{a}{b}}{c}\\right)$ stay inline without scrollbars.\n\n"
             "Inline formula check: $\\text{slo\\_budget\\_alpha\\_beta\\_gamma\\_delta\\_epsilon\\_zeta\\_eta\\_theta\\_iota\\_kappa\\_lambda\\_mu} = \\frac{1}{99.99}$ in prose.\n\n"
             "| Setting key | Default behavior | Scope | Documentation link |\n"
             "| --- | --- | --- | --- |\n"

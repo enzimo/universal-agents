@@ -1521,6 +1521,7 @@ async function main() {
       `C02: Composer height must reset after send (single=${singleLineHeight}, after=${resetHeightAfterSend.clientHeight})`,
     );
 
+    await page.evaluate(() => document.fonts.ready);
     const overflowAudit = await page.evaluate(() => {
       const log = document.querySelector('[data-testid="ask-log"]');
       const quick = document.querySelector('[data-testid="ask-quick-actions"]');
@@ -1543,8 +1544,19 @@ async function main() {
       const codeCellFontSize = codeCell ? parseFloat(getComputedStyle(codeCell).fontSize || "12") : 12;
       const blockMath = lastReply.querySelector('div[data-math-mode="block"]');
       if (blockMath) blockMath.scrollLeft = 40;
-      const inlineMath = lastReply.querySelector('span[data-math-mode="inline"]');
+      const inlineMaths = Array.from(lastReply.querySelectorAll('span[data-math-mode="inline"]'));
+      const inlineMath = inlineMaths.find(el => (el.textContent || "").includes("slo_budget_alpha")) || null;
       if (inlineMath) inlineMath.scrollLeft = 40;
+      const ordinaryInlineMaths = inlineMaths
+        .filter(el => el !== inlineMath)
+        .map(el => ({
+          text: (el.textContent || "").slice(0, 40),
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          right: el.getBoundingClientRect().right,
+        }));
       const vlComp = lastReply.querySelector('[data-vl-component="comparison"]');
 
       return {
@@ -1571,14 +1583,19 @@ async function main() {
         blockMathOverflowX: blockMath ? getComputedStyle(blockMath).overflowX : "",
         blockMathScrollWidth: blockMath ? blockMath.scrollWidth : 0,
         blockMathClientWidth: blockMath ? blockMath.clientWidth : 0,
+        blockMathScrollHeight: blockMath ? blockMath.scrollHeight : 0,
+        blockMathClientHeight: blockMath ? blockMath.clientHeight : 0,
         blockMathScrollLeft: blockMath ? blockMath.scrollLeft : 0,
         blockMathRight: blockMath ? blockMath.getBoundingClientRect().right : 0,
         hasInlineMath: Boolean(inlineMath),
         inlineMathOverflowX: inlineMath ? getComputedStyle(inlineMath).overflowX : "",
         inlineMathScrollWidth: inlineMath ? inlineMath.scrollWidth : 0,
         inlineMathClientWidth: inlineMath ? inlineMath.clientWidth : 0,
+        inlineMathScrollHeight: inlineMath ? inlineMath.scrollHeight : 0,
+        inlineMathClientHeight: inlineMath ? inlineMath.clientHeight : 0,
         inlineMathScrollLeft: inlineMath ? inlineMath.scrollLeft : 0,
         inlineMathRight: inlineMath ? inlineMath.getBoundingClientRect().right : 0,
+        ordinaryInlineMaths,
         hasVlComp: Boolean(vlComp),
         vlCompRight: vlComp ? vlComp.getBoundingClientRect().right : 0,
         quickTop: quickRect.top,
@@ -1622,17 +1639,32 @@ async function main() {
     assert.ok(
       overflowAudit.blockMathScrollWidth > overflowAudit.blockMathClientWidth &&
         overflowAudit.blockMathScrollLeft > 0 &&
+        overflowAudit.blockMathScrollHeight <= overflowAudit.blockMathClientHeight &&
         overflowAudit.blockMathRight <= overflowAudit.logRight + 1,
-      `F1: Wide block math must scroll inside its own box (scrollWidth=${overflowAudit.blockMathScrollWidth}, clientWidth=${overflowAudit.blockMathClientWidth}, scrollLeft=${overflowAudit.blockMathScrollLeft})`,
+      `F1: Wide block math must scroll horizontally inside its own box without vertical clipping (scrollWidth=${overflowAudit.blockMathScrollWidth}, clientWidth=${overflowAudit.blockMathClientWidth}, scrollHeight=${overflowAudit.blockMathScrollHeight}, clientHeight=${overflowAudit.blockMathClientHeight}, scrollLeft=${overflowAudit.blockMathScrollLeft})`,
     );
     assert.equal(overflowAudit.hasInlineMath, true, "F1: Expected wide inline KaTeX formula in Ask reply");
     assert.equal(overflowAudit.inlineMathOverflowX, "auto", "F1: Inline math must have overflow-x: auto");
     assert.ok(
       overflowAudit.inlineMathScrollWidth > overflowAudit.inlineMathClientWidth &&
         overflowAudit.inlineMathScrollLeft > 0 &&
+        overflowAudit.inlineMathScrollHeight <= overflowAudit.inlineMathClientHeight &&
         overflowAudit.inlineMathRight <= overflowAudit.logRight + 1,
-      `F1: Wide inline math must scroll inside its own box (scrollWidth=${overflowAudit.inlineMathScrollWidth}, clientWidth=${overflowAudit.inlineMathClientWidth}, scrollLeft=${overflowAudit.inlineMathScrollLeft})`,
+      `F1: Wide inline math must scroll horizontally inside its own box without vertical clipping (scrollWidth=${overflowAudit.inlineMathScrollWidth}, clientWidth=${overflowAudit.inlineMathClientWidth}, scrollHeight=${overflowAudit.inlineMathScrollHeight}, clientHeight=${overflowAudit.inlineMathClientHeight}, scrollLeft=${overflowAudit.inlineMathScrollLeft})`,
     );
+    assert.equal(
+      overflowAudit.ordinaryInlineMaths.length,
+      5,
+      `C10: Expected 5 ordinary inline KaTeX formulas in Ask reply, got ${overflowAudit.ordinaryInlineMaths.length}`,
+    );
+    for (const item of overflowAudit.ordinaryInlineMaths) {
+      assert.ok(
+        item.scrollWidth <= item.clientWidth &&
+          item.scrollHeight <= item.clientHeight &&
+          item.right <= overflowAudit.logRight + 1,
+        `C10: Ordinary inline KaTeX formula must not scroll or clip (${item.text}: scrollWidth=${item.scrollWidth}, clientWidth=${item.clientWidth}, scrollHeight=${item.scrollHeight}, clientHeight=${item.clientHeight})`,
+      );
+    }
     assert.equal(overflowAudit.hasVlComp, true, "C01: Expected ua-comparison visual-language component to render in Ask reply");
     assert.ok(
       overflowAudit.vlCompRight <= overflowAudit.logRight + 1,
