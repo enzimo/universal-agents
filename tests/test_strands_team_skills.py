@@ -3,7 +3,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 from strands import AgentSkills, Skill
-from strands.sandbox.not_a_sandbox_local_environment import NotASandboxLocalEnvironment
 from strands.types.tools import ToolContext
 
 from custom_agents.agent_runtime_state import (
@@ -29,16 +28,9 @@ from custom_agents.strands_team import (
     build_agent_skill_directories,
     build_standard_skill_directories,
 )
+from tests.shared_test_doubles import LocalSkillAgent as _LocalSkillAgent
 
 
-class _LocalSkillAgent:
-    def __init__(self) -> None:
-        self.sandbox = NotASandboxLocalEnvironment()
-        values: dict[str, object] = {}
-        self.state = SimpleNamespace(
-            get=values.get,
-            set=lambda key, value: values.__setitem__(key, value),
-        )
 
 
 def test_standard_skill_directories_include_secure_credential_workflows_when_enabled() -> (

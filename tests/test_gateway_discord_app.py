@@ -38,6 +38,9 @@ from assistant_gateway.runtime_ports import (
 from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.voice import SpeechResponse, TranscriptionResponse
 from tests.staged_attachment_helpers import staged_attachment
+from tests.shared_test_doubles import RecordingBridge as _FakeBridge
+from functools import partial
+from tests.shared_test_doubles import RegisteredUserGateway as _RegisteredUserGatewayBase
 
 
 class DiscordInteractiveApp(_DiscordInteractiveApp):
@@ -178,30 +181,10 @@ class _FakeGateway:
         )
 
 
-class _FakeBridge:
-    def __init__(self, outbound_messages=None) -> None:
-        self.outbound_messages = list(outbound_messages or [])
-        self.inbound_messages = []
-
-    async def handle_inbound(self, inbound):
-        self.inbound_messages.append(inbound)
-        return list(self.outbound_messages)
 
 
-class _RegisteredUserGateway:
-    def __init__(self, registered_user_ids: set[str]) -> None:
-        self.registered_user_ids = registered_user_ids
 
-    def resolve_canonical_user(
-        self, *, channel_name: str, external_user_id: str, chat_scope: str
-    ):
-        if (
-            channel_name == "discord"
-            and chat_scope == ""
-            and external_user_id in self.registered_user_ids
-        ):
-            return "user_registered"
-        return None
+_RegisteredUserGateway = partial(_RegisteredUserGatewayBase, "discord")
 
 
 _UNSET = object()

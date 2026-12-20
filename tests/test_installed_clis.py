@@ -487,18 +487,6 @@ def test_a_program_changed_after_approval_is_refused_and_logged(installed, caplo
 
 
 def _no_sharing_choices():
-    """A team that has made no sharing choices: every service has its starting sharing."""
+    from tests.shared_test_doubles import no_sharing_choices
 
-    from access_control.account_sharing import TeamAccountSharing
-
-    class _NoChoices:
-        def account_sharing(self, team_id, subject):
-            return None
-
-        def team_account_sharing(self, team_id):
-            return []
-
-        def set_account_sharing(self, record):
-            raise AssertionError("compiling a proposal records no choice")
-
-    return TeamAccountSharing(_NoChoices(), TEAM)
+    return no_sharing_choices(TEAM)

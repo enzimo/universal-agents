@@ -136,18 +136,9 @@ from tests.broker_access_support import (
 from tests.cedar_test_support import find_cedar_binary
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM
 from tests.test_protocol1_trust_kernel import example_identity
+from tests.shared_test_doubles import MutableClock as _MutableClock
 
 
-class _MutableClock:
-    def __init__(self, start: Optional[datetime] = None) -> None:
-        self.now = start or datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
-
-    def __call__(self) -> datetime:
-        return self.now
-
-    def advance(self, seconds: float) -> datetime:
-        self.now = self.now + timedelta(seconds=seconds)
-        return self.now
 
 
 class _SpyBridge:
