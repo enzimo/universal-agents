@@ -21,9 +21,6 @@ import pytest
 
 from custom_agents.schedule_changes import prepare_schedule_change
 from storage.schedule_change_types import ScheduleChangeRequestV1, ScheduleUpdateV1
-from custom_agents.schedule_execution_digest_upgrade import (
-    _old_execution_digest,
-)
 from access_control.schedule_execution_identity import execution_digest
 from runtime_settings.schedule_repair_guidance import (
     LAUNCH_LIVENESS_UNKNOWN,
@@ -197,14 +194,3 @@ def test_memory_review_schedule_given_to_another_person_waits_for_review(lead):
     assert _refresh_with(lead, owner_id="someone-else", canonical_user_id="someone-else")
     assert not schedule_ready_for_admission(lead, lead.stores.schedule_store.get_scheduled_message("job"))
     assert binding(lead).blocked_reason == SCHEDULE_EXECUTION_CHANGED
-
-
-def _save_with_old_fingerprint(lead, *, policy):
-    """A binding saved before 2026-10-04, when run notes counted."""
-    saved = binding(lead)
-    schedule = lead.stores.schedule_store.get_scheduled_message("job")
-    old = _old_execution_digest(schedule, saved.definition_digest, policy)
-    assert bindings(lead).rebind_execution(
-        "job", lead.team_id, expected_digest=saved.execution_digest, new_digest=old, owner_id="owner"
-    )
-    return old
