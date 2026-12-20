@@ -511,6 +511,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.worker_pool_limits": "DP3",
     "custom_agents.worker_pool_reviews": "DP3",
     "custom_agents.worker_pool_settings": "DP9c",
+    "custom_agents.worker_response_offloader": "DP3",
     "custom_agents.worker_result_reports": "DP3",
     "custom_agents.worker_steering_hold": "DP3",
     "custom_agents.working_requests": "DP3",

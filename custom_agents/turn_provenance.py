@@ -390,6 +390,11 @@ def _peek_unpersisted_taint(root_task_ids: Sequence[str]) -> set[str]:
     return found
 
 
+def peek_unpersisted_taint(root_task_ids: Sequence[str]) -> set[str]:
+    """Return any in-process unpersisted taint sources latched for ``root_task_ids``."""
+    return _peek_unpersisted_taint(root_task_ids)
+
+
 def _clear_unpersisted_taint(root_task_id: str) -> None:
     clean_id = str(root_task_id or "").strip()
     if not clean_id:
@@ -1334,6 +1339,7 @@ __all__ = [
     "is_turn_tainted_or_post_taint",
     "neutralize_fence_tags",
     "normalize_origin_class",
+    "peek_unpersisted_taint",
     "resolve_provenance_root_task_ids",
     "resolve_turn_provenance",
     "strip_recall_loop_fences",
