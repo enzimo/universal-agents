@@ -139,6 +139,7 @@ from tests.broker_access_support import (
 )
 from custom_messages.wire.kinds import PROTOCOL
 from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
+from tests.shared_test_doubles import InMemorySecretsStore as _Secrets
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = CEDAR_BINARY
@@ -163,18 +164,6 @@ class _Clock:
         return self.now
 
 
-class _Secrets:
-    def hash_secret(self, raw_secret: str) -> str:
-        return f"hashed:{raw_secret}"
-
-    def new_web_user_token(self) -> str:
-        return "uauser_x"
-
-    def new_web_user_invite(self) -> str:
-        return "uainvite_x"
-
-    def new_link_code(self) -> str:
-        return "LINKCODE1"
 
 
 class _Comms:

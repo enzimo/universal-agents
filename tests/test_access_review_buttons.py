@@ -13,8 +13,7 @@ buttons; and a hosted adapter sends the press to the gateway as the
 
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -40,10 +39,6 @@ from assistant_gateway.application.request_context import (
     GatewayRequestContextService,
     GatewayRequestContextSettings,
 )
-from ua_kernel.gateway_domain.protocol1_ports import (
-    AccessDecisionPersonRefMissing,
-    GatewayAccessResolvedDispatch,
-)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
@@ -59,6 +54,7 @@ from tests.test_gateway_discord_app import _config as discord_config
 from tests.test_gateway_telegram_app import TelegramInteractiveApp, _FakeApp
 from tests.test_gateway_telegram_app import _config as telegram_config
 from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
+from tests.shared_test_doubles import RecordingProtocol1Work as FakeProtocol1Work
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = CEDAR_BINARY
@@ -115,18 +111,6 @@ class ChannelApplication:
         return SimpleNamespace(session_key="s-hosted", conversation_id="conv-hosted")
 
 
-@dataclass
-class FakeProtocol1Work:
-    dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
-
-    async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
-        if dispatch.person_ref is None and dispatch.person_ref_resolver is not None:
-            resolved = await asyncio.to_thread(dispatch.person_ref_resolver)
-            if not resolved:
-                raise AccessDecisionPersonRefMissing("deciding person has no recorded person_ref")
-            dispatch = replace(dispatch, person_ref=resolved)
-        self.dispatches.append(dispatch)
-        return SimpleNamespace(published=True, status="published", reason=None)
 
 
 OWNER_REF = "p-Owner00000000000000001"

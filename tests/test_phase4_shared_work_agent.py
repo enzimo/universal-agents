@@ -313,8 +313,8 @@ def _make_wait_ended_delivery(
         kind="wait.ended",
         message_id=msg_id,
         idempotency_key=f"wait.ended:{wait_id}",
-        issued_at="2026-12-07T19:00:00.000Z",
-        expires_at="2026-12-14T19:00:00.000Z",
+        issued_at=format_timestamp(stored_at),
+        expires_at=format_timestamp(stored_at + timedelta(days=7)),
         issuer=SimpleNamespace(installation="inst_1", team=team_id, runtime="rt_ts", agent=None, session=None),
         audience=SimpleNamespace(installation="inst_1", team=team_id, target="agent", id=audience_agent_id),
     )

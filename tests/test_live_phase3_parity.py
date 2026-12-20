@@ -329,6 +329,7 @@ from ua_kernel.gateway_domain.request_state import (
     RUN_STATE_RUNNING,
 )
 from ua_kernel.instance_layout import InstanceLayout
+from tests.wire_tap_support import _iter_json_strings
 
 logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
@@ -415,18 +416,6 @@ def _has_forbidden_nested_key(value: Any, forbidden: frozenset[str]) -> bool:
     return False
 
 
-def _iter_json_strings(value: Any) -> list[str]:
-    found: list[str] = []
-    if isinstance(value, str):
-        found.append(value)
-    elif isinstance(value, dict):
-        for k, v in value.items():
-            found.append(str(k))
-            found.extend(_iter_json_strings(v))
-    elif isinstance(value, list):
-        for item in value:
-            found.extend(_iter_json_strings(item))
-    return found
 
 
 @dataclass

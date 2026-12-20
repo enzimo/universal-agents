@@ -20,6 +20,8 @@ from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
 from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.voice import SpeechResponse, TranscriptionResponse
 from tests.staged_attachment_helpers import change_staged_copy, staged_attachment
+from functools import partial
+from tests.shared_test_doubles import RegisteredUserGateway as _RegisteredUserGatewayBase
 
 
 class TelegramInteractiveApp(_TelegramInteractiveApp):
@@ -279,30 +281,10 @@ class _FakeGateway:
         return self.session_repository.get_session(session_key)
 
 
-class _FakeBridge:
-    def __init__(self, outbound_messages=None) -> None:
-        self.outbound_messages = list(outbound_messages or [])
-        self.inbound_messages = []
-
-    async def handle_inbound(self, inbound):
-        self.inbound_messages.append(inbound)
-        return list(self.outbound_messages)
 
 
-class _RegisteredUserGateway:
-    def __init__(self, registered_user_ids: set[str]) -> None:
-        self.registered_user_ids = registered_user_ids
 
-    def resolve_canonical_user(
-        self, *, channel_name: str, external_user_id: str, chat_scope: str
-    ):
-        if (
-            channel_name == "telegram"
-            and chat_scope == ""
-            and external_user_id in self.registered_user_ids
-        ):
-            return "user_registered"
-        return None
+_RegisteredUserGateway = partial(_RegisteredUserGatewayBase, "telegram")
 
 
 def _make_update(
