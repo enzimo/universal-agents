@@ -536,3 +536,12 @@ Security coverage runs the hermetic test profile. Tests marked `live` or
 before running live message and permission tests.
 
 All workflows select the local Linux runner, including audits, docs, and publishing. Install the reviewed job hooks before enabling its labels. Dependencies, build output, and job Docker resources are reclaimed after each job; failed cleanup blocks the next job. [Local CI](docs/LOCAL_CI.md) describes the shared Windows, macOS, and WSL 2 hosts and their setup. The runtime remains a Linux container on all three host platforms.
+
+## Template versioning and updates
+
+This repository tracks its template version in `.template-version.json` and
+records upstream template changes in `TEMPLATE_CHANGELOG.md`. Check for updates
+with `python3 scripts/template_version.py check` (cached every 48 hours; use
+`--force` to check immediately) and apply approved updates with
+`python3 scripts/template_version.py apply`. See `docs/template-versioning.md`
+for details.

@@ -127,6 +127,12 @@ For each change, define a verification plan that matches that strategy. Generate
 - Convert repeated mistakes or tricky repo-specific constraints into documentation, tests, or automation.
 - Prefer reusable system improvements over one-off reminders in task output.
 
+### Keep template files up to date
+- Run `python3 scripts/template_version.py check` at the start of a new task or session (the check is cached locally for 48 hours; pass `--force` to check upstream immediately).
+- If the status is `UP_TO_DATE`, `SKIPPED`, `SELF_REPO`, or `OFFLINE`, proceed with the user's task without interrupting them.
+- If the status is `UPDATE_AVAILABLE`, summarize the version change, changelog highlights, and affected files, and ask the user whether they want to pull in the updates now (`python3 scripts/template_version.py apply`), skip this version (`python3 scripts/template_version.py skip <version>`), or decide later.
+- Never overwrite project customizations or re-add files the project intentionally removed. Review any reported merge conflicts or manual-review files (especially Section 2 of `AGENTS.md`) with the user before committing. See `docs/template-versioning.md`.
+
 ### Plan carefully to utilize any fitting existing facilities / libraries
 - Do not reinvent a feature or process if it can be created with the help of existing functionality inside of the already-used libraries. E.g. For working with agents, always consult the strands sdk documentation first to see if it can be utilized when dealing with tools, turn taking, telemetry etc.
 
