@@ -11,8 +11,88 @@ export const ASK_QUICK_ACTIONS = Object.freeze([
   Object.freeze({ id: "summarize", label: "Summarize", prompt: "Summarize this section" }),
   Object.freeze({ id: "sources", label: "Find sources", prompt: "Find sources for this" }),
   Object.freeze({ id: "edit", label: "Suggest an edit", prompt: "Suggest an edit here" }),
-  Object.freeze({ id: "checklist", label: "Make a checklist", prompt: "Turn this into a checklist" }),
 ]);
+
+const APPLE_PLATFORM_RE = /Mac|iPhone|iPad|iPod/;
+
+const ASK_SEND_SHORTCUT_MAC = Object.freeze({
+  modifier: "metaKey",
+  badgeLabel: "⌘↵",
+  textLabel: "Cmd+Enter",
+  ariaKeyshortcuts: "Meta+Enter",
+});
+
+const ASK_SEND_SHORTCUT_OTHER = Object.freeze({
+  modifier: "ctrlKey",
+  badgeLabel: "Ctrl+↵",
+  textLabel: "Ctrl+Enter",
+  ariaKeyshortcuts: "Control+Enter",
+});
+
+export const SECTION_CHIP_TOOLTIP_FOLLOWING =
+  "The agent gets the section you're reading. Click to lock it to this section.";
+export const SECTION_CHIP_TOOLTIP_LOCKED =
+  "Locked to this section while you scroll. Click to follow your scrolling again.";
+export const SECTION_CHIP_TOOLTIP_SHARING_OFF = "View sharing is off";
+
+/**
+ * Resolves the platform-appropriate send shortcut for the Ask composer,
+ * matching Web Chat's `sendModifier` detection (`chat.js`).
+ */
+export function getAskSendShortcut(platform) {
+  const resolvedPlatform =
+    platform !== undefined
+      ? String(platform || "")
+      : typeof navigator !== "undefined" && navigator
+        ? String(navigator.platform || "")
+        : "";
+  return APPLE_PLATFORM_RE.test(resolvedPlatform)
+    ? ASK_SEND_SHORTCUT_MAC
+    : ASK_SEND_SHORTCUT_OTHER;
+}
+
+/**
+ * Returns true when a composer keydown event should send the Ask draft:
+ * Enter + platform send modifier (Cmd on Mac/iOS, Ctrl elsewhere), never
+ * during IME composition and never on key repeat, matching Web Chat.
+ * Plain Enter and Shift+Enter return false so the textarea inserts a newline.
+ */
+export function shouldSendAskOnKeyDown(event, platform) {
+  if (!event || typeof event !== "object") return false;
+  if (event.key !== "Enter") return false;
+  if (event.isComposing || event.nativeEvent?.isComposing) return false;
+  if (event.repeat || event.nativeEvent?.repeat) return false;
+  const { modifier } = getAskSendShortcut(platform);
+  return Boolean(event[modifier]);
+}
+
+/**
+ * Returns the label parts, lock-icon flag, and one-line tooltip for the
+ * Ask window's section chip.
+ */
+export function getSectionChipPresentation({
+  title = "",
+  pinned = false,
+  shareView = true,
+} = {}) {
+  const cleanTitle = String(title || "").trim();
+  const isLocked = Boolean(pinned);
+  const isSharing = Boolean(shareView);
+  const titleText = cleanTitle ? `Section: ${cleanTitle}` : "Section";
+  const statusLabel = isLocked ? "Locked" : "Follows scrolling";
+  const tooltip = !isSharing
+    ? SECTION_CHIP_TOOLTIP_SHARING_OFF
+    : isLocked
+      ? SECTION_CHIP_TOOLTIP_LOCKED
+      : SECTION_CHIP_TOOLTIP_FOLLOWING;
+  return {
+    titleText,
+    statusLabel,
+    fullLabel: `${titleText} · ${statusLabel}`,
+    showLockIcon: isLocked,
+    tooltip,
+  };
+}
 
 const PRE_ACCEPTANCE_REFUSAL_STATUSES = Object.freeze(new Set([400, 401, 403, 404, 409, 422]));
 
