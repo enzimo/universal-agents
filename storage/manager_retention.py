@@ -33,6 +33,10 @@ from custom_messages.enums import (
 )
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from ua_kernel.knowledge.vocabulary import ContributionStatus, NoteStatus
+from storage.artifact_repository import (
+    REF_KIND_CONTEXT_EPOCH,
+    release_artifact_references_for_targets_in_tx,
+)
 from storage.config import StorageSettings
 from storage.conversation_repository import (
     delete_conversation_turn_batch_in_tx,
@@ -380,6 +384,12 @@ def _prune_conversation_context_epochs_legacy(
         order_desc_sql="epoch_index DESC, COALESCE(created_at, '') DESC, context_epoch_id DESC",
         keep_newest=keep,
         timestamp_column="created_at",
+        on_deleted_ids_in_tx=lambda conn, dialect, pks: release_artifact_references_for_targets_in_tx(
+            conn,
+            dialect,
+            ref_kind=REF_KIND_CONTEXT_EPOCH,
+            ref_ids=[str(pk) for pk in pks if pk],
+        ),
     )
 
 
@@ -393,6 +403,7 @@ def _run_per_group_cap(
     order_desc_sql: str,
     keep_newest: int,
     timestamp_column: str,
+    on_deleted_ids_in_tx: Callable[[Any, Any, Sequence[Any]], Any] | None = None,
 ) -> RetentionRuleOutcome:
     dialect = storage_dialect(settings)
     p = dialect.bind
@@ -443,6 +454,8 @@ def _run_per_group_cap(
         excess_pks = [row[0] for row in rows]
         with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
             conn.begin_write()
+            if on_deleted_ids_in_tx is not None and excess_pks:
+                on_deleted_ids_in_tx(conn, dialect, excess_pks)
             deleted = _delete_by_single_key(conn, dialect, table, pk_column, excess_pks)
             conn.commit()
         total_deleted += deleted

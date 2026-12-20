@@ -70,6 +70,12 @@ from id_generation import new_id
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST
 from custom_messages.enums import ChangeRefusal
 
+from .artifact_repository import (
+    REF_KIND_MEMORY,
+    extract_artifact_paths_from_payload,
+    release_artifact_references_for_targets_in_tx,
+    sync_artifact_references_for_target_in_tx,
+)
 from .change_ledger import ChangeRefused, PlannedChange, check_change, ensure_ledger_tables, record_change, save_review
 from .config import StorageSettings
 from .operation_outcomes import (
@@ -1025,6 +1031,14 @@ class _RelationalPinnedMemoryRepository:
             reason="memory_deleted",
             threads_already_locked=threads_already_locked,
         )
+        fact_uuid = str(row.get("fact_uuid") or "").strip()
+        if fact_uuid:
+            release_artifact_references_for_targets_in_tx(
+                conn,
+                self._dialect,
+                ref_kind=REF_KIND_MEMORY,
+                ref_ids=[fact_uuid],
+            )
 
     def _invalidate_layer2_snapshots_for_row(
         self,
@@ -1571,6 +1585,7 @@ class _RelationalPinnedMemoryRepository:
                 canonical_user_id=canonical_user_id,
                 memory_id=memory_id,
             )
+            self._sync_memory_artifact_refs_in_tx(conn, dict(after_row))
             event_id = self._insert_event(
                 conn,
                 event_type="replace",
@@ -1921,6 +1936,32 @@ class _RelationalPinnedMemoryRepository:
             f"INSERT INTO pinned_memory_facts_active ({', '.join(keys)}) VALUES ({placeholders})",
             tuple(row.get(key) for key in keys),
         )
+        self._sync_memory_artifact_refs_in_tx(conn, row)
+
+    def _sync_memory_artifact_refs_in_tx(self, conn: Any, row: Mapping[str, Any]) -> None:
+        fact_uuid = str(row.get("fact_uuid") or "").strip()
+        if not fact_uuid:
+            return
+        raw_meta = row.get("metadata_json")
+        parsed_meta: Any = None
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed_meta = json.loads(raw_meta)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                parsed_meta = raw_meta
+        elif isinstance(raw_meta, Mapping):
+            parsed_meta = raw_meta
+        paths = extract_artifact_paths_from_payload(
+            {"fact_text": str(row.get("fact_text") or ""), "metadata": parsed_meta}
+        )
+        sync_artifact_references_for_target_in_tx(
+            conn,
+            self._dialect,
+            storage_paths=paths,
+            ref_kind=REF_KIND_MEMORY,
+            ref_id=fact_uuid,
+            team_id=str(row.get("team_id") or ""),
+        )
 
     def _update_active(self, conn: sqlite3.Connection, row: dict[str, Any], *, clear_summary: bool = True) -> None:
         summary_reset = (
@@ -1984,6 +2025,7 @@ class _RelationalPinnedMemoryRepository:
                 row.get("memory_id"),
             ),
         )
+        self._sync_memory_artifact_refs_in_tx(conn, row)
 
     def _insert_event(
         self,

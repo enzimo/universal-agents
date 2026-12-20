@@ -225,6 +225,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.agent_state_store": "DP4",
     "custom_agents.agent_team_runtime": "DP2t",
     "custom_agents.answer_files_helpers": "DP2t",
+    "custom_agents.artifact_references": "DP2t",
     "custom_agents.call_access_checks": "DP5",
     "custom_agents.change_approvals": "DP5",
     "custom_agents.change_followups": "DP5",

@@ -340,6 +340,11 @@ from custom_agents.turn_registry import (
     running_turn_task_ids,
     start_turn,
 )
+from custom_agents.artifact_references import (
+    reconcile_stale_artifact_references,
+    release_task_artifacts,
+)
+from storage.artifact_repository import create_artifact_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.knowledge_repository import create_knowledge_repository
 from runtime_settings.knowledge import KnowledgeSettings, knowledge_settings
@@ -1310,6 +1315,10 @@ class UniversalAgent(BaseModel):
         self._bind_task_manager_authority_verifier()
         self.task_manager.set_activity_emitter(self.emit_activity_event)
         shared_storage_settings = self.task_manager.storage_settings
+        self.stores.artifact_repository = create_artifact_repository(
+            shared_storage_settings,
+            logger=self.logger,
+        )
         self.stores.conversation_store = ConversationStore(
             db_path=self.task_manager.db_path,
             artifacts_dir=agent_layout(self).conversation_artifacts_dir,
@@ -1428,45 +1437,79 @@ class UniversalAgent(BaseModel):
         self.create_strands_agent()
 
     def _install_working_brief_cleanup_hooks(self) -> None:
-        """Delete ephemeral task working briefs on task archival and sweep orphaned briefs at lead startup."""
+        """Delete ephemeral task working briefs and release task artifact refs on archive, with startup reconciliation."""
 
         conversation_store = self.stores.conversation_store
-        if conversation_store is None:
-            return
+        artifact_repo = self.stores.artifact_repository
 
         def _delete_on_archive(task_id: str, _status_label: str) -> None:
-            deleter = getattr(conversation_store, "delete_working_briefs_for_task", None)
-            if not callable(deleter) or not task_id:
+            if not task_id:
                 return
-            try:
-                deleter(task_id)
-            except Exception as exc:
-                self.logger.warning(
-                    "[%s] Failed to delete working brief on task archive. "
-                    "event=working_brief_archive_cleanup_failed task_id=%s error=%s",
-                    self.id,
-                    task_id,
-                    exc,
-                )
+            if conversation_store is not None:
+                deleter = getattr(conversation_store, "delete_working_briefs_for_task", None)
+                if callable(deleter):
+                    try:
+                        deleter(task_id)
+                    except Exception as exc:
+                        self.logger.warning(
+                            "[%s] Failed to delete working brief on task archive. "
+                            "event=working_brief_archive_cleanup_failed task_id=%s error=%s",
+                            self.id,
+                            task_id,
+                            exc,
+                        )
+            if artifact_repo is not None:
+                try:
+                    release_task_artifacts(artifact_repo, task_id)
+                except Exception as exc:
+                    self.logger.warning(
+                        "[%s] Failed to release task artifact references on task archive. "
+                        "event=artifact_task_release_failed task_id=%s error=%s",
+                        self.id,
+                        task_id,
+                        exc,
+                    )
 
-        add_task_archive_callback(self.task_manager, _delete_on_archive)
+        if conversation_store is not None or artifact_repo is not None:
+            add_task_archive_callback(self.task_manager, _delete_on_archive)
 
         if self.is_team_lead:
-            purger = getattr(conversation_store, "purge_terminal_or_orphaned_working_briefs", None)
-            if callable(purger):
-                try:
-                    purged = purger()
-                    if purged:
-                        self.logger.info(
-                            "[%s] Purged terminal or orphaned task working briefs at startup. "
-                            "event=startup_working_briefs_purged count=%s",
+            if conversation_store is not None:
+                purger = getattr(conversation_store, "purge_terminal_or_orphaned_working_briefs", None)
+                if callable(purger):
+                    try:
+                        purged = purger()
+                        if purged:
+                            self.logger.info(
+                                "[%s] Purged terminal or orphaned task working briefs at startup. "
+                                "event=startup_working_briefs_purged count=%s",
+                                self.id,
+                                purged,
+                            )
+                    except Exception as exc:
+                        self.logger.warning(
+                            "[%s] Failed to purge orphaned working briefs at startup. "
+                            "event=startup_working_briefs_purge_failed error=%s",
                             self.id,
-                            purged,
+                            exc,
+                        )
+            if artifact_repo is not None:
+                try:
+                    reconciled = reconcile_stale_artifact_references(
+                        artifact_repo,
+                        is_task_live=lambda tid: self.task_manager.get_task_info(tid) is not None,
+                    )
+                    if reconciled:
+                        self.logger.info(
+                            "[%s] Reconciled stale artifact references at startup. "
+                            "event=startup_artifact_refs_reconciled removed=%s",
+                            self.id,
+                            reconciled,
                         )
                 except Exception as exc:
                     self.logger.warning(
-                        "[%s] Failed to purge orphaned working briefs at startup. "
-                        "event=startup_working_briefs_purge_failed error=%s",
+                        "[%s] Failed to reconcile stale artifact references at startup. "
+                        "event=startup_artifact_refs_reconcile_failed error=%s",
                         self.id,
                         exc,
                     )

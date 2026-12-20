@@ -106,6 +106,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         team_id=agent.team_id,
         agent_id=agent.id,
         named_agent_type=agent.named_agent_type,
+        artifact_repository=getattr(agent.stores, "artifact_repository", None),
         logger_=agent.logger,
     )
     conversation_manager = (

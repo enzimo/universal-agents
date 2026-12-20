@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from storage.sql_dialect import POSTGRES, SqlDialect, table_exists
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -31,6 +32,17 @@ from storage.protocol1_replay_ledger import (
     ensure_replay_ledger_table,
 )
 
+from .artifact_repository import (
+    REF_KIND_CONTEXT_EPOCH,
+    REF_KIND_TASK,
+    RETENTION_SESSION,
+    ArtifactInputError,
+    classify_and_bind_artifact_references_by_paths_in_tx,
+    extract_artifact_paths_from_payload,
+    normalize_storage_path,
+    register_artifact_in_tx,
+    release_artifact_references_for_targets_in_tx,
+)
 from .config import StorageSettings
 from .postgres_connection import (
     CONVERSATION_TAG_WRITE_LOCK_KEY,
@@ -61,6 +73,46 @@ from .turn_attachments import (
 MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20
 
 _UNSET: Any = object()
+
+
+def _strip_inactive_artifact_paths(value: Any, inactive_paths: set[str]) -> Any:
+    """Remove references to inactive/purged artifact paths from structured epoch payloads."""
+    if not inactive_paths or value is None:
+        return value
+    if isinstance(value, list):
+        cleaned_list: list[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                try:
+                    if normalize_storage_path(item) in inactive_paths:
+                        continue
+                except ArtifactInputError:
+                    pass
+                cleaned_list.append(item)
+            elif isinstance(item, dict):
+                path_val = item.get("artifact_manifest_path") or item.get("storage_path") or item.get("manifest_path")
+                if isinstance(path_val, str):
+                    try:
+                        if normalize_storage_path(path_val) in inactive_paths:
+                            continue
+                    except ArtifactInputError:
+                        pass
+                cleaned_list.append(_strip_inactive_artifact_paths(item, inactive_paths))
+            else:
+                cleaned_list.append(_strip_inactive_artifact_paths(item, inactive_paths))
+        return cleaned_list
+    if isinstance(value, dict):
+        cleaned_dict: dict[str, Any] = {}
+        for k, v in value.items():
+            if k in {"artifact_manifest_path", "storage_path", "manifest_path"} and isinstance(v, str):
+                try:
+                    if normalize_storage_path(v) in inactive_paths:
+                        continue
+                except ArtifactInputError:
+                    pass
+            cleaned_dict[k] = _strip_inactive_artifact_paths(v, inactive_paths)
+        return cleaned_dict
+    return value
 
 
 class ContextEpochConflictError(RuntimeError):
@@ -3006,6 +3058,8 @@ class _RelationalConversationRepository:
         conv_dir.mkdir(parents=True, exist_ok=True)
         file_path = conv_dir / f"{task_id}_{artifact_id}.{extension}"
         file_path.write_text(raw_text, encoding="utf-8")
+        raw_bytes = raw_text.encode("utf-8")
+        raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         now_ts = utc_now_iso()
         with self._connect() as conn:
             conn.execute(
@@ -3017,6 +3071,29 @@ class _RelationalConversationRepository:
                 """,
                 (artifact_id, conversation_id, task_id, artifact_type, str(file_path), summary_text, now_ts),
             )
+            thread_row = conn.execute(
+                f"SELECT team_id, owner_canonical_user_id, owner_agent_id FROM conversation_threads WHERE conversation_id = {self._dialect.bind}",
+                (conversation_id,),
+            ).fetchone()
+            if thread_row is not None and str(thread_row["team_id"] or "").strip():
+                register_artifact_in_tx(
+                    conn,
+                    self._dialect,
+                    team_id=str(thread_row["team_id"]),
+                    storage_path=str(file_path),
+                    owner_canonical_user_id=str(thread_row["owner_canonical_user_id"] or ""),
+                    owner_agent_id=str(thread_row["owner_agent_id"] or ""),
+                    source_task_id=task_id,
+                    source_conversation_id=conversation_id,
+                    artifact_kind=artifact_type,
+                    sha256=raw_sha256,
+                    media_type="text/plain",
+                    size_bytes=len(raw_bytes),
+                    retention_class=RETENTION_SESSION,
+                    metadata={"conversation_artifact_id": artifact_id},
+                    initial_refs=((REF_KIND_TASK, task_id),) if task_id else (),
+                    created_at_utc=now_ts,
+                )
             conn.commit()
         return {
             "artifact_id": artifact_id,
@@ -3346,13 +3423,15 @@ class _RelationalConversationRepository:
             resolved_owner = resolved_owner_arg
             if resolved_owner is None and current is not None:
                 resolved_owner = str(current.get("owner_canonical_user_id") or "").strip() or None
-            if resolved_owner is None:
-                thread_row = conn.execute(
-                    f"SELECT owner_canonical_user_id FROM conversation_threads WHERE conversation_id = {bind}",
-                    (conversation_id,),
-                ).fetchone()
-                if thread_row is not None:
-                    resolved_owner = str(thread_row[0] or "").strip() or None
+            resolved_team_id = ""
+            thread_meta_row = conn.execute(
+                f"SELECT team_id, owner_canonical_user_id FROM conversation_threads WHERE conversation_id = {bind}",
+                (conversation_id,),
+            ).fetchone()
+            if thread_meta_row is not None:
+                resolved_team_id = str(thread_meta_row[0] or "").strip()
+                if resolved_owner is None:
+                    resolved_owner = str(thread_meta_row[1] or "").strip() or None
 
             resolved_snapshot_sha = (
                 base_snapshot_sha256
@@ -3491,6 +3570,38 @@ class _RelationalConversationRepository:
                 int((current or {}).get("snapshot_revision") or 0) + (1 if has_fresh_snapshot else 0)
             )
 
+            # Bind live artifact references for all active artifacts cited by this epoch
+            # in the same transaction (conversation_threads already locked -> canonical lock order).
+            # Drop citations to artifacts that are already soft_deleted/held/purged rather than failing compaction.
+            cited_paths = extract_artifact_paths_from_payload(
+                [resolved_manifest, resolved_topic_states]
+            )
+            if cited_paths:
+                _bound_paths, inactive_paths, _untracked_paths = (
+                    classify_and_bind_artifact_references_by_paths_in_tx(
+                        conn,
+                        self._dialect,
+                        storage_paths=cited_paths,
+                        ref_kind=REF_KIND_CONTEXT_EPOCH,
+                        ref_id=context_epoch_id,
+                        team_id=resolved_team_id,
+                    )
+                )
+                if inactive_paths:
+                    inactive_set = {normalize_storage_path(p) for p in inactive_paths}
+                    resolved_manifest = _strip_inactive_artifact_paths(resolved_manifest, inactive_set)
+                    resolved_topic_states = _strip_inactive_artifact_paths(
+                        resolved_topic_states, inactive_set
+                    )
+                    self._logger.warning(
+                        "Dropped inactive artifact citation(s) from committed context epoch. "
+                        "event=context_epoch_dropped_inactive_artifact_citations "
+                        "conversation_id=%s context_epoch_id=%s count=%s",
+                        conversation_id,
+                        context_epoch_id,
+                        len(inactive_paths),
+                    )
+
             conn.execute(
                 f"""
                 INSERT INTO conversation_context_epochs (
@@ -3556,9 +3667,10 @@ class _RelationalConversationRepository:
                     thread_compaction_update,
                     now_ts=now_ts,
                 )
-            conn.execute(
+            pruned_epoch_rows = conn.execute(
                 f"""
-                DELETE FROM conversation_context_epochs
+                SELECT context_epoch_id
+                FROM conversation_context_epochs
                 WHERE conversation_id = {bind}
                   AND context_epoch_id NOT IN (
                       SELECT context_epoch_id
@@ -3569,7 +3681,20 @@ class _RelationalConversationRepository:
                   )
                 """,
                 (conversation_id, conversation_id, MAX_CONTEXT_EPOCHS_PER_CONVERSATION),
-            )
+            ).fetchall()
+            pruned_epoch_ids = [str(r[0]) for r in pruned_epoch_rows if r and r[0]]
+            if pruned_epoch_ids:
+                release_artifact_references_for_targets_in_tx(
+                    conn,
+                    self._dialect,
+                    ref_kind=REF_KIND_CONTEXT_EPOCH,
+                    ref_ids=pruned_epoch_ids,
+                )
+                marks = ", ".join(bind for _ in pruned_epoch_ids)
+                conn.execute(
+                    f"DELETE FROM conversation_context_epochs WHERE context_epoch_id IN ({marks})",
+                    tuple(pruned_epoch_ids),
+                )
         return self.get_context_epoch(context_epoch_id) or {}
 
     def append_context_epoch_delta(
@@ -4383,6 +4508,18 @@ def prune_conversation_turns_for_cleanup_in_tx(
     # the ones deleted, so none may stay; kept turns are shown in full until
     # the conversation is compacted again.
     if "conversation_context_epochs" in existing_tables:
+        epoch_rows = conn.execute(
+            f"SELECT context_epoch_id FROM conversation_context_epochs WHERE conversation_id = {p}",
+            conversation,
+        ).fetchall()
+        epoch_ids = [str(r[0]) for r in epoch_rows if r and r[0]]
+        if epoch_ids:
+            release_artifact_references_for_targets_in_tx(
+                conn,
+                dialect,
+                ref_kind=REF_KIND_CONTEXT_EPOCH,
+                ref_ids=epoch_ids,
+            )
         _add(
             "conversation_context_epochs",
             conn.execute(
@@ -4816,6 +4953,18 @@ def delete_conversation_turn_batch_in_tx(
                 )
                 _add("conversation_thread_tags", int(cur.rowcount or 0))
             if has_epochs:
+                epoch_rows = conn.execute(
+                    f"SELECT context_epoch_id FROM conversation_context_epochs WHERE conversation_id IN ({marks})",
+                    tuple(deleted_thread_ids),
+                ).fetchall()
+                epoch_ids = [str(r[0]) for r in epoch_rows if r and r[0]]
+                if epoch_ids:
+                    release_artifact_references_for_targets_in_tx(
+                        conn,
+                        dialect,
+                        ref_kind=REF_KIND_CONTEXT_EPOCH,
+                        ref_ids=epoch_ids,
+                    )
                 cur = conn.execute(
                     f"DELETE FROM conversation_context_epochs WHERE conversation_id IN ({marks})",
                     tuple(deleted_thread_ids),
