@@ -1891,7 +1891,17 @@ def apply_flat_synopsis_to_active_topic(
         return checkpoint
 
     preferred_key = normalize_topic_key(preferred_active_topic) if str(preferred_active_topic or "").strip() else ""
-    if preferred_key:
+    if (
+        preferred_key
+        and preferred_key != DEFAULT_TOPIC_KEY
+        and list(checkpoint.topics.keys()) == [DEFAULT_TOPIC_KEY]
+    ):
+        migrated_topic = checkpoint.topics.pop(DEFAULT_TOPIC_KEY)
+        migrated_topic.topic_key = preferred_key
+        migrated_topic.title = preferred_key
+        checkpoint.topics[preferred_key] = migrated_topic
+        target_key = preferred_key
+    elif preferred_key:
         target_key = preferred_key
     elif list(checkpoint.topics.keys()) == [DEFAULT_TOPIC_KEY]:
         target_key = DEFAULT_TOPIC_KEY

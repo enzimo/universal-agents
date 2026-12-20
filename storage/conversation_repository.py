@@ -898,41 +898,7 @@ class _RelationalConversationRepository:
                 )
                 """
             )
-            ensure_column(conn, "conversation_context_epochs", "owner_canonical_user_id", "TEXT", logger=self._logger)
-            ensure_column(conn, "conversation_context_epochs", "base_snapshot_sha256", "TEXT", logger=self._logger)
-            ensure_column(conn, "conversation_context_epochs", "base_snapshot_json", "TEXT", logger=self._logger)
-            ensure_column(
-                conn,
-                "conversation_context_epochs",
-                "delta_rev",
-                "INTEGER NOT NULL DEFAULT 0",
-                logger=self._logger,
-            )
-            ensure_column(conn, "conversation_context_epochs", "deltas_json", "TEXT", logger=self._logger)
-            ensure_column(
-                conn,
-                "conversation_context_epochs",
-                "snapshot_revision",
-                "INTEGER NOT NULL DEFAULT 0",
-                logger=self._logger,
-            )
-            ensure_column(conn, "conversation_context_epochs", "topic_states_json", "TEXT", logger=self._logger)
-            ensure_column(
-                conn,
-                "conversation_context_epochs",
-                "quality_degraded",
-                "INTEGER NOT NULL DEFAULT 0",
-                logger=self._logger,
-            )
-            ensure_column(conn, "conversation_context_epochs", "verification_report_json", "TEXT", logger=self._logger)
-            ensure_column(
-                conn,
-                "conversation_context_epochs",
-                "rebake_required",
-                "INTEGER NOT NULL DEFAULT 0",
-                logger=self._logger,
-            )
-            ensure_column(conn, "conversation_context_epochs", "rebake_reason", "TEXT", logger=self._logger)
+            ensure_conversation_epoch_columns(conn, self._dialect, logger=self._logger)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS task_working_briefs (
@@ -4031,6 +3997,32 @@ def lock_conversation_threads_for_snapshot_clear_in_tx(
         f"ORDER BY conversation_id ASC FOR UPDATE",
         tuple(thread_params),
     ).fetchall()
+
+
+def ensure_conversation_epoch_columns(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    logger: Optional[logging.Logger] = None,
+) -> None:
+    """Add snapshot, delta, and topic-checkpoint columns when conversation_context_epochs exists."""
+
+    if not table_exists(conn, dialect, "conversation_context_epochs"):
+        return
+    for col_name, col_type in (
+        ("owner_canonical_user_id", "TEXT"),
+        ("base_snapshot_sha256", "TEXT"),
+        ("base_snapshot_json", "TEXT"),
+        ("delta_rev", "INTEGER NOT NULL DEFAULT 0"),
+        ("deltas_json", "TEXT"),
+        ("snapshot_revision", "INTEGER NOT NULL DEFAULT 0"),
+        ("topic_states_json", "TEXT"),
+        ("quality_degraded", "INTEGER NOT NULL DEFAULT 0"),
+        ("verification_report_json", "TEXT"),
+        ("rebake_required", "INTEGER NOT NULL DEFAULT 0"),
+        ("rebake_reason", "TEXT"),
+    ):
+        ensure_column(conn, "conversation_context_epochs", col_name, col_type, logger=logger)
 
 
 def clear_stored_layer2_snapshots_in_tx(

@@ -18,6 +18,12 @@ RETIRED_THREAD_WINDOW_SETTINGS: Final[tuple[tuple[str, ...], ...]] = tuple(
 )
 _LEGACY_DEFAULT_MAX_TURNS_TO_LOAD: Final[int] = 100
 _LEGACY_DEFAULT_MAX_RECENT_TURNS: Final[int] = 8
+VALID_COMPACTOR_TYPES: Final[frozenset[str]] = frozenset(
+    {"llm_summarizing", "heuristic_sliding_window", "noop"}
+)
+VALID_COMPACTION_WORKLOAD_PROFILES: Final[frozenset[str]] = frozenset(
+    {"chat", "objective", "coding"}
+)
 
 
 TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY = "notify"
@@ -194,6 +200,7 @@ def _upgrade_compactor_block(
     *,
     prefix: str,
     updated: list[str],
+    upgrade_default_type: bool = True,
 ) -> None:
     if not isinstance(compactor, dict):
         return
@@ -213,7 +220,7 @@ def _upgrade_compactor_block(
             for k in options
         )
     )
-    if raw_type == "heuristic_sliding_window" and legacy_default_options:
+    if upgrade_default_type and raw_type == "heuristic_sliding_window" and legacy_default_options:
         updated_block["type"] = CONVERSATION_COMPACTION_DEFAULTS.compactor_type.value
         updated.append(f"{prefix}.conversation_compactor.type")
     if options.get("max_recent_turns") == _LEGACY_DEFAULT_MAX_RECENT_TURNS:
@@ -231,7 +238,7 @@ def upgrade_retired_thread_window_and_compaction_settings(
     """Drop retired thread_window keys and migrate legacy compaction/history defaults in place.
 
     Preserves explicit operator overrides (for example ``noop``, custom ``max_turns_to_load != 100``,
-    or customized ``heuristic_sliding_window`` options).
+    per-agent-type ``conversation_compactor.type`` entries, or customized ``heuristic_sliding_window`` options).
     """
 
     removed: list[str] = []
@@ -248,6 +255,7 @@ def upgrade_retired_thread_window_and_compaction_settings(
             agent.get("conversation_compactor"),
             prefix="agent",
             updated=updated,
+            upgrade_default_type=True,
         )
     agent_types = config.get("agent_types")
     if isinstance(agent_types, dict):
@@ -265,8 +273,104 @@ def upgrade_retired_thread_window_and_compaction_settings(
                 nested_agent.get("conversation_compactor"),
                 prefix=f"agent_types.{agent_type}",
                 updated=updated,
+                upgrade_default_type=False,
             )
     return tuple(removed), tuple(updated)
+
+
+def _require_non_bool_int(value: Any, *, setting: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{setting} must be an integer >= {minimum} (got {value!r}).")
+    return value
+
+
+def _require_non_bool_float(
+    value: Any,
+    *,
+    setting: str,
+    gt: float = 0.0,
+    le: Optional[float] = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{setting} must be a number (got {value!r}).")
+    fval = float(value)
+    if fval <= gt or (le is not None and fval > le):
+        bound = f"in ({gt}, {le}]" if le is not None else f"> {gt}"
+        raise ValueError(f"{setting} must be {bound} (got {value!r}).")
+    return fval
+
+
+def validate_conversation_compactor_config(
+    value: Any,
+    *,
+    prefix: str = "agent.conversation_compactor",
+) -> Any:
+    """Validate conversation_compactor type and options, failing closed with setting names."""
+
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"{prefix} must be a mapping (got {type(value).__name__}).")
+    cleaned = dict(value)
+    if "type" in cleaned and cleaned["type"] is not None:
+        raw_type = cleaned["type"]
+        if not isinstance(raw_type, str) or raw_type.strip().lower() not in VALID_COMPACTOR_TYPES:
+            raise ValueError(
+                f"{prefix}.type must be one of {sorted(VALID_COMPACTOR_TYPES)} (got {raw_type!r})."
+            )
+        cleaned["type"] = raw_type.strip().lower()
+    raw_options = cleaned.get("options")
+    if raw_options is None:
+        return cleaned
+    if not isinstance(raw_options, dict):
+        raise ValueError(f"{prefix}.options must be a mapping (got {type(raw_options).__name__}).")
+    opts = dict(raw_options)
+    if opts.get("workload_profile") is not None:
+        raw_profile = opts["workload_profile"]
+        if (
+            not isinstance(raw_profile, str)
+            or raw_profile.strip().lower() not in VALID_COMPACTION_WORKLOAD_PROFILES
+        ):
+            raise ValueError(
+                f"{prefix}.options.workload_profile must be one of "
+                f"{sorted(VALID_COMPACTION_WORKLOAD_PROFILES)} (got {raw_profile!r})."
+            )
+        opts["workload_profile"] = raw_profile.strip().lower()
+    for ratio_key in ("trigger_ratio", "target_ratio"):
+        if opts.get(ratio_key) is not None:
+            opts[ratio_key] = _require_non_bool_float(
+                opts[ratio_key], setting=f"{prefix}.options.{ratio_key}", gt=0.0, le=1.0
+            )
+    for non_neg_int_key in ("min_recent_turns", "max_recent_turns", "target_recent_turns"):
+        if opts.get(non_neg_int_key) is not None:
+            opts[non_neg_int_key] = _require_non_bool_int(
+                opts[non_neg_int_key], setting=f"{prefix}.options.{non_neg_int_key}", minimum=0
+            )
+    for pos_int_key in (
+        "max_active_history_tokens",
+        "target_active_history_tokens",
+        "min_batch_turns",
+        "trigger_turn_count",
+        "trigger_message_count",
+    ):
+        if opts.get(pos_int_key) is not None:
+            opts[pos_int_key] = _require_non_bool_int(
+                opts[pos_int_key], setting=f"{prefix}.options.{pos_int_key}", minimum=1
+            )
+    if opts.get("warm_compaction_enabled") is not None:
+        if not isinstance(opts["warm_compaction_enabled"], bool):
+            raise ValueError(
+                f"{prefix}.options.warm_compaction_enabled must be a boolean "
+                f"(got {opts['warm_compaction_enabled']!r})."
+            )
+    if opts.get("compaction_timeout_seconds") is not None:
+        opts["compaction_timeout_seconds"] = _require_non_bool_float(
+            opts["compaction_timeout_seconds"],
+            setting=f"{prefix}.options.compaction_timeout_seconds",
+            gt=0.0,
+        )
+    cleaned["options"] = opts
+    return cleaned
 
 
 def is_retired_thread_window_setting_path(path: tuple[str, ...]) -> bool:

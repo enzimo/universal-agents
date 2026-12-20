@@ -708,3 +708,77 @@ def test_previous_minor_conversation_store_upgrades_epoch_snapshot_columns_and_w
     )
     assert saved_brief["lineage_key"] == "task_1"
     assert repo.delete_working_brief(lineage_key="task_1", owner_agent_id="lead") == 1
+
+
+@pytest.mark.own_database
+def test_previous_minor_departure_and_pinned_memory_stores_add_epoch_columns_without_conversation_store(
+    tmp_path: Path,
+) -> None:
+    """PersonDepartureRepository and PinnedMemoryRepository upgrade 0.9 epoch columns before ConversationStore opens."""
+    from datetime import datetime, timezone
+
+    from storage.person_departure_repository import PersonDepartureRepository
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import PinnedMemoryRepository, create_pinned_memory_repository
+
+    statements = read_schema_statements(FIXTURE)
+
+    def _seed_09_db(name: str) -> Path:
+        db_path = tmp_path / name
+        conn = sqlite3.connect(str(db_path))
+        load_sqlite_vec(conn)
+        try:
+            with conn:
+                for stmt in statements:
+                    conn.execute(stmt)
+                conn.execute(
+                    "INSERT INTO conversation_threads "
+                    "(conversation_id, team_id, owner_canonical_user_id, owner_agent_id, status) "
+                    "VALUES ('conv_09', 'team_1', 'person_1', 'lead', 'active')"
+                )
+                conn.execute(
+                    "INSERT INTO conversation_context_epochs "
+                    "(context_epoch_id, conversation_id, epoch_index, owner_canonical_user_id, trigger, status, "
+                    "through_turn_index, preserved_suffix_start_turn, summary_json, summary_markdown) "
+                    "VALUES ('epoch_09', 'conv_09', 1, 'person_1', 'post_turn', 'active', 2, 3, '{}', 'prior')"
+                )
+        finally:
+            conn.close()
+        return db_path
+
+    # 1. Opening PersonDepartureRepository alone on a 0.9 DB adds epoch columns and clears snapshots cleanly.
+    dep_db = _seed_09_db("dep_only_09.db")
+    dep_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(dep_db)}},
+        base_dir=str(tmp_path),
+    )
+    dep_repo = PersonDepartureRepository(dep_settings)
+    snapshots_cleared, _briefs_deleted = dep_repo.clear_departed_person_snapshots_and_briefs(
+        team_id="team_1",
+        person_id="person_1",
+        standing="removed",
+        at=datetime(2026, 12, 20, tzinfo=timezone.utc),
+    )
+    assert snapshots_cleared >= 1
+
+    # 2. Opening PinnedMemoryRepository alone on a 0.9 DB adds epoch columns and deletes facts cleanly.
+    mem_db = _seed_09_db("mem_only_09.db")
+    mem_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(mem_db)}},
+        base_dir=str(tmp_path),
+    )
+    mem_repo: PinnedMemoryRepository = create_pinned_memory_repository(mem_settings)
+    writer = MemoryWriter.system("team_1")
+    created = mem_repo.create_usermem(
+        canonical_user_id="person_1",
+        fact_text="Remember preferred timezone is UTC",
+        capacity=50,
+        writer=writer,
+    )
+    assert created.fact is not None
+    deleted = mem_repo.delete_usermem(
+        canonical_user_id="person_1",
+        memory_id=created.fact.memory_id,
+        writer=writer,
+    )
+    assert deleted is not None

@@ -1576,6 +1576,13 @@ def test_thread_window_retirement_and_watermark_compaction_upgrades_and_transfer
                     "options": {"max_recent_turns": 8},
                 }
             },
+            "Coder": {
+                "agent": {
+                    "conversation_compactor": {
+                        "type": "heuristic_sliding_window",
+                    }
+                }
+            },
         },
     }
     upgraded_cfg, cfg_steps = _migrate_config_dict(legacy_cfg, source_path=tmp_path / "config.yaml")
@@ -1588,13 +1595,14 @@ def test_thread_window_retirement_and_watermark_compaction_upgrades_and_transfer
     assert upgraded_cfg["agent"]["conversation_compactor"]["type"] == "llm_summarizing"
     assert upgraded_cfg["agent"]["conversation_compactor"]["options"]["max_recent_turns"] is None
 
-    # Explicit per-agent-type custom values are preserved while retired keys are dropped.
+    # Explicit per-agent-type custom values (including type-only heuristic_sliding_window) are preserved.
     worker_a = upgraded_cfg["agent_types"]["WorkerA"]
     assert "recent_full_turns" not in worker_a["context_engine"]["thread_window"]
     assert worker_a["context_engine"]["thread_window"]["max_turns_to_load"] == 40
     assert worker_a["conversation_compactor"]["type"] == "heuristic_sliding_window"
     assert worker_a["conversation_compactor"]["options"]["max_recent_turns"] == 4
     assert upgraded_cfg["agent_types"]["WorkerNoop"]["conversation_compactor"]["type"] == "noop"
+    assert upgraded_cfg["agent_types"]["Coder"]["agent"]["conversation_compactor"]["type"] == "heuristic_sliding_window"
 
     # 2. Current-schema configs still declaring retired thread_window keys fail closed.
     with pytest.raises(ValueError, match="recent_full_turns"):
@@ -1676,10 +1684,45 @@ def test_thread_window_retirement_and_watermark_compaction_upgrades_and_transfer
     assert ("agent_types", "WorkerA", "context_engine", "thread_window", "recent_full_turns") not in paths
     assert ("agent", "conversation_compactor", "options", "workload_profile") in paths
 
-    # 5. Setting CONVERSATION_COMPACTOR_TYPE=heuristic_sliding_window emits a clear warning.
+    # 5. Setting CONVERSATION_COMPACTOR_TYPE=heuristic_sliding_window emits a clear warning,
+    # and CONTEXT_COMPACTION_* env vars override config.example.yaml options cleanly.
     example_path = Path(__file__).resolve().parents[1] / "config.example.yaml"
     monkeypatch.setenv("CONVERSATION_COMPACTOR_TYPE", "heuristic_sliding_window")
+    monkeypatch.setenv("CONTEXT_COMPACTION_TIMEOUT_SECONDS", "5")
+    monkeypatch.setenv("CONTEXT_COMPACTION_MAX_ACTIVE_HISTORY_TOKENS", "9999")
+    monkeypatch.setenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE", "coding")
+    monkeypatch.setenv("CONTEXT_COMPACTION_WARM_COMPACTION_ENABLED", "false")
+    monkeypatch.setenv("CONTEXT_COMPACTION_MAX_RECENT_TURNS", "12")
     with caplog.at_level(logging.WARNING):
         env_cfg = load_config(str(example_path), search_default_paths=False)
-    assert resolve_agent_type_settings(env_cfg, "TeamArchitect")["conversation_compactor_type"] == "heuristic_sliding_window"
+    resolved_env = resolve_agent_type_settings(env_cfg, "TeamArchitect")
+    assert resolved_env["conversation_compactor_type"] == "heuristic_sliding_window"
+    assert resolved_env["context_compaction_timeout_seconds"] == 5.0
+    assert resolved_env["context_compaction_max_active_history_tokens"] == 9999
+    assert resolved_env["context_compaction_workload_profile"] == "coding"
+    assert resolved_env["context_compaction_warm_compaction_enabled"] is False
+    assert resolved_env["context_compaction_max_recent_turns"] == 12
     assert any("event=compactor_env_override_heuristic" in rec.getMessage() for rec in caplog.records)
+
+    # 6. Invalid compaction profile or numeric option ranges fail closed naming the setting.
+    for bad_option, bad_val, expected_name in [
+        ("workload_profile", "codding", "workload_profile"),
+        ("compaction_timeout_seconds", -1, "compaction_timeout_seconds"),
+        ("max_active_history_tokens", "abc", "max_active_history_tokens"),
+        ("min_batch_turns", 0, "min_batch_turns"),
+    ]:
+        with pytest.raises(ValueError, match=expected_name):
+            GatewayInstanceConfig.model_validate(
+                {
+                    "schema_version": INSTANCE_CONFIG_SCHEMA_VERSION,
+                    "instance_name": "bad-comp",
+                    "instance_root": str(tmp_path / "bad-comp"),
+                    "team_id": "team_bad_comp",
+                    "agent": {
+                        "conversation_compactor": {
+                            "type": "llm_summarizing",
+                            "options": {bad_option: bad_val},
+                        }
+                    },
+                }
+            )

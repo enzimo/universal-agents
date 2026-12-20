@@ -83,6 +83,7 @@ from .operation_outcomes import (
 from .coordination_repository import on_record_removed, parse_utc
 from .conversation_repository import (
     clear_stored_layer2_snapshots_in_tx,
+    ensure_conversation_epoch_columns,
     lock_conversation_threads_for_snapshot_clear_in_tx,
 )
 from .pinned_memory_changes import (
@@ -591,6 +592,7 @@ class _RelationalPinnedMemoryRepository:
             ensure_ledger_tables(conn, self._dialect)
             # People's commands from the team services store their replies in the same transaction too.
             ensure_outcome_table(conn)
+            ensure_conversation_epoch_columns(conn, self._dialect, logger=self._logger)
             conn.commit()
 
 

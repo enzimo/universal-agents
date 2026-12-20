@@ -4260,68 +4260,73 @@ def test_flat_only_llm_answers_update_active_topic_and_cold_prompt_states_topic_
     assert "general" in cold_sys
 
     # 2. Upgraded conversation whose prior summary sits in flat synopsis (no topic_states)
-    # receives a flat-only answer replacing the constraint and clearing the old next step.
-    conv2 = "conv_upgraded_flat_only"
-    store.ensure_thread(
-        conversation_id=conv2,
-        team_id="team_1",
-        owner_agent_id="lead",
-        owner_agent_name="Lead",
-        requester_name="User",
-        requester_id="user_1",
-        root_task_id=f"{conv2}_t1",
-    )
-    _add(conv2, 1, "Start listener A.", "Listener A running.")
-    _add(conv2, 2, "Move it to the other listener.", "Moved.")
-    _add(conv2, 3, "Verify traffic.", "Traffic verified.")
-    prior_flat = store.default_synopsis()
-    prior_flat["constraints"] = ["Use port 5432"]
-    prior_flat["next_step_intent"] = "Restart legacy-node"
-    prior_md = "Use port 5432. Next: Restart legacy-node."
-    store.commit_context_epoch(
-        conversation_id=conv2,
-        trigger="post_turn",
-        through_turn_index=1,
-        preserved_suffix_start_turn=2,
-        summary_json={"delta_version": 1},
-        summary_markdown=prior_md,
-        thread_compaction_update={
-            "synopsis_json": prior_flat,
-            "synopsis_markdown": prior_md,
-            "summarized_through_turn_index": 1,
-        },
-    )
-    model2 = _ThreeStepFlatFallbackModel(
-        [
-            {
-                "constraints": ["Use port 6432"],
-                "next_step_intent": "",
-                "summary_markdown": "Switched to port 6432.",
+    # receives a flat-only answer (both without active_topic and with active_topic='billing')
+    # replacing the constraint and clearing the old next step without leaving stale 'general'.
+    for idx_case, active_topic_choice in enumerate(("", "billing"), start=1):
+        conv2 = f"conv_upgraded_flat_only_{idx_case}"
+        store.ensure_thread(
+            conversation_id=conv2,
+            team_id="team_1",
+            owner_agent_id="lead",
+            owner_agent_name="Lead",
+            requester_name="User",
+            requester_id="user_1",
+            root_task_id=f"{conv2}_t1",
+        )
+        _add(conv2, 1, "Start listener A.", "Listener A running.")
+        _add(conv2, 2, "Move it to the other listener.", "Moved.")
+        _add(conv2, 3, "Verify traffic.", "Traffic verified.")
+        prior_flat = store.default_synopsis()
+        prior_flat["constraints"] = ["Use port 5432"]
+        prior_flat["next_step_intent"] = "Restart legacy-node"
+        prior_md = "Use port 5432. Next: Restart legacy-node."
+        store.commit_context_epoch(
+            conversation_id=conv2,
+            trigger="post_turn",
+            through_turn_index=1,
+            preserved_suffix_start_turn=2,
+            summary_json={"delta_version": 1},
+            summary_markdown=prior_md,
+            thread_compaction_update={
+                "synopsis_json": prior_flat,
+                "synopsis_markdown": prior_md,
+                "summarized_through_turn_index": 1,
             },
-            None,
-        ]
-    )
-    compactor2 = LLMSummarizingConversationCompactor(
-        config=ConversationCompactionConfig(
-            max_recent_turns=1,
-            min_batch_turns=1,
-            max_active_history_tokens=60,
-            target_active_history_tokens=20,
-            warm_compaction_enabled=False,
-        ),
-        summarization_model=model2,
-    )
-    assert compactor2.compact_if_needed(store=store, conversation_id=conv2, force=True).compacted is True
-    _add(conv2, 4, "Check logs.", "Logs clean.")
-    _add(conv2, 5, "Confirm done.", "Done.")
-    res2b = compactor2.compact_if_needed(store=store, conversation_id=conv2, force=True)
-    assert res2b.compacted is True
-    assert res2b.quality_degraded is True
-    proj2b = NativeHistoryProjector().project(store=store, conversation_id=conv2)
-    prompt2b = proj2b.messages[0]["content"][0]["text"]
-    assert "Use port 6432" in prompt2b
-    assert "5432" not in prompt2b
-    assert "Restart legacy-node" not in prompt2b
+        )
+        flat_payload: dict[str, object] = {
+            "constraints": ["Use port 6432"],
+            "next_step_intent": "",
+            "summary_markdown": "Switched to port 6432.",
+        }
+        if active_topic_choice:
+            flat_payload["active_topic"] = active_topic_choice
+        model2 = _ThreeStepFlatFallbackModel([flat_payload, None])
+        compactor2 = LLMSummarizingConversationCompactor(
+            config=ConversationCompactionConfig(
+                max_recent_turns=1,
+                min_batch_turns=1,
+                max_active_history_tokens=60,
+                target_active_history_tokens=20,
+                warm_compaction_enabled=False,
+            ),
+            summarization_model=model2,
+        )
+        assert compactor2.compact_if_needed(store=store, conversation_id=conv2, force=True).compacted is True
+        _add(conv2, 4, "Check logs.", "Logs clean.")
+        _add(conv2, 5, "Confirm done.", "Done.")
+        res2b = compactor2.compact_if_needed(store=store, conversation_id=conv2, force=True)
+        assert res2b.compacted is True
+        assert res2b.quality_degraded is True
+        epoch2b = store.get_latest_context_epoch(conv2)
+        assert epoch2b is not None
+        if active_topic_choice:
+            assert "general" not in (epoch2b["topic_states"] or {}).get("topics", {})
+            assert active_topic_choice in (epoch2b["topic_states"] or {}).get("topics", {})
+        proj2b = NativeHistoryProjector().project(store=store, conversation_id=conv2)
+        prompt2b = proj2b.messages[0]["content"][0]["text"]
+        assert "Use port 6432" in prompt2b
+        assert "5432" not in prompt2b
+        assert "Restart legacy-node" not in prompt2b
 
 
 def test_default_runtime_settings_compactor_batches_cleanly_over_60_turns(tmp_path) -> None:

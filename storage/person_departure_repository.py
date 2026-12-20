@@ -70,6 +70,7 @@ from storage.knowledge_repository import (
 from storage.conversation_repository import (
     clear_stored_layer2_snapshots_in_tx,
     delete_working_briefs_for_owner_in_tx,
+    ensure_conversation_epoch_columns,
     lock_conversation_threads_for_snapshot_clear_in_tx,
 )
 from storage.memory_review_repository import delete_memory_review_jobs_by_ids_in_tx
@@ -245,6 +246,7 @@ class PersonDepartureRepository(DualBackendStore):
                 cleared_at TEXT NOT NULL,
                 PRIMARY KEY (team_id, person_id)
             )""")
+            ensure_conversation_epoch_columns(conn, self.dialect, logger=logger)
             conn.commit()
 
     # -- the hold record ---------------------------------------------------------------

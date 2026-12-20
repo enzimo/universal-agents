@@ -927,7 +927,37 @@ def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(t
         estimated_tokens=10,
     )
     # Without live_task_ids or active_task_runtime_records, age-based sweep deletes nothing.
-    assert store.purge_terminal_or_orphaned_working_briefs(older_than_iso="2099-01-01T00:00:00+00:00") == 0
+    no_runtime_db = tmp_path / "briefs_no_runtime_table.db"
+    no_runtime_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(no_runtime_db)}},
+        base_dir=str(tmp_path),
+    )
+    no_runtime_store = ConversationStore(
+        db_path=str(no_runtime_db),
+        artifacts_dir=tmp_path / "conversation_artifacts_no_runtime",
+        storage_settings=no_runtime_settings,
+    )
+    with connect_sqlite(no_runtime_db) as conn:
+        conn.execute("DROP TABLE IF EXISTS active_task_runtime_records")
+        conn.commit()
+    no_runtime_store.upsert_working_brief(
+        lineage_key="orphan_task_only",
+        owner_agent_id="lead_1",
+        task_id="orphan_task_only",
+        root_task_id="orphan_task_only",
+        conversation_id=None,
+        team_id="team_alpha",
+        owner_canonical_user_id="person_b",
+        context_epoch_id=None,
+        base_snapshot_sha256=None,
+        active_topic="general",
+        brief_json={"active_topic": "general"},
+        brief_markdown="stale orphan",
+        estimated_tokens=10,
+    )
+    assert no_runtime_store.purge_terminal_or_orphaned_working_briefs(
+        older_than_iso="2099-01-01T00:00:00+00:00"
+    ) == 0
     # With live_task_ids, waiting/in-progress root task and live worker brief survive while orphan_task is purged.
     removed_orphans = store.purge_terminal_or_orphaned_working_briefs(
         older_than_iso="2099-01-01T00:00:00+00:00",

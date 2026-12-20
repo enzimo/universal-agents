@@ -62,6 +62,7 @@ from runtime_settings.worker_pools import move_worker_capacity_settings
 from runtime_settings.common import (
     refuse_retired_thread_window_settings,
     upgrade_retired_thread_window_and_compaction_settings,
+    validate_conversation_compactor_config,
 )
 from runtime_settings.mcp import (
     drop_retired_legacy_sse_setting,
@@ -1462,7 +1463,9 @@ def resolve_agent_type_settings(
     )
     llm_cfg.update(configured_request_constraints)
     llm_cfg.update(persistent_request_constraints)
-    compactor_cfg = _mapping_or_empty(agent_cfg.get("conversation_compactor"))
+    compactor_cfg = validate_conversation_compactor_config(
+        _mapping_or_empty(agent_cfg.get("conversation_compactor"))
+    )
     compactor_options = _mapping_or_empty(compactor_cfg.get("options"))
     inner_loop_context = deep_merge_dicts(
         dict(AGENT_DEFAULTS.inner_loop_context.value),
