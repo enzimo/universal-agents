@@ -966,6 +966,13 @@ def _forget_vectors(agent: Any, case_memory_ids: list[str]) -> None:
     if not case_memory_ids:
         return
     repository = agent.stores.memory_graph_repository
+    if repository is None:
+        storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+        if storage_settings is not None:
+            from storage.memory_graph_repository import create_memory_graph_repository
+
+            repository = create_memory_graph_repository(storage_settings, logger=logger)
+            agent.stores.memory_graph_repository = repository
     forget = getattr(repository, "forget_case_memory_vectors", None)
     if not callable(forget):
         logger.warning(

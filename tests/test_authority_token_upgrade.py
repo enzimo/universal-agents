@@ -2027,7 +2027,6 @@ def test_launch_headless_main_wires_converter_hook_and_isolates_legacy_keys(
         monkeypatch.delenv(f"{removed}_FILE", raising=False)
     monkeypatch.setattr(_sys, "argv", ["launch_headless.py", "--config", str(config.config_path), "--env", str(env_file)])
     monkeypatch.setattr(launch_headless_module, "MessageServices", _FakeMessageServices)
-    monkeypatch.setattr(launch_headless_module, "validate_memory_graph_embedding_preflight", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_managed_sealbox_service", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_openshell_gateway", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_openshell_sandbox", lambda *a, **kw: None)
@@ -3637,7 +3636,6 @@ def test_launchers_self_heal_team_env_strip_ambient_and_respect_env_source_varia
 
     captured_lh_supervised: dict[str, Any] = {}
     monkeypatch.setattr(launch_headless_module, "MessageServices", _NoopMsgServices)
-    monkeypatch.setattr(launch_headless_module, "validate_memory_graph_embedding_preflight", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_managed_sealbox_service", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_openshell_gateway", lambda *a, **kw: None)
     monkeypatch.setattr(launch_headless_module, "ensure_openshell_sandbox", lambda *a, **kw: None)

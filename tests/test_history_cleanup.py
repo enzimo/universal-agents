@@ -1098,3 +1098,38 @@ def test_f19_age_based_cleanup_deletes_saved_ask_pages_spanning_cutoff_and_keeps
     svc = KnowledgeService(repo, settings=KnowledgeSettings(enabled=True))
     remaining = svc.list_person_saved_ask_pages(team_id=agent.team_id, owner_person_id=person)
     assert [page.page_id for page in remaining] == [p_newer.page_id]
+
+
+def test_forget_vectors_skips_opening_memory_graph_when_empty_and_opens_lazily_when_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """History cleanup avoids opening MemoryGraphRepository when no legacy case vectors exist and opens it lazily when they do."""
+    from custom_agents import history_cleanup
+    import storage.memory_graph_repository as mg_mod
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    agent.stores.memory_graph_repository = None
+
+    opened: list[object] = []
+    forgotten: list[list[str]] = []
+
+    class _FakeGraphRepo:
+        def forget_case_memory_vectors(self, case_ids: list[str]) -> None:
+            forgotten.append(list(case_ids))
+
+    def _fake_create(storage_settings: Any, logger: Any = None) -> _FakeGraphRepo:
+        opened.append(storage_settings)
+        return _FakeGraphRepo()
+
+    monkeypatch.setattr(mg_mod, "create_memory_graph_repository", _fake_create)
+
+    # Empty list -> never opens MemoryGraphRepository.
+    history_cleanup._forget_vectors(agent, [])
+    assert opened == []
+    assert agent.stores.memory_graph_repository is None
+
+    # Non-empty legacy case_memory_ids -> lazily opens and forgets vectors.
+    history_cleanup._forget_vectors(agent, ["case_legacy_1", "case_legacy_2"])
+    assert len(opened) == 1
+    assert forgotten == [["case_legacy_1", "case_legacy_2"]]
+    assert agent.stores.memory_graph_repository is not None

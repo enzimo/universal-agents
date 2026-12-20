@@ -5,7 +5,7 @@ import logging
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
@@ -28,6 +28,10 @@ from custom_agents.context_engine.base import (
     TurnFinalizationRequest,
 )
 from custom_agents.context_engine.config import merge_context_engine_config
+from custom_agents.context_engine.kb_catalog import (
+    KnowledgeCatalogConfig,
+    load_knowledge_catalog_snapshot,
+)
 from custom_agents.context_engine.layer2_snapshot import (
     BankReadStatus,
     Layer2SnapshotManager,
@@ -166,6 +170,7 @@ class DefaultContextEngine:
         memory_plugin_manager: Any = None,
         saved_outputs: Optional[SavedOutputRetention] = None,
         layer2_snapshot_manager: Optional[Layer2SnapshotManager] = None,
+        knowledge_catalog_config: Optional[KnowledgeCatalogConfig] = None,
     ) -> None:
         self.agent_id = agent_id
         self.logger = logger or logging.getLogger(__name__)
@@ -209,6 +214,7 @@ class DefaultContextEngine:
             estimate_tokens_fn=self.estimate_tokens,
         )
         self.layer2_snapshot_manager = layer2_snapshot_manager or Layer2SnapshotManager(logger_=self.logger)
+        self.knowledge_catalog_config = knowledge_catalog_config or KnowledgeCatalogConfig()
         self.working_brief_manager = WorkingBriefManager(
             max_tokens=DEFAULT_WORKING_BRIEF_MAX_TOKENS,
             estimate_tokens_fn=self.estimate_tokens,
@@ -308,10 +314,15 @@ class DefaultContextEngine:
             if self.memory_plugin_manager is not None
             else None
         )
+        knowledge_repo = (
+            getattr(self.memory_plugin_manager, "knowledge_repository", None)
+            if self.memory_plugin_manager is not None
+            else None
+        )
         use_frozen_layer2 = bool(
             incoming_task is not None
             and not is_focused
-            and pinned_repo is not None
+            and (pinned_repo is not None or knowledge_repo is not None)
             and getattr(self.memory_plugin_manager, "enabled", True)
         )
 
@@ -322,7 +333,7 @@ class DefaultContextEngine:
                 "team_routing_context": team_routing_context,
                 "person_role_context": person_role_context,
             }
-            reconciled, effective_epoch, memory_warnings = self._reconcile_frozen_layer2(
+            reconciled, effective_epoch, memory_warnings, kb_catalog_loaded = self._reconcile_frozen_layer2(
                 request=request,
                 conversation_id=conversation_id,
                 latest_epoch=effective_epoch,
@@ -357,6 +368,7 @@ class DefaultContextEngine:
                 is_focused=is_focused,
                 degraded_sections=degraded_sections,
                 skip_pinned_banks=True,
+                skip_knowledge_recall=kb_catalog_loaded,
             )
             for memory_section in non_pinned_stable_sections:
                 sections.append(memory_section)
@@ -1267,6 +1279,7 @@ class DefaultContextEngine:
         is_focused: bool,
         degraded_sections: set[str],
         skip_pinned_banks: bool = False,
+        skip_knowledge_recall: bool = False,
     ) -> tuple[list[ContextSection], list[ContextSection]]:
         """Split hydrated memory sections by each plugin's declared volatility tier."""
 
@@ -1276,6 +1289,8 @@ class DefaultContextEngine:
         turn_sections: list[ContextSection] = []
         for memory_section in self.memory_plugin_manager.hydrate(request):
             if skip_pinned_banks and memory_section.plugin_id in {COREMEM_BANK, USERMEM_BANK}:
+                continue
+            if skip_knowledge_recall and memory_section.plugin_id == "knowledge_recall":
                 continue
             if memory_section.degradable and (
                 memory_section.name in degraded_sections
@@ -1299,19 +1314,30 @@ class DefaultContextEngine:
         is_top_level: bool,
         is_focused: bool,
         degraded_sections: set[str],
-    ) -> tuple[Any, Optional[Mapping[str, Any]], list[ContextSection]]:
-        """Reconcile Layer-2 static sections + pinned memory banks via Layer2SnapshotManager."""
+    ) -> tuple[Any, Optional[Mapping[str, Any]], list[ContextSection], bool]:
+        """Reconcile Layer-2 static sections, pinned memory banks, and KB catalog via Layer2SnapshotManager."""
 
         mpm = self.memory_plugin_manager
         pinned_repo = getattr(mpm, "pinned_memory_repository", None)
+        knowledge_repo = getattr(mpm, "knowledge_repository", None)
         mem_cfg = getattr(mpm, "config", None) or {}
         team_id = self.team_id or getattr(mpm, "team_id", None)
         core_cfg = mem_cfg.get(COREMEM_BANK) or {}
         user_cfg = mem_cfg.get(USERMEM_BANK) or {}
         core_enabled = bool(core_cfg.get("enabled", True)) and bool(core_cfg.get("hydrate_into_context", True))
         user_enabled = bool(user_cfg.get("enabled", True)) and bool(user_cfg.get("hydrate_into_context", True))
+        kb_catalog_eligible = bool(
+            self.knowledge_catalog_config.enabled
+            and team_id
+            and knowledge_repo is not None
+            and "kb_catalog" not in degraded_sections
+            and "knowledge_recall" not in degraded_sections
+            and callable(getattr(knowledge_repo, "count_catalog_topics", None))
+            and callable(getattr(knowledge_repo, "list_catalog_entries", None))
+        )
         warnings: list[ContextSection] = []
         warned_banks: set[str] = set()
+        kb_catalog_loaded = False
 
         def _load_memory_banks() -> tuple[list[Any], list[Any], dict[str, BankReadStatus]]:
             now_utc = datetime.now(timezone.utc).isoformat()
@@ -1380,6 +1406,51 @@ class DefaultContextEngine:
 
             return core_rows, user_rows, status
 
+        def _load_kb_catalog() -> tuple[Optional[dict[str, Any]], BankReadStatus]:
+            nonlocal kb_catalog_loaded
+            if not kb_catalog_eligible:
+                return None, "skipped"
+            try:
+                catalog_doc = load_knowledge_catalog_snapshot(
+                    knowledge_repository=knowledge_repo,
+                    team_id=str(team_id),
+                    verified_person=verified_person,
+                    config=self.knowledge_catalog_config,
+                    context_window_tokens=self._window(),
+                    estimate_tokens_fn=self.estimate_tokens,
+                )
+                kb_catalog_loaded = True
+                return catalog_doc, "loaded"
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to load Knowledge Catalog for Layer-2 snapshot reconciliation. "
+                    "event=layer2_kb_catalog_load_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
+                if "kb_catalog" not in warned_banks:
+                    warned_banks.add("kb_catalog")
+                    warnings.append(
+                        self._section(
+                            name="kb_catalog_hydration_warning",
+                            text="Knowledge catalog warning: the knowledge catalog could not be loaded for this turn.",
+                            priority=37,
+                            pinned=False,
+                            source="DefaultContextEngine._reconcile_frozen_layer2",
+                        )
+                    )
+                return None, "error"
+
+        check_removed_kb_pages = None
+        if kb_catalog_eligible and callable(getattr(knowledge_repo, "get_pages_status_by_ids", None)):
+            def _check_removed(page_ids: Sequence[str]) -> Mapping[str, tuple[str, str, str]]:
+                return knowledge_repo.get_pages_status_by_ids(
+                    team_id=str(team_id),
+                    page_ids=page_ids,
+                )
+
+            check_removed_kb_pages = _check_removed
+
         reconciled = self.layer2_snapshot_manager.reconcile(
             store=self.conversation_store,
             conversation_id=conversation_id,
@@ -1389,6 +1460,8 @@ class DefaultContextEngine:
             request_timezone=getattr(request.incoming_meta, "request_timezone", None),
             sections=static_sections,
             load_memory_banks=_load_memory_banks,
+            load_kb_catalog=_load_kb_catalog if kb_catalog_eligible else None,
+            check_removed_kb_pages=check_removed_kb_pages,
             min_summary_chars=fact_summary_min_chars(mem_cfg),
             context_window_tokens=self._window(),
             is_top_level=is_top_level,
@@ -1417,7 +1490,7 @@ class DefaultContextEngine:
                     reconciled.context_epoch_id,
                     exc,
                 )
-        return reconciled, refreshed_epoch, warnings
+        return reconciled, refreshed_epoch, warnings, kb_catalog_loaded
 
     @staticmethod
     def _extract_text_and_commit(raw: Any) -> tuple[str, Optional[Callable[[], None]]]:

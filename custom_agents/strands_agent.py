@@ -94,21 +94,13 @@ from config_loader import (
     lookup_configured_model_capabilities,
     lookup_configured_model_request_constraints,
 )
-from custom_agents.embedding_service import (
-    EmbeddingServiceClient,
-    create_embedding_service_settings,
-)
-from custom_agents.model_keys import embedding_endpoint_key
+from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
 from custom_agents.person_model_runtime import (
     select_turn_model,
     turn_context_window,
     turn_settings_with_person_model,
 )
 from custom_agents.status_findings import agent_status_findings
-from custom_agents.memory_graph_embedding_profile_runtime import (
-    build_embedding_profile_spec,
-    ensure_memory_graph_embedding_profile,
-)
 from custom_agents.memory_review_runtime import (
     DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS,
     memory_review_dispatch_conversation,
@@ -348,7 +340,6 @@ from custom_agents.turn_registry import (
     running_turn_task_ids,
     start_turn,
 )
-from storage.memory_graph_repository import create_memory_graph_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.knowledge_repository import create_knowledge_repository
 from runtime_settings.knowledge import KnowledgeSettings, knowledge_settings
@@ -1188,7 +1179,6 @@ class UniversalAgent(BaseModel):
         default=None
     )
     _memory_graph_available: bool = PrivateAttr(default=False)
-    _embedding_client: Optional[EmbeddingServiceClient] = PrivateAttr(default=None)
     # This agent's last liveness decision per purpose and owner, so each change
     # is logged once, and senders whose clocks run ahead (agent_liveness).
     _liveness_decisions: Dict[Any, Any] = PrivateAttr(default_factory=dict)
@@ -1301,23 +1291,6 @@ class UniversalAgent(BaseModel):
         self._agent_result_transformer = load_agent_result_transformer(
             self.agent_result_transformer_spec
         )
-        embedding_settings_payload = {
-            "provider": self.embedding_provider
-            if self.memory_graph_enabled
-            else "local",
-            "model_id": self.embedding_model_id,
-            "api_base": self.embedding_api_base,
-            "dimensions": self.embedding_dimensions,
-            "timeout_seconds": self.embedding_timeout_seconds,
-            "organization": self.embedding_organization,
-            "extra_headers": dict(self.embedding_extra_headers or {}),
-        }
-        embedding_settings = create_embedding_service_settings(embedding_settings_payload)
-        self._embedding_client = EmbeddingServiceClient(
-            embedding_settings,
-            key=embedding_endpoint_key(embedding_settings, chat_api_base=self.litellm_api_base),
-            logger=self.logger,
-        )
         self._activity_client = ActivityCollectorClient(
             ActivityCollectorClientSettings(
                 base_url=self.activity_collector_base_url,
@@ -1361,23 +1334,6 @@ class UniversalAgent(BaseModel):
                 shared_storage_settings,
                 logger=self.logger,
             )
-        if self.memory_graph_enabled:
-            self.stores.memory_graph_repository = create_memory_graph_repository(
-                shared_storage_settings,
-                logger=self.logger,
-            )
-            ensure_memory_graph_embedding_profile(
-                repository=self.stores.memory_graph_repository,
-                profile_spec=build_embedding_profile_spec(embedding_settings_payload),
-                logger=self.logger,
-            )
-            self._probe_memory_graph_embedding_backend(embedding_settings_payload)
-            if self._memory_graph_available:
-                self.logger.info(
-                    "[%s] Enabled memory graph retrieval on storage backend %s.",
-                    self.id,
-                    shared_storage_settings.backend,
-                )
         self.stores.conversation_compactor = build_conversation_compactor(
             self.conversation_compactor_type,
             config=ConversationCompactionConfig(
@@ -1616,15 +1572,11 @@ class UniversalAgent(BaseModel):
                 config=dict(self.memory_config or {}),
                 logger=self.logger,
                 memory_review_store=self.stores.memory_review_store,
-                memory_graph_repository=self.stores.memory_graph_repository
-                if self._memory_graph_available
-                else None,
+                memory_graph_repository=None,
                 pinned_memory_repository=self.stores.pinned_memory_repository,
                 knowledge_repository=self.stores.knowledge_repository,
                 conversation_store=self.stores.conversation_store,
-                embed_text_fn=self._embed_text
-                if self._memory_graph_available
-                else None,
+                embed_text_fn=None,
                 review_job_sink=self._dispatch_memory_review_job,
             )
         self.strands_runtime.context_engine = DefaultContextEngine(
@@ -1633,9 +1585,7 @@ class UniversalAgent(BaseModel):
             task_manager=self.task_manager,
             conversation_store=self.stores.conversation_store,
             conversation_compactor=self.stores.conversation_compactor,
-            memory_graph_repository=self.stores.memory_graph_repository
-            if self._memory_graph_available
-            else None,
+            memory_graph_repository=None,
             system_prompt=self.system_prompt,
             context_window_tokens=self.resolved_context_window_tokens(),
             turn_context_window=lambda: turn_context_window(self),
@@ -1651,6 +1601,9 @@ class UniversalAgent(BaseModel):
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),
+            knowledge_catalog_config=KnowledgeCatalogConfig.from_raw(
+                (self.knowledge_config or {}).get("catalog")
+            ),
             adapters=ContextEngineAdapters(
                 build_request_time_context=lambda meta: build_request_time_context(
                     meta,
@@ -1841,62 +1794,6 @@ class UniversalAgent(BaseModel):
             details=details or {},
         )
         self._activity_client.emit(event)
-
-    def _mark_memory_graph_degraded(
-        self, reason: str, *, embedding_settings: Optional[Dict[str, Any]] = None
-    ) -> None:
-        self._memory_graph_available = False
-        self.stores.memory_graph_degraded_reason = reason
-        provider = str(
-            (embedding_settings or {}).get("provider") or self.embedding_provider or ""
-        )
-        model_id = str(
-            (embedding_settings or {}).get("model_id") or self.embedding_model_id or ""
-        )
-        api_base = str(
-            (embedding_settings or {}).get("api_base") or self.embedding_api_base or ""
-        )
-        self.logger.error(
-            "[%s] Memory graph retrieval disabled for this agent run because embedding health check failed: "
-            "provider=%s model_id=%s api_base=%s reason=%s",
-            self.id,
-            provider or "unknown",
-            model_id or "unset",
-            api_base or "unset",
-            reason,
-        )
-        self.emit_activity_event(
-            activity_type=TaskActivityType.FAILED,
-            stage=TaskActivityStage.FAILED,
-            summary="Memory graph retrieval disabled.",
-            detail=reason,
-            user_visible=False,
-            details={
-                "component": "memory_graph_embedding",
-                "provider": provider or None,
-                "model_id": model_id or None,
-                "api_base": api_base or None,
-            },
-        )
-
-    def _probe_memory_graph_embedding_backend(
-        self, embedding_settings: Dict[str, Any]
-    ) -> None:
-        if self._embedding_client is None:
-            self._mark_memory_graph_degraded(
-                "Embedding client is not initialized.",
-                embedding_settings=embedding_settings,
-            )
-            return
-        try:
-            self._embedding_client.embed_text("memory graph embedding health check")
-        except Exception as exc:
-            self._mark_memory_graph_degraded(
-                str(exc), embedding_settings=embedding_settings
-            )
-            return
-        self._memory_graph_available = True
-        self.stores.memory_graph_degraded_reason = None
 
     def resolved_context_window_tokens(self) -> int:
         return resolve_context_window_tokens(
@@ -3557,18 +3454,6 @@ class UniversalAgent(BaseModel):
             task_request=task_request,
             msg_meta=msg_meta,
         )
-
-    def _embed_text(self, text: str) -> str:
-        if self._embedding_client is None:
-            raise RuntimeError("Embedding client is not initialized.")
-        if self.memory_graph_enabled and not self._memory_graph_available:
-            reason = (
-                self.stores.memory_graph_degraded_reason or "embedding backend is unavailable"
-            )
-            raise RuntimeError(
-                f"Memory graph embeddings are disabled for this agent run: {reason}"
-            )
-        return self._embedding_client.embed_text(text)
 
     async def finalize_conversation_turn(
         self, task_info: TaskInfo, task_status: str

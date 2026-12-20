@@ -2685,3 +2685,144 @@ def test_frozen_layer2_preserves_non_pinned_stable_memory_plugin_sections(
     assert "Team coding style uses explicit return types." in assembly.stable_prompt
     assert "Always verify checksums before deploy." in assembly.stable_prompt
     assert any(sec.name == "custom_stable_memory" for sec in assembly.sections)
+
+
+def test_default_context_engine_freezes_kb_catalog_skips_volatile_knowledge_recall_and_emits_kb_delta(
+    tmp_path: Path,
+) -> None:
+    """DefaultContextEngine embeds the fenced KB catalog in Layer 2, skips duplicate volatile knowledge_recall, and emits <kb_delta>."""
+    from custom_agents.memory_plugins.manager import MemoryPluginManager
+    from custom_messages.records.knowledge import KnowledgeActor
+    from knowledge_base.service import DraftInput, KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.config import resolve_storage_settings
+    from storage.conversation_repository import create_conversation_repository
+    from storage.knowledge_repository import create_knowledge_repository
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+    from ua_kernel.knowledge.vocabulary import ActorKind
+
+    db_path = tmp_path / "kb_engine.db"
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    store = create_conversation_repository(settings, artifacts_dir=str(tmp_path / "artifacts"))
+    pinned_repo = create_pinned_memory_repository(settings)
+    kb_repo = create_knowledge_repository(settings)
+    svc = KnowledgeService(kb_repo, settings=KnowledgeSettings(enabled=True))
+    team_id = "team_kb_eng"
+    sys_actor = KnowledgeActor(kind=ActorKind.SYSTEM, actor_id="sys", team_id=team_id)
+
+    svc.write(
+        sys_actor,
+        "team/deploy-runbook",
+        DraftInput(
+            title="Deploy Runbook",
+            summary="Blue-green deployment procedure.",
+            body="Drain traffic before switching.",
+            topic_path="team/ops/deploys",
+        ),
+    )
+
+    mpm = MemoryPluginManager(
+        agent_id="lead_1",
+        team_id=team_id,
+        named_agent_type="TeamArchitect",
+        verified_person_of=lambda _m: "alice",
+        is_team_lead=True,
+        pinned_memory_repository=pinned_repo,
+        knowledge_repository=kb_repo,
+        conversation_store=store,
+    )
+    class _AnyTaskManager(_TaskManager):
+        def render_execution_digest_markdown(self, *, task_id: str) -> str:
+            return ""
+
+        def summarize_task_history_markdown(
+            self, *, task_id: str, include_execution_digest: bool = True
+        ) -> str:
+            return ""
+
+        def render_task_runtime_timing_markdown(self, task_id: str, **kwargs) -> str:
+            return ""
+
+    engine = DefaultContextEngine(
+        agent_id="lead_1",
+        named_agent_type="TeamArchitect",
+        team_id=team_id,
+        is_team_lead=True,
+        logger=logging.getLogger("test.kb_engine"),
+        task_manager=_AnyTaskManager(),
+        conversation_store=store,
+        conversation_compactor=_ConversationCompactor(),
+        memory_plugin_manager=mpm,
+        system_prompt="System prompt text",
+        context_window_tokens=128_000,
+        reserved_output_tokens=4_000,
+        model=_CountingModel(),
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "Request Time Context:\n- 2026-12-20T10:00:00Z",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "Team Routing Context:\n- engineer",
+            verified_person_of=lambda _m: "alice",
+        ),
+    )
+    conv_id = "conv_kb_engine"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id=team_id,
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="task_kb_1",
+    )
+    req1 = _request(
+        incoming_content=Task(
+            task_id="task_kb_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Show me the Deploy Runbook steps.",
+        ),
+        incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        incoming_meta=MessageMeta(
+            from_agent_name="Alice",
+            conversation_id=conv_id,
+            msg_correlation_id="c_kb_1",
+        ),
+        incoming_message_json="{}",
+    )
+    a1 = engine.assemble(req1)
+    assert '<knowledge_catalog read_only="true">' in a1.stable_prompt
+    assert "team/deploy-runbook" in a1.stable_prompt
+    # Redundant volatile knowledge_recall is skipped when the frozen KB catalog is active.
+    assert not any(sec.name == "knowledge_recall" for sec in a1.sections)
+
+    # Add a second KB page mid-epoch -> Turn 2 keeps frozen stable_prompt identical and emits <kb_delta rev="1">.
+    svc.write(
+        sys_actor,
+        "team/rollback-guide",
+        DraftInput(
+            title="Rollback Guide",
+            summary="Immediate rollback steps.",
+            body="Revert tag and reload.",
+            topic_path="team/ops/deploys",
+        ),
+    )
+    req2 = _request(
+        incoming_content=Task(
+            task_id="task_kb_2",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="What if rollback is needed?",
+        ),
+        incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        incoming_meta=MessageMeta(
+            from_agent_name="Alice",
+            conversation_id=conv_id,
+            msg_correlation_id="c_kb_2",
+        ),
+        incoming_message_json="{}",
+    )
+    a2 = engine.assemble(req2)
+    assert a2.layer2_snapshot_sha256 == a1.layer2_snapshot_sha256
+    assert a2.stable_prompt == a1.stable_prompt
+    assert '<kb_delta rev="1">' in a2.layer2_deltas_text
+    assert "team/rollback-guide" in a2.layer2_deltas_text

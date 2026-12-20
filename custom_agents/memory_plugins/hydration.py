@@ -6,6 +6,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from custom_agents.memory_plugins.base import ContextVolatility, MemoryHydrationSection, MemoryPluginContext
+from custom_agents.turn_provenance import wrap_knowledge_catalog_block, wrap_recalled_memory_block
 from runtime_settings.memory_config import fact_summary_min_chars, plugin_settings
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
 from time_presentation import format_user_date, resolve_user_timezone
@@ -101,7 +102,7 @@ def _render_compact_memory_section(
                 min_summary_chars=min_summary_chars,
             )
         )
-    return "\n".join(lines)
+    return wrap_recalled_memory_block(bank, "\n".join(lines))
 
 
 class BaseHydrationPlugin:
@@ -336,4 +337,11 @@ class KnowledgeRecallPlugin(BaseHydrationPlugin):
         for hit in hits:
             summary = hit.page.summary or hit.snippet
             lines.append(f"- {hit.page.reference()}: {hit.page.title}" + (f" ({summary})" if summary else ""))
-        return [self._section(context, name="knowledge_recall", text="\n".join(lines), source="KnowledgeService.search")]
+        return [
+            self._section(
+                context,
+                name="knowledge_recall",
+                text=wrap_knowledge_catalog_block("\n".join(lines)),
+                source="KnowledgeService.search",
+            )
+        ]
