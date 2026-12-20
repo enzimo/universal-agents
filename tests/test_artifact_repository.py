@@ -32,6 +32,7 @@ from storage.artifact_repository import (
     create_artifact_repository,
     hold_person_artifacts_in_tx,
     purge_held_person_artifacts_in_tx,
+    purge_person_artifacts_for_history_cleanup_in_tx,
     restore_held_person_artifacts_in_tx,
 )
 from storage.config import resolve_storage_settings
@@ -487,3 +488,140 @@ def test_concurrent_add_reference_vs_sweep_never_creates_dangling_reference(tmp_
             # If sweep won first, add_reference MUST have returned False and zero references exist.
             assert final.state == STATE_SOFT_DELETED
             assert final.reference_count == 0
+
+
+def test_reregistering_unremoved_purged_path_supersedes_pending_unlink(tmp_path: Path) -> None:
+    """Re-registering a path whose prior purged row had file_removed_at_utc=NULL prevents sweeps from unlinking the new live file."""
+    repo = _repo(tmp_path, name="supersede.db")
+    p = tmp_path / "reused.txt"
+    p.write_text("v1", encoding="utf-8")
+
+    old_art = repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(p),
+        owner_canonical_user_id=ALICE,
+        retention_class=RETENTION_TRANSIENT,
+        created_at_utc="2025-01-01T00:00:00+00:00",
+    )
+    repo.soft_delete_artifact(
+        old_art.artifact_id,
+        team_id=TEAM,
+        verified_person_id=ALICE,
+        now_utc="2025-01-02T00:00:00+00:00",
+    )
+    s1 = repo.sweep_expired_artifacts(
+        cutoffs_by_class={},
+        soft_delete_grace_cutoff_utc="2025-01-10T00:00:00+00:00",
+        now_utc="2025-01-20T00:00:00+00:00",
+    )
+    assert s1.pending_file_removals == ((old_art.artifact_id, str(p)),)
+
+    # Simulate crash before unlink: a new live file is registered at the same path.
+    p.write_text("v2 live", encoding="utf-8")
+    new_art = repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(p),
+        owner_canonical_user_id=ALICE,
+        retention_class=RETENTION_TASK,
+        created_at_utc="2026-02-01T00:00:00+00:00",
+    )
+    assert new_art.artifact_id != old_art.artifact_id
+
+    # Next sweep must NOT return old_art in pending_file_removals, and old_art is marked superseded.
+    s2 = repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TRANSIENT: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2026-01-01T00:00:00+00:00",
+        now_utc="2026-02-02T00:00:00+00:00",
+    )
+    assert s2.pending_file_removals == ()
+    assert repo.list_unremoved_purged_artifacts() == []
+    old_row = repo.get_artifact(old_art.artifact_id, include_purged=True, system_override=True)
+    assert old_row is not None and old_row.file_removed_at_utc is not None
+
+
+def test_register_artifact_blocks_cross_owner_and_cross_team_path_takeover(tmp_path: Path) -> None:
+    """Re-registering an existing active or soft_deleted path under another owner or team raises ArtifactConflictError."""
+    repo = _repo(tmp_path, name="takeover.db")
+    p = tmp_path / "shared_collision.txt"
+    p.write_text("alice secret", encoding="utf-8")
+
+    alice_art = repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(p),
+        owner_canonical_user_id=ALICE,
+        sha256="alice_hash",
+    )
+
+    # Cross-owner and cross-team collisions on active row must fail.
+    with pytest.raises(ArtifactConflictError):
+        repo.register_artifact(team_id=TEAM, storage_path=str(p), owner_canonical_user_id=BOB)
+    with pytest.raises(ArtifactConflictError):
+        repo.register_artifact(team_id="other_team", storage_path=str(p), owner_canonical_user_id=ALICE)
+
+    # Cross-owner and cross-team collisions on soft_deleted row must also fail.
+    repo.soft_delete_artifact(alice_art.artifact_id, team_id=TEAM, verified_person_id=ALICE)
+    with pytest.raises(ArtifactConflictError):
+        repo.register_artifact(team_id=TEAM, storage_path=str(p), owner_canonical_user_id=BOB)
+    with pytest.raises(ArtifactConflictError):
+        repo.register_artifact(team_id="other_team", storage_path=str(p), owner_canonical_user_id=ALICE)
+
+    # Original owner in original team can still reactivate cleanly.
+    reactivated = repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(p),
+        owner_canonical_user_id=ALICE,
+        sha256="alice_hash_v2",
+    )
+    assert reactivated.artifact_id == alice_art.artifact_id
+    assert reactivated.sha256 == "alice_hash_v2"
+
+
+def test_history_cleanup_respects_cutoff_on_partial_conversation_and_purges_all_on_full_delete(
+    tmp_path: Path,
+) -> None:
+    """Partial-conversation age cleanup preserves newer turns' artifacts while full-conversation delete purges all unreferenced ones."""
+    repo = _repo(tmp_path, name="hist_cleanup.db")
+    old_art = repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(tmp_path / "conv_old.txt"),
+        owner_canonical_user_id=ALICE,
+        source_conversation_id="conv_partial",
+        source_task_id="t_old",
+        created_at_utc="2025-01-01T00:00:00+00:00",
+    )
+    new_art = repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(tmp_path / "conv_new.txt"),
+        owner_canonical_user_id=ALICE,
+        source_conversation_id="conv_partial",
+        source_task_id="t_new",
+        created_at_utc="2026-02-01T00:00:00+00:00",
+    )
+
+    # Partial age cleanup with cutoff_utc=2025-06-01 purges only old_art and preserves new_art.
+    with repo._write() as conn:
+        pending_partial = purge_person_artifacts_for_history_cleanup_in_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            person_id=ALICE,
+            conversation_ids=["conv_partial"],
+            task_ids=["t_old"],
+            cutoff_utc="2025-06-01T00:00:00+00:00",
+        )
+    assert [aid for aid, _ in pending_partial] == [old_art.artifact_id]
+    assert repo.get_artifact(new_art.artifact_id, team_id=TEAM, verified_person_id=ALICE) is not None
+
+    # Full-conversation delete (cutoff_utc=None) purges remaining unreferenced new_art as well.
+    with repo._write() as conn:
+        pending_full = purge_person_artifacts_for_history_cleanup_in_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            person_id=ALICE,
+            conversation_ids=["conv_partial"],
+            cutoff_utc=None,
+        )
+    purged_ids = {aid for aid, _ in pending_full}
+    assert new_art.artifact_id in purged_ids
+    assert repo.get_artifact(new_art.artifact_id, team_id=TEAM, verified_person_id=ALICE) is None

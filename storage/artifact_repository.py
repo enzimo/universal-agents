@@ -693,9 +693,13 @@ def purge_person_artifacts_for_history_cleanup_in_tx(
 
     matched: dict[str, str] = {}
     if clean_convs:
+        cutoff_clause = f"AND a.created_at_utc < {b}" if cutoff_utc else ""
         for start in range(0, len(clean_convs), 200):
             chunk = clean_convs[start : start + 200]
             placeholders = ", ".join(b for _ in chunk)
+            params_conv: list[Any] = [clean_team, clean_person, STATE_ACTIVE, STATE_SOFT_DELETED, *chunk]
+            if cutoff_utc:
+                params_conv.append(cutoff_utc)
             rows = conn.execute(
                 f"""
                 SELECT a.artifact_id, a.storage_path
@@ -704,11 +708,12 @@ def purge_person_artifacts_for_history_cleanup_in_tx(
                   AND a.owner_canonical_user_id = {b}
                   AND a.state IN ({b}, {b})
                   AND a.source_conversation_id IN ({placeholders})
+                  {cutoff_clause}
                   AND NOT EXISTS (
                       SELECT 1 FROM {_ARTIFACT_REFS_TABLE} r WHERE r.artifact_id = a.artifact_id
                   )
                 """,
-                (clean_team, clean_person, STATE_ACTIVE, STATE_SOFT_DELETED, *chunk),
+                tuple(params_conv),
             ).fetchall()
             for row in rows:
                 matched[str(row["artifact_id"])] = str(row["storage_path"] or "")
@@ -796,22 +801,29 @@ def list_unremoved_purged_artifacts_in_tx(
     if not table_exists(conn, dialect, _ARTIFACTS_TABLE):
         return []
     b = dialect.bind
-    clauses = [f"state = {b}", "file_removed_at_utc IS NULL"]
-    params: list[Any] = [STATE_PURGED]
+    clauses = [
+        f"a.state = {b}",
+        "a.file_removed_at_utc IS NULL",
+        (
+            f"NOT EXISTS (SELECT 1 FROM {_ARTIFACTS_TABLE} live "
+            f"WHERE live.storage_path = a.storage_path AND live.state != {b})"
+        ),
+    ]
+    params: list[Any] = [STATE_PURGED, STATE_PURGED]
     if team_id:
-        clauses.append(f"team_id = {b}")
+        clauses.append(f"a.team_id = {b}")
         params.append(team_id)
     if person_id:
-        clauses.append(f"owner_canonical_user_id = {b}")
+        clauses.append(f"a.owner_canonical_user_id = {b}")
         params.append(person_id)
     safe_limit = max(1, min(int(limit or 500), 2000))
     params.append(safe_limit)
     rows = conn.execute(
         f"""
-        SELECT artifact_id, storage_path
-        FROM {_ARTIFACTS_TABLE}
+        SELECT a.artifact_id, a.storage_path
+        FROM {_ARTIFACTS_TABLE} a
         WHERE {' AND '.join(clauses)}
-        ORDER BY purged_at_utc ASC, artifact_id ASC
+        ORDER BY a.purged_at_utc ASC, a.artifact_id ASC
         LIMIT {b}
         """,
         tuple(params),
@@ -1359,6 +1371,23 @@ class _RelationalArtifactRepository:
                     raise ArtifactConflictError(
                         f"Storage path {norm_path!r} belongs to held artifact {existing_id} and cannot be overwritten."
                     )
+                existing_team = str(existing["team_id"] or "")
+                existing_owner = str(existing["owner_canonical_user_id"] or "")
+                if existing_team != clean_team or existing_owner != clean_owner:
+                    raise ArtifactConflictError(
+                        f"Storage path {norm_path!r} belongs to another owner or team and cannot be taken over."
+                    )
+                # Mark any prior unremoved purged tombstones at this path as superseded
+                # so a later sweep never unlinks the reactivated/active file on disk.
+                conn.execute(
+                    f"""
+                    UPDATE {_ARTIFACTS_TABLE}
+                    SET file_removed_at_utc = {b},
+                        updated_at_utc = {b}
+                    WHERE storage_path = {b} AND state = {b} AND file_removed_at_utc IS NULL
+                    """,
+                    (now, now, norm_path, STATE_PURGED),
+                )
                 if existing_state == STATE_SOFT_DELETED:
                     conn.execute(
                         f"""
@@ -1449,6 +1478,17 @@ class _RelationalArtifactRepository:
                 assert loaded is not None
                 return loaded
 
+            # Mark any prior unremoved purged tombstones at this path as superseded
+            # so a later sweep never unlinks the newly registered file on disk.
+            conn.execute(
+                f"""
+                UPDATE {_ARTIFACTS_TABLE}
+                SET file_removed_at_utc = {b},
+                    updated_at_utc = {b}
+                WHERE storage_path = {b} AND state = {b} AND file_removed_at_utc IS NULL
+                """,
+                (now, now, norm_path, STATE_PURGED),
+            )
             artifact_id = new_id("art")
             conn.execute(
                 f"""
