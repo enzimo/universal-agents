@@ -891,3 +891,198 @@ def test_turn_telemetry_attaches_cache_cost_and_manifest_metadata_without_privat
     assert len(telemetry_logs) == 1
     assert "person_raw_secret_77" not in telemetry_logs[0]
     assert "offloaded_count=1" in telemetry_logs[0]
+
+
+def test_same_person_concurrent_lanes_report_no_false_divergence():
+    clear_rejected_extended_ttl_routes()
+    host = SimpleNamespace(
+        id="lead-concurrent-same-person",
+        team_id="team-alpha",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_provider="openai",
+        model_id="gpt-4o",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={"enabled": True, "strategy": "auto", "ttl": "auto", "upkeep_reasoning_effort": "low"},
+    )
+
+    class _InterleavingTwoCallModel(_CapturingMultiToolModel):
+        def __init__(self) -> None:
+            super().__init__(model_id="gpt-4o", emit_tool_call=True)
+            self._call_counts_by_prompt: dict[str, int] = {}
+
+        async def stream(
+            self,
+            messages,
+            tool_specs=None,
+            system_prompt=None,
+            *,
+            tool_choice=None,
+            system_prompt_content=None,
+            invocation_state=None,
+            dynamic_trailing_blocks: int = 0,
+            **kwargs,
+        ):
+            del tool_choice, system_prompt_content, invocation_state, kwargs
+            first_text = ""
+            if messages and isinstance(messages[0].get("content"), list):
+                first_text = str(messages[0]["content"][0].get("text") or "")
+            count = self._call_counts_by_prompt.get(first_text, 0) + 1
+            self._call_counts_by_prompt[first_text] = count
+            self.observed_calls.append(
+                {
+                    "first_text": first_text,
+                    "call_index": count,
+                    "cache_config": self.config.get("cache_config"),
+                    "dynamic_trailing_blocks": dynamic_trailing_blocks,
+                }
+            )
+            yield {"messageStart": {"role": "assistant"}}
+            if count == 1:
+                yield {"contentBlockStart": {"start": {"toolUse": {"name": "sync_tool", "toolUseId": f"call_{first_text}"}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                yield {"metadata": {"usage": {"inputTokens": 120, "outputTokens": 15, "totalTokens": 135}, "metrics": {"latencyMs": 3}}}
+                return
+            yield {"contentBlockDelta": {"delta": {"text": "Finished."}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"metadata": {"usage": {"inputTokens": 150, "outputTokens": 10, "totalTokens": 160}, "metrics": {"latencyMs": 3}}}
+
+    async def _run_interleaved(
+        *,
+        extra_turn_ctx_a: dict[str, Any],
+        extra_turn_ctx_b: dict[str, Any],
+    ):
+        both_started = asyncio.Event()
+        arrivals = 0
+
+        @tool
+        async def sync_tool() -> str:
+            """Wait until both concurrent lanes complete call 1 so their calls interleave."""
+            nonlocal arrivals
+            arrivals += 1
+            if arrivals >= 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=5.0)
+            return "synced"
+
+        shared_model = _InterleavingTwoCallModel()
+        lane_a = Agent(model=shared_model, tools=[sync_tool], system_prompt="sys", sort_tools=True, callback_handler=None)
+        lane_b = Agent(model=shared_model, tools=[sync_tool], system_prompt="sys", sort_tools=True, callback_handler=None)
+        register_prompt_cache_middleware(lane_a, agent=host, scope_secret=b"2" * 32)
+        register_prompt_cache_middleware(lane_b, agent=host, scope_secret=b"2" * 32)
+
+        state_a: dict[str, Any] = {
+            PROMPT_CACHE_TURN_CONTEXT_KEY: {
+                "provider": "openai",
+                "model_id": "gpt-4o",
+                "verified_person_id": "alice",
+                "is_team_lead": True,
+                **extra_turn_ctx_a,
+            },
+            "request_state": {},
+        }
+        state_b: dict[str, Any] = {
+            PROMPT_CACHE_TURN_CONTEXT_KEY: {
+                "provider": "openai",
+                "model_id": "gpt-4o",
+                "verified_person_id": "alice",
+                "is_team_lead": True,
+                **extra_turn_ctx_b,
+            },
+            "request_state": {},
+        }
+
+        await asyncio.gather(
+            lane_a.invoke_async("Lane A request", invocation_state=state_a),
+            lane_b.invoke_async("Lane B request", invocation_state=state_b),
+        )
+        return shared_model, state_a, state_b
+
+    # 1. Two concurrent lanes for the same person with no task IDs
+    model_1, state_a1, state_b1 = asyncio.run(
+        _run_interleaved(extra_turn_ctx_a={}, extra_turn_ctx_b={})
+    )
+    checks_a1 = state_a1["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]
+    checks_b1 = state_b1["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]
+    assert [(c["first_call"], c["diverged_at"]) for c in checks_a1] == [(True, "none"), (False, "none")]
+    assert [(c["first_call"], c["diverged_at"]) for c in checks_b1] == [(True, "none"), (False, "none")]
+    # Provider cache key is identical across both lanes (lane key is never added to it)
+    cache_keys_1 = {call["cache_config"].cache_key for call in model_1.observed_calls}
+    assert len(cache_keys_1) == 1
+    assert next(iter(cache_keys_1))
+
+    # 2. Two concurrent lanes for the same person AND same conversation with distinct root tasks
+    model_2, state_a2, state_b2 = asyncio.run(
+        _run_interleaved(
+            extra_turn_ctx_a={"conversation_id": "conv-shared", "top_level_task_id": "task-lane-a"},
+            extra_turn_ctx_b={"conversation_id": "conv-shared", "top_level_task_id": "task-lane-b"},
+        )
+    )
+    checks_a2 = state_a2["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]
+    checks_b2 = state_b2["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]
+    assert [(c["first_call"], c["diverged_at"]) for c in checks_a2] == [(True, "none"), (False, "none")]
+    assert [(c["first_call"], c["diverged_at"]) for c in checks_b2] == [(True, "none"), (False, "none")]
+    cache_keys_2 = {call["cache_config"].cache_key for call in model_2.observed_calls}
+    assert cache_keys_2 == cache_keys_1
+
+
+def test_middleware_preserves_higher_incoming_dynamic_trailing_blocks():
+    from strands.middleware import InvokeModelStage
+
+    clear_rejected_extended_ttl_routes()
+
+    @tool
+    def ping_tool() -> str:
+        """Return pong."""
+        return "pong"
+
+    base_model = _CapturingMultiToolModel()
+    host = SimpleNamespace(
+        id="lead-trailing",
+        team_id="team-alpha",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={"enabled": True, "strategy": "auto", "ttl": "auto", "upkeep_reasoning_effort": "low"},
+    )
+    strands_agent = Agent(
+        model=base_model,
+        tools=[ping_tool],
+        system_prompt="Lead system prompt.",
+        sort_tools=True,
+        callback_handler=None,
+    )
+    # Simulate an outer Strands middleware setting dynamic_trailing_blocks=2 before Wrap runs.
+    strands_agent.add_middleware(
+        InvokeModelStage.Input,
+        lambda ctx: ctx.replace(dynamic_trailing_blocks=2),
+    )
+    register_prompt_cache_middleware(strands_agent, agent=host, scope_secret=b"3" * 32)
+
+    stable_block = "Stable team context."
+    invocation_state = {
+        PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY: 1,
+        PROMPT_CACHE_TURN_CONTEXT_KEY: {
+            "provider": "anthropic",
+            "model_id": "claude-sonnet-4-5-20250929",
+            "verified_person_id": "alice",
+            "is_team_lead": True,
+            "stable_prompt": stable_block,
+        },
+        "request_state": {},
+    }
+    strands_agent([{"text": stable_block}, {"text": "Dynamic prompt."}], invocation_state=invocation_state)
+
+    assert len(base_model.observed_calls) == 2
+    assert base_model.observed_calls[0]["dynamic_trailing_blocks"] == 2
+    assert base_model.observed_calls[1]["dynamic_trailing_blocks"] == 2
+    checks = invocation_state["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]
+    assert [c["dynamic_trailing_blocks"] for c in checks] == [2, 2]
+    assert [c["stable_boundary_applied"] for c in checks] == [True, False]

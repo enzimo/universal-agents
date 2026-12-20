@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -115,6 +116,18 @@ class HygieneDecision:
     reason: str
 
 
+@dataclass(frozen=True)
+class _TextMetrics:
+    """Precomputed structural ratios shared across hygiene classification passes."""
+
+    markup_ratio: float
+    long_line_ratio: float
+    space_ratio: float
+
+
+_UNMATCHED = object()
+
+
 def positive_int(value: Any) -> Optional[int]:
     """Return ``int(value)`` when strictly positive, else ``None``."""
 
@@ -200,13 +213,14 @@ def classify_tool_result_text(
 ) -> Optional[HygieneDecision]:
     """Classify a tool-result text block against all 12 hygiene categories.
 
-    Semantic categories (``json_large``, ``log_or_trace``, ``csv_or_table``,
-    ``agent_transcript``, ``code_file``) are evaluated structurally before
-    pure-noise categories regardless of token count. When a result matches a
-    semantic category, only that category's ingestion threshold applies and
-    pure-noise detectors are skipped so normal tracebacks, source files, and
-    diffs containing strings like ``self.__dict__`` or ``<header>`` reach the
-    model whole.
+    Valid structured JSON is checked first so compact single-line JSON and
+    communications payloads are never misrouted to minified-noise detectors.
+    Otherwise, payloads that already look like markup or minified output
+    (markup character ratio at least 0.30 or more than 30 percent long lines)
+    run the pure-noise pass first so HTML pages containing inline ``||``
+    expressions or repeated timestamps still offload eagerly as markup. Clean
+    text runs semantic categories first so tracebacks, source files, diffs,
+    and tables below their ingestion threshold reach the model whole.
     """
 
     if not text or is_managed_replacement(text):
@@ -215,16 +229,115 @@ def classify_tool_result_text(
     normalized = text[:_CLASSIFY_SCAN_CHARS]
     lower = normalized.lower()
 
-    for name in SEMANTIC_FILTER_ORDER:
-        filter_config = merged_filter_config(filters, name)
-        structural_reason = _match_semantic_structure(
-            name,
-            text=text,
+    json_decision = _classify_json_semantic(
+        text=text,
+        filters=filters,
+        token_count=token_count,
+        max_tokens_per_call=max_tokens_per_call,
+    )
+    if json_decision is not _UNMATCHED:
+        return json_decision  # type: ignore[return-value]
+
+    metrics = _measure_text_metrics(normalized)
+    noise_first = metrics.markup_ratio >= 0.30 or metrics.long_line_ratio > 0.30
+
+    if noise_first:
+        noise_decision = _classify_noise(
             normalized=normalized,
             lower=lower,
+            metrics=metrics,
+            filters=filters,
+            token_count=token_count,
+            max_tokens_per_call=max_tokens_per_call,
         )
+        if noise_decision is not None:
+            return noise_decision
+        semantic_after_noise = _classify_non_json_semantic(
+            normalized=normalized,
+            lower=lower,
+            metrics=metrics,
+            filters=filters,
+            token_count=token_count,
+            max_tokens_per_call=max_tokens_per_call,
+        )
+        return None if semantic_after_noise is _UNMATCHED else semantic_after_noise  # type: ignore[return-value]
+
+    semantic_decision = _classify_non_json_semantic(
+        normalized=normalized,
+        lower=lower,
+        metrics=metrics,
+        filters=filters,
+        token_count=token_count,
+        max_tokens_per_call=max_tokens_per_call,
+    )
+    if semantic_decision is not _UNMATCHED:
+        return semantic_decision  # type: ignore[return-value]
+
+    return _classify_noise(
+        normalized=normalized,
+        lower=lower,
+        metrics=metrics,
+        filters=filters,
+        token_count=token_count,
+        max_tokens_per_call=max_tokens_per_call,
+    )
+
+
+def _classify_json_semantic(
+    *,
+    text: str,
+    filters: Optional[Mapping[str, Any]],
+    token_count: int,
+    max_tokens_per_call: Optional[int],
+) -> object:
+    stripped = text.strip()
+    if not stripped.startswith(("{", "[")):
+        return _UNMATCHED
+    try:
+        parsed = json.loads(stripped)
+    except (TypeError, ValueError):
+        return _UNMATCHED
+    if not _json_large_signal(parsed):
+        return _UNMATCHED
+    filter_config = merged_filter_config(filters, "json_large")
+    if not filter_config.get("enabled", True):
+        return None
+    threshold = resolve_ingestion_trigger_tokens(
+        "json_large",
+        filter_config,
+        max_tokens_per_call=max_tokens_per_call,
+    )
+    if bool(filter_config.get("comms_json_lenient", True)) and _looks_like_comms_json(parsed):
+        comms_trigger = positive_int(filter_config.get("comms_json_trigger_tokens")) or 30000
+        if token_count < max(threshold, comms_trigger):
+            return None
+    if token_count >= threshold:
+        return HygieneDecision(
+            filter_name="json_large",
+            reason="large or repetitive JSON payload detected",
+        )
+    return None
+
+
+def _classify_non_json_semantic(
+    *,
+    normalized: str,
+    lower: str,
+    metrics: _TextMetrics,
+    filters: Optional[Mapping[str, Any]],
+    token_count: int,
+    max_tokens_per_call: Optional[int],
+) -> object:
+    for name in SEMANTIC_FILTER_ORDER:
+        if name == "json_large":
+            continue
+        matcher = _SIMPLE_MATCHERS.get(name)
+        if matcher is None:
+            continue
+        structural_reason = matcher(normalized, lower, metrics)
         if structural_reason is None:
             continue
+        filter_config = merged_filter_config(filters, name)
         if not filter_config.get("enabled", True):
             return None
         threshold = resolve_ingestion_trigger_tokens(
@@ -232,20 +345,21 @@ def classify_tool_result_text(
             filter_config,
             max_tokens_per_call=max_tokens_per_call,
         )
-        if name == "json_large":
-            reason = _match_json_large(
-                text,
-                filter_config,
-                token_count=token_count,
-                threshold=threshold,
-            )
-            if reason is not None and token_count >= threshold:
-                return HygieneDecision(filter_name=name, reason=reason)
-            return None
         if token_count >= threshold:
             return HygieneDecision(filter_name=name, reason=structural_reason)
         return None
+    return _UNMATCHED
 
+
+def _classify_noise(
+    *,
+    normalized: str,
+    lower: str,
+    metrics: _TextMetrics,
+    filters: Optional[Mapping[str, Any]],
+    token_count: int,
+    max_tokens_per_call: Optional[int],
+) -> Optional[HygieneDecision]:
     for name in NOISE_FILTER_ORDER:
         filter_config = merged_filter_config(filters, name)
         if not filter_config.get("enabled", True):
@@ -257,15 +371,10 @@ def classify_tool_result_text(
         )
         if token_count < threshold:
             continue
-        reason = _match_filter(
-            name,
-            text=text,
-            normalized=normalized,
-            lower=lower,
-            config=filter_config,
-            token_count=token_count,
-            threshold=threshold,
-        )
+        matcher = _SIMPLE_MATCHERS.get(name)
+        if matcher is None:
+            continue
+        reason = matcher(normalized, lower, metrics)
         if reason:
             return HygieneDecision(filter_name=name, reason=reason)
     return None
@@ -364,50 +473,10 @@ def _bounded_preview_budgets(
     return scaled_head, scaled_tail
 
 
-def _match_filter(
-    name: str,
-    *,
-    text: str,
-    normalized: str,
-    lower: str,
-    config: Mapping[str, Any],
-    token_count: int,
-    threshold: int,
+def _match_html_document(
+    _normalized: str, lower: str, metrics: _TextMetrics
 ) -> Optional[str]:
-    if name == "json_large":
-        return _match_json_large(text, config, token_count=token_count, threshold=threshold)
-    matcher = _SIMPLE_MATCHERS.get(name)
-    if matcher is None:
-        return None
-    return matcher(normalized, lower)
-
-
-def _match_semantic_structure(
-    name: str,
-    *,
-    text: str,
-    normalized: str,
-    lower: str,
-) -> Optional[str]:
-    if name == "json_large":
-        stripped = text.strip()
-        if not stripped.startswith(("{", "[")):
-            return None
-        try:
-            parsed = json.loads(stripped)
-        except (TypeError, ValueError):
-            return None
-        if _json_large_signal(parsed):
-            return "large or repetitive JSON payload detected"
-        return None
-    matcher = _SIMPLE_MATCHERS.get(name)
-    if matcher is None:
-        return None
-    return matcher(normalized, lower)
-
-
-def _match_html_document(normalized: str, lower: str) -> Optional[str]:
-    if _markup_char_ratio(normalized) < 0.30:
+    if metrics.markup_ratio < 0.30:
         return None
     if any(
         marker in lower
@@ -419,8 +488,10 @@ def _match_html_document(normalized: str, lower: str) -> Optional[str]:
     return None
 
 
-def _match_javascript_or_bundle(normalized: str, lower: str) -> Optional[str]:
-    if not (_long_line_ratio(normalized) > 0.30 or _space_ratio(normalized) < 0.08):
+def _match_javascript_or_bundle(
+    normalized: str, lower: str, metrics: _TextMetrics
+) -> Optional[str]:
+    if not (metrics.long_line_ratio > 0.30 or metrics.space_ratio < 0.08):
         return None
     if any(
         marker in lower
@@ -442,39 +513,47 @@ def _match_javascript_or_bundle(normalized: str, lower: str) -> Optional[str]:
     return None
 
 
-def _match_css_or_style_blob(normalized: str, lower: str) -> Optional[str]:
+def _match_css_or_style_blob(
+    _normalized: str, lower: str, metrics: _TextMetrics
+) -> Optional[str]:
     prop_count = _count_matches(
         lower, ("@media", "font-", "display:", "color:", "margin:", "padding:")
     )
     if prop_count >= 10:
         return "CSS/style payload detected"
     if ("<style>" in lower or "<style " in lower) and (
-        prop_count >= 4 or _long_line_ratio(normalized) > 0.30
+        prop_count >= 4 or metrics.long_line_ratio > 0.30
     ):
         return "CSS/style payload detected"
     return None
 
 
-def _match_base64_or_binary_like(normalized: str, lower: str) -> Optional[str]:
+def _match_base64_or_binary_like(
+    normalized: str, lower: str, metrics: _TextMetrics
+) -> Optional[str]:
     if _BASE64_RUN_RE.search(normalized):
         return "long base64-like run detected"
     if ("base64," in lower or "data:image/" in lower) and (
         _BASE64_DATA_URI_RUN_RE.search(normalized)
-        or _long_line_ratio(normalized) > 0.25
-        or _space_ratio(normalized) < 0.08
+        or metrics.long_line_ratio > 0.25
+        or metrics.space_ratio < 0.08
     ):
         return "base64/data URI payload detected"
     return None
 
 
-def _match_minified_or_low_entropy_noise(normalized: str, _lower: str) -> Optional[str]:
-    if _long_line_ratio(normalized) > 0.55 and _space_ratio(normalized) < 0.08:
+def _match_minified_or_low_entropy_noise(
+    _normalized: str, _lower: str, metrics: _TextMetrics
+) -> Optional[str]:
+    if metrics.long_line_ratio > 0.55 and metrics.space_ratio < 0.08:
         return "minified or low-whitespace payload detected"
     return None
 
 
-def _match_xml_or_svg(normalized: str, lower: str) -> Optional[str]:
-    if _markup_char_ratio(normalized) < 0.30:
+def _match_xml_or_svg(
+    normalized: str, lower: str, metrics: _TextMetrics
+) -> Optional[str]:
+    if metrics.markup_ratio < 0.30:
         return None
     if any(
         marker in lower
@@ -486,7 +565,9 @@ def _match_xml_or_svg(normalized: str, lower: str) -> Optional[str]:
     return None
 
 
-def _match_log_or_trace(normalized: str, _lower: str) -> Optional[str]:
+def _match_log_or_trace(
+    normalized: str, _lower: str, _metrics: _TextMetrics
+) -> Optional[str]:
     if _count_matches(
         normalized, ("Traceback", "Exception", "Caused by", " ERROR ", " WARN ", " INFO ", " DEBUG ")
     ) >= 6:
@@ -496,13 +577,17 @@ def _match_log_or_trace(normalized: str, _lower: str) -> Optional[str]:
     return None
 
 
-def _match_csv_or_table(normalized: str, _lower: str) -> Optional[str]:
+def _match_csv_or_table(
+    normalized: str, _lower: str, _metrics: _TextMetrics
+) -> Optional[str]:
     if _looks_like_csv_or_table(normalized):
         return "large tabular payload detected"
     return None
 
 
-def _match_html_boilerplate_text(_normalized: str, lower: str) -> Optional[str]:
+def _match_html_boilerplate_text(
+    _normalized: str, lower: str, _metrics: _TextMetrics
+) -> Optional[str]:
     if _count_matches(
         lower, ("cookie", "privacy", "subscribe", "sign in", "related articles", "advertisement")
     ) >= 8:
@@ -510,7 +595,9 @@ def _match_html_boilerplate_text(_normalized: str, lower: str) -> Optional[str]:
     return None
 
 
-def _match_agent_transcript(_normalized: str, lower: str) -> Optional[str]:
+def _match_agent_transcript(
+    _normalized: str, lower: str, _metrics: _TextMetrics
+) -> Optional[str]:
     if _count_matches(
         lower, ("assistant:", "user:", "tool:", "thought:", "action:", "observation:")
     ) >= 8:
@@ -518,11 +605,13 @@ def _match_agent_transcript(_normalized: str, lower: str) -> Optional[str]:
     return None
 
 
-def _match_code_file(normalized: str, _lower: str) -> Optional[str]:
+def _match_code_file(
+    normalized: str, _lower: str, metrics: _TextMetrics
+) -> Optional[str]:
     if (
-        _markup_char_ratio(normalized) >= 0.30
-        or _long_line_ratio(normalized) > 0.30
-        or _space_ratio(normalized) < 0.08
+        metrics.markup_ratio >= 0.30
+        or metrics.long_line_ratio > 0.30
+        or metrics.space_ratio < 0.08
     ):
         return None
     if _count_matches(
@@ -532,7 +621,7 @@ def _match_code_file(normalized: str, _lower: str) -> Optional[str]:
     return None
 
 
-_SIMPLE_MATCHERS: Dict[str, Callable[[str, str], Optional[str]]] = {
+_SIMPLE_MATCHERS: Dict[str, Callable[[str, str, _TextMetrics], Optional[str]]] = {
     "html_document": _match_html_document,
     "javascript_or_bundle": _match_javascript_or_bundle,
     "css_or_style_blob": _match_css_or_style_blob,
@@ -545,29 +634,6 @@ _SIMPLE_MATCHERS: Dict[str, Callable[[str, str], Optional[str]]] = {
     "agent_transcript": _match_agent_transcript,
     "code_file": _match_code_file,
 }
-
-
-def _match_json_large(
-    text: str,
-    config: Mapping[str, Any],
-    *,
-    token_count: int,
-    threshold: int,
-) -> Optional[str]:
-    stripped = text.strip()
-    if not stripped.startswith(("{", "[")):
-        return None
-    try:
-        parsed = json.loads(stripped)
-    except (TypeError, ValueError):
-        return None
-    if bool(config.get("comms_json_lenient", True)) and _looks_like_comms_json(parsed):
-        comms_trigger = positive_int(config.get("comms_json_trigger_tokens")) or 30000
-        if token_count < max(threshold, comms_trigger):
-            return None
-    if _json_large_signal(parsed):
-        return "large or repetitive JSON payload detected"
-    return None
 
 
 def _json_large_signal(value: Any) -> bool:
@@ -612,15 +678,27 @@ def _space_ratio(text: str) -> float:
     return sum(1 for char in text if char.isspace()) / len(text)
 
 
+def _measure_text_metrics(text: str) -> _TextMetrics:
+    return _TextMetrics(
+        markup_ratio=_markup_char_ratio(text),
+        long_line_ratio=_long_line_ratio(text),
+        space_ratio=_space_ratio(text),
+    )
+
+
 def _looks_like_csv_or_table(text: str) -> bool:
     lines = [line for line in text.splitlines() if line.strip()]
     if len(lines) < 25:
         return False
     comma_counts = [line.count(",") for line in lines[:50]]
     pipe_counts = [line.count("|") for line in lines[:50]]
-    return (
-        max(comma_counts or [0]) >= 3 and len(set(comma_counts[:20])) <= 4
-    ) or max(pipe_counts or [0]) >= 3
+    has_consistent_commas = (
+        sum(1 for count in comma_counts[:20] if count >= 3) >= 5
+        and len(set(comma_counts[:20])) <= 4
+    )
+    pipe_freq = Counter(count for count in pipe_counts if count >= 3)
+    has_consistent_pipes = any(freq >= 5 for freq in pipe_freq.values())
+    return has_consistent_commas or has_consistent_pipes
 
 
 __all__ = [

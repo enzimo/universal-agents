@@ -3051,6 +3051,15 @@ class LLMTurnExecutor:
                             "verified_person_id": getattr(
                                 telemetry_ctx, "owner_canonical_user_id", None
                             ),
+                            "conversation_id": getattr(
+                                telemetry_ctx, "conversation_id", None
+                            )
+                            or getattr(turn.msg_meta, "conversation_id", None),
+                            "top_level_task_id": getattr(
+                                telemetry_ctx, "top_level_task_id", None
+                            ),
+                            "task_id": getattr(telemetry_ctx, "task_id", None)
+                            or getattr(turn, "task_id", None),
                             "is_scheduled": bool(
                                 getattr(telemetry_ctx, "schedule_id", None)
                                 or getattr(turn.msg_meta, "schedule_id", None)

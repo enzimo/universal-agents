@@ -6437,23 +6437,30 @@ format, a folder with `manifest.json` naming its agent, team and task, because
 `inspect_tool_result_artifact` is the only way an agent reads it back.
 Ingestion-time hygiene runs once in `AfterToolCallEvent` before the model sees
 the tool result, independently of whether `max_tokens_per_call` is set.
-Semantic categories (`json_large`, `log_or_trace`, `csv_or_table`,
-`agent_transcript`, `code_file`) are checked structurally before pure-noise
-categories regardless of token count, and default their
+Valid structured JSON is classified first so compact single-line JSON and
+communications payloads are never hijacked by minified-noise detectors.
+Otherwise, payloads that already look like markup or minified output
+(angle-bracket markup density at or above 30% or more than 30% long lines)
+run pure-noise detectors first so HTML documents carrying inline `||`
+expressions or repeated timestamps still offload eagerly as markup, while
+clean text checks semantic categories (`log_or_trace`, `csv_or_table`,
+`agent_transcript`, `code_file`) structurally before pure-noise categories
+regardless of token count. Semantic categories default their
 `ingestion_trigger_tokens` to `max_tokens_per_call` (or 6,250 tokens when
-unset) unless explicitly overridden; when a result matches a semantic category
-below its threshold, pure-noise detectors are skipped so normal tracebacks,
-diffs, and source files containing markers like `self.__dict__`, `<header>`,
-or inline `<svg>` reach the model whole. Pure-noise categories
+unset) unless explicitly overridden; when clean text matches a semantic
+category below its threshold, pure-noise detectors are skipped so normal
+tracebacks, diffs, and source files containing markers like `self.__dict__`,
+`<header>`, or inline `<svg>` reach the model whole. Pure-noise categories
 (`html_document`, `javascript_or_bundle`, `css_or_style_blob`,
 `base64_or_binary_like`, `minified_or_low_entropy_noise`, `xml_or_svg`,
 `html_boilerplate_text`) require structural noise signals alongside anchored
 markers (for example, angle-bracket markup density at or above 30% for HTML
-and XML/SVG, or long-line/low-whitespace ratios for JavaScript bundles) and
-offload only when the serialized replacement payload is meaningfully smaller
-than the original block (at most 60% of the original token count, checked
-before writing any artifact so small blobs near low thresholds stay inline
-instead of adding overhead). `file_read`, `inspect_tool_result_artifact`,
+and XML/SVG, or long-line/low-whitespace ratios for JavaScript bundles),
+pipe-delimited tables require at least five lines with the same pipe count of
+three or more, and offload runs only when the serialized replacement payload
+is meaningfully smaller than the original block (at most 60% of the original
+token count, checked before writing any artifact so small blobs near low
+thresholds stay inline instead of adding overhead). `file_read`, `inspect_tool_result_artifact`,
 nested `in_tool_script` calls, and structured output tools are exempt from
 eager hygiene offload (per-call limits and overflow reduction still protect
 the window). Because noisy outputs are cleaned once at ingestion, `FilteredToolResultConversationManager` does not
@@ -11061,11 +11068,13 @@ direct database connections or widening trust boundaries:
   prompt-cache middleware (`custom_agents/context_cache_diagnostics.py`),
   `effective_dynamic_trailing_blocks` forwards that trailing count only while
   the latest user message is still the initial two-block prompt message (exact
-  first-block match with no `toolResult` blocks) and passes `0` once any
-  `toolResult` message follows, so cache-point providers (Anthropic, Bedrock,
-  LiteLLM Claude routes) place the managed conversation cache point after the
-  stable block on the first call of a turn and at the end of the latest
-  `toolResult` message on every subsequent inner-loop call within the
+  first-block match with no `toolResult` blocks) and uses `0` for its own count
+  once any `toolResult` message follows, combining with any higher incoming
+  `context.dynamic_trailing_blocks` via `max(...)` so outer Strands middleware
+  trailing counts are preserved; cache-point providers (Anthropic, Bedrock,
+  LiteLLM Claude routes) therefore place the managed conversation cache point
+  after the stable block on the first call of a turn and at the end of the
+  latest `toolResult` message on every subsequent inner-loop call within the
   4-cache-point budget. Placing the single conversation cache point after the
   stable block (`S` tokens) rather than at the end of the initial message
   (`S + D` tokens) saves roughly `1.15S + 0.25D` input-token equivalents on
@@ -11089,7 +11098,9 @@ direct database connections or widening trust boundaries:
   - `register_prompt_cache_middleware` registers an `InvokeModelStage.Wrap`
     middleware in `custom_agents/strands_agent_builder.py` that computes the
     privacy-safe scope+prefix `prompt_cache_key`, runs a thread-safe bounded
-    `PrefixDivergenceTracker` (reusing shared SHA-256 helpers with
+    `PrefixDivergenceTracker` keyed per `(scope_hash, lane_key)` so concurrent
+    lanes for the same person stay isolated without adding the lane key to the
+    provider cache key or logs (reusing shared SHA-256 helpers with
     `custom_agents/context_debug_dump.py` and memoizing per-message digests
     across inner-loop calls so hashing stays linear in newly appended
     messages), logs `event=prompt_cache_prefix_check` with

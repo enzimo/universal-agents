@@ -565,3 +565,125 @@ def test_small_noise_blobs_skip_offload_when_replacement_not_meaningfully_smalle
     assert payload["filter"] == "javascript_or_bundle"
     assert len(replaced_text) // 4 <= int((len(large_js) // 4) * 0.6)
     assert len(list(realistic_root.rglob("manifest.json"))) == 1
+
+
+def test_shell_html_pages_with_inline_or_scripts_or_timestamps_offload_as_html(tmp_path):
+    from custom_agents.tool_result_hygiene import classify_tool_result_text
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=_ApproxTokenModel(),
+        artifact_root=_artifact_root(tmp_path),
+    )
+    bind_task("task_shell_html_pages")
+
+    nav_items = "\n".join(
+        f'      <li><a href="/section-{i}" class="nav-link">Section {i}</a></li>'
+        for i in range(40)
+    )
+    plain_sections = "\n".join(
+        f'    <section class="post-card" data-id="{i}"><h2>Post {i}</h2><p>Summary entry for item {i}.</p></section>'
+        for i in range(60)
+    )
+    html_with_inline_or = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "  <head>\n"
+        '    <meta charset="utf-8" />\n'
+        '    <meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+        '    <link rel="stylesheet" href="/assets/app.css" />\n'
+        "    <script>\n"
+        '      window.dataLayer = window.dataLayer || []; var t = window.theme || localStorage.getItem("theme") || "light";\n'
+        "    </script>\n"
+        "  </head>\n"
+        "  <body>\n"
+        f"    <nav><ul>\n{nav_items}\n    </ul></nav>\n"
+        f"    <main>\n{plain_sections}\n    </main>\n"
+        "  </body>\n"
+        "</html>\n"
+    )
+    assert 2200 <= len(html_with_inline_or) // 4 <= 4000
+    inline_or_event = _tool_event("shell", html_with_inline_or, tool_use_id="sh_html_or")
+    offloader._after_tool_call(inline_or_event)
+    inline_or_payload = json.loads(inline_or_event.result["content"][0]["text"])
+    assert inline_or_payload["offloaded_tool_result"] is True
+    assert inline_or_payload["filter"] == "html_document"
+
+    dated_sections = "\n".join(
+        f'    <section class="post-card" data-id="{i}"><h2>Post {i}</h2>'
+        f"<time>2026-12-01 10:{i % 60:02d}:00</time><p>News item {i}.</p></section>"
+        for i in range(60)
+    )
+    dated_html = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "  <head>\n"
+        '    <meta charset="utf-8" />\n'
+        '    <link rel="stylesheet" href="/assets/news.css" />\n'
+        "  </head>\n"
+        "  <body>\n"
+        f"    <nav><ul>\n{nav_items}\n    </ul></nav>\n"
+        f"    <main>\n{dated_sections}\n    </main>\n"
+        "  </body>\n"
+        "</html>\n"
+    )
+    assert 2500 <= len(dated_html) // 4 <= 4500
+    dated_event = _tool_event("shell", dated_html, tool_use_id="sh_html_dated")
+    offloader._after_tool_call(dated_event)
+    dated_payload = json.loads(dated_event.result["content"][0]["text"])
+    assert dated_payload["offloaded_tool_result"] is True
+    assert dated_payload["filter"] == "html_document"
+
+    # Pipe branch requires multiple consistent lines, not one '||' line
+    single_pipe_text = "\n".join(
+        [
+            'const mode = a || b || c || "default";',
+            *[f"plain line {i}: " + ("word " * 100) for i in range(45)],
+        ]
+    )
+    assert (
+        classify_tool_result_text(
+            single_pipe_text,
+            estimate_tokens=lambda s: max(1, len(s) // 4),
+            max_tokens_per_call=100,
+        )
+        is None
+    )
+
+    pipe_table = "\n".join(
+        f"| col_a_{i} | col_b_{i} | col_c_{i} | " + ("cell_value " * 25) + " |"
+        for i in range(120)
+    )
+    pipe_decision = classify_tool_result_text(
+        pipe_table,
+        estimate_tokens=lambda s: max(1, len(s) // 4),
+        max_tokens_per_call=6250,
+    )
+    assert pipe_decision is not None
+    assert pipe_decision.filter_name == "csv_or_table"
+
+    # Compact single-line JSON still classifies as json_large (not minified noise)
+    compact_json_small = json.dumps(
+        {"items": [{"id": i, "code": f"item_{i:04d}_abcdef"} for i in range(120)]},
+        separators=(",", ":"),
+    )
+    assert (
+        classify_tool_result_text(
+            compact_json_small,
+            estimate_tokens=lambda s: max(1, len(s) // 4),
+            max_tokens_per_call=6250,
+        )
+        is None
+    )
+    compact_json_large = json.dumps(
+        {"items": [{"id": i, "code": f"item_{i:04d}_" + ("x" * 160)} for i in range(200)]},
+        separators=(",", ":"),
+    )
+    json_decision = classify_tool_result_text(
+        compact_json_large,
+        estimate_tokens=lambda s: max(1, len(s) // 4),
+        max_tokens_per_call=6250,
+    )
+    assert json_decision is not None
+    assert json_decision.filter_name == "json_large"

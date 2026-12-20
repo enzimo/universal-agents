@@ -66,6 +66,7 @@ _AGENT_TRACKERS: "weakref.WeakKeyDictionary[Any, PrefixDivergenceTracker]" = (
 )
 _REGISTERED_STRANDS_LOCK = threading.Lock()
 _REGISTERED_STRANDS_AGENTS: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_MIDDLEWARE_LANE_SEQ = 0
 _OFFLINE_MODEL_COST_LOCK = threading.Lock()
 _OFFLINE_MODEL_COST_MAP: Optional[dict[str, Any]] = None
 
@@ -436,16 +437,16 @@ class PrefixDivergenceResult:
 
 
 class PrefixDivergenceTracker:
-    """Thread-safe bounded tracker classifying prefix divergence per privacy-safe scope."""
+    """Thread-safe bounded tracker classifying prefix divergence per scope and lane."""
 
     def __init__(self, *, max_scopes: int = _DEFAULT_MAX_TRACKED_SCOPES) -> None:
         self._max_scopes = max(1, int(max_scopes))
         self._lock = threading.Lock()
-        self._snapshots: OrderedDict[str, PrefixSnapshot] = OrderedDict()
+        self._snapshots: OrderedDict[str | tuple[str, str], PrefixSnapshot] = OrderedDict()
 
     def record_and_compare(
         self,
-        scope_key: str,
+        scope_key: str | tuple[str, str],
         snapshot: PrefixSnapshot,
     ) -> PrefixDivergenceResult:
         with self._lock:
@@ -659,10 +660,51 @@ def effective_dynamic_trailing_blocks(
     return trailing
 
 
+def _resolve_tracker_lane_key(
+    agent: Any,
+    strands_agent: Any,
+    turn_map: Mapping[str, Any],
+    work: Any,
+    *,
+    fallback_lane_id: str,
+) -> str:
+    """Resolve an internal per-lane key so concurrent lanes for one person never collide.
+
+    This key is only used inside ``PrefixDivergenceTracker`` and is never added
+    to the provider cache key or emitted in logs.
+    """
+
+    explicit_lane = str(turn_map.get("lane_key") or "").strip()
+    if explicit_lane:
+        return explicit_lane
+
+    main_runtime = getattr(agent, "strands_runtime", None)
+    main_strands = getattr(main_runtime, "strands_agent", None)
+    is_main_lane = main_strands is not None and strands_agent is main_strands
+
+    conversation_id = str(turn_map.get("conversation_id") or "").strip()
+    if is_main_lane:
+        return f"conv:{conversation_id}" if conversation_id else "main"
+
+    root_task_id = str(
+        getattr(work, "request_task_id", None)
+        or turn_map.get("top_level_task_id")
+        or getattr(work, "task_id", None)
+        or turn_map.get("task_id")
+        or ""
+    ).strip()
+    if root_task_id:
+        return f"task:{root_task_id}"
+    return fallback_lane_id
+
+
 def _resolve_call_runtime_fields(
     agent: Any,
     context: Any,
     invocation_state: Mapping[str, Any],
+    *,
+    strands_agent: Any = None,
+    fallback_lane_id: str = "main",
 ) -> dict[str, Any]:
     turn_ctx = invocation_state.get(PROMPT_CACHE_TURN_CONTEXT_KEY)
     turn_map: Mapping[str, Any] = turn_ctx if isinstance(turn_ctx, Mapping) else {}
@@ -730,6 +772,14 @@ def _resolve_call_runtime_fields(
         except (OSError, ValueError, TypeError) as exc:
             logger.debug("Could not resolve agent layout for prompt cache key: %s", exc)
 
+    lane_key = _resolve_tracker_lane_key(
+        agent,
+        strands_agent,
+        turn_map,
+        work,
+        fallback_lane_id=fallback_lane_id,
+    )
+
     return {
         "provider": normalize_model_provider(provider),
         "model_id": model_id,
@@ -745,7 +795,15 @@ def _resolve_call_runtime_fields(
         "stable_prompt": stable_prompt,
         "policy": policy,
         "layout": layout,
+        "lane_key": lane_key,
     }
+
+
+def _next_middleware_lane_id() -> str:
+    global _MIDDLEWARE_LANE_SEQ
+    with _REGISTERED_STRANDS_LOCK:
+        _MIDDLEWARE_LANE_SEQ += 1
+        return f"strands:{_MIDDLEWARE_LANE_SEQ}"
 
 
 def _is_middleware_registered(strands_agent: Any) -> bool:
@@ -789,6 +847,7 @@ def register_prompt_cache_middleware(
         return False
 
     active_tracker = tracker if tracker is not None else tracker_for_agent(agent)
+    fallback_lane_id = _next_middleware_lane_id()
 
     async def prompt_cache_middleware(
         context: Any,
@@ -799,7 +858,13 @@ def register_prompt_cache_middleware(
             if isinstance(getattr(context, "invocation_state", None), dict)
             else {}
         )
-        fields = _resolve_call_runtime_fields(agent, context, invocation_state)
+        fields = _resolve_call_runtime_fields(
+            agent,
+            context,
+            invocation_state,
+            strands_agent=strands_agent,
+            fallback_lane_id=fallback_lane_id,
+        )
         provider: str = fields["provider"]
         model_id: str = fields["model_id"]
         litellm_api_mode: str = fields["litellm_api_mode"]
@@ -828,7 +893,10 @@ def register_prompt_cache_middleware(
             messages=context.messages,
             invocation_state=invocation_state,
         )
-        divergence = active_tracker.record_and_compare(scope_hash, snapshot)
+        divergence = active_tracker.record_and_compare(
+            (scope_hash, fields["lane_key"]),
+            snapshot,
+        )
 
         ttl = resolve_cache_ttl(
             policy,
@@ -858,6 +926,10 @@ def register_prompt_cache_middleware(
             configured_trailing_blocks=configured_trailing,
             stable_prompt=fields["stable_prompt"],
         )
+        incoming_trailing = max(
+            0, int(getattr(context, "dynamic_trailing_blocks", 0) or 0)
+        )
+        effective_trailing_blocks = max(incoming_trailing, trailing_blocks)
 
         check_summary = {
             **divergence.to_dict(),
@@ -866,7 +938,8 @@ def register_prompt_cache_middleware(
             "message_count": snapshot.message_count,
             "cache_enabled": cache_config is not None,
             "cache_ttl": cache_config.ttl if cache_config is not None else None,
-            "dynamic_trailing_blocks": trailing_blocks,
+            "dynamic_trailing_blocks": effective_trailing_blocks,
+            "stable_boundary_applied": trailing_blocks > 0,
         }
         request_state = invocation_state.setdefault("request_state", {})
         if isinstance(request_state, dict):
@@ -892,7 +965,7 @@ def register_prompt_cache_middleware(
             snapshot.system_digest,
             cache_config is not None,
             cache_config.ttl if cache_config is not None else None,
-            trailing_blocks,
+            effective_trailing_blocks,
         )
 
         base_model = context.model
@@ -903,7 +976,7 @@ def register_prompt_cache_middleware(
             scoped_model = clone_model_with_cache_config(base_model, active_cfg)
             scoped_context = context.replace(
                 model=scoped_model,
-                dynamic_trailing_blocks=trailing_blocks,
+                dynamic_trailing_blocks=effective_trailing_blocks,
             )
             try:
                 async for event in next_fn(scoped_context):
@@ -1211,7 +1284,10 @@ def summarize_prompt_cache_checks(
         "cache_enabled_calls": sum(1 for item in checks if item.get("cache_enabled")),
         "cache_ttl": ttls[-1] if ttls else None,
         "stable_boundary_applied": any(
-            int(item.get("dynamic_trailing_blocks") or 0) > 0 for item in checks
+            bool(item["stable_boundary_applied"])
+            if "stable_boundary_applied" in item
+            else int(item.get("dynamic_trailing_blocks") or 0) > 0
+            for item in checks
         ),
     }
 
