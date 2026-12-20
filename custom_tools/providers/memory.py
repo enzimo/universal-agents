@@ -330,6 +330,79 @@ def _load_existing_pinned_fact(
     return None
 
 
+def _load_and_verify_undo_event(
+    agent: Any,
+    *,
+    bank: str,
+    person: str,
+    event_id: Optional[str],
+) -> tuple[Optional[Any], Optional[tuple[str, str]]]:
+    """Load an event for MemReviewAgent undo and confirm it belongs to the requested bank and scope."""
+    repo = getattr(getattr(agent, "stores", None), "pinned_memory_repository", None)
+    normalized_id = str(event_id or "").strip()
+    if repo is None or not normalized_id:
+        return (
+            None,
+            (
+                "undo_event_not_found",
+                f"Memory event {event_id!r} cannot be verified because the repository or event_id is missing.",
+            ),
+        )
+    event = repo.get_event(normalized_id)
+    if event is None:
+        return (
+            None,
+            (
+                "undo_event_not_found",
+                f"Memory event {normalized_id} was not found.",
+            ),
+        )
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if str(getattr(event, "bank", "") or "") != bank:
+        return (
+            None,
+            (
+                "undo_event_scope_mismatch",
+                f"Memory event {normalized_id} does not belong to {bank}.",
+            ),
+        )
+    if bank == COREMEM_BANK and str(getattr(event, "team_id", "") or "") != team_id:
+        return (
+            None,
+            (
+                "undo_event_scope_mismatch",
+                f"Memory event {normalized_id} does not belong to team {team_id}.",
+            ),
+        )
+    if bank == USERMEM_BANK and str(getattr(event, "canonical_user_id", "") or "") != person:
+        return (
+            None,
+            (
+                "undo_event_scope_mismatch",
+                f"Memory event {normalized_id} does not belong to the current person.",
+            ),
+        )
+    return event, None
+
+
+def _event_fact_texts(event: Any) -> tuple[str, str]:
+    """Extract (before_fact_text, after_fact_text) from a stored PinnedMemoryEventRow."""
+
+    def _extract(raw_json: Any) -> str:
+        raw = str(raw_json or "").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return ""
+        if isinstance(parsed, dict):
+            return str(parsed.get("fact_text") or "").strip()
+        return ""
+
+    return _extract(getattr(event, "before_json", "")), _extract(getattr(event, "after_json", ""))
+
+
 def _collect_post_taint_assistant_texts(
     conv_store: Any,
     *,
@@ -385,6 +458,7 @@ def _authorize_conversation_window_write(
     job: Any,
     source_turn_index: Optional[int],
     memory_id: Optional[int],
+    event_id: Optional[str],
     fact_text: Optional[str],
     tags: Optional[List[str]],
     metadata: Optional[Dict[str, Any]],
@@ -480,7 +554,7 @@ def _authorize_conversation_window_write(
                 "person_evidence_required",
                 f"Turn {source_turn_index}'s person-authored text does not support the proposed memory fact.",
             )
-    elif action in {"replace", "delete"} and memory_id is not None:
+    if action in {"replace", "delete"} and memory_id is not None:
         existing = _load_existing_pinned_fact(agent, bank=bank, memory_id=memory_id, person=person)
         if existing is not None and not has_any_person_topic_overlap(
             str(getattr(existing, "fact_text", "") or ""),
@@ -489,6 +563,33 @@ def _authorize_conversation_window_write(
             return (
                 "person_evidence_required",
                 f"Turn {source_turn_index}'s person-authored text does not reference {bank} #{memory_id}.",
+            )
+    if action == "undo":
+        event, refusal = _load_and_verify_undo_event(
+            agent,
+            bank=bank,
+            person=person,
+            event_id=event_id,
+        )
+        if refusal is not None:
+            return refusal
+        before_text, after_text = _event_fact_texts(event)
+        event_texts = [text for text in (before_text, after_text) if text]
+        if not event_texts or not any(
+            has_any_person_topic_overlap(text, person_authored_text) for text in event_texts
+        ):
+            return (
+                "person_evidence_required",
+                f"Turn {source_turn_index}'s person-authored text does not support undoing event {event_id}.",
+            )
+        if tainted_or_post_taint and before_text and has_unbacked_tainted_overlap(
+            before_text,
+            person_texts=[person_authored_text],
+            tainted_texts=omitted_texts,
+        ):
+            return (
+                "tainted_content_overlap",
+                "Refused undo that would restore unbacked content overlapping tainted or post-taint output.",
             )
     return None
 
@@ -502,6 +603,7 @@ def _authorize_memory_review_write(
     review_job_id: Optional[str],
     source_turn_index: Optional[int],
     memory_id: Optional[int],
+    event_id: Optional[str],
     fact_text: Optional[str],
     tags: Optional[List[str]],
     metadata: Optional[Dict[str, Any]],
@@ -564,6 +666,7 @@ def _authorize_memory_review_write(
             job=job,
             source_turn_index=source_turn_index,
             memory_id=memory_id,
+            event_id=event_id,
             fact_text=fact_text,
             tags=tags,
             metadata=metadata,
@@ -580,12 +683,26 @@ def _authorize_memory_review_write(
                 "audit_create_not_allowed",
                 f"Audit job {job_id} ({review_kind}) may only replace, delete, or undo listed facts.",
             )
+        listed_ids = _audit_job_fact_ids(payload)
         if action in {"replace", "delete"}:
-            listed_ids = _audit_job_fact_ids(payload)
             if memory_id is None or int(memory_id) not in listed_ids:
                 return (
                     "audit_fact_not_in_job",
                     f"{bank} #{memory_id} is not listed in audit review job {job_id}.",
+                )
+        elif action == "undo":
+            event, refusal = _load_and_verify_undo_event(
+                agent,
+                bank=bank,
+                person=person,
+                event_id=event_id,
+            )
+            if refusal is not None:
+                return refusal
+            if int(getattr(event, "memory_id", -1)) not in listed_ids:
+                return (
+                    "audit_fact_not_in_job",
+                    f"Event {event_id} targets {bank} #{getattr(event, 'memory_id', None)}, which is not listed in audit review job {job_id}.",
                 )
         return None
     return (
@@ -706,6 +823,7 @@ def memory(
                 review_job_id=review_job_id,
                 source_turn_index=source_turn_index,
                 memory_id=memory_id,
+                event_id=event_id,
                 fact_text=fact_text,
                 tags=tags,
                 metadata=metadata,
