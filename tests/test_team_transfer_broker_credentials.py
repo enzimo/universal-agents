@@ -292,7 +292,7 @@ async def test_the_export_teams_records_are_stored_under_the_brokers_team_when_t
     team_keys = ("team/stored_value/x.team_app", "team/model_key/https://api.openai.com/v1",
                  "team/catalog_entry/search_api", "team/owner_file/bitwarden/session",
                  "team/template_overrides/credential_template_overrides")
-    document = SectionDocumentV1(section="broker_credentials", schema_version=2, records=records)
+    document = SectionDocumentV1(section="broker_credentials", schema_version=3, records=records)
     ciphertext = base64.b64encode(encrypt_with_key(canonical_json(document.model_dump(mode="json")), KEY)).decode()
     body = {"team_id": TEST_TEAM, "encryption_key_b64": KEY_B64, "ciphertext_b64": ciphertext}
     operator = {"Authorization": f"Bearer {caller_token(CALLER_OPERATOR)}"}
@@ -369,18 +369,15 @@ async def test_api_keys_kept_in_sealbox_move_with_the_transfer(tmp_path: Path, m
     assert STORED_API_KEY not in caplog.text
 
 
-def test_temporary_credential_transfer_carries_expiry_reapplies_ttl_and_upgrades_v2(
+def test_temporary_credential_transfer_carries_expiry_and_reapplies_ttl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A5: temporary credentials carry expires_at, re-apply remaining Sealbox TTL on import, and v2 imports still pass."""
+    """Temporary credentials carry expires_at and re-apply remaining Sealbox TTL on import."""
 
     from datetime import timedelta
-    from secure_tool_broker import credential_transfer_api as api
     from secure_tool_broker.credential_catalog import collect_credential, load_catalog, resolve_secret_field
     from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import export_credentials, import_credentials
-    from ua_kernel.transfer.crypto import canonical_json, encrypt_with_key
-    from ua_kernel.transfer.format import SectionDocumentV1
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     future_expiry = (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
@@ -421,37 +418,6 @@ def test_temporary_credential_transfer_carries_expiry_reapplies_ttl_and_upgrades
     imported_cred = load_catalog(scope=scope).credentials["temp_api"]
     assert imported_cred.expires_at == future_expiry
     assert resolve_secret_field("temp_api", "api_key", scope=scope, now=import_time).value == "temp-secret-token"
-
-    # Previous schema version 2 document converts cleanly to version 3 inside decrypt_records.
-    v2_doc = SectionDocumentV1(
-        section="broker_credentials",
-        schema_version=2,
-        records=[
-            {
-                "kind": "catalog_entry",
-                "owner": {"kind": "person", "owner_id": "usr_ana"},
-                "credential_key": "legacy_v2_cred",
-                "credential": {
-                    "display_name": "Legacy V2",
-                    "purpose": "Pre-expiry credential",
-                    "fields": {},
-                },
-                "secret_values": {},
-            }
-        ],
-    )
-    v2_ciphertext = base64.b64encode(
-        encrypt_with_key(canonical_json(v2_doc.model_dump(mode="json")), KEY)
-    ).decode("ascii")
-    upgraded = api.decrypt_records(
-        api.CredentialImportRequestV1(
-            team_id=TEST_TEAM,
-            encryption_key_b64=KEY_B64,
-            ciphertext_b64=v2_ciphertext,
-        )
-    )
-    assert len(upgraded) == 1
-    assert upgraded[0]["credential_key"] == "legacy_v2_cred"
 
 
 def _setup_expired_transfer_destination(

@@ -35,17 +35,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Iterator
 
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
-from runtime_settings.interactive_apps import RETIRED_UA_ATTACHMENTS_SETTINGS
 from runtime_settings.mcp import RETIRED_LEGACY_SSE_SETTINGS
 from runtime_settings.retired_concurrency import RETIRED_CONCURRENCY_SETTING
 from runtime_settings.transport import (
     CREDENTIAL_LIFETIME_SETTING,
     PARTITION_COUNT_SETTING,
-    REPLICAS_SETTING,
-    RETIRED_NATS_AUTH_SETTINGS,
     RETIRED_PRESENCE_SETTING,
     TLS_SETTING_PATHS,
-    upgraded_replicas,
 )
 from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
@@ -837,71 +833,7 @@ __all__ = [
 # (an older export leaves the review off). Their records keep the same shape and carry
 # only values that differ from defaults, so old choices pass on unchanged and
 # settings absent from an older export use the current defaults. V10 removed
-# transport.presence_max_age_seconds (RETIRED_PRESENCE_SETTING): an older
-# export's value for it is dropped. Version 9 is main's (0.9 releases, which
-# still carry the presence setting, and from 0.9.14/0.9.15 may also carry
-# agent.max_wait_minutes_without_approval, agent.max_wait_minutes_with_approval,
-# agent.worker_pools.start_failure_backoff_seconds, and
-# agent.worker_pools.start_failure_max_backoff_seconds); this branch's own
-# pre-release version 9 had neither the presence setting nor the semantic-review
-# settings, so the same step reads it. V11 removed agent.max_concurrent_top_level_tasks
-# (RETIRED_CONCURRENCY_SETTING), which loaders before it ignored but left in saved
-# files, so any earlier export may carry it: the same step drops it. V12 added
-# transport.queues; an older export has none, so the new instance takes their defaults
-# and the same step reads version 11. Version 12 also takes only a whole number from 1 to 5
-# for transport.replicas, so the same step writes what earlier versions read as their count
-# (0, which they read as one copy, "3", 1.0, true; runtime_settings.transport.upgraded_replicas).
-# V13 added security_layer.api_request_user_agent; an older export omits it, so the new instance
-# takes the browser-like default and the same step reads version 12.
-# V14 added execution_control.ssh network guardrails, max_delegation_ttl_seconds and
-# allow_password_bootstrap; an older export has none, so the new instance takes their
-# defaults and the same step reads version 13.
-# V15 added transport.nats.credential_lifetime_seconds (excluded via _INSTALLATION_SETTINGS);
-# an older export has none, so the new instance keeps its own default and the same step reads version 14.
-# V16 added agent.blob_retention_days and transport.queues.max_bytes.blobs; an older export has
-# neither, so the new instance takes their defaults and the same step reads version 15.
-# V17 added agent.max_wait_minutes_without_approval and agent.max_wait_minutes_with_approval;
-# pre-0.9.14 exports omit both and take their defaults, while a 0.9.15 settings/9 export
-# may already carry them and they travel unchanged. Because their ordering rule is a model validator on ``agent``, an invalid pair
-# (or a conflict with the destination's existing limit on an existing-instance import) blames
-# location ``("agent",)`` and refuses every carried ``agent.*`` setting together.
-# V18 added security_layer.credential_catalog.notify_on_agent_capture; an older export has none,
-# so the new instance takes its default (true) and the same step reads version 17.
-# V19 added agent.tool_presentation; an older export has none, so the new instance takes the
-# current default and the same step reads version 18.
-# V20 removed the retired ua_attachments settings (RETIRED_UA_ATTACHMENTS_SETTINGS), replaced by
-# protocol 1 UA1_BLOBS; an older export's values for them are dropped.
-# V21 lowered agent.schedule_workers.retention_days default from 30 to 14 (and added its field
-# description); an older export without an override takes the new 14-day default, while an explicit
-# value travels unchanged.
-# V22 added retention.* grouped database row retention periods (quiet_scheduled_runs_days=14,
-# audit_history_days=90, activity_events_days=45, execution_records_days=60) and widened
-# agent.schedule_workers.retention_days to allow 0..3650 (0 keeps forever); older exports take the
-# new defaults while explicit choices travel unchanged.
-# V23 added gateway.storage_warnings.team_step_gb (default 5 GB, 0 off); older exports omit it and
-# take the 5 GB default while explicit choices travel unchanged.
-# V24 added agent.memory.review.fact_summary_min_chars (default 400) and
-# agent.memory.review.fact_summary_max_chars (default 240); older exports omit them and take their
-# defaults while explicit choices travel unchanged.
-# V25 removed retired NATS auth settings (RETIRED_NATS_AUTH_SETTINGS: transport.nats_user,
-# transport.nats_password, transport.credentials_file), replaced by NATS operator mode; an older
-# export's values for them are dropped.
-# V26 added agent.allowed_topologies (default ['hub_and_spoke']); older exports omit it and take
-# the default while explicit choices travel unchanged.
-# V27 added agent.steering_account_wait_seconds (default 15), agent.steering_hold_seconds (default 300),
-# and agent.steering_hold_margin_seconds (default 30); older exports omit them and take their defaults
-# while explicit choices travel unchanged.
-# V28 added agent.unreachable_overdue_seconds (default 86400, max 604800),
-# agent.checkpoint_interval_seconds (default 300, max 300), and
-# agent.cutoff_deadline_action (default 'partial_result'); older exports omit them and take their
-# defaults while explicit choices travel unchanged.
-# V29 raised the default of agent.knowledge.limits.new_pages_per_work from 10 to 20 (owner's decision
-# 2026-12-08, so a request can write more team pages); an older export that omits it takes 20, and an
-# explicit choice travels unchanged.
-# V30 added agent.worker_pools.start_failure_backoff_seconds (default 10) and
-# agent.worker_pools.start_failure_max_backoff_seconds (default 600, max 3600); older exports omit
-# them and take their defaults, while a 0.9.15 settings/9 export may already carry them and they
-# travel unchanged.
+# V30 (v0.10.0) -> V34:
 # V31 added transport.tls (ca_cert_path, client_cert_path, client_key_path, check_hostname) for
 # external tls:// NATS connections; not carried (_INSTALLATION_SETTINGS), so older exports omit it
 # and the destination installation keeps its own TLS paths.
@@ -915,26 +847,12 @@ __all__ = [
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 34 reads them: retired settings dropped, a replica count as a whole number."""
+    """Convert v0.10.0+ settings records (v30..v33) to version 34 by dropping retired keys."""
 
-    retired = {
-        RETIRED_PRESENCE_SETTING,
-        RETIRED_CONCURRENCY_SETTING,
-        *RETIRED_UA_ATTACHMENTS_SETTINGS,
-        *RETIRED_NATS_AUTH_SETTINGS,
-        *RETIRED_LEGACY_SSE_SETTINGS,
-    }
-    upgraded: SectionRecords = []
-    for record in records:
-        path = tuple(record.get("path", ()))
-        if path in retired:
-            continue
-        if path == REPLICAS_SETTING and (count := upgraded_replicas(record.get("value"))) is not None:
-            record = {**record, "value": count}
-        upgraded.append(record)
-    return upgraded
+    retired = set(RETIRED_LEGACY_SSE_SETTINGS)
+    return [record for record in records if tuple(record.get("path", ())) not in retired]
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33):
+for _source in (30, 31, 32, 33):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings
