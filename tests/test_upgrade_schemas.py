@@ -613,3 +613,96 @@ def test_live_postgres_upgrade_from_previous_minor_fixture(tmp_path: Path):
         with psycopg.connect(dsn, autocommit=True) as admin:
             admin.execute(f"DROP SCHEMA IF EXISTS {upgraded_schema} CASCADE")
             admin.execute(f"DROP SCHEMA IF EXISTS {fresh_schema} CASCADE")
+
+
+@pytest.mark.own_database
+def test_previous_minor_conversation_store_upgrades_epoch_snapshot_columns_and_working_briefs(
+    tmp_path: Path,
+) -> None:
+    from storage.conversation_repository import create_conversation_repository
+
+    statements = read_schema_statements(FIXTURE)
+    db_path = tmp_path / "upgraded_conv.db"
+    conn = sqlite3.connect(str(db_path))
+    load_sqlite_vec(conn)
+    with conn:
+        for statement in statements:
+            conn.execute(statement)
+        conn.execute(
+            """
+            INSERT INTO conversation_threads (
+                conversation_id, team_id, owner_canonical_user_id, owner_agent_id,
+                owner_agent_name, requester_name, requester_id, root_task_id,
+                latest_task_id, status, subject_preview, created_at, updated_at
+            ) VALUES (
+                'conv_old', 'team_1', 'person_1', 'lead', 'Lead', 'User', 'person_1',
+                'task_1', 'task_1', 'active', 'Old thread',
+                '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO conversation_context_epochs (
+                context_epoch_id, conversation_id, epoch_index, owner_canonical_user_id,
+                trigger, status, through_turn_index, preserved_suffix_start_turn,
+                summary_json, summary_markdown, created_at, updated_at
+            ) VALUES (
+                'epoch_old', 'conv_old', 1, 'person_1',
+                'post_turn', 'active', 4, 5,
+                '{"goals": ["Old goal"]}', '### Goals\n- Old goal',
+                '2026-10-01T00:00:00+00:00', '2026-10-01T00:00:00+00:00'
+            )
+            """
+        )
+    conn.close()
+
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+    repo = create_conversation_repository(
+        settings,
+        logger=logging.getLogger("test.upgrade_conv"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+
+    legacy = repo.get_latest_context_epoch("conv_old")
+    assert legacy is not None
+    assert legacy["context_epoch_id"] == "epoch_old"
+    assert legacy["through_turn_index"] == 4
+    assert legacy["summary_markdown"] == "### Goals\n- Old goal"
+    assert legacy["base_snapshot_json"] is None
+    assert legacy["delta_rev"] == 0
+    assert legacy["quality_degraded"] is False
+
+    # Freeze Layer-2 snapshot in place onto the upgraded legacy epoch without losing summary state.
+    frozen = repo.commit_context_epoch(
+        conversation_id="conv_old",
+        trigger="snapshot_init",
+        expected_epoch_id="epoch_old",
+        in_place_snapshot_only=True,
+        base_snapshot_sha256="sha_upgraded",
+        base_snapshot_json={"schema_version": 1, "sections": {}},
+    )
+    assert frozen["context_epoch_id"] == "epoch_old"
+    assert frozen["through_turn_index"] == 4
+    assert frozen["base_snapshot_sha256"] == "sha_upgraded"
+
+    # task_working_briefs table is created and usable immediately after upgrade.
+    saved_brief = repo.upsert_working_brief(
+        lineage_key="task_1",
+        owner_agent_id="lead",
+        task_id="task_1",
+        root_task_id="task_1",
+        conversation_id="conv_old",
+        team_id="team_1",
+        owner_canonical_user_id="person_1",
+        context_epoch_id="epoch_old",
+        base_snapshot_sha256="sha_upgraded",
+        active_topic="general",
+        brief_json={"active_topic": "general"},
+        brief_markdown="## Active Working Brief",
+    )
+    assert saved_brief["lineage_key"] == "task_1"
+    assert repo.delete_working_brief(lineage_key="task_1", owner_agent_id="lead") == 1

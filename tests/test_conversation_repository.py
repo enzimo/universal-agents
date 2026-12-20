@@ -2,6 +2,9 @@ import logging
 import sqlite3
 from pathlib import Path
 
+import pytest
+
+from custom_agents.conversation_store import ConversationStore
 from storage.config import resolve_storage_settings
 from storage.conversation_repository import create_conversation_repository
 
@@ -559,3 +562,497 @@ def test_sqlite_conversation_repository_upgrades_pre_010_conversation_threads_ta
     assert migrated["summary_trim_warned_at"] is None
     assert repo.mark_summary_trim_warned("conv_pre_010", warned_at="2026-12-01T00:00:00+00:00") is True
     assert reopened.get_thread("conv_pre_010")["summary_trim_warned_at"] == "2026-12-01T00:00:00+00:00"
+
+
+def test_commit_context_epoch_cas_rebake_predecessor_wipe_and_deltas(tmp_path: Path) -> None:
+    from storage.conversation_repository import ContextEpochConflictError
+
+    store = ConversationStore(
+        db_path=str(tmp_path / "epochs.db"),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+    )
+    store.ensure_thread(
+        conversation_id="conv_cas",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_1",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="person_1",
+        root_task_id="task_1",
+    )
+
+    first = store.commit_context_epoch(
+        conversation_id="conv_cas",
+        trigger="snapshot_init",
+        expected_epoch_id=None,
+        through_turn_index=0,
+        preserved_suffix_start_turn=1,
+        base_snapshot_sha256="sha_v1",
+        base_snapshot_json={"facts": ["SECRET_RULE_1"]},
+        delta_rev=0,
+        deltas=[],
+    )
+    assert first["base_snapshot_sha256"] == "sha_v1"
+    assert first["base_snapshot_json"] == {"facts": ["SECRET_RULE_1"]}
+    assert first["delta_rev"] == 0
+
+    # A second concurrent snapshot_init expecting no active epoch fails CAS.
+    with pytest.raises(ContextEpochConflictError):
+        store.commit_context_epoch(
+            conversation_id="conv_cas",
+            trigger="snapshot_init",
+            expected_epoch_id=None,
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            base_snapshot_sha256="sha_dup",
+            base_snapshot_json={"facts": ["DUP"]},
+        )
+
+    # Routine mid-epoch delta appends with CAS on delta_rev.
+    after_d1 = store.append_context_epoch_delta(
+        conversation_id="conv_cas",
+        context_epoch_id=first["context_epoch_id"],
+        expected_delta_rev=0,
+        delta_entry={"op": "upsert_fact", "bank": "coremem", "memory_id": 2, "line": "[2] Cap is $180"},
+    )
+    assert after_d1["delta_rev"] == 1
+    assert len(after_d1["deltas"]) == 1
+    assert after_d1["deltas"][0]["rev"] == 1
+
+    with pytest.raises(ContextEpochConflictError):
+        store.append_context_epoch_delta(
+            conversation_id="conv_cas",
+            context_epoch_id=first["context_epoch_id"],
+            expected_delta_rev=0,
+            delta_entry={"op": "upsert_fact", "bank": "coremem", "memory_id": 3, "line": "stale"},
+        )
+
+    # Atomic compaction commits thread + successor epoch and wipes predecessor snapshot payload.
+    compacted = store.commit_context_epoch(
+        conversation_id="conv_cas",
+        trigger="batch_compaction",
+        expected_epoch_id=first["context_epoch_id"],
+        through_turn_index=6,
+        preserved_suffix_start_turn=7,
+        summary_markdown="### Topic: billing-worker\n- Active cap $180",
+        topic_states={"active_topic": "billing-worker", "topics": {"billing-worker": {"status": "active"}}},
+        quality_degraded=False,
+        verification_report={"passed": True, "rejected_citations": []},
+        base_snapshot_sha256="sha_v2",
+        base_snapshot_json={"facts": ["UPDATED_RULE_2"]},
+        delta_rev=0,
+        deltas=[],
+        thread_compaction_update={
+            "summarized_through_turn_index": 6,
+            "synopsis_markdown": "### Topic: billing-worker\n- Active cap $180",
+            "compactor_type": "llm_summarizing",
+        },
+    )
+    assert compacted["through_turn_index"] == 6
+    assert compacted["topic_states"]["active_topic"] == "billing-worker"
+    assert store.get_thread("conv_cas")["summarized_through_turn_index"] == 6
+
+    # Predecessor row keeps SHA for diagnostics but has snapshot and delta payloads wiped.
+    old_first = store.get_context_epoch(first["context_epoch_id"])
+    assert old_first is not None
+    assert old_first["base_snapshot_sha256"] == "sha_v1"
+    assert old_first["base_snapshot_json"] is None
+    assert old_first["deltas"] == []
+
+    # Stale rebake or through_turn_index regression is rejected.
+    with pytest.raises(ContextEpochConflictError):
+        store.commit_context_epoch(
+            conversation_id="conv_cas",
+            trigger="snapshot_rebake",
+            expected_epoch_id=first["context_epoch_id"],
+            in_place_snapshot_only=True,
+            base_snapshot_sha256="sha_stale",
+            base_snapshot_json={"facts": ["STALE"]},
+        )
+    with pytest.raises(ContextEpochConflictError):
+        store.commit_context_epoch(
+            conversation_id="conv_cas",
+            trigger="batch_compaction",
+            expected_epoch_id=compacted["context_epoch_id"],
+            through_turn_index=3,
+        )
+
+    # In-place snapshot rebake updates active epoch without adding a new row or losing topic state.
+    count_before = len(store.list_context_epochs("conv_cas", limit=50))
+    rebaked = store.commit_context_epoch(
+        conversation_id="conv_cas",
+        trigger="snapshot_rebake",
+        expected_epoch_id=compacted["context_epoch_id"],
+        in_place_snapshot_only=True,
+        base_snapshot_sha256="sha_v3",
+        base_snapshot_json={"facts": ["CLEAN_RULE_3"]},
+    )
+    assert rebaked["context_epoch_id"] == compacted["context_epoch_id"]
+    assert rebaked["snapshot_revision"] == compacted["snapshot_revision"] + 1
+    assert rebaked["through_turn_index"] == 6
+    assert rebaked["topic_states"]["active_topic"] == "billing-worker"
+    assert rebaked["base_snapshot_sha256"] == "sha_v3"
+    assert len(store.list_context_epochs("conv_cas", limit=50)) == count_before
+
+    # Clearing stored snapshots wipes payload immediately and marks active epoch for rebake.
+    wiped = store.clear_stored_layer2_snapshots(team_id="team_alpha", reason="memory_deleted")
+    assert wiped >= 1
+    marked = store.get_latest_context_epoch("conv_cas")
+    assert marked is not None
+    assert marked["base_snapshot_json"] is None
+    assert marked["rebake_required"] is True
+    assert marked["rebake_reason"] == "memory_deleted"
+
+    # Delta append is blocked while rebake_required is set.
+    with pytest.raises(ContextEpochConflictError):
+        store.append_context_epoch_delta(
+            conversation_id="conv_cas",
+            context_epoch_id=marked["context_epoch_id"],
+            expected_delta_rev=0,
+            delta_entry={"op": "upsert_fact"},
+        )
+
+    # A compaction commit without a fresh snapshot preserves rebake_required from its predecessor.
+    next_epoch = store.commit_context_epoch(
+        conversation_id="conv_cas",
+        trigger="batch_compaction",
+        expected_epoch_id=marked["context_epoch_id"],
+        through_turn_index=10,
+        preserved_suffix_start_turn=11,
+        summary_markdown="Compacted through 10",
+    )
+    assert next_epoch["rebake_required"] is True
+    assert next_epoch["rebake_reason"] == "memory_deleted"
+
+    # Marking the newest epoch failed clears its snapshot and forces the remaining active epoch to rebake.
+    store.mark_context_epoch_failed(next_epoch["context_epoch_id"], error_text="corrupt")
+    fallback_active = store.get_latest_context_epoch("conv_cas")
+    assert fallback_active is not None
+    assert fallback_active["rebake_required"] is True
+    assert fallback_active["base_snapshot_json"] is None
+
+
+def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(tmp_path: Path) -> None:
+    from storage.conversation_repository import (
+        delete_conversation_turn_batch_in_tx,
+        prune_conversation_turns_for_cleanup_in_tx,
+    )
+    from storage.person_departure_repository import PersonDepartureRepository
+    from storage.sql_dialect import SQLITE
+    from storage.sqlite_connection import connect_sqlite
+
+    db_path = tmp_path / "briefs.db"
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+    store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        storage_settings=settings,
+    )
+    store.ensure_thread(
+        conversation_id="conv_brief",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_a",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="person_a",
+        root_task_id="root_task_1",
+    )
+    store.append_turn(
+        conversation_id="conv_brief",
+        task_id="root_task_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="Alice",
+        requester_id="person_a",
+        correlation_id="corr_1",
+        problem_text="Start migration",
+        owner_canonical_user_id="person_a",
+        task_status="in_progress",
+    )
+
+    # Composite key (lineage_key, owner_agent_id) keeps lead and worker briefs isolated.
+    lead_brief = store.upsert_working_brief(
+        lineage_key="root_task_1",
+        owner_agent_id="lead_1",
+        task_id="root_task_1",
+        root_task_id="root_task_1",
+        conversation_id="conv_brief",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_a",
+        context_epoch_id="epoch_1",
+        base_snapshot_sha256="sha_1",
+        active_topic="billing-worker",
+        brief_json={"active_topic": "billing-worker", "next_actions": ["wait for worker"]},
+        brief_markdown="## Active Working Brief\n- Topic: billing-worker",
+        delta_rev=1,
+        estimated_tokens=42,
+    )
+    worker_brief = store.upsert_working_brief(
+        lineage_key="root_task_1",
+        owner_agent_id="worker_1",
+        task_id="subtask_1",
+        root_task_id="root_task_1",
+        conversation_id="conv_brief",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_a",
+        context_epoch_id=None,
+        base_snapshot_sha256=None,
+        active_topic="billing-worker",
+        brief_json={"active_topic": "billing-worker", "next_actions": ["run tests"]},
+        brief_markdown="## Active Working Brief\n- Worker subtask",
+        delta_rev=0,
+        estimated_tokens=30,
+    )
+    assert lead_brief["brief_markdown"] != worker_brief["brief_markdown"]
+    assert store.get_working_brief(lineage_key="root_task_1", owner_agent_id="lead_1")["task_id"] == "root_task_1"
+    assert store.get_working_brief(lineage_key="root_task_1", owner_agent_id="worker_1")["task_id"] == "subtask_1"
+
+    # Storage byte accounting includes task_working_briefs text for person_a.
+    bytes_before = store.stored_text_bytes_by_owner().get("person_a", 0)
+    assert bytes_before > 0
+
+    # Orphaned/terminal sweep removes briefs whose task completed, keeping open ones.
+    store.upsert_working_brief(
+        lineage_key="orphan_task",
+        owner_agent_id="lead_1",
+        task_id="orphan_task",
+        root_task_id="orphan_task",
+        conversation_id=None,
+        team_id="team_alpha",
+        owner_canonical_user_id="person_b",
+        context_epoch_id=None,
+        base_snapshot_sha256=None,
+        active_topic="general",
+        brief_json={"active_topic": "general"},
+        brief_markdown="stale orphan",
+        estimated_tokens=10,
+    )
+    removed_orphans = store.purge_terminal_or_orphaned_working_briefs(
+        older_than_iso="2099-01-01T00:00:00+00:00"
+    )
+    assert removed_orphans == 3  # no task_state_snapshots rows exist, all are older than 2099
+
+    # Re-insert and verify in-tx history cleanup deletes task_working_briefs.
+    store.upsert_working_brief(
+        lineage_key="root_task_1",
+        owner_agent_id="lead_1",
+        task_id="root_task_1",
+        root_task_id="root_task_1",
+        conversation_id="conv_brief",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_a",
+        context_epoch_id="epoch_1",
+        base_snapshot_sha256="sha_1",
+        active_topic="billing-worker",
+        brief_json={"k": "v"},
+        brief_markdown="cleanup target",
+    )
+    with connect_sqlite(str(db_path)) as conn:
+        conn.begin_write()
+        matched, counts = prune_conversation_turns_for_cleanup_in_tx(
+            conn,
+            SQLITE,
+            conversation_id="conv_brief",
+            through_turn_index=1,
+            selected_at="2099-01-01T00:00:00+00:00",
+            keep_from=None,
+            existing_tables={
+                "conversation_task_links",
+                "conversation_turn_tags",
+                "conversation_context_epochs",
+                "conversation_artifacts",
+                "conversation_threads",
+                "conversation_thread_tags",
+                "task_working_briefs",
+            },
+        )
+        conn.commit()
+    assert matched is True
+    assert counts.get("task_working_briefs") == 1
+    assert store.get_working_brief(lineage_key="root_task_1", owner_agent_id="lead_1") is None
+
+    # Verify in-tx retention delete_conversation_turn_batch_in_tx removes matching briefs.
+    store.ensure_thread(
+        conversation_id="conv_ret",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_a",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="person_a",
+        root_task_id="ret_task_1",
+    )
+    store.append_turn(
+        conversation_id="conv_ret",
+        task_id="ret_task_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="Alice",
+        requester_id="person_a",
+        correlation_id="corr_ret",
+        problem_text="Old turn",
+        owner_canonical_user_id="person_a",
+        task_status="completed",
+    )
+    store.upsert_working_brief(
+        lineage_key="ret_task_1",
+        owner_agent_id="lead_1",
+        task_id="ret_task_1",
+        root_task_id="ret_task_1",
+        conversation_id="conv_ret",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_a",
+        context_epoch_id=None,
+        base_snapshot_sha256=None,
+        active_topic="general",
+        brief_json={},
+        brief_markdown="retention target",
+    )
+    with connect_sqlite(str(db_path)) as conn:
+        conn.begin_write()
+        deleted_links, related = delete_conversation_turn_batch_in_tx(
+            conn,
+            SQLITE,
+            items=[("conv_ret", "ret_task_1", 1)],
+            has_turn_tags=True,
+            has_threads=True,
+            has_artifacts=True,
+            has_thread_tags=True,
+            has_epochs=True,
+            has_working_briefs=True,
+        )
+        conn.commit()
+    assert deleted_links == 1
+    assert related.get("task_working_briefs") == 1
+
+    # Verify PersonDepartureRepository.delete_person_records deletes briefs for that owner only.
+    store.upsert_working_brief(
+        lineage_key="dep_task_a",
+        owner_agent_id="lead_1",
+        task_id="dep_task_a",
+        root_task_id="dep_task_a",
+        conversation_id=None,
+        team_id="team_alpha",
+        owner_canonical_user_id="person_departing",
+        context_epoch_id=None,
+        base_snapshot_sha256=None,
+        active_topic="general",
+        brief_json={},
+        brief_markdown="departing brief",
+    )
+    store.upsert_working_brief(
+        lineage_key="keep_task_b",
+        owner_agent_id="lead_1",
+        task_id="keep_task_b",
+        root_task_id="keep_task_b",
+        conversation_id=None,
+        team_id="team_alpha",
+        owner_canonical_user_id="person_staying",
+        context_epoch_id=None,
+        base_snapshot_sha256=None,
+        active_topic="general",
+        brief_json={},
+        brief_markdown="staying brief",
+    )
+    departures = PersonDepartureRepository(settings)
+    deleted_dep = departures.delete_person_records("person_departing")
+    assert deleted_dep.get("task_working_briefs") == 1
+    assert store.get_working_brief(lineage_key="dep_task_a", owner_agent_id="lead_1") is None
+    assert store.get_working_brief(lineage_key="keep_task_b", owner_agent_id="lead_1") is not None
+
+
+def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_working_briefs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    executed: list[tuple[str, object]] = []
+
+    class _RecordingCursor:
+        def __init__(self) -> None:
+            self.description = None
+            self.rowcount = 1
+
+        def execute(self, query, params=None) -> None:
+            executed.append((str(query), params))
+            if "COALESCE(MAX(epoch_index)" in query:
+                self.description = [("val",)]
+            else:
+                self.description = None
+
+        def fetchone(self):
+            if self.description:
+                return (1,)
+            return None
+
+        def fetchall(self):
+            return []
+
+    class _RecordingConnection:
+        def cursor(self):
+            return _RecordingCursor()
+
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "storage.postgres_connection._connect_psycopg",
+        lambda dsn: _RecordingConnection(),
+    )
+    settings = resolve_storage_settings(
+        {
+            "backend": "postgres",
+            "postgres": {"dsn": "postgresql://team:secret@db/team_agents"},
+        },
+        base_dir=str(tmp_path),
+    )
+    repo = create_conversation_repository(
+        settings,
+        logger=logging.getLogger("test"),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+    )
+    executed.clear()
+
+    repo.commit_context_epoch(
+        conversation_id="conv_pg",
+        trigger="batch_compaction",
+        expected_epoch_id=None,
+        through_turn_index=4,
+        preserved_suffix_start_turn=5,
+        base_snapshot_sha256="sha_pg",
+        base_snapshot_json={"schema_version": 1},
+        topic_states={"active_topic": "general", "topics": {}},
+        thread_compaction_update={"summarized_through_turn_index": 4},
+    )
+    repo.clear_stored_layer2_snapshots(team_id="team_pg", reason="person_departure")
+    repo.upsert_working_brief(
+        lineage_key="root_pg",
+        owner_agent_id="lead_pg",
+        task_id="root_pg",
+        root_task_id="root_pg",
+        conversation_id="conv_pg",
+        team_id="team_pg",
+        owner_canonical_user_id="person_pg",
+        context_epoch_id="epoch_pg",
+        base_snapshot_sha256="sha_pg",
+        active_topic="general",
+        brief_json={"active_topic": "general"},
+        brief_markdown="Brief",
+    )
+    repo.delete_working_brief(lineage_key="root_pg", owner_agent_id="lead_pg")
+
+    sql_text = "\n".join(query for query, _ in executed)
+    assert "FOR UPDATE" in sql_text
+    assert "SET base_snapshot_json = NULL, deltas_json = NULL" in sql_text
+    assert "INSERT INTO task_working_briefs" in sql_text
+    assert "ON CONFLICT (lineage_key, owner_agent_id) DO UPDATE" in sql_text
+    assert "?" not in sql_text

@@ -67,6 +67,7 @@ from storage.knowledge_repository import (
     KNOWLEDGE_RECEIPTS_PERSON_COLUMN,
     KNOWLEDGE_RECEIPTS_TABLE,
 )
+from storage.conversation_repository import delete_working_briefs_for_owner_in_tx
 from storage.memory_review_repository import delete_memory_review_jobs_by_ids_in_tx
 from storage.change_ledger_schema import (
     CHANGE_CASES_TABLE,
@@ -479,6 +480,13 @@ class PersonDepartureRepository(DualBackendStore):
             for record_set in self._deleted_record_sets(conn, person_id, include_objectives=include_objectives):
                 if self._table_exists(conn, record_set.table):
                     deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
+            briefs_deleted = delete_working_briefs_for_owner_in_tx(
+                conn,
+                self.dialect,
+                person_id=person_id,
+            )
+            if briefs_deleted > 0:
+                deleted["task_working_briefs"] = deleted.get("task_working_briefs", 0) + briefs_deleted
             # Canonical lock order (C10): covered-store deletes first, coordination team lock last.
             for table, count in delete_person_coordination_records(
                 conn,
