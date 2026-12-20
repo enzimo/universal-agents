@@ -1,5 +1,5 @@
 {
-  "protocol": "1.5",
+  "protocol": "1.6",
   "kind": "memory.list",
   "message_id": "01928f3a-7b2c-7449-8000-000000000449",
   "idempotency_key": "memory.list:sowGbcFEmUKl0tHyPFK0DGHGDFlCU0GlIftYb45YeFw",
@@ -51,5 +51,5 @@
     "limit": 50
   },
   "body_digest": "OPQvJnHqaCqxs2jTdL6bGh3z4KLvk2fubVeJL-qLZHs",
-  "signature": "n7lD1M_nQtxIy5NDUoNUW0Q6BtAEHVYGAbISK9BPYDIvFzAH6OB2CfZ9RyE0AjTuOsYPvuwGiuvmfsTu5EFBBA"
+  "signature": "_SWdr12KTC2h1wwQWDJSk5wJkukjcVGsn5y4x9y5RQjx8iQVRzHHMVCae_5LL_Yr2XAOZy8IMSacdI7a4xSjBg"
 }

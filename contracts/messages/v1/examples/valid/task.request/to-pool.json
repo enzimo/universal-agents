@@ -1,5 +1,5 @@
 {
-  "protocol": "1.5",
+  "protocol": "1.6",
   "kind": "task.request",
   "message_id": "01928f3a-7b2c-7102-8000-000000000102",
   "idempotency_key": "task.request:Ro55Tq55pJQXYK0klc9u25rDMCwc3XMMPLi2wLJrW9U",
@@ -41,5 +41,5 @@
     "instructions": "Find the three largest invoices."
   },
   "body_digest": "YA3E3Vb9s4h0t7jLPUjLnTnuETaR2Foa_HccyyqDgSQ",
-  "signature": "va8EeDq4OCjlDL7yalemzdWBZXXw571dcY8IO2nr8BIJrtjSrzjn6mwNDdt6ji2R3dIULpSy0dTosm_6X_0oBg"
+  "signature": "u33JMAlQG4pmM-prHbeXqzUdX3EqQNuaq9dChwJgy8jgRaoHaBcagWhsSlIufFNOfp0_UaXpus32KgsIdq4kBw"
 }

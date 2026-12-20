@@ -43,6 +43,11 @@
       },
       "maxItems": 100
     },
+    "topic_path": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 160
+    },
     "page_type": {
       "type": "string",
       "enum": [

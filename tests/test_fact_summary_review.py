@@ -1681,12 +1681,13 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
     assert len(captured_bridge_calls) == 2
     fs_call, cw_call = captured_bridge_calls
 
-    # 1. Fact-summary runs outside person's conversation; conversation_window keeps conversation_id and follows_task_id.
+    # 1. Both fact_summary and conversation_window run outside the person's conversation so Layer-3
+    #    history (which may contain tainted external output) is never projected into MemReviewAgent.
     assert fs_call["conversation_id"] is None
     assert fs_call["follows_task_id"] is None
     assert fs_call["delivery_mode"] == MEMORY_REVIEW_DELIVERY_MODE
-    assert cw_call["conversation_id"] == "conv_p1_real"
-    assert cw_call["follows_task_id"] == "task_user_p1"
+    assert cw_call["conversation_id"] is None
+    assert cw_call["follows_task_id"] is None
     assert cw_call["delivery_mode"] == MEMORY_REVIEW_DELIVERY_MODE
 
     # 2. Decode both on MemReviewAgent side and verify admission, no-reply suppression, and thread preservation.
@@ -1735,12 +1736,8 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
         assert dec_meta.requester_type == RequesterType.TIMER_REQUESTER
         assert dec_meta.is_response_requested is False
         assert dec_meta.gateway_context.delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
-        if idx == 1:
-            assert dec_meta.conversation_id is None
-            assert dec_meta.followup_to_task_id is None
-        else:
-            assert dec_meta.conversation_id == "conv_p1_real"
-            assert dec_meta.followup_to_task_id == "task_user_p1"
+        assert dec_meta.conversation_id is None
+        assert dec_meta.followup_to_task_id is None
 
         admitted_meta = _ensure_conv_ctx(
             conv_store,

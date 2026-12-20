@@ -876,6 +876,7 @@ def _draft(request: _Request) -> DraftInput:
         body=_request_text(request, "content"),
         summary=wire_optional(getattr(body, "summary", None)),
         tags=wire_optional(getattr(body, "tags", None)),
+        topic_path=wire_optional(getattr(body, "topic_path", None)),
     )
 
 
@@ -886,6 +887,7 @@ def _checked_fields(request: _Request) -> Iterable[tuple[str, str]]:
     return (
         ("title", wire_optional(getattr(body, "title", None)) or ""),
         ("summary", wire_optional(getattr(body, "summary", None)) or ""),
+        ("topic_path", wire_optional(getattr(body, "topic_path", None)) or ""),
         ("body", _request_text(request, "content")),
         ("tags", ", ".join(wire_optional(getattr(body, "tags", None)) or ())),
     )
@@ -1129,8 +1131,9 @@ def _summary(
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "space": page.space.value, "page": page.slug, "title": page.title, "page_type": page.page_type,
-        "summary": page.summary, "tags": list(page.tags), "status": page.status.value,
-        "seen_version": str(page.revision), "updated_at": _timestamp(page.updated_at_utc),
+        "summary": page.summary, "tags": list(page.tags), "topic_path": page.topic_path,
+        "status": page.status.value, "seen_version": str(page.revision),
+        "updated_at": _timestamp(page.updated_at_utc),
     }
     if snippet:
         summary["snippet"] = {"type": "inline", "text": snippet}
@@ -1172,6 +1175,7 @@ def _detail(
         "page_type": source.page_type,
         "summary": source.summary,
         "tags": list(source.tags),
+        "topic_path": source.topic_path,
         "content": {"type": "inline", "text": source.body},
         "created_at": _timestamp(page.created_at_utc),
         "updated_by": updated_by,
@@ -1235,7 +1239,8 @@ def _contribution(request: _Request, contribution: KnowledgeContribution, *, ful
     shown = {
         "contribution_id": contribution.contribution_id, "kind": contribution.kind.value, "page": contribution.slug,
         "title": contribution.title, "page_type": contribution.page_type, "summary": contribution.summary,
-        "tags": list(contribution.tags), "change_summary": contribution.change_summary,
+        "tags": list(contribution.tags), "topic_path": contribution.topic_path,
+        "change_summary": contribution.change_summary,
         "base_revision": contribution.base_revision, "state": contribution.status.value,
         "created_at": _timestamp(contribution.created_at_utc),
         "author": request.editor(ActorKind.AGENT.value, "", contribution.actor_agent_type),
@@ -1247,10 +1252,19 @@ def _contribution(request: _Request, contribution: KnowledgeContribution, *, ful
         shown["content"] = {"type": "inline", "text": contribution.body}
     if contribution.kind is not ContributionKind.CREATE:
         try:
-            shown["current"] = _page(request, f"{KnowledgeSpace.TEAM.value}/{contribution.slug}")
+            view = request.service.read(request.actor, f"{KnowledgeSpace.TEAM.value}/{contribution.slug}")
         except KnowledgeError as error:
             if error.code != CODE_NOT_FOUND:
                 raise
+        else:
+            _page_latest, latest = request.service.history(request.actor, view.page.reference(), limit=1)
+            shown["current"] = _detail(
+                request, view.page, shown=view.revision, backlinks=[_summary(linked) for linked in view.backlinks],
+                open_notes=[_note(request, note, any_editor=True) for note in view.open_notes],
+                pending=_pending(view.pending_contributions), redirected_from=view.redirected_from,
+                updated_by=_revision_editor(request, latest[0]) if latest else {"kind": "system"},
+            )
+            shown["topic_path"] = request.service.effective_contribution_topic(contribution, view.page)
     return shown
 
 

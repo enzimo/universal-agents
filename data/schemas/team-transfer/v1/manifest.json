@@ -91,7 +91,7 @@
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "189d5c0accc6ad3a5498c9ccbf744d799aeccb32345fc27102888ef5a490b6fc"
+      "sha256": "14da1911110f67afccd53b1564b8e8a8522469657336cc54358c834d944276b9"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 36
+      "schema_version": 37
     },
     {
       "name": "operator_secrets",
@@ -316,7 +316,7 @@
       "name": "knowledge",
       "payload_models": [],
       "record_model": "KnowledgeTransferRecordV1",
-      "schema_version": 2
+      "schema_version": 3
     },
     {
       "name": "broker_credentials",

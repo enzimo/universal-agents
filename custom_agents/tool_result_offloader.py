@@ -35,6 +35,11 @@ from custom_agents.tool_result_hygiene import (
     is_managed_replacement,
     positive_int,
 )
+from storage.artifact_repository import (
+    ArtifactRepository,
+    REF_KIND_TASK,
+    RETENTION_TASK,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +78,7 @@ class TaskAwareWorkspaceStorage:
         team_id: Optional[str] = None,
         agent_id: Optional[str] = None,
         named_agent_type: Optional[str] = None,
+        artifact_repository: Optional[ArtifactRepository] = None,
         logger_: Optional[logging.Logger] = None,
     ) -> None:
         self.artifact_root = Path(artifact_root).expanduser().resolve()
@@ -80,6 +86,7 @@ class TaskAwareWorkspaceStorage:
         self.team_id = team_id
         self.agent_id = agent_id
         self.named_agent_type = named_agent_type
+        self.artifact_repository = artifact_repository
         self.logger = logger_ or logger
 
     def store_result(
@@ -176,13 +183,82 @@ class TaskAwareWorkspaceStorage:
             **details,
             "blocks": blocks,
         }
-        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        manifest_path.write_text(manifest_text, encoding="utf-8")
+        artifact_id = self._register_offloaded_artifact(
+            artifact_root=artifact_root,
+            manifest_path=manifest_path,
+            manifest_text=manifest_text,
+            blocks=blocks,
+            identity=identity,
+            tool_name=tool_name,
+            tool_use_id=tool_use_id,
+        )
         return {
+            "artifact_id": artifact_id,
             "artifact_dir": str(artifact_root),
             "artifact_manifest_path": str(manifest_path),
             "blocks": blocks,
             "identity": identity,
         }
+
+    def _register_offloaded_artifact(
+        self,
+        *,
+        artifact_root: Path,
+        manifest_path: Path,
+        manifest_text: str,
+        blocks: list[Dict[str, Any]],
+        identity: Dict[str, Any],
+        tool_name: str,
+        tool_use_id: str,
+    ) -> Optional[str]:
+        repo = self.artifact_repository
+        team_id = str(identity.get("team_id") or self.team_id or "").strip()
+        if repo is None or not team_id:
+            return None
+        task_id = str(identity.get("task_id") or "").strip()
+        try:
+            owner_person_id = ""
+            if task_id and self.task_manager is not None:
+                getter = getattr(self.task_manager, "get_task_info", None)
+                if callable(getter):
+                    info = getter(task_id)
+                    owner_person_id = str(getattr(info, "owner_person_id", "") or "").strip()
+            manifest_bytes = manifest_text.encode("utf-8")
+            total_bytes = len(manifest_bytes) + sum(int(b.get("bytes") or 0) for b in blocks)
+            manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+            row = repo.register_artifact(
+                team_id=team_id,
+                storage_path=str(manifest_path),
+                owner_canonical_user_id=owner_person_id,
+                owner_agent_id=str(identity.get("agent_id") or self.agent_id or ""),
+                source_task_id=task_id,
+                source_conversation_id=str(identity.get("conversation_id") or ""),
+                source_tool_name=str(tool_name or ""),
+                source_tool_use_id=str(tool_use_id or ""),
+                artifact_kind="tool_result",
+                sha256=manifest_sha,
+                media_type="application/json",
+                size_bytes=total_bytes,
+                retention_class=RETENTION_TASK,
+                metadata={
+                    "artifact_dir": str(artifact_root),
+                    "block_count": len(blocks),
+                },
+                initial_refs=((REF_KIND_TASK, task_id),) if task_id else (),
+            )
+            return row.artifact_id
+        except Exception as exc:  # noqa: BLE001 - offload file is written; fail open with warning
+            self.logger.warning(
+                "Failed to register offloaded tool-result artifact in ArtifactRepository. "
+                "event=artifact_register_failed task_id=%s tool_name=%s path=%s error=%s",
+                task_id,
+                tool_name,
+                manifest_path,
+                exc,
+            )
+            return None
 
     def _write_blocks(self, artifact_root: Path, result: Any) -> list[Dict[str, Any]]:
         content = result.get("content") if isinstance(result, dict) else None
@@ -273,6 +349,7 @@ class TaskAwareToolResultOffloader:
         team_id: Optional[str] = None,
         agent_id: Optional[str] = None,
         named_agent_type: Optional[str] = None,
+        artifact_repository: Optional[ArtifactRepository] = None,
         logger_: Optional[logging.Logger] = None,
     ) -> None:
         self.config = config or ToolResultOffloaderConfig(max_tokens_per_call=max_tokens_per_call)
@@ -289,6 +366,7 @@ class TaskAwareToolResultOffloader:
             team_id=team_id,
             agent_id=agent_id,
             named_agent_type=named_agent_type,
+            artifact_repository=artifact_repository,
             logger_=self.logger,
         )
 

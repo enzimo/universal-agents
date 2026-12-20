@@ -53,6 +53,7 @@ from pydantic import BaseModel, Field, JsonValue
 from ua_kernel.transfer.errors import NewTeamIdRefused
 from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
+    SECTION_UPGRADES,
     TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
@@ -139,6 +140,7 @@ def _removed_people(source: ExportSource) -> set[str]:
 def _row_problem(table: KnowledgeTable, row: dict[str, Any]) -> str:
     """Why this version refuses the row, or an empty string."""
 
+    from knowledge_base.text import normalize_topic_path
     from ua_kernel.knowledge.vocabulary import KnowledgeSpace
     from storage.knowledge_repository import KNOWLEDGE_TABLE_COLUMNS, knowledge_row_converters
 
@@ -151,7 +153,22 @@ def _row_problem(table: KnowledgeTable, row: dict[str, Any]) -> str:
         if table in _SPACE_COLUMNS:
             KnowledgeSpace(str(row[_SPACE_COLUMNS[table]]))
         else:
-            knowledge_row_converters()[table_name](row)
+            converted = knowledge_row_converters()[table_name](row)
+            if "topic_path" in row:
+                raw_topic = row["topic_path"]
+                if not isinstance(raw_topic, str):
+                    raise ValueError("topic_path must be a string.")
+                if raw_topic:
+                    space = (
+                        converted.space
+                        if hasattr(converted, "space")
+                        else KnowledgeSpace(raw_topic.split("/", 1)[0])
+                    )
+                    canonical = normalize_topic_path(space, raw_topic)
+                    if canonical != raw_topic:
+                        raise ValueError(
+                            f"topic_path {raw_topic!r} is not canonical (expected {canonical!r})."
+                        )
     except (ValueError, TypeError, KeyError) as exc:
         return f"this version refuses it: {exc}"
     return ""
@@ -200,7 +217,7 @@ def _link_problem(row: dict[str, Any], page: dict[str, Any]) -> str:
 
 class KnowledgeSection:
     name: ClassVar[str] = "knowledge"
-    schema_version: ClassVar[int] = 2
+    schema_version: ClassVar[int] = 3
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = KnowledgeTransferRecordV1
@@ -309,6 +326,26 @@ def _renamed_knowledge(records: SectionRecords, team_ids: TeamIds) -> SectionRec
     return renamed
 
 
+_TOPIC_PATH_TABLES = frozenset(
+    {KnowledgeTable.PAGE.value, KnowledgeTable.REVISION.value, KnowledgeTable.CONTRIBUTION.value}
+)
+
+
+def _upgrade_knowledge_v2_to_v3(records: SectionRecords) -> SectionRecords:
+    """Backfill the additive ``topic_path`` column for v2 knowledge exports."""
+
+    upgraded: SectionRecords = []
+    for raw in records:
+        table = str(raw.get("table") or "")
+        row = raw.get("row")
+        if table in _TOPIC_PATH_TABLES and isinstance(row, dict) and "topic_path" not in row:
+            upgraded.append({**raw, "row": {**row, "topic_path": ""}})
+        else:
+            upgraded.append(raw)
+    return upgraded
+
+
+SECTION_UPGRADES[(KnowledgeSection.name, 2, KnowledgeSection.schema_version)] = _upgrade_knowledge_v2_to_v3
 TEAM_ID_RENAMES[KnowledgeSection.name] = _renamed_knowledge
 
 __all__ = ["KnowledgeSection", "KnowledgeTable", "KnowledgeTransferRecordV1", "record_key"]

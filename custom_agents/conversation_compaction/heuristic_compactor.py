@@ -695,6 +695,16 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 )
                 resolved_memory_ids = frozenset()
         turns_to_compact = list(plan.turns_to_compact)
+        if callable(self.config.pre_compaction_review_hook) and turns_to_compact:
+            try:
+                self.config.pre_compaction_review_hook(store, thread, turns_to_compact)
+            except Exception as exc:
+                self.logger.warning(
+                    "Pre-compaction memory review hook failed; continuing compaction. "
+                    "event=pre_compaction_memory_review_failed conversation_id=%s error=%s",
+                    conversation_id,
+                    exc,
+                )
         effective_timeout = (
             self.config.compaction_timeout_seconds
             if timeout_seconds is None

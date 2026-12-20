@@ -1140,3 +1140,51 @@ agent:
     res_env_none = resolve_agent_type_settings(env_none_cfg, "TeamArchitect")
     assert res_env_none["conversation_compactor_type"] == "noop"
     assert res_env_none["context_compaction_trigger_turn_count"] is None
+
+
+def test_version_36_export_takes_knowledge_catalog_defaults_and_v37_carries_choices(
+    tmp_path: Path,
+) -> None:
+    """Settings v37 adds agent.knowledge.catalog; v36 exports take defaults and v37 carries explicit choices."""
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    class ExportedAsV36(SettingsSection):
+        schema_version = 36
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path_v36, _ = _old_instance(tmp_path / "src-v36-catalog")
+    target_v36 = tmp_path / "from-v36-catalog"
+    plan_v36 = _import(
+        _export(tmp_path / "src-v36-catalog", path_v36, ExportedAsV36()),
+        target_v36,
+        dry_run=False,
+    )
+    assert not plan_v36.by_outcome(RecordOutcome.REFUSED)
+    imported_v36 = GatewayInstanceConfig.load(target_v36 / "instance_config.yaml")
+    assert imported_v36.agent.knowledge.catalog.enabled is True
+    assert imported_v36.agent.knowledge.catalog.token_budget == 4000
+    assert imported_v36.agent.knowledge.catalog.max_expanded_pages == 120
+    assert imported_v36.agent.knowledge.catalog.max_summary_chars == 140
+
+    def _custom_catalog(cfg: Any) -> None:
+        cfg.agent.knowledge.catalog.enabled = False
+        cfg.agent.knowledge.catalog.token_budget = 2500
+        cfg.agent.knowledge.catalog.max_expanded_pages = 60
+        cfg.agent.knowledge.catalog.max_summary_chars = 90
+
+    path_v37, _ = _old_instance(tmp_path / "src-v37-catalog", _custom_catalog)
+    target_v37 = tmp_path / "from-v37-catalog"
+    plan_v37 = _import(
+        _export(tmp_path / "src-v37-catalog", path_v37),
+        target_v37,
+        dry_run=False,
+    )
+    assert not plan_v37.by_outcome(RecordOutcome.REFUSED)
+    imported_v37 = GatewayInstanceConfig.load(target_v37 / "instance_config.yaml")
+    assert imported_v37.agent.knowledge.catalog.enabled is False
+    assert imported_v37.agent.knowledge.catalog.token_budget == 2500
+    assert imported_v37.agent.knowledge.catalog.max_expanded_pages == 60
+    assert imported_v37.agent.knowledge.catalog.max_summary_chars == 90

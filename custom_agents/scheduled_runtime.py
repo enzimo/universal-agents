@@ -1190,6 +1190,15 @@ def prepare_memory_review_schedule(
         initial_ids={job.job_id for job in jobs},
     )
     prepared = scheduled_message.model_copy(deep=True)
+    if prepared.payload_meta is None:
+        prepared.payload_meta = MessageMeta(
+            from_agent_name=agent.name,
+            requester_type=RequesterType.TIMER_REQUESTER,
+            is_response_requested=False,
+        )
+    prepared.payload_meta.msg_correlation_id = (
+        f"memory_review_batch:{review_kind}:{','.join(sorted(known_ids))}"
+    )
     prepared.payload.problem_statement = (
         "Perform this scheduled memory review locally. Use get_memory_review_job "
         "with each exact saved job ID below to inspect its current status and source. "

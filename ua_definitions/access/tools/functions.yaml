@@ -357,8 +357,8 @@ tools:
     functions:
       memory:
         argument: action
-        values: {list: read, create: write, replace: write, delete: full, undo: write, summarize: write}
-        record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact, summarize: none}
+        values: {list: read, create: write, replace: write, delete: full, undo: write, summarize: write, clear_summary: write}
+        record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact, summarize: none, clear_summary: none}
         always_shown: true
       # Topic tags are not ordered with other changes yet.
       topic_tags:
@@ -378,10 +378,10 @@ tools:
     description: Search, read and add to the team's and the person's knowledge pages.
     tool_sets: [agent_runtime]
     functions:
-      knowledge_search: {level: read, key_inputs: [query, space]}
+      knowledge_search: {level: read, key_inputs: [query, space, topic_path]}
       knowledge_read: read
       knowledge_history: read
-      knowledge_write: {level: write, record_kind: knowledge_page, key_inputs: [body, title, base_revision]}
+      knowledge_write: {level: write, record_kind: knowledge_page, key_inputs: [body, title, topic_path, base_revision]}
       knowledge_add_note: {level: write, record_kind: knowledge_page}
       knowledge_archive: {level: write, record_kind: knowledge_page}
 

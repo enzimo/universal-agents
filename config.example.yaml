@@ -642,6 +642,11 @@ agent:
       enabled: true                             # Install the curator's per-person and team schedules.
       person_interval_minutes: 1440             # Each person's review of team changes proposed from their work; 0 installs none.
       team_interval_minutes: 1440               # The team run (notes, broken links, pages agents fight over); 0 installs none.
+    catalog:                                    # Compact top-down overview of visible knowledge topics and pages shown to agents at the start of each conversation.
+      enabled: true                             # Include the budget-capped topic-and-page catalog at the start of each conversation.
+      token_budget: 4000                        # Target token cap for the catalog (2000-6000; scaled down automatically on <=64K context windows).
+      max_expanded_pages: 120                   # Maximum pages expanded with title and compact summary under their topic buckets (1-500).
+      max_summary_chars: 140                    # Maximum characters shown per page summary line in the catalog (20-400).
   schedule_maintenance:
     memory_review_cleanup:
       enabled: true # Set abandoned review claims aside for InternalImprovementAgent; never declares them completed.
@@ -715,7 +720,7 @@ authorization:                                  # Access checks: agents and the 
 # /access folders add <name> <path> or assistant_cli access folders add, not here.
 tool_policy:                                    # Tool settings that are not access; access is given with grants.
   scratch_retention_days: 21                    # Days a file stays in a scratch/ folder (each person's scratch/, which also holds the copies of files sent to them, and agents/scratch/) before the maintenance run deletes it; 0 keeps them. Administrators can also change it in Settings > Team; it applies after a restart.
-  output_retention_days: 90                     # Days saved tool outputs are kept after they were written (oversized tool results, long tool output offloaded from conversations, research results, execution run folders) before the maintenance run deletes them; conversations and their summaries stay. 0 keeps them; at most 3650. Administrators can also change it in Settings > Team; it applies after a restart.
+  output_retention_days: 90                     # Days saved tool outputs are kept after they were written (oversized tool results, long tool output offloaded from conversations, research results, execution run folders) before the maintenance run marks unreferenced outputs for recoverable deletion and then removes them; outputs referenced by active Objectives, Plans, Tasks, memory facts, or context epochs stay protected, and conversations and their summaries stay. 0 keeps them; at most 3650. Administrators can also change it in Settings > Team; it applies after a restart.
 
 retention:                                      # Grouped database row retention periods in days; 0 keeps a group forever. First activation or re-activation after 0 runs a 3-day count-only dry run with one silent admin Inbox notice. Administrators can also change these in Settings > Team > File Retention; changes apply after a restart.
   quiet_scheduled_runs_days: 14                 # Quiet scheduled runs (timer runs that did not notify anyone) and their matching task records; human chats and delivered runs are always kept.

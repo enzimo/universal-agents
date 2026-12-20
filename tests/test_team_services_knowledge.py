@@ -916,3 +916,182 @@ async def test_f9_f10_knowledge_merge_change_ledger_refusals_and_conflict_switch
         )),
     )
     assert ok_unchecked["outcome"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_team_services_knowledge_exposes_and_updates_topic_path_in_pages_and_contributions(tmp_path: Path) -> None:
+    """Wire commands carry topic_path on page write/read and show both proposed and current topic on contribution review."""
+    from custom_messages.records.knowledge import KnowledgeActor
+    from knowledge_base.service import DraftInput
+    from ua_kernel.knowledge.vocabulary import ActorKind
+
+    env = _setup(tmp_path)
+    alice_agent = KnowledgeActor(
+        kind=ActorKind.AGENT,
+        actor_id="worker_alice",
+        team_id=TEAM,
+        agent_type="ResearchWorker",
+        work_person_id="alice",
+    )
+
+    write_reply = checked_reply(
+        "knowledge.write",
+        await env.ops.handle(
+            stand_in_frame(
+                TEAM,
+                "knowledge.write",
+                {
+                    "request_id": "req_topic_write_1",
+                    "space": "team",
+                    "page": "deploy-guide",
+                    "title": "Deploy Guide",
+                    "topic_path": "team/engineering/deployments",
+                    "content": {"type": "inline", "text": "Run canary checks first."},
+                    "confirm_review": False,
+                },
+                person_ref=ALICE_REF,
+                request_id="req_topic_write_1",
+            )
+        ),
+    )
+    assert write_reply["outcome"] == "ok"
+    assert write_reply["page"]["topic_path"] == "team/engineering/deployments"
+
+    # Agent working for Alice proposes changing topic_path on that team page.
+    pending = env.service.write(
+        alice_agent,
+        "team/deploy-guide",
+        DraftInput(topic_path="team/platform/releases"),
+        base_revision=1,
+        change_summary="Move to platform releases",
+    ).contribution
+    assert pending is not None
+
+    read_contrib = checked_reply(
+        "knowledge.read_contribution",
+        await env.ops.handle(
+            stand_in_frame(
+                TEAM,
+                "knowledge.read_contribution",
+                {"request_id": "req_topic_contrib_1", "contribution_id": pending.contribution_id},
+                person_ref=ALICE_REF,
+                request_id="req_topic_contrib_1",
+            )
+        ),
+    )
+    assert read_contrib["outcome"] == "ok"
+    assert read_contrib["contribution"]["topic_path"] == "team/platform/releases"
+    assert read_contrib["contribution"]["current"]["topic_path"] == "team/engineering/deployments"
+
+    published = checked_reply(
+        "knowledge.publish_contribution",
+        await env.ops.handle(
+            stand_in_frame(
+                TEAM,
+                "knowledge.publish_contribution",
+                {
+                    "request_id": "req_topic_pub_1",
+                    "contribution_id": pending.contribution_id,
+                    "edited": True,
+                    "topic_path": "team/ops/releases",
+                },
+                person_ref=ALICE_REF,
+                request_id="req_topic_pub_1",
+            )
+        ),
+    )
+    assert published["outcome"] == "ok"
+    assert published["page"]["topic_path"] == "team/ops/releases"
+
+    # A stale edit proposed before categorization reads back the current topic so
+    # reviewers do not see a false removal diff or clear the topic on edit-then-publish.
+    uncat = checked_reply(
+        "knowledge.write",
+        await env.ops.handle(
+            stand_in_frame(
+                TEAM,
+                "knowledge.write",
+                {
+                    "request_id": "req_stale_topic_1",
+                    "space": "team",
+                    "page": "incident-checklist",
+                    "title": "Incident Checklist",
+                    "content": {"type": "inline", "text": "Step 1: declare incident."},
+                    "confirm_review": False,
+                },
+                person_ref=ALICE_REF,
+                request_id="req_stale_topic_1",
+            )
+        ),
+    )
+    assert uncat["outcome"] == "ok"
+    stale_edit = env.service.write(
+        alice_agent,
+        "team/incident-checklist",
+        DraftInput(body="Step 1: declare incident.\nStep 2: page on-call."),
+        base_revision=1,
+    ).contribution
+    assert stale_edit is not None and stale_edit.topic_path == ""
+
+    categorized = checked_reply(
+        "knowledge.write",
+        await env.ops.handle(
+            stand_in_frame(
+                TEAM,
+                "knowledge.write",
+                {
+                    "request_id": "req_stale_topic_2",
+                    "space": "team",
+                    "page": "incident-checklist",
+                    "title": "Incident Checklist",
+                    "topic_path": "team/ops/incidents",
+                    "content": {"type": "inline", "text": "Step 1: declare incident."},
+                    "seen_version": "1",
+                    "confirm_review": False,
+                },
+                person_ref=ALICE_REF,
+                request_id="req_stale_topic_2",
+            )
+        ),
+    )
+    assert categorized["outcome"] == "ok" and categorized["page"]["topic_path"] == "team/ops/incidents"
+
+    read_stale = checked_reply(
+        "knowledge.read_contribution",
+        await env.ops.handle(
+            stand_in_frame(
+                TEAM,
+                "knowledge.read_contribution",
+                {"request_id": "req_stale_topic_3", "contribution_id": stale_edit.contribution_id},
+                person_ref=ALICE_REF,
+                request_id="req_stale_topic_3",
+            )
+        ),
+    )
+    assert read_stale["outcome"] == "ok"
+    assert read_stale["contribution"]["topic_path"] == "team/ops/incidents"
+    assert read_stale["contribution"]["current"]["topic_path"] == "team/ops/incidents"
+
+    # Submitting edit-then-publish with the prefilled topic_path preserves the page's topic.
+    published_stale = checked_reply(
+        "knowledge.publish_contribution",
+        await env.ops.handle(
+            stand_in_frame(
+                TEAM,
+                "knowledge.publish_contribution",
+                {
+                    "request_id": "req_stale_topic_4",
+                    "contribution_id": stale_edit.contribution_id,
+                    "seen_version": "2",
+                    "edited": True,
+                    "title": read_stale["contribution"]["title"],
+                    "topic_path": read_stale["contribution"]["topic_path"],
+                    "content": {"type": "inline", "text": "Step 1: declare incident.\nStep 2: page on-call."},
+                },
+                person_ref=ALICE_REF,
+                request_id="req_stale_topic_4",
+            )
+        ),
+    )
+    assert published_stale["outcome"] == "ok"
+    assert published_stale["page"]["topic_path"] == "team/ops/incidents"

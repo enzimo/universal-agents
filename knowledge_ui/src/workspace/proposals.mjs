@@ -60,6 +60,7 @@ export function computeProposalFieldChanges(current, proposal) {
   const normTags = value => (Array.isArray(value) ? value.map(t => normText(t)).filter(Boolean).join(", ") : "");
   const candidates = [
     { label: "Title", before: normText(current.title), after: normText(proposal.title) },
+    { label: "Topic", before: normText(current.topic_path), after: normText(proposal.topic_path) },
     { label: "Summary", before: normText(current.summary), after: normText(proposal.summary) },
     { label: "Tags", before: normTags(current.tags), after: normTags(proposal.tags) },
   ];

@@ -39,7 +39,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Annotated, Any, AsyncIterator, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
+from typing import Annotated, Any, AsyncIterator, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import randomname
 from default_values import (
@@ -94,23 +94,15 @@ from config_loader import (
     lookup_configured_model_capabilities,
     lookup_configured_model_request_constraints,
 )
-from custom_agents.embedding_service import (
-    EmbeddingServiceClient,
-    create_embedding_service_settings,
-)
-from custom_agents.model_keys import embedding_endpoint_key
 from custom_agents.person_model_runtime import (
     select_turn_model,
     turn_context_window,
     turn_settings_with_person_model,
 )
 from custom_agents.status_findings import agent_status_findings
-from custom_agents.memory_graph_embedding_profile_runtime import (
-    build_embedding_profile_spec,
-    ensure_memory_graph_embedding_profile,
-)
 from custom_agents.memory_review_runtime import (
     DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS,
+    enqueue_pre_compaction_review_job,
     memory_review_dispatch_conversation,
     memory_review_task_problem_statement,
 )
@@ -348,7 +340,11 @@ from custom_agents.turn_registry import (
     running_turn_task_ids,
     start_turn,
 )
-from storage.memory_graph_repository import create_memory_graph_repository
+from custom_agents.artifact_references import (
+    reconcile_durable_stale_artifact_references,
+    release_task_artifacts,
+)
+from storage.artifact_repository import create_artifact_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.knowledge_repository import create_knowledge_repository
 from runtime_settings.knowledge import KnowledgeSettings, knowledge_settings
@@ -1188,7 +1184,6 @@ class UniversalAgent(BaseModel):
         default=None
     )
     _memory_graph_available: bool = PrivateAttr(default=False)
-    _embedding_client: Optional[EmbeddingServiceClient] = PrivateAttr(default=None)
     # This agent's last liveness decision per purpose and owner, so each change
     # is logged once, and senders whose clocks run ahead (agent_liveness).
     _liveness_decisions: Dict[Any, Any] = PrivateAttr(default_factory=dict)
@@ -1301,23 +1296,6 @@ class UniversalAgent(BaseModel):
         self._agent_result_transformer = load_agent_result_transformer(
             self.agent_result_transformer_spec
         )
-        embedding_settings_payload = {
-            "provider": self.embedding_provider
-            if self.memory_graph_enabled
-            else "local",
-            "model_id": self.embedding_model_id,
-            "api_base": self.embedding_api_base,
-            "dimensions": self.embedding_dimensions,
-            "timeout_seconds": self.embedding_timeout_seconds,
-            "organization": self.embedding_organization,
-            "extra_headers": dict(self.embedding_extra_headers or {}),
-        }
-        embedding_settings = create_embedding_service_settings(embedding_settings_payload)
-        self._embedding_client = EmbeddingServiceClient(
-            embedding_settings,
-            key=embedding_endpoint_key(embedding_settings, chat_api_base=self.litellm_api_base),
-            logger=self.logger,
-        )
         self._activity_client = ActivityCollectorClient(
             ActivityCollectorClientSettings(
                 base_url=self.activity_collector_base_url,
@@ -1337,6 +1315,10 @@ class UniversalAgent(BaseModel):
         self._bind_task_manager_authority_verifier()
         self.task_manager.set_activity_emitter(self.emit_activity_event)
         shared_storage_settings = self.task_manager.storage_settings
+        self.stores.artifact_repository = create_artifact_repository(
+            shared_storage_settings,
+            logger=self.logger,
+        )
         self.stores.conversation_store = ConversationStore(
             db_path=self.task_manager.db_path,
             artifacts_dir=agent_layout(self).conversation_artifacts_dir,
@@ -1361,23 +1343,6 @@ class UniversalAgent(BaseModel):
                 shared_storage_settings,
                 logger=self.logger,
             )
-        if self.memory_graph_enabled:
-            self.stores.memory_graph_repository = create_memory_graph_repository(
-                shared_storage_settings,
-                logger=self.logger,
-            )
-            ensure_memory_graph_embedding_profile(
-                repository=self.stores.memory_graph_repository,
-                profile_spec=build_embedding_profile_spec(embedding_settings_payload),
-                logger=self.logger,
-            )
-            self._probe_memory_graph_embedding_backend(embedding_settings_payload)
-            if self._memory_graph_available:
-                self.logger.info(
-                    "[%s] Enabled memory graph retrieval on storage backend %s.",
-                    self.id,
-                    shared_storage_settings.backend,
-                )
         self.stores.conversation_compactor = build_conversation_compactor(
             self.conversation_compactor_type,
             config=ConversationCompactionConfig(
@@ -1409,6 +1374,7 @@ class UniversalAgent(BaseModel):
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
                 load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
+                pre_compaction_review_hook=self._enqueue_pre_compaction_memory_review,
             ),
             logger=self.logger,
         )
@@ -1471,45 +1437,83 @@ class UniversalAgent(BaseModel):
         self.create_strands_agent()
 
     def _install_working_brief_cleanup_hooks(self) -> None:
-        """Delete ephemeral task working briefs on task archival and sweep orphaned briefs at lead startup."""
+        """Delete ephemeral task working briefs and release task artifact refs on archive, with startup reconciliation."""
 
-        conversation_store = self.stores.conversation_store
-        if conversation_store is None:
-            return
+        conversation_store = getattr(self.stores, "conversation_store", None)
+        artifact_repo = getattr(self.stores, "artifact_repository", None)
 
         def _delete_on_archive(task_id: str, _status_label: str) -> None:
-            deleter = getattr(conversation_store, "delete_working_briefs_for_task", None)
-            if not callable(deleter) or not task_id:
+            if not task_id:
                 return
-            try:
-                deleter(task_id)
-            except Exception as exc:
-                self.logger.warning(
-                    "[%s] Failed to delete working brief on task archive. "
-                    "event=working_brief_archive_cleanup_failed task_id=%s error=%s",
-                    self.id,
-                    task_id,
-                    exc,
-                )
+            if conversation_store is not None:
+                deleter = getattr(conversation_store, "delete_working_briefs_for_task", None)
+                if callable(deleter):
+                    try:
+                        deleter(task_id)
+                    except Exception as exc:
+                        self.logger.warning(
+                            "[%s] Failed to delete working brief on task archive. "
+                            "event=working_brief_archive_cleanup_failed task_id=%s error=%s",
+                            self.id,
+                            task_id,
+                            exc,
+                        )
+            if artifact_repo is not None:
+                try:
+                    release_task_artifacts(
+                        artifact_repo,
+                        task_id,
+                        team_id=str(getattr(self, "team_id", "") or ""),
+                    )
+                except Exception as exc:
+                    self.logger.warning(
+                        "[%s] Failed to release task artifact references on task archive. "
+                        "event=artifact_task_release_failed task_id=%s error=%s",
+                        self.id,
+                        task_id,
+                        exc,
+                    )
 
-        add_task_archive_callback(self.task_manager, _delete_on_archive)
+        if conversation_store is not None or artifact_repo is not None:
+            add_task_archive_callback(self.task_manager, _delete_on_archive)
 
         if self.is_team_lead:
-            purger = getattr(conversation_store, "purge_terminal_or_orphaned_working_briefs", None)
-            if callable(purger):
-                try:
-                    purged = purger()
-                    if purged:
-                        self.logger.info(
-                            "[%s] Purged terminal or orphaned task working briefs at startup. "
-                            "event=startup_working_briefs_purged count=%s",
+            if conversation_store is not None:
+                purger = getattr(conversation_store, "purge_terminal_or_orphaned_working_briefs", None)
+                if callable(purger):
+                    try:
+                        purged = purger()
+                        if purged:
+                            self.logger.info(
+                                "[%s] Purged terminal or orphaned task working briefs at startup. "
+                                "event=startup_working_briefs_purged count=%s",
+                                self.id,
+                                purged,
+                            )
+                    except Exception as exc:
+                        self.logger.warning(
+                            "[%s] Failed to purge orphaned working briefs at startup. "
+                            "event=startup_working_briefs_purge_failed error=%s",
                             self.id,
-                            purged,
+                            exc,
+                        )
+            if artifact_repo is not None:
+                try:
+                    reconciled = reconcile_durable_stale_artifact_references(
+                        artifact_repo,
+                        team_id=self.team_id,
+                    )
+                    if reconciled:
+                        self.logger.info(
+                            "[%s] Reconciled stale artifact references at startup. "
+                            "event=startup_artifact_refs_reconciled removed=%s",
+                            self.id,
+                            reconciled,
                         )
                 except Exception as exc:
                     self.logger.warning(
-                        "[%s] Failed to purge orphaned working briefs at startup. "
-                        "event=startup_working_briefs_purge_failed error=%s",
+                        "[%s] Failed to reconcile stale artifact references at startup. "
+                        "event=startup_artifact_refs_reconcile_failed error=%s",
                         self.id,
                         exc,
                     )
@@ -1616,30 +1620,31 @@ class UniversalAgent(BaseModel):
                 config=dict(self.memory_config or {}),
                 logger=self.logger,
                 memory_review_store=self.stores.memory_review_store,
-                memory_graph_repository=self.stores.memory_graph_repository
-                if self._memory_graph_available
-                else None,
+                memory_graph_repository=None,
                 pinned_memory_repository=self.stores.pinned_memory_repository,
                 knowledge_repository=self.stores.knowledge_repository,
                 conversation_store=self.stores.conversation_store,
-                embed_text_fn=self._embed_text
-                if self._memory_graph_available
-                else None,
+                embed_text_fn=None,
                 review_job_sink=self._dispatch_memory_review_job,
             )
+        from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
+        from runtime_settings.knowledge import knowledge_settings
+
+        kb_catalog_cfg = KnowledgeCatalogConfig.from_raw(
+            knowledge_settings(self.knowledge_config).catalog.model_dump()
+        )
         self.strands_runtime.context_engine = DefaultContextEngine(
             agent_id=self.id,
             logger=self.logger,
             task_manager=self.task_manager,
             conversation_store=self.stores.conversation_store,
             conversation_compactor=self.stores.conversation_compactor,
-            memory_graph_repository=self.stores.memory_graph_repository
-            if self._memory_graph_available
-            else None,
+            memory_graph_repository=None,
             system_prompt=self.system_prompt,
             context_window_tokens=self.resolved_context_window_tokens(),
             turn_context_window=lambda: turn_context_window(self),
             model=self.strands_runtime.strands_model,
+            knowledge_catalog_config=kb_catalog_cfg,
             **context_engine_kwargs_from_config(context_engine_config),
             plugins=context_plugins,
             inner_loop_context=self.inner_loop_context,
@@ -1841,62 +1846,6 @@ class UniversalAgent(BaseModel):
             details=details or {},
         )
         self._activity_client.emit(event)
-
-    def _mark_memory_graph_degraded(
-        self, reason: str, *, embedding_settings: Optional[Dict[str, Any]] = None
-    ) -> None:
-        self._memory_graph_available = False
-        self.stores.memory_graph_degraded_reason = reason
-        provider = str(
-            (embedding_settings or {}).get("provider") or self.embedding_provider or ""
-        )
-        model_id = str(
-            (embedding_settings or {}).get("model_id") or self.embedding_model_id or ""
-        )
-        api_base = str(
-            (embedding_settings or {}).get("api_base") or self.embedding_api_base or ""
-        )
-        self.logger.error(
-            "[%s] Memory graph retrieval disabled for this agent run because embedding health check failed: "
-            "provider=%s model_id=%s api_base=%s reason=%s",
-            self.id,
-            provider or "unknown",
-            model_id or "unset",
-            api_base or "unset",
-            reason,
-        )
-        self.emit_activity_event(
-            activity_type=TaskActivityType.FAILED,
-            stage=TaskActivityStage.FAILED,
-            summary="Memory graph retrieval disabled.",
-            detail=reason,
-            user_visible=False,
-            details={
-                "component": "memory_graph_embedding",
-                "provider": provider or None,
-                "model_id": model_id or None,
-                "api_base": api_base or None,
-            },
-        )
-
-    def _probe_memory_graph_embedding_backend(
-        self, embedding_settings: Dict[str, Any]
-    ) -> None:
-        if self._embedding_client is None:
-            self._mark_memory_graph_degraded(
-                "Embedding client is not initialized.",
-                embedding_settings=embedding_settings,
-            )
-            return
-        try:
-            self._embedding_client.embed_text("memory graph embedding health check")
-        except Exception as exc:
-            self._mark_memory_graph_degraded(
-                str(exc), embedding_settings=embedding_settings
-            )
-            return
-        self._memory_graph_available = True
-        self.stores.memory_graph_degraded_reason = None
 
     def resolved_context_window_tokens(self) -> int:
         return resolve_context_window_tokens(
@@ -3282,6 +3231,30 @@ class UniversalAgent(BaseModel):
                     visible.add(f"usermem:{mid}")
         return visible
 
+    def _enqueue_pre_compaction_memory_review(
+        self,
+        store: Any,
+        thread: Mapping[str, Any],
+        turns_to_compact: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Enqueue a bounded MemReview job before compaction advances past unreviewed turns."""
+        review_store = getattr(self.stores, "memory_review_store", None)
+        if review_store is None or not self.team_id:
+            return
+        job_ref = enqueue_pre_compaction_review_job(
+            memory_review_store=review_store,
+            conversation_store=store,
+            team_id=self.team_id,
+            named_agent_type=self.named_agent_type,
+            agent_id=self.id,
+            thread=thread,
+            turns_to_compact=turns_to_compact,
+            memory_config=self.memory_config,
+            logger=self.logger,
+        )
+        if job_ref is not None:
+            self._dispatch_memory_review_job(job_ref)
+
     def rebuild_runtime_llm_components(self) -> None:
         """Rebuild every component whose behavior depends on the active model profile."""
 
@@ -3317,6 +3290,7 @@ class UniversalAgent(BaseModel):
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
                 load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
+                pre_compaction_review_hook=self._enqueue_pre_compaction_memory_review,
             ),
             logger=self.logger,
         )
@@ -3558,18 +3532,6 @@ class UniversalAgent(BaseModel):
             msg_meta=msg_meta,
         )
 
-    def _embed_text(self, text: str) -> str:
-        if self._embedding_client is None:
-            raise RuntimeError("Embedding client is not initialized.")
-        if self.memory_graph_enabled and not self._memory_graph_available:
-            reason = (
-                self.stores.memory_graph_degraded_reason or "embedding backend is unavailable"
-            )
-            raise RuntimeError(
-                f"Memory graph embeddings are disabled for this agent run: {reason}"
-            )
-        return self._embedding_client.embed_text(text)
-
     async def finalize_conversation_turn(
         self, task_info: TaskInfo, task_status: str
     ) -> None:
@@ -3733,13 +3695,16 @@ class UniversalAgent(BaseModel):
             ),
         )
         review_job_id = str(getattr(review_job, "job_id", "") or "")
+        # Bind the dispatched review task to this exact review_job_id so MemReviewAgent
+        # cannot pivot to a different queued job (e.g. an audit job) during execution.
+        bound_correlation_id = f"memory_review:{review_job_id}" if review_job_id else new_id("memory_review")
         # The turn's own signed context names the person's request, which has
         # usually ended; the review works for their conversation review
         # schedule instead, or waits for its next run (task_context_runtime).
         base_review_meta = MessageMeta(
             from_agent_name=self.name,
             to_named_agent_type=MEM_REVIEW_AGENT_TYPE,
-            msg_correlation_id=new_id("memory_review"),
+            msg_correlation_id=bound_correlation_id,
             conversation_id=dispatch_conversation_id,
             followup_to_task_id=dispatch_followup_to_task_id,
             requester_type=RequesterType.AGENT_REQUESTER,
@@ -3767,6 +3732,23 @@ class UniversalAgent(BaseModel):
             )
         if review_meta is None:
             return
+        # Durably bind the dispatched Protocol 1 task_id to this exact review_job_id BEFORE
+        # outbound delivery so MemReviewAgent verifies the signed task_id even though Protocol 1
+        # omits msg_correlation_id on the wire.
+        if review_job_id and getattr(task, "task_id", None):
+            stores = getattr(self, "stores", None)
+            review_store = (
+                getattr(stores, "memory_review_store", None)
+                if stores is not None
+                else getattr(self, "memory_review_store", None)
+            )
+            bind_fn = getattr(review_store, "bind_review_job_dispatch_task", None)
+            if callable(bind_fn):
+                await asyncio.to_thread(
+                    bind_fn,
+                    review_job_id,
+                    dispatch_task_id=str(task.task_id),
+                )
         envelope = MessageEnvelope(
             msg_content=task,
             msg_meta=review_meta,

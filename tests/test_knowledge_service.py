@@ -221,3 +221,203 @@ def test_a_reviewed_page_name_cannot_choose_a_personal_space(svc):
         svc.publish_contribution(person("alice"), pending.contribution_id, page="personal/proposal")
     assert refused.value.code == CODE_INVALID
     assert svc.get_contribution(alice, pending.contribution_id).status is ContributionStatus.PENDING
+
+
+def test_topic_path_validation_topic_only_edit_and_preservation_across_all_lifecycle_ops(svc):
+    """Topic paths validate strictly, allow topic-only edits under agent limits, and survive archive/restore/revert/merge/publish."""
+    system = agent("sys")
+    alice = agent("w1", person="alice")
+    curator = agent("curator", person="alice", agent_type="KnowledgeCuratorAgent")
+
+    # Cross-space, traversal, and overly deep paths are rejected.
+    for bad in ("personal/ops", "team/../secret", "team/a/b/c/d", "team/"):
+        with pytest.raises(KnowledgeError) as err:
+            svc.write(system, "team/bad-topic", DraftInput(title="Bad", body="Text.", topic_path=bad))
+        assert err.value.code == CODE_INVALID
+
+    # System actor cannot filter personal/ topic paths.
+    with pytest.raises(KnowledgeError) as scope_err:
+        svc.search(system, query="", topic_path="personal/travel")
+    assert scope_err.value.code == CODE_SCOPE
+
+    # Conflicting space and topic_path are refused.
+    with pytest.raises(KnowledgeError) as conflict_err:
+        svc.search(alice, query="", space="team", topic_path="personal/travel")
+    assert conflict_err.value.code == CODE_INVALID
+
+    # Sensitive content in topic_path is refused via _page_texts and pre-normalization check.
+    with pytest.raises(KnowledgeError) as sensitive_err:
+        svc.write(system, "team/sec", DraftInput(title="Sec", body="Safe.", topic_path="team/123-45-6789"))
+    assert sensitive_err.value.code == CODE_SENSITIVE
+
+    # Topic-only edit on an existing uncategorized page succeeds under agent limits (not refused by _check_repeat).
+    created = svc.write(system, "team/runbook", DraftInput(title="Runbook", body="Steps to ship.")).page
+    assert created.topic_path == ""
+    categorized = svc.write(
+        system,
+        "team/runbook",
+        DraftInput(topic_path="engineering/deployments"),
+        base_revision=created.revision,
+        change_summary="Categorize page",
+    ).page
+    assert categorized.topic_path == "team/engineering/deployments"
+    assert categorized.revision == 2
+
+    # Archive and restore preserve topic_path.
+    archived = svc.archive(system, "team/runbook", base_revision=categorized.revision, reason="Temporary pause").page
+    assert archived.topic_path == "team/engineering/deployments"
+    restored = svc.write(system, "team/runbook", DraftInput(), base_revision=archived.revision).page
+    assert restored.topic_path == "team/engineering/deployments"
+
+    # Edit topic, then revert back to revision 2 restores revision 2's topic_path.
+    retopic = svc.write(
+        system,
+        "team/runbook",
+        DraftInput(topic_path="team/ops/releases"),
+        base_revision=restored.revision,
+    ).page
+    assert retopic.topic_path == "team/ops/releases"
+    reverted = svc.revert(
+        system,
+        "team/runbook",
+        to_revision=2,
+        base_revision=retopic.revision,
+        reason="Restore engineering topic",
+    ).page
+    assert reverted.topic_path == "team/engineering/deployments"
+
+    # Merge preserves both source's archived topic_path and target's topic_path.
+    dup = svc.write(
+        system,
+        "team/runbook-old",
+        DraftInput(title="Old Runbook", body="Old steps.", topic_path="team/legacy/deploys"),
+    ).page
+    merged = svc.merge(
+        system,
+        "team/runbook-old",
+        "team/runbook",
+        DraftInput(body="Merged steps."),
+        base_revision=reverted.revision,
+        source_revision=dup.revision,
+    )
+    assert merged.source.topic_path == "team/legacy/deploys"
+    assert merged.target.topic_path == "team/engineering/deployments"
+
+    # Contribution proposal and publication preserve topic_path.
+    contrib = svc.write(
+        alice,
+        "team/new-topic-page",
+        DraftInput(title="New Topic Page", body="Useful team steps.", topic_path="team/platform/ci"),
+    ).contribution
+    assert contrib is not None and contrib.topic_path == "team/platform/ci"
+    published = svc.publish_contribution(curator, contrib.contribution_id).page
+    assert published is not None and published.topic_path == "team/platform/ci"
+
+
+def test_publish_revert_and_merge_preserve_topics_across_upgrade_sequences(svc):
+    """Publishing an uncategorized pending edit, reverting to an earlier uncategorized rev, or merging into an uncategorized target keeps topics intact."""
+    system = agent("sys")
+    alice = agent("w1", person="alice")
+    curator = agent("curator", person="alice", agent_type="KnowledgeCuratorAgent")
+
+    # 1. Pending edit created before categorization (topic_path="") published after page gets categorized keeps the page's topic.
+    v1 = svc.write(system, "team/release-plan", DraftInput(title="Release Plan", body="Initial steps.")).page
+    assert v1.topic_path == ""
+    pending_edit = svc.write(
+        alice,
+        "team/release-plan",
+        DraftInput(body="Initial steps with canary checks."),
+        base_revision=v1.revision,
+    ).contribution
+    assert pending_edit is not None and pending_edit.topic_path == ""
+    v2 = svc.write(
+        system,
+        "team/release-plan",
+        DraftInput(topic_path="team/engineering/releases"),
+        base_revision=v1.revision,
+    ).page
+    assert v2.revision == 2 and v2.topic_path == "team/engineering/releases"
+    published = svc.publish_contribution(
+        curator,
+        pending_edit.contribution_id,
+        draft=DraftInput(body="Merged steps with canary checks."),
+        base_revision=v2.revision,
+    ).page
+    assert published is not None and published.topic_path == "team/engineering/releases"
+
+    # 2. Reverting a bad body edit back to uncategorized rev 1 keeps the current topic and reports topic_preserved=True.
+    bad_edit = svc.write(
+        system,
+        "team/release-plan",
+        DraftInput(body="Accidental bad body."),
+        base_revision=published.revision,
+    ).page
+    revert_res = svc.revert(
+        system,
+        "team/release-plan",
+        to_revision=1,
+        base_revision=bad_edit.revision,
+        reason="Undo bad body edit",
+    )
+    assert revert_res.page is not None
+    assert revert_res.page.body == "Initial steps."
+    assert revert_res.page.topic_path == "team/engineering/releases"
+    assert revert_res.topic_preserved is True
+
+    # 3. Merging a categorized source into an uncategorized target inherits source's topic; explicit override also works.
+    target_uncat = svc.write(system, "team/deploy-target", DraftInput(title="Deploy Target", body="Target text.")).page
+    src_cat = svc.write(
+        system,
+        "team/deploy-source",
+        DraftInput(title="Deploy Source", body="Source text.", topic_path="team/ops/deploys"),
+    ).page
+    merged = svc.merge(
+        system,
+        "team/deploy-source",
+        "team/deploy-target",
+        DraftInput(body="Combined text."),
+        base_revision=target_uncat.revision,
+        source_revision=src_cat.revision,
+    )
+    assert merged.target.topic_path == "team/ops/deploys"
+    assert merged.source.topic_path == "team/ops/deploys"
+
+    # 4. A CREATE proposal with no topic_path merged into an existing categorized page
+    # keeps the existing page's topic unless draft.topic_path overrides it.
+    create_contrib = svc.write(
+        alice,
+        "team/merge-target-page",
+        DraftInput(title="Merge Target", body="Proposed body."),
+    ).contribution
+    assert create_contrib is not None and create_contrib.topic_path == ""
+    existing_cat = svc.write(
+        system,
+        "team/merge-target-page",
+        DraftInput(title="Merge Target", body="Existing body.", topic_path="team/engineering/architecture"),
+    ).page
+    published_merge = svc.publish_contribution(
+        curator,
+        create_contrib.contribution_id,
+        draft=DraftInput(body="Combined existing and proposed body."),
+        base_revision=existing_cat.revision,
+        page="team/merge-target-page",
+    ).page
+    assert published_merge is not None
+    assert published_merge.page_id == existing_cat.page_id
+    assert published_merge.topic_path == "team/engineering/architecture"
+
+    # 5. An intentional topic clear (proposed against a categorized revision) still clears.
+    clear_contrib = svc.write(
+        alice,
+        "team/merge-target-page",
+        DraftInput(topic_path=""),
+        base_revision=published_merge.revision,
+    ).contribution
+    assert clear_contrib is not None
+    assert svc.effective_contribution_topic(clear_contrib, published_merge) == ""
+    cleared = svc.publish_contribution(
+        curator,
+        clear_contrib.contribution_id,
+        base_revision=published_merge.revision,
+    ).page
+    assert cleared is not None and cleared.topic_path == ""

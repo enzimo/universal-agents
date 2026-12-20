@@ -11,6 +11,15 @@ from typing import Any, List, Optional, Protocol
 
 from custom_messages.records.plans import PlanRecord
 
+from .artifact_repository import (
+    REF_KIND_PLAN,
+    extract_artifact_paths_from_payload,
+    plan_protected_task_ids_from_dict,
+    rebind_artifact_references_target_in_tx,
+    release_artifact_references_for_targets_in_tx,
+    resolve_plan_owner_in_tx,
+    sync_artifact_references_for_target_in_tx,
+)
 from .config import StorageSettings
 from .postgres_connection import (
     ensure_storage_parent_dir,
@@ -148,6 +157,7 @@ class _RelationalPlanRepository:
 
 
     def save_plan(self, plan: PlanRecord) -> None:
+        record_id = self._plan_record_id(plan)
         with self._connect() as conn:
             conn.execute(
                 f"""
@@ -173,7 +183,7 @@ class _RelationalPlanRepository:
                     updated_at = excluded.updated_at
                 """,
                 (
-                    self._plan_record_id(plan),
+                    record_id,
                     plan.plan_id,
                     plan.owner_agent_id,
                     plan.owner_agent_name,
@@ -189,6 +199,34 @@ class _RelationalPlanRepository:
                     plan.updated_at,
                 ),
             )
+            if str(plan.status.value or "").strip().lower() in {"completed", "failed", "cancelled", "abandoned"}:
+                release_artifact_references_for_targets_in_tx(
+                    conn,
+                    self._dialect,
+                    ref_kind=REF_KIND_PLAN,
+                    ref_ids=[record_id],
+                )
+            else:
+                plan_payload = plan.model_dump(mode="json")
+                paths = extract_artifact_paths_from_payload(plan_payload)
+                task_ids = plan_protected_task_ids_from_dict(plan_payload)
+                plan_owner = resolve_plan_owner_in_tx(
+                    conn,
+                    self._dialect,
+                    objective_id=plan.objective_id,
+                    root_conversation_id=plan.root_conversation_id,
+                )
+                sync_artifact_references_for_target_in_tx(
+                    conn,
+                    self._dialect,
+                    storage_paths=paths,
+                    source_task_ids=task_ids,
+                    ref_kind=REF_KIND_PLAN,
+                    ref_id=record_id,
+                    team_id=str(plan.team_id or ""),
+                    owner_canonical_user_id=plan_owner,
+                    team_shared_only=(not plan_owner),
+                )
             conn.commit()
 
     def get_plan(
@@ -331,6 +369,12 @@ def delete_plan_record_in_tx(conn: Any, dialect: SqlDialect, *, plan_record_id: 
     call this without ``ObjectiveRepository.objective_lifecycle_lock``.
     """
 
+    release_artifact_references_for_targets_in_tx(
+        conn,
+        dialect,
+        ref_kind=REF_KIND_PLAN,
+        ref_ids=[plan_record_id],
+    )
     cur = conn.execute(
         f"DELETE FROM plans WHERE plan_record_id={dialect.bind}",
         (plan_record_id,),
@@ -361,7 +405,16 @@ def rebind_plan_owner_in_tx(
         f"WHERE plan_record_id={bind}",
         (new_record_id, owner_agent_id, plan_data_json, old_record_id),
     )
-    return int(cur.rowcount or 0)
+    updated = int(cur.rowcount or 0)
+    if updated > 0:
+        rebind_artifact_references_target_in_tx(
+            conn,
+            dialect,
+            ref_kind=REF_KIND_PLAN,
+            old_ref_id=old_record_id,
+            new_ref_id=new_record_id,
+        )
+    return updated
 
 
 def update_plan_manager_scope_in_tx(

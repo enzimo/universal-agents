@@ -74,6 +74,7 @@ class PageDraft:
     summary: str
     tags: tuple[str, ...]
     body: str
+    topic_path: str
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ class KnowledgePage:
     updated_at_utc: str
     updated_by_kind: str
     updated_by_agent_type: str
+    topic_path: str = ""
 
     @property
     def key(self) -> PageKey:
@@ -102,6 +104,27 @@ class KnowledgePage:
 
     def reference(self) -> str:
         return self.key.reference()
+
+
+@dataclass(frozen=True)
+class KnowledgeCatalogEntry:
+    """Lightweight active page metadata used to build the Layer-2 hierarchical catalog without loading bodies."""
+
+    page_id: str
+    team_id: str
+    space: KnowledgeSpace
+    owner_person_id: str
+    slug: str
+    topic_path: str
+    title: str
+    page_type: str
+    summary: str
+    tags: tuple[str, ...]
+    revision: int
+    updated_at_utc: str
+
+    def reference(self) -> str:
+        return f"{self.space.value}/{self.slug}"
 
 
 @dataclass(frozen=True)
@@ -123,6 +146,7 @@ class KnowledgeRevision:
     work_person_id: str
     contribution_id: str
     created_at_utc: str
+    topic_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -171,6 +195,7 @@ class KnowledgeContribution:
     decided_by_id: str
     decision_reason: str
     published_revision: int
+    topic_path: str = ""
 
 
 @dataclass(frozen=True)

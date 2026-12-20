@@ -34,7 +34,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ua_kernel import safe_open
-from old_file_cleanup import OldFilesRemoved, remove_listed_file
+from old_file_cleanup import OldFilesRemoved, remove_artifact_output_path
 from ua_kernel.instance_layout import (
     HELD_PEOPLE_DIRNAME,
     STATE_DIRNAME,
@@ -118,24 +118,28 @@ def purge_folder(layout: InstanceLayout, person_id: str) -> bool:
 
 
 def purge_held_artifact_files(layout: InstanceLayout, person_id: str, paths: Iterable[str]) -> OldFilesRemoved:
-    """Delete the files of the person's held conversation artifacts, only inside ``dbs/conversation_artifacts``.
+    """Delete the files of the person's held conversation artifacts and tool results inside trusted output roots.
 
-    ``paths`` are the files the held artifact records name
-    (``PersonDepartureRepository.held_artifact_paths``). A path outside that
-    folder or through a link is left alone and logged; a file already gone
-    (the saved-output retention deletes old ones while they are held,
-    ``custom_agents.saved_output_retention``) is not counted.
+    ``paths`` are the files the held artifact records and tracked ``artifacts``
+    rows name (``PersonDepartureRepository.held_artifact_paths``). A path
+    outside ``dbs/conversation_artifacts`` and ``state/tool_results``, or
+    through a link, is left alone and logged; a file already gone is not counted.
     """
 
     counts = OldFilesRemoved()
     for path in paths:
-        remove_listed_file(layout.conversation_artifacts_dir, Path(path), counts)
+        remove_artifact_output_path(
+            path,
+            tool_results_dir=layout.tool_results_dir,
+            conversation_artifacts_dir=layout.conversation_artifacts_dir,
+            counts=counts,
+        )
     if counts.failures:
         # Keep the held rows that name these files so a later purge can retry.
         raise OSError(f"Could not delete {counts.failures} held artifact file(s) for {person_id}")
     if counts.files_removed or counts.skipped:
         logger.info(
-            "Deleted a removed person's held conversation artifact files. event=person_artifact_files_purged "
+            "Deleted a removed person's held artifact files. event=person_artifact_files_purged "
             "person_id=%s files_removed=%s bytes_removed=%s skipped=%s",
             person_id,
             counts.files_removed,

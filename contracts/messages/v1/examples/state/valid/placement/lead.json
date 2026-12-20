@@ -1,6 +1,6 @@
 {
   "record": "placement",
-  "protocol": "1.5",
+  "protocol": "1.6",
   "key": "team_example.lead",
   "writer": {
     "type": "host",
@@ -27,5 +27,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "8XgLtMBW4zwCruGOudXDyG1NSSYgmXfZkNMCE7GD-FA",
-  "signature": "XTr4yDAnAy02dEPJo8zofH_CZTg3sFsi4H0x4bDkTRKCDnQp_Ht9D0gQKBVhg1kjK6VSFh3avwIOOy-VvdGdBw"
+  "signature": "hPhmz6nA9_yjWawTsN9jnfdgiGNrwKdQuoZ_b1QvYp6xKZ_pRxixmA0u8prkyCWgda-ufFIjbCkYpKATxkjyCQ"
 }

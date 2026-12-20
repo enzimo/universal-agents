@@ -33,8 +33,15 @@ from custom_messages.enums import (
 )
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from ua_kernel.knowledge.vocabulary import ContributionStatus, NoteStatus
+from storage.artifact_repository import (
+    REF_KIND_CONTEXT_EPOCH,
+    release_artifact_references_for_targets_in_tx,
+)
 from storage.config import StorageSettings
-from storage.conversation_repository import delete_conversation_turn_batch_in_tx
+from storage.conversation_repository import (
+    delete_conversation_turn_batch_in_tx,
+    prune_task_provenance_taint_batch_in_tx,
+)
 from storage.coordination_repository import (
     PENDING_WAIT_ENDS_TABLE,
     RESOURCE_NOTES_TABLE,
@@ -296,6 +303,7 @@ def _prune_quiet_scheduled_runs(
                 has_thread_tags=table_exists(conn, dialect, "conversation_thread_tags"),
                 has_epochs=table_exists(conn, dialect, "conversation_context_epochs"),
                 has_working_briefs=table_exists(conn, dialect, "task_working_briefs"),
+                has_provenance_taint=table_exists(conn, dialect, "task_provenance_taint"),
             )
             for rel_table, rel_count in conv_related.items():
                 _add_related(related, rel_table, rel_count)
@@ -376,6 +384,12 @@ def _prune_conversation_context_epochs_legacy(
         order_desc_sql="epoch_index DESC, COALESCE(created_at, '') DESC, context_epoch_id DESC",
         keep_newest=keep,
         timestamp_column="created_at",
+        on_deleted_ids_in_tx=lambda conn, dialect, pks: release_artifact_references_for_targets_in_tx(
+            conn,
+            dialect,
+            ref_kind=REF_KIND_CONTEXT_EPOCH,
+            ref_ids=[str(pk) for pk in pks if pk],
+        ),
     )
 
 
@@ -389,6 +403,7 @@ def _run_per_group_cap(
     order_desc_sql: str,
     keep_newest: int,
     timestamp_column: str,
+    on_deleted_ids_in_tx: Callable[[Any, Any, Sequence[Any]], Any] | None = None,
 ) -> RetentionRuleOutcome:
     dialect = storage_dialect(settings)
     p = dialect.bind
@@ -439,7 +454,10 @@ def _run_per_group_cap(
         excess_pks = [row[0] for row in rows]
         with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
             conn.begin_write()
+            # Canonical lock order: delete table rows BEFORE acquiring ARTIFACT_REPOSITORY_WRITE_LOCK_KEY.
             deleted = _delete_by_single_key(conn, dialect, table, pk_column, excess_pks)
+            if on_deleted_ids_in_tx is not None and excess_pks:
+                on_deleted_ids_in_tx(conn, dialect, excess_pks)
             conn.commit()
         total_deleted += deleted
         batches += 1
@@ -1147,12 +1165,58 @@ def _prune_memory_review_jobs_completed(
     dialect = storage_dialect(settings)
     p = dialect.bind
     active_in = _placeholders(dialect, len(ACTIVE_MEMORY_REVIEW_STATUSES))
-    return run_batched_sql_delete(
+    outcome = run_batched_sql_delete(
         settings,
         ctx=ctx,
         pk_columns=("review_job_id",),
         where_sql=f"status NOT IN ({active_in}) AND updated_at < {p}",
         params=(*ACTIVE_MEMORY_REVIEW_STATUSES, ctx.cutoff_iso),
+    )
+    # Also prune expired task_provenance_taint rows (including orphaned delegated subtasks)
+    # using the single SQL writer in storage.conversation_repository.
+    taint_rows = 0
+    taint_more = False
+    with connect_for_retention(settings) as conn:
+        if table_exists(conn, dialect, "task_provenance_taint"):
+            if ctx.dry_run:
+                taint_rows, _more, _oldest = prune_task_provenance_taint_batch_in_tx(
+                    conn,
+                    dialect,
+                    before_iso=ctx.cutoff_iso,
+                    batch_size=ctx.batch_size,
+                    dry_run=True,
+                )
+            else:
+                batches = 0
+                while True:
+                    if batches > 0 and ctx.budget_exhausted():
+                        taint_more = True
+                        break
+                    conn.begin_write()
+                    deleted, more, _oldest = prune_task_provenance_taint_batch_in_tx(
+                        conn,
+                        dialect,
+                        before_iso=ctx.cutoff_iso,
+                        batch_size=ctx.batch_size,
+                        dry_run=False,
+                    )
+                    conn.commit()
+                    taint_rows += deleted
+                    batches += 1
+                    if not more:
+                        break
+    related = dict(outcome.related_rows)
+    _add_related(related, "task_provenance_taint", taint_rows)
+    return RetentionRuleOutcome(
+        rule_id=outcome.rule_id,
+        table=outcome.table,
+        setting_group=outcome.setting_group,
+        retention_days=outcome.retention_days,
+        rows=outcome.rows,
+        dry_run=outcome.dry_run,
+        oldest_kept=outcome.oldest_kept,
+        more_remaining=outcome.more_remaining or taint_more,
+        related_rows=related,
     )
 
 

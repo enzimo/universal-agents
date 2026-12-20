@@ -128,10 +128,11 @@ export function diffBlock(document, before, after) {
   return block;
 }
 
-/** Title, summary and tags that a proposal changes, as "Field: before → after" rows. */
+/** Title, topic, summary and tags that a proposal changes, as "Field: before → after" rows. */
 export function fieldChanges(document, current, proposed) {
   const rows = [
     ["Title", text(current.title), text(proposed.title)],
+    ["Topic", text(current.topic_path), text(proposed.topic_path)],
     ["Summary", text(current.summary), text(proposed.summary)],
     ["Tags", (current.tags || []).join(", "), (proposed.tags || []).join(", ")],
   ].filter(([, before, after]) => before !== after);
@@ -183,6 +184,12 @@ export function pageEditor(document, page, { saveLabel = "Save", heading = "", n
   tags.type = "text";
   tags.value = (Array.isArray(page.tags) ? page.tags : []).join(", ");
   tags.placeholder = "Comma-separated tags";
+  const topicPath = element(document, "input", "memory-editor-input");
+  topicPath.type = "text";
+  topicPath.name = "topic_path";
+  topicPath.value = text(page.topic_path);
+  topicPath.maxLength = 256;
+  topicPath.placeholder = "Optional, e.g. team/engineering/releases";
   const body = element(document, "textarea", "memory-editor-text knowledge-editor-body");
   body.rows = 18;
   body.value = String(page.body || "");
@@ -201,15 +208,16 @@ export function pageEditor(document, page, { saveLabel = "Save", heading = "", n
     ...(nameInput ? [editorField(document, "Page name", nameInput, "The page's address: team/<page name>. Other pages link to it by this name.")] : []),
     editorField(document, "Summary", summary, "One line that says what the page is for."),
     editorField(document, "Tags", tags),
+    editorField(document, "Topic path", topicPath, "Optional hierarchical topic such as team/engineering/releases."),
     editorField(document, "Text", body, "Markdown. Link to another page with [[page-name]]."),
     actions,
   );
   return {
-    form, message, actions, save, cancel, title,
+    form, message, actions, save, cancel, title, topicPath,
     values() {
       const values = {
         title: String(title.value || "").trim(), summary: String(summary.value || "").trim(),
-        tags: parseTags(tags.value), body: String(body.value || ""),
+        tags: parseTags(tags.value), topic_path: String(topicPath.value || "").trim(), body: String(body.value || ""),
       };
       if (nameInput) values.page = String(nameInput.value || "").trim();
       return values;

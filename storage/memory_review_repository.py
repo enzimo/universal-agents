@@ -67,6 +67,7 @@ class MemoryReviewJobRow:
     created_at: str
     updated_at: str
     pickup_count: int = 0
+    dispatch_task_id: Optional[str] = None
 
     @property
     def source_payload(self) -> dict[str, Any]:
@@ -120,6 +121,13 @@ class MemoryReviewRepository(Protocol):
     ) -> tuple[Optional[MemoryReviewJobRow], Optional[str]]: ...
 
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]: ...
+
+    def bind_review_job_dispatch_task(
+        self,
+        review_job_id: str,
+        *,
+        dispatch_task_id: str,
+    ) -> None: ...
 
     def list_review_jobs(
         self,
@@ -194,6 +202,7 @@ class _RelationalMemoryReviewRepository:
                     claim_expires_at TEXT,
                     error_text TEXT,
                     pickup_count INTEGER NOT NULL DEFAULT 0,
+                    dispatch_task_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -208,6 +217,7 @@ class _RelationalMemoryReviewRepository:
                 "INTEGER NOT NULL DEFAULT 0",
                 logger=self._logger,
             )
+            ensure_column(conn, "memory_review_jobs", "dispatch_task_id", "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_memory_review_jobs_role_status
@@ -324,7 +334,7 @@ class _RelationalMemoryReviewRepository:
                        conversation_id, turn_index, agent_subject_id, user_subject_id,
                        team_subject_id, source_payload_json, status,
                        claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
-                       created_at, updated_at
+                       dispatch_task_id, created_at, updated_at
                 FROM memory_review_jobs
                 WHERE owner_team_id = {b}
                   AND owner_named_agent_type = {b}
@@ -460,7 +470,7 @@ class _RelationalMemoryReviewRepository:
                        conversation_id, turn_index, agent_subject_id, user_subject_id,
                        team_subject_id, source_payload_json, status,
                        claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
-                       created_at, updated_at
+                       dispatch_task_id, created_at, updated_at
                 FROM memory_review_jobs
                 WHERE review_job_id = {b}
                   AND owner_team_id = {b}
@@ -579,7 +589,7 @@ class _RelationalMemoryReviewRepository:
                        conversation_id, turn_index, agent_subject_id, user_subject_id,
                        team_subject_id, source_payload_json, status,
                        claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
-                       created_at, updated_at
+                       dispatch_task_id, created_at, updated_at
                 FROM memory_review_jobs
                 WHERE review_job_id = {self._dialect.bind}
                 """,
@@ -617,7 +627,7 @@ class _RelationalMemoryReviewRepository:
                        conversation_id, turn_index, agent_subject_id, user_subject_id,
                        team_subject_id, source_payload_json, status,
                        claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
-                       created_at, updated_at
+                       dispatch_task_id, created_at, updated_at
                 FROM memory_review_jobs
                 {where}
                 ORDER BY created_at ASC, review_job_id ASC
@@ -712,7 +722,32 @@ class _RelationalMemoryReviewRepository:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             pickup_count=int(row["pickup_count"] or 0),
+            dispatch_task_id=row["dispatch_task_id"] if "dispatch_task_id" in row.keys() else None,
         )
+
+    def bind_review_job_dispatch_task(
+        self,
+        review_job_id: str,
+        *,
+        dispatch_task_id: str,
+    ) -> None:
+        """Persist the Protocol 1 dispatched task_id bound to a review job before outbound delivery."""
+        clean_job = str(review_job_id or "").strip()
+        clean_task = str(dispatch_task_id or "").strip()
+        if not clean_job or not clean_task:
+            return
+        now = utc_now_iso()
+        b = self._dialect.bind
+        with self._connect() as conn:
+            conn.execute(
+                f"""
+                UPDATE memory_review_jobs
+                SET dispatch_task_id = {b}, updated_at = {b}
+                WHERE review_job_id = {b}
+                """,
+                (clean_task, now, clean_job),
+            )
+            conn.commit()
 
 
     def claim_review_jobs_for_role(

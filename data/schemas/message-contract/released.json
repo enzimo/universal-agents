@@ -16,5 +16,8 @@
   },
   "1.5": {
     "wire_sha256": "010856fd9a2e8ed061dc8180bd6a689bb259dbb1c02382c261ffce14f32f8311"
+  },
+  "1.6": {
+    "wire_sha256": "a8d8d082552a11dd27104f552b6fa82955f36d8da1ebf523cc1e5c969febd5a7"
   }
 }

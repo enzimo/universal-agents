@@ -554,6 +554,12 @@ export function ArticleReader({
 
         <div className="kb-article-meta">
           <span>{page.space === "personal" ? "Personal" : "Team"}</span>
+          {page.topic_path ? (
+            <>
+              <span>·</span>
+              <span data-testid="article-topic-path">{page.topic_path}</span>
+            </>
+          ) : null}
           <span>·</span>
           <span>{page.page_type || "reference"}</span>
           <span>·</span>

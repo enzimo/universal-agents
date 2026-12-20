@@ -1098,3 +1098,199 @@ def test_f19_age_based_cleanup_deletes_saved_ask_pages_spanning_cutoff_and_keeps
     svc = KnowledgeService(repo, settings=KnowledgeSettings(enabled=True))
     remaining = svc.list_person_saved_ask_pages(team_id=agent.team_id, owner_person_id=person)
     assert [page.page_id for page in remaining] == [p_newer.page_id]
+
+
+def test_forget_vectors_skips_opening_memory_graph_when_empty_and_opens_lazily_when_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """History cleanup avoids opening MemoryGraphRepository when no legacy case vectors exist and opens it lazily when they do."""
+    from custom_agents import history_cleanup
+    import storage.memory_graph_repository as mg_mod
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    agent.stores.memory_graph_repository = None
+
+    opened: list[object] = []
+    forgotten: list[list[str]] = []
+
+    class _FakeGraphRepo:
+        def forget_case_memory_vectors(self, case_ids: list[str]) -> None:
+            forgotten.append(list(case_ids))
+
+    def _fake_create(storage_settings: Any, logger: Any = None) -> _FakeGraphRepo:
+        opened.append(storage_settings)
+        return _FakeGraphRepo()
+
+    monkeypatch.setattr(mg_mod, "create_memory_graph_repository", _fake_create)
+
+    # Empty list -> never opens MemoryGraphRepository.
+    history_cleanup._forget_vectors(agent, [])
+    assert opened == []
+    assert agent.stores.memory_graph_repository is None
+
+    # Non-empty legacy case_memory_ids -> lazily opens and forgets vectors.
+    history_cleanup._forget_vectors(agent, ["case_legacy_1", "case_legacy_2"])
+    assert len(opened) == 1
+    assert forgotten == [["case_legacy_1", "case_legacy_2"]]
+    assert agent.stores.memory_graph_repository is not None
+
+
+def test_history_cleanup_deletes_task_provenance_taint_rows(tmp_path: Path) -> None:
+    """History cleanup deletes task_provenance_taint rows for cleaned-up turns and subtasks."""
+    from custom_agents.history_cleanup import carry_out_manager_part
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+    old_tasks = _seed(agent, person, "conv_taint_clean", "Old tainted turn", [120])
+    agent.stores.conversation_store.record_task_provenance_taint(
+        old_tasks[0], team_id=agent.team_id, tainted=True, taint_sources=["exa_search"]
+    )
+    agent.stores.conversation_store.record_task_provenance_taint(
+        f"{old_tasks[0]}_sub", team_id=agent.team_id, tainted=True, taint_sources=["exa_search"]
+    )
+    assert agent.stores.conversation_store.get_task_provenance_taint(old_tasks[0]) is not None
+
+    staged = _stage(agent, what="both", conversation_ids=["conv_taint_clean"])
+    store = HistoryCleanupRepository(agent.storage)
+    assert store.start_deleting(
+        staged["change_id"], approval={"mode": "agreement"}, artifact_paths=[], at=NOW
+    )
+    order = store.get(staged["change_id"])
+    assert order is not None
+    carry_out_manager_part(agent, order)
+
+    assert agent.stores.conversation_store.get_task_provenance_taint(old_tasks[0]) is None
+    assert agent.stores.conversation_store.get_task_provenance_taint(f"{old_tasks[0]}_sub") is None
+
+
+def test_history_cleanup_purges_unreferenced_tracked_artifacts_preserves_newer_and_referenced_and_retries_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """History cleanup preserves newer partial-cutoff artifacts and Objective-referenced ones, purges unreferenced ones, and retries failed unlinks."""
+    from custom_agents import history_cleanup
+    from custom_agents.history_cleanup import carry_out_manager_part
+    from storage.artifact_repository import (
+        REF_KIND_OBJECTIVE,
+        STATE_ACTIVE,
+        STATE_PURGED,
+        create_artifact_repository,
+    )
+    from ua_kernel.instance_layout import InstanceLayout
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    layout = InstanceLayout.at(tmp_path / "inst_hc")
+    layout.ensure_directories()
+    agent.stores.artifact_repository = create_artifact_repository(agent.storage)
+    art_repo = agent.stores.artifact_repository
+    monkeypatch.setattr(history_cleanup, "_tool_results_dir", lambda _a: layout.tool_results_dir)
+
+    person = _person(agent)
+    # Partial conversation: turn 1 is 120 days old (deleted), turn 2 is 2 days old (kept!).
+    partial_tasks = _seed(agent, person, "conv_partial_art", "Partial cleanup", [120, 2])
+    old_ts = (NOW - timedelta(days=120)).isoformat()
+    new_ts = (NOW - timedelta(days=2)).isoformat()
+    conv_dir = Path(agent.stores.conversation_store._artifacts_dir)
+    (conv_dir / "conv_partial_art").mkdir(parents=True, exist_ok=True)
+
+    f_old_unreferenced = conv_dir / "conv_partial_art" / "old_unref.txt"
+    f_old_unreferenced.write_text("old unref", encoding="utf-8")
+    f_old_obj_ref = conv_dir / "conv_partial_art" / "old_obj_ref.txt"
+    f_old_obj_ref.write_text("old obj ref", encoding="utf-8")
+    f_new_kept = conv_dir / "conv_partial_art" / "new_kept.txt"
+    f_new_kept.write_text("new kept", encoding="utf-8")
+
+    a_old_unref = art_repo.register_artifact(
+        team_id=agent.team_id,
+        storage_path=str(f_old_unreferenced),
+        owner_canonical_user_id=person,
+        source_conversation_id="conv_partial_art",
+        source_task_id=partial_tasks[0],
+        artifact_kind="conversation_artifact",
+        created_at_utc=old_ts,
+    )
+    a_old_obj = art_repo.register_artifact(
+        team_id=agent.team_id,
+        storage_path=str(f_old_obj_ref),
+        owner_canonical_user_id=person,
+        source_conversation_id="conv_partial_art",
+        source_task_id=partial_tasks[0],
+        artifact_kind="conversation_artifact",
+        initial_refs=[(REF_KIND_OBJECTIVE, "lead_1::obj_active")],
+        created_at_utc=old_ts,
+    )
+    a_new_kept = art_repo.register_artifact(
+        team_id=agent.team_id,
+        storage_path=str(f_new_kept),
+        owner_canonical_user_id=person,
+        source_conversation_id="conv_partial_art",
+        source_task_id=partial_tasks[1],
+        artifact_kind="conversation_artifact",
+        created_at_utc=new_ts,
+    )
+
+    # Full conversation with a tool-result folder to verify failed-unlink retry.
+    full_tasks = _seed(agent, person, "conv_full_retry", "Full retry cleanup", [120])
+    retry_tool_dir = layout.tool_results_dir / full_tasks[0] / "20260701T000000Z_tu1_shell_111122223333"
+    retry_tool_dir.mkdir(parents=True, exist_ok=True)
+    retry_manifest = retry_tool_dir / "manifest.json"
+    retry_manifest.write_text('{"manifest_version": 1}', encoding="utf-8")
+    (retry_tool_dir / "block_0.txt").write_text("retry payload", encoding="utf-8")
+    a_retry = art_repo.register_artifact(
+        team_id=agent.team_id,
+        storage_path=str(retry_manifest),
+        owner_canonical_user_id=person,
+        source_conversation_id="conv_full_retry",
+        source_task_id=full_tasks[0],
+        created_at_utc=old_ts,
+    )
+
+    # Stage an age-cutoff cleanup older than 30 days covering both conversations.
+    staged = _stage(agent, what="both", older_than=(NOW - timedelta(days=30)).date().isoformat())
+    store = HistoryCleanupRepository(agent.storage)
+    assert store.start_deleting(
+        staged["change_id"],
+        approval={"mode": "agreement"},
+        artifact_paths=[str(f_old_unreferenced), str(f_old_obj_ref)],
+        at=NOW,
+    )
+    order = store.get(staged["change_id"])
+    assert order is not None
+
+    # Simulate a transient unlink failure for retry_manifest on the first carry_out_manager_part call.
+    real_remove = history_cleanup.remove_artifact_output_path
+    fail_retry_once = {"fail": True}
+
+    def _flaky_remove(spath, **kwargs):
+        if fail_retry_once["fail"] and str(spath) == str(retry_manifest):
+            fail_retry_once["fail"] = False
+            return False, "tool_result"
+        return real_remove(spath, **kwargs)
+
+    monkeypatch.setattr(history_cleanup, "remove_artifact_output_path", _flaky_remove)
+
+    with pytest.raises(OSError):
+        carry_out_manager_part(agent, order)
+
+    # After first attempt: a_retry is purged in DB with file_removed_at_utc=None; retry_tool_dir still exists.
+    retry_row_1 = art_repo.get_artifact(a_retry.artifact_id, include_purged=True, system_override=True)
+    assert retry_row_1 is not None and retry_row_1.state == STATE_PURGED
+    assert retry_row_1.file_removed_at_utc is None
+    assert retry_tool_dir.is_dir()
+
+    # Second attempt (retry): unlinks retry_tool_dir, confirms file_removed_at_utc, and completes!
+    order_retry = store.get(staged["change_id"])
+    assert order_retry is not None
+    carry_out_manager_part(agent, order_retry)
+
+    assert not f_old_unreferenced.exists()
+    assert not retry_tool_dir.exists()
+    purged_unref = art_repo.get_artifact(a_old_unref.artifact_id, include_purged=True, system_override=True)
+    purged_retry = art_repo.get_artifact(a_retry.artifact_id, include_purged=True, system_override=True)
+    assert purged_unref is not None and purged_unref.state == STATE_PURGED and purged_unref.file_removed_at_utc is not None
+    assert purged_retry is not None and purged_retry.state == STATE_PURGED and purged_retry.file_removed_at_utc is not None
+
+    # Newer partial-cutoff artifact and Objective-referenced artifact BOTH survive intact!
+    assert f_new_kept.is_file()
+    assert f_old_obj_ref.is_file()
+    assert art_repo.get_artifact(a_new_kept.artifact_id, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]
+    assert art_repo.get_artifact(a_old_obj.artifact_id, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]

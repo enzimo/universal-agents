@@ -830,7 +830,6 @@ def _prepare_launch(tmp_path: Path, monkeypatch, *, team_id: str, env: Mapping[s
         "ensure_managed_sealbox_service": lambda _config, env: None,
         "ensure_openshell_gateway": lambda _config, env: None,
         "ensure_openshell_sandbox": lambda _config, env: None,
-        "validate_memory_graph_embedding_preflight": lambda *_args, **_kwargs: None,
     }.items():
         monkeypatch.setattr(lh, name, replacement)
     for name in ("start_installation_authority", "start_team_services"):

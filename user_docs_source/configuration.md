@@ -407,6 +407,19 @@ tool_policy:
   output_retention_days: 90   # 0 keeps saved tool outputs
 ```
 
+Saved tool results and conversation artifacts are tracked by live references:
+any output still referenced by an active Objective, Plan, running Task,
+remembered fact, or active conversation context epoch stays protected and is
+not deleted by age sweeps. For standing and recurring Objectives (and their
+active Plans), automatic task-output protection covers the Objective's creation
+and recovery tasks plus the 20 most recent linked runs so older periodic runs
+still age out normally. Expired unreferenced tracked outputs are first marked
+for deletion with a recoverable grace window (up to 7 days, or
+`output_retention_days` when shorter) before their files are permanently
+removed. Maintenance reports count outputs marked for recoverable deletion and
+outputs kept because they are still in use separately from entries the cleanup
+could not remove.
+
 Conversations, their summaries, task links and completed tasks are kept
 whatever this number is. After a saved output is deleted, an old conversation
 still shows what the output was about, and an agent that tries to open it is
@@ -1642,6 +1655,24 @@ conversation history crosses a clarity ceiling:
   `recent_full_turns` and `per_turn_summary_max_tokens` keys were retired when
   native conversation history replaced the shifting full/summary window and are
   removed automatically when upgrading older configuration files.
+
+### Knowledge base catalog
+
+At the start of each conversation, agents receive a compact, cache-stable list
+of the knowledge topics and pages visible to the current person so they can
+locate earlier notes before running deeper searches. Four settings under
+`agent.knowledge.catalog` control how much of that list is expanded inline:
+
+- `agent.knowledge.catalog.enabled` (default `true`): include the compact
+  knowledge topic-and-page catalog at the start of each conversation.
+- `agent.knowledge.catalog.token_budget` (default `4000`, range `2000`–`6000`):
+  target token cap for the catalog (automatically scaled down on models with
+  context windows of 64K tokens or less).
+- `agent.knowledge.catalog.max_expanded_pages` (default `120`, range
+  `1`–`500`): maximum number of pages expanded with title and short summary
+  under their topic buckets; exact page counts per topic are always shown.
+- `agent.knowledge.catalog.max_summary_chars` (default `140`, range
+  `20`–`400`): maximum characters shown for each page's summary line.
 
 ## Access workflows
 

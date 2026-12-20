@@ -64,12 +64,18 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Any, Collection, Iterator, Mapping, Optional, Protocol
+from typing import Any, Collection, Iterator, Mapping, Optional, Protocol, Sequence
 
 from id_generation import new_id
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST
 from custom_messages.enums import ChangeRefusal
 
+from .artifact_repository import (
+    REF_KIND_MEMORY,
+    extract_artifact_paths_from_payload,
+    release_artifact_references_for_targets_in_tx,
+    sync_artifact_references_for_target_in_tx,
+)
 from .change_ledger import ChangeRefused, PlannedChange, check_change, ensure_ledger_tables, record_change, save_review
 from .config import StorageSettings
 from .operation_outcomes import (
@@ -336,6 +342,24 @@ class PinnedMemoryRepository(Protocol):
         audit_context: Optional[Mapping[str, Any]] = None,
     ) -> Optional[PinnedMemoryFactRow]: ...
 
+    def clear_summary_coremem(
+        self,
+        *,
+        team_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]: ...
+
+    def clear_summary_usermem(
+        self,
+        *,
+        canonical_user_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]: ...
+
     def record_summary_attempts(
         self,
         *,
@@ -410,6 +434,9 @@ class _Undo:
     source: dict[str, Any]
     actor: dict[str, Any]
     writer: MemoryWriter
+    threads_already_locked: bool = False
+    deferred_artifact_releases: Optional[list[str]] = None
+    deferred_coordination_removals: Optional[list[tuple[str, str, str, Any]]] = None
 
 
 class _RelationalPinnedMemoryRepository:
@@ -689,6 +716,40 @@ class _RelationalPinnedMemoryRepository:
             audit_context=audit_context,
         )
 
+    def clear_summary_coremem(
+        self,
+        *,
+        team_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        return self._clear_summary(
+            bank=COREMEM_BANK,
+            team_id=team_id,
+            canonical_user_id="",
+            memory_id=memory_id,
+            expected_record_digest=expected_record_digest,
+            audit_context=audit_context,
+        )
+
+    def clear_summary_usermem(
+        self,
+        *,
+        canonical_user_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        return self._clear_summary(
+            bank=USERMEM_BANK,
+            team_id="",
+            canonical_user_id=canonical_user_id,
+            memory_id=memory_id,
+            expected_record_digest=expected_record_digest,
+            audit_context=audit_context,
+        )
+
     def record_summary_attempts(
         self,
         *,
@@ -874,9 +935,74 @@ class _RelationalPinnedMemoryRepository:
                     owner_canonical_user_ids=expired_owners,
                     match_any_scope=True,
                 )
+            deferred_artifacts: list[str] = []
+            deferred_removals: list[tuple[str, str, str, Any]] = []
             for row in rows:
-                self._expire(conn, row, changed_at=changed_at, threads_already_locked=True)
+                self._expire(
+                    conn,
+                    row,
+                    changed_at=changed_at,
+                    threads_already_locked=True,
+                    defer_artifact_release=deferred_artifacts,
+                    defer_coordination_removal=deferred_removals,
+                )
+            self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+            self._flush_deferred_coordination_removals(conn, deferred_removals)
         return len(rows)
+
+    def _lock_threads_for_scope_in_tx(
+        self,
+        conn: Any,
+        *,
+        bank: str,
+        team_id: str,
+        canonical_user_id: str,
+    ) -> bool:
+        """Lock conversation_threads for one memory scope before any artifact or coordination lock."""
+        scope_team = str(team_id or "").strip() if bank == COREMEM_BANK else ""
+        scope_owner = str(canonical_user_id or "").strip() if bank == USERMEM_BANK else ""
+        if not (scope_team or scope_owner):
+            return False
+        lock_conversation_threads_for_snapshot_clear_in_tx(
+            conn,
+            self._dialect,
+            team_id=scope_team or None,
+            owner_canonical_user_id=scope_owner or None,
+            match_any_scope=False,
+        )
+        return True
+
+    def _flush_deferred_artifact_releases(
+        self,
+        conn: Any,
+        fact_uuids: Sequence[str],
+    ) -> None:
+        """Release artifact references strictly after every pinned_memory and conversation_context_epochs write."""
+        clean_ids = [str(fid).strip() for fid in fact_uuids if str(fid or "").strip()]
+        if not clean_ids:
+            return
+        release_artifact_references_for_targets_in_tx(
+            conn,
+            self._dialect,
+            ref_kind=REF_KIND_MEMORY,
+            ref_ids=clean_ids,
+        )
+
+    def _flush_deferred_coordination_removals(
+        self,
+        conn: Any,
+        removals: Sequence[tuple[str, str, str, Any]],
+    ) -> None:
+        """Run coordination_team_locks removals last, strictly after artifact reference mutations."""
+        for rem_team, res_key, person_scope, rem_now in removals:
+            on_record_removed(
+                conn,
+                self._dialect,
+                team_id=rem_team,
+                resource_key=res_key,
+                person_scope=person_scope,
+                now=rem_now,
+            )
 
     def _expired_rows(
         self, conn: Any, *, now_utc: str, scope: Optional[tuple[str, str, str]] = None
@@ -907,6 +1033,8 @@ class _RelationalPinnedMemoryRepository:
         *,
         changed_at: str,
         threads_already_locked: bool = False,
+        defer_artifact_release: Optional[list[str]] = None,
+        defer_coordination_removal: Optional[list[tuple[str, str, str, Any]]] = None,
     ) -> None:
         snapshot = dict(row)
         self._insert_event(
@@ -924,6 +1052,8 @@ class _RelationalPinnedMemoryRepository:
             snapshot,
             changed_at=changed_at,
             threads_already_locked=threads_already_locked,
+            defer_artifact_release=defer_artifact_release,
+            defer_coordination_removal=defer_coordination_removal,
         )
 
     def _delete_active(
@@ -934,7 +1064,18 @@ class _RelationalPinnedMemoryRepository:
         changed_at: str,
         team_id: str = "",
         threads_already_locked: bool = False,
+        defer_artifact_release: Optional[list[str]] = None,
+        defer_coordination_removal: Optional[list[tuple[str, str, str, Any]]] = None,
     ) -> None:
+        # Canonical lock order: store advisory -> conversation_threads -> table rows
+        # (including conversation_context_epochs) -> ARTIFACT_REPOSITORY_WRITE_LOCK_KEY -> coordination_team_locks.
+        if not threads_already_locked:
+            threads_already_locked = self._lock_threads_for_scope_in_tx(
+                conn,
+                bank=str(row.get("bank") or ""),
+                team_id=str(row.get("team_id") or ""),
+                canonical_user_id=str(row.get("canonical_user_id") or ""),
+            )
         b = self._dialect.bind
         conn.execute(
             f"""
@@ -943,36 +1084,36 @@ class _RelationalPinnedMemoryRepository:
             """,
             (row["bank"], row["team_id"], row["canonical_user_id"], row["memory_id"]),
         )
-        # Lock matching conversation threads BEFORE calling on_record_removed so the team
-        # coordination lock is always acquired last (matching prune_expired).
-        if not threads_already_locked:
-            bank = str(row.get("bank") or "")
-            scope_team = str(row.get("team_id") or "").strip() if bank == COREMEM_BANK else ""
-            scope_owner = str(row.get("canonical_user_id") or "").strip() if bank == USERMEM_BANK else ""
-            if scope_team or scope_owner:
-                lock_conversation_threads_for_snapshot_clear_in_tx(
-                    conn,
-                    self._dialect,
-                    team_id=scope_team or None,
-                    owner_canonical_user_id=scope_owner or None,
-                    match_any_scope=False,
-                )
-                threads_already_locked = True
-        res_key, person_scope = fact_coordination_key(row)
-        on_record_removed(
-            conn,
-            self._dialect,
-            team_id=str(row["team_id"] or team_id or ""),
-            resource_key=res_key,
-            person_scope=person_scope,
-            now=parse_utc(changed_at),
-        )
         self._invalidate_layer2_snapshots_for_row(
             conn,
             row,
             reason="memory_deleted",
             threads_already_locked=threads_already_locked,
         )
+        fact_uuid = str(row.get("fact_uuid") or "").strip()
+        if fact_uuid:
+            if defer_artifact_release is not None:
+                defer_artifact_release.append(fact_uuid)
+            else:
+                release_artifact_references_for_targets_in_tx(
+                    conn,
+                    self._dialect,
+                    ref_kind=REF_KIND_MEMORY,
+                    ref_ids=[fact_uuid],
+                )
+        res_key, person_scope = fact_coordination_key(row)
+        rem_entry = (str(row["team_id"] or team_id or ""), res_key, person_scope, parse_utc(changed_at))
+        if defer_coordination_removal is not None:
+            defer_coordination_removal.append(rem_entry)
+        else:
+            on_record_removed(
+                conn,
+                self._dialect,
+                team_id=rem_entry[0],
+                resource_key=rem_entry[1],
+                person_scope=rem_entry[2],
+                now=rem_entry[3],
+            )
 
     def _invalidate_layer2_snapshots_for_row(
         self,
@@ -1072,8 +1213,23 @@ class _RelationalPinnedMemoryRepository:
             if handler is None:
                 raise ValueError(f"Unsupported memory event type for undo: {event.event_type}")
             now = utc_now_iso()
+            threads_locked = self._lock_threads_for_scope_in_tx(
+                conn,
+                bank=event.bank,
+                team_id=event.team_id,
+                canonical_user_id=event.canonical_user_id,
+            )
+            deferred_artifacts: list[str] = []
+            deferred_removals: list[tuple[str, str, str, Any]] = []
             self._prune_scope(
-                conn, bank=event.bank, team_id=event.team_id, canonical_user_id=event.canonical_user_id, now_utc=now
+                conn,
+                bank=event.bank,
+                team_id=event.team_id,
+                canonical_user_id=event.canonical_user_id,
+                now_utc=now,
+                threads_already_locked=threads_locked,
+                defer_artifact_release=deferred_artifacts,
+                defer_coordination_removal=deferred_removals,
             )
             undo = _Undo(
                 conn=conn,
@@ -1089,6 +1245,9 @@ class _RelationalPinnedMemoryRepository:
                 source=source or {},
                 actor=actor or {},
                 writer=writer,
+                threads_already_locked=threads_locked,
+                deferred_artifact_releases=deferred_artifacts,
+                deferred_coordination_removals=deferred_removals,
             )
             result = {
                 "undone_event_id": event_id,
@@ -1097,6 +1256,8 @@ class _RelationalPinnedMemoryRepository:
                 "memory_id": event.memory_id,
                 **handler(self, undo),
             }
+            self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+            self._flush_deferred_coordination_removals(conn, deferred_removals)
             if command_outcome is not None:
                 command_outcome.save(conn, self._dialect, result)
         return result
@@ -1115,7 +1276,15 @@ class _RelationalPinnedMemoryRepository:
             actor=undo.actor,
             created_at=undo.now,
         )
-        self._delete_active(undo.conn, snapshot, changed_at=undo.now, team_id=undo.writer.team_id)
+        self._delete_active(
+            undo.conn,
+            snapshot,
+            changed_at=undo.now,
+            team_id=undo.writer.team_id,
+            threads_already_locked=undo.threads_already_locked,
+            defer_artifact_release=undo.deferred_artifact_releases,
+            defer_coordination_removal=undo.deferred_coordination_removals,
+        )
         self._record_ledger(undo.conn, undo.writer, planned, version="", now=undo.now)
         return {"event_id": undo_event_id, "deleted": True}
 
@@ -1126,9 +1295,20 @@ class _RelationalPinnedMemoryRepository:
         planned = planned_update(dict(current), restored)
         self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
         text_changed = str(current["fact_text"]) != str(restored.get("fact_text") or "")
-        self._update_active(undo.conn, restored, clear_summary=text_changed)
+        # Canonical lock order: conversation_threads locked before _prune_scope,
+        # invalidate Layer-2 snapshots before any artifact reference lock.
+        self._update_active(undo.conn, restored, clear_summary=text_changed, sync_artifacts=False)
         if text_changed:
-            self._invalidate_layer2_snapshots_for_row(undo.conn, restored, reason="memory_retracted")
+            self._invalidate_layer2_snapshots_for_row(
+                undo.conn,
+                restored,
+                reason="memory_retracted",
+                threads_already_locked=undo.threads_already_locked,
+            )
+        if undo.deferred_artifact_releases:
+            self._flush_deferred_artifact_releases(undo.conn, undo.deferred_artifact_releases)
+            undo.deferred_artifact_releases.clear()
+        self._sync_memory_artifact_refs_in_tx(undo.conn, restored)
         outcome = self._record_undo(undo, operation="undo_replace", before=dict(current))
         self._record_ledger(
             undo.conn, undo.writer, planned, version=pinned_memory_record_digest_values(outcome["fact"]), now=undo.now
@@ -1350,7 +1530,17 @@ class _RelationalPinnedMemoryRepository:
         # same moment waits and then sees this one's number as taken.
         with self._checked_write(command_outcome) as conn:
             now = utc_now_iso()
-            self._prune_scope(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, now_utc=now)
+            deferred_artifacts: list[str] = []
+            deferred_removals: list[tuple[str, str, str, Any]] = []
+            self._prune_scope(
+                conn,
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                now_utc=now,
+                defer_artifact_release=deferred_artifacts,
+                defer_coordination_removal=deferred_removals,
+            )
             if normalized_source_key is not None:
                 existing = conn.execute(
                     f"""
@@ -1361,6 +1551,8 @@ class _RelationalPinnedMemoryRepository:
                     (bank, team_id, canonical_user_id, normalized_source_key),
                 ).fetchone()
                 if existing is not None:
+                    self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+                    self._flush_deferred_coordination_removals(conn, deferred_removals)
                     found = PinnedMemoryWriteResult(self._row_to_fact(existing), event_id=None)
                     if command_outcome is not None:
                         command_outcome.save(conn, self._dialect, found)
@@ -1408,7 +1600,10 @@ class _RelationalPinnedMemoryRepository:
             }
             planned = planned_creation(row_payload)
             self._check_ledger(conn, writer, planned, now=now)
-            self._insert_active(conn, row_payload)
+            self._insert_active(conn, row_payload, sync_artifacts=False)
+            self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+            self._sync_memory_artifact_refs_in_tx(conn, row_payload)
+            self._flush_deferred_coordination_removals(conn, deferred_removals)
             event_id = self._insert_event(
                 conn,
                 event_type="create",
@@ -1448,9 +1643,21 @@ class _RelationalPinnedMemoryRepository:
 
         with self._checked_write(command_outcome) as conn:
             now = utc_now_iso()
-            self._prune_scope(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, now_utc=now)
+            deferred_artifacts: list[str] = []
+            deferred_removals: list[tuple[str, str, str, Any]] = []
+            self._prune_scope(
+                conn,
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                now_utc=now,
+                defer_artifact_release=deferred_artifacts,
+                defer_coordination_removal=deferred_removals,
+            )
             row = self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id)
             if row is None:
+                self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+                self._flush_deferred_coordination_removals(conn, deferred_removals)
                 return None
             self._require_version(row, expected_record_digest, operation="replace")
             before = dict(row)
@@ -1519,6 +1726,9 @@ class _RelationalPinnedMemoryRepository:
                 canonical_user_id=canonical_user_id,
                 memory_id=memory_id,
             )
+            self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+            self._sync_memory_artifact_refs_in_tx(conn, dict(after_row))
+            self._flush_deferred_coordination_removals(conn, deferred_removals)
             event_id = self._insert_event(
                 conn,
                 event_type="replace",
@@ -1554,15 +1764,44 @@ class _RelationalPinnedMemoryRepository:
 
         with self._checked_write(command_outcome) as conn:
             now = utc_now_iso()
-            self._prune_scope(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, now_utc=now)
+            threads_locked = self._lock_threads_for_scope_in_tx(
+                conn,
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+            )
+            deferred_artifacts: list[str] = []
+            deferred_removals: list[tuple[str, str, str, Any]] = []
+            self._prune_scope(
+                conn,
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                now_utc=now,
+                threads_already_locked=threads_locked,
+                defer_artifact_release=deferred_artifacts,
+                defer_coordination_removal=deferred_removals,
+            )
             row = self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id)
             if row is None:
+                self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+                self._flush_deferred_coordination_removals(conn, deferred_removals)
                 return None
             self._require_version(row, expected_record_digest, operation="delete")
             snapshot = dict(row)
             planned = planned_removal(snapshot)
             self._check_ledger(conn, writer, planned, now=now)
-            self._delete_active(conn, snapshot, changed_at=now, team_id=writer.team_id)
+            self._delete_active(
+                conn,
+                snapshot,
+                changed_at=now,
+                team_id=writer.team_id,
+                threads_already_locked=threads_locked,
+                defer_artifact_release=deferred_artifacts,
+                defer_coordination_removal=deferred_removals,
+            )
+            self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+            self._flush_deferred_coordination_removals(conn, deferred_removals)
             event_id = self._insert_event(
                 conn,
                 event_type="delete",
@@ -1739,13 +1978,143 @@ class _RelationalPinnedMemoryRepository:
         )
         return result_fact
 
-    def _prune_scope(self, conn: Any, *, bank: str, team_id: str, canonical_user_id: str, now_utc: str) -> None:
+    def _clear_summary(
+        self,
+        *,
+        bank: str,
+        team_id: str,
+        canonical_user_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        """Remove a fact's summary and mark this fact text declined without changing fact content, updated_at_utc, digest, undo, or ledger."""
+        audit = dict(audit_context or {})
+        expected = str(expected_record_digest or "").strip()
+        if not expected:
+            raise self._refuse_summary(
+                reason="missing_record_digest",
+                message=f"{bank} clear_summary requires record_digest.",
+                bank=bank,
+                memory_id=memory_id,
+                summary_length=0,
+                audit=audit,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+            )
+        b = self._dialect.bind
+        with self._write() as conn:
+            now = utc_now_iso()
+            # Lock conversation threads BEFORE _prune_scope so canonical lock order holds
+            # even when _prune_scope expires facts and acquires artifact/coordination locks.
+            threads_already_locked = self._lock_threads_for_scope_in_tx(
+                conn,
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+            )
+            deferred_artifacts: list[str] = []
+            deferred_removals: list[tuple[str, str, str, Any]] = []
+            self._prune_scope(
+                conn,
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                now_utc=now,
+                threads_already_locked=threads_already_locked,
+                defer_artifact_release=deferred_artifacts,
+                defer_coordination_removal=deferred_removals,
+            )
+            row = self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id)
+            if row is None:
+                self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+                self._flush_deferred_coordination_removals(conn, deferred_removals)
+                return None
+            self._require_version(row, expected, operation="clear_summary")
+            fact_text = str(row["fact_text"])
+            text_hash = fact_text_sha256(fact_text)
+            conn.execute(
+                f"""
+                UPDATE pinned_memory_facts_active
+                SET summary_text = NULL,
+                    summary_source_sha256 = NULL,
+                    summary_attempt_job_id = NULL,
+                    summary_declined_sha256 = {b}
+                WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
+                """,
+                (text_hash, bank, team_id, canonical_user_id, memory_id),
+            )
+            after_row = self._require_row_after_mutation(
+                self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id),
+                operation="clear_summary",
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                memory_id=memory_id,
+            )
+            self._invalidate_layer2_snapshots_for_row(
+                conn,
+                dict(after_row),
+                reason="memory_summary_cleared",
+                threads_already_locked=threads_already_locked,
+            )
+            self._flush_deferred_artifact_releases(conn, deferred_artifacts)
+            self._flush_deferred_coordination_removals(conn, deferred_removals)
+        result_fact = self._row_to_fact(after_row)
+        self._logger.info(
+            "Cleared fact summary. event=pinned_memory_summary_cleared team_id=%s "
+            "canonical_user_id=%s verified_person_id=%s agent_id=%s task_id=%s "
+            "review_job_id=%s bank=%s memory_id=%s fact_uuid=%s record_digest=%s "
+            "fact_text_sha256=%s",
+            team_id or audit.get("team_id", ""),
+            canonical_user_id or audit.get("verified_person_id", ""),
+            audit.get("verified_person_id", ""),
+            audit.get("agent_id", ""),
+            audit.get("task_id", ""),
+            audit.get("review_job_id", ""),
+            bank,
+            memory_id,
+            result_fact.fact_uuid,
+            pinned_memory_record_digest(result_fact),
+            text_hash,
+        )
+        return result_fact
+
+    def _prune_scope(
+        self,
+        conn: Any,
+        *,
+        bank: str,
+        team_id: str,
+        canonical_user_id: str,
+        now_utc: str,
+        threads_already_locked: bool = False,
+        defer_artifact_release: Optional[list[str]] = None,
+        defer_coordination_removal: Optional[list[tuple[str, str, str, Any]]] = None,
+    ) -> None:
         """Expire one scope's expired facts inside a write that already holds the lock."""
 
-        for row in self._expired_rows(conn, now_utc=now_utc, scope=(bank, team_id, canonical_user_id)):
-            self._expire(conn, row, changed_at=now_utc)
+        rows = self._expired_rows(conn, now_utc=now_utc, scope=(bank, team_id, canonical_user_id))
+        if not rows:
+            return
+        if not threads_already_locked:
+            threads_already_locked = self._lock_threads_for_scope_in_tx(
+                conn,
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+            )
+        for row in rows:
+            self._expire(
+                conn,
+                row,
+                changed_at=now_utc,
+                threads_already_locked=threads_already_locked,
+                defer_artifact_release=defer_artifact_release,
+                defer_coordination_removal=defer_coordination_removal,
+            )
 
-    def _insert_active(self, conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+    def _insert_active(self, conn: sqlite3.Connection, row: dict[str, Any], *, sync_artifacts: bool = True) -> None:
         keys = [
             "bank",
             "team_id",
@@ -1776,8 +2145,48 @@ class _RelationalPinnedMemoryRepository:
             f"INSERT INTO pinned_memory_facts_active ({', '.join(keys)}) VALUES ({placeholders})",
             tuple(row.get(key) for key in keys),
         )
+        if sync_artifacts:
+            self._sync_memory_artifact_refs_in_tx(conn, row)
 
-    def _update_active(self, conn: sqlite3.Connection, row: dict[str, Any], *, clear_summary: bool = True) -> None:
+    def _sync_memory_artifact_refs_in_tx(self, conn: Any, row: Mapping[str, Any]) -> None:
+        fact_uuid = str(row.get("fact_uuid") or "").strip()
+        if not fact_uuid:
+            return
+        raw_meta = row.get("metadata_json")
+        parsed_meta: Any = None
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed_meta = json.loads(raw_meta)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                parsed_meta = raw_meta
+        elif isinstance(raw_meta, Mapping):
+            parsed_meta = raw_meta
+        paths = extract_artifact_paths_from_payload(
+            {"fact_text": str(row.get("fact_text") or ""), "metadata": parsed_meta}
+        )
+        bank = str(row.get("bank") or "").strip().lower()
+        row_team = str(row.get("team_id") or "").strip()
+        row_owner = str(row.get("canonical_user_id") or "").strip()
+        is_coremem = bank == COREMEM_BANK
+        sync_artifact_references_for_target_in_tx(
+            conn,
+            self._dialect,
+            storage_paths=paths,
+            ref_kind=REF_KIND_MEMORY,
+            ref_id=fact_uuid,
+            team_id=row_team,
+            owner_canonical_user_id="" if is_coremem else row_owner,
+            team_shared_only=is_coremem,
+        )
+
+    def _update_active(
+        self,
+        conn: sqlite3.Connection,
+        row: dict[str, Any],
+        *,
+        clear_summary: bool = True,
+        sync_artifacts: bool = True,
+    ) -> None:
         summary_reset = (
             """,
                 summary_text = NULL,
@@ -1839,6 +2248,8 @@ class _RelationalPinnedMemoryRepository:
                 row.get("memory_id"),
             ),
         )
+        if sync_artifacts:
+            self._sync_memory_artifact_refs_in_tx(conn, row)
 
     def _insert_event(
         self,

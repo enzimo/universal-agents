@@ -27,6 +27,7 @@ from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_steering_runtime import RuntimeSteeringPlugin
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+from custom_agents.turn_provenance import TurnProvenanceHook
 from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
 from custom_agents.worker_steering_hold import WorkerSteeringHoldPlugin
 
@@ -105,6 +106,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         team_id=agent.team_id,
         agent_id=agent.id,
         named_agent_type=agent.named_agent_type,
+        artifact_repository=getattr(agent.stores, "artifact_repository", None),
         logger_=agent.logger,
     )
     conversation_manager = (
@@ -131,8 +133,13 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
             **retry_strategy_config
         )
 
+    # Strands executes AfterToolCallEvent callbacks in reverse registration order
+    # (AfterToolCallEvent.should_reverse_callbacks is True). Registering
+    # TurnProvenanceHook AFTER tool_result_offloader ensures provenance inspects
+    # the raw tool result before the offloader replaces it with a manifest stub.
     agent_hooks = [
         tool_result_offloader,
+        TurnProvenanceHook(agent),
         guardrails,
         ReconnectControlBarrierPlugin(agent),
         WorkerSteeringHoldPlugin(agent),

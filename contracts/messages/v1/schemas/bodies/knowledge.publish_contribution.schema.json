@@ -39,6 +39,11 @@
       },
       "maxItems": 100
     },
+    "topic_path": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 160
+    },
     "content": {
       "$ref": "../common.schema.json#/$defs/text_content"
     },

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from storage.sql_dialect import POSTGRES, SqlDialect, table_exists
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -31,6 +32,19 @@ from storage.protocol1_replay_ledger import (
     ensure_replay_ledger_table,
 )
 
+from .artifact_repository import (
+    PROTECTED_ARTIFACT_STATES,
+    REF_KIND_CONTEXT_EPOCH,
+    REF_KIND_TASK,
+    RETENTION_TASK,
+    ArtifactInputError,
+    classify_and_bind_artifact_references_by_paths_in_tx,
+    extract_artifact_paths_from_payload,
+    normalize_storage_path,
+    register_artifact_in_tx,
+    release_artifact_references_for_targets_in_tx,
+    resolve_candidate_storage_paths,
+)
 from .config import StorageSettings
 from .postgres_connection import (
     CONVERSATION_TAG_WRITE_LOCK_KEY,
@@ -58,6 +72,46 @@ from .turn_attachments import (
 MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20
 
 _UNSET: Any = object()
+
+
+def _strip_inactive_artifact_paths(value: Any, inactive_paths: set[str]) -> Any:
+    """Remove references to inactive/purged artifact paths from structured epoch payloads."""
+    if not inactive_paths or value is None:
+        return value
+    if isinstance(value, list):
+        cleaned_list: list[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                try:
+                    if normalize_storage_path(item) in inactive_paths:
+                        continue
+                except ArtifactInputError:
+                    pass
+                cleaned_list.append(item)
+            elif isinstance(item, dict):
+                path_val = item.get("artifact_manifest_path") or item.get("storage_path") or item.get("manifest_path")
+                if isinstance(path_val, str):
+                    try:
+                        if normalize_storage_path(path_val) in inactive_paths:
+                            continue
+                    except ArtifactInputError:
+                        pass
+                cleaned_list.append(_strip_inactive_artifact_paths(item, inactive_paths))
+            else:
+                cleaned_list.append(_strip_inactive_artifact_paths(item, inactive_paths))
+        return cleaned_list
+    if isinstance(value, dict):
+        cleaned_dict: dict[str, Any] = {}
+        for k, v in value.items():
+            if k in {"artifact_manifest_path", "storage_path", "manifest_path"} and isinstance(v, str):
+                try:
+                    if normalize_storage_path(v) in inactive_paths:
+                        continue
+                except ArtifactInputError:
+                    pass
+            cleaned_dict[k] = _strip_inactive_artifact_paths(v, inactive_paths)
+        return cleaned_dict
+    return value
 
 
 class ContextEpochConflictError(RuntimeError):
@@ -246,6 +300,7 @@ TURN_SELECT_COLUMNS = """
     gateway_context_json, attachments_json, attachments_recorded,
     memory_review_status, memory_review_job_id, memory_review_queued_at_utc,
     memory_reviewed_at_utc, memory_reviewed_by_agent_id,
+    origin_class, external_content_tainted, taint_sources_json,
     created_at, updated_at
 """
 
@@ -376,7 +431,29 @@ class ConversationRepository(Protocol):
         context_summary_text: Optional[str] = None,
         artifact_summary: Optional[list[dict[str, Any]]] = None,
         summary_generator: Optional[str] = None,
+        origin_class: Optional[str] = None,
+        external_content_tainted: Optional[bool] = None,
+        taint_sources: Optional[Sequence[str]] = None,
     ) -> Optional[dict[str, Any]]: ...
+
+    def record_task_provenance_taint(
+        self,
+        root_task_id: str,
+        *,
+        team_id: Optional[str] = None,
+        tainted: bool,
+        taint_sources: Sequence[str] = (),
+    ) -> dict[str, Any]: ...
+
+    def get_task_provenance_taint(
+        self,
+        root_task_id: str,
+    ) -> Optional[dict[str, Any]]: ...
+
+    def get_tasks_provenance_taint(
+        self,
+        root_task_ids: Sequence[str],
+    ) -> dict[str, dict[str, Any]]: ...
 
     def update_turn_delivery(
         self,
@@ -439,11 +516,19 @@ class ConversationRepository(Protocol):
         extension: str = "txt",
     ) -> dict[str, Any]: ...
 
-    def delete_artifacts_created_before(self, cutoff: str, *, limit: int) -> tuple[str, ...]: ...
+    def delete_artifacts_created_before(
+        self, cutoff: str, *, limit: int, exclude_paths: Collection[str] = ()
+    ) -> tuple[str, ...]: ...
 
-    def count_artifacts_created_before(self, cutoff: str) -> int: ...
+    def count_artifacts_created_before(
+        self, cutoff: str, *, exclude_paths: Collection[str] = ()
+    ) -> int: ...
 
-    def list_artifact_paths_created_before(self, cutoff: str, *, after_path: str, limit: int) -> tuple[str, ...]: ...
+    def list_artifact_paths_created_before(
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: Collection[str] = ()
+    ) -> tuple[str, ...]: ...
+
+    def list_context_epoch_cited_paths(self, *, batch_size: int = 500) -> set[str]: ...
 
     def commit_context_epoch(
         self,
@@ -635,6 +720,8 @@ class ConversationRepository(Protocol):
         allow_partial: bool = False,
     ) -> Optional[dict[str, Any]]: ...
 
+    def get_earliest_tainted_turn_index(self, conversation_id: str) -> Optional[int]: ...
+
     def list_conversation_memory_review_candidates(
         self,
         *,
@@ -805,6 +892,9 @@ class _RelationalConversationRepository:
                     memory_review_queued_at_utc TEXT,
                     memory_reviewed_at_utc TEXT,
                     memory_reviewed_by_agent_id TEXT,
+                    origin_class TEXT NOT NULL DEFAULT '',
+                    external_content_tainted INTEGER NOT NULL DEFAULT 0,
+                    taint_sources_json TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY (conversation_id, task_id)
                 )
                 """
@@ -829,6 +919,43 @@ class _RelationalConversationRepository:
             ensure_column(conn, "conversation_task_links", "memory_review_queued_at_utc", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_task_links", "memory_reviewed_at_utc", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_task_links", "memory_reviewed_by_agent_id", "TEXT", logger=self._logger)
+            ensure_column(
+                conn,
+                "conversation_task_links",
+                "origin_class",
+                "TEXT NOT NULL DEFAULT ''",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "conversation_task_links",
+                "external_content_tainted",
+                "INTEGER NOT NULL DEFAULT 0",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "conversation_task_links",
+                "taint_sources_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+                logger=self._logger,
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_provenance_taint (
+                    root_task_id TEXT PRIMARY KEY,
+                    team_id TEXT,
+                    external_content_tainted INTEGER NOT NULL DEFAULT 0,
+                    taint_sources_json TEXT NOT NULL DEFAULT '[]',
+                    recorded_clean INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_provenance_taint_updated "
+                "ON task_provenance_taint(updated_at)"
+            )
             # The turn's files (storage.turn_attachments); NULL or [] when none were recorded.
             ensure_column(conn, "conversation_task_links", "attachments_json", "TEXT", logger=self._logger)
             # 1 when all of the turn's own request files are recorded, 0 when some or all
@@ -1342,6 +1469,20 @@ class _RelationalConversationRepository:
             gateway_context = json.loads(gateway_context_raw)
         except json.JSONDecodeError:
             gateway_context = {}
+        taint_sources_raw = row["taint_sources_json"] or "[]"
+        try:
+            parsed_taint_sources = json.loads(taint_sources_raw)
+        except json.JSONDecodeError:
+            parsed_taint_sources = []
+        taint_sources = (
+            [str(item) for item in parsed_taint_sources if str(item or "").strip()]
+            if isinstance(parsed_taint_sources, list)
+            else []
+        )
+        # Pre-upgrade or unrecorded turns with empty origin_class decode as "unknown"
+        # rather than silently assuming clean person authorship.
+        raw_origin = str(row["origin_class"] or "").strip()
+        origin_class = raw_origin if raw_origin else "unknown"
         return {
             "conversation_id": row["conversation_id"],
             "task_id": row["task_id"],
@@ -1382,6 +1523,9 @@ class _RelationalConversationRepository:
             "memory_review_queued_at_utc": row["memory_review_queued_at_utc"],
             "memory_reviewed_at_utc": row["memory_reviewed_at_utc"],
             "memory_reviewed_by_agent_id": row["memory_reviewed_by_agent_id"],
+            "origin_class": origin_class,
+            "external_content_tainted": bool(row["external_content_tainted"]),
+            "taint_sources": taint_sources,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1730,33 +1874,84 @@ class _RelationalConversationRepository:
         context_summary_text: Optional[str] = None,
         artifact_summary: Optional[list[dict[str, Any]]] = None,
         summary_generator: Optional[str] = None,
+        origin_class: Optional[str] = None,
+        external_content_tainted: Optional[bool] = None,
+        taint_sources: Optional[Sequence[str]] = None,
     ) -> Optional[dict[str, Any]]:
-        turn = self.get_turn_by_task_id(task_id)
-        if not turn:
-            return None
-        manifest_json = json.dumps(tool_artifact_manifest or turn.get("tool_artifact_manifest") or [])
-        clarification_text = (
-            clarification_summary_text
-            if clarification_summary_text is not None
-            else turn.get("clarification_summary_text", "")
-        )
-        history_text = (
-            execution_history_text
-            if execution_history_text is not None
-            else turn.get("execution_history_text", "")
-        )
-        artifact_summary_json = json.dumps(artifact_summary if artifact_summary is not None else turn.get("artifact_summary") or [])
-        generated_at = utc_now_iso() if summary_generator or user_request_summary or assistant_response_summary or context_summary_text or artifact_summary else turn.get("summary_generated_at")
+        b = self._dialect.bind
         now_ts = utc_now_iso()
         with self._connect() as conn:
+            conn.begin_write()
+            cid_row = conn.execute(
+                f"SELECT conversation_id FROM conversation_task_links WHERE task_id = {b}",
+                (task_id,),
+            ).fetchone()
+            if cid_row is None:
+                conn.rollback()
+                return None
+            conv_id = str(cid_row["conversation_id"] or "")
+            if self._dialect is POSTGRES and conv_id:
+                # Canonical lock order: conversation_threads before conversation_task_links.
+                conn.execute(
+                    f"SELECT conversation_id FROM conversation_threads WHERE conversation_id = {b} FOR UPDATE",
+                    (conv_id,),
+                ).fetchone()
+            lock_suffix = " FOR UPDATE" if self._dialect is POSTGRES else ""
+            row = conn.execute(
+                f"SELECT * FROM conversation_task_links WHERE task_id = {b}{lock_suffix}",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            turn = self._row_to_turn(row)
+            manifest_json = json.dumps(tool_artifact_manifest or turn.get("tool_artifact_manifest") or [])
+            clarification_text = (
+                clarification_summary_text
+                if clarification_summary_text is not None
+                else turn.get("clarification_summary_text", "")
+            )
+            history_text = (
+                execution_history_text
+                if execution_history_text is not None
+                else turn.get("execution_history_text", "")
+            )
+            artifact_summary_json = json.dumps(
+                artifact_summary if artifact_summary is not None else turn.get("artifact_summary") or []
+            )
+            generated_at = (
+                now_ts
+                if summary_generator
+                or user_request_summary
+                or assistant_response_summary
+                or context_summary_text
+                or artifact_summary
+                else turn.get("summary_generated_at")
+            )
+            existing_tainted = bool(turn.get("external_content_tainted"))
+            merged_tainted = existing_tainted or bool(external_content_tainted)
+            existing_sources = [str(item) for item in (turn.get("taint_sources") or []) if str(item or "").strip()]
+            new_sources = [str(item).strip() for item in (taint_sources or ()) if str(item or "").strip()]
+            merged_sources = sorted(set(existing_sources) | set(new_sources))[:64]
+            existing_origin = str(turn.get("origin_class") or "").strip()
+            incoming_origin = str(origin_class or "").strip() if origin_class is not None else ""
+            base_origin = incoming_origin or existing_origin
+            if base_origin in {"system", "agent", "unknown"}:
+                resolved_origin = base_origin
+            elif merged_tainted:
+                resolved_origin = "external_tainted"
+            else:
+                resolved_origin = base_origin if base_origin else ""
             conn.execute(
                 f"""
                 UPDATE conversation_task_links
-                SET task_status = {self._dialect.bind}, final_answer_text = {self._dialect.bind}, clarification_summary_text = {self._dialect.bind},
-                    execution_history_text = {self._dialect.bind}, turn_summary_text = {self._dialect.bind}, user_request_summary = {self._dialect.bind},
-                    assistant_response_summary = {self._dialect.bind}, context_summary_text = {self._dialect.bind}, artifact_summary_json = {self._dialect.bind},
-                    summary_generator = {self._dialect.bind}, summary_generated_at = {self._dialect.bind}, tool_artifact_manifest_json = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                WHERE task_id = {self._dialect.bind}
+                SET task_status = {b}, final_answer_text = {b}, clarification_summary_text = {b},
+                    execution_history_text = {b}, turn_summary_text = {b}, user_request_summary = {b},
+                    assistant_response_summary = {b}, context_summary_text = {b}, artifact_summary_json = {b},
+                    summary_generator = {b}, summary_generated_at = {b}, tool_artifact_manifest_json = {b},
+                    origin_class = {b}, external_content_tainted = {b}, taint_sources_json = {b},
+                    updated_at = {b}
+                WHERE task_id = {b}
                 """,
                 (
                     task_status,
@@ -1771,6 +1966,9 @@ class _RelationalConversationRepository:
                     summary_generator if summary_generator is not None else turn.get("summary_generator", ""),
                     generated_at,
                     manifest_json,
+                    resolved_origin,
+                    1 if merged_tainted else 0,
+                    json.dumps(merged_sources),
                     now_ts,
                     task_id,
                 ),
@@ -1779,13 +1977,144 @@ class _RelationalConversationRepository:
                 conn.execute(
                     f"""
                     UPDATE conversation_threads
-                    SET latest_task_id = {self._dialect.bind}, updated_at = {self._dialect.bind}, status = {self._dialect.bind}
-                    WHERE conversation_id = {self._dialect.bind}
+                    SET latest_task_id = {b}, updated_at = {b}, status = {b}
+                    WHERE conversation_id = {b}
                     """,
                     (task_id, now_ts, task_status, turn["conversation_id"]),
                 )
             conn.commit()
         return self.get_turn_by_task_id(task_id)
+
+    def record_task_provenance_taint(
+        self,
+        root_task_id: str,
+        *,
+        team_id: Optional[str] = None,
+        tainted: bool,
+        taint_sources: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Durably record per-root-task provenance taint with atomic monotonic OR semantics.
+
+        Once ``external_content_tainted`` is set for a ``root_task_id``, later clean
+        handlings, resumes, restarts, or subtask finishes never clear it.
+        """
+
+        clean_root = str(root_task_id or "").strip()
+        if not clean_root:
+            raise ValueError("root_task_id is required to record task provenance taint.")
+        clean_team = str(team_id or "").strip() or None
+        incoming_sources = [str(item).strip() for item in taint_sources if str(item or "").strip()]
+        now_ts = utc_now_iso()
+        bind = self._dialect.bind
+        row_lock = " FOR UPDATE" if self._dialect == POSTGRES else ""
+
+        with self._write() as conn:
+            conn.execute(
+                f"""
+                INSERT INTO task_provenance_taint (
+                    root_task_id, team_id, external_content_tainted, taint_sources_json, recorded_clean, updated_at
+                )
+                VALUES ({bind}, {bind}, 0, '[]', 0, {bind})
+                ON CONFLICT(root_task_id) DO NOTHING
+                """,
+                (clean_root, clean_team, now_ts),
+            )
+            row = conn.execute(
+                f"""
+                SELECT team_id, external_content_tainted, taint_sources_json, recorded_clean
+                FROM task_provenance_taint
+                WHERE root_task_id = {bind}{row_lock}
+                """,
+                (clean_root,),
+            ).fetchone()
+            existing_team = row["team_id"] if row else None
+            existing_tainted = bool(row["external_content_tainted"]) if row else False
+            existing_clean = bool(row["recorded_clean"]) if row else False
+            try:
+                parsed_existing = json.loads((row["taint_sources_json"] if row else None) or "[]")
+            except json.JSONDecodeError:
+                parsed_existing = []
+            existing_sources = (
+                [str(item).strip() for item in parsed_existing if str(item or "").strip()]
+                if isinstance(parsed_existing, list)
+                else []
+            )
+            merged_tainted = existing_tainted or bool(tainted)
+            merged_clean = existing_clean or (not bool(tainted))
+            merged_sources = sorted(set(existing_sources) | set(incoming_sources))[:64]
+            resolved_team = existing_team or clean_team
+            conn.execute(
+                f"""
+                UPDATE task_provenance_taint
+                SET team_id = {bind}, external_content_tainted = {bind},
+                    taint_sources_json = {bind}, recorded_clean = {bind}, updated_at = {bind}
+                WHERE root_task_id = {bind}
+                """,
+                (
+                    resolved_team,
+                    1 if merged_tainted else 0,
+                    json.dumps(merged_sources),
+                    1 if merged_clean else 0,
+                    now_ts,
+                    clean_root,
+                ),
+            )
+        return {
+            "root_task_id": clean_root,
+            "team_id": resolved_team,
+            "external_content_tainted": merged_tainted,
+            "taint_sources": merged_sources,
+            "recorded_clean": merged_clean,
+            "updated_at": now_ts,
+        }
+
+    def get_task_provenance_taint(self, root_task_id: str) -> Optional[dict[str, Any]]:
+        clean_root = str(root_task_id or "").strip()
+        if not clean_root:
+            return None
+        found = self.get_tasks_provenance_taint([clean_root])
+        return found.get(clean_root)
+
+    def get_tasks_provenance_taint(
+        self,
+        root_task_ids: Sequence[str],
+    ) -> dict[str, dict[str, Any]]:
+        unique_ids = sorted({str(tid or "").strip() for tid in root_task_ids if str(tid or "").strip()})
+        if not unique_ids:
+            return {}
+        bind = self._dialect.bind
+        placeholders = ", ".join(bind for _ in unique_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT root_task_id, team_id, external_content_tainted, taint_sources_json,
+                       recorded_clean, updated_at
+                FROM task_provenance_taint
+                WHERE root_task_id IN ({placeholders})
+                """,
+                tuple(unique_ids),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                parsed_sources = json.loads(row["taint_sources_json"] or "[]")
+            except json.JSONDecodeError:
+                parsed_sources = []
+            sources = (
+                [str(item) for item in parsed_sources if str(item or "").strip()]
+                if isinstance(parsed_sources, list)
+                else []
+            )
+            rid = str(row["root_task_id"])
+            out[rid] = {
+                "root_task_id": rid,
+                "team_id": row["team_id"],
+                "external_content_tainted": bool(row["external_content_tainted"]),
+                "taint_sources": sources,
+                "recorded_clean": bool(row["recorded_clean"]),
+                "updated_at": row["updated_at"],
+            }
+        return out
 
     def update_turn_delivery(
         self,
@@ -2116,7 +2445,21 @@ class _RelationalConversationRepository:
                 """,
                 (conversation_id, first_unreviewed, last_unreviewed),
             ).fetchall()
+            taint_row = conn.execute(
+                f"""
+                SELECT MIN(turn_index) AS earliest_tainted_turn
+                FROM conversation_task_links
+                WHERE conversation_id = {self._dialect.bind}
+                  AND (external_content_tainted = 1 OR origin_class = 'external_tainted')
+                """,
+                (conversation_id,),
+            ).fetchone()
 
+        earliest_tainted_turn = (
+            int(taint_row["earliest_tainted_turn"])
+            if taint_row is not None and taint_row["earliest_tainted_turn"] is not None
+            else None
+        )
         overlap_list = [
             turn
             for turn in (self._row_to_turn(row) for row in reversed(overlap_rows))
@@ -2139,8 +2482,28 @@ class _RelationalConversationRepository:
             "unreviewed_turn_indexes": unreviewed_indexes,
             "unreviewed_count": len(unreviewed_indexes),
             "overlap_turns": len(overlap_list),
+            "earliest_tainted_turn": earliest_tainted_turn,
             "turns": turns,
         }
+
+    def get_earliest_tainted_turn_index(self, conversation_id: str) -> Optional[int]:
+        """Return the smallest turn_index with external content taint in this conversation, if any."""
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT MIN(turn_index) AS earliest_tainted_turn
+                FROM conversation_task_links
+                WHERE conversation_id = {self._dialect.bind}
+                  AND (
+                      external_content_tainted = 1
+                      OR COALESCE(origin_class, '') IN ('', 'external_tainted', 'unknown')
+                  )
+                """,
+                (conversation_id,),
+            ).fetchone()
+        if row is None or row["earliest_tainted_turn"] is None:
+            return None
+        return int(row["earliest_tainted_turn"])
 
     def list_conversation_memory_review_candidates(
         self,
@@ -2645,6 +3008,8 @@ class _RelationalConversationRepository:
         conv_dir.mkdir(parents=True, exist_ok=True)
         file_path = conv_dir / f"{task_id}_{artifact_id}.{extension}"
         file_path.write_text(raw_text, encoding="utf-8")
+        raw_bytes = raw_text.encode("utf-8")
+        raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         now_ts = utc_now_iso()
         with self._connect() as conn:
             conn.execute(
@@ -2656,6 +3021,32 @@ class _RelationalConversationRepository:
                 """,
                 (artifact_id, conversation_id, task_id, artifact_type, str(file_path), summary_text, now_ts),
             )
+            thread_row = conn.execute(
+                f"SELECT team_id, owner_canonical_user_id, owner_agent_id FROM conversation_threads WHERE conversation_id = {self._dialect.bind}",
+                (conversation_id,),
+            ).fetchone()
+            if thread_row is not None and str(thread_row["team_id"] or "").strip():
+                register_artifact_in_tx(
+                    conn,
+                    self._dialect,
+                    team_id=str(thread_row["team_id"]),
+                    storage_path=str(file_path),
+                    owner_canonical_user_id=str(thread_row["owner_canonical_user_id"] or ""),
+                    owner_agent_id=str(thread_row["owner_agent_id"] or ""),
+                    source_task_id=task_id,
+                    source_conversation_id=conversation_id,
+                    artifact_kind="conversation_artifact",
+                    sha256=raw_sha256,
+                    media_type="text/plain",
+                    size_bytes=len(raw_bytes),
+                    retention_class=RETENTION_TASK,
+                    metadata={
+                        "conversation_artifact_id": artifact_id,
+                        "artifact_type": artifact_type,
+                    },
+                    initial_refs=((REF_KIND_TASK, task_id),) if task_id else (),
+                    created_at_utc=now_ts,
+                )
             conn.commit()
         return {
             "artifact_id": artifact_id,
@@ -2667,60 +3058,290 @@ class _RelationalConversationRepository:
             "created_at": now_ts,
         }
 
-    def delete_artifacts_created_before(self, cutoff: str, *, limit: int) -> tuple[str, ...]:
-        """Delete up to ``limit`` artifact records created before ``cutoff``, oldest first.
+    def _unprotected_artifact_filter_sql(self, conn: Any) -> tuple[str, tuple[Any, ...]]:
+        """Indexed SQL predicate and bound params excluding tracked artifacts and conversation context epochs."""
+        b = self._dialect.bind
+        clauses: list[str] = []
+        params: list[Any] = []
+        if table_exists(conn, self._dialect, "artifacts"):
+            states = tuple(sorted(PROTECTED_ARTIFACT_STATES))
+            marks = ", ".join(b for _ in states)
+            clauses.append(
+                "NOT EXISTS ("
+                "SELECT 1 FROM artifacts a "
+                "WHERE a.storage_path = conversation_artifacts.storage_path "
+                f"AND a.state IN ({marks})"
+                ")"
+            )
+            params.extend(states)
+        if table_exists(conn, self._dialect, "conversation_context_epochs"):
+            match_fn = "strpos" if self._dialect is POSTGRES else "instr"
+            # Scope to the same conversation so the query uses the (conversation_id, epoch_index) index.
+            clauses.append(
+                "NOT EXISTS ("
+                "SELECT 1 FROM conversation_context_epochs e "
+                "WHERE e.conversation_id = conversation_artifacts.conversation_id "
+                "AND COALESCE(conversation_artifacts.storage_path, '') != '' "
+                f"AND {match_fn}(COALESCE(e.rehydration_manifest_json, ''), "
+                "'\"' || conversation_artifacts.storage_path || '\"') > 0"
+                ")"
+            )
+        if not clauses:
+            return "", ()
+        return " AND " + " AND ".join(clauses), tuple(params)
 
-        ``cutoff`` is an ISO 8601 UTC time in the same form as ``created_at``
-        (``utc_now_iso``), so the text comparison orders them by time.
-        Returns the files the records named, for the caller to delete
-        (``custom_agents.saved_output_retention``): the record goes first, so a file
-        that cannot be removed is left without a record, which the cleanup
-        removes by its age later, never a record without its file. The turns
-        that mention an artifact keep its summary.
+    @staticmethod
+    def _is_path_excluded(raw_path: str, exclude_set: set[str]) -> bool:
+        if not raw_path or not exclude_set:
+            return False
+        if raw_path in exclude_set:
+            return True
+        try:
+            return normalize_storage_path(raw_path) in exclude_set
+        except ArtifactInputError:
+            return False
+
+    def delete_artifacts_created_before(
+        self, cutoff: str, *, limit: int, exclude_paths: Collection[str] = ()
+    ) -> tuple[str, ...]:
+        """Delete up to ``limit`` unprotected artifact records created before ``cutoff``, oldest first.
+
+        ``exclude_paths`` is filtered in Python over keyset-paged candidates rather
+        than bound as SQL parameters so large non-ASCII deployments never exceed
+        database parameter limits.
         """
 
         bind = self._dialect.bind
+        safe_limit = max(1, int(limit))
+        exclude_set = {str(p) for p in exclude_paths if str(p or "").strip()}
         with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                DELETE FROM conversation_artifacts
-                WHERE artifact_id IN (
-                    SELECT artifact_id FROM conversation_artifacts
-                    WHERE created_at < {bind}
-                    ORDER BY created_at
-                    LIMIT {bind}
-                )
-                RETURNING storage_path
-                """,
-                (cutoff, int(limit)),
-            ).fetchall()
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn)
+            if not exclude_set:
+                rows = conn.execute(
+                    f"""
+                    DELETE FROM conversation_artifacts
+                    WHERE artifact_id IN (
+                        SELECT artifact_id FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                        ORDER BY created_at
+                        LIMIT {bind}
+                    )
+                    RETURNING storage_path
+                    """,
+                    (cutoff, *filter_params, safe_limit),
+                ).fetchall()
+                conn.commit()
+                return tuple(str(row[0] or "") for row in rows)
+
+            selected_ids: list[str] = []
+            cursor_ts = ""
+            cursor_id = ""
+            page_size = min(max(safe_limit, 500), 1000)
+            while len(selected_ids) < safe_limit:
+                if cursor_id:
+                    cand_rows = conn.execute(
+                        f"""
+                        SELECT artifact_id, created_at, storage_path
+                        FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                          AND (created_at > {bind} OR (created_at = {bind} AND artifact_id > {bind}))
+                        ORDER BY created_at ASC, artifact_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cutoff, *filter_params, cursor_ts, cursor_ts, cursor_id, page_size),
+                    ).fetchall()
+                else:
+                    cand_rows = conn.execute(
+                        f"""
+                        SELECT artifact_id, created_at, storage_path
+                        FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                        ORDER BY created_at ASC, artifact_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cutoff, *filter_params, page_size),
+                    ).fetchall()
+                if not cand_rows:
+                    break
+                for row in cand_rows:
+                    aid = str(row[0] or "")
+                    spath = str(row[2] or "")
+                    if aid and not self._is_path_excluded(spath, exclude_set):
+                        selected_ids.append(aid)
+                        if len(selected_ids) >= safe_limit:
+                            break
+                cursor_ts = str(cand_rows[-1][1] or "")
+                cursor_id = str(cand_rows[-1][0] or "")
+                if len(cand_rows) < page_size:
+                    break
+            if not selected_ids:
+                return ()
+            deleted_paths: list[str] = []
+            for start in range(0, len(selected_ids), 200):
+                chunk = selected_ids[start : start + 200]
+                marks = ", ".join(bind for _ in chunk)
+                rows = conn.execute(
+                    f"DELETE FROM conversation_artifacts WHERE artifact_id IN ({marks}){filter_sql} RETURNING storage_path",
+                    (*chunk, *filter_params),
+                ).fetchall()
+                deleted_paths.extend(str(row[0] or "") for row in rows)
             conn.commit()
-        return tuple(str(row[0] or "") for row in rows)
+        return tuple(deleted_paths)
 
-    def count_artifacts_created_before(self, cutoff: str) -> int:
-        """How many artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
-
-        with self._connect() as conn:
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM conversation_artifacts WHERE created_at < {self._dialect.bind}",
-                (cutoff,),
-            ).fetchone()
-        return int(row[0]) if row else 0
-
-    def list_artifact_paths_created_before(self, cutoff: str, *, after_path: str, limit: int) -> tuple[str, ...]:
-        """One bounded page of distinct files named by expired records, for the retention dry run."""
+    def count_artifacts_created_before(
+        self, cutoff: str, *, exclude_paths: Collection[str] = ()
+    ) -> int:
+        """How many unprotected artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
 
         bind = self._dialect.bind
+        exclude_set = {str(p) for p in exclude_paths if str(p or "").strip()}
         with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT DISTINCT storage_path FROM conversation_artifacts
-                WHERE created_at < {bind} AND storage_path > {bind}
-                ORDER BY storage_path LIMIT {bind}
-                """,
-                (cutoff, after_path, int(limit)),
-            ).fetchall()
-        return tuple(str(row[0]) for row in rows)
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn)
+            if not exclude_set:
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM conversation_artifacts WHERE created_at < {bind}{filter_sql}",
+                    (cutoff, *filter_params),
+                ).fetchone()
+                return int(row[0]) if row else 0
+
+            total = 0
+            cursor_id = ""
+            page_size = 1000
+            while True:
+                if cursor_id:
+                    rows = conn.execute(
+                        f"""
+                        SELECT artifact_id, storage_path
+                        FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                          AND artifact_id > {bind}
+                        ORDER BY artifact_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cutoff, *filter_params, cursor_id, page_size),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        SELECT artifact_id, storage_path
+                        FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                        ORDER BY artifact_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cutoff, *filter_params, page_size),
+                    ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    if not self._is_path_excluded(str(row[1] or ""), exclude_set):
+                        total += 1
+                cursor_id = str(rows[-1][0] or "")
+                if len(rows) < page_size:
+                    break
+        return total
+
+    def list_artifact_paths_created_before(
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: Collection[str] = ()
+    ) -> tuple[str, ...]:
+        """One bounded page of distinct files named by expired unprotected records, for the retention dry run."""
+
+        bind = self._dialect.bind
+        safe_limit = max(1, int(limit))
+        exclude_set = {str(p) for p in exclude_paths if str(p or "").strip()}
+        with self._connect() as conn:
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn)
+            if not exclude_set:
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT storage_path FROM conversation_artifacts
+                    WHERE created_at < {bind} AND storage_path > {bind}{filter_sql}
+                    ORDER BY storage_path LIMIT {bind}
+                    """,
+                    (cutoff, after_path, *filter_params, safe_limit),
+                ).fetchall()
+                return tuple(str(row[0]) for row in rows)
+
+            collected: list[str] = []
+            cursor_path = after_path
+            page_size = min(max(safe_limit, 500), 1000)
+            while len(collected) < safe_limit:
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT storage_path FROM conversation_artifacts
+                    WHERE created_at < {bind} AND storage_path > {bind}{filter_sql}
+                    ORDER BY storage_path LIMIT {bind}
+                    """,
+                    (cutoff, cursor_path, *filter_params, page_size),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    spath = str(row[0] or "")
+                    if spath and not self._is_path_excluded(spath, exclude_set):
+                        collected.append(spath)
+                        if len(collected) >= safe_limit:
+                            break
+                cursor_path = str(rows[-1][0] or "")
+                if len(rows) < page_size:
+                    break
+        return tuple(collected)
+
+    def list_context_epoch_cited_paths(self, *, batch_size: int = 500) -> set[str]:
+        """Collect all normalized paths (and manifest directories) cited by active context epochs in one paged pass."""
+        safe_batch = max(1, min(int(batch_size or 500), 2000))
+        bind = self._dialect.bind
+        cited: set[str] = set()
+        cursor = ""
+        with self._connect() as conn:
+            if not table_exists(conn, self._dialect, "conversation_context_epochs"):
+                return cited
+            while True:
+                if cursor:
+                    rows = conn.execute(
+                        f"""
+                        SELECT context_epoch_id, rehydration_manifest_json
+                        FROM conversation_context_epochs
+                        WHERE context_epoch_id > {bind}
+                        ORDER BY context_epoch_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cursor, safe_batch),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        SELECT context_epoch_id, rehydration_manifest_json
+                        FROM conversation_context_epochs
+                        ORDER BY context_epoch_id ASC
+                        LIMIT {bind}
+                        """,
+                        (safe_batch,),
+                    ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    raw_manifest = row["rehydration_manifest_json"]
+                    if not raw_manifest:
+                        continue
+                    try:
+                        parsed = json.loads(str(raw_manifest))
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        continue
+                    for raw_path in extract_artifact_paths_from_payload(parsed):
+                        try:
+                            norm = normalize_storage_path(raw_path)
+                        except ArtifactInputError:
+                            continue
+                        cited.add(norm)
+                        for cand in resolve_candidate_storage_paths(norm):
+                            cited.add(cand)
+                        if Path(norm).name == "manifest.json":
+                            cited.add(str(Path(norm).parent))
+                cursor = str(rows[-1]["context_epoch_id"] or "")
+                if len(rows) < safe_batch or not cursor:
+                    break
+        return cited
 
     def stored_text_bytes_by_owner(self) -> dict[str, int]:
         """Bytes of the text each person's conversations keep here, by owner.
@@ -2985,13 +3606,15 @@ class _RelationalConversationRepository:
             resolved_owner = resolved_owner_arg
             if resolved_owner is None and current is not None:
                 resolved_owner = str(current.get("owner_canonical_user_id") or "").strip() or None
-            if resolved_owner is None:
-                thread_row = conn.execute(
-                    f"SELECT owner_canonical_user_id FROM conversation_threads WHERE conversation_id = {bind}",
-                    (conversation_id,),
-                ).fetchone()
-                if thread_row is not None:
-                    resolved_owner = str(thread_row[0] or "").strip() or None
+            resolved_team_id = ""
+            thread_meta_row = conn.execute(
+                f"SELECT team_id, owner_canonical_user_id FROM conversation_threads WHERE conversation_id = {bind}",
+                (conversation_id,),
+            ).fetchone()
+            if thread_meta_row is not None:
+                resolved_team_id = str(thread_meta_row[0] or "").strip()
+                if resolved_owner is None:
+                    resolved_owner = str(thread_meta_row[1] or "").strip() or None
 
             resolved_snapshot_sha = (
                 base_snapshot_sha256
@@ -3130,6 +3753,40 @@ class _RelationalConversationRepository:
                 int((current or {}).get("snapshot_revision") or 0) + (1 if has_fresh_snapshot else 0)
             )
 
+            # Bind live artifact references for all active artifacts cited by this epoch
+            # in the same transaction (conversation_threads already locked -> canonical lock order).
+            # Drop citations to artifacts that are already soft_deleted/held/purged rather than failing compaction.
+            cited_paths = extract_artifact_paths_from_payload(
+                [resolved_manifest, resolved_topic_states]
+            )
+            if cited_paths:
+                _bound_paths, inactive_paths, _untracked_paths = (
+                    classify_and_bind_artifact_references_by_paths_in_tx(
+                        conn,
+                        self._dialect,
+                        storage_paths=cited_paths,
+                        ref_kind=REF_KIND_CONTEXT_EPOCH,
+                        ref_id=context_epoch_id,
+                        team_id=resolved_team_id,
+                        owner_canonical_user_id=resolved_owner,
+                        team_shared_only=(not resolved_owner),
+                    )
+                )
+                if inactive_paths:
+                    inactive_set = {normalize_storage_path(p) for p in inactive_paths}
+                    resolved_manifest = _strip_inactive_artifact_paths(resolved_manifest, inactive_set)
+                    resolved_topic_states = _strip_inactive_artifact_paths(
+                        resolved_topic_states, inactive_set
+                    )
+                    self._logger.warning(
+                        "Dropped inactive artifact citation(s) from committed context epoch. "
+                        "event=context_epoch_dropped_inactive_artifact_citations "
+                        "conversation_id=%s context_epoch_id=%s count=%s",
+                        conversation_id,
+                        context_epoch_id,
+                        len(inactive_paths),
+                    )
+
             conn.execute(
                 f"""
                 INSERT INTO conversation_context_epochs (
@@ -3156,7 +3813,7 @@ class _RelationalConversationRepository:
                     resolved_latest_task,
                     json.dumps(resolved_summary_json),
                     resolved_summary_md,
-                    json.dumps(resolved_manifest),
+                    json.dumps(resolved_manifest, ensure_ascii=False),
                     json.dumps(resolved_before),
                     json.dumps(resolved_after),
                     int(resolved_pre_tokens) if resolved_pre_tokens is not None else None,
@@ -3195,9 +3852,10 @@ class _RelationalConversationRepository:
                     thread_compaction_update,
                     now_ts=now_ts,
                 )
-            conn.execute(
+            pruned_epoch_rows = conn.execute(
                 f"""
-                DELETE FROM conversation_context_epochs
+                SELECT context_epoch_id
+                FROM conversation_context_epochs
                 WHERE conversation_id = {bind}
                   AND context_epoch_id NOT IN (
                       SELECT context_epoch_id
@@ -3208,7 +3866,20 @@ class _RelationalConversationRepository:
                   )
                 """,
                 (conversation_id, conversation_id, MAX_CONTEXT_EPOCHS_PER_CONVERSATION),
-            )
+            ).fetchall()
+            pruned_epoch_ids = [str(r[0]) for r in pruned_epoch_rows if r and r[0]]
+            if pruned_epoch_ids:
+                release_artifact_references_for_targets_in_tx(
+                    conn,
+                    self._dialect,
+                    ref_kind=REF_KIND_CONTEXT_EPOCH,
+                    ref_ids=pruned_epoch_ids,
+                )
+                marks = ", ".join(bind for _ in pruned_epoch_ids)
+                conn.execute(
+                    f"DELETE FROM conversation_context_epochs WHERE context_epoch_id IN ({marks})",
+                    tuple(pruned_epoch_ids),
+                )
         return self.get_context_epoch(context_epoch_id) or {}
 
     def append_context_epoch_delta(
@@ -3981,7 +4652,17 @@ def prune_conversation_turns_for_cleanup_in_tx(
     ):
         return False, counts
 
+    deleted_task_ids: list[str] = []
     if "conversation_task_links" in existing_tables:
+        if "task_provenance_taint" in existing_tables:
+            deleted_task_ids = [
+                str(r["task_id"])
+                for r in conn.execute(
+                    f"SELECT task_id FROM conversation_task_links WHERE conversation_id = {p} AND turn_index <= {p} "
+                    f"AND created_at < {p}",
+                    (*through, selected_at),
+                ).fetchall()
+            ]
         _add(
             "conversation_task_links",
             conn.execute(
@@ -3990,6 +4671,16 @@ def prune_conversation_turns_for_cleanup_in_tx(
                 (*through, selected_at),
             ),
         )
+    if deleted_task_ids and "task_provenance_taint" in existing_tables:
+        taint_deleted = 0
+        for tid in deleted_task_ids:
+            cur = conn.execute(
+                f"DELETE FROM task_provenance_taint WHERE root_task_id = {p}",
+                (tid,),
+            )
+            taint_deleted += int(cur.rowcount or 0)
+        if taint_deleted > 0:
+            counts["task_provenance_taint"] = counts.get("task_provenance_taint", 0) + taint_deleted
     if "conversation_turn_tags" in existing_tables:
         _add(
             "conversation_turn_tags",
@@ -4002,6 +4693,18 @@ def prune_conversation_turns_for_cleanup_in_tx(
     # the ones deleted, so none may stay; kept turns are shown in full until
     # the conversation is compacted again.
     if "conversation_context_epochs" in existing_tables:
+        epoch_rows = conn.execute(
+            f"SELECT context_epoch_id FROM conversation_context_epochs WHERE conversation_id = {p}",
+            conversation,
+        ).fetchall()
+        epoch_ids = [str(r[0]) for r in epoch_rows if r and r[0]]
+        if epoch_ids:
+            release_artifact_references_for_targets_in_tx(
+                conn,
+                dialect,
+                ref_kind=REF_KIND_CONTEXT_EPOCH,
+                ref_ids=epoch_ids,
+            )
         _add(
             "conversation_context_epochs",
             conn.execute(
@@ -4138,6 +4841,7 @@ def ensure_conversation_epoch_columns(
 ) -> None:
     """Add snapshot, delta, and topic-checkpoint columns when conversation_context_epochs exists."""
 
+    begin_schema_setup(conn, "storage.conversation_context_epochs")
     if not table_exists(conn, dialect, "conversation_context_epochs"):
         return
     for col_name, col_type in (
@@ -4242,6 +4946,74 @@ def delete_working_briefs_for_owner_in_tx(
     return int(getattr(cur, "rowcount", 0) or 0)
 
 
+def delete_task_provenance_taint_for_tasks_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    task_ids: Sequence[str],
+) -> int:
+    """Delete ``task_provenance_taint`` rows for ``task_ids`` inside the caller's transaction."""
+
+    clean_ids = sorted({str(tid or "").strip() for tid in task_ids if str(tid or "").strip()})
+    if not clean_ids or not table_exists(conn, dialect, "task_provenance_taint"):
+        return 0
+    p = dialect.bind
+    deleted = 0
+    chunk_size = 200
+    for idx in range(0, len(clean_ids), chunk_size):
+        chunk = clean_ids[idx : idx + chunk_size]
+        marks = ", ".join(p for _ in chunk)
+        cur = conn.execute(
+            f"DELETE FROM task_provenance_taint WHERE root_task_id IN ({marks})",
+            tuple(chunk),
+        )
+        deleted += int(getattr(cur, "rowcount", 0) or 0)
+    return deleted
+
+
+def prune_task_provenance_taint_batch_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    before_iso: str,
+    batch_size: int,
+    dry_run: bool = False,
+) -> tuple[int, bool, Optional[str]]:
+    """Prune expired ``task_provenance_taint`` rows older than ``before_iso`` (single SQL writer).
+
+    Returns ``(count, more_remaining, oldest_kept)``.
+    """
+
+    if not table_exists(conn, dialect, "task_provenance_taint"):
+        return 0, False, None
+    p = dialect.bind
+    if dry_run:
+        count_row = conn.execute(
+            f"SELECT COUNT(*) FROM task_provenance_taint WHERE updated_at < {p}",
+            (before_iso,),
+        ).fetchone()
+        oldest_row = conn.execute("SELECT MIN(updated_at) FROM task_provenance_taint").fetchone()
+        oldest = str(oldest_row[0]) if oldest_row and oldest_row[0] else None
+        return int(count_row[0] if count_row else 0), False, oldest
+
+    limit = max(1, int(batch_size))
+    rows = conn.execute(
+        f"""
+        SELECT root_task_id FROM task_provenance_taint
+        WHERE updated_at < {p}
+        ORDER BY updated_at ASC, root_task_id ASC
+        LIMIT {p}
+        """,
+        (before_iso, limit),
+    ).fetchall()
+    ids = [str(row[0]) for row in rows if row and row[0]]
+    deleted = delete_task_provenance_taint_for_tasks_in_tx(conn, dialect, task_ids=ids)
+    more = len(ids) >= limit
+    oldest_row = conn.execute("SELECT MIN(updated_at) FROM task_provenance_taint").fetchone()
+    oldest = str(oldest_row[0]) if oldest_row and oldest_row[0] else None
+    return deleted, more, oldest
+
+
 def delete_conversation_turn_batch_in_tx(
     conn: Any,
     dialect: SqlDialect,
@@ -4253,6 +5025,7 @@ def delete_conversation_turn_batch_in_tx(
     has_thread_tags: bool,
     has_epochs: bool,
     has_working_briefs: bool = False,
+    has_provenance_taint: bool = False,
 ) -> tuple[int, dict[str, int]]:
     """Delete a batch of ``(conversation_id, task_id, turn_index)`` rows and any newly emptied threads.
 
@@ -4300,6 +5073,16 @@ def delete_conversation_turn_batch_in_tx(
             )
             briefs_deleted += int(cur.rowcount or 0)
         _add("task_working_briefs", briefs_deleted)
+
+    if has_provenance_taint:
+        taint_deleted = 0
+        for _conv_id, task_id, _turn_index in items:
+            cur = conn.execute(
+                f"DELETE FROM task_provenance_taint WHERE root_task_id = {p}",
+                (task_id,),
+            )
+            taint_deleted += int(cur.rowcount or 0)
+        _add("task_provenance_taint", taint_deleted)
 
     conv_ids = list(dict.fromkeys(item[0] for item in items))
     if has_threads and conv_ids:
@@ -4356,6 +5139,18 @@ def delete_conversation_turn_batch_in_tx(
                 )
                 _add("conversation_thread_tags", int(cur.rowcount or 0))
             if has_epochs:
+                epoch_rows = conn.execute(
+                    f"SELECT context_epoch_id FROM conversation_context_epochs WHERE conversation_id IN ({marks})",
+                    tuple(deleted_thread_ids),
+                ).fetchall()
+                epoch_ids = [str(r[0]) for r in epoch_rows if r and r[0]]
+                if epoch_ids:
+                    release_artifact_references_for_targets_in_tx(
+                        conn,
+                        dialect,
+                        ref_kind=REF_KIND_CONTEXT_EPOCH,
+                        ref_ids=epoch_ids,
+                    )
                 cur = conn.execute(
                     f"DELETE FROM conversation_context_epochs WHERE conversation_id IN ({marks})",
                     tuple(deleted_thread_ids),

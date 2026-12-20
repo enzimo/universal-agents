@@ -2734,6 +2734,40 @@
       "title": "KnowledgeBlockedPattern",
       "type": "object"
     },
+    "KnowledgeCatalogSettings": {
+      "additionalProperties": false,
+      "description": "Budget and expansion settings for the Layer-2 Hierarchical Knowledge Catalog.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "max_expanded_pages": {
+          "default": 120,
+          "maximum": 500,
+          "minimum": 1,
+          "title": "Max Expanded Pages",
+          "type": "integer"
+        },
+        "max_summary_chars": {
+          "default": 140,
+          "maximum": 400,
+          "minimum": 20,
+          "title": "Max Summary Chars",
+          "type": "integer"
+        },
+        "token_budget": {
+          "default": 4000,
+          "maximum": 6000,
+          "minimum": 2000,
+          "title": "Token Budget",
+          "type": "integer"
+        }
+      },
+      "title": "KnowledgeCatalogSettings",
+      "type": "object"
+    },
     "KnowledgeCurationSettings": {
       "additionalProperties": false,
       "description": "KnowledgeCuratorAgent's schedules, installed by the gateway.\n\nOne run per active person (their pending team contributions and their own\npages) and one team run (notes, problems, activity). A run with nothing to\nreview is skipped without starting the curator. An interval of 0 installs\nno schedule of that kind; changed intervals apply to new installs only, as\nfor every maintenance schedule.",
@@ -2793,6 +2827,9 @@
       "additionalProperties": false,
       "description": "``agent.knowledge`` in ``config.yaml`` and ``instance_config.yaml``.",
       "properties": {
+        "catalog": {
+          "$ref": "#/$defs/KnowledgeCatalogSettings"
+        },
         "curation": {
           "$ref": "#/$defs/KnowledgeCurationSettings"
         },

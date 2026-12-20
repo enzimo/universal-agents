@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from custom_agents.strands_parts import StrandsParts
     from custom_messages.contracts.task_v1 import TaskSteering
     from runtime_hosting.agent_execution import AgentExecutionLanes
+    from storage.artifact_repository import ArtifactRepository
     from storage.knowledge_repository import KnowledgeRepository
     from storage.memory_graph_repository import MemoryGraphRepository
     from storage.pinned_memory_repository import PinnedMemoryRepository
@@ -80,6 +81,7 @@ class AgentStoreRegistry(_PydanticInstanceHolder):
     memory_review_store: MemoryReviewStoreHandle | None = None  # custom_agents.memory_review_store.MemoryReviewStore
     pinned_memory_repository: PinnedMemoryRepository | None = None
     knowledge_repository: KnowledgeRepository | None = None
+    artifact_repository: ArtifactRepository | None = None
     memory_graph_repository: MemoryGraphRepository | None = None
     memory_graph_degraded_reason: str | None = None
     team_custody_repository: TeamCustodyRepository | None = None

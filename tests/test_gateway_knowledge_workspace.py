@@ -1546,6 +1546,7 @@ async def test_gateway_export_zip_parity_truncation_concurrency_and_errors(
             summary="Q4 plan",
             tags=("planning",),
             body="See [[deploy-guide]].",
+            topic_path="",
         ),
     )
     svc.add_note(other_person, "team/roadmap", "Check milestones.")
@@ -1558,6 +1559,7 @@ async def test_gateway_export_zip_parity_truncation_concurrency_and_errors(
             summary="Steps",
             tags=("ops",),
             body="Run checks.",
+            topic_path="",
         ),
     )
     offline_bundle = collect_export_bundle_from_storage(

@@ -64,6 +64,7 @@ from custom_agents.conversation_summary import (
     stringify_task_answer,
     stringify_task_errors,
 )
+from custom_agents.turn_provenance import resolve_turn_provenance
 from custom_agents.instance_delivery_context import has_delivery_ref
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -936,20 +937,37 @@ def _finalize_conversation_turn_storage(
         execution_history_text = build_turn_execution_history(
             task_manager, task_info.task.task_id
         )
-        conversation_store.update_turn_completion(
-            task_id=task_info.task.task_id,
-            task_status=task_status,
-            final_answer_text=final_answer_text,
-            execution_history_text=execution_history_text,
-            turn_summary_text=turn_summary,
-            user_request_summary=summary_result.user_request_summary,
-            assistant_response_summary=summary_result.assistant_response_summary,
-            context_summary_text=summary_result.context_summary_text,
-            artifact_summary=summary_result.artifact_summary,
-            summary_generator=summary_result.summary_generator,
-            clarification_summary_text=None,
-            tool_artifact_manifest=artifact_manifest,
+        review_turn = is_memory_review_turn(
+            owner_named_agent_type=named_agent_type,
+            delivery_mode=getattr(getattr(task_info.meta, "gateway_context", None), "delivery_mode", None),
         )
+        provenance = resolve_turn_provenance(
+            conversation_store=conversation_store,
+            task_manager=task_manager,
+            task_info=task_info,
+            strands_messages=strands_messages,
+            named_agent_type=named_agent_type,
+            is_review_turn=review_turn,
+        )
+        completion_kwargs: Dict[str, Any] = {
+            "task_id": task_info.task.task_id,
+            "task_status": task_status,
+            "final_answer_text": final_answer_text,
+            "execution_history_text": execution_history_text,
+            "turn_summary_text": turn_summary,
+            "user_request_summary": summary_result.user_request_summary,
+            "assistant_response_summary": summary_result.assistant_response_summary,
+            "context_summary_text": summary_result.context_summary_text,
+            "artifact_summary": summary_result.artifact_summary,
+            "summary_generator": summary_result.summary_generator,
+            "clarification_summary_text": None,
+            "tool_artifact_manifest": artifact_manifest,
+        }
+        if _supports_kwarg(conversation_store.update_turn_completion, "origin_class"):
+            completion_kwargs["origin_class"] = provenance.origin_class
+            completion_kwargs["external_content_tainted"] = provenance.external_content_tainted
+            completion_kwargs["taint_sources"] = provenance.taint_sources
+        conversation_store.update_turn_completion(**completion_kwargs)
     finally:
         if is_terminal_status:
             delete_briefs = getattr(conversation_store, "delete_working_briefs_for_task", None)
@@ -964,10 +982,6 @@ def _finalize_conversation_turn_storage(
                         task_info.task.task_id,
                         exc,
                     )
-    review_turn = is_memory_review_turn(
-        owner_named_agent_type=named_agent_type,
-        delivery_mode=getattr(getattr(task_info.meta, "gateway_context", None), "delivery_mode", None),
-    )
     return {
         "should_compact": bool(not interrupted and not review_turn),
         "conversation_id": task_info.meta.conversation_id,

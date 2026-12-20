@@ -58,12 +58,14 @@ test("formatRefusalMessage maps server refusal codes to plain-language person co
 test("computeProposalFieldChanges and isProposalStale surface metadata diffs and stale revisions (C73.3)", () => {
   const current = {
     title: "Release Guide",
+    topic_path: "team/ops/releases",
     summary: "Old summary",
     tags: ["ops", "release"],
     revision: 5,
   };
   const proposal = {
     title: "Release Checklist",
+    topic_path: "team/engineering/releases",
     summary: "Old summary",
     tags: ["ops", "release", "2026"],
     base_revision: 4,
@@ -76,6 +78,7 @@ test("computeProposalFieldChanges and isProposalStale surface metadata diffs and
   const changes = computeProposalFieldChanges(current, proposal);
   assert.deepEqual(changes, [
     { label: "Title", before: "Release Guide", after: "Release Checklist" },
+    { label: "Topic", before: "team/ops/releases", after: "team/engineering/releases" },
     { label: "Tags", before: "ops, release", after: "ops, release, 2026" },
   ]);
 });

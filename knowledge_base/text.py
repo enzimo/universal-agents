@@ -20,6 +20,8 @@ import unicodedata
 from ua_kernel.knowledge.vocabulary import KNOWLEDGE_SLUG_MAX_CHARS, KnowledgeSpace
 
 SLUG_MAX_CHARS = KNOWLEDGE_SLUG_MAX_CHARS
+TOPIC_PATH_MAX_CHARS = 160
+TOPIC_PATH_MAX_SEGMENTS = 3
 _SLUG_SEPARATORS_RE = re.compile(r"[^a-z0-9]+")
 _LINK_RE = re.compile(r"\[\[([^\[\]|\n]{1,200})(?:\|[^\[\]\n]{0,200})?\]\]")
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
@@ -38,6 +40,91 @@ def slugify(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode("ascii").lower()
     slug = _SLUG_SEPARATORS_RE.sub("-", normalized).strip("-")
     return slug[:SLUG_MAX_CHARS].strip("-")
+
+
+def _parse_topic_segments(raw_path: str) -> tuple[KnowledgeSpace | None, list[str]]:
+    """Split a raw topic path into an optional leading space and normalized slug segments."""
+
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return None, []
+    if "\\" in cleaned or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Topic path must use '/' separators and plain text characters.")
+    raw_parts = cleaned.strip("/").split("/")
+    if not raw_parts or any(part.strip() in ("", ".", "..") for part in raw_parts):
+        raise ValueError(
+            "Topic path segments must be non-empty names without '.' or '..' traversal."
+        )
+    explicit_space: KnowledgeSpace | None = None
+    first = raw_parts[0].strip().lower()
+    if first in (KnowledgeSpace.TEAM.value, KnowledgeSpace.PERSONAL.value):
+        explicit_space = KnowledgeSpace(first)
+        raw_parts = raw_parts[1:]
+    if len(raw_parts) > TOPIC_PATH_MAX_SEGMENTS:
+        raise ValueError(
+            f"Topic path may have at most {TOPIC_PATH_MAX_SEGMENTS} levels below the space prefix."
+        )
+    segments: list[str] = []
+    for part in raw_parts:
+        seg = slugify(part)
+        if not seg:
+            raise ValueError(f"Topic path segment '{part}' contains no letters or digits.")
+        segments.append(seg)
+    return explicit_space, segments
+
+
+def normalize_topic_path(space: KnowledgeSpace, raw_path: str) -> str:
+    """Normalize a page's hierarchical topic path to ``<space>/<domain>[/<topic>...]`` or ``""``.
+
+    Accepts either a space-prefixed path (``team/engineering/deployments``,
+    ``personal/travel``) or a relative path (``engineering/deployments``).
+    Refuses cross-space prefixes, path traversal, empty segments, and paths
+    deeper than ``TOPIC_PATH_MAX_SEGMENTS`` or longer than ``TOPIC_PATH_MAX_CHARS``.
+    """
+
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return ""
+    explicit_space, segments = _parse_topic_segments(cleaned)
+    if explicit_space is not None and explicit_space is not space:
+        raise ValueError(
+            f"A {space.value} page cannot use a {explicit_space.value}/ topic path."
+        )
+    if not segments:
+        raise ValueError(
+            f"Topic path must include at least one topic segment, such as '{space.value}/general'."
+        )
+    canonical = f"{space.value}/{'/'.join(segments)}"
+    if len(canonical) > TOPIC_PATH_MAX_CHARS:
+        raise ValueError(
+            f"Topic path has {len(canonical)} characters; the limit is {TOPIC_PATH_MAX_CHARS}."
+        )
+    return canonical
+
+
+def normalize_topic_filter(raw_path: str) -> tuple[KnowledgeSpace | None, str]:
+    """Normalize a search topic filter into ``(explicit_space, normalized_prefix)``.
+
+    Returns ``(None, "")`` when empty, ``(space, space.value)`` for a whole-space
+    filter like ``"team"`` or ``"personal/"``, ``(space, "<space>/<a>[/<b>]")``
+    for a space-prefixed filter, or ``(None, "<a>[/<b>]")`` for a relative filter.
+    """
+
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return None, ""
+    explicit_space, segments = _parse_topic_segments(cleaned)
+    if explicit_space is not None:
+        prefix = f"{explicit_space.value}/{'/'.join(segments)}" if segments else explicit_space.value
+    else:
+        if not segments:
+            raise ValueError("Topic filter must name a space or topic segment.")
+        prefix = "/".join(segments)
+    if len(prefix) > TOPIC_PATH_MAX_CHARS:
+        raise ValueError(
+            f"Topic filter has {len(prefix)} characters; the limit is {TOPIC_PATH_MAX_CHARS}."
+        )
+    return explicit_space, prefix
 
 
 def written_links(body: str) -> list[tuple[str, str]]:

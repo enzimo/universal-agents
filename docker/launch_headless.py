@@ -92,7 +92,6 @@ from runtime_settings.transport import (
 )
 from runtime_settings.instance_config import resolve_activity_collector_runtime_base_url
 from default_values import (
-    EMBEDDING_DEFAULTS,
     STORAGE_DEFAULTS,
 )
 from custom_agents.external_skills import sync_external_skill_repositories
@@ -100,10 +99,6 @@ from ua_kernel.ports.skills import ExternalSkillsSyncError, ExternalSkillsSyncRe
 from custom_agents.team_composition import (
     RemovedRosterAttachments,
     load_team_composition,
-)
-from custom_agents.memory_graph_embedding_profile_runtime import (
-    build_embedding_profile_spec,
-    ensure_memory_graph_embedding_profile,
 )
 from docker.message_hosts import (
     MessageServices,
@@ -150,7 +145,6 @@ from secure_tool_broker.sealbox_runtime import (
     resolve_sealbox_runtime_config,
     sealbox_server_env,
 )
-from storage.memory_graph_repository import create_memory_graph_repository
 from storage.sqlite_connection import prepare_sqlite_database
 from runtime_hosting.manifest_rendering import write_runtime_manifests
 from runtime_hosting.process_run import ProcessRunBusy, acquire_process_run
@@ -1457,42 +1451,6 @@ def cleanup_openshell_sandbox(
                 name,
                 (completed.stdout or "").strip(),
             )
-
-
-def validate_memory_graph_embedding_preflight(
-    config: GatewayInstanceConfig,
-    *,
-    env: Mapping[str, str],
-    config_path: Path,
-) -> None:
-    if not bool(config.agent.memory_graph_enabled):
-        return
-    storage_settings = config.resolve_manager_storage_settings(env=env)
-    repository = create_memory_graph_repository(storage_settings, logger=LOGGER)
-    dimensions_raw = env.get("EMBEDDING_DIMENSIONS")
-    dimensions = config.embedding.dimensions
-    if dimensions_raw not in (None, ""):
-        try:
-            dimensions = int(dimensions_raw)
-        except (TypeError, ValueError):
-            dimensions = config.embedding.dimensions
-    spec = build_embedding_profile_spec(
-        {
-            "provider": env.get(
-                "EMBEDDING_PROVIDER",
-                config.embedding.provider or EMBEDDING_DEFAULTS.provider.value,
-            ),
-            "model_id": env.get("EMBEDDING_MODEL_ID", config.embedding.model_id),
-            "api_base": env.get("EMBEDDING_API_BASE", config.embedding.api_base),
-            "dimensions": dimensions,
-        }
-    )
-    ensure_memory_graph_embedding_profile(
-        repository=repository,
-        profile_spec=spec,
-        logger=LOGGER,
-        config_path=str(config_path),
-    )
 
 
 def build_agent_command(
@@ -3155,17 +3113,6 @@ def main() -> int:
     adapter_host_env = service_envs.adapter_host
     if startup_notice:
         append_headless_startup_notice(gateway_env, startup_notice)
-    try:
-        validate_memory_graph_embedding_preflight(
-            config, env=manager_env, config_path=config_path
-        )
-    except Exception as exc:
-        if exc.__class__.__name__ == "EmbeddingProfileMismatchError":
-            LOGGER.error(
-                "Headless launch aborted because memory-graph embeddings are inconsistent with the configured provider."
-            )
-            return 1
-        raise
     manager_command = build_manager_command(config)
     startup_agent_commands = tuple(build_startup_agent_commands(config))
     startup_agent_envs = {

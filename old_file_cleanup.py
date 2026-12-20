@@ -29,6 +29,7 @@ import errno
 import os
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -48,6 +49,8 @@ SKIPPED_TOO_DEEP = "too_deep"
 SKIPPED_CANNOT_OPEN = "cannot_open"
 SKIPPED_CANNOT_REMOVE = "cannot_remove"
 SKIPPED_OUTSIDE_FOLDER = "outside_cleaned_folder"
+SKIPPED_PROTECTED_ARTIFACT = "protected_artifact"
+SKIP_SILENT_REASON = "managed"
 
 
 @dataclass
@@ -67,6 +70,7 @@ class OldFilesRemoved:
     bytes_removed: int = 0
     folders_removed: int = 0
     skipped: int = 0
+    protected_kept: int = 0
     dry_run: bool = False
     # Expected skips (links, busy builds) differ from an incomplete filesystem walk.
     failures: int = 0
@@ -78,14 +82,33 @@ def retention_cutoff(retention_days: int, now: float | None = None) -> float:
     return (time.time() if now is None else now) - retention_days * SECONDS_PER_DAY
 
 
+def _handle_skip_decision(
+    decision: bool | str, counts: OldFilesRemoved, path: Path
+) -> bool:
+    """Return True when ``path`` should be skipped; count only genuinely in-use entries in ``protected_kept``."""
+    if not decision:
+        return False
+    if decision != SKIP_SILENT_REASON:
+        note_protected_kept(counts, path)
+    return True
+
+
 def remove_old_files(
-    folder: int, shown: Path, cutoff: float, counts: OldFilesRemoved, *, depth: int = 0
+    folder: int,
+    shown: Path,
+    cutoff: float,
+    counts: OldFilesRemoved,
+    *,
+    depth: int = 0,
+    skip_path: Callable[[Path], bool | str] | None = None,
 ) -> None:
     """Delete regular files last changed before ``cutoff`` in the open ``folder`` and below it.
 
-    ``shown`` is the folder's path, for logs only. A folder below is removed
-    when it is empty afterwards and either this walk emptied it or it is itself
-    older than the cutoff; ``folder`` itself stays.
+    ``shown`` is the folder's path, for logs only. When ``skip_path`` is
+    supplied and returns True for an old file or folder, that entry is left in
+    place and logged as a protected artifact. A folder below is removed when it
+    is empty afterwards and either this walk emptied it or it is itself older
+    than the cutoff; ``folder`` itself stays.
     """
 
     for name in os.listdir(folder):
@@ -94,9 +117,9 @@ def remove_old_files(
         except FileNotFoundError:
             continue  # removed while we looked
         if stat.S_ISREG(info.st_mode):
-            remove_file_if_old(folder, name, info, shown, cutoff, counts)
+            remove_file_if_old(folder, name, info, shown, cutoff, counts, skip_path=skip_path)
         elif stat.S_ISDIR(info.st_mode):
-            _remove_subfolder(folder, name, info, shown, cutoff, counts, depth=depth)
+            _remove_subfolder(folder, name, info, shown, cutoff, counts, depth=depth, skip_path=skip_path)
         else:
             note_skipped(counts, shown / name, SKIPPED_NOT_FILE_OR_FOLDER)
 
@@ -184,7 +207,13 @@ def _remove_entry(folder: int, name: str, shown: Path, counts: OldFilesRemoved, 
         counts.bytes_removed += info.st_size
 
 
-def remove_listed_file(root: Path, path: Path, counts: OldFilesRemoved) -> None:
+def remove_listed_file(
+    root: Path,
+    path: Path,
+    counts: OldFilesRemoved,
+    *,
+    skip_path: Callable[[Path], bool | str] | None = None,
+) -> None:
     """Delete the regular file a record names, only inside ``root``, then its folder if that is now empty.
 
     ``root`` is the trusted folder the records' files are kept in (the
@@ -201,6 +230,8 @@ def remove_listed_file(root: Path, path: Path, counts: OldFilesRemoved) -> None:
         return
     if not parts:
         note_skipped(counts, path, SKIPPED_OUTSIDE_FOLDER)
+        return
+    if skip_path is not None and _handle_skip_decision(skip_path(root.joinpath(*parts)), counts, root.joinpath(*parts)):
         return
     try:
         info = safe_open.entry_status(root, parts)
@@ -248,6 +279,105 @@ def note_skipped(counts: OldFilesRemoved, path: Path, reason: str, *, failed: bo
     )
 
 
+def note_protected_kept(counts: OldFilesRemoved, path: Path) -> None:
+    """Record an entry intentionally kept because an active reference or hold still protects it."""
+    counts.protected_kept += 1
+    logger.info(
+        "A cleanup kept a referenced or held artifact in place. event=%s reason=%s path=%s",
+        counts.SKIPPED_EVENT,
+        SKIPPED_PROTECTED_ARTIFACT,
+        path,
+    )
+
+
+def remove_artifact_output_path(
+    storage_path: str | Path,
+    *,
+    tool_results_dir: Path | None,
+    conversation_artifacts_dir: Path | None,
+    counts: OldFilesRemoved,
+    manifest_filename: str = "manifest.json",
+) -> tuple[bool, str]:
+    """Safely remove one tracked artifact file or tool-result folder inside trusted output roots.
+
+    Never follows symlinks and never unlinks paths outside ``tool_results_dir``
+    or ``conversation_artifacts_dir``. Returns ``(confirmed_absent, kind)``
+    where ``kind`` is ``"tool_result"``, ``"conversation_artifact"``, or
+    ``"outside"``.
+    """
+    raw = str(storage_path or "").strip()
+    if not raw:
+        return True, "outside"
+    target = Path(os.path.abspath(raw))
+
+    if tool_results_dir is not None:
+        tool_root = tool_results_dir.expanduser().resolve()
+        try:
+            rel_tool = target.relative_to(tool_root).parts
+        except ValueError:
+            rel_tool = ()
+        if rel_tool:
+            if target.name == manifest_filename and len(rel_tool) >= 2:
+                result_dir = target.parent
+                result_parts = rel_tool[:-1]
+                if not os.path.lexists(result_dir):
+                    return True, "tool_result"
+                failures_before = counts.failures
+                try:
+                    parent_fd = (
+                        safe_open.open_root(tool_root)
+                        if len(result_parts) == 1
+                        else safe_open.open_directory(tool_root, result_parts[:-1])
+                    )
+                except UnsafePath as exc:
+                    if exc.reason == safe_open.REASON_NOT_FOUND:
+                        return True, "tool_result"
+                    note_open_failure(counts, result_dir, exc)
+                    return False, "tool_result"
+                try:
+                    removed = remove_folder_tree(
+                        parent_fd,
+                        result_parts[-1],
+                        result_dir,
+                        counts,
+                        first=manifest_filename,
+                    )
+                finally:
+                    os.close(parent_fd)
+                if not removed or counts.failures > failures_before or os.path.lexists(result_dir):
+                    return False, "tool_result"
+                if len(result_parts) == 2 and not counts.dry_run:
+                    _remove_emptied_folder(tool_root, (result_parts[0],), counts)
+                return True, "tool_result"
+            if not os.path.lexists(target):
+                return True, "tool_result"
+            failures_before = counts.failures
+            remove_listed_file(tool_root, target, counts)
+            return (counts.failures == failures_before and not os.path.lexists(target)), "tool_result"
+
+    if conversation_artifacts_dir is not None:
+        conv_root = conversation_artifacts_dir.expanduser().resolve()
+        try:
+            rel_conv = target.relative_to(conv_root).parts
+        except ValueError:
+            rel_conv = ()
+        if rel_conv:
+            if not os.path.lexists(target):
+                return True, "conversation_artifact"
+            failures_before = counts.failures
+            remove_listed_file(conv_root, target, counts)
+            return (counts.failures == failures_before and not os.path.lexists(target)), "conversation_artifact"
+
+    if not os.path.lexists(target):
+        return True, "outside"
+    logger.warning(
+        "Refusing to unlink purged artifact outside managed output roots. "
+        "event=artifact_purge_path_outside_roots path=%s",
+        target,
+    )
+    return False, "outside"
+
+
 def note_open_failure(counts: OldFilesRemoved, path: Path, exc: OSError) -> None:
     """Record expected missing/link races separately from errors that prevent a complete walk."""
 
@@ -263,11 +393,20 @@ def note_open_failure(counts: OldFilesRemoved, path: Path, exc: OSError) -> None
 
 
 def remove_file_if_old(
-    folder: int, name: str, info: os.stat_result, shown: Path, cutoff: float, counts: OldFilesRemoved
+    folder: int,
+    name: str,
+    info: os.stat_result,
+    shown: Path,
+    cutoff: float,
+    counts: OldFilesRemoved,
+    *,
+    skip_path: Callable[[Path], bool | str] | None = None,
 ) -> None:
     """Delete the regular file ``name`` in the open ``folder`` (path ``shown``) when ``info`` says it is old."""
 
     if info.st_mtime >= cutoff:
+        return
+    if skip_path is not None and _handle_skip_decision(skip_path(shown / name), counts, shown / name):
         return
     try:
         # unlink never follows a link: if the file was swapped for one, the
@@ -292,6 +431,7 @@ def _remove_subfolder(
     counts: OldFilesRemoved,
     *,
     depth: int,
+    skip_path: Callable[[Path], bool | str] | None = None,
 ) -> None:
     path = shown / name
     if depth >= MAX_DEPTH:
@@ -304,12 +444,14 @@ def _remove_subfolder(
         return
     removed_before = counts.files_removed + counts.folders_removed
     try:
-        remove_old_files(child, path, cutoff, counts, depth=depth + 1)
+        remove_old_files(child, path, cutoff, counts, depth=depth + 1, skip_path=skip_path)
         empty = not os.listdir(child)
     finally:
         os.close(child)
     emptied_now = counts.files_removed + counts.folders_removed > removed_before
     if counts.dry_run or not empty or not (emptied_now or info.st_mtime < cutoff):
+        return
+    if skip_path is not None and _handle_skip_decision(skip_path(path), counts, path):
         return
     try:
         os.rmdir(name, dir_fd=folder)
@@ -325,9 +467,13 @@ __all__ = [
     "SKIPPED_CANNOT_OPEN",
     "SKIPPED_NOT_FILE_OR_FOLDER",
     "SKIPPED_OUTSIDE_FOLDER",
+    "SKIPPED_PROTECTED_ARTIFACT",
+    "SKIP_SILENT_REASON",
     "OldFilesRemoved",
+    "note_protected_kept",
     "note_skipped",
     "note_open_failure",
+    "remove_artifact_output_path",
     "remove_file_if_old",
     "remove_folder_tree",
     "remove_listed_file",

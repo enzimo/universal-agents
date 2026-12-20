@@ -183,6 +183,8 @@ def _draft_fields(payload: KnowledgeCommandPayload) -> dict[str, Any]:
         fields["summary"] = payload.summary
     if payload.tags is not None:
         fields["tags"] = normalized_tags(payload.tags)
+    if payload.topic_path is not None:
+        fields["topic_path"] = payload.topic_path
     if payload.body:
         fields["content"] = _inline(payload.body)
     return fields
@@ -253,7 +255,8 @@ class _Views:
         )
         return KnowledgePageSummaryPayload(
             space=page["space"], page=page["page"], title=page["title"], page_type=page["page_type"],
-            summary=page.get("summary", ""), tags=list(page.get("tags") or ()), revision=int(page["seen_version"]),
+            summary=page.get("summary", ""), tags=list(page.get("tags") or ()),
+            topic_path=str(page.get("topic_path") or ""), revision=int(page["seen_version"]),
             status=page["status"], updated_at_utc=page["updated_at"], snippet=str(snippet.get("text", "")),
             ask_conversation=ask_summary,
         )
@@ -295,6 +298,7 @@ class _Views:
             contribution_id=contribution["contribution_id"], kind=contribution["kind"], page=contribution["page"],
             title=contribution["title"], page_type=contribution["page_type"],
             summary=contribution.get("summary", ""), tags=list(contribution.get("tags") or ()),
+            topic_path=str(contribution.get("topic_path") or ""),
             body=raw_body, display_body=strip_front_matter(raw_body),
             change_summary=contribution.get("change_summary", ""),
             base_revision=contribution["base_revision"], agent_type=contribution["author"]["agent_type"],

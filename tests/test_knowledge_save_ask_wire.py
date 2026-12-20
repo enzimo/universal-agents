@@ -193,7 +193,7 @@ async def _async_val(val: Any) -> Any:
 
 
 def test_protocol_15_save_ask_conversation_contract_and_sender_rules() -> None:
-    assert kinds.PROTOCOL == "1.5"
+    assert kinds.PROTOCOL == "1.6"
     spec = kinds.KINDS["knowledge.save_ask_conversation"]
     assert spec.senders == ("gateway",)
     assert spec.receivers == ("team_services",)

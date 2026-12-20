@@ -61,6 +61,14 @@ from storage.objective_changes import (
     planned_objective_update,
 )
 
+from .artifact_repository import (
+    REF_KIND_OBJECTIVE,
+    extract_artifact_paths_from_payload,
+    objective_protected_task_ids,
+    rebind_artifact_references_target_in_tx,
+    release_artifact_references_for_targets_in_tx,
+    sync_artifact_references_for_target_in_tx,
+)
 from .config import StorageSettings
 from .postgres_connection import (
     connect_postgres,
@@ -578,14 +586,21 @@ class _RelationalObjectiveRepository:
             with self._connect() as conn:
                 conn.begin_write()
                 self._check_ledger(conn, writer, planned, now=now)
+                record_id = self._objective_record_id(objective)
                 conn.execute(
                     f"INSERT INTO objectives ({', '.join(columns)}) VALUES ({binds})",
                     (
-                        self._objective_record_id(objective),
+                        record_id,
                         objective.objective_id,
                         *self._column_values(objective),
                         objective.created_at,
                     ),
+                )
+                _sync_objective_artifact_refs_in_tx(
+                    conn,
+                    self._dialect,
+                    record_id=record_id,
+                    objective=objective,
                 )
                 self._record_ledger(
                     conn,
@@ -666,6 +681,12 @@ class _RelationalObjectiveRepository:
                 conn.execute(
                     f"UPDATE objectives SET {assignments} WHERE objective_record_id = {self._dialect.bind}",
                     (*self._column_values(objective), record_id),
+                )
+                _sync_objective_artifact_refs_in_tx(
+                    conn,
+                    self._dialect,
+                    record_id=record_id,
+                    objective=objective,
                 )
                 if planned is not None and planned.fields:
                     self._record_ledger(
@@ -1218,6 +1239,65 @@ def create_objective_repository(
     )
 
 
+_TERMINAL_OBJECTIVE_STATUSES: frozenset[ObjectiveStatus] = frozenset(
+    {
+        ObjectiveStatus.SATISFIED,
+        ObjectiveStatus.FAILED,
+        ObjectiveStatus.CANCELLED,
+        ObjectiveStatus.ABANDONED,
+        ObjectiveStatus.DELETING,
+        ObjectiveStatus.DELETED,
+    }
+)
+
+
+def _objective_source_task_ids(objective: ObjectiveRecord) -> list[str]:
+    """Collect task IDs whose offloaded outputs an Objective protects."""
+    horizon = (
+        objective.horizon.value
+        if hasattr(objective.horizon, "value")
+        else str(objective.horizon or "")
+    )
+    return objective_protected_task_ids(
+        horizon=horizon,
+        created_by_task_id=objective.created_by_task_id,
+        promoted_from_task_id=objective.promoted_from_task_id,
+        related_task_ids=objective.related_task_ids or (),
+        recovery_task_ids=objective.recovery_task_ids or (),
+    )
+
+
+def _sync_objective_artifact_refs_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    record_id: str,
+    objective: ObjectiveRecord,
+) -> None:
+    if objective.status in _TERMINAL_OBJECTIVE_STATUSES:
+        release_artifact_references_for_targets_in_tx(
+            conn,
+            dialect,
+            ref_kind=REF_KIND_OBJECTIVE,
+            ref_ids=[record_id],
+        )
+        return
+    paths = extract_artifact_paths_from_payload(objective.model_dump(mode="json"))
+    task_ids = _objective_source_task_ids(objective)
+    owner = str(objective.owner_canonical_user_id or "").strip()
+    sync_artifact_references_for_target_in_tx(
+        conn,
+        dialect,
+        storage_paths=paths,
+        source_task_ids=task_ids,
+        ref_kind=REF_KIND_OBJECTIVE,
+        ref_id=record_id,
+        team_id=str(objective.team_id or ""),
+        owner_canonical_user_id=owner,
+        team_shared_only=(not owner),
+    )
+
+
 def delete_objective_record_in_tx(conn: Any, dialect: SqlDialect, *, objective_record_id: str) -> int:
     """Delete one superseded ``objectives`` row by primary key inside the caller's transaction.
 
@@ -1227,6 +1307,12 @@ def delete_objective_record_in_tx(conn: Any, dialect: SqlDialect, *, objective_r
     call this without ``ObjectiveRepository.objective_lifecycle_lock``.
     """
 
+    release_artifact_references_for_targets_in_tx(
+        conn,
+        dialect,
+        ref_kind=REF_KIND_OBJECTIVE,
+        ref_ids=[objective_record_id],
+    )
     cur = conn.execute(
         f"DELETE FROM objectives WHERE objective_record_id={dialect.bind}",
         (objective_record_id,),
@@ -1257,7 +1343,16 @@ def rebind_objective_owner_in_tx(
         f"WHERE objective_record_id={bind}",
         (new_record_id, owner_agent_id, objective_data_json, old_record_id),
     )
-    return int(cur.rowcount or 0)
+    updated = int(cur.rowcount or 0)
+    if updated > 0:
+        rebind_artifact_references_target_in_tx(
+            conn,
+            dialect,
+            ref_kind=REF_KIND_OBJECTIVE,
+            old_ref_id=old_record_id,
+            new_ref_id=new_record_id,
+        )
+    return updated
 
 
 def update_objective_manager_scope_in_tx(

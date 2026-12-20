@@ -24,6 +24,7 @@ export function PageEditorShell({
         : initialPage?.title || "",
       slug: isCreate ? initialPage?.slug || "" : initialPage?.page || "",
       summary: isCreate ? "" : initialPage?.summary || "",
+      topicPath: isCreate ? "" : initialPage?.topic_path || "",
       tagsText: !isCreate && Array.isArray(initialPage?.tags) ? initialPage.tags.join(", ") : "",
       body: initialPage?.body || "",
     }),
@@ -33,6 +34,7 @@ export function PageEditorShell({
   const [title, setTitle] = useState(initialSnapshot.title);
   const [slug, setSlug] = useState(initialSnapshot.slug);
   const [summary, setSummary] = useState(initialSnapshot.summary);
+  const [topicPath, setTopicPath] = useState(initialSnapshot.topicPath);
   const [tagsText, setTagsText] = useState(initialSnapshot.tagsText);
   const [body, setBody] = useState(initialSnapshot.body);
   const [editorVisualDirty, setEditorVisualDirty] = useState(false);
@@ -59,6 +61,7 @@ export function PageEditorShell({
     title !== initialSnapshot.title ||
     slug !== initialSnapshot.slug ||
     summary !== initialSnapshot.summary ||
+    topicPath !== initialSnapshot.topicPath ||
     tagsText !== initialSnapshot.tagsText ||
     body !== initialSnapshot.body ||
     editorVisualDirty;
@@ -134,6 +137,7 @@ export function PageEditorShell({
         const payload = {
           title: trimmedTitle,
           summary: summary.trim(),
+          topic_path: topicPath.trim(),
           tags,
           body: finalBody,
           confirm_review: confirmReview,
@@ -144,6 +148,7 @@ export function PageEditorShell({
         res = await apiClient.savePage(space, initialPage.page, {
           title: trimmedTitle,
           summary: summary.trim(),
+          topic_path: topicPath.trim(),
           tags,
           body: finalBody,
           base_revision: effectiveBaseRevision,
@@ -243,6 +248,7 @@ export function PageEditorShell({
       {latestPage ? (() => {
         const conflictFieldChanges = computeProposalFieldChanges(latestPage, {
           title: title.trim(),
+          topic_path: topicPath.trim(),
           summary: summary.trim(),
           tags: tagsText
             .split(",")
@@ -349,6 +355,17 @@ export function PageEditorShell({
             />
           </label>
         </div>
+        <label>
+          <span className="kb-brand-sub">Topic path (optional, e.g. {space === "personal" ? "personal/travel" : "team/engineering/deployments"})</span>
+          <input
+            type="text"
+            className="kb-input"
+            value={topicPath}
+            onChange={e => setTopicPath(e.target.value)}
+            placeholder={space === "personal" ? "personal/topic" : "team/domain/topic"}
+            data-testid="editor-topic-input"
+          />
+        </label>
       </div>
 
       {VisualEditorComponent ? (

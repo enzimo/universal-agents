@@ -33,11 +33,15 @@ from collections import Counter
 import hashlib
 import json
 import logging
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
+from custom_agents.turn_provenance import (
+    neutralize_fence_tags,
+    wrap_knowledge_catalog_block,
+    wrap_recalled_memory_block,
+)
 from storage.conversation_repository import ContextEpochConflictError
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, fact_text_sha256
 from time_presentation import format_user_date, resolve_user_timezone
@@ -59,24 +63,20 @@ ORDERED_LAYER2_SECTION_KEYS: tuple[str, ...] = (
 
 BankReadStatus = Literal["loaded", "skipped", "error"]
 MemoryBankLoader = Callable[[], tuple[Sequence[Any], Sequence[Any], Mapping[str, BankReadStatus]]]
+KBCatalogLoader = Callable[[], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
+KBRemovedPagesChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, str, str]]]
 
 _UNSET: Any = object()
 
-_CONTEXT_DELTA_TAG_FULL_RE = re.compile(r"<\s*(/?)\s*(context_delta\b[^>]*)>", re.IGNORECASE)
-_CONTEXT_DELTA_TAG_PARTIAL_RE = re.compile(r"<\s*(/?)\s*(context_delta\b)", re.IGNORECASE)
+
+class _KBCatalogReadError(Exception):
+    """Internal signal that a transient KB read failed during Layer-2 reconciliation."""
 
 
 def neutralize_context_delta_tags(text: str) -> str:
-    """Neutralize literal ``<context_delta>`` / ``</context_delta>`` tags inside content text."""
+    """Neutralize literal structural fence and delta tags inside content text."""
 
-    neutralized = _CONTEXT_DELTA_TAG_FULL_RE.sub(
-        lambda m: f"&lt;{m.group(1)}{m.group(2)}&gt;",
-        str(text or ""),
-    )
-    return _CONTEXT_DELTA_TAG_PARTIAL_RE.sub(
-        lambda m: f"&lt;{m.group(1)}{m.group(2)}",
-        neutralized,
-    )
+    return neutralize_fence_tags(text)
 
 
 @dataclass(frozen=True)
@@ -238,6 +238,7 @@ def build_layer2_snapshot_document(
     sections: Mapping[str, str],
     coremem_facts: Sequence[Mapping[str, Any]] = (),
     usermem_facts: Sequence[Mapping[str, Any]] = (),
+    kb_catalog: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Construct a deterministic, zero-non-determinism Layer-2 snapshot document."""
 
@@ -246,7 +247,7 @@ def build_layer2_snapshot_document(
         for key in ORDERED_LAYER2_SECTION_KEYS
         if str(sections.get(key) or "").strip()
     }
-    return {
+    doc: dict[str, Any] = {
         "schema_version": LAYER2_SNAPSHOT_SCHEMA_VERSION,
         "agent_type": str(agent_type or "").strip(),
         "owner_canonical_user_id": str(owner_canonical_user_id or "").strip() or None,
@@ -257,6 +258,14 @@ def build_layer2_snapshot_document(
             USERMEM_BANK: [dict(item) for item in usermem_facts],
         },
     }
+    if kb_catalog is not None:
+        doc["kb_catalog"] = {
+            "total_pages": int(kb_catalog.get("total_pages") or 0),
+            "topic_counts": [dict(item) for item in (kb_catalog.get("topic_counts") or ())],
+            "expanded_pages": [dict(item) for item in (kb_catalog.get("expanded_pages") or ())],
+            "rendered_text": str(kb_catalog.get("rendered_text") or ""),
+        }
+    return doc
 
 
 def canonical_snapshot_sha256(snapshot_doc: Mapping[str, Any]) -> str:
@@ -303,18 +312,30 @@ def render_layer2_snapshot(
             line = neutralize_context_delta_tags(str(fact.get("line") or "").strip())
             if line:
                 lines.append(line)
-        parts.append("\n".join(lines))
+        wrapped = wrap_recalled_memory_block(bank, "\n".join(lines))
+        if wrapped:
+            parts.append(wrapped)
+
+    kb_catalog = snapshot_doc.get("kb_catalog") if isinstance(snapshot_doc.get("kb_catalog"), Mapping) else None
+    if kb_catalog and "kb_catalog" not in excluded and "knowledge_recall" not in excluded:
+        rendered_kb = str(kb_catalog.get("rendered_text") or "").strip()
+        if rendered_kb:
+            if rendered_kb.lower().startswith("<knowledge_catalog"):
+                parts.append(rendered_kb)
+            else:
+                parts.append(wrap_knowledge_catalog_block(rendered_kb))
 
     return "\n\n".join(parts)
 
 
 def render_context_deltas(deltas: Sequence[Mapping[str, Any]]) -> str:
-    """Render accumulated bounded Last-Write-Wins ``<context_delta rev="k">`` entries."""
+    """Render accumulated bounded Last-Write-Wins ``<context_delta rev="k">`` and ``<kb_delta rev="k">`` entries."""
 
     blocks: list[str] = []
     for delta in sorted(deltas, key=lambda item: int(item.get("rev") or 0)):
         rev = int(delta.get("rev") or 0)
         lines: list[str] = []
+        kb_lines: list[str] = []
         for change in delta.get("changes") or ():
             if not isinstance(change, Mapping):
                 continue
@@ -335,9 +356,27 @@ def render_context_deltas(deltas: Sequence[Mapping[str, Any]]) -> str:
                 text = neutralize_context_delta_tags(raw_text)
                 if text:
                     lines.append(f"[section:{sec_name}]\n{text}")
+            elif kind == "kb_page":
+                action = str(change.get("action") or "update").strip() or "update"
+                space = str(change.get("space") or "").strip()
+                topic = str(change.get("topic_path") or "").strip()
+                topic_label = neutralize_context_delta_tags(topic or f"{space} (uncategorized)")
+                raw_line = neutralize_context_delta_tags(str(change.get("line") or "").strip()).lstrip("- ")
+                if raw_line:
+                    kb_lines.append(f"[kb:{action}] ({topic_label}) {raw_line}")
+            elif kind == "kb_topic":
+                space = str(change.get("space") or "").strip()
+                topic = str(change.get("topic_path") or "").strip()
+                count = int(change.get("count") or 0)
+                topic_label = neutralize_context_delta_tags(topic or f"{space} (uncategorized)")
+                unit = "page" if count == 1 else "pages"
+                kb_lines.append(f"[kb:topic] {topic_label}: {count} {unit}")
         if lines:
             body = "\n".join(lines)
             blocks.append(f'<context_delta rev="{rev}">\n{body}\n</context_delta>')
+        if kb_lines:
+            kb_body = "\n".join(kb_lines)
+            blocks.append(f'<kb_delta rev="{rev}">\n{kb_body}\n</kb_delta>')
     return "\n\n".join(blocks)
 
 
@@ -399,6 +438,34 @@ def consolidate_active_deltas(deltas: Sequence[Mapping[str, Any]]) -> list[dict[
                         "section": sec_name,
                         "text": neutralize_context_delta_tags(str(change.get("text") or "").strip()),
                     }
+            elif kind == "kb_page":
+                page_id = str(change.get("page_id") or "")
+                key = ("kb_page", page_id)
+                by_key[key] = {
+                    "rev": rev,
+                    "kind": "kb_page",
+                    "key": f"kb_page:{page_id}",
+                    "action": str(change.get("action") or "update"),
+                    "page_id": page_id,
+                    "reference": str(change.get("reference") or ""),
+                    "space": str(change.get("space") or ""),
+                    "topic_path": str(change.get("topic_path") or ""),
+                    "title": str(change.get("title") or ""),
+                    "summary_sha256": str(change.get("summary_sha256") or ""),
+                    "line": neutralize_context_delta_tags(str(change.get("line") or "").strip()),
+                }
+            elif kind == "kb_topic":
+                space = str(change.get("space") or "")
+                topic_path = str(change.get("topic_path") or "")
+                key = ("kb_topic", f"{space}:{topic_path}")
+                by_key[key] = {
+                    "rev": rev,
+                    "kind": "kb_topic",
+                    "key": f"kb_topic:{space}:{topic_path}",
+                    "space": space,
+                    "topic_path": topic_path,
+                    "count": int(change.get("count") or 0),
+                }
     return sorted(by_key.values(), key=lambda item: (int(item.get("rev") or 0), str(item.get("key") or "")))
 
 
@@ -414,7 +481,14 @@ def _is_ordered_subsequence(subseq: Sequence[str], seq: Sequence[str]) -> bool:
 def _effective_state(
     base_snapshot: Mapping[str, Any],
     deltas: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, str], dict[str, str], dict[str, dict[int, dict[str, Any]]]]:
+) -> tuple[
+    dict[str, str],
+    dict[str, str],
+    dict[str, dict[int, dict[str, Any]]],
+    dict[tuple[str, str], int],
+    dict[str, dict[str, Any]],
+    bool,
+]:
     """Apply active deltas in rev order on top of ``base_snapshot`` using Last-Write-Wins semantics."""
 
     sections = dict(base_snapshot.get("sections") or {})
@@ -428,6 +502,21 @@ def _effective_state(
         for entry in banks_raw.get(bank) or ():
             if isinstance(entry, Mapping):
                 banks[bank][int(entry.get("memory_id") or 0)] = dict(entry)
+
+    has_base_kb_catalog = isinstance(base_snapshot.get("kb_catalog"), Mapping)
+    kb_raw = base_snapshot.get("kb_catalog") if has_base_kb_catalog else {}
+    kb_topics: dict[tuple[str, str], int] = {}
+    for item in (kb_raw.get("topic_counts") or ()) if isinstance(kb_raw, Mapping) else ():
+        if isinstance(item, Mapping):
+            kb_topics[(str(item.get("space") or ""), str(item.get("topic_path") or ""))] = int(
+                item.get("count") or 0
+            )
+    kb_pages: dict[str, dict[str, Any]] = {}
+    for entry in (kb_raw.get("expanded_pages") or ()) if isinstance(kb_raw, Mapping) else ():
+        if isinstance(entry, Mapping):
+            pid = str(entry.get("page_id") or "")
+            if pid:
+                kb_pages[pid] = dict(entry)
 
     for delta in sorted(deltas, key=lambda item: int(item.get("rev") or 0)):
         for change in delta.get("changes") or ():
@@ -454,7 +543,15 @@ def _effective_state(
                     live_hash = str(change.get("live_sha256") or "").strip()
                     if live_hash:
                         section_live_hashes[sec_name] = live_hash
-    return sections, section_live_hashes, banks
+            elif kind == "kb_topic":
+                space = str(change.get("space") or "")
+                topic_path = str(change.get("topic_path") or "")
+                kb_topics[(space, topic_path)] = int(change.get("count") or 0)
+            elif kind == "kb_page":
+                pid = str(change.get("page_id") or "")
+                if pid:
+                    kb_pages[pid] = dict(change)
+    return sections, section_live_hashes, banks, kb_topics, kb_pages, has_base_kb_catalog
 
 
 def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Optional[str]]:
@@ -468,12 +565,27 @@ def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Opt
     )
 
 
+def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """Compare rendered KB catalog pages strictly by rendered metadata, ignoring revision/updated_at."""
+
+    return (
+        str(entry.get("reference") or ""),
+        str(entry.get("topic_path") or ""),
+        str(entry.get("title") or ""),
+        str(entry.get("summary_sha256") or ""),
+    )
+
+
 def _diff_against_effective(
     *,
     base_snapshot: Mapping[str, Any],
     deltas: Sequence[Mapping[str, Any]],
     live_snapshot: Mapping[str, Any],
     bank_status: Mapping[str, BankReadStatus],
+    kb_catalog_status: BankReadStatus = "skipped",
+    kb_catalog_disabled: bool = False,
+    check_removed_kb_pages: Optional[KBRemovedPagesChecker] = None,
+    live_owner: Optional[str] = None,
 ) -> tuple[Optional[str], list[dict[str, Any]]]:
     """Compare live Layer-2 state against effective epoch state.
 
@@ -482,7 +594,14 @@ def _diff_against_effective(
     immediate clean snapshot rebake.
     """
 
-    eff_sections, eff_section_hashes, eff_banks = _effective_state(base_snapshot, deltas)
+    (
+        eff_sections,
+        eff_section_hashes,
+        eff_banks,
+        eff_kb_topics,
+        eff_kb_pages,
+        has_base_kb_catalog,
+    ) = _effective_state(base_snapshot, deltas)
     base_sections = base_snapshot.get("sections") if isinstance(base_snapshot.get("sections"), Mapping) else {}
     live_sections = live_snapshot.get("sections") if isinstance(live_snapshot.get("sections"), Mapping) else {}
     live_banks_raw = live_snapshot.get("banks") if isinstance(live_snapshot.get("banks"), Mapping) else {}
@@ -577,6 +696,94 @@ def _diff_against_effective(
                     }
                 )
 
+    if kb_catalog_disabled and has_base_kb_catalog:
+        return "kb_catalog_disabled", []
+
+    if kb_catalog_status == "loaded":
+        live_kb = live_snapshot.get("kb_catalog") if isinstance(live_snapshot.get("kb_catalog"), Mapping) else {}
+        live_total_pages = int(live_kb.get("total_pages") or 0)
+        if not has_base_kb_catalog and live_total_pages > 0:
+            # Legacy pre-catalog snapshot upgrades cleanly by rebaking once.
+            return "kb_catalog_init", []
+
+        live_kb_topics: dict[tuple[str, str], int] = {}
+        for item in live_kb.get("topic_counts") or ():
+            if isinstance(item, Mapping):
+                live_kb_topics[(str(item.get("space") or ""), str(item.get("topic_path") or ""))] = int(
+                    item.get("count") or 0
+                )
+        for topic_key, prev_count in eff_kb_topics.items():
+            if live_kb_topics.get(topic_key, 0) < prev_count:
+                return "kb_topic_count_decreased", []
+
+        live_kb_pages: dict[str, dict[str, Any]] = {}
+        for entry in live_kb.get("expanded_pages") or ():
+            if isinstance(entry, Mapping):
+                pid = str(entry.get("page_id") or "")
+                if pid:
+                    live_kb_pages[pid] = dict(entry)
+
+        missing_page_ids = sorted(pid for pid in eff_kb_pages if pid not in live_kb_pages)
+        if missing_page_ids:
+            if not callable(check_removed_kb_pages):
+                return "kb_page_removed", []
+            try:
+                statuses = check_removed_kb_pages(missing_page_ids)
+            except Exception as exc:
+                raise _KBCatalogReadError(str(exc)) from exc
+            expected_owner = str(live_owner or "").strip()
+            for pid in missing_page_ids:
+                info = statuses.get(pid)
+                if info is None:
+                    return "kb_page_removed", []
+                status_val, space_val, owner_val = info
+                if str(status_val) != "active":
+                    return "kb_page_removed", []
+                if str(space_val) == "personal" and str(owner_val or "").strip() != expected_owner:
+                    return "kb_page_removed", []
+
+        for topic_key, live_count in sorted(live_kb_topics.items()):
+            if eff_kb_topics.get(topic_key, 0) != live_count:
+                changes.append(
+                    {
+                        "kind": "kb_topic",
+                        "space": topic_key[0],
+                        "topic_path": topic_key[1],
+                        "count": live_count,
+                    }
+                )
+
+        for pid, live_entry in sorted(live_kb_pages.items()):
+            prev_entry = eff_kb_pages.get(pid)
+            if prev_entry is None:
+                changes.append(
+                    {
+                        "kind": "kb_page",
+                        "action": "add",
+                        "page_id": pid,
+                        "reference": str(live_entry.get("reference") or ""),
+                        "space": str(live_entry.get("space") or ""),
+                        "topic_path": str(live_entry.get("topic_path") or ""),
+                        "title": str(live_entry.get("title") or ""),
+                        "summary_sha256": str(live_entry.get("summary_sha256") or ""),
+                        "line": str(live_entry.get("line") or ""),
+                    }
+                )
+            elif _kb_page_fingerprint(prev_entry) != _kb_page_fingerprint(live_entry):
+                changes.append(
+                    {
+                        "kind": "kb_page",
+                        "action": "update",
+                        "page_id": pid,
+                        "reference": str(live_entry.get("reference") or ""),
+                        "space": str(live_entry.get("space") or ""),
+                        "topic_path": str(live_entry.get("topic_path") or ""),
+                        "title": str(live_entry.get("title") or ""),
+                        "summary_sha256": str(live_entry.get("summary_sha256") or ""),
+                        "line": str(live_entry.get("line") or ""),
+                    }
+                )
+
     return None, changes
 
 
@@ -603,6 +810,11 @@ class Layer2SnapshotManager:
         request_timezone: Optional[str],
         sections: Mapping[str, str],
         load_memory_banks: MemoryBankLoader,
+        load_kb_catalog: Optional[KBCatalogLoader] = None,
+        check_removed_kb_pages: Optional[KBRemovedPagesChecker] = None,
+        kb_catalog_disabled: bool = False,
+        require_coremem: bool = True,
+        require_usermem: bool = True,
         thread: Optional[Mapping[str, Any]] = None,
         expected_owner_canonical_user_id: Any = _UNSET,
         expected_agent_type: Optional[str] = None,
@@ -614,6 +826,11 @@ class Layer2SnapshotManager:
         max_cas_retries: int = 2,
     ) -> Layer2ReconcileResult:
         """Reconcile live Layer-2 inputs against durable epoch state with strict CAS and fail-safe scoping."""
+
+        def _load_catalog() -> tuple[Optional[Mapping[str, Any]], BankReadStatus]:
+            if load_kb_catalog is None:
+                return None, "skipped"
+            return load_kb_catalog()
 
         degraded_set = set(degraded_sections or ())
         resolved_thread = self._resolve_thread(
@@ -659,10 +876,11 @@ class Layer2SnapshotManager:
             )
         ):
             stored_doc = dict(latest_epoch["base_snapshot_json"])
+            excluded = sorted(degraded_set | ({"kb_catalog"} if kb_catalog_disabled else set()))
             return Layer2ReconcileResult(
                 snapshot_doc=stored_doc,
                 snapshot_sha256=str(latest_epoch.get("base_snapshot_sha256") or canonical_snapshot_sha256(stored_doc)),
-                snapshot_text=render_layer2_snapshot(stored_doc, exclude_sections=sorted(degraded_set)),
+                snapshot_text=render_layer2_snapshot(stored_doc, exclude_sections=excluded),
                 deltas=list(latest_epoch.get("deltas") or []),
                 delta_rev=int(latest_epoch.get("delta_rev") or 0),
                 snapshot_revision=int(latest_epoch.get("snapshot_revision") or 0),
@@ -674,6 +892,7 @@ class Layer2SnapshotManager:
 
         if not can_persist_scope:
             coremem_rows, usermem_rows, _bank_status = load_memory_banks()
+            kb_catalog, _kb_status = _load_catalog()
             return self._ephemeral_result(
                 agent_type=agent_type,
                 owner_canonical_user_id=live_owner,
@@ -681,6 +900,7 @@ class Layer2SnapshotManager:
                 sections=sections,
                 coremem_rows=coremem_rows,
                 usermem_rows=usermem_rows,
+                kb_catalog=kb_catalog,
                 min_summary_chars=min_summary_chars,
                 degraded_sections=degraded_set,
                 context_epoch_id=(latest_epoch or {}).get("context_epoch_id") if isinstance(latest_epoch, Mapping) else None,
@@ -696,9 +916,13 @@ class Layer2SnapshotManager:
         # to invalidate before we read memory banks and rebake the first frozen snapshot in place.
         if not isinstance(current_epoch, Mapping):
             pre_coremem, pre_usermem, pre_status = load_memory_banks()
+            pre_kb, pre_kb_status = _load_catalog()
             banks_ok, bank_reason = self._bank_status_eligibility(
                 bank_status=pre_status,
                 owner_canonical_user_id=live_owner,
+                kb_catalog_status=pre_kb_status,
+                require_coremem=require_coremem,
+                require_usermem=require_usermem,
             )
             if not banks_ok:
                 return self._ephemeral_result(
@@ -708,6 +932,7 @@ class Layer2SnapshotManager:
                     sections=sections,
                     coremem_rows=pre_coremem,
                     usermem_rows=pre_usermem,
+                    kb_catalog=pre_kb,
                     min_summary_chars=min_summary_chars,
                     degraded_sections=degraded_set,
                     context_epoch_id=None,
@@ -733,20 +958,32 @@ class Layer2SnapshotManager:
 
         last_coremem_rows: Sequence[Any] = ()
         last_usermem_rows: Sequence[Any] = ()
+        last_kb_catalog: Optional[Mapping[str, Any]] = None
         for _attempt in range(max(1, int(max_cas_retries)) + 1):
             if not isinstance(current_epoch, Mapping):
                 current_epoch = store.get_latest_context_epoch(str(conversation_id))
                 if not isinstance(current_epoch, Mapping):
                     break
 
-            # Always load memory banks strictly AFTER reading current_epoch (including on CAS retries)
-            # so a conflict retry never writes stale rows read before a concurrent deletion.
+            # Always load memory banks and KB catalog strictly AFTER reading current_epoch
+            # (including on CAS retries) so a conflict retry never writes stale rows read
+            # before a concurrent deletion or archive.
             coremem_rows, usermem_rows, bank_status = load_memory_banks()
+            kb_catalog, kb_catalog_status = _load_catalog()
             last_coremem_rows = coremem_rows
             last_usermem_rows = usermem_rows
+            last_kb_catalog = kb_catalog
             banks_ok, bank_reason = self._bank_status_eligibility(
                 bank_status=bank_status,
                 owner_canonical_user_id=live_owner,
+                kb_catalog_status=kb_catalog_status,
+                kb_catalog_disabled=kb_catalog_disabled,
+                has_stored_kb_catalog=bool(
+                    isinstance(current_epoch.get("base_snapshot_json"), Mapping)
+                    and isinstance(current_epoch["base_snapshot_json"].get("kb_catalog"), Mapping)
+                ),
+                require_coremem=require_coremem,
+                require_usermem=require_usermem,
             )
             if not banks_ok:
                 return self._ephemeral_result(
@@ -756,6 +993,7 @@ class Layer2SnapshotManager:
                     sections=sections,
                     coremem_rows=coremem_rows,
                     usermem_rows=usermem_rows,
+                    kb_catalog=kb_catalog,
                     min_summary_chars=min_summary_chars,
                     degraded_sections=degraded_set,
                     context_epoch_id=current_epoch.get("context_epoch_id"),
@@ -779,6 +1017,7 @@ class Layer2SnapshotManager:
                     sections=sections,
                     coremem_rows=coremem_rows,
                     usermem_rows=usermem_rows,
+                    kb_catalog=kb_catalog if kb_catalog_status == "loaded" else None,
                     min_summary_chars=min_summary_chars,
                 )
                 fresh_sha = canonical_snapshot_sha256(fresh_doc)
@@ -814,6 +1053,7 @@ class Layer2SnapshotManager:
                     sections=sections,
                     coremem_rows=coremem_rows,
                     usermem_rows=usermem_rows,
+                    kb_catalog=kb_catalog,
                     min_summary_chars=min_summary_chars,
                     degraded_sections=degraded_set,
                     context_epoch_id=epoch_id,
@@ -829,14 +1069,41 @@ class Layer2SnapshotManager:
                 sections=sections,
                 coremem_rows=coremem_rows,
                 usermem_rows=usermem_rows,
+                kb_catalog=kb_catalog if kb_catalog_status == "loaded" else None,
                 min_summary_chars=min_summary_chars,
             )
-            rebake_reason, delta_changes = _diff_against_effective(
-                base_snapshot=stored_doc,
-                deltas=stored_deltas,
-                live_snapshot=live_doc,
-                bank_status=bank_status,
-            )
+            try:
+                rebake_reason, delta_changes = _diff_against_effective(
+                    base_snapshot=stored_doc,
+                    deltas=stored_deltas,
+                    live_snapshot=live_doc,
+                    bank_status=bank_status,
+                    kb_catalog_status=kb_catalog_status,
+                    kb_catalog_disabled=kb_catalog_disabled,
+                    check_removed_kb_pages=check_removed_kb_pages,
+                    live_owner=live_owner,
+                )
+            except _KBCatalogReadError as exc:
+                self.logger.warning(
+                    "Transient KB read failed during Layer-2 removed-page verification; "
+                    "using ephemeral snapshot and preserving stored epoch. "
+                    "event=layer2_kb_catalog_removal_check_failed conversation_id=%s error=%s",
+                    conversation_id,
+                    exc,
+                )
+                return self._ephemeral_result(
+                    agent_type=agent_type,
+                    owner_canonical_user_id=live_owner,
+                    display_timezone=request_timezone,
+                    sections=sections,
+                    coremem_rows=coremem_rows,
+                    usermem_rows=usermem_rows,
+                    kb_catalog=kb_catalog,
+                    min_summary_chars=min_summary_chars,
+                    degraded_sections=degraded_set,
+                    context_epoch_id=epoch_id,
+                    ephemeral_reason="kb_catalog_read_error",
+                )
 
             # No changes -> reuse frozen snapshot and deltas byte-identically.
             if rebake_reason is None and not delta_changes:
@@ -866,6 +1133,7 @@ class Layer2SnapshotManager:
                 sections=sections,
                 coremem_rows=coremem_rows,
                 usermem_rows=usermem_rows,
+                kb_catalog=kb_catalog if kb_catalog_status == "loaded" else None,
                 min_summary_chars=min_summary_chars,
             )
             fresh_sha = canonical_snapshot_sha256(fresh_doc)
@@ -909,6 +1177,7 @@ class Layer2SnapshotManager:
             sections=sections,
             coremem_rows=last_coremem_rows,
             usermem_rows=last_usermem_rows,
+            kb_catalog=last_kb_catalog,
             min_summary_chars=min_summary_chars,
             degraded_sections=degraded_set,
             context_epoch_id=(current_epoch or {}).get("context_epoch_id") if isinstance(current_epoch, Mapping) else None,
@@ -971,6 +1240,7 @@ class Layer2SnapshotManager:
         coremem_rows: Sequence[Any],
         usermem_rows: Sequence[Any],
         min_summary_chars: int,
+        kb_catalog: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         return build_layer2_snapshot_document(
             agent_type=agent_type,
@@ -989,6 +1259,7 @@ class Layer2SnapshotManager:
                 display_timezone_name=display_timezone,
                 min_summary_chars=min_summary_chars,
             ),
+            kb_catalog=kb_catalog,
         )
 
     def _ephemeral_result(
@@ -1004,6 +1275,7 @@ class Layer2SnapshotManager:
         degraded_sections: set[str],
         context_epoch_id: Optional[str],
         ephemeral_reason: Optional[str],
+        kb_catalog: Optional[Mapping[str, Any]] = None,
     ) -> Layer2ReconcileResult:
         live_doc = self._build_live_doc(
             agent_type=agent_type,
@@ -1012,6 +1284,7 @@ class Layer2SnapshotManager:
             sections=sections,
             coremem_rows=coremem_rows,
             usermem_rows=usermem_rows,
+            kb_catalog=kb_catalog,
             min_summary_chars=min_summary_chars,
         )
         return Layer2ReconcileResult(
@@ -1097,14 +1370,28 @@ class Layer2SnapshotManager:
         *,
         bank_status: Mapping[str, BankReadStatus],
         owner_canonical_user_id: Optional[str],
+        kb_catalog_status: BankReadStatus = "skipped",
+        kb_catalog_disabled: bool = False,
+        has_stored_kb_catalog: bool = False,
+        require_coremem: bool = True,
+        require_usermem: bool = True,
     ) -> tuple[bool, Optional[str]]:
         coremem_status = bank_status.get(COREMEM_BANK)
         usermem_status = bank_status.get(USERMEM_BANK)
         if coremem_status == "error" or usermem_status == "error":
             return False, "memory_read_error"
-        if coremem_status != "loaded":
+        if kb_catalog_status == "error":
+            return False, "kb_catalog_read_error"
+        if require_coremem and coremem_status != "loaded":
             return False, "memory_not_loaded"
-        if owner_canonical_user_id and usermem_status != "loaded":
+        if require_usermem and owner_canonical_user_id and usermem_status != "loaded":
+            return False, "memory_not_loaded"
+        if (
+            coremem_status != "loaded"
+            and usermem_status != "loaded"
+            and kb_catalog_status != "loaded"
+            and not (kb_catalog_disabled and has_stored_kb_catalog)
+        ):
             return False, "memory_not_loaded"
         return True, None
 
@@ -1136,6 +1423,8 @@ __all__ = [
     "DEFAULT_FRONTIER_MAX_DELTAS",
     "DEFAULT_SMALL_MODEL_MAX_DELTAS",
     "DEFAULT_SMALL_MODEL_WINDOW_THRESHOLD",
+    "KBCatalogLoader",
+    "KBRemovedPagesChecker",
     "LAYER2_SNAPSHOT_SCHEMA_VERSION",
     "Layer2FactEntry",
     "Layer2ReconcileResult",

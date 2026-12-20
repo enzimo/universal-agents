@@ -266,6 +266,9 @@ class ConversationStore:
         context_summary_text: Optional[str] = None,
         artifact_summary: Optional[list[dict[str, Any]]] = None,
         summary_generator: Optional[str] = None,
+        origin_class: Optional[str] = None,
+        external_content_tainted: Optional[bool] = None,
+        taint_sources: Optional[Sequence[str]] = None,
     ) -> Optional[dict[str, Any]]:
         return self._repository.update_turn_completion(
             task_id=task_id,
@@ -280,7 +283,34 @@ class ConversationStore:
             context_summary_text=context_summary_text,
             artifact_summary=artifact_summary,
             summary_generator=summary_generator,
+            origin_class=origin_class,
+            external_content_tainted=external_content_tainted,
+            taint_sources=taint_sources,
         )
+
+    def record_task_provenance_taint(
+        self,
+        root_task_id: str,
+        *,
+        team_id: Optional[str] = None,
+        tainted: bool,
+        taint_sources: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        return self._repository.record_task_provenance_taint(
+            root_task_id,
+            team_id=team_id,
+            tainted=tainted,
+            taint_sources=taint_sources,
+        )
+
+    def get_task_provenance_taint(self, root_task_id: str) -> Optional[dict[str, Any]]:
+        return self._repository.get_task_provenance_taint(root_task_id)
+
+    def get_tasks_provenance_taint(
+        self,
+        root_task_ids: Sequence[str],
+    ) -> dict[str, dict[str, Any]]:
+        return self._repository.get_tasks_provenance_taint(root_task_ids)
 
     def update_turn_delivery(
         self,
@@ -503,6 +533,9 @@ class ConversationStore:
             limit=limit,
         )
 
+    def get_earliest_tainted_turn_index(self, conversation_id: str) -> Optional[int]:
+        return self._repository.get_earliest_tainted_turn_index(conversation_id)
+
     def mark_turns_memory_review_queued(
         self,
         *,
@@ -569,20 +602,33 @@ class ConversationStore:
             extension=extension,
         )
 
-    def delete_artifacts_created_before(self, cutoff: str, *, limit: int) -> tuple[str, ...]:
-        """Delete the oldest artifact records created before ``cutoff``; their files' paths (``custom_agents.saved_output_retention``)."""
+    def delete_artifacts_created_before(
+        self, cutoff: str, *, limit: int, exclude_paths: set[str] | tuple[str, ...] | list[str] = ()
+    ) -> tuple[str, ...]:
+        """Delete the oldest unprotected artifact records created before ``cutoff``; their files' paths."""
 
-        return self._repository.delete_artifacts_created_before(cutoff, limit=limit)
+        return self._repository.delete_artifacts_created_before(cutoff, limit=limit, exclude_paths=exclude_paths)
 
-    def count_artifacts_created_before(self, cutoff: str) -> int:
-        """How many artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
+    def count_artifacts_created_before(
+        self, cutoff: str, *, exclude_paths: set[str] | tuple[str, ...] | list[str] = ()
+    ) -> int:
+        """How many unprotected artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
 
-        return self._repository.count_artifacts_created_before(cutoff)
+        return self._repository.count_artifacts_created_before(cutoff, exclude_paths=exclude_paths)
 
-    def list_artifact_paths_created_before(self, cutoff: str, *, after_path: str, limit: int) -> tuple[str, ...]:
-        """One bounded page of files that expired artifact records name, for the retention dry run."""
+    def list_artifact_paths_created_before(
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: set[str] | tuple[str, ...] | list[str] = ()
+    ) -> tuple[str, ...]:
+        """One bounded page of files that expired unprotected artifact records name, for the retention dry run."""
 
-        return self._repository.list_artifact_paths_created_before(cutoff, after_path=after_path, limit=limit)
+        return self._repository.list_artifact_paths_created_before(
+            cutoff, after_path=after_path, limit=limit, exclude_paths=exclude_paths
+        )
+
+    def list_context_epoch_cited_paths(self, *, batch_size: int = 500) -> set[str]:
+        """Collect all normalized paths cited by active context epochs in one paged read."""
+
+        return self._repository.list_context_epoch_cited_paths(batch_size=batch_size)
 
     def stored_text_bytes_by_owner(self) -> dict[str, int]:
         """Bytes of each person's conversation text here (``custom_agents.storage_usage_runtime``)."""
