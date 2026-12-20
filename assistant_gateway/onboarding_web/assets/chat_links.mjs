@@ -12,6 +12,7 @@ import { parseAccessRequestLink } from "./access_inbox.mjs";
 import { parseAccessMapLink } from "./access_map.mjs";
 
 export const VIEW_PARAM = "view";
+export const SESSION_PARAM = "session";
 export const PATH_PARAM = "path";
 export const DOWNLOAD_PARAM = "download";
 export const INBOX_VIEW = "inbox";
@@ -68,6 +69,34 @@ export function stripWorkspaceDownloadParam(location) {
     return "";
   }
   params.delete(DOWNLOAD_PARAM);
+  const query = params.toString();
+  const pathname = String((location && location.pathname) || "");
+  const hash = String((location && location.hash) || "");
+  return pathname + (query ? "?" + query : "") + hash;
+}
+
+/**
+ * Reads a Web Chat session deep-link (`/webchat?session=<session_key>`).
+ * Returns the requested session key when on the main chat view (no `view` param),
+ * or `""` otherwise.
+ */
+export function readChatSessionLink(location) {
+  const params = new URLSearchParams((location && location.search) || "");
+  if (params.get(VIEW_PARAM)) {
+    return "";
+  }
+  return String(params.get(SESSION_PARAM) || "").trim();
+}
+
+/**
+ * Returns the location URL with `session` removed, or `""` when not present.
+ */
+export function stripChatSessionParam(location) {
+  const params = new URLSearchParams((location && location.search) || "");
+  if (!params.has(SESSION_PARAM)) {
+    return "";
+  }
+  params.delete(SESSION_PARAM);
   const query = params.toString();
   const pathname = String((location && location.pathname) || "");
   const hash = String((location && location.hash) || "");

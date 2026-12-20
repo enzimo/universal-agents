@@ -90,6 +90,7 @@ def gateway_session_view(session: SessionRecord) -> GatewaySession:
         updated_at=session.updated_at,
         parallel_thread=session.parallel_thread,
         saved_knowledge_page=session.saved_knowledge_page,
+        status=session.status,
     )
 
 

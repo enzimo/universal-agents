@@ -516,14 +516,34 @@ def _transcript_message_from_row(row: Any) -> GatewayTranscriptMessage:
     )
 
 
-_TRANSCRIPT_MESSAGE_COLUMNS = """
-    schema_version, message_id, session_key, conversation_id,
-    owner_canonical_user_id, channel_name, chat_id, session_sequence,
-    event_sequence, role, content, message_type, message_level,
-    correlation_id, source_kind, source_id, idempotency_key,
-    attachment_references_json, delivery_status, reply_to_message_id,
-    created_at_utc, knowledge_view_summary_json
-"""
+_TRANSCRIPT_MESSAGE_COLUMN_NAMES = (
+    "schema_version",
+    "message_id",
+    "session_key",
+    "conversation_id",
+    "owner_canonical_user_id",
+    "channel_name",
+    "chat_id",
+    "session_sequence",
+    "event_sequence",
+    "role",
+    "content",
+    "message_type",
+    "message_level",
+    "correlation_id",
+    "source_kind",
+    "source_id",
+    "idempotency_key",
+    "attachment_references_json",
+    "delivery_status",
+    "reply_to_message_id",
+    "created_at_utc",
+    "knowledge_view_summary_json",
+)
+_TRANSCRIPT_MESSAGE_COLUMNS = ", ".join(_TRANSCRIPT_MESSAGE_COLUMN_NAMES)
+_QUALIFIED_TRANSCRIPT_MESSAGE_COLUMNS = ", ".join(
+    f"m.{col}" for col in _TRANSCRIPT_MESSAGE_COLUMN_NAMES
+)
 
 # Every gateway_tool_setups column; each is a ToolSetupRecord field of the same name.
 _TOOL_SETUP_COLUMN_NAMES = (
@@ -643,6 +663,10 @@ class GatewayStateRepository(
     ) -> list[tuple[str, str]]: ...
 
     def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None: ...
+
+    def get_session_first_ordinary_user_message(
+        self, session_key: str
+    ) -> tuple[str | None, str | None]: ...
 
     def find_announced_access_review_sessions(
         self,
@@ -5484,26 +5508,73 @@ class _RelationalGatewayStateRepository:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def get_session_first_ordinary_user_message(
+        self,
+        session_key: str,
+    ) -> tuple[str | None, str | None]:
+        """Return ``(content, attachment_references_json)`` of a session's first ordinary user message."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT t.content, t.attachment_references_json
+                FROM gateway_transcript_messages t
+                WHERE t.session_key = {bind}
+                  AND t.role = 'user'
+                  AND {_ordinary_message_sql("t", bind)}
+                ORDER BY t.session_sequence ASC
+                LIMIT 1
+                """,
+                (session_key, *_ORDINARY_MESSAGE_PARAMS),
+            ).fetchone()
+        if row is None:
+            return None, None
+        return (
+            str(row["content"]) if row["content"] is not None else None,
+            str(row["attachment_references_json"])
+            if row["attachment_references_json"] is not None
+            else None,
+        )
+
     def list_transcript_events(
         self,
         *,
         owner_canonical_user_id: str,
         after_event_sequence: int,
         limit: int,
+        channel_name: str = "website",
+        chat_id: str = "web-chat",
     ) -> list[GatewayTranscriptMessage]:
+        """Return live Web Chat transcript events for active sessions only.
+
+        Joins ``gateway_sessions`` with the same visibility filter as
+        ``list_web_chat_threads`` (``status = 'active'``, Web Chat channel/chat)
+        so messages belonging to archived or non-Web-Chat sessions never leak
+        into the live stream and cause temporary placeholder rows in the sidebar.
+        """
+
         bounded_limit = max(1, min(int(limit), 500))
+        bind = self._dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT {_TRANSCRIPT_MESSAGE_COLUMNS}
-                FROM gateway_transcript_messages
-                WHERE owner_canonical_user_id = {self._dialect.bind} AND event_sequence > {self._dialect.bind}
-                ORDER BY event_sequence ASC
-                LIMIT {self._dialect.bind}
+                SELECT {_QUALIFIED_TRANSCRIPT_MESSAGE_COLUMNS}
+                FROM gateway_transcript_messages m
+                JOIN gateway_sessions s ON s.session_key = m.session_key
+                WHERE m.owner_canonical_user_id = {bind}
+                  AND m.event_sequence > {bind}
+                  AND s.status = 'active'
+                  AND s.channel_name = {bind}
+                  AND s.chat_id = {bind}
+                ORDER BY m.event_sequence ASC
+                LIMIT {bind}
                 """,
                 (
                     owner_canonical_user_id,
                     max(0, int(after_event_sequence)),
+                    channel_name,
+                    chat_id,
                     bounded_limit,
                 ),
             ).fetchall()

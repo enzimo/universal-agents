@@ -1539,7 +1539,8 @@ to `target="auto"`, which follows
 `delivery.notification_routing.mode`. In `source_thread_or_default` mode, active
 interactive chat tasks deliver to the same chat/thread and non-chat tasks route
 through the gateway's preferred user communication profile. In
-`default_target` mode, auto notifications always use `delivery.default_target`.
+`default_target` mode, auto notifications and scheduled task replies route to
+`delivery.default_target` (or the person's default chat).
 Use `target="default"` when you intentionally want the configured proactive
 delivery target, and use `target="current_thread"` only when the active chat
 thread is explicitly the right destination. Memory-class notifications from
