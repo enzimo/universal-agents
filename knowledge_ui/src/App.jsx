@@ -34,6 +34,7 @@ import {
   computeActiveSection,
   extractArticleSelection,
   resolveCitationTarget,
+  resolveVisibleContainerRect,
   syncSelectionHighlight,
 } from "./workspace/viewContext.mjs";
 import { Sidebar } from "./components/Sidebar.jsx";
@@ -320,10 +321,12 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     }
     const sectionElements = Array.from(bodyEl.querySelectorAll("section[data-kb-section]"));
     const canvasEl = canvasRef.current;
-    const containerRect =
+    const rawContainerRect =
       canvasEl && typeof canvasEl.getBoundingClientRect === "function"
         ? canvasEl.getBoundingClientRect()
-        : { top: 0, bottom: typeof window !== "undefined" ? window.innerHeight : 800 };
+        : null;
+    const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+    const containerRect = resolveVisibleContainerRect(rawContainerRect, viewportHeight);
 
     const nextSection = computeActiveSection({
       sections: renderedMeta.sections,

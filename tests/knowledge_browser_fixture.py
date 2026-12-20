@@ -147,6 +147,10 @@ def release_tag(major: int, minor: int, patch: int) -> str:
 
 - [[on-call-handbook|On-call handbook]]
 
+## Comprehensive cross-team incident coordination and post-release verification guidelines
+
+Keep incident summaries concise and link relevant runbooks when handing off between shifts.
+
 [^1]: Footnotes stay local and export cleanly to Markdown vaults and offline HTML.
 """
 
@@ -1089,6 +1093,37 @@ def _build_ask_reply_text(
     created_proposal: dict[str, Any] | None,
 ) -> str:
     """Build a realistic TeamLead Ask reply using the shared wire fixture's page-qualified citation format."""
+    if "[simulate-long-links]" in message:
+        return (
+            "Reference URL: https://example.internal/knowledge/very/deep/path/segment/"
+            "alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-"
+            "pi-rho-sigma-tau-upsilon-phi-chi-psi-omega?query=extremelylongunbrokenquerystring1234567890\n\n"
+            "Source links:\n"
+            "- [https://example.internal/docs/operations/reliability-targets-and-incident-escalation-guide/revision-2026-12-19/full-checklist](https://example.internal/docs/operations/reliability-targets-and-incident-escalation-guide/revision-2026-12-19/full-checklist)\n"
+            "- [https://example.internal/docs/architecture/protocol-one-dot-four-knowledge-view-envelope-specification/section-overflow](https://example.internal/docs/architecture/protocol-one-dot-four-knowledge-view-envelope-specification/section-overflow)\n"
+            "- [https://example.internal/docs/runbooks/post-release-verification-and-rollback-verification-matrix/appendix](https://example.internal/docs/runbooks/post-release-verification-and-rollback-verification-matrix/appendix)\n\n"
+            "```bash\n"
+            "python3 scripts/verify_release_bundle.py --workspace /srv/universal-agents/production/knowledge --check-manifest --check-contrast --verbose-output --timeout-seconds 300\n"
+            "```\n\n"
+            "| Setting key | Default behavior | Scope | Documentation link |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `agent.allowed_topologies_setting_name` | Hub and spoke default | Team services | [Topology guide](https://example.internal/docs/topologies/reference) |\n"
+            "| `transport.credentials_rotation_grace_window_seconds` | Overlap rotation window | Transport | [Transport reference](https://example.internal/docs/transport/credentials) |\n"
+            "| `knowledge.ask_window_scroll_overflow_policy` | Per-box code and table scroll | Workspace UI | [Workspace design](https://example.internal/docs/workspace/ask-window) |\n\n"
+            "```ua-comparison\n"
+            "caption: Ask window overflow matrix\n"
+            "columns:\n"
+            "  - Standard mode\n"
+            "  - Dark mode\n"
+            "  - High contrast mode\n"
+            "rows:\n"
+            "  - label: Scrollbar styling\n"
+            "    values:\n"
+            "      - Thin border token\n"
+            "      - Dark color-scheme\n"
+            "      - High-contrast border\n"
+            "```\n"
+        )
     if view is None:
         return f'Received your question: "{message}". Share your view if you want me to cite a specific section.'
     space, slug = view.page.split("/", 1)

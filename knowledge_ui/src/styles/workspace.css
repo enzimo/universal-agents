@@ -3097,6 +3097,11 @@ a {
   overflow-wrap: normal;
 }
 
+.kb-ask-msg-html th code,
+.kb-ask-msg-html td code {
+  overflow-wrap: normal;
+}
+
 .kb-ask-msg-html [data-vl-component],
 .kb-ask-msg-html [data-vl-component-error="true"] {
   max-width: 100%;

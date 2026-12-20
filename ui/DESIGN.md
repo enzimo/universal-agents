@@ -205,6 +205,23 @@ pages, `/knowledge`, and generated sites:
   crimson (`#b91c1c` / `#b94850`) destructive actions; green reserved for final
   launch or resume actions. Ember (`#f0a35a`) marks active states, slider
   thumbs, and dark-mode hover/focus edges.
+- **Disabled buttons:** for new and changed controls, disabled buttons stay
+  outlined with readable muted text at full opacity (meeting WCAG AA contrast
+  against their surface, and AAA in high-contrast mode) rather than fading a
+  solid accent fill with lowered opacity; older opacity-faded `:disabled` rules
+  in existing stylesheets are being moved over incrementally.
+- **Scrollbars and native controls:** root styles set `color-scheme` (`light`
+  or `dark`, resolving system mode from `prefers-color-scheme`) so browser
+  scrollbars and native form controls match the active theme. Interior
+  scrollable panels use thin, theme-colored scrollbars (`scrollbar-width: thin`
+  and `scrollbar-color` from theme tokens, plus `::-webkit-scrollbar` rules for
+  engines without `scrollbar-color`).
+- **Message composer send shortcut:** `Cmd+Enter` on Mac and `Ctrl+Enter`
+  elsewhere send in every message composer, while plain `Enter` and
+  `Shift+Enter` add a new line; ignore `Enter` during IME composition
+  (`isComposing`) and key repeats (`repeat`). Show the platform shortcut
+  (`⌘↵` or `Ctrl+↵`) on the Send control and include it in accessible labels and
+  screen-reader hints.
 - **Busy states:** server-confirmed mutations enter a visible busy state on the
   first click (`aria-busy="true"`, disabled button and mutually exclusive
   siblings, compact progress ring beside a specific label like **Saving…** or
@@ -443,7 +460,9 @@ to the classic view.
 - **Reading preferences (`knowledge_ui/src/workspace/preferences.mjs`):**
   stored per browser in `localStorage` under `ua.knowledge.workspace.prefs.v2`
   and edited in the top-bar **Reading preferences** popover:
-  - **Appearance:** Light (default), Dark, or System (`prefers-color-scheme`).
+  - **Appearance:** Light (default), Dark, or System (`prefers-color-scheme`),
+    setting root `color-scheme` (`light` or `dark`) so browser scrollbars and
+    native form controls match the active theme.
   - **Reading width:** Page's choice, Comfortable (~66ch), **Wide** (~112ch,
     layout up to ~1760px; **default**), or Full (100%).
   - **Text size:** S, M (default), or L.
@@ -492,13 +511,27 @@ to the classic view.
     with an optional Protocol 1.4 `knowledge_view` payload and streaming
     replies + live progress over Web Chat's existing SSE and live-progress
     routes.
-  - Shows a **The agent sees** strip (page + revision chip, pinnable section
-    chip that tracks scroll or selection, visible block chips, and removable
+  - Shows a **The agent sees** strip (page + revision chip, lockable section
+    chip labeled **Section: \<title\> · Follows scrolling** when following or
+    **Section: \<title\> · Locked** with a lock icon when locked, with one-line
+    tooltips explaining what clicking does and ellipsis truncation so long
+    headings never widen the window, visible block chips, and a removable
     selection chip kept highlighted via the CSS Custom Highlight API), a
     **Share my view** switch, a **What's sent** JSON preview, quick actions
-    (**Explain this**, **Summarize**, **Find sources**, **Suggest an edit**,
-    **Make a checklist**), and a persisted **Sent with** stamp on each sent
-    message that survives page reload.
+    (**Explain this**, **Summarize**, **Find sources**, **Suggest an edit**),
+    and a persisted **Sent with** stamp on each sent message that survives page
+    reload.
+  - Composer sends on `Cmd+Enter` (Mac) or `Ctrl+Enter` (elsewhere) while plain
+    `Enter` and `Shift+Enter` add a new line (auto-growing the input up to its
+    cap and ignoring IME composition and key repeats). The **Send** button
+    shows the platform shortcut (`⌘↵` / `Ctrl+↵`) with matching `title`,
+    `aria-label`, `aria-keyshortcuts`, and a screen-reader composer hint, using
+    a solid high-contrast accent fill when enabled and an outlined, full-opacity
+    readable state when disabled. Ask scroll areas use thin theme-colored
+    scrollbars; long URLs and links wrap without horizontal scrolling on the
+    log while code blocks, tables (including inline-code cells), and
+    visual-language components scroll inside their own boxes, separated from
+    the quick-action row by spacing and a thin top divider.
   - Header adds **History** and **New conversation** buttons (disabled while
     Ask is sending, waiting for an answer, or starting a new conversation).
     **New conversation** saves the current Ask conversation into the person's

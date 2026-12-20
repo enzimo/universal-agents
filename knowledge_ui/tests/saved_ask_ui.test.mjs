@@ -903,14 +903,14 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
         "Suggest an edit",
       ]);
 
-      // A4 + C06: Send button badge, tooltip, ARIA, placeholder, and sr-only hint.
+      // A4 + C06 + C09: Send button badge, tooltip, ARIA, concise single-line placeholder, and sr-only hint.
       assert.equal(sendBtn.disabled, true);
       assert.equal(sendBtn.textContent, "SendCtrl+↵");
       assert.equal(sendBtn.querySelector("kbd.kb-ask-send-shortcut").textContent, "Ctrl+↵");
       assert.equal(sendBtn.getAttribute("title"), "Send (Ctrl+Enter)");
       assert.equal(sendBtn.getAttribute("aria-label"), "Send question (Ctrl+Enter)");
       assert.equal(sendBtn.getAttribute("aria-keyshortcuts"), "Control+Enter");
-      assert.match(textarea.getAttribute("placeholder"), /\(Ctrl\+↵ to send\)$/);
+      assert.equal(textarea.getAttribute("placeholder"), "Ask about what you're reading…");
       assert.equal(textarea.getAttribute("aria-describedby"), "kb-ask-composer-hint");
       assert.ok(hint.classList.contains("kb-sr-only"));
       assert.equal(hint.textContent, "Ctrl+Enter to send. Enter adds a new line.");
@@ -1010,7 +1010,7 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       assert.equal(sendBtn.getAttribute("title"), "Send (Cmd+Enter)");
       assert.equal(sendBtn.getAttribute("aria-label"), "Send question (Cmd+Enter)");
       assert.equal(sendBtn.getAttribute("aria-keyshortcuts"), "Meta+Enter");
-      assert.match(textarea.getAttribute("placeholder"), /\(⌘↵ to send\)$/);
+      assert.equal(textarea.getAttribute("placeholder"), "Ask about what you're reading…");
       assert.equal(hint.textContent, "Cmd+Enter to send. Enter adds a new line.");
 
       await act(async () => {

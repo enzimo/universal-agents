@@ -390,6 +390,22 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
   );
   assert.equal(cellDecls["overflow-wrap"], "normal");
 
+  const inlineCodeIndex = blocks.findIndex(
+    b => b.selector === ".kb-ask-msg-html a, .kb-ask-msg-html :not(pre) > code",
+  );
+  const tableCodeIndex = blocks.findIndex(
+    b => b.selector === ".kb-ask-msg-html th code, .kb-ask-msg-html td code",
+  );
+  assert.ok(inlineCodeIndex >= 0, "Expected Ask inline-code overflow-wrap rule");
+  assert.ok(
+    tableCodeIndex > inlineCodeIndex,
+    "C08: .kb-ask-msg-html th code, .kb-ask-msg-html td code must appear after .kb-ask-msg-html :not(pre) > code",
+  );
+  assert.equal(
+    extractDeclarations(blocks[tableCodeIndex].body)["overflow-wrap"],
+    "normal",
+  );
+
   const vlCompDecls = extractDeclarations(
     findBlock(
       blocks,

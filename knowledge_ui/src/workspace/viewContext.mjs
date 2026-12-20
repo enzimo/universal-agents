@@ -17,6 +17,40 @@ import {
 export const ASK_HIGHLIGHT_NAME = "askctx";
 const ACTIVE_SECTION_OFFSET_PX = 140;
 const MIN_QUOTE_FALLBACK_CHARS = 12;
+const DEFAULT_VIEWPORT_HEIGHT_PX = 800;
+
+/**
+ * Intersects a container element's viewport-relative bounding rect with the
+ * visible browser viewport `[0, viewportHeight]`.
+ *
+ * `.kb-canvas` grows with the document rather than scrolling internally, so
+ * its raw `getBoundingClientRect()` moves upward with `window.scrollY` right
+ * alongside its child `<section>` elements. Clamping to `[0, viewportHeight]`
+ * keeps section and visible-block measurements anchored to what is actually
+ * on screen while preserving any inner scroll container that fits inside the
+ * viewport.
+ */
+export function resolveVisibleContainerRect(
+  containerRect,
+  viewportHeight = DEFAULT_VIEWPORT_HEIGHT_PX,
+) {
+  const numericVh = Number(viewportHeight);
+  const vh =
+    Number.isFinite(numericVh) && numericVh > 0
+      ? numericVh
+      : DEFAULT_VIEWPORT_HEIGHT_PX;
+  if (!containerRect || typeof containerRect !== "object") {
+    return { top: 0, bottom: vh };
+  }
+  const rawTop = Number(containerRect.top);
+  const rawBottom = Number(containerRect.bottom);
+  if (!Number.isFinite(rawTop) || !Number.isFinite(rawBottom)) {
+    return { top: 0, bottom: vh };
+  }
+  const top = Math.min(vh, Math.max(0, rawTop));
+  const bottom = Math.max(top, Math.min(vh, rawBottom));
+  return { top, bottom };
+}
 
 /**
  * Resolves the active section slug using the approved demo precedence:
@@ -86,6 +120,9 @@ export function collectVisibleBlocksInSection({
   );
   const topBound = Number(containerRect.top ?? 0);
   const bottomBound = Number(containerRect.bottom ?? 0);
+  if (bottomBound <= topBound) {
+    return [];
+  }
   const nodes = sectionElement.querySelectorAll("[data-kb-block-id]");
   const results = [];
   const seen = new Set();

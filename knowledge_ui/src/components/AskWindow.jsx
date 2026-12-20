@@ -1693,8 +1693,8 @@ export function AskWindow({
           className="kb-ask-input"
           placeholder={
             expectingReply
-              ? `Send follow-up guidance while Team lead works… (${sendShortcut.badgeLabel} to send)`
-              : `Ask about what you're reading… (${sendShortcut.badgeLabel} to send)`
+              ? "Send follow-up guidance…"
+              : "Ask about what you're reading…"
           }
           aria-label="Ask a question"
           aria-describedby="kb-ask-composer-hint"
