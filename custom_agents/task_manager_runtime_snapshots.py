@@ -923,12 +923,31 @@ class RuntimeSnapshotCoordinator:
                 if self.operations.is_execution_cancelled(item.task_id)
                 and not _keep_terminal_despite_cancellation_tombstone(item, source)
             }
+            taken_elsewhere = self._taken_by_other_agents(
+                sources, {row.owner_agent_id for row in rows}
+            )
             restored = restore_snapshot_state(
                 sources, cancelled=cancelled, plans_enabled=self.operations.plans_enabled(),
                 objectives_enabled=self.operations.objectives_enabled(), logger=self._logger,
-                taken_elsewhere=self._taken_by_other_agents(sources, {row.owner_agent_id for row in rows}),
+                taken_elsewhere=taken_elsewhere,
                 left_out_delegations=left_out,
             )
+            dropped_terminal_task_statuses: dict[str, str] = {
+                tid: ProgressState.CANCELLED.value for tid in cancelled
+            }
+            for tid, reason in taken_elsewhere.items():
+                if tid in dropped_terminal_task_statuses:
+                    continue
+                if reason not in {ALREADY_FINISHED, FINISHED_BY_ANOTHER_AGENT}:
+                    continue
+                archived = self.operations.get_task_from_db(tid, include_all_agents=True)
+                archived_status = str((archived or {}).get("status") or "").strip().lower()
+                if archived_status in {"cancelled", "canceled", "abandoned"}:
+                    dropped_terminal_task_statuses[tid] = ProgressState.CANCELLED.value
+                elif archived_status in {"failed", "error"}:
+                    dropped_terminal_task_statuses[tid] = ProgressState.FAILED.value
+                else:
+                    dropped_terminal_task_statuses[tid] = ProgressState.COMPLETED.value
             self.state.restore(restored)
             self.runtime_state_store.commit_task_runtime_recovery(
                 sources=rows,
@@ -968,6 +987,7 @@ class RuntimeSnapshotCoordinator:
                 "taken_over_from_owner": taken_over_from_owner,
                 # Their workers are told to stop after recovery (orphaned_subtasks).
                 "left_out_delegations": left_out,
+                "dropped_terminal_task_statuses": dropped_terminal_task_statuses,
             }
         except Exception:
             if not committed:

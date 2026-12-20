@@ -490,6 +490,7 @@ class ConversationRepository(Protocol):
         rebake_reason: Any = _UNSET,
         in_place_snapshot_only: bool = False,
         thread_compaction_update: Optional[dict[str, Any]] = None,
+        expected_compacted_task_ids: Optional[Sequence[str]] = None,
     ) -> dict[str, Any]: ...
 
     def append_context_epoch_delta(
@@ -565,6 +566,18 @@ class ConversationRepository(Protocol):
         *,
         older_than_iso: Optional[str] = None,
         live_task_ids: Optional[Collection[str]] = None,
+    ) -> int: ...
+
+    def reconcile_terminal_turns_for_tasks(
+        self,
+        task_statuses: Mapping[str, str],
+    ) -> int: ...
+
+    def reconcile_terminal_turns(
+        self,
+        conversation_id: str,
+        *,
+        after_turn_index: int = 0,
     ) -> int: ...
 
     def tag_thread(
@@ -2937,6 +2950,7 @@ class _RelationalConversationRepository:
         rebake_reason: Any = _UNSET,
         in_place_snapshot_only: bool = False,
         thread_compaction_update: Optional[dict[str, Any]] = None,
+        expected_compacted_task_ids: Optional[Sequence[str]] = None,
     ) -> dict[str, Any]:
         """Atomically commit a successor context epoch or in-place snapshot rebake with CAS checks."""
 
@@ -2976,6 +2990,32 @@ class _RelationalConversationRepository:
         )
         with self._write() as conn:
             self._lock_conversation_thread_in_tx(conn, conversation_id)
+            thread_exists = conn.execute(
+                f"SELECT 1 FROM conversation_threads WHERE conversation_id = {bind} LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+            if thread_exists is None:
+                raise ContextEpochConflictError(
+                    f"Conversation thread {conversation_id} no longer exists (pruned before epoch commit)."
+                )
+            if expected_compacted_task_ids:
+                required_task_ids = sorted(
+                    {str(tid).strip() for tid in expected_compacted_task_ids if str(tid).strip()}
+                )
+                if required_task_ids:
+                    marks = ", ".join(bind for _ in required_task_ids)
+                    found_rows = conn.execute(
+                        f"SELECT task_id FROM conversation_task_links "
+                        f"WHERE conversation_id = {bind} AND task_id IN ({marks})",
+                        (conversation_id, *required_task_ids),
+                    ).fetchall()
+                    found_ids = {str(r["task_id"]) for r in found_rows}
+                    missing_ids = [tid for tid in required_task_ids if tid not in found_ids]
+                    if missing_ids:
+                        raise ContextEpochConflictError(
+                            f"Compacted turns for {conversation_id} were pruned before epoch commit: "
+                            f"{missing_ids[:5]}"
+                        )
             current = self._latest_active_epoch_in_tx(conn, conversation_id)
             current_id = current.get("context_epoch_id") if current else None
 
@@ -3721,6 +3761,116 @@ class _RelationalConversationRepository:
                     deleted += int(getattr(cur, "rowcount", 0) or 0)
         return deleted
 
+    def reconcile_terminal_turns_for_tasks(
+        self,
+        task_statuses: Mapping[str, str],
+    ) -> int:
+        """Mark unfinished conversation turns terminal when recovery already closed/dropped their task."""
+        cleaned: dict[str, str] = {}
+        for raw_task_id, raw_status in (task_statuses or {}).items():
+            tid = str(raw_task_id or "").strip()
+            if not tid:
+                continue
+            cleaned[tid] = _normalize_terminal_turn_status(raw_status)
+        if not cleaned:
+            return 0
+        now_ts = utc_now_iso()
+        bind = self._dialect.bind
+        updated = 0
+        with self._write() as conn:
+            for tid, status in cleaned.items():
+                cur = conn.execute(
+                    f"""
+                    UPDATE conversation_task_links
+                    SET task_status = {bind}, updated_at = {bind}
+                    WHERE task_id = {bind}
+                      AND COALESCE(task_status, '') NOT IN ('completed', 'failed', 'cancelled')
+                    """,
+                    (status, now_ts, tid),
+                )
+                updated += int(getattr(cur, "rowcount", 0) or 0)
+        return updated
+
+    def reconcile_terminal_turns(
+        self,
+        conversation_id: str,
+        *,
+        after_turn_index: int = 0,
+    ) -> int:
+        """Reconcile stale unfinished turns whose task is already terminal/archived or cancelled."""
+        bind = self._dialect.bind
+        now_ts = utc_now_iso()
+        with self._write() as conn:
+            unfinished = conn.execute(
+                f"""
+                SELECT task_id
+                FROM conversation_task_links
+                WHERE conversation_id = {bind}
+                  AND turn_index > {bind}
+                  AND COALESCE(task_status, '') NOT IN ('completed', 'failed', 'cancelled')
+                ORDER BY turn_index ASC
+                """,
+                (conversation_id, int(after_turn_index or 0)),
+            ).fetchall()
+            task_ids = [str(row[0]).strip() for row in unfinished if row and row[0]]
+            if not task_ids:
+                return 0
+            resolved: dict[str, str] = {}
+            has_completed = table_exists(conn, self._dialect, "completed_tasks")
+            has_cancellations = table_exists(conn, self._dialect, "runtime_task_cancellations")
+            has_custody = table_exists(conn, self._dialect, "team_services_task_custody")
+            for tid in task_ids:
+                if has_completed:
+                    row = conn.execute(
+                        f"""
+                        SELECT status
+                        FROM completed_tasks
+                        WHERE task_id = {bind}
+                        ORDER BY timestamp DESC
+                        LIMIT 1
+                        """,
+                        (tid,),
+                    ).fetchone()
+                    if row is not None:
+                        resolved[tid] = _normalize_terminal_turn_status(row[0])
+                        continue
+                if has_cancellations:
+                    row = conn.execute(
+                        f"SELECT 1 FROM runtime_task_cancellations WHERE task_id = {bind} LIMIT 1",
+                        (tid,),
+                    ).fetchone()
+                    if row is not None:
+                        resolved[tid] = "cancelled"
+                        continue
+                if has_custody:
+                    row = conn.execute(
+                        f"""
+                        SELECT state
+                        FROM team_services_task_custody
+                        WHERE task_id = {bind}
+                          AND state IN ('completed', 'failed', 'cancelled', 'abandoned')
+                        LIMIT 1
+                        """,
+                        (tid,),
+                    ).fetchone()
+                    if row is not None:
+                        resolved[tid] = _normalize_terminal_turn_status(row[0])
+                        continue
+            updated = 0
+            for tid, status in resolved.items():
+                cur = conn.execute(
+                    f"""
+                    UPDATE conversation_task_links
+                    SET task_status = {bind}, updated_at = {bind}
+                    WHERE conversation_id = {bind}
+                      AND task_id = {bind}
+                      AND COALESCE(task_status, '') NOT IN ('completed', 'failed', 'cancelled')
+                    """,
+                    (status, now_ts, conversation_id, tid),
+                )
+                updated += int(getattr(cur, "rowcount", 0) or 0)
+        return updated
+
     def _row_to_working_brief(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "lineage_key": row["lineage_key"],
@@ -3776,6 +3926,15 @@ class PostgresConversationRepository(PostgresRepositoryMixin, _RelationalConvers
     ) -> None:
         self._artifacts_dir = Path(artifacts_dir)
         super().__init__(dsn, logger=logger)
+
+
+def _normalize_terminal_turn_status(raw_status: Any) -> str:
+    text = str(raw_status or "").strip().lower()
+    if text in {"cancelled", "canceled", "abandoned", "stopped"}:
+        return "cancelled"
+    if text in {"failed", "error"}:
+        return "failed"
+    return "completed"
 
 
 def create_conversation_repository(
@@ -3838,6 +3997,14 @@ def prune_conversation_turns_for_cleanup_in_tx(
         n = int(getattr(cursor, "rowcount", 0) or 0)
         if n > 0:
             counts[table] = counts.get(table, 0) + n
+
+    # Lock conversation_threads first on PostgreSQL so cleanup follows the same
+    # conversation_threads -> conversation_context_epochs lock order as epoch commits.
+    if dialect == POSTGRES and "conversation_threads" in existing_tables:
+        conn.execute(
+            f"SELECT conversation_id FROM conversation_threads WHERE conversation_id = {p} FOR UPDATE",
+            conversation,
+        ).fetchone()
 
     if (
         "conversation_task_links" in existing_tables
@@ -4058,8 +4225,16 @@ def clear_stored_layer2_snapshots_in_tx(
         where_clauses.append(f"conversation_id = {bind}")
         params.append(conversation_id)
     if owner_canonical_user_id:
-        where_clauses.append(f"owner_canonical_user_id = {bind}")
-        params.append(owner_canonical_user_id)
+        if table_exists(conn, dialect, "conversation_threads"):
+            where_clauses.append(
+                f"(owner_canonical_user_id = {bind} OR conversation_id IN ("
+                f"SELECT conversation_id FROM conversation_threads WHERE owner_canonical_user_id = {bind}))"
+            )
+            params.append(owner_canonical_user_id)
+            params.append(owner_canonical_user_id)
+        else:
+            where_clauses.append(f"owner_canonical_user_id = {bind}")
+            params.append(owner_canonical_user_id)
     if team_id:
         if not table_exists(conn, dialect, "conversation_threads"):
             return 0

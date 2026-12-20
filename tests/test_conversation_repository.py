@@ -1862,7 +1862,10 @@ def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_w
 
         def execute(self, query, params=None) -> None:
             executed.append((str(query), params))
-            if "COALESCE(MAX(epoch_index)" in query:
+            if (
+                "COALESCE(MAX(epoch_index)" in query
+                or "SELECT 1 FROM conversation_threads" in query
+            ):
                 self.description = [("val",)]
             else:
                 self.description = None
@@ -1941,3 +1944,285 @@ def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_w
     assert "INSERT INTO task_working_briefs" in sql_text
     assert "ON CONFLICT (lineage_key, owner_agent_id) DO UPDATE" in sql_text
     assert "?" not in sql_text
+
+
+def test_commit_context_epoch_refuses_pruned_turns_and_deleted_thread(tmp_path: Path) -> None:
+    """Off-lane compaction must fail CAS if history cleanup deleted the thread or compacted turns."""
+    from storage.conversation_repository import (
+        ContextEpochConflictError,
+        prune_conversation_turns_for_cleanup_in_tx,
+    )
+
+    store = ConversationStore(
+        db_path=str(tmp_path / "prune_race.db"),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+    )
+    store.ensure_thread(
+        conversation_id="conv_prune_race",
+        team_id="team_alpha",
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="t1",
+    )
+    for idx in (1, 2, 3):
+        store.append_turn(
+            conversation_id="conv_prune_race",
+            task_id=f"t{idx}",
+            followup_to_task_id=f"t{idx - 1}" if idx > 1 else None,
+            owner_agent_id="lead_1",
+            requester_name="Alice",
+            requester_id="alice",
+            correlation_id=f"c{idx}",
+            problem_text=f"Turn {idx}",
+            task_status="completed",
+        )
+    # Cleanup deletes turns 1..2 while compaction was in flight expecting t1, t2.
+    with store._repository._write() as conn:
+        matched, _counts = prune_conversation_turns_for_cleanup_in_tx(
+            conn,
+            store._repository._dialect,
+            conversation_id="conv_prune_race",
+            through_turn_index=2,
+            selected_at="2099-01-01T00:00:00+00:00",
+            keep_from=None,
+            existing_tables={"conversation_threads", "conversation_task_links", "conversation_context_epochs"},
+        )
+        assert matched is True
+
+    with pytest.raises(ContextEpochConflictError):
+        store.commit_context_epoch(
+            conversation_id="conv_prune_race",
+            trigger="batch_compaction",
+            expected_epoch_id=None,
+            through_turn_index=2,
+            preserved_suffix_start_turn=3,
+            summary_markdown="Stale compaction of deleted turns",
+            expected_compacted_task_ids=["t1", "t2"],
+        )
+    assert store.get_latest_context_epoch("conv_prune_race") is None
+
+    # Now prune the remaining turn (which deletes the thread row too) and verify thread guard.
+    with store._repository._write() as conn:
+        prune_conversation_turns_for_cleanup_in_tx(
+            conn,
+            store._repository._dialect,
+            conversation_id="conv_prune_race",
+            through_turn_index=3,
+            selected_at="2099-01-01T00:00:00+00:00",
+            keep_from=None,
+            existing_tables={"conversation_threads", "conversation_task_links", "conversation_context_epochs"},
+        )
+    with pytest.raises(ContextEpochConflictError):
+        store.commit_context_epoch(
+            conversation_id="conv_prune_race",
+            trigger="snapshot_init",
+            expected_epoch_id=None,
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            base_snapshot_sha256="sha_orphan",
+            base_snapshot_json={"facts": []},
+        )
+
+
+def test_clear_stored_layer2_snapshots_clears_upgraded_epochs_with_null_owner(
+    tmp_path: Path,
+) -> None:
+    """Deleting a person's user memory clears upgraded epoch rows even when epoch.owner_canonical_user_id is NULL."""
+    import sqlite3
+
+    db_path = str(tmp_path / "null_owner_epoch.db")
+    store = ConversationStore(
+        db_path=db_path,
+        artifacts_dir=tmp_path / "conversation_artifacts",
+    )
+    store.ensure_thread(
+        conversation_id="conv_legacy_owner",
+        team_id="team_alpha",
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="t1",
+    )
+    epoch = store.commit_context_epoch(
+        conversation_id="conv_legacy_owner",
+        trigger="snapshot_init",
+        expected_epoch_id=None,
+        through_turn_index=0,
+        preserved_suffix_start_turn=1,
+        base_snapshot_sha256="sha_alice_secret",
+        base_snapshot_json={"usermem": ["Alice secret PIN 9999"]},
+        delta_rev=0,
+        deltas=[],
+    )
+    # Simulate an upgraded database row where owner_canonical_user_id was NULL on the epoch.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE conversation_context_epochs SET owner_canonical_user_id = NULL WHERE context_epoch_id = ?",
+            (epoch["context_epoch_id"],),
+        )
+        conn.commit()
+
+    cleared = store.clear_stored_layer2_snapshots(
+        owner_canonical_user_id="alice",
+        reason="usermem_deleted",
+    )
+    assert cleared == 1
+    refreshed = store.get_latest_context_epoch("conv_legacy_owner")
+    assert refreshed is not None
+    assert refreshed["base_snapshot_json"] is None
+    assert refreshed["deltas"] == []
+    assert refreshed["rebake_required"] is True
+    assert refreshed["snapshot_revision"] > epoch["snapshot_revision"]
+
+
+@pytest.mark.live
+def test_live_postgres_cleanup_pinned_delete_and_epoch_commit_lock_order_no_deadlock(
+    tmp_path: Path,
+) -> None:
+    """Concurrent cleanup, pinned memory deletion, and epoch commits on PostgreSQL must never deadlock."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN not set")
+
+    settings = resolve_storage_settings(
+        {"backend": "postgres", "postgres": {"dsn": dsn}},
+        base_dir=str(tmp_path),
+    )
+    store = ConversationStore(
+        db_path=str(tmp_path / "unused.db"),
+        artifacts_dir=tmp_path / "artifacts",
+        storage_settings=settings,
+    )
+    pinned = create_pinned_memory_repository(settings, logger=logging.getLogger("test.pg_lock"))
+
+    team_id = f"team_pg_lock_{tmp_path.name}"
+    person_id = f"alice_{tmp_path.name}"
+    conv_ids = [f"conv_pg_lock_{tmp_path.name}_{i}" for i in range(4)]
+    for cid in conv_ids:
+        store.ensure_thread(
+            conversation_id=cid,
+            team_id=team_id,
+            owner_canonical_user_id=person_id,
+            owner_agent_id="lead_1",
+            owner_agent_name="Lead",
+            requester_name="Alice",
+            requester_id=person_id,
+            root_task_id=f"{cid}_t1",
+        )
+        for idx in (1, 2, 3):
+            store.append_turn(
+                conversation_id=cid,
+                task_id=f"{cid}_t{idx}",
+                followup_to_task_id=f"{cid}_t{idx - 1}" if idx > 1 else None,
+                owner_agent_id="lead_1",
+                requester_name="Alice",
+                requester_id=person_id,
+                correlation_id=f"{cid}_c{idx}",
+                problem_text=f"PG turn {idx}",
+                task_status="completed",
+            )
+        store.commit_context_epoch(
+            conversation_id=cid,
+            trigger="snapshot_init",
+            expected_epoch_id=None,
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            owner_canonical_user_id=person_id,
+            base_snapshot_sha256="sha_init",
+            base_snapshot_json={"facts": ["v1"]},
+        )
+
+    writer = MemoryWriter.system(team_id)
+    mem_records = [
+        pinned.create_coremem(
+            team_id=team_id,
+            fact_text=f"PG lock memory {i}",
+            capacity=50,
+            writer=writer,
+        )
+        for i in range(4)
+    ]
+
+    errors: list[Exception] = []
+
+    def _delete_memories() -> None:
+        try:
+            for rec in mem_records:
+                pinned.delete_coremem(
+                    team_id=team_id,
+                    memory_id=rec.fact.memory_id,
+                    writer=writer,
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    def _rebake_epochs() -> None:
+        from storage.conversation_repository import ContextEpochConflictError
+
+        try:
+            for cid in conv_ids:
+                for _ in range(3):
+                    ep = store.get_latest_context_epoch(cid)
+                    if ep is None:
+                        continue
+                    try:
+                        store.commit_context_epoch(
+                            conversation_id=cid,
+                            trigger="layer2_rebake",
+                            expected_epoch_id=ep["context_epoch_id"],
+                            expected_snapshot_revision=ep["snapshot_revision"],
+                            expected_delta_rev=ep["delta_rev"],
+                            base_snapshot_sha256="sha_rebaked",
+                            base_snapshot_json={"facts": ["v2"]},
+                            delta_rev=0,
+                            deltas=[],
+                            rebake_required=False,
+                            in_place_snapshot_only=True,
+                        )
+                    except ContextEpochConflictError:
+                        continue
+        except Exception as exc:
+            errors.append(exc)
+
+    def _prune_first_turns() -> None:
+        from storage.conversation_repository import prune_conversation_turns_for_cleanup_in_tx
+
+        try:
+            for cid in sorted(conv_ids):
+                with store._repository._write() as conn:
+                    prune_conversation_turns_for_cleanup_in_tx(
+                        conn,
+                        store._repository._dialect,
+                        conversation_id=cid,
+                        through_turn_index=1,
+                        selected_at="2099-01-01T00:00:00+00:00",
+                        keep_from=None,
+                        existing_tables={
+                            "conversation_threads",
+                            "conversation_task_links",
+                            "conversation_context_epochs",
+                        },
+                    )
+        except Exception as exc:
+            errors.append(exc)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(_delete_memories),
+            pool.submit(_rebake_epochs),
+            pool.submit(_prune_first_turns),
+        ]
+        for fut in futs:
+            fut.result()
+
+    assert errors == [], f"Unexpected PostgreSQL concurrency errors: {errors}"

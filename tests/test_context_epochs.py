@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
+from typing import Any, Optional
+
+import pytest
 
 from custom_agents.context_engine.native_history import (
     NativeHistoryProjector,
 )
 from custom_agents.conversation_compaction import RecursiveLargeTextArtifactOffloader
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
+from ua_kernel.ports.conversation import CompactionResult
 from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
 from custom_agents.conversation_store import ConversationStore
 
@@ -4404,3 +4409,1509 @@ def test_default_runtime_settings_compactor_batches_cleanly_over_60_turns(tmp_pa
             compaction_count += 1
 
     assert 1 <= compaction_count <= 6, f"Expected batched compaction (1..6), got {compaction_count}"
+
+
+def test_working_brief_reads_compacted_topic_states_end_to_end_and_falls_back_on_snapshot_init(
+    tmp_path: Path,
+) -> None:
+    """Real compaction epochs seed the Active Working Brief via topic_states, while empty snapshot_init keeps persisted seed."""
+    from types import SimpleNamespace
+    from custom_agents.context_engine import ContextAssemblyRequest, DefaultContextEngine
+    from custom_agents.context_engine.default import ContextEngineAdapters
+    from custom_agents.context_engine.working_brief import WorkingBriefManager
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    store = _store(tmp_path)
+    conv_id = "conv_brief_topic_states_e2e"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_brief",
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="tb_1",
+    )
+
+    def _add_turn(idx: int, problem: str, answer: str) -> None:
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"tb_{idx}",
+            followup_to_task_id=f"tb_{idx - 1}" if idx > 1 else None,
+            owner_agent_id="lead_1",
+            requester_name="Alice",
+            requester_id="alice",
+            correlation_id=f"cb_{idx}",
+            problem_text=problem,
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"tb_{idx}",
+            task_status="completed",
+            final_answer_text=answer,
+            turn_summary_text=answer,
+        )
+
+    _add_turn(
+        1,
+        "Topic: billing\nSet retry_limit = 7. Assume invoice_currency is USD. Cancel nightly_audit cron.",
+        "Updated retry_limit to 7 and cancelled nightly_audit cron.",
+    )
+    _add_turn(
+        2,
+        "Topic: search\nSet shard_count = 4 for indexing.",
+        "Configured search shard_count to 4.",
+    )
+    _add_turn(
+        3,
+        "Topic: billing\nConfirm status.",
+        "Billing is ready.",
+    )
+    compactor = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        )
+    )
+    res = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert res.compacted is True
+    ep = store.get_latest_context_epoch(conv_id)
+    assert ep is not None and ep["topic_states"]["topics"]
+
+    engine = DefaultContextEngine(
+        agent_id="lead_1",
+        team_id="team_brief",
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        logger=logging.getLogger("test.brief_e2e"),
+        task_manager=TaskManager(db_path=str(tmp_path / "brief_tm.db")),
+        conversation_store=store,
+        conversation_compactor=compactor,
+        system_prompt="System prompt",
+        context_window_tokens=16_000,
+        reserved_output_tokens=1_000,
+        model=SimpleNamespace(
+            count_tokens=lambda messages, **kw: max(1, len(json.dumps(messages, default=str)) // 4)
+        ),
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "Request Time Context:\n- 2026-12-19T10:00:00Z",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: "alice",
+        ),
+    )
+    brief_meta = MessageMeta(
+        from_agent_name="Alice",
+        conversation_id=conv_id,
+        msg_correlation_id="m_tb_4",
+    )
+    req = ContextAssemblyRequest(
+        incoming_content=Task(
+            task_id="tb_4",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Topic: billing\nProceed with rollout.",
+        ),
+        incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        incoming_meta=brief_meta,
+        incoming_message_json="{}",
+        identity_meta=brief_meta,
+        execution_task_id="tb_4",
+    )
+    assembly = engine.assemble(req)
+    assert assembly.working_brief_text
+    assert "retry_limit" in assembly.working_brief_text
+    assert "7" in assembly.working_brief_text
+    assert "nightly_audit" in assembly.working_brief_text
+    assert "search" in assembly.working_brief_text
+
+    # Empty snapshot_init epoch (empty topics dict) must still fall back to persisted_seed.
+    persisted = {
+        "checkpoint": {
+            "active_topic": "deploy",
+            "topics": {
+                "deploy": {
+                    "topic_key": "deploy",
+                    "title": "deploy",
+                    "goals": ["Keep blue-green deployment active"],
+                    "last_turn_index": 2,
+                }
+            },
+        }
+    }
+    store.upsert_working_brief(
+        lineage_key="t_init_seed",
+        owner_agent_id="lead_1",
+        task_id="t_init_seed",
+        root_task_id="t_init_seed",
+        conversation_id="conv_snapshot_init_seed",
+        team_id="team_brief",
+        owner_canonical_user_id="alice",
+        context_epoch_id="ep_init",
+        base_snapshot_sha256="sha_init",
+        active_topic="deploy",
+        brief_json=persisted,
+        brief_markdown="Active Topic: deploy",
+    )
+    mgr = WorkingBriefManager()
+    brief_out = mgr.build_and_persist(
+        store=store,
+        lineage_key="t_init_seed",
+        owner_agent_id="lead_1",
+        task_id="t_init_seed",
+        root_task_id="t_init_seed",
+        conversation_id="conv_snapshot_init_seed",
+        team_id="team_brief",
+        owner_canonical_user_id="alice",
+        latest_epoch={"context_epoch_id": "ep_init", "topic_states": {"active_topic": "general", "topics": {}}},
+        post_epoch_turns=[],
+        current_request_text="Continue deploy",
+    )
+    assert brief_out is not None
+    assert "blue-green deployment" in brief_out.markdown
+
+
+def test_llm_compactor_summary_markdown_retains_untouched_older_topics(tmp_path: Path) -> None:
+    """When batch 2 LLM output only lists updated topic B, summary_markdown still includes untouched topic A."""
+    from strands.models import Model
+    from custom_agents.context_engine.native_history import NativeHistoryProjector
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+
+    scripted = [
+        {
+            "summary_markdown": "Batch 1 summary: billing only.",
+            "active_topic": "billing",
+            "topics": [
+                {
+                    "topic_key": "billing",
+                    "title": "Billing",
+                    "decisions": [
+                        {
+                            "key": "rate_limit",
+                            "value": "40 req/s",
+                            "turn_index": 1,
+                            "task_id": "ut_1",
+                            "evidence_confirmed": True,
+                        }
+                    ],
+                    "constraints": ["Never charge twice"],
+                }
+            ],
+            "citations": {"turn_indexes": [1], "task_ids": ["ut_1"]},
+        },
+        {
+            "summary_markdown": "Batch 2 summary: search only (omits billing!).",
+            "active_topic": "search",
+            "topics": [
+                {
+                    "topic_key": "search",
+                    "title": "Search",
+                    "goals": ["Enable trigram index"],
+                }
+            ],
+            "citations": {"turn_indexes": [2], "task_ids": ["ut_2"]},
+        },
+    ]
+
+    class _BatchOnlyModel(Model):
+        def __init__(self) -> None:
+            self.idx = 0
+
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "batch-only"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            payload = scripted[self.idx]
+            self.idx += 1
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": f"id-{self.idx}"}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(payload)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    store = _store(tmp_path)
+    conv_id = "conv_untouched_md"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="ut_1",
+    )
+    for i in (1, 2, 3):
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"ut_{i}",
+            followup_to_task_id=f"ut_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"cu_{i}",
+            problem_text=f"Turn {i}",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"ut_{i}",
+            task_status="completed",
+            final_answer_text=f"Answer {i}",
+            turn_summary_text=f"Summary {i}",
+        )
+
+    compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=_BatchOnlyModel(),
+    )
+    # Compact turn 1 (leave 2,3? No: batch 1 compacts 1..2? Seed 2 turns first to compact turn 1, then add turn 3!)
+    store2 = _store(tmp_path / "sub")
+    store2.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="ut_1",
+    )
+
+    def _add(i: int) -> None:
+        store2.append_turn(
+            conversation_id=conv_id,
+            task_id=f"ut_{i}",
+            followup_to_task_id=f"ut_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"cu_{i}",
+            problem_text=f"Turn {i}",
+            task_status="completed",
+        )
+        store2.update_turn_completion(
+            task_id=f"ut_{i}",
+            task_status="completed",
+            final_answer_text=f"Answer {i}",
+            turn_summary_text=f"Summary {i}",
+        )
+
+    _add(1)
+    _add(2)
+    r1 = compactor.compact_if_needed(store=store2, conversation_id=conv_id)
+    assert r1.compacted and not r1.quality_degraded
+    _add(3)
+    r2 = compactor.compact_if_needed(store=store2, conversation_id=conv_id)
+    assert r2.compacted and not r2.quality_degraded
+
+    ep2 = store2.get_latest_context_epoch(conv_id)
+    assert ep2 is not None
+    assert "40 req/s" in ep2["summary_markdown"]
+    assert "Never charge twice" in ep2["summary_markdown"]
+    assert "Enable trigram index" in ep2["summary_markdown"]
+
+    proj = NativeHistoryProjector().project(
+        store=store2,
+        conversation_id=conv_id,
+        latest_epoch=ep2,
+    )
+    preview = proj.render_transcript_preview()
+    assert "40 req/s" in preview
+    assert "Enable trigram index" in preview
+
+
+def test_warm_compaction_system_prompt_wire_parity_across_all_strands_providers() -> None:
+    """Warm compaction delivers the exact same Layer-1 + Layer-2 system prompt as live turns on all 5 Strands providers."""
+    from strands.types.content import split_system_prompt
+    from strands.models.anthropic import AnthropicModel
+    from strands.models.bedrock import BedrockModel
+    from strands.models.litellm import LiteLLMModel
+    from strands.models.model import CacheConfig
+    from strands.models.openai import OpenAIModel
+    from strands.models.openai_responses import OpenAIResponsesModel
+    from custom_agents.prompt_caching import (
+        pop_warm_compaction_prefix,
+        record_warm_compaction_prefix,
+    )
+
+    effective_system_prompt = [
+        {"text": "Layer 1: Stable system policy and tool rules."},
+        {"text": "Layer 2: Frozen team coremem and usermem snapshot."},
+        {"cachePoint": {"type": "default"}},
+    ]
+    live_sys_str, live_sys_blocks = split_system_prompt(effective_system_prompt)
+    record_warm_compaction_prefix(
+        task_id="wire_parity_task",
+        provider="openai",
+        model_id="gpt-5",
+        system_prompt=effective_system_prompt,
+        cache_config=CacheConfig(strategy="auto"),
+        messages=[{"role": "user", "content": [{"text": "Hello"}]}],
+        included_task_ids=["wire_parity_task"],
+    )
+    warm = pop_warm_compaction_prefix("wire_parity_task")
+    assert warm is not None
+    assert warm["system_prompt"] == live_sys_str
+    assert warm["system_prompt_content"] == live_sys_blocks
+    assert "Layer 1:" in (warm["system_prompt"] or "")
+    assert "Layer 2:" in (warm["system_prompt"] or "")
+
+    msgs = [{"role": "user", "content": [{"text": "Hello"}]}]
+
+    # 1. OpenAIModel
+    oai = OpenAIModel(client_args={"api_key": "sk-test"}, model_id="gpt-5")
+    live_oai = oai.format_request(msgs, system_prompt=live_sys_str, system_prompt_content=live_sys_blocks)
+    warm_oai = oai.format_request(msgs, system_prompt=warm["system_prompt"], system_prompt_content=warm["system_prompt_content"])
+    assert warm_oai["messages"] == live_oai["messages"]
+    assert "Layer 1:" in json.dumps(warm_oai["messages"])
+    assert "Layer 2:" in json.dumps(warm_oai["messages"])
+
+    # 2. OpenAIResponsesModel
+    oai_resp = OpenAIResponsesModel(client_args={"api_key": "sk-test"}, model_id="gpt-5")
+    live_resp = oai_resp._format_request(msgs, system_prompt=live_sys_str)
+    warm_resp = oai_resp._format_request(msgs, system_prompt=warm["system_prompt"])
+    assert warm_resp["instructions"] == live_resp["instructions"]
+    assert "Layer 1:" in warm_resp["instructions"]
+    assert "Layer 2:" in warm_resp["instructions"]
+
+    # 3. AnthropicModel
+    anth = AnthropicModel(client_args={"api_key": "sk-ant-test"}, model_id="claude-sonnet-4-6", max_tokens=1024)
+    live_anth = anth.format_request(msgs, system_prompt=live_sys_str, system_prompt_content=live_sys_blocks)
+    warm_anth = anth.format_request(msgs, system_prompt=warm["system_prompt"], system_prompt_content=warm["system_prompt_content"])
+    assert warm_anth["system"] == live_anth["system"]
+    assert "Layer 1:" in json.dumps(warm_anth["system"])
+    assert "Layer 2:" in json.dumps(warm_anth["system"])
+
+    # 4. BedrockModel
+    bedrock = BedrockModel(model_id="us.anthropic.claude-sonnet-4-6", region_name="us-east-1")
+    live_br = bedrock.format_request(msgs, system_prompt_content=live_sys_blocks)
+    warm_br = bedrock.format_request(msgs, system_prompt_content=warm["system_prompt_content"])
+    assert warm_br["system"] == live_br["system"]
+    assert "Layer 1:" in json.dumps(warm_br["system"])
+    assert "Layer 2:" in json.dumps(warm_br["system"])
+
+    # 5. LiteLLMModel
+    lite = LiteLLMModel(model_id="openai/gpt-5")
+    live_lite = lite.format_request(msgs, system_prompt=live_sys_str, system_prompt_content=live_sys_blocks)
+    warm_lite = lite.format_request(msgs, system_prompt=warm["system_prompt"], system_prompt_content=warm["system_prompt_content"])
+    assert warm_lite["messages"][0] == live_lite["messages"][0]
+    assert "Layer 1:" in json.dumps(warm_lite["messages"][0])
+    assert "Layer 2:" in json.dumps(warm_lite["messages"][0])
+
+
+@pytest.mark.asyncio
+async def test_overflow_recovery_and_manual_compaction_enforce_timeout_force_and_off_lane_execution(
+    tmp_path: Path,
+) -> None:
+    """Overflow recovery forces compaction below watermarks, enforces default timeout, and runs off the task lane."""
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from strands.models import Model
+    from custom_agents.context_engine import (
+        ContextAssemblyRequest,
+        ContextCompactionReason,
+        DefaultContextEngine,
+    )
+    from custom_agents.context_engine.default import ContextEngineAdapters
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    class _SlowModel(Model):
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "slow-overflow"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            await asyncio.sleep(5.0)
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    store = _store(tmp_path)
+    conv_id = "conv_overflow_recovery"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_ov",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="ov_1",
+    )
+    for i in (1, 2, 3):
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"ov_{i}",
+            followup_to_task_id=f"ov_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"cov_{i}",
+            problem_text=f"Short turn {i}",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"ov_{i}",
+            task_status="completed",
+            final_answer_text=f"Short answer {i}",
+            turn_summary_text=f"Summary {i}",
+        )
+
+    # High watermarks so normal compaction would skip, plus short timeout=0.15s to prove default timeout applies.
+    compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200_000,
+            trigger_turn_count=50,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            compaction_timeout_seconds=0.15,
+        ),
+        summarization_model=_SlowModel(),
+    )
+    engine = DefaultContextEngine(
+        agent_id="lead",
+        team_id="team_ov",
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        logger=logging.getLogger("test.ov"),
+        task_manager=SimpleNamespace(),
+        conversation_store=store,
+        conversation_compactor=compactor,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: None,
+        ),
+    )
+    ov_meta = MessageMeta(
+        from_agent_name="User",
+        conversation_id=conv_id,
+        msg_correlation_id="m_ov_4",
+    )
+    req = ContextAssemblyRequest(
+        incoming_content=Task(
+            task_id="ov_4",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Next request",
+        ),
+        incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        incoming_meta=ov_meta,
+        incoming_message_json="{}",
+        identity_meta=ov_meta,
+        execution_task_id="ov_4",
+    )
+
+    # Verify LLMTurnExecutor._run_off_lane_context_compaction runs off the event loop and off tasks.runtime.run.
+    loop_thread_id = threading.get_ident()
+    compact_threads: list[int] = []
+    runtime_run_called = False
+
+    def _wrapped_compact(reason, request):
+        compact_threads.append(threading.get_ident())
+        return engine.compact(reason, request)
+
+    def _forbidden_runtime_run(*args, **kwargs):
+        nonlocal runtime_run_called
+        runtime_run_called = True
+        raise AssertionError("Overflow compaction must not run on the task operations lane")
+
+    fake_executor = SimpleNamespace(
+        _require_context=lambda: SimpleNamespace(compact=_wrapped_compact),
+        tasks=SimpleNamespace(runtime=SimpleNamespace(run=_forbidden_runtime_run)),
+    )
+    result = await LLMTurnExecutor._run_off_lane_context_compaction(
+        fake_executor,
+        ContextCompactionReason.OVERFLOW_RECOVERY,
+        req,
+    )
+    assert runtime_run_called is False
+    assert compact_threads and compact_threads[0] != loop_thread_id
+    assert result is not None
+    assert result.compacted is True
+    assert result.quality_degraded is True  # timed out at 0.15s and fell back to heuristic!
+    ep = store.get_latest_context_epoch(conv_id)
+    assert ep is not None and ep["trigger"] == "overflow_recovery"
+
+
+@pytest.mark.asyncio
+async def test_warm_compaction_refused_after_mid_turn_deletion_and_uses_ttl_fallback(
+    tmp_path: Path,
+) -> None:
+    """Mid-turn memory deletion refuses warm compaction, and TTL fallback updates warm prefix & retries warm streams."""
+    from strands.models import Model
+    from strands.models.model import CacheConfig
+    from custom_agents.context_cache_diagnostics import (
+        PROMPT_CACHE_TURN_CONTEXT_KEY,
+        register_prompt_cache_middleware,
+    )
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+    from custom_agents.prompt_caching import (
+        PromptCachingPolicy,
+        clear_rejected_extended_ttl_routes,
+        pop_warm_compaction_prefix,
+        record_warm_compaction_prefix,
+    )
+
+    clear_rejected_extended_ttl_routes()
+    try:
+        # Part 1: Mid-turn deletion sets rebake_required / bumps snapshot_revision -> warm compaction refused.
+        store = _store(tmp_path)
+        conv_id = "conv_mid_turn_del"
+        store.ensure_thread(
+            conversation_id=conv_id,
+            team_id="team_del",
+            owner_canonical_user_id="alice",
+            owner_agent_id="lead",
+            owner_agent_name="Lead",
+            requester_name="Alice",
+            requester_id="alice",
+            root_task_id="md_1",
+        )
+        for i in (1, 2):
+            store.append_turn(
+                conversation_id=conv_id,
+                task_id=f"md_{i}",
+                followup_to_task_id=f"md_{i - 1}" if i > 1 else None,
+                owner_agent_id="lead",
+                requester_name="Alice",
+                requester_id="alice",
+                correlation_id=f"cmd_{i}",
+                problem_text=f"Turn {i}: forget my PIN" if i == 2 else "Turn 1: check schedule",
+                task_status="completed",
+            )
+            store.update_turn_completion(
+                task_id=f"md_{i}",
+                task_status="completed",
+                final_answer_text="Done",
+                turn_summary_text="Done",
+            )
+        ep0 = store.commit_context_epoch(
+            conversation_id=conv_id,
+            trigger="snapshot_init",
+            expected_epoch_id=None,
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            owner_canonical_user_id="alice",
+            base_snapshot_sha256="sha_with_pin",
+            base_snapshot_json={"usermem": ["PIN is 4321"]},
+        )
+        record_warm_compaction_prefix(
+            task_id="md_2",
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            system_prompt="System prompt containing secret PIN is 4321",
+            cache_config=CacheConfig(strategy="anthropic", ttl="5m"),
+            messages=[{"role": "user", "content": [{"text": "Turn 1"}]}],
+            included_task_ids=["md_1", "md_2"],
+            snapshot_revision=ep0["snapshot_revision"],
+            base_snapshot_sha256="sha_with_pin",
+        )
+        # Mid-turn deletion clears the stored snapshot and marks rebake_required=True.
+        store.clear_stored_layer2_snapshots(owner_canonical_user_id="alice", reason="usermem_deleted")
+
+        seen_prompts: list[str] = []
+
+        class _ColdOnlyCaptureModel(Model):
+            def update_config(self, **config):
+                pass
+
+            def get_config(self):
+                return {"model_id": "claude-sonnet-4-6"}
+
+            async def structured_output(self, *args, **kwargs):
+                raise AssertionError("Use stream")
+                yield
+
+            async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+                seen_prompts.append(str(system_prompt or "") + json.dumps(messages))
+                out = {
+                    "goals": ["Check schedule"],
+                    "summary_markdown": "Checked schedule.",
+                    "active_topic": "schedule",
+                    "topics": [{"topic_key": "schedule", "title": "Schedule", "goals": ["Check schedule"]}],
+                    "citations": {"turn_indexes": [1], "task_ids": ["md_1"]},
+                }
+                yield {"messageStart": {"role": "assistant"}}
+                yield {
+                    "contentBlockStart": {
+                        "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": "c1"}}
+                    }
+                }
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(out)}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+
+        compactor = LLMSummarizingConversationCompactor(
+            ConversationCompactionConfig(
+                context_window_tokens=100_000,
+                trigger_turn_count=1,
+                min_recent_turns=1,
+                max_recent_turns=1,
+                default_model_provider="anthropic",
+                default_model_id="claude-sonnet-4-6",
+                warm_compaction_enabled=True,
+            ),
+            summarization_model=_ColdOnlyCaptureModel(),
+        )
+        warm = pop_warm_compaction_prefix("md_2")
+        res = compactor.compact_if_needed(store=store, conversation_id=conv_id, warm_prefix=warm)
+        assert res.compacted is True
+        assert res.warm_compaction_attempted is False
+        assert all("4321" not in p for p in seen_prompts)
+        latest = store.get_latest_context_epoch(conv_id)
+        assert latest is not None and "4321" not in (latest.get("summary_markdown") or "")
+
+        # Part 2: Warm stream retries rejected 1h TTL via stream_with_ttl_fallback.
+        seen_ttls: list[Optional[str]] = []
+
+        class _TtlRejectingWarmModel(Model):
+            def __init__(self) -> None:
+                self.config: dict[str, Any] = {"model_id": "claude-sonnet-4-6"}
+
+            def update_config(self, **config):
+                self.config.update(config)
+
+            def get_config(self):
+                return dict(self.config)
+
+            async def structured_output(self, *args, **kwargs):
+                raise AssertionError("Use stream")
+                yield
+
+            async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+                cfg = self.config.get("cache_config")
+                ttl = getattr(cfg, "ttl", None)
+                seen_ttls.append(ttl)
+                if ttl == "1h":
+                    err = RuntimeError("400 Bad Request: invalid cache_control.ttl '1h' is not supported")
+                    err.status_code = 400
+                    raise err
+                out = {
+                    "goals": ["Keep ttl stepped down"],
+                    "summary_markdown": "TTL stepped down cleanly.",
+                    "active_topic": "cache",
+                    "topics": [{"topic_key": "cache", "title": "Cache", "goals": ["Keep ttl stepped down"]}],
+                    "citations": {"turn_indexes": [1], "task_ids": ["ttl_1"]},
+                }
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockDelta": {"delta": {"text": json.dumps(out)}}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+                yield {"metadata": {"usage": {"cacheReadInputTokens": 256}}}
+
+        store_ttl = _store(tmp_path / "ttl")
+        conv_ttl = "conv_warm_ttl"
+        store_ttl.ensure_thread(
+            conversation_id=conv_ttl,
+            team_id="team_ttl",
+            owner_agent_id="lead",
+            owner_agent_name="Lead",
+            requester_name="User",
+            requester_id="u1",
+            root_task_id="ttl_1",
+        )
+        for i in (1, 2):
+            store_ttl.append_turn(
+                conversation_id=conv_ttl,
+                task_id=f"ttl_{i}",
+                followup_to_task_id=f"ttl_{i - 1}" if i > 1 else None,
+                owner_agent_id="lead",
+                requester_name="User",
+                requester_id="u1",
+                correlation_id=f"cttl_{i}",
+                problem_text=f"Turn {i}",
+                task_status="completed",
+            )
+            store_ttl.update_turn_completion(
+                task_id=f"ttl_{i}",
+                task_status="completed",
+                final_answer_text=f"Answer {i}",
+                turn_summary_text=f"Summary {i}",
+            )
+        warm_ttl = {
+            "provider": "anthropic",
+            "model_id": "claude-sonnet-4-6",
+            "reasoning_effort": "medium",
+            "system_prompt": "System prompt",
+            "system_prompt_content": [{"text": "System prompt"}],
+            "tool_specs": None,
+            "messages": [{"role": "user", "content": [{"text": "Turn 1"}]}],
+            "included_task_ids": frozenset({"ttl_1", "ttl_2"}),
+            "cache_enabled": True,
+            "cache_config": CacheConfig(strategy="anthropic", ttl="1h"),
+        }
+        comp_ttl = LLMSummarizingConversationCompactor(
+            ConversationCompactionConfig(
+                context_window_tokens=100_000,
+                trigger_turn_count=1,
+                min_recent_turns=1,
+                max_recent_turns=1,
+                default_model_provider="anthropic",
+                default_model_id="claude-sonnet-4-6",
+                warm_compaction_enabled=True,
+            ),
+            summarization_model=_TtlRejectingWarmModel(),
+        )
+        res_ttl = comp_ttl.compact_if_needed(store=store_ttl, conversation_id=conv_ttl, warm_prefix=warm_ttl)
+        assert res_ttl.compacted is True
+        assert res_ttl.warm_compaction_attempted is True
+        assert res_ttl.warm_compaction_used is True
+        assert seen_ttls == ["1h", "5m"]
+
+        # Part 3: Live prompt_cache_middleware records post-fallback active_cfg (5m), not pre-fallback (1h).
+        clear_rejected_extended_ttl_routes()
+        from types import SimpleNamespace
+
+        middlewares: list[Any] = []
+        fake_strands_agent = SimpleNamespace(
+            add_middleware=lambda stage, fn: middlewares.append(fn),
+        )
+        fake_agent = SimpleNamespace(
+            id="lead",
+            team_id="team_mw",
+            named_agent_type="TeamLead",
+            is_team_lead=True,
+            prompt_caching=PromptCachingPolicy(enabled=True, strategy="anthropic", ttl="1h"),
+            instance_root=str(tmp_path),
+            logger=logging.getLogger("test.mw_ttl"),
+        )
+        assert register_prompt_cache_middleware(fake_strands_agent, agent=fake_agent) is True
+        assert len(middlewares) == 1
+        mw = middlewares[0]
+
+        class _LiveTtlModel(Model):
+            def __init__(self) -> None:
+                self.config: dict[str, Any] = {"model_id": "claude-sonnet-4-6"}
+
+            def update_config(self, **config):
+                self.config.update(config)
+
+            def get_config(self):
+                return dict(self.config)
+
+            async def structured_output(self, *args, **kwargs):
+                yield
+
+            async def stream(self, *args, **kwargs):
+                yield {"messageStop": {"stopReason": "end_turn"}}
+
+        class _FakeCtx:
+            def __init__(self, model, system_prompt, dynamic_trailing_blocks=0):
+                self.model = model
+                self.system_prompt = system_prompt
+                self.dynamic_trailing_blocks = dynamic_trailing_blocks
+                self.messages = [{"role": "user", "content": [{"text": "Hi"}]}]
+                self.tool_specs = []
+                self.invocation_state = {
+                    PROMPT_CACHE_TURN_CONTEXT_KEY: {
+                        "task_id": "mw_ttl_task",
+                        "provider": "anthropic",
+                        "model_id": "claude-sonnet-4-6",
+                        "team_id": "team_mw",
+                        "conversation_id": "conv_mw",
+                        "included_task_ids": ["mw_ttl_task"],
+                        "layer2_snapshot_revision": 3,
+                        "layer2_snapshot_sha256": "sha_mw_3",
+                    }
+                }
+
+            def replace(self, **kw):
+                return _FakeCtx(
+                    model=kw.get("model", self.model),
+                    system_prompt=kw.get("system_prompt", self.system_prompt),
+                    dynamic_trailing_blocks=kw.get("dynamic_trailing_blocks", self.dynamic_trailing_blocks),
+                )
+
+        async def _fake_next(ctx):
+            ttl = getattr(ctx.model.config.get("cache_config"), "ttl", None)
+            if ttl == "1h":
+                err = RuntimeError("400 invalid cache_control.ttl 1h")
+                err.status_code = 400
+                raise err
+            yield {"messageStart": {"role": "assistant"}}
+
+        events = [ev async for ev in mw(_FakeCtx(_LiveTtlModel(), "Base system"), _fake_next)]
+        assert len(events) == 1
+        recorded = pop_warm_compaction_prefix("mw_ttl_task")
+        assert recorded is not None
+        assert recorded["cache_config"].ttl == "5m"
+        assert recorded["snapshot_revision"] == 3
+        assert recorded["base_snapshot_sha256"] == "sha_mw_3"
+    finally:
+        clear_rejected_extended_ttl_routes()
+
+
+def test_gate1_preserves_prior_verified_decisions_and_sanitizes_all_topic_lists() -> None:
+    """Epoch 2+ keeps prior confirmed decisions confirmed and strips fabricated refs/tags from every TopicState list."""
+    from custom_agents.context_engine.topic_state import (
+        StructuredTopicCheckpoint,
+        TopicCheckpointCitations,
+        TopicDecision,
+        TopicState,
+    )
+    from custom_agents.conversation_compaction.gate1_verifier import verify_checkpoint_gate1
+
+    prior = StructuredTopicCheckpoint(
+        active_topic="billing",
+        topics={
+            "billing": TopicState(
+                topic_key="billing",
+                title="Billing",
+                decisions=[
+                    TopicDecision(
+                        key="rate_limit",
+                        value="40 req/s",
+                        turn_index=1,
+                        task_id="task_1",
+                        evidence_confirmed=True,
+                    )
+                ],
+                last_turn_index=1,
+            )
+        },
+        citations=TopicCheckpointCitations(),
+    )
+    # Epoch 2 compacts turn 5; billing decision from turn 1 must stay confirmed with quality_degraded=False.
+    clean_cp = StructuredTopicCheckpoint(
+        active_topic="billing",
+        topics={
+            "billing": TopicState(
+                topic_key="billing",
+                title="Billing",
+                decisions=[
+                    TopicDecision(
+                        key="rate_limit",
+                        value="40 req/s",
+                        turn_index=1,
+                        task_id="task_1",
+                        evidence_confirmed=True,
+                    )
+                ],
+                last_turn_index=5,
+            )
+        },
+    )
+    clean_res = verify_checkpoint_gate1(
+        clean_cp,
+        turns=[{"turn_index": 5, "task_id": "task_5"}],
+        prior_checkpoint=prior,
+        from_llm=True,
+    )
+    assert clean_res.quality_degraded is False
+    assert clean_res.checkpoint.topics["billing"].decisions[0].evidence_confirmed is True
+
+    # Now verify all five previously skipped TopicState lists strip fabricated refs and context_delta tags.
+    dirty_cp = StructuredTopicCheckpoint(
+        active_topic="billing",
+        topics={
+            "billing": TopicState(
+                topic_key="billing",
+                title="Billing",
+                resolved_assumptions=["Resolved in turn 999 <context_delta rev='1'>x</context_delta>"],
+                unconfirmed_changes=["Unconfirmed task_id: fake_99"],
+                tool_results=["Tool output attachment_id=att_fake_9"],
+                rejected_approaches=["Rejected coremem:77777"],
+                cancelled_items=["Cancelled turn 888 <context_delta rev='2'>y</context_delta>"],
+                last_turn_index=5,
+            )
+        },
+    )
+    dirty_res = verify_checkpoint_gate1(
+        dirty_cp,
+        turns=[{"turn_index": 5, "task_id": "task_5"}],
+        prior_checkpoint=prior,
+        from_llm=True,
+    )
+    assert dirty_res.quality_degraded is True
+    b = dirty_res.checkpoint.topics["billing"]
+    assert "turn 999" not in b.resolved_assumptions[0] and "<context_delta" not in b.resolved_assumptions[0]
+    assert "fake_99" not in b.unconfirmed_changes[0]
+    assert "att_fake_9" not in b.tool_results[0]
+    assert "coremem:77777" not in b.rejected_approaches[0]
+    assert "turn 888" not in b.cancelled_items[0] and "<context_delta" not in b.cancelled_items[0]
+
+
+def test_unfinished_excluded_turn_acts_as_compaction_barrier(tmp_path: Path) -> None:
+    """Manual or overflow compaction with exclude_task_id on an earlier unfinished turn never skips past it."""
+    store = _store(tmp_path)
+    conv_id = "conv_exclude_barrier"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_bar",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="bar_1",
+    )
+    # Turn 1 is still running; turns 2..4 finished.
+    store.append_turn(
+        conversation_id=conv_id,
+        task_id="bar_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead",
+        requester_name="User",
+        requester_id="u1",
+        correlation_id="cbar_1",
+        problem_text="Long running turn 1",
+        task_status="in_progress",
+    )
+    for idx in (2, 3, 4):
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"bar_{idx}",
+            followup_to_task_id=f"bar_{idx - 1}",
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"cbar_{idx}",
+            problem_text=f"Completed turn {idx}",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"bar_{idx}",
+            task_status="completed",
+            final_answer_text=f"Answer {idx}",
+            turn_summary_text=f"Summary {idx}",
+        )
+    compactor = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        )
+    )
+    res = compactor.compact_if_needed(
+        store=store,
+        conversation_id=conv_id,
+        exclude_task_id="bar_1",
+        force=True,
+        trigger="manual",
+    )
+    assert res.compacted is False
+    assert store.get_latest_context_epoch(conv_id) is None
+
+
+@pytest.mark.asyncio
+async def test_background_post_turn_compaction_decouples_reply_and_never_leaks_in_flight_marker(
+    tmp_path: Path,
+) -> None:
+    """Post-turn compaction runs in a tracked background task without delaying replies, cancels cleanly, and never leaks _IN_FLIGHT_COMPACTIONS."""
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from custom_agents import conversation_runtime
+    from custom_agents.conversation_runtime import finalize_conversation_turn
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+
+    store = _store(tmp_path)
+    conv_id = "conv_bg_decoupled"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_bg",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="bg_1",
+    )
+    store.append_turn(
+        conversation_id=conv_id,
+        task_id="bg_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead",
+        requester_name="User",
+        requester_id="u1",
+        correlation_id="cbg_1",
+        problem_text="Turn 1",
+        task_status="accepted",
+    )
+    tm = TaskManager(db_path=str(tmp_path / "bg_tm.db"))
+    task_info = SimpleNamespace(
+        task=Task(
+            task_id="bg_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Turn 1",
+            answer="Fast answer",
+        ),
+        header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        meta=MessageMeta(
+            from_agent_name="User",
+            conversation_id=conv_id,
+            msg_correlation_id="m_bg_1",
+        ),
+        history=[],
+    )
+
+    started_evt = threading.Event()
+    release_evt = threading.Event()
+    call_count = 0
+
+    class _SlowCompactor:
+        config = ConversationCompactionConfig(compaction_timeout_seconds=10.0)
+
+        def compact_if_needed(self, *, store, conversation_id, latest_request_text="", timeout_seconds=None):
+            nonlocal call_count
+            call_count += 1
+            started_evt.set()
+            release_evt.wait(timeout=5.0)
+            return CompactionResult(compacted=True, token_estimate=10, prompt_context="")
+
+    fake_agent_for_bg = SimpleNamespace(
+        turn_execution=SimpleNamespace(background_compaction_tasks=set())
+    )
+    _schedule = conversation_runtime.background_compaction_scheduler_for_agent(fake_agent_for_bg)
+    assert _schedule is not None
+    tracked = fake_agent_for_bg.turn_execution.background_compaction_tasks
+
+    # Finalize returns BEFORE the slow compactor is released!
+    await finalize_conversation_turn(
+        conversation_store=store,
+        conversation_compactor=_SlowCompactor(),
+        conversation_artifact_offloader=None,
+        strands_messages=[],
+        task_manager=tm,
+        task_info=task_info,
+        task_status=ProgressState.COMPLETED.value,
+        logger=logging.getLogger("test.bg"),
+        agent_id="lead",
+        team_id="team_bg",
+        named_agent_type="TeamLead",
+        schedule_background=_schedule,
+    )
+    # Turn completion is already persisted synchronously, while compaction is still running in background.
+    turn_row = store.get_turn_by_task_id("bg_1")
+    assert turn_row is not None and turn_row["task_status"] == "completed"
+    assert len(tracked) == 1
+    await asyncio.to_thread(started_evt.wait, 2.0)
+    assert started_evt.is_set()
+    assert conv_id in conversation_runtime._IN_FLIGHT_COMPACTIONS
+
+    # Second concurrent finalize for the same conversation skips spawning duplicate compaction.
+    await finalize_conversation_turn(
+        conversation_store=store,
+        conversation_compactor=_SlowCompactor(),
+        conversation_artifact_offloader=None,
+        strands_messages=[],
+        task_manager=tm,
+        task_info=task_info,
+        task_status=ProgressState.COMPLETED.value,
+        logger=logging.getLogger("test.bg"),
+        agent_id="lead",
+        team_id="team_bg",
+        named_agent_type="TeamLead",
+        schedule_background=_schedule,
+    )
+    release_evt.set()
+    await asyncio.gather(*list(tracked))
+    assert call_count == 1
+    assert conv_id not in conversation_runtime._IN_FLIGHT_COMPACTIONS
+
+    # Setup error (un-deepcopyable meta) must never leak _IN_FLIGHT_COMPACTIONS.
+    class _UncloneableMeta:
+        def __deepcopy__(self, memo):
+            raise RuntimeError("deepcopy exploded")
+
+    bad_task_info = SimpleNamespace(
+        task=Task(
+            task_id="bg_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Turn 1",
+            answer="Fast answer",
+        ),
+        header=task_info.header,
+        meta=_UncloneableMeta(),
+        history=[],
+    )
+    # Stage 1 checks task_info.meta.conversation_id; attach it so Stage 1 succeeds and Stage 2 deepcopy fails.
+    bad_task_info.meta.conversation_id = conv_id
+    bad_task_info.meta.team_id = "team_bg"
+    bad_task_info.meta.requester_type = None
+    bad_task_info.meta.delivery_mode = None
+    bad_task_info.meta.owner_canonical_user_id = None
+    with pytest.raises(RuntimeError, match="deepcopy exploded"):
+        await finalize_conversation_turn(
+            conversation_store=store,
+            conversation_compactor=_SlowCompactor(),
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=tm,
+            task_info=bad_task_info,
+            task_status=ProgressState.COMPLETED.value,
+            logger=logging.getLogger("test.bg"),
+            agent_id="lead",
+            team_id="team_bg",
+            named_agent_type="TeamLead",
+        )
+    assert conv_id not in conversation_runtime._IN_FLIGHT_COMPACTIONS
+
+    # Cancellation of scheduled background compaction before worker starts must also release marker cleanly.
+    entered_after_cancel = threading.Event()
+
+    async def _cancellable_to_thread(fn, *args, **kwargs):
+        await asyncio.sleep(5.0)
+        return fn(*args, **kwargs)
+
+    orig_to_thread = conversation_runtime.asyncio.to_thread
+    conversation_runtime.asyncio.to_thread = _cancellable_to_thread
+    try:
+        class _NeverEnteredCompactor:
+            config = ConversationCompactionConfig(compaction_timeout_seconds=10.0)
+
+            def compact_if_needed(self, **kwargs):
+                entered_after_cancel.set()
+                return CompactionResult(compacted=False, token_estimate=0, prompt_context="")
+
+        await finalize_conversation_turn(
+            conversation_store=store,
+            conversation_compactor=_NeverEnteredCompactor(),
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=tm,
+            task_info=task_info,
+            task_status=ProgressState.COMPLETED.value,
+            logger=logging.getLogger("test.bg"),
+            agent_id="lead",
+            team_id="team_bg",
+            named_agent_type="TeamLead",
+            schedule_background=_schedule,
+        )
+        await asyncio.sleep(0)
+        await conversation_runtime.cancel_agent_background_compactions(fake_agent_for_bg)
+        assert not tracked
+        assert conv_id not in conversation_runtime._IN_FLIGHT_COMPACTIONS
+        assert not entered_after_cancel.is_set()
+    finally:
+        conversation_runtime.asyncio.to_thread = orig_to_thread
+
+
+@pytest.mark.asyncio
+async def test_recovery_and_compactor_reconcile_stale_unfinished_turns_for_closed_tasks(
+    tmp_path: Path,
+) -> None:
+    """Closed/cancelled recovery paths finalize turns and compactor reconciles archived/cancelled stale turns."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from custom_agents import task_terminalization_runtime
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+
+    # 1. _notify_single_failed_candidate finalizes unfinalized turn even when custody is already closed or cancelled.
+    db_path = str(tmp_path / "recovery_stale.db")
+    tm = TaskManager(db_path=db_path)
+    tm.set_owner_identity("lead_1", "Lead", "team_rec", "TeamLead")
+    task_info = SimpleNamespace(
+        task=Task(task_id="rec_closed_1", task_type=MessageMetaType.REQUEST, problem_statement="Do work"),
+        protocol1_custody=False,
+    )
+    agent = SimpleNamespace(
+        id="lead_1",
+        finalize_conversation_turn=AsyncMock(),
+        protocol1=SimpleNamespace(
+            custody_service=SimpleNamespace(
+                get_task_custody=lambda tid: SimpleNamespace(state="completed", holder_agent_id="other_agent")
+            )
+        ),
+    )
+    orig_mark = task_terminalization_runtime.mark_requester_notified_best_effort
+    task_terminalization_runtime.mark_requester_notified_best_effort = AsyncMock()
+    try:
+        await task_terminalization_runtime._notify_single_failed_candidate(
+            agent,
+            tm,
+            task_info,
+            reason="crash",
+            turn_finalized=False,
+            send_error=AsyncMock(),
+        )
+        assert agent.finalize_conversation_turn.await_count == 1
+    finally:
+        task_terminalization_runtime.mark_requester_notified_best_effort = orig_mark
+
+    # 2. Stale 'accepted' turn whose task is already archived in completed_tasks no longer blocks compaction.
+    store = ConversationStore(db_path=db_path, artifacts_dir=tmp_path / "artifacts")
+    conv_id = "conv_stale_reconcile"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_rec",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="stale_1",
+    )
+    # Turn 1 stuck in 'accepted', but archived in completed_tasks!
+    store.append_turn(
+        conversation_id=conv_id,
+        task_id="stale_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="User",
+        requester_id="u1",
+        correlation_id="cs_1",
+        problem_text="Crashed before turn finalization",
+        task_status="accepted",
+    )
+    tm.task_archive_repository.save_completed_task(
+        archive_id="arch_stale_1",
+        task_id="stale_1",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        team_id="team_rec",
+        task_json=json.dumps({"task_id": "stale_1"}),
+        status=ProgressState.FAILED.value,
+    )
+    for i in (2, 3):
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"stale_{i}",
+            followup_to_task_id=f"stale_{i - 1}",
+            owner_agent_id="lead_1",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"cs_{i}",
+            problem_text=f"Later turn {i}",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"stale_{i}",
+            task_status="completed",
+            final_answer_text=f"Answer {i}",
+            turn_summary_text=f"Summary {i}",
+        )
+    compactor = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        )
+    )
+    res = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert res.compacted is True
+    t1 = store.get_turn_by_task_id("stale_1")
+    assert t1 is not None and t1["task_status"] == "failed"
+
+
+def test_compaction_budget_ignores_unprojected_execution_history_text(tmp_path: Path) -> None:
+    """Large execution_history_text must not trigger premature watermark compaction when projected native history is tiny."""
+    store = _store(tmp_path)
+    conv_id = "conv_exec_history_budget"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_bud",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="eb_1",
+    )
+    huge_exec_trace = "TOOL TRACE LINE\n" * 4000
+    for i in (1, 2):
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"eb_{i}",
+            followup_to_task_id=f"eb_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"ceb_{i}",
+            problem_text=f"Short question {i}",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"eb_{i}",
+            task_status="completed",
+            final_answer_text=f"Short answer {i}",
+            turn_summary_text=f"Summary {i}",
+            execution_history_text=huge_exec_trace,
+        )
+    compactor = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=20_000,
+            max_active_history_tokens=4_000,
+            target_active_history_tokens=2_000,
+            trigger_turn_count=20,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        )
+    )
+    res = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert res.compacted is False
+
+
+def test_topic_checkpoint_trimming_propagates_to_summary_trimmed_for_heuristic_and_llm(
+    tmp_path: Path,
+) -> None:
+    """Exceeding topic count or per-topic list caps sets summary_trimmed=True and reports trimmed_fields."""
+    from strands.models import Model
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+
+    # 1. Heuristic compactor hitting 24-entry topic cap propagates topic trim fields.
+    store_h = _store(tmp_path / "heur")
+    conv_h = "conv_trim_heur"
+    store_h.ensure_thread(
+        conversation_id=conv_h,
+        team_id="team_trim",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="th_1",
+    )
+    for i in range(1, 28):
+        store_h.append_turn(
+            conversation_id=conv_h,
+            task_id=f"th_{i}",
+            followup_to_task_id=f"th_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"cth_{i}",
+            problem_text=f"Topic: billing\nEnsure requirement item {i} is satisfied.",
+            task_status="completed",
+        )
+        store_h.update_turn_completion(
+            task_id=f"th_{i}",
+            task_status="completed",
+            final_answer_text=f"Confirmed item {i}.",
+            turn_summary_text=f"Item {i} done.",
+        )
+    comp_h = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        )
+    )
+    res_h = comp_h.compact_if_needed(store=store_h, conversation_id=conv_h)
+    assert res_h.compacted is True
+    assert res_h.summary_trimmed is True
+    ep_h = store_h.get_latest_context_epoch(conv_h)
+    assert ep_h is not None and ep_h["summary_json"].get("trimmed_fields")
+
+    # 2. LLM compactor exceeding 20-topic cap or 24-item topic list cap propagates topic trim fields.
+    oversized_topics = [
+        {
+            "topic_key": f"topic_{i:02d}",
+            "title": f"Topic {i:02d}",
+            "goals": [f"Goal {j}" for j in range(26)] if i == 1 else [f"Goal {i}"],
+            "last_turn_index": 1,
+        }
+        for i in range(1, 23)
+    ]
+
+    class _OversizedTopicModel(Model):
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "oversized-topic"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            payload = {
+                "summary_markdown": "Many topics.",
+                "active_topic": "topic_01",
+                "topics": oversized_topics,
+                "citations": {"turn_indexes": [1], "task_ids": ["tl_1"]},
+            }
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": "c1"}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(payload)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    store_l = _store(tmp_path / "llm")
+    conv_l = "conv_trim_llm"
+    store_l.ensure_thread(
+        conversation_id=conv_l,
+        team_id="team_trim",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="tl_1",
+    )
+    for i in (1, 2):
+        store_l.append_turn(
+            conversation_id=conv_l,
+            task_id=f"tl_{i}",
+            followup_to_task_id=f"tl_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"ctl_{i}",
+            problem_text=f"Turn {i}",
+            task_status="completed",
+        )
+        store_l.update_turn_completion(
+            task_id=f"tl_{i}",
+            task_status="completed",
+            final_answer_text=f"Answer {i}",
+            turn_summary_text=f"Summary {i}",
+        )
+    comp_l = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=_OversizedTopicModel(),
+    )
+    res_l = comp_l.compact_if_needed(store=store_l, conversation_id=conv_l)
+    assert res_l.compacted is True
+    assert res_l.summary_trimmed is True
+    ep_l = store_l.get_latest_context_epoch(conv_l)
+    trimmed_l = (ep_l or {}).get("summary_json", {}).get("trimmed_fields", [])
+    assert "topics" in trimmed_l
+    assert "topic.goals" in trimmed_l

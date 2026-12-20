@@ -80,6 +80,7 @@ class AssembledContext:
     visible_history_task_ids: tuple[str, ...] = ()
     current_user_block: str = ""
     layer2_snapshot_sha256: Optional[str] = None
+    layer2_snapshot_revision: Optional[int] = None
     layer2_delta_rev: int = 0
     layer2_deltas_text: str = ""
     working_brief_text: str = ""

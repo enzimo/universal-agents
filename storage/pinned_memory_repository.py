@@ -943,6 +943,21 @@ class _RelationalPinnedMemoryRepository:
             """,
             (row["bank"], row["team_id"], row["canonical_user_id"], row["memory_id"]),
         )
+        # Lock matching conversation threads BEFORE calling on_record_removed so the team
+        # coordination lock is always acquired last (matching prune_expired).
+        if not threads_already_locked:
+            bank = str(row.get("bank") or "")
+            scope_team = str(row.get("team_id") or "").strip() if bank == COREMEM_BANK else ""
+            scope_owner = str(row.get("canonical_user_id") or "").strip() if bank == USERMEM_BANK else ""
+            if scope_team or scope_owner:
+                lock_conversation_threads_for_snapshot_clear_in_tx(
+                    conn,
+                    self._dialect,
+                    team_id=scope_team or None,
+                    owner_canonical_user_id=scope_owner or None,
+                    match_any_scope=False,
+                )
+                threads_already_locked = True
         res_key, person_scope = fact_coordination_key(row)
         on_record_removed(
             conn,

@@ -6,6 +6,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from custom_agents.context_engine.native_history import (
+    format_canonical_assistant_turn_text,
+    format_canonical_user_turn_text,
+)
 from custom_agents.context_engine.topic_state import (
     StructuredTopicCheckpoint,
     coerce_topic_checkpoint,
@@ -32,6 +36,7 @@ from custom_agents.conversation_compaction.synopsis import (
 )
 from custom_agents.conversation_compaction.watermark_policy import (
     BatchCompactionPlan,
+    TERMINAL_HISTORY_TURN_STATUSES,
     resolve_watermark_thresholds,
     select_compaction_batch,
 )
@@ -295,6 +300,21 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             sections.append("## Current Request\n" + latest_request_text.strip())
         return "\n\n".join([section for section in sections if section]).strip()
 
+    def _render_projected_turn_for_budget(self, turn: Mapping[str, Any]) -> str:
+        """Render one turn using the same canonical text NativeHistoryProjector sends."""
+        user_text = format_canonical_user_turn_text(
+            turn.get("problem_text") or "",
+            task_id=str(turn.get("task_id") or "").strip() or None,
+            include_turn_ids=True,
+        )
+        artifacts = turn.get("artifact_summary") or turn.get("tool_artifact_manifest") or ()
+        asst_text = format_canonical_assistant_turn_text(
+            turn.get("final_answer_text") or "",
+            artifacts=artifacts if isinstance(artifacts, (list, tuple)) else (),
+            saved_outputs=self.config.saved_outputs,
+        )
+        return f"{user_text}\n\n{asst_text}"
+
     def _compact_batch(
         self,
         *,
@@ -304,18 +324,20 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
         warm_prefix: Optional[Mapping[str, Any]] = None,
         valid_memory_ids: Optional[Collection[str]] = None,
         timeout_seconds: Optional[float] = None,
+        latest_epoch: Optional[Mapping[str, Any]] = None,
     ) -> BatchCompactionOutcome:
-        del warm_prefix, timeout_seconds
+        del warm_prefix, timeout_seconds, latest_epoch
         merged_synopsis, trimmed_fields = HeuristicSlidingWindowCompactor._merge_synopsis_with_stats(
             self,
             previous_synopsis,
             turns,
         )
-        raw_checkpoint, _topic_trimmed = merge_topic_states_heuristic(
+        raw_checkpoint, topic_trimmed = merge_topic_states_heuristic(
             prior_checkpoint,
             turns,
             saved_outputs=self.config.saved_outputs,
         )
+        trimmed_fields = set(trimmed_fields) | set(topic_trimmed)
         # Keep model-facing summary and flat synopsis aligned with topic-keyed state so
         # resolved assumptions and cancelled next steps never linger in the prompt.
         topic_summary_md = render_topic_checkpoint_markdown(raw_checkpoint).strip()
@@ -480,6 +502,9 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             "rebake_required": True,
             "rebake_reason": "manual_compaction" if force else "batch_compaction",
             "thread_compaction_update": thread_compaction_update,
+            "expected_compacted_task_ids": [
+                str(t["task_id"]) for t in plan.turns_to_compact if t.get("task_id")
+            ],
         }
         if isinstance(latest_epoch, dict) and latest_epoch.get("context_epoch_id"):
             payload["expected_snapshot_revision"] = int(
@@ -531,10 +556,52 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             after_turn_index=effective_through,
         )
         turns = [turn for turn in turns if not is_memory_review_turn(turn)]
-        if exclude_task_id:
-            turns = [turn for turn in turns if turn["task_id"] != exclude_task_id]
-        raw_turns = [
+        all_post_epoch_turns = [
             turn for turn in turns if int(turn.get("turn_index") or 0) > effective_through
+        ]
+        # Before letting an unfinished earlier turn block compaction permanently,
+        # reconcile any stale turns whose tasks are already terminal/archived or cancelled.
+        has_unfinished_non_excluded = any(
+            (not exclude_task_id or turn.get("task_id") != exclude_task_id)
+            and str(turn.get("task_status") or "").strip().lower() not in TERMINAL_HISTORY_TURN_STATUSES
+            and not (
+                not str(turn.get("task_status") or "").strip()
+                and str(turn.get("final_answer_text") or "").strip()
+            )
+            for turn in all_post_epoch_turns
+        )
+        reconcile_fn = getattr(store, "reconcile_terminal_turns", None)
+        if has_unfinished_non_excluded and callable(reconcile_fn):
+            try:
+                reconciled_count = int(
+                    reconcile_fn(conversation_id, after_turn_index=effective_through) or 0
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Failed to reconcile stale unfinished turns before compaction; continuing with stored statuses: %s",
+                    exc,
+                )
+                reconciled_count = 0
+            if reconciled_count > 0:
+                turns = store.get_recent_turns(
+                    conversation_id,
+                    include_pending_delivery=False,
+                    after_turn_index=effective_through,
+                )
+                turns = [turn for turn in turns if not is_memory_review_turn(turn)]
+                all_post_epoch_turns = [
+                    turn for turn in turns if int(turn.get("turn_index") or 0) > effective_through
+                ]
+        # Keep any exclude_task_id turn in the barrier sequence as non-compactable so
+        # compaction never skips over an earlier unfinished excluded turn and loses its answer.
+        barrier_turns = [
+            ({**turn, "task_status": "in_progress"} if exclude_task_id and turn.get("task_id") == exclude_task_id else turn)
+            for turn in all_post_epoch_turns
+        ]
+        raw_turns = [
+            turn
+            for turn in all_post_epoch_turns
+            if not exclude_task_id or turn.get("task_id") != exclude_task_id
         ]
         candidate = self._candidate_prompt_context(
             thread=thread,
@@ -559,9 +626,11 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             min_batch_turns=self.config.min_batch_turns,
         )
         plan = select_compaction_batch(
-            turns=raw_turns,
+            turns=barrier_turns,
             thresholds=thresholds,
-            estimate_turn_tokens=lambda turn: self.estimate_prompt_tokens(self._render_raw_turn(dict(turn))),
+            estimate_turn_tokens=lambda turn: self.estimate_prompt_tokens(
+                self._render_projected_turn_for_budget(turn)
+            ),
             base_tokens=base_tokens,
             force=force,
         )
@@ -626,13 +695,19 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 )
                 resolved_memory_ids = frozenset()
         turns_to_compact = list(plan.turns_to_compact)
+        effective_timeout = (
+            self.config.compaction_timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
         outcome = self._compact_batch(
             previous_synopsis=previous_synopsis,
             prior_checkpoint=prior_checkpoint,
             turns=turns_to_compact,
             warm_prefix=warm_prefix,
             valid_memory_ids=resolved_memory_ids,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=effective_timeout,
+            latest_epoch=latest_epoch if isinstance(latest_epoch, Mapping) else None,
         )
 
         new_summarized_through = int(turns_to_compact[-1]["turn_index"])

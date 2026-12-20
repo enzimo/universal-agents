@@ -1612,7 +1612,18 @@ def render_topic_checkpoint_markdown(checkpoint: StructuredTopicCheckpoint | Map
             for dec in topic.decisions[-12:]:
                 suffix = f" [turn {dec.turn_index}]" if dec.turn_index else ""
                 tag = "" if dec.evidence_confirmed else " (stated, unconfirmed)"
-                lines.append(f"- {dec.value}{tag}{suffix}")
+                dec_key = str(dec.key or "").strip()
+                label = (
+                    f"{dec_key}: {dec.value}"
+                    if dec_key
+                    and dec_key.lower() not in {"general", "decision", "item"}
+                    and dec_key.lower() not in dec.value.lower()
+                    else dec.value
+                )
+                lines.append(f"- {label}{tag}{suffix}")
+        if topic.rationales:
+            lines.append("Rationales:")
+            lines.extend(f"- {item}" for item in topic.rationales[-6:])
         if topic.unconfirmed_changes:
             lines.append("Unconfirmed / Pending Notes:")
             lines.extend(f"- {item}" for item in topic.unconfirmed_changes[-6:])
@@ -1628,11 +1639,17 @@ def render_topic_checkpoint_markdown(checkpoint: StructuredTopicCheckpoint | Map
         if topic.important_facts:
             lines.append("Important Facts:")
             lines.extend(f"- {item}" for item in topic.important_facts[-12:])
+        if topic.tool_results:
+            lines.append("Tool Results:")
+            lines.extend(f"- {item}" for item in topic.tool_results[-6:])
         if topic.artifacts:
             lines.append("Artifacts:")
             for art in topic.artifacts[-8:]:
                 detail = f" ({art.summary_text})" if art.summary_text else ""
                 lines.append(f"- {art.artifact_type}: {art.storage_path}{detail}")
+        if topic.rejected_approaches:
+            lines.append("Rejected Approaches:")
+            lines.extend(f"- {item}" for item in topic.rejected_approaches[-6:])
         if topic.pending_user_asks:
             lines.append("Pending User Asks:")
             lines.extend(f"- {item}" for item in topic.pending_user_asks[-6:])
@@ -1650,6 +1667,10 @@ def render_topic_checkpoint_markdown(checkpoint: StructuredTopicCheckpoint | Map
         if topic.next_step_intent:
             lines.append(f"Next Step Intent: {topic.next_step_intent}")
         blocks.append("\n".join(lines))
+    if model.citations.memory_ids:
+        blocks.append(
+            "Referenced Memory IDs: " + ", ".join(model.citations.memory_ids[-16:])
+        )
     return "\n\n".join(blocks)
 
 

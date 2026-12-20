@@ -8,6 +8,7 @@ from ua_kernel.turn_errors import TurnActionRefused
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
 import asyncio
+import contextvars
 import hashlib
 import mimetypes
 import sys
@@ -1855,6 +1856,20 @@ class LLMTurnExecutor:
             logger=self.logger,
         )
 
+    async def _run_off_lane_context_compaction(
+        self,
+        reason: ContextCompactionReason,
+        request: ContextAssemblyRequest,
+    ) -> Any:
+        """Run overflow/recovery compaction off the task operations lane."""
+        ctx = contextvars.copy_context()
+        return await asyncio.to_thread(
+            ctx.run,
+            self._require_context().compact,
+            reason,
+            request,
+        )
+
     async def _assemble_context_with_recovery(
         self,
         *,
@@ -1877,8 +1892,7 @@ class LLMTurnExecutor:
             for attempt in range(1, max_attempts + 1):
                 compaction_result = None
                 try:
-                    compaction_result = await self.tasks.runtime.run(
-                        self._require_context().compact,
+                    compaction_result = await self._run_off_lane_context_compaction(
                         ContextCompactionReason.OVERFLOW_RECOVERY,
                         request,
                     )
@@ -3238,6 +3252,12 @@ class LLMTurnExecutor:
                             "layer2_system_block": (
                                 stable_prompt if deliver_layer2_in_system else ""
                             ),
+                            "layer2_snapshot_revision": getattr(
+                                turn.assembly, "layer2_snapshot_revision", None
+                            ),
+                            "layer2_snapshot_sha256": getattr(
+                                turn.assembly, "layer2_snapshot_sha256", None
+                            ),
                         }
                     prompt_input_summary = _strands_prompt_input_summary(
                         strands_prompt_input
@@ -3511,8 +3531,7 @@ class LLMTurnExecutor:
             turn.provider_retry_attempt += 1
             compaction_result = None
             try:
-                compaction_result = await self.tasks.runtime.run(
-                    self._require_context().compact,
+                compaction_result = await self._run_off_lane_context_compaction(
                     ContextCompactionReason.OVERFLOW_RECOVERY,
                     turn.context_request,
                 )

@@ -297,6 +297,7 @@ class DefaultContextEngine:
         person_role_context = self.adapters.build_person_role_context(request.incoming_meta)
 
         layer2_snapshot_sha256: Optional[str] = None
+        layer2_snapshot_revision: Optional[int] = None
         layer2_delta_rev = 0
         layer2_deltas_text = ""
         reconciled_deltas: list[dict[str, Any]] = []
@@ -334,6 +335,7 @@ class DefaultContextEngine:
                 degraded_sections=degraded_sections,
             )
             layer2_snapshot_sha256 = reconciled.snapshot_sha256
+            layer2_snapshot_revision = int(reconciled.snapshot_revision)
             layer2_delta_rev = reconciled.delta_rev
             reconciled_deltas = list(reconciled.deltas)
             layer2_deltas_text = render_context_deltas(reconciled_deltas)
@@ -349,13 +351,16 @@ class DefaultContextEngine:
                         volatility="stable",
                     )
                 )
-            _, turn_memory_sections = self._hydrate_memory_tiers(
+            non_pinned_stable_sections, turn_memory_sections = self._hydrate_memory_tiers(
                 request=request,
                 incoming_task=incoming_task,
                 is_focused=is_focused,
                 degraded_sections=degraded_sections,
                 skip_pinned_banks=True,
             )
+            for memory_section in non_pinned_stable_sections:
+                sections.append(memory_section)
+                stable_parts.append(memory_section.text)
             turn_memory_sections = [*memory_warnings, *turn_memory_sections]
         else:
             self._append_prompt_section(
@@ -1022,6 +1027,7 @@ class DefaultContextEngine:
             visible_history_task_ids=visible_history_task_ids,
             current_user_block=current_user_block,
             layer2_snapshot_sha256=layer2_snapshot_sha256,
+            layer2_snapshot_revision=layer2_snapshot_revision,
             layer2_delta_rev=layer2_delta_rev,
             layer2_deltas_text=layer2_deltas_text,
             working_brief_text=working_brief_text,
@@ -1089,6 +1095,8 @@ class DefaultContextEngine:
             conversation_id=conversation_id,
             latest_request_text=getattr(request.incoming_content, "problem_statement", "") or "",
             exclude_task_id=getattr(request.incoming_content, "task_id", None),
+            force=(reason == ContextCompactionReason.OVERFLOW_RECOVERY),
+            trigger=str(reason),
         )
 
     def after_turn(self, request: TurnFinalizationRequest) -> None:

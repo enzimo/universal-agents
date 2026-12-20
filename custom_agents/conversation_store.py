@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
 from datetime import datetime
@@ -687,4 +687,21 @@ class ConversationStore:
         return self._repository.purge_terminal_or_orphaned_working_briefs(
             older_than_iso=older_than_iso,
             live_task_ids=live_task_ids,
+        )
+
+    def reconcile_terminal_turns_for_tasks(
+        self,
+        task_statuses: Mapping[str, str],
+    ) -> int:
+        return self._repository.reconcile_terminal_turns_for_tasks(task_statuses)
+
+    def reconcile_terminal_turns(
+        self,
+        conversation_id: str,
+        *,
+        after_turn_index: int = 0,
+    ) -> int:
+        return self._repository.reconcile_terminal_turns(
+            conversation_id,
+            after_turn_index=after_turn_index,
         )

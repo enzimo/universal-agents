@@ -83,9 +83,17 @@ def collect_authoritative_turn_references(
             str(path).strip() for path in prior_checkpoint.citations.artifact_manifest_paths if str(path).strip()
         )
         for topic in prior_checkpoint.topics.values():
+            for dec in topic.decisions:
+                if dec.evidence_confirmed:
+                    if dec.turn_index is not None and int(dec.turn_index) > 0:
+                        turn_indexes.add(int(dec.turn_index))
+                    if dec.task_id and str(dec.task_id).strip():
+                        task_ids.add(str(dec.task_id).strip())
             for art in topic.artifacts:
                 if art.storage_path:
                     artifact_paths.add(str(art.storage_path).strip())
+                if art.turn_index is not None and int(art.turn_index) > 0:
+                    turn_indexes.add(int(art.turn_index))
 
     for turn in turns:
         t_idx = int(turn.get("turn_index") or 0)
@@ -379,9 +387,14 @@ def verify_checkpoint_gate1(
             "important_facts",
             "rationales",
             "active_assumptions",
+            "resolved_assumptions",
+            "unconfirmed_changes",
+            "tool_results",
+            "rejected_approaches",
             "open_risks",
             "open_questions",
             "pending_user_asks",
+            "cancelled_items",
         ):
             items = getattr(topic, list_attr, None)
             if isinstance(items, list) and items:

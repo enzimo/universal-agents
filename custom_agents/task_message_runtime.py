@@ -52,6 +52,7 @@ from custom_agents.conversation_attachments import (
 )
 from custom_agents._ports import SENT_FILES_PORT
 from custom_agents.conversation_runtime import (
+    background_compaction_scheduler_for_agent,
     ensure_task_conversation_context,
     finalize_conversation_turn,
     record_task_conversation_history,
@@ -916,6 +917,7 @@ async def handle_secure_credential_collection_result(
                 summary_generator=self.stores.conversation_summary_generator,
                 publish=getattr(self, "_publish_turn_outbound", None),
                 agent_name=getattr(self, "name", None),
+                schedule_background=background_compaction_scheduler_for_agent(self),
             )
             await self.notify_context_after_turn(
                 task_info=parent_task_info,
@@ -957,6 +959,7 @@ async def handle_secure_credential_collection_result(
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
                 summary_generator=self.stores.conversation_summary_generator,
+                schedule_background=background_compaction_scheduler_for_agent(self),
             )
             await self.notify_context_after_turn(
                 task_info=parent_task_info,
@@ -2423,6 +2426,7 @@ async def apply_task_processing_result(
                     summary_generator=self.stores.conversation_summary_generator,
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
+                    schedule_background=background_compaction_scheduler_for_agent(self),
                 )
                 await self.notify_context_after_turn(
                     task_info=task_info,

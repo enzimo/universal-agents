@@ -47,7 +47,7 @@ import logging
 import threading
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Dict, List, Optional
 
 from access_control.ownership import conversation_continuation
 from custom_agents.conversation_attachments import AdmittedRequestFiles
@@ -620,6 +620,38 @@ _IN_FLIGHT_COMPACTIONS_LOCK = threading.Lock()
 _IN_FLIGHT_COMPACTIONS: set[str] = set()
 
 
+def background_compaction_scheduler_for_agent(
+    agent: Any,
+) -> Optional[Callable[[Coroutine[Any, Any, None]], asyncio.Task[Any]]]:
+    """Return a tracked background task scheduler bound to ``agent.turn_execution.background_compaction_tasks``."""
+    turn_execution = getattr(agent, "turn_execution", None)
+    tasks = getattr(turn_execution, "background_compaction_tasks", None)
+    if not isinstance(tasks, set):
+        return None
+
+    def _schedule(coro: Coroutine[Any, Any, None]) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
+    return _schedule
+
+
+async def cancel_agent_background_compactions(agent: Any) -> None:
+    """Cancel and await any tracked post-turn compaction tasks on agent shutdown."""
+    turn_execution = getattr(agent, "turn_execution", None)
+    tasks = getattr(turn_execution, "background_compaction_tasks", None)
+    if not isinstance(tasks, set) or not tasks:
+        return
+    snapshot = list(tasks)
+    for task in snapshot:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*snapshot, return_exceptions=True)
+    tasks.clear()
+
+
 def _supports_kwarg(fn: Any, name: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -647,8 +679,14 @@ async def finalize_conversation_turn(
     summary_generator: Optional[ConversationSummaryGeneratorHandle] = None,
     publish: Optional[Callable[..., Awaitable[Any]]] = None,
     agent_name: Optional[str] = None,
+    schedule_background: Optional[Callable[[Coroutine[Any, Any, None]], Any]] = None,
 ) -> None:
-    """Persist detached turn data in Stage 1, then run single-flight off-lane compaction in Stage 2."""
+    """Persist detached turn data in Stage 1, then run single-flight off-lane compaction in Stage 2.
+
+    When ``schedule_background`` is supplied, Stage 2 is scheduled on the caller's
+    tracked background task registry so finished answers publish without waiting
+    for post-turn compaction. When omitted, Stage 2 runs inline off the task lane.
+    """
     task_id = getattr(getattr(task_info, "task", None), "task_id", None)
     warm_prefix = pop_warm_compaction_prefix(task_id)
 
@@ -673,22 +711,14 @@ async def finalize_conversation_turn(
         return
 
     conversation_id = str(stage1_meta["conversation_id"])
-    with _IN_FLIGHT_COMPACTIONS_LOCK:
-        if conversation_id in _IN_FLIGHT_COMPACTIONS:
-            logger.info(
-                "[%s] Skipping post-turn compaction because one is already in flight for this conversation. "
-                "event=conversation_compaction_skipped_in_flight conversation_id=%s task_id=%s",
-                agent_id,
-                conversation_id,
-                task_id or "unknown",
-            )
-            return
-        _IN_FLIGHT_COMPACTIONS.add(conversation_id)
-
+    # Complete all setup before reserving the single-flight marker so any setup
+    # error cannot leave a stale entry in _IN_FLIGHT_COMPACTIONS.
     if warm_prefix is not None:
         warm_prefix["assistant_reply_text"] = str(stage1_meta.get("final_answer_text") or "")
 
     meta_snapshot = deepcopy(getattr(task_info, "meta", None))
+    header_snapshot = deepcopy(getattr(task_info, "header", None))
+    parent_task_id = getattr(getattr(task_info, "task", None), "parent_task_id", None)
     raw_timeout = getattr(
         getattr(conversation_compactor, "config", None),
         "compaction_timeout_seconds",
@@ -699,73 +729,138 @@ async def finalize_conversation_turn(
     accepts_warm = _supports_kwarg(compact_fn, "warm_prefix")
     accepts_timeout = _supports_kwarg(compact_fn, "timeout_seconds")
 
-    def _run_off_lane_compaction() -> Any:
-        try:
-            from custom_agents.person_model_runtime import summaries_with_person_model
+    async def _run_stage2_compaction() -> None:
+        with _IN_FLIGHT_COMPACTIONS_LOCK:
+            if conversation_id in _IN_FLIGHT_COMPACTIONS:
+                logger.info(
+                    "[%s] Skipping post-turn compaction because one is already in flight for this conversation. "
+                    "event=conversation_compaction_skipped_in_flight conversation_id=%s task_id=%s",
+                    agent_id,
+                    conversation_id,
+                    task_id or "unknown",
+                )
+                return
+            _IN_FLIGHT_COMPACTIONS.add(conversation_id)
 
-            with summaries_with_person_model(meta_snapshot):
-                kwargs: Dict[str, Any] = {
-                    "store": conversation_store,
-                    "conversation_id": conversation_id,
-                    "latest_request_text": "",
-                }
-                if warm_prefix is not None and accepts_warm:
-                    kwargs["warm_prefix"] = warm_prefix
-                if accepts_timeout:
-                    kwargs["timeout_seconds"] = timeout_seconds
-                return compact_fn(**kwargs)
-        finally:
+        worker_state = {"entered": False, "abandoned": False}
+
+        def _run_off_lane_compaction() -> Any:
             with _IN_FLIGHT_COMPACTIONS_LOCK:
-                _IN_FLIGHT_COMPACTIONS.discard(conversation_id)
+                if worker_state["abandoned"]:
+                    return None
+                worker_state["entered"] = True
+            try:
+                from custom_agents.person_model_runtime import summaries_with_person_model
 
-    # Allow a generous outer safety buffer when the compactor enforces a shared deadline
-    # internally so async cancellation + heuristic fallback always finish cleanly.
-    outer_timeout = timeout_seconds + 5.0 if accepts_timeout else timeout_seconds
-    compaction_result = None
-    try:
-        compaction_result = await asyncio.wait_for(
-            asyncio.to_thread(_run_off_lane_compaction),
-            timeout=outer_timeout,
-        )
-    except asyncio.TimeoutError:
-        logger.warning(
-            "[%s] Post-turn conversation compaction timed out after %.2fs; "
-            "turn completion is already persisted. "
-            "event=conversation_compaction_timeout conversation_id=%s task_id=%s timeout_seconds=%.2f",
-            agent_id,
-            timeout_seconds,
-            conversation_id,
-            task_id or "unknown",
-            timeout_seconds,
-        )
-        return
-    except Exception as exc:
-        logger.warning(
-            "[%s] Post-turn conversation compaction failed; turn completion is already persisted. "
-            "event=conversation_compaction_failed conversation_id=%s task_id=%s error_type=%s error=%s",
-            agent_id,
-            conversation_id,
-            task_id or "unknown",
-            type(exc).__name__,
-            exc,
-        )
+                with summaries_with_person_model(meta_snapshot):
+                    kwargs: Dict[str, Any] = {
+                        "store": conversation_store,
+                        "conversation_id": conversation_id,
+                        "latest_request_text": "",
+                    }
+                    if warm_prefix is not None and accepts_warm:
+                        kwargs["warm_prefix"] = warm_prefix
+                    if accepts_timeout:
+                        kwargs["timeout_seconds"] = timeout_seconds
+                    return compact_fn(**kwargs)
+            finally:
+                with _IN_FLIGHT_COMPACTIONS_LOCK:
+                    _IN_FLIGHT_COMPACTIONS.discard(conversation_id)
+
+        # Allow a generous outer safety buffer when the compactor enforces a shared deadline
+        # internally so async cancellation + heuristic fallback always finish cleanly.
+        outer_timeout = timeout_seconds + 5.0 if accepts_timeout else timeout_seconds
+        compaction_result = None
+        try:
+            compaction_result = await asyncio.wait_for(
+                asyncio.to_thread(_run_off_lane_compaction),
+                timeout=outer_timeout,
+            )
+        except asyncio.CancelledError:
+            logger.info(
+                "[%s] Post-turn conversation compaction cancelled; turn completion is already persisted. "
+                "event=conversation_compaction_cancelled conversation_id=%s task_id=%s",
+                agent_id,
+                conversation_id,
+                task_id or "unknown",
+            )
+            raise
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[%s] Post-turn conversation compaction timed out after %.2fs; "
+                "turn completion is already persisted. "
+                "event=conversation_compaction_timeout conversation_id=%s task_id=%s timeout_seconds=%.2f",
+                agent_id,
+                timeout_seconds,
+                conversation_id,
+                task_id or "unknown",
+                timeout_seconds,
+            )
+            return
+        except Exception as exc:
+            logger.warning(
+                "[%s] Post-turn conversation compaction failed; turn completion is already persisted. "
+                "event=conversation_compaction_failed conversation_id=%s task_id=%s error_type=%s error=%s",
+                agent_id,
+                conversation_id,
+                task_id or "unknown",
+                type(exc).__name__,
+                exc,
+            )
+            return
+        finally:
+            # If setup/to_thread failed or this coroutine was cancelled before the
+            # worker thread entered its try/finally block, release the marker here
+            # and mark the queued worker abandoned so it exits immediately if started.
+            with _IN_FLIGHT_COMPACTIONS_LOCK:
+                if not worker_state["entered"]:
+                    worker_state["abandoned"] = True
+                    _IN_FLIGHT_COMPACTIONS.discard(conversation_id)
+
+        if compaction_result is not None and getattr(compaction_result, "summary_trimmed", False):
+            await maybe_notify_conversation_summary_trimmed(
+                conversation_store=conversation_store,
+                conversation_id=conversation_id,
+                compaction_result=compaction_result,
+                task_id=task_id,
+                parent_task_id=parent_task_id,
+                msg_meta=meta_snapshot,
+                msg_header=header_snapshot,
+                agent_id=agent_id,
+                agent_name=agent_name or named_agent_type,
+                publish=publish,
+                operations_runtime=getattr(task_manager, "operations_runtime", None),
+                logger=logger,
+            )
+
+    if schedule_background is not None:
+        with _IN_FLIGHT_COMPACTIONS_LOCK:
+            if conversation_id in _IN_FLIGHT_COMPACTIONS:
+                logger.info(
+                    "[%s] Skipping post-turn compaction because one is already in flight for this conversation. "
+                    "event=conversation_compaction_skipped_in_flight conversation_id=%s task_id=%s",
+                    agent_id,
+                    conversation_id,
+                    task_id or "unknown",
+                )
+                return
+        coro = _run_stage2_compaction()
+        try:
+            schedule_background(coro)
+        except Exception as exc:
+            coro.close()
+            logger.warning(
+                "[%s] Failed to schedule background post-turn compaction; turn completion is already persisted. "
+                "event=conversation_compaction_schedule_failed conversation_id=%s task_id=%s error_type=%s error=%s",
+                agent_id,
+                conversation_id,
+                task_id or "unknown",
+                type(exc).__name__,
+                exc,
+            )
         return
 
-    if compaction_result is not None and getattr(compaction_result, "summary_trimmed", False):
-        await maybe_notify_conversation_summary_trimmed(
-            conversation_store=conversation_store,
-            conversation_id=conversation_id,
-            compaction_result=compaction_result,
-            task_id=task_id,
-            parent_task_id=getattr(getattr(task_info, "task", None), "parent_task_id", None),
-            msg_meta=getattr(task_info, "meta", None),
-            msg_header=getattr(task_info, "header", None),
-            agent_id=agent_id,
-            agent_name=agent_name or named_agent_type,
-            publish=publish,
-            operations_runtime=getattr(task_manager, "operations_runtime", None),
-            logger=logger,
-        )
+    await _run_stage2_compaction()
 
 
 def _finalize_conversation_turn_storage(

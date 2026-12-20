@@ -147,14 +147,9 @@ def format_canonical_assistant_turn_text(
             continue
         artifact_type = artifact.get("artifact_type") or artifact.get("type") or "artifact"
         storage_path = artifact.get("storage_path") or artifact.get("path") or "(path unavailable)"
-        summary = artifact.get("summary_text") or artifact.get("summary") or ""
-        item = f"{artifact_type}: {storage_path}"
-        if summary:
-            item = (
-                f"{item} "
-                f"({_truncate_artifact_summary(str(summary), max_tokens=60, estimate_tokens_fn=estimate_tokens_fn)})"
-            )
-        artifact_items.append(item)
+        # Keep only artifact type and storage path in native assistant messages so untrusted
+        # external tool output summaries are never replayed unfenced in the assistant's voice.
+        artifact_items.append(f"{artifact_type}: {storage_path}")
     if len(artifact_list) > 5:
         artifact_items.append(f"+{len(artifact_list) - 5} more omitted")
     rendered = f"{body}\n\n[Saved turn outputs: {'; '.join(artifact_items)}]" if artifact_items else body

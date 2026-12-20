@@ -122,7 +122,9 @@ from ua_kernel.agent_constants import MESSAGE_FILL_NAME
 from custom_agents.agent_result_transformers import load_agent_result_transformer
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_runtime import (
+    background_compaction_scheduler_for_agent,
     build_conversation_prompt_context,
+    cancel_agent_background_compactions,
     finalize_conversation_turn,
 )
 from custom_agents.conversation_summary import (
@@ -3587,6 +3589,7 @@ class UniversalAgent(BaseModel):
             task_status=task_status,
             publish=getattr(self, "_publish_turn_outbound", None),
             agent_name=getattr(self, "name", None),
+            schedule_background=background_compaction_scheduler_for_agent(self),
         )
         await self.notify_context_after_turn(
             task_info=task_info, task_status=task_status
@@ -4625,6 +4628,7 @@ class UniversalAgent(BaseModel):
     ) -> None:
         self._cancel_scheduler_pass()
         await close_pending_work(self)
+        await cancel_agent_background_compactions(self)
         unregister_local_worker(self.id)
         if self._local_schedule_task is not None:
             self._local_schedule_task.cancel()

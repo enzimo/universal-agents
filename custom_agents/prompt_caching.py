@@ -129,18 +129,28 @@ def record_warm_compaction_prefix(
     messages: Any = None,
     reasoning_effort: Optional[str] = None,
     included_task_ids: Any = None,
+    snapshot_revision: Optional[int] = None,
+    base_snapshot_sha256: Optional[str] = None,
 ) -> None:
     """Record an immutable live request prefix snapshot for prefix-matched warm compaction."""
 
     cleaned_task = str(task_id or "").strip()
     if not cleaned_task or not system_prompt:
         return
+    # Follow Strands' split_system_prompt semantics so both string-only providers
+    # (OpenAIModel, OpenAIResponsesModel) and block-list providers (AnthropicModel,
+    # BedrockModel, LiteLLMModel) receive the identical Layer-1 + Layer-2 system prompt.
     if isinstance(system_prompt, str):
         sys_str: Optional[str] = system_prompt
-        sys_blocks: Any = None
+        sys_blocks: Any = [{"text": system_prompt}]
     elif isinstance(system_prompt, list):
-        sys_str = None
         sys_blocks = copy.deepcopy(system_prompt)
+        text_parts = [
+            block["text"]
+            for block in sys_blocks
+            if isinstance(block, Mapping) and isinstance(block.get("text"), str)
+        ]
+        sys_str = "\n".join(text_parts) if text_parts else None
     else:
         return
     cleaned_included = frozenset(
@@ -155,6 +165,8 @@ def record_warm_compaction_prefix(
         "tool_specs": copy.deepcopy(list(tool_specs)) if isinstance(tool_specs, Sequence) else None,
         "messages": _strip_message_tracking_ids(messages),
         "included_task_ids": cleaned_included,
+        "snapshot_revision": int(snapshot_revision) if snapshot_revision is not None else None,
+        "base_snapshot_sha256": str(base_snapshot_sha256 or "").strip() or None,
         "cache_enabled": cache_config is not None,
         "cache_config": copy.copy(cache_config) if cache_config is not None else None,
     }

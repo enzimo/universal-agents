@@ -28,6 +28,7 @@ from custom_agents.prompt_caching import (
     clone_model_with_cache_config,
     compute_prompt_cache_key,
     is_upkeep_agent_type,
+    pop_warm_compaction_prefix,
     prompt_caching_policy_from_mapping,
     record_warm_compaction_prefix,
     resolve_cache_ttl,
@@ -884,6 +885,8 @@ def _resolve_call_runtime_fields(
         "team_id": team_id,
         "task_id": task_id,
         "included_task_ids": list(turn_map.get("included_task_ids") or ()),
+        "layer2_snapshot_revision": turn_map.get("layer2_snapshot_revision"),
+        "layer2_snapshot_sha256": turn_map.get("layer2_snapshot_sha256"),
         "stable_prompt": stable_prompt,
         "stable_first_block": stable_first_block,
         "layer2_system_block": layer2_system_block,
@@ -1105,24 +1108,12 @@ def register_prompt_cache_middleware(
         )
 
         base_model = context.model
-        if (
-            cache_config is not None
-            and not fields["is_one_shot"]
+        can_record_warm_prefix = bool(
+            not fields["is_one_shot"]
             and not fields["is_background_upkeep"]
             and fields["task_id"]
             and effective_system_prompt
-        ):
-            record_warm_compaction_prefix(
-                task_id=str(fields["task_id"]),
-                provider=provider,
-                model_id=model_id,
-                system_prompt=effective_system_prompt,
-                cache_config=cache_config,
-                tool_specs=context.tool_specs,
-                messages=context.messages,
-                reasoning_effort=fields["reasoning_effort"],
-                included_task_ids=fields["included_task_ids"],
-            )
+        )
 
         async def _call_stream(
             active_cfg: Optional[CacheConfig],
@@ -1136,8 +1127,27 @@ def register_prompt_cache_middleware(
                 system_prompt=effective_system_prompt,
                 dynamic_trailing_blocks=effective_trailing_blocks,
             )
+            recorded_for_attempt = False
             try:
                 async for event in next_fn(scoped_context):
+                    if not recorded_for_attempt and can_record_warm_prefix:
+                        recorded_for_attempt = True
+                        if active_cfg is not None:
+                            record_warm_compaction_prefix(
+                                task_id=str(fields["task_id"]),
+                                provider=provider,
+                                model_id=model_id,
+                                system_prompt=effective_system_prompt,
+                                cache_config=active_cfg,
+                                tool_specs=context.tool_specs,
+                                messages=context.messages,
+                                reasoning_effort=fields["reasoning_effort"],
+                                included_task_ids=fields["included_task_ids"],
+                                snapshot_revision=fields.get("layer2_snapshot_revision"),
+                                base_snapshot_sha256=fields.get("layer2_snapshot_sha256"),
+                            )
+                        else:
+                            pop_warm_compaction_prefix(str(fields["task_id"]))
                     yield event
             finally:
                 sync_learned_model_state(scoped_model, base_model)

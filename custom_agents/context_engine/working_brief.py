@@ -475,11 +475,16 @@ class WorkingBriefManager:
             owner_canonical_user_id=owner_canonical_user_id,
         )
 
-        # Seed topic checkpoint from latest epoch's topic_states_json; fall back to same-epoch
-        # persisted checkpoint state so in-flight topic state survives waits and restarts.
+        # Seed topic checkpoint from latest epoch's topic_states (only when non-empty topics exist
+        # so empty snapshot_init rows still fall back to same-epoch persisted checkpoint state).
+        raw_epoch_topics = (
+            latest_epoch.get("topic_states")
+            if isinstance(latest_epoch, Mapping) and isinstance(latest_epoch.get("topic_states"), Mapping)
+            else None
+        )
         epoch_topic_seed = (
-            latest_epoch.get("topic_states_json")
-            if isinstance(latest_epoch, Mapping) and isinstance(latest_epoch.get("topic_states_json"), Mapping)
+            raw_epoch_topics
+            if isinstance(raw_epoch_topics, Mapping) and bool(raw_epoch_topics.get("topics"))
             else None
         )
         persisted_seed = None

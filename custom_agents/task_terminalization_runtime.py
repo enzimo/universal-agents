@@ -934,10 +934,21 @@ async def seconds_until_next_terminalization_retry(agent: Any) -> float | None:
     )
 
 
+def _recovered_closed_turn_status(closed_state: str | None) -> str:
+    state = str(closed_state or "").strip().lower()
+    if state in {"cancelled", "canceled", "abandoned"}:
+        return ProgressState.CANCELLED.value
+    if state == "completed":
+        return ProgressState.COMPLETED.value
+    return ProgressState.FAILED.value
+
+
 async def _finalize_recovered_failed_turn(
     agent: Any,
     manager: Any,
     task_info: Any,
+    *,
+    task_status: str = ProgressState.FAILED.value,
 ) -> None:
     task_id = task_info.task.task_id
     finalize_turn = getattr(agent, "finalize_conversation_turn", None)
@@ -945,12 +956,12 @@ async def _finalize_recovered_failed_turn(
     finalized_ok = False
     if callable(finalize_turn):
         try:
-            await finalize_turn(task_info, task_status=ProgressState.FAILED.value)
+            await finalize_turn(task_info, task_status=task_status)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - best-effort sweep cleanup
             logger.warning(
-                "Failed to finalize conversation turn for recovered FAILED task. "
+                "Failed to finalize conversation turn for recovered terminal task. "
                 "event=recovered_failed_finalize_conversation_error task_id=%s agent_id=%s error_type=%s",
                 task_id,
                 getattr(agent, "id", "-"),
@@ -962,7 +973,7 @@ async def _finalize_recovered_failed_turn(
         # UniversalAgent.finalize_conversation_turn already calls
         # notify_context_after_turn; only call it directly when absent.
         try:
-            await notify_context(task_info=task_info, task_status=ProgressState.FAILED.value)
+            await notify_context(task_info=task_info, task_status=task_status)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - best-effort sweep cleanup
@@ -1062,6 +1073,13 @@ async def _notify_single_failed_candidate(
             getattr(agent, "id", "-"),
             closed_state,
         )
+        if not turn_finalized:
+            await _finalize_recovered_failed_turn(
+                agent,
+                manager,
+                task_info,
+                task_status=_recovered_closed_turn_status(closed_state),
+            )
         await mark_requester_notified_best_effort(
             agent,
             manager,
@@ -1086,6 +1104,13 @@ async def _notify_single_failed_candidate(
                 task_id,
                 getattr(agent, "id", "-"),
             )
+            if not turn_finalized:
+                await _finalize_recovered_failed_turn(
+                    agent,
+                    manager,
+                    task_info,
+                    task_status=ProgressState.CANCELLED.value,
+                )
             await mark_requester_notified_best_effort(
                 agent,
                 manager,
@@ -1183,6 +1208,14 @@ async def _notify_single_cancelled_candidate(
             getattr(agent, "id", "-"),
             closed_state,
         )
+        rec = manager.execution_state.terminalization_records.get(task_id)
+        if not getattr(rec, "turn_finalized", False):
+            await _finalize_recovered_failed_turn(
+                agent,
+                manager,
+                task_info,
+                task_status=ProgressState.CANCELLED.value,
+            )
         await mark_requester_notified_best_effort(
             agent,
             manager,

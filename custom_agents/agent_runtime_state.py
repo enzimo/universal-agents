@@ -126,6 +126,8 @@ class AgentTurnExecutionState(_PydanticInstanceHolder):
     # The model turns running now, by the asyncio task that runs each one; each
     # value is that task's work record (custom_tools.runtime_context.TaskWork).
     running_turns: dict[asyncio.Task[Any], TaskWork] = field(default_factory=dict)
+    # Tracked post-turn compaction tasks decoupled from reply delivery so exit cancels and joins them.
+    background_compaction_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     runtime_loop: asyncio.AbstractEventLoop | None = None
     # One model turn at a time per lane: the main lane, and one lane per
     # parallel request (runtime_hosting.agent_execution, runtime_hosting.execution_lanes).
