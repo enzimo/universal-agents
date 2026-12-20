@@ -16,11 +16,11 @@ from custom_agents.context_engine.topic_state import (
     StructuredTopicCheckpoint,
     TopicCheckpointCitations,
     TopicState,
+    apply_flat_synopsis_to_active_topic,
     coerce_topic_checkpoint,
     merge_topic_states_heuristic,
     normalize_topic_key,
     render_topic_checkpoint_markdown,
-    seed_checkpoint_from_flat_synopsis,
 )
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.gate1_verifier import (
@@ -58,6 +58,8 @@ Rules:
 - Preserve user goals, decisions, constraints, important facts, tool results, artifact references, and open questions.
 - Preserve distilled reasoning state such as decision rationales, active assumptions, rejected approaches, open risks, and next-step intent.
 - Organize active workstreams into `topics` keyed by concise slug (`topic_key`) and set `active_topic`.
+- Return only topics added or updated in this batch; omitted prior topics are kept automatically, and setting `status="closed"` removes a retired topic.
+- When entries under `general` belong to a named topic, move them into that named topic and return `general` with only what remains, or set its `status` to `"closed"`.
 - Cite ONLY authoritative `turn_index`, `task_id`, `attachment_id`, `artifact_manifest_path`, and `memory_id` values present in the source turns. Never fabricate citations or file paths.
 - Set `evidence_confirmed=true` on a topic decision only when it is directly backed by an authoritative turn or task citation.
 - Keep every list bounded to at most the newest {MAX_SYNOPSIS_LIST_ENTRIES} distinct entries, dropping the oldest items first when a list reaches the cap.
@@ -439,35 +441,28 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                 cp = cp.model_copy(update={"summary_markdown": render_topic_checkpoint_markdown(cp)})
             return cp
 
-        # Model returned only flat synopsis lists: convert once at store time when no topics
-        # exist yet, or keep existing topics synchronized via deterministic merge.
-        if not prior_checkpoint.topics:
-            merged_cp = seed_checkpoint_from_flat_synopsis(
-                StructuredTopicCheckpoint(citations=prior_checkpoint.citations),
-                capped_synopsis,
-                fallback_summary_markdown=summary_md,
-            )
-            if not merged_cp.topics:
-                merged_cp, _topic_trimmed = merge_topic_states_heuristic(
-                    prior_checkpoint,
-                    turns,
-                    saved_outputs=self.config.saved_outputs,
-                )
-        else:
-            merged_cp, _topic_trimmed = merge_topic_states_heuristic(
-                prior_checkpoint,
-                turns,
-                saved_outputs=self.config.saved_outputs,
-            )
+        # Model returned only flat synopsis lists: merge raw turns into existing topic state
+        # and apply filled-in flat fields onto the active topic (or migrated 'general').
+        merged_cp, _topic_trimmed = merge_topic_states_heuristic(
+            prior_checkpoint,
+            turns,
+            saved_outputs=self.config.saved_outputs,
+        )
+        latest_batch_turn = max((int(t.get("turn_index") or 0) for t in turns), default=0)
+        active_raw = str(raw_output.get("active_topic") or "").strip()
+        merged_cp = apply_flat_synopsis_to_active_topic(
+            merged_cp,
+            capped_synopsis,
+            preferred_active_topic=active_raw,
+            fallback_summary_markdown=summary_md,
+            last_turn_index=latest_batch_turn,
+        )
         update_fields: dict[str, Any] = {
             "summary_markdown": summary_md or render_topic_checkpoint_markdown(merged_cp),
             "citations": TopicCheckpointCitations.model_validate(
                 self._union_citations(merged_cp.citations, raw_citations)
             ),
         }
-        active_raw = str(raw_output.get("active_topic") or "").strip()
-        if active_raw:
-            update_fields["active_topic"] = normalize_topic_key(active_raw)
         return merged_cp.model_copy(update=update_fields)
 
     def _finalize_llm_structured_output(
@@ -593,9 +588,7 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             "matching keys: goals, decisions, rationales, constraints, active_assumptions, "
             "important_facts, tool_results, artifacts, rejected_approaches, open_risks, "
             "open_questions, current_state, next_step_intent, summary_markdown, active_topic, "
-            "topics, citations.\n"
-            "Only include topics updated in this batch (or set status='closed' to retire one); "
-            "untouched prior topics are preserved automatically.\n\n"
+            "topics, citations.\n\n"
             f"Authoritative turn references for this batch:\n{json.dumps(turn_refs, ensure_ascii=True, indent=2)}\n\n"
             f"Existing synopsis JSON:\n{json.dumps(bounded_existing, ensure_ascii=True, indent=2)}\n\n"
             f"Existing topic checkpoint JSON:\n{json.dumps(prior_checkpoint.model_dump(mode='json'), ensure_ascii=True, indent=2)}"

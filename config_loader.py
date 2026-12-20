@@ -59,6 +59,10 @@ from runtime_settings.agents import (
 )
 from runtime_settings.timed_waits import refuse_per_type_wait_limits
 from runtime_settings.worker_pools import move_worker_capacity_settings
+from runtime_settings.common import (
+    refuse_retired_thread_window_settings,
+    upgrade_retired_thread_window_and_compaction_settings,
+)
 from runtime_settings.mcp import (
     drop_retired_legacy_sse_setting,
     refuse_retired_legacy_sse_setting,
@@ -94,7 +98,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 17
+CONFIG_SCHEMA_VERSION = 18
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -472,11 +476,29 @@ def _migrate_config_dict(
         )
         version = 17
 
+    if version == 17:
+        removed_tw_keys, updated_tw_keys = upgrade_retired_thread_window_and_compaction_settings(
+            migrated
+        )
+        migrated["schema_version"] = 18
+        tw_details: list[str] = []
+        if removed_tw_keys:
+            tw_details.append(f"removed {', '.join(removed_tw_keys)}")
+        if updated_tw_keys:
+            tw_details.append(f"updated {', '.join(updated_tw_keys)}")
+        applied_steps.append(
+            "17 -> 18: remove retired thread_window full/summary window keys and migrate legacy "
+            "compaction defaults to clarity-capped watermark batch compaction"
+            + (f"; {'; '.join(tw_details)}" if tw_details else "")
+        )
+        version = 18
+
     refuse_removed_access_settings(migrated)
     refuse_retired_presence_setting(migrated)
     refuse_retired_concurrency_setting(migrated)
     refuse_retired_nats_auth_settings(migrated)
     refuse_retired_legacy_sse_setting(migrated)
+    refuse_retired_thread_window_settings(migrated)
     agent_cfg = _mapping_or_empty(migrated.get("agent"))
     removed_agent_workspace_keys = {
         "skills_dir",

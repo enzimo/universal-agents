@@ -1,8 +1,23 @@
 """Common configuration and contracts."""
 
 from __future__ import annotations
-from typing import Any, Dict, Optional
+
+import logging
+from typing import Any, Dict, Final, Optional
+
 from default_values import CONVERSATION_COMPACTION_DEFAULTS, INTERACTIVE_APP_DEFAULTS
+
+_LOGGER = logging.getLogger(__name__)
+
+RETIRED_THREAD_WINDOW_KEYS: Final[tuple[str, ...]] = (
+    "recent_full_turns",
+    "per_turn_summary_max_tokens",
+)
+RETIRED_THREAD_WINDOW_SETTINGS: Final[tuple[tuple[str, ...], ...]] = tuple(
+    ("agent", "context_engine", "thread_window", key) for key in RETIRED_THREAD_WINDOW_KEYS
+)
+_LEGACY_DEFAULT_MAX_TURNS_TO_LOAD: Final[int] = 100
+_LEGACY_DEFAULT_MAX_RECENT_TURNS: Final[int] = 8
 
 
 TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY = "notify"
@@ -134,5 +149,169 @@ def _default_conversation_compactor_config() -> Dict[str, Any]:
             "target_ratio": CONVERSATION_COMPACTION_DEFAULTS.target_ratio.value,
             "min_recent_turns": CONVERSATION_COMPACTION_DEFAULTS.min_recent_turns.value,
             "max_recent_turns": CONVERSATION_COMPACTION_DEFAULTS.max_recent_turns.value,
+            "workload_profile": CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
+            "max_active_history_tokens": CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
+            "target_active_history_tokens": CONVERSATION_COMPACTION_DEFAULTS.target_active_history_tokens.value,
+            "target_recent_turns": CONVERSATION_COMPACTION_DEFAULTS.target_recent_turns.value,
+            "min_batch_turns": CONVERSATION_COMPACTION_DEFAULTS.min_batch_turns.value,
+            "warm_compaction_enabled": CONVERSATION_COMPACTION_DEFAULTS.warm_compaction_enabled.value,
+            "compaction_timeout_seconds": CONVERSATION_COMPACTION_DEFAULTS.compaction_timeout_seconds.value,
         },
     }
+
+
+def _upgrade_thread_window_block(
+    context_engine: Any,
+    *,
+    prefix: str,
+    removed: list[str],
+    updated: list[str],
+) -> None:
+    if not isinstance(context_engine, dict):
+        return
+    tw = context_engine.get("thread_window")
+    if not isinstance(tw, dict):
+        return
+    cleaned = dict(tw)
+    for key in RETIRED_THREAD_WINDOW_KEYS:
+        if key in cleaned:
+            cleaned.pop(key, None)
+            dotted = f"{prefix}.context_engine.thread_window.{key}"
+            removed.append(dotted)
+            _LOGGER.info(
+                "Removed retired thread-window setting replaced by native conversation history. "
+                "event=config_retired_setting_removed setting=%s",
+                dotted,
+            )
+    if cleaned.get("max_turns_to_load") == _LEGACY_DEFAULT_MAX_TURNS_TO_LOAD:
+        cleaned["max_turns_to_load"] = None
+        updated.append(f"{prefix}.context_engine.thread_window.max_turns_to_load")
+    context_engine["thread_window"] = cleaned
+
+
+def _upgrade_compactor_block(
+    compactor: Any,
+    *,
+    prefix: str,
+    updated: list[str],
+) -> None:
+    if not isinstance(compactor, dict):
+        return
+    updated_block = dict(compactor)
+    raw_type = str(updated_block.get("type") or "").strip().lower()
+    raw_options = updated_block.get("options")
+    options = dict(raw_options) if isinstance(raw_options, dict) else {}
+
+    legacy_default_options = (
+        options.get("trigger_ratio", 0.75) == 0.75
+        and options.get("target_ratio", 0.50) == 0.50
+        and options.get("min_recent_turns", 3) == 3
+        and options.get("max_recent_turns", _LEGACY_DEFAULT_MAX_RECENT_TURNS)
+        == _LEGACY_DEFAULT_MAX_RECENT_TURNS
+        and not any(
+            k not in {"trigger_ratio", "target_ratio", "min_recent_turns", "max_recent_turns"}
+            for k in options
+        )
+    )
+    if raw_type == "heuristic_sliding_window" and legacy_default_options:
+        updated_block["type"] = CONVERSATION_COMPACTION_DEFAULTS.compactor_type.value
+        updated.append(f"{prefix}.conversation_compactor.type")
+    if options.get("max_recent_turns") == _LEGACY_DEFAULT_MAX_RECENT_TURNS:
+        options["max_recent_turns"] = None
+        updated.append(f"{prefix}.conversation_compactor.options.max_recent_turns")
+    if isinstance(raw_options, dict):
+        updated_block["options"] = options
+    compactor.clear()
+    compactor.update(updated_block)
+
+
+def upgrade_retired_thread_window_and_compaction_settings(
+    config: dict[str, Any],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Drop retired thread_window keys and migrate legacy compaction/history defaults in place.
+
+    Preserves explicit operator overrides (for example ``noop``, custom ``max_turns_to_load != 100``,
+    or customized ``heuristic_sliding_window`` options).
+    """
+
+    removed: list[str] = []
+    updated: list[str] = []
+    agent = config.get("agent")
+    if isinstance(agent, dict):
+        _upgrade_thread_window_block(
+            agent.get("context_engine"),
+            prefix="agent",
+            removed=removed,
+            updated=updated,
+        )
+        _upgrade_compactor_block(
+            agent.get("conversation_compactor"),
+            prefix="agent",
+            updated=updated,
+        )
+    agent_types = config.get("agent_types")
+    if isinstance(agent_types, dict):
+        for agent_type, override in agent_types.items():
+            if not isinstance(override, dict):
+                continue
+            nested_agent = override.get("agent") if isinstance(override.get("agent"), dict) else override
+            _upgrade_thread_window_block(
+                nested_agent.get("context_engine"),
+                prefix=f"agent_types.{agent_type}",
+                removed=removed,
+                updated=updated,
+            )
+            _upgrade_compactor_block(
+                nested_agent.get("conversation_compactor"),
+                prefix=f"agent_types.{agent_type}",
+                updated=updated,
+            )
+    return tuple(removed), tuple(updated)
+
+
+def is_retired_thread_window_setting_path(path: tuple[str, ...]) -> bool:
+    """Return True if a dotted setting path names a retired thread_window key."""
+
+    if path in RETIRED_THREAD_WINDOW_SETTINGS:
+        return True
+    if (
+        len(path) >= 4
+        and path[0] == "agent_types"
+        and path[-3] == "context_engine"
+        and path[-2] == "thread_window"
+        and path[-1] in RETIRED_THREAD_WINDOW_KEYS
+    ):
+        return True
+    return False
+
+
+def refuse_retired_thread_window_settings(config: Any) -> None:
+    """Fail closed when current-schema configs still declare retired thread_window keys."""
+
+    if not isinstance(config, dict):
+        return
+
+    def _check_block(context_engine: Any, prefix: str) -> None:
+        if not isinstance(context_engine, dict):
+            return
+        tw = context_engine.get("thread_window")
+        if not isinstance(tw, dict):
+            return
+        for key in RETIRED_THREAD_WINDOW_KEYS:
+            if key in tw:
+                raise ValueError(
+                    f"{prefix}.context_engine.thread_window.{key} has been removed. "
+                    "Remove it from the file; native conversation history and watermark batch "
+                    "compaction replaced the shifting full/summary window."
+                )
+
+    agent = config.get("agent")
+    if isinstance(agent, dict):
+        _check_block(agent.get("context_engine"), "agent")
+    agent_types = config.get("agent_types")
+    if isinstance(agent_types, dict):
+        for agent_type, override in agent_types.items():
+            if not isinstance(override, dict):
+                continue
+            nested_agent = override.get("agent") if isinstance(override.get("agent"), dict) else override
+            _check_block(nested_agent.get("context_engine"), f"agent_types.{agent_type}")

@@ -96,6 +96,10 @@ from runtime_settings.storage import (
     StateStorageSettings,
 )
 from runtime_settings.telemetry import ActivityCollectorSettings, OTelSettings
+from runtime_settings.common import (
+    refuse_retired_thread_window_settings,
+    upgrade_retired_thread_window_and_compaction_settings,
+)
 from runtime_settings.mcp import (
     drop_retired_legacy_sse_setting,
     refuse_retired_legacy_sse_setting,
@@ -126,7 +130,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 19
+INSTANCE_CONFIG_SCHEMA_VERSION = 20
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -749,10 +753,8 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.context_engine.strands_state_snapshots.enabled": '"auto" feature-detects SDK snapshot support.',
     "agent.context_engine.strands_state_snapshots.persist": "Persist SDK snapshots when supported. false keeps this diagnostic-only.",
     "agent.context_engine.plugins": "Optional context lifecycle plugins.",
-    "agent.context_engine.thread_window": "Conversation-thread rendering controls.",
-    "agent.context_engine.thread_window.recent_full_turns": "Recent conversation turns kept in full when budget permits.",
-    "agent.context_engine.thread_window.per_turn_summary_max_tokens": "Summary budget for older turns.",
-    "agent.context_engine.thread_window.max_turns_to_load": "Maximum turns loaded from durable conversation storage.",
+    "agent.context_engine.thread_window": "Native conversation-history loading and notice controls.",
+    "agent.context_engine.thread_window.max_turns_to_load": "Optional explicit maximum turns loaded from durable conversation storage; null uses the active epoch and watermark budget.",
     "agent.context_engine.thread_window.omitted_notice_enabled": "Include notice when older turns are omitted.",
     "agent.context_engine.thread_window.include_turn_ids": "Include durable turn ids in rendered context.",
     "agent.context_engine.thread_window.retrieval_tool_hint": "Include hint for get_conversation_context_slice retrieval.",
@@ -789,12 +791,19 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.deferred_message_warning_threshold": "Warn when deferred inbound delivery backlog reaches this count.",
     "agent.max_deferred_messages": "Maximum durable deferred admission count; excess work remains with NATS for redelivery.",
     "agent.conversation_compactor": "Conversation compaction policy for durable conversation history.",
-    "agent.conversation_compactor.type": "Compactor implementation: heuristic_sliding_window, llm_summarizing, or noop.",
+    "agent.conversation_compactor.type": "Compactor implementation: llm_summarizing (default), heuristic_sliding_window, or noop.",
     "agent.conversation_compactor.options": "Compactor tuning options.",
     "agent.conversation_compactor.options.trigger_ratio": "Trigger compaction when the configured ratio is reached.",
     "agent.conversation_compactor.options.target_ratio": "Target ratio after compaction.",
     "agent.conversation_compactor.options.min_recent_turns": "Minimum recent turns to preserve.",
-    "agent.conversation_compactor.options.max_recent_turns": "Maximum recent turns to preserve.",
+    "agent.conversation_compactor.options.max_recent_turns": "Optional explicit cap on recent raw turns; null lets clarity-capped watermark batch compaction decide.",
+    "agent.conversation_compactor.options.workload_profile": "Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
+    "agent.conversation_compactor.options.max_active_history_tokens": "Optional explicit active-history token ceiling that triggers batch compaction; null uses the model-tier and workload-profile clarity cap.",
+    "agent.conversation_compactor.options.target_active_history_tokens": "Optional target active-history token budget after batch compaction; null uses the workload-profile target.",
+    "agent.conversation_compactor.options.target_recent_turns": "Optional target number of recent raw turns preserved after a compaction batch.",
+    "agent.conversation_compactor.options.min_batch_turns": "Optional minimum completed turns compacted per batch.",
+    "agent.conversation_compactor.options.warm_compaction_enabled": "Reuse the live interactive prompt prefix cache for compaction when supported.",
+    "agent.conversation_compactor.options.compaction_timeout_seconds": "Maximum total seconds spent on LLM-backed compaction before falling back to heuristic compaction.",
     "agent.conversation_summary_generator_type": 'Durable per-turn summary generator. "heuristic" is deterministic; "llm_summarizing" uses model summaries with fallback.',
     "agent.tool_allowlist": "Optional exact tool-name allowlist. null means no allowlist; [] means no tools. A name that is no tool function is refused.",
     "agent.tool_blocklist": "Optional exact tool-name blocklist applied after allowlist filtering. A name that is no tool function is refused.",
@@ -1674,6 +1683,23 @@ def _migrate_instance_config_dict(
         )
         version = 19
 
+    if version == 19:
+        removed_tw_keys, updated_tw_keys = upgrade_retired_thread_window_and_compaction_settings(
+            migrated
+        )
+        migrated["schema_version"] = 20
+        tw_details: list[str] = []
+        if removed_tw_keys:
+            tw_details.append(f"removed {', '.join(removed_tw_keys)}")
+        if updated_tw_keys:
+            tw_details.append(f"updated {', '.join(updated_tw_keys)}")
+        applied_steps.append(
+            "19 -> 20: remove retired thread_window full/summary window keys and migrate legacy "
+            "compaction defaults to clarity-capped watermark batch compaction"
+            + (f"; {'; '.join(tw_details)}" if tw_details else "")
+        )
+        version = 20
+
     return migrated, tuple(applied_steps)
 
 
@@ -2277,6 +2303,7 @@ class GatewayInstanceConfig(BaseModel):
         refuse_retired_concurrency_setting(value)
         refuse_retired_nats_auth_settings(value)
         refuse_retired_legacy_sse_setting(value)
+        refuse_retired_thread_window_settings(value)
         return value
 
     @model_validator(mode="before")

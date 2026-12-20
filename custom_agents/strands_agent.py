@@ -999,9 +999,9 @@ class UniversalAgent(BaseModel):
         default=CONVERSATION_COMPACTION_DEFAULTS.min_recent_turns.value,
         description="Minimum number of recent raw conversation turns to preserve.",
     )
-    context_compaction_max_recent_turns: int = Field(
+    context_compaction_max_recent_turns: Optional[int] = Field(
         default=CONVERSATION_COMPACTION_DEFAULTS.max_recent_turns.value,
-        description="Maximum number of recent raw turns to preserve when compaction is active.",
+        description="Optional explicit cap on recent raw turns; null lets clarity-capped watermark batch compaction decide.",
     )
     context_compaction_trigger_turn_count: Optional[int] = Field(
         default=None,
@@ -1010,6 +1010,34 @@ class UniversalAgent(BaseModel):
     context_compaction_trigger_message_count: Optional[int] = Field(
         default=None,
         description="Optional message-count trigger for conversation compaction.",
+    )
+    context_compaction_workload_profile: str = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
+        description="Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
+    )
+    context_compaction_max_active_history_tokens: Optional[int] = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
+        description="Optional explicit active-history token ceiling that triggers batch compaction.",
+    )
+    context_compaction_target_active_history_tokens: Optional[int] = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.target_active_history_tokens.value,
+        description="Optional target active-history token budget after batch compaction.",
+    )
+    context_compaction_target_recent_turns: Optional[int] = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.target_recent_turns.value,
+        description="Optional target number of raw recent turns preserved after a compaction batch.",
+    )
+    context_compaction_min_batch_turns: Optional[int] = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.min_batch_turns.value,
+        description="Optional minimum completed turns compacted per batch.",
+    )
+    context_compaction_warm_compaction_enabled: bool = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.warm_compaction_enabled.value,
+        description="Reuse the live interactive prompt prefix cache for compaction when supported.",
+    )
+    context_compaction_timeout_seconds: float = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.compaction_timeout_seconds.value,
+        description="Maximum total seconds spent on LLM-backed compaction before falling back to heuristic compaction.",
     )
     activity_collector_base_url: Optional[str] = Field(
         default=ACTIVITY_COLLECTOR_DEFAULTS.base_url.value,
@@ -1358,6 +1386,13 @@ class UniversalAgent(BaseModel):
                 max_recent_turns=self.context_compaction_max_recent_turns,
                 trigger_turn_count=self.context_compaction_trigger_turn_count,
                 trigger_message_count=self.context_compaction_trigger_message_count,
+                workload_profile=self.context_compaction_workload_profile,
+                max_active_history_tokens=self.context_compaction_max_active_history_tokens,
+                target_active_history_tokens=self.context_compaction_target_active_history_tokens,
+                target_recent_turns=self.context_compaction_target_recent_turns,
+                min_batch_turns=self.context_compaction_min_batch_turns,
+                warm_compaction_enabled=self.context_compaction_warm_compaction_enabled,
+                compaction_timeout_seconds=self.context_compaction_timeout_seconds,
                 compaction_model_provider=self.compaction_model_provider,
                 compaction_model_id=self.compaction_model_id,
                 default_model_provider=self.model_provider,
@@ -3259,6 +3294,13 @@ class UniversalAgent(BaseModel):
                 max_recent_turns=self.context_compaction_max_recent_turns,
                 trigger_turn_count=self.context_compaction_trigger_turn_count,
                 trigger_message_count=self.context_compaction_trigger_message_count,
+                workload_profile=self.context_compaction_workload_profile,
+                max_active_history_tokens=self.context_compaction_max_active_history_tokens,
+                target_active_history_tokens=self.context_compaction_target_active_history_tokens,
+                target_recent_turns=self.context_compaction_target_recent_turns,
+                min_batch_turns=self.context_compaction_min_batch_turns,
+                warm_compaction_enabled=self.context_compaction_warm_compaction_enabled,
+                compaction_timeout_seconds=self.context_compaction_timeout_seconds,
                 compaction_model_provider=self.compaction_model_provider,
                 compaction_model_id=self.compaction_model_id,
                 default_model_provider=self.model_provider,

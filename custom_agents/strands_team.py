@@ -973,6 +973,34 @@ def create_strands_agent(config: dict):
         "context_compaction_trigger_message_count": config.get(
             "context_compaction_trigger_message_count"
         ),
+        "context_compaction_workload_profile": config.get(
+            "context_compaction_workload_profile",
+            CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
+        ),
+        "context_compaction_max_active_history_tokens": config.get(
+            "context_compaction_max_active_history_tokens",
+            CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
+        ),
+        "context_compaction_target_active_history_tokens": config.get(
+            "context_compaction_target_active_history_tokens",
+            CONVERSATION_COMPACTION_DEFAULTS.target_active_history_tokens.value,
+        ),
+        "context_compaction_target_recent_turns": config.get(
+            "context_compaction_target_recent_turns",
+            CONVERSATION_COMPACTION_DEFAULTS.target_recent_turns.value,
+        ),
+        "context_compaction_min_batch_turns": config.get(
+            "context_compaction_min_batch_turns",
+            CONVERSATION_COMPACTION_DEFAULTS.min_batch_turns.value,
+        ),
+        "context_compaction_warm_compaction_enabled": config.get(
+            "context_compaction_warm_compaction_enabled",
+            CONVERSATION_COMPACTION_DEFAULTS.warm_compaction_enabled.value,
+        ),
+        "context_compaction_timeout_seconds": config.get(
+            "context_compaction_timeout_seconds",
+            CONVERSATION_COMPACTION_DEFAULTS.compaction_timeout_seconds.value,
+        ),
         "activity_collector_base_url": config.get("activity_collector_base_url"),
         "activity_collector_connect_timeout_seconds": config.get(
             "activity_collector_connect_timeout_seconds",

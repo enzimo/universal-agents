@@ -35,6 +35,10 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Iterator
 
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
+from runtime_settings.common import (
+    RETIRED_THREAD_WINDOW_SETTINGS,
+    is_retired_thread_window_setting_path,
+)
 from runtime_settings.interactive_apps import RETIRED_UA_ATTACHMENTS_SETTINGS
 from runtime_settings.mcp import RETIRED_LEGACY_SSE_SETTINGS
 from runtime_settings.retired_concurrency import RETIRED_CONCURRENCY_SETTING
@@ -168,7 +172,9 @@ class SettingsSection:
     # 33: retired mcp.legacy_sse settings left it (legacy MCP SSE transport was removed).
     # 34: gateway.inbox_muted_notice_kinds (default [], muted operational Inbox notice kinds) joined it.
     # 35: llm.prompt_caching (enabled, strategy, ttl, upkeep_reasoning_effort) joined it.
-    schema_version: ClassVar[int] = 35
+    # 36: retired thread_window full/summary keys dropped; watermark batch compaction options and
+    #     llm_summarizing default joined agent.conversation_compactor.
+    schema_version: ClassVar[int] = 36
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -916,10 +922,16 @@ __all__ = [
 # V35 added llm.prompt_caching (enabled=True, strategy='auto', ttl='auto',
 # upkeep_reasoning_effort='low') and per-agent-type llm.prompt_caching overrides; older exports
 # omit it and take the current defaults while explicit choices travel unchanged.
+# V36 retired agent.context_engine.thread_window.{recent_full_turns,per_turn_summary_max_tokens},
+# changed conversation compaction defaults to llm_summarizing + watermark batching
+# (max_recent_turns=None, workload_profile='chat', warm_compaction_enabled=True,
+# compaction_timeout_seconds=45.0, optional token/turn bounds), and changed
+# thread_window.max_turns_to_load default to None; older exports drop the retired keys on import
+# and take the new defaults for omitted settings while explicit choices travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 35 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 36 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -927,11 +939,12 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
         *RETIRED_UA_ATTACHMENTS_SETTINGS,
         *RETIRED_NATS_AUTH_SETTINGS,
         *RETIRED_LEGACY_SSE_SETTINGS,
+        *RETIRED_THREAD_WINDOW_SETTINGS,
     }
     upgraded: SectionRecords = []
     for record in records:
         path = tuple(record.get("path", ()))
-        if path in retired:
+        if path in retired or is_retired_thread_window_setting_path(path):
             continue
         if path == REPLICAS_SETTING and (count := upgraded_replicas(record.get("value"))) is not None:
             record = {**record, "value": count}
@@ -939,6 +952,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

@@ -1045,8 +1045,6 @@ class AgentDefaultValues:
             },
             "plugins": [],
             "thread_window": {
-                "recent_full_turns": 4,
-                "per_turn_summary_max_tokens": 400,
                 "max_turns_to_load": None,
                 "omitted_notice_enabled": True,
                 "include_turn_ids": True,
@@ -1153,8 +1151,8 @@ class EmbeddingDefaultValues:
 @dataclass(frozen=True)
 class ConversationCompactionDefaultValues:
     compactor_type: DefaultValue[str] = default_value(
-        "heuristic_sliding_window",
-        "Default conversation compaction strategy.",
+        "llm_summarizing",
+        "Default conversation compaction strategy (llm_summarizing, heuristic_sliding_window, or noop). Falls back to deterministic heuristic compaction if no model is configured or the model call fails.",
         onboarding_overridable=False,
     )
     trigger_ratio: DefaultValue[float] = default_value(
@@ -1172,9 +1170,44 @@ class ConversationCompactionDefaultValues:
         "Minimum raw conversation turns preserved during compaction.",
         onboarding_overridable=False,
     )
-    max_recent_turns: DefaultValue[int] = default_value(
-        8,
-        "Maximum raw recent turns preserved when compaction is active.",
+    max_recent_turns: DefaultValue[Optional[int]] = default_value(
+        None,
+        "Optional explicit raw-turn cap; null lets clarity-capped watermark batch compaction decide.",
+        onboarding_overridable=False,
+    )
+    workload_profile: DefaultValue[str] = default_value(
+        "chat",
+        "Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
+        onboarding_overridable=False,
+    )
+    max_active_history_tokens: DefaultValue[Optional[int]] = default_value(
+        None,
+        "Optional explicit active-history token ceiling that triggers batch compaction; null uses the model-tier and workload-profile clarity cap.",
+        onboarding_overridable=False,
+    )
+    target_active_history_tokens: DefaultValue[Optional[int]] = default_value(
+        None,
+        "Optional target active-history token budget after batch compaction; null uses the workload-profile target.",
+        onboarding_overridable=False,
+    )
+    target_recent_turns: DefaultValue[Optional[int]] = default_value(
+        None,
+        "Optional target number of raw recent turns preserved after a compaction batch; null uses the workload-profile target.",
+        onboarding_overridable=False,
+    )
+    min_batch_turns: DefaultValue[Optional[int]] = default_value(
+        None,
+        "Optional minimum completed turns compacted per batch; null uses the workload-profile default.",
+        onboarding_overridable=False,
+    )
+    warm_compaction_enabled: DefaultValue[bool] = default_value(
+        True,
+        "Reuse the live interactive prompt prefix cache for compaction when the active model route supports prompt caching.",
+        onboarding_overridable=False,
+    )
+    compaction_timeout_seconds: DefaultValue[float] = default_value(
+        45.0,
+        "Maximum total seconds spent on LLM-backed compaction before falling back to deterministic heuristic compaction.",
         onboarding_overridable=False,
     )
 

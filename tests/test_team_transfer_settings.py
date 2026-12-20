@@ -1504,3 +1504,182 @@ llm:
         "ttl": "5m",
         "upkeep_reasoning_effort": "medium",
     }
+
+
+def test_thread_window_retirement_and_watermark_compaction_upgrades_and_transfer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v17->18 config, v19->20 instance_config, and v35->36 transfer drop retired thread_window keys and migrate defaults."""
+
+    import logging
+
+    from config_loader import (
+        CONFIG_SCHEMA_VERSION,
+        _migrate_config_dict,
+        build_runtime_config_from_instance_config,
+        load_config,
+        resolve_agent_type_settings,
+    )
+    from runtime_settings.instance_config import (
+        GatewayInstanceConfig,
+        INSTANCE_CONFIG_SCHEMA_VERSION,
+        _migrate_instance_config_dict,
+    )
+    from team_transfer.sections import upgrade_records
+    from ua_kernel.transfer.format import SectionDocumentV1
+
+    # 1. Upgrading a v17 config.yaml with retired thread_window keys and legacy compaction defaults
+    # drops the retired keys, converts max_turns_to_load=100 -> None, upgrades unmodified legacy
+    # heuristic defaults -> llm_summarizing + max_recent_turns=None, and preserves explicit overrides.
+    legacy_cfg = {
+        "schema_version": 17,
+        "agent": {
+            "context_engine": {
+                "thread_window": {
+                    "recent_full_turns": 4,
+                    "per_turn_summary_max_tokens": 400,
+                    "max_turns_to_load": 100,
+                    "omitted_notice_enabled": True,
+                }
+            },
+            "conversation_compactor": {
+                "type": "heuristic_sliding_window",
+                "options": {
+                    "trigger_ratio": 0.75,
+                    "target_ratio": 0.50,
+                    "min_recent_turns": 3,
+                    "max_recent_turns": 8,
+                },
+            },
+        },
+        "agent_types": {
+            "WorkerA": {
+                "context_engine": {
+                    "thread_window": {
+                        "recent_full_turns": 2,
+                        "max_turns_to_load": 40,
+                    }
+                },
+                "conversation_compactor": {
+                    "type": "heuristic_sliding_window",
+                    "options": {
+                        "trigger_ratio": 0.75,
+                        "target_ratio": 0.50,
+                        "min_recent_turns": 3,
+                        "max_recent_turns": 4,
+                    },
+                },
+            },
+            "WorkerNoop": {
+                "conversation_compactor": {
+                    "type": "noop",
+                    "options": {"max_recent_turns": 8},
+                }
+            },
+        },
+    }
+    upgraded_cfg, cfg_steps = _migrate_config_dict(legacy_cfg, source_path=tmp_path / "config.yaml")
+    assert upgraded_cfg["schema_version"] == CONFIG_SCHEMA_VERSION
+    assert any("17 -> 18" in step for step in cfg_steps)
+    tw = upgraded_cfg["agent"]["context_engine"]["thread_window"]
+    assert "recent_full_turns" not in tw
+    assert "per_turn_summary_max_tokens" not in tw
+    assert tw["max_turns_to_load"] is None
+    assert upgraded_cfg["agent"]["conversation_compactor"]["type"] == "llm_summarizing"
+    assert upgraded_cfg["agent"]["conversation_compactor"]["options"]["max_recent_turns"] is None
+
+    # Explicit per-agent-type custom values are preserved while retired keys are dropped.
+    worker_a = upgraded_cfg["agent_types"]["WorkerA"]
+    assert "recent_full_turns" not in worker_a["context_engine"]["thread_window"]
+    assert worker_a["context_engine"]["thread_window"]["max_turns_to_load"] == 40
+    assert worker_a["conversation_compactor"]["type"] == "heuristic_sliding_window"
+    assert worker_a["conversation_compactor"]["options"]["max_recent_turns"] == 4
+    assert upgraded_cfg["agent_types"]["WorkerNoop"]["conversation_compactor"]["type"] == "noop"
+
+    # 2. Current-schema configs still declaring retired thread_window keys fail closed.
+    with pytest.raises(ValueError, match="recent_full_turns"):
+        _migrate_config_dict(
+            {
+                "schema_version": CONFIG_SCHEMA_VERSION,
+                "agent": {"context_engine": {"thread_window": {"recent_full_turns": 4}}},
+            },
+            source_path=tmp_path / "bad.yaml",
+        )
+    with pytest.raises(ValueError, match="per_turn_summary_max_tokens"):
+        GatewayInstanceConfig.model_validate(
+            {
+                "schema_version": INSTANCE_CONFIG_SCHEMA_VERSION,
+                "instance_name": "bad-tw",
+                "instance_root": str(tmp_path / "bad-tw"),
+                "team_id": "team_bad",
+                "agent": {
+                    "context_engine": {
+                        "thread_window": {"per_turn_summary_max_tokens": 400}
+                    }
+                },
+            }
+        )
+
+    # 3. Upgrading v19 instance_config.yaml -> v20 migrates cleanly and projects new options.
+    inst_v19 = GatewayInstanceConfig.create(
+        instance_name="upg-v19",
+        instance_root=str(tmp_path / "upg-v19"),
+        team_id="team_upg19",
+        timezone="UTC",
+    ).model_dump(mode="json")
+    inst_v19["schema_version"] = 19
+    inst_v19["agent"]["context_engine"]["thread_window"]["recent_full_turns"] = 4
+    inst_v19["agent"]["context_engine"]["thread_window"]["per_turn_summary_max_tokens"] = 400
+    inst_v19["agent"]["context_engine"]["thread_window"]["max_turns_to_load"] = 100
+    inst_v19["agent"]["conversation_compactor"] = {
+        "type": "heuristic_sliding_window",
+        "options": {
+            "trigger_ratio": 0.75,
+            "target_ratio": 0.50,
+            "min_recent_turns": 3,
+            "max_recent_turns": 8,
+        },
+    }
+    upgraded_inst, inst_steps = _migrate_instance_config_dict(
+        inst_v19, source_path=tmp_path / "instance_config.yaml"
+    )
+    assert upgraded_inst["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
+    assert any("19 -> 20" in step for step in inst_steps)
+    validated_inst = GatewayInstanceConfig.model_validate(upgraded_inst)
+    runtime_cfg = build_runtime_config_from_instance_config(validated_inst)
+    resolved = resolve_agent_type_settings(runtime_cfg, "TeamArchitect")
+    assert resolved["conversation_compactor_type"] == "llm_summarizing"
+    assert resolved["context_compaction_max_recent_turns"] is None
+    assert resolved["context_compaction_workload_profile"] == "chat"
+    assert resolved["context_compaction_warm_compaction_enabled"] is True
+    assert resolved["context_compaction_timeout_seconds"] == 45.0
+    assert resolved["context_engine"]["thread_window"]["max_turns_to_load"] is None
+    assert "recent_full_turns" not in resolved["context_engine"]["thread_window"]
+
+    # 4. Team-transfer v35 -> v36 drops retired thread_window records and roundtrips new watermark options.
+    upgraded_records = upgrade_records(
+        SectionDocumentV1(
+            section=SettingsSection.name,
+            schema_version=35,
+            records=[
+                {"path": ["agent", "context_engine", "thread_window", "recent_full_turns"], "value": 4},
+                {"path": ["agent", "context_engine", "thread_window", "per_turn_summary_max_tokens"], "value": 400},
+                {"path": ["agent_types", "WorkerA", "context_engine", "thread_window", "recent_full_turns"], "value": 2},
+                {"path": ["agent", "conversation_compactor", "options", "workload_profile"], "value": "coding"},
+            ],
+        ),
+        SettingsSection.schema_version,
+    )
+    paths = [tuple(r["path"]) for r in upgraded_records]
+    assert ("agent", "context_engine", "thread_window", "recent_full_turns") not in paths
+    assert ("agent", "context_engine", "thread_window", "per_turn_summary_max_tokens") not in paths
+    assert ("agent_types", "WorkerA", "context_engine", "thread_window", "recent_full_turns") not in paths
+    assert ("agent", "conversation_compactor", "options", "workload_profile") in paths
+
+    # 5. Setting CONVERSATION_COMPACTOR_TYPE=heuristic_sliding_window emits a clear warning.
+    example_path = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    monkeypatch.setenv("CONVERSATION_COMPACTOR_TYPE", "heuristic_sliding_window")
+    with caplog.at_level(logging.WARNING):
+        env_cfg = load_config(str(example_path), search_default_paths=False)
+    assert resolve_agent_type_settings(env_cfg, "TeamArchitect")["conversation_compactor_type"] == "heuristic_sliding_window"
+    assert any("event=compactor_env_override_heuristic" in rec.getMessage() for rec in caplog.records)

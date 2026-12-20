@@ -16,16 +16,22 @@ class ConversationCompactionConfig:
     trigger_ratio: float = CONVERSATION_COMPACTION_DEFAULTS.trigger_ratio.value
     target_ratio: float = CONVERSATION_COMPACTION_DEFAULTS.target_ratio.value
     min_recent_turns: int = CONVERSATION_COMPACTION_DEFAULTS.min_recent_turns.value
-    max_recent_turns: Optional[int] = None
+    max_recent_turns: Optional[int] = CONVERSATION_COMPACTION_DEFAULTS.max_recent_turns.value
     trigger_turn_count: Optional[int] = None
     trigger_message_count: Optional[int] = None
-    workload_profile: str = "chat"
-    max_active_history_tokens: Optional[int] = None
-    target_active_history_tokens: Optional[int] = None
-    target_recent_turns: Optional[int] = None
-    min_batch_turns: Optional[int] = None
-    warm_compaction_enabled: bool = True
-    compaction_timeout_seconds: float = 45.0
+    workload_profile: str = CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value
+    max_active_history_tokens: Optional[int] = (
+        CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value
+    )
+    target_active_history_tokens: Optional[int] = (
+        CONVERSATION_COMPACTION_DEFAULTS.target_active_history_tokens.value
+    )
+    target_recent_turns: Optional[int] = CONVERSATION_COMPACTION_DEFAULTS.target_recent_turns.value
+    min_batch_turns: Optional[int] = CONVERSATION_COMPACTION_DEFAULTS.min_batch_turns.value
+    warm_compaction_enabled: bool = CONVERSATION_COMPACTION_DEFAULTS.warm_compaction_enabled.value
+    compaction_timeout_seconds: float = (
+        CONVERSATION_COMPACTION_DEFAULTS.compaction_timeout_seconds.value
+    )
     compaction_model_provider: Optional[str] = None
     compaction_model_id: Optional[str] = None
     default_model_provider: str = LLM_DEFAULTS.provider.value

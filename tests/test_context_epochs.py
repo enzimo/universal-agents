@@ -3828,25 +3828,33 @@ def test_conservative_assumption_resolution_keeps_valid_assumptions_across_ordin
     assert cp_svc.topics["svc-ops"].resolved_assumptions == []
 
     # Ordinary non-correction statement with a different value keeps the assumption active
-    # and records the statement in unconfirmed_changes.
-    cp_unconfirmed, _ = merge_topic_states_heuristic(
-        None,
-        [
-            base_turn,
-            {
-                "turn_index": 2,
-                "task_id": "a_unconf",
-                "problem_text": "The database is Postgres 16.",
-                "final_answer_text": "Noted.",
-                "context_summary_text": "",
-                "tool_artifact_manifest": [],
-            },
-        ],
-    )
-    unconf_topic = cp_unconfirmed.topics["db-ops"]
-    assert "Database is MySQL 5" in unconf_topic.active_assumptions
-    assert unconf_topic.resolved_assumptions == []
-    assert any("Stated in turn 2:" in note and "Postgres 16" in note for note in unconf_topic.unconfirmed_changes)
+    # and records the differing claim in unconfirmed_changes (both request and answer-only cases).
+    for req_text, ans_text in [
+        ("The database is Postgres 16.", "Noted."),
+        ("What did you find?", "The database is Postgres 16."),
+    ]:
+        cp_unconfirmed, _ = merge_topic_states_heuristic(
+            None,
+            [
+                base_turn,
+                {
+                    "turn_index": 2,
+                    "task_id": "a_unconf",
+                    "problem_text": req_text,
+                    "final_answer_text": ans_text,
+                    "context_summary_text": "",
+                    "tool_artifact_manifest": [],
+                },
+            ],
+        )
+        unconf_topic = cp_unconfirmed.topics["db-ops"]
+        assert "Database is MySQL 5" in unconf_topic.active_assumptions
+        assert unconf_topic.resolved_assumptions == []
+        assert any(
+            "Stated in turn 2: database is postgres 16" in note
+            for note in unconf_topic.unconfirmed_changes
+        )
+        assert not any("What did you find?" in note for note in unconf_topic.unconfirmed_changes)
 
     # An explicit correction sentence ("Correction: database is Postgres 16.") DOES supersede it.
     cp_replaced, _ = merge_topic_states_heuristic(
@@ -4101,3 +4109,293 @@ def test_repeated_compactions_do_not_reimport_flat_synopsis_into_general_topic(t
     prompt3 = proj3.messages[0]["content"][0]["text"]
     assert "6432" in prompt3
     assert "5432" not in prompt3
+
+
+def test_flat_only_llm_answers_update_active_topic_and_cold_prompt_states_topic_rules(tmp_path) -> None:
+    from strands.models.model import Model
+
+    from custom_agents.conversation_compaction.base import ConversationCompactionConfig
+    from custom_agents.conversation_compaction.llm_compactor import LLMSummarizingConversationCompactor
+
+    store = ConversationStore(db_path=str(tmp_path / "flat_only_llm.db"), artifacts_dir=tmp_path / "artifacts")
+
+    def _add(conv: str, idx: int, req: str, ans: str) -> None:
+        tid = f"{conv}_t{idx}"
+        store.append_turn(
+            conversation_id=conv,
+            task_id=tid,
+            followup_to_task_id=f"{conv}_t{idx - 1}" if idx > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c_{tid}",
+            problem_text=req,
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text=ans,
+            turn_summary_text=ans,
+        )
+
+    captured_system_prompts: list[str] = []
+
+    class _ThreeStepFlatFallbackModel(Model):
+        def __init__(self, payloads: list[dict | None]) -> None:
+            self.config = {"model_id": "fake-flat-model"}
+            self.payloads = list(payloads)
+            self.call_idx = 0
+
+        def update_config(self, **model_config) -> None:
+            self.config.update(model_config)
+
+        def get_config(self):
+            return dict(self.config)
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream tool")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            if system_prompt:
+                captured_system_prompts.append(str(system_prompt))
+            idx = self.call_idx
+            self.call_idx += 1
+            payload = self.payloads[idx] if idx < len(self.payloads) else None
+            if payload is None:
+                raise RuntimeError(f"simulated model failure on batch {idx + 1}")
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {
+                        "toolUse": {
+                            "name": "StructuredConversationSynopsis",
+                            "toolUseId": f"flat-call-{idx + 1}",
+                        }
+                    }
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(payload)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            yield {"metadata": {"usage": {"inputTokens": 200, "outputTokens": 50, "totalTokens": 250}}}
+
+    # 1. Batch 1 returns topic 'billing' with 'Use port 5432'; Batch 2 returns flat-only with
+    # 'Use port 6432' and decision 'Moved to listener B'; Batch 3 fails (heuristic fallback).
+    conv1 = "conv_flat_after_topic"
+    store.ensure_thread(
+        conversation_id=conv1,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id=f"{conv1}_t1",
+    )
+    model1 = _ThreeStepFlatFallbackModel(
+        [
+            {
+                "active_topic": "billing",
+                "topics": [
+                    {
+                        "topic_key": "billing",
+                        "title": "billing",
+                        "status": "active",
+                        "constraints": ["Use port 5432"],
+                        "current_state": "Listener A active.",
+                        "last_turn_index": 1,
+                    }
+                ],
+            },
+            {
+                "constraints": ["Use port 6432"],
+                "decisions": ["Moved to listener B"],
+                "summary_markdown": "Billing moved to listener B on port 6432.",
+            },
+            None,
+        ]
+    )
+    compactor1 = LLMSummarizingConversationCompactor(
+        config=ConversationCompactionConfig(
+            max_recent_turns=1,
+            min_batch_turns=1,
+            max_active_history_tokens=60,
+            target_active_history_tokens=20,
+            warm_compaction_enabled=False,
+        ),
+        summarization_model=model1,
+    )
+    _add(conv1, 1, "Topic: billing\nStart listener A.", "Listener A running.")
+    _add(conv1, 2, "Check status.", "Status OK.")
+    assert compactor1.compact_if_needed(store=store, conversation_id=conv1, force=True).compacted is True
+
+    _add(conv1, 3, "Move it to the other listener.", "Moved.")
+    _add(conv1, 4, "Check status.", "Status OK.")
+    res1b = compactor1.compact_if_needed(store=store, conversation_id=conv1, force=True)
+    assert res1b.compacted is True
+    assert res1b.quality_degraded is False
+    epoch1b = store.get_latest_context_epoch(conv1)
+    assert epoch1b is not None
+    billing_1b = (epoch1b["topic_states"] or {}).get("topics", {}).get("billing") or {}
+    assert billing_1b.get("constraints") == ["Use port 6432"]
+    assert any("Moved to listener B" in d.get("value", "") for d in billing_1b.get("decisions") or [])
+
+    _add(conv1, 5, "Run smoke check.", "Smoke check passed.")
+    _add(conv1, 6, "Confirm logs.", "Logs clean.")
+    res1c = compactor1.compact_if_needed(store=store, conversation_id=conv1, force=True)
+    assert res1c.compacted is True
+    assert res1c.quality_degraded is True
+    proj1c = NativeHistoryProjector().project(store=store, conversation_id=conv1)
+    prompt1c = proj1c.messages[0]["content"][0]["text"]
+    assert "Use port 6432" in prompt1c
+    assert "Moved to listener B" in prompt1c
+    assert "5432" not in prompt1c
+
+    # Verify cold compaction prompt includes topic retention, closing, and 'general' migration rules.
+    assert captured_system_prompts
+    cold_sys = captured_system_prompts[0]
+    assert "omitted prior topics are kept" in cold_sys
+    assert 'status="closed"' in cold_sys
+    assert "general" in cold_sys
+
+    # 2. Upgraded conversation whose prior summary sits in flat synopsis (no topic_states)
+    # receives a flat-only answer replacing the constraint and clearing the old next step.
+    conv2 = "conv_upgraded_flat_only"
+    store.ensure_thread(
+        conversation_id=conv2,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id=f"{conv2}_t1",
+    )
+    _add(conv2, 1, "Start listener A.", "Listener A running.")
+    _add(conv2, 2, "Move it to the other listener.", "Moved.")
+    _add(conv2, 3, "Verify traffic.", "Traffic verified.")
+    prior_flat = store.default_synopsis()
+    prior_flat["constraints"] = ["Use port 5432"]
+    prior_flat["next_step_intent"] = "Restart legacy-node"
+    prior_md = "Use port 5432. Next: Restart legacy-node."
+    store.commit_context_epoch(
+        conversation_id=conv2,
+        trigger="post_turn",
+        through_turn_index=1,
+        preserved_suffix_start_turn=2,
+        summary_json={"delta_version": 1},
+        summary_markdown=prior_md,
+        thread_compaction_update={
+            "synopsis_json": prior_flat,
+            "synopsis_markdown": prior_md,
+            "summarized_through_turn_index": 1,
+        },
+    )
+    model2 = _ThreeStepFlatFallbackModel(
+        [
+            {
+                "constraints": ["Use port 6432"],
+                "next_step_intent": "",
+                "summary_markdown": "Switched to port 6432.",
+            },
+            None,
+        ]
+    )
+    compactor2 = LLMSummarizingConversationCompactor(
+        config=ConversationCompactionConfig(
+            max_recent_turns=1,
+            min_batch_turns=1,
+            max_active_history_tokens=60,
+            target_active_history_tokens=20,
+            warm_compaction_enabled=False,
+        ),
+        summarization_model=model2,
+    )
+    assert compactor2.compact_if_needed(store=store, conversation_id=conv2, force=True).compacted is True
+    _add(conv2, 4, "Check logs.", "Logs clean.")
+    _add(conv2, 5, "Confirm done.", "Done.")
+    res2b = compactor2.compact_if_needed(store=store, conversation_id=conv2, force=True)
+    assert res2b.compacted is True
+    assert res2b.quality_degraded is True
+    proj2b = NativeHistoryProjector().project(store=store, conversation_id=conv2)
+    prompt2b = proj2b.messages[0]["content"][0]["text"]
+    assert "Use port 6432" in prompt2b
+    assert "5432" not in prompt2b
+    assert "Restart legacy-node" not in prompt2b
+
+
+def test_default_runtime_settings_compactor_batches_cleanly_over_60_turns(tmp_path) -> None:
+    """A compactor built from real runtime_settings defaults batches over 60 turns instead of compacting every turn."""
+    from config_loader import (
+        build_runtime_config_from_instance_config,
+        resolve_agent_type_settings,
+    )
+    from custom_agents.conversation_compaction.base import ConversationCompactionConfig
+    from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    inst = GatewayInstanceConfig.create(
+        instance_name="batch-60",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_batch60",
+        timezone="UTC",
+    )
+    runtime_cfg = build_runtime_config_from_instance_config(inst)
+    resolved = resolve_agent_type_settings(runtime_cfg, "TeamArchitect")
+    assert resolved["conversation_compactor_type"] == "llm_summarizing"
+    assert resolved["context_compaction_max_recent_turns"] is None
+
+    compactor = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=128_000,
+            trigger_ratio=resolved["context_compaction_trigger_ratio"],
+            target_ratio=resolved["context_compaction_target_ratio"],
+            min_recent_turns=resolved["context_compaction_min_recent_turns"],
+            max_recent_turns=resolved["context_compaction_max_recent_turns"],
+            workload_profile=resolved["context_compaction_workload_profile"],
+            max_active_history_tokens=resolved["context_compaction_max_active_history_tokens"],
+            target_active_history_tokens=resolved["context_compaction_target_active_history_tokens"],
+            target_recent_turns=resolved["context_compaction_target_recent_turns"],
+            min_batch_turns=resolved["context_compaction_min_batch_turns"],
+            warm_compaction_enabled=resolved["context_compaction_warm_compaction_enabled"],
+            compaction_timeout_seconds=resolved["context_compaction_timeout_seconds"],
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-6",
+        )
+    )
+    store = ConversationStore(db_path=str(tmp_path / "batch60.db"), artifacts_dir=tmp_path / "artifacts")
+    conv_id = "conv_default_60_turns"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_batch60",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="b60_t1",
+    )
+    compaction_count = 0
+    for idx in range(1, 61):
+        tid = f"b60_t{idx}"
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=tid,
+            followup_to_task_id=f"b60_t{idx - 1}" if idx > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c_{tid}",
+            problem_text=f"Topic: billing-api\nStep {idx}: " + ("review metrics " * 80),
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text=f"Completed step {idx}: " + ("verified metric output " * 80),
+            turn_summary_text=f"Step {idx} done.",
+        )
+        res = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+        if res.compacted:
+            compaction_count += 1
+
+    assert 1 <= compaction_count <= 6, f"Expected batched compaction (1..6), got {compaction_count}"
