@@ -347,6 +347,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.pinned_memory_transfer": "DP8",
     "custom_agents.pool_intake": "DP3",
     "custom_agents.prompt_context_sanitization": "DP2t",
+    "custom_agents.prompt_caching": "DP2t",
     "custom_agents.protocol1_control_work": "DP3",
     "custom_agents.protocol1_custody_runtime": "DP3",
     "custom_agents.protocol1_delegation": "DP3",

@@ -472,10 +472,11 @@ class LlmDefaultValues:
         (
             "Provider prompt caching policy: enabled turns prompt caching on or off; "
             "strategy selects Strands' cache-point strategy ('auto' or 'anthropic'); "
-            "ttl chooses cache lifetime ('auto' uses 1h for interactive team-lead turns "
-            "and 5m for workers and scheduled runs, or set '5m'/'1h' explicitly); "
-            "upkeep_reasoning_effort caps reasoning effort for background maintenance "
-            "calls ('low', 'medium', or null)."
+            "ttl chooses cache lifetime on Anthropic, Bedrock, and LiteLLM Claude routes "
+            "('auto' uses 1h for interactive team-lead turns and 5m for workers and "
+            "scheduled runs, or set '5m'/'1h' explicitly; OpenAI and xAI use cache keys "
+            "only); upkeep_reasoning_effort caps reasoning effort for background "
+            "maintenance calls ('low', 'medium', or 'off' for no cap)."
         ),
         onboarding_overridable=False,
     )

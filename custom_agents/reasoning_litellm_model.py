@@ -577,6 +577,67 @@ class ReasoningAwareLiteLLMModel(LiteLLMModel):
         formatted_messages.extend(self._format_regular_messages_for_instance(messages))
         return [message for message in formatted_messages if "content" in message or "tool_calls" in message]
 
+    def _adjusted_tool_specs(
+        self, tool_specs: list[ToolSpec] | None
+    ) -> list[ToolSpec] | None:
+        if not tool_specs or not self._uses_provider_tool_schema_hints:
+            return tool_specs
+        adjusted: list[ToolSpec] = []
+        for tool_spec in tool_specs:
+            adjusted.append(
+                cast(
+                    ToolSpec,
+                    {
+                        **tool_spec,
+                        "inputSchema": {"json": self._request_tool_parameters(tool_spec)},
+                    },
+                )
+            )
+        return adjusted
+
+    def format_request_messages(
+        self,
+        messages: Messages,
+        system_prompt: str | None = None,
+        *,
+        system_prompt_content: list[SystemContentBlock] | None = None,
+        **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        """Format messages with Strands cache points or DeepSeek reasoning replay."""
+
+        if self._reasoning_replay_mode != "deepseek_tool_calls" and any(
+            "cachePoint" in block
+            for message in messages
+            for block in message.get("content", [])
+        ):
+            cleaned_messages: list[Any] = []
+            for message in messages:
+                contents = list(cast(list[ContentBlock], message["content"]))
+                if any("reasoningContent" in block for block in contents):
+                    cleaned_messages.append(
+                        {
+                            **message,
+                            "content": [
+                                block
+                                for block in contents
+                                if "reasoningContent" not in block
+                            ],
+                        }
+                    )
+                else:
+                    cleaned_messages.append(message)
+            return super().format_request_messages(
+                cast(Messages, cleaned_messages),
+                system_prompt,
+                system_prompt_content=system_prompt_content,
+                **kwargs,
+            )
+        return self._format_request_messages_for_instance(
+            messages,
+            system_prompt,
+            system_prompt_content=system_prompt_content,
+        )
+
     def format_request(
         self,
         messages: Messages,
@@ -585,34 +646,24 @@ class ReasoningAwareLiteLLMModel(LiteLLMModel):
         tool_choice: ToolChoice | None = None,
         *,
         system_prompt_content: list[SystemContentBlock] | None = None,
+        agent_metadata: Any = None,
+        dynamic_trailing_blocks: int = 0,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Format a LiteLLM request while preserving required reasoning fields."""
+        """Format a LiteLLM request while preserving Strands cache points and reasoning replay."""
 
-        return {
-            "messages": self._format_request_messages_for_instance(
-                messages,
-                system_prompt,
-                system_prompt_content=system_prompt_content,
-            ),
-            "model": self.config["model_id"],
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": tool_spec["name"],
-                        "description": tool_spec["description"],
-                        "parameters": self._request_tool_parameters(tool_spec),
-                    },
-                }
-                for tool_spec in tool_specs or []
-            ],
-            **self._format_request_tool_choice(tool_choice),
-            # The factory stores None when a model has no parameters (no timeout, temperature or limit).
-            **cast(dict[str, Any], self.config.get("params") or {}),
-        }
+        pruned_messages = self._messages_after_reasoning_pruning(messages)
+        adjusted_tool_specs = self._adjusted_tool_specs(tool_specs)
+        return super().format_request(
+            pruned_messages,
+            adjusted_tool_specs,
+            system_prompt,
+            tool_choice,
+            system_prompt_content=system_prompt_content,
+            agent_metadata=agent_metadata,
+            dynamic_trailing_blocks=dynamic_trailing_blocks,
+            **kwargs,
+        )
 
     async def _process_choice_content(
         self,

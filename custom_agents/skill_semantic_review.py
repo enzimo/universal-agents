@@ -285,8 +285,9 @@ def _invoke_model(agent: Any, model: Any, prompt: str) -> SemanticDecision:
     from strands import Agent
     from strands.agent.conversation_manager.null_conversation_manager import NullConversationManager
 
+    review_model = PERSON_MODEL_BUNDLE_PORT.require().model_without_cache_config(model)
     reviewer = Agent(
-        model=model,
+        model=review_model,
         system_prompt=SYSTEM_PROMPT,
         tools=[],
         load_tools_from_directory=False,

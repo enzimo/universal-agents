@@ -1204,6 +1204,7 @@ def run_with_args(args: argparse.Namespace) -> None:
                 ),
                 'compaction_model_provider': agent_runtime_settings.get('compaction_model_provider'),
                 'compaction_model_id': agent_runtime_settings.get('compaction_model_id'),
+                'prompt_caching': agent_runtime_settings.get('prompt_caching'),
                 'litellm_api_base': litellm_api_base,
                 'openai_codex': agent_runtime_settings.get('openai_codex'),
                 'xai_oauth': agent_runtime_settings.get('xai_oauth'),
@@ -1359,6 +1360,8 @@ def run_with_args(args: argparse.Namespace) -> None:
     agent_config['reasoning_trace_retention_messages'] = agent_runtime_settings.get(
         'reasoning_trace_retention_messages'
     )
+    if agent_runtime_settings.get('prompt_caching') is not None:
+        agent_config['prompt_caching'] = agent_runtime_settings.get('prompt_caching')
 
     # Apply LiteLLM proxy settings
     if litellm_api_base:

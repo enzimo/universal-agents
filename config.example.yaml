@@ -201,8 +201,8 @@ llm:
   prompt_caching:
     enabled: true                               # Turn provider prompt caching on or off globally (one-shot summary/review/probe calls always opt out).
     strategy: "auto"                            # Strands cache-point strategy: "auto" or "anthropic".
-    ttl: "auto"                                 # Cache lifetime: "auto" (1h for interactive team-lead turns, 5m for workers and scheduled runs), "5m", or "1h".
-    upkeep_reasoning_effort: "low"              # Cap reasoning effort on background maintenance calls (compaction, turn summaries, memory review): "low", "medium", or null for no cap.
+    ttl: "auto"                                 # Cache lifetime (applies to Anthropic, Bedrock, and LiteLLM Claude routes; OpenAI/xAI use cache routing keys only): "auto" (1h for interactive team-lead turns, 5m for workers and scheduled runs), "5m", or "1h".
+    upkeep_reasoning_effort: "low"              # Cap reasoning effort on background maintenance calls (compaction, turn summaries, memory review): "low", "medium", or "off" for no cap.
 
   # Runtime-owned model-provider failover policy.
   # Strands first performs bounded same-provider retry. If the provider remains

@@ -3726,7 +3726,8 @@
             {
               "enum": [
                 "low",
-                "medium"
+                "medium",
+                "off"
               ],
               "type": "string"
             },
@@ -3768,20 +3769,14 @@
           "type": "string"
         },
         "upkeep_reasoning_effort": {
-          "anyOf": [
-            {
-              "enum": [
-                "low",
-                "medium"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
           "default": "low",
-          "title": "Upkeep Reasoning Effort"
+          "enum": [
+            "low",
+            "medium",
+            "off"
+          ],
+          "title": "Upkeep Reasoning Effort",
+          "type": "string"
         }
       },
       "title": "PromptCachingSettings",

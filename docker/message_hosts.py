@@ -46,6 +46,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional
 
+from custom_agents.prompt_caching import ensure_prompt_cache_scope_key
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
 from custom_transport.protocol1.bootstrap import BootstrapBundle, BootstrapError, read_bundle, write_bundle
 from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
@@ -259,6 +260,9 @@ def prepare_message_host_trust(
     # The key of people's opaque delivery references, which the gateway and the team services share.
     if ensure_delivery_ref_key(layout):
         LOGGER.info("Created the delivery reference key. event=delivery_ref_key_created")
+    # Dedicated HMAC key for opaque prompt-cache scope digests (separate from delivery_ref).
+    if ensure_prompt_cache_scope_key(layout):
+        LOGGER.info("Created the prompt cache scope key. event=prompt_cache_scope_key_created")
     approved = _attach_bootstrap_credentials(
         layout,
         dict(hosts or {}),

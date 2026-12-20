@@ -130,11 +130,11 @@ class PromptCachingSettings(BaseModel):
         "strategy"
     ]
     ttl: Literal["auto", "5m", "1h"] = LLM_DEFAULTS.prompt_caching.value["ttl"]
-    upkeep_reasoning_effort: Optional[Literal["low", "medium"]] = (
+    upkeep_reasoning_effort: Literal["low", "medium", "off"] = (
         LLM_DEFAULTS.prompt_caching.value["upkeep_reasoning_effort"]
     )
 
-    @field_validator("strategy", "ttl", mode="before")
+    @field_validator("strategy", "ttl", "upkeep_reasoning_effort", mode="before")
     @classmethod
     def _normalize_required_choices(cls, value: Any, info: ValidationInfo) -> Any:
         if isinstance(value, str):
@@ -145,22 +145,12 @@ class PromptCachingSettings(BaseModel):
             return LLM_DEFAULTS.prompt_caching.value[str(info.field_name)]
         return value
 
-    @field_validator("upkeep_reasoning_effort", mode="before")
-    @classmethod
-    def _normalize_upkeep_reasoning_effort(cls, value: Any) -> Any:
-        if value is None:
-            return None
-        if isinstance(value, str):
-            normalized = value.strip().lower()
-            return normalized or None
-        return value
-
 
 class PromptCachingOverrideSettings(BaseModel):
     enabled: Optional[bool] = None
     strategy: Optional[Literal["auto", "anthropic"]] = None
     ttl: Optional[Literal["auto", "5m", "1h"]] = None
-    upkeep_reasoning_effort: Optional[Literal["low", "medium"]] = None
+    upkeep_reasoning_effort: Optional[Literal["low", "medium", "off"]] = None
 
     @field_validator("strategy", "ttl", "upkeep_reasoning_effort", mode="before")
     @classmethod

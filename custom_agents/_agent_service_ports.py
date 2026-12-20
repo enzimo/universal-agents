@@ -179,6 +179,8 @@ class PersonModelBundlePort(Protocol):
 
     def active_bundle(self, agent: Any) -> PersonModelBundleHandle | None: ...
 
+    def model_without_cache_config(self, model: Any) -> Any: ...
+
 
 class TurnLoopDispatchPort(Protocol):
     """Port implemented by ``custom_agents.turn_registry`` (DP2t) for turn-loop dispatch and liveness."""

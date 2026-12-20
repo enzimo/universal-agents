@@ -13,6 +13,7 @@ from custom_agents.conversation_compaction.synopsis import (
     render_synopsis_markdown,
 )
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
+from custom_agents.prompt_caching import resolve_upkeep_reasoning_effort
 from custom_agents.saved_output_retention import with_deleted_outputs_marked
 from custom_agents.person_model_runtime import new_summary_agent
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
@@ -75,11 +76,18 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
     def _build_model(self) -> Any:
         provider = self.config.compaction_model_provider or self.config.default_model_provider
         model_id = self.config.compaction_model_id or self.config.default_model_id
+        upkeep_effort = resolve_upkeep_reasoning_effort(
+            self.config.prompt_caching,
+            self.config.reasoning_effort,
+            provider=provider,
+            model_id=model_id,
+        )
         return build_strands_model(
             StrandsModelFactoryConfig(
                 provider=provider,
                 model_id=model_id,
                 temperature=self.config.temperature if str(provider).strip().lower() == "litellm" else None,
+                reasoning_effort=upkeep_effort,
                 context_window_tokens=self.config.context_window_tokens,
                 litellm_api_base=self.config.litellm_api_base,
                 litellm_api_mode=self.config.litellm_api_mode,

@@ -1388,19 +1388,44 @@ def test_settings_v35_carries_prompt_caching_and_upgrades_leave_defaults_unwritt
         "upkeep_reasoning_effort": "low",
     }
 
-    # 3. Settings v35 carries explicit choices including upkeep_reasoning_effort=None
+    # 3. Settings v35 carries explicit choices including upkeep_reasoning_effort="off"
     #    and partial per-agent-type overrides without overwriting inherited fields.
     path_v35, cfg_v35 = _old_instance(tmp_path / "src-v35-pc")
     cfg_v35.llm.prompt_caching.enabled = True
     cfg_v35.llm.prompt_caching.strategy = "anthropic"
     cfg_v35.llm.prompt_caching.ttl = "5m"
-    cfg_v35.llm.prompt_caching.upkeep_reasoning_effort = None
+    cfg_v35.llm.prompt_caching.upkeep_reasoning_effort = "medium"
     cfg_v35.agent_types["TeamArchitect"] = AgentTypeRuntimeSettings(
         llm=AgentTypeLLMOverrideSettings(
-            prompt_caching=PromptCachingOverrideSettings(ttl="1h")
+            prompt_caching=PromptCachingOverrideSettings(ttl="1h", upkeep_reasoning_effort="")
+        )
+    )
+    cfg_v35.agent_types["WebResearchAgent"] = AgentTypeRuntimeSettings(
+        llm=AgentTypeLLMOverrideSettings(
+            prompt_caching=PromptCachingOverrideSettings(upkeep_reasoning_effort="off")
         )
     )
     cfg_v35.save(path_v35)
+
+    reloaded_v35 = GatewayInstanceConfig.load(path_v35)
+    reloaded_runtime = build_runtime_config_from_instance_config(reloaded_v35)
+    assert resolve_agent_type_settings(reloaded_runtime, "WebResearchAgent")[
+        "prompt_caching"
+    ] == {
+        "enabled": True,
+        "strategy": "anthropic",
+        "ttl": "5m",
+        "upkeep_reasoning_effort": "off",
+    }
+    assert resolve_agent_type_settings(reloaded_runtime, "TeamArchitect")[
+        "prompt_caching"
+    ] == {
+        "enabled": True,
+        "strategy": "anthropic",
+        "ttl": "1h",
+        "upkeep_reasoning_effort": "medium",
+    }
+
     target_v35 = tmp_path / "from-v35-pc"
     plan_v35 = _import(
         _export(tmp_path / "src-v35-pc", path_v35, SettingsSection()),
@@ -1413,7 +1438,7 @@ def test_settings_v35_carries_prompt_caching_and_upgrades_leave_defaults_unwritt
         "enabled": True,
         "strategy": "anthropic",
         "ttl": "5m",
-        "upkeep_reasoning_effort": None,
+        "upkeep_reasoning_effort": "medium",
     }
     runtime_cfg = build_runtime_config_from_instance_config(imported_v35)
     lead_resolved = resolve_agent_type_settings(runtime_cfg, "TeamArchitect")
@@ -1421,14 +1446,14 @@ def test_settings_v35_carries_prompt_caching_and_upgrades_leave_defaults_unwritt
         "enabled": True,
         "strategy": "anthropic",
         "ttl": "1h",
-        "upkeep_reasoning_effort": None,
+        "upkeep_reasoning_effort": "medium",
     }
     worker_resolved = resolve_agent_type_settings(runtime_cfg, "WebResearchAgent")
     assert worker_resolved["prompt_caching"] == {
         "enabled": True,
         "strategy": "anthropic",
         "ttl": "5m",
-        "upkeep_reasoning_effort": None,
+        "upkeep_reasoning_effort": "off",
     }
 
 

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from default_values import LLM_DEFAULTS
 from custom_messages.contracts.task_v1 import Task, TaskAnswer
 from custom_messages.enums import TaskHistoryType
+from custom_agents.prompt_caching import resolve_upkeep_reasoning_effort
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 from storage.turn_attachments import summarize_file_records
 
@@ -55,6 +56,8 @@ class ConversationSummaryConfig:
     default_model_provider: str = LLM_DEFAULTS.provider.value
     default_model_id: str = LLM_DEFAULTS.model_id.value
     temperature: float = LLM_DEFAULTS.temperature.value
+    reasoning_effort: Optional[str] = LLM_DEFAULTS.reasoning_effort.value
+    prompt_caching: Optional[Mapping[str, Any]] = None
     litellm_api_base: Optional[str] = None
     litellm_api_mode: str = LLM_DEFAULTS.litellm_api_mode.value
     openai_codex: Optional[Mapping[str, Any]] = None
@@ -273,11 +276,18 @@ class LLMTurnSummaryGenerator:
     def _build_model(self) -> Any:
         provider = self.config.summary_model_provider or self.config.default_model_provider
         model_id = self.config.summary_model_id or self.config.default_model_id
+        upkeep_effort = resolve_upkeep_reasoning_effort(
+            self.config.prompt_caching,
+            self.config.reasoning_effort,
+            provider=provider,
+            model_id=model_id,
+        )
         return build_strands_model(
             StrandsModelFactoryConfig(
                 provider=provider,
                 model_id=model_id,
                 temperature=self.config.temperature if str(provider).strip().lower() == "litellm" else None,
+                reasoning_effort=upkeep_effort,
                 litellm_api_base=self.config.litellm_api_base,
                 litellm_api_mode=self.config.litellm_api_mode,
                 openai_codex=self.config.openai_codex,

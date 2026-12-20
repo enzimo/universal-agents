@@ -64,6 +64,9 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
         system_prompt: str | None = None,
         tool_choice: ToolChoice | None = None,
         model_state: dict[str, Any] | None = None,
+        agent_metadata: Any = None,
+        *,
+        dynamic_trailing_blocks: int = 0,
     ) -> dict[str, Any]:
         request = super()._format_request(
             [],
@@ -71,6 +74,8 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
             system_prompt,
             tool_choice,
             model_state,
+            agent_metadata=agent_metadata,
+            dynamic_trailing_blocks=dynamic_trailing_blocks,
         )
         request["input"] = self._format_request_messages_with_state(
             messages, model_state
@@ -304,12 +309,20 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
         *,
         tool_choice: ToolChoice | None = None,
         model_state: dict[str, Any] | None = None,
+        agent_metadata: Any = None,
+        dynamic_trailing_blocks: int = 0,
         **kwargs: Any,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Stream a response and retain its raw output items for the next tool turn."""
 
         request = self._format_request(
-            messages, tool_specs, system_prompt, tool_choice, model_state
+            messages,
+            tool_specs,
+            system_prompt,
+            tool_choice,
+            model_state,
+            agent_metadata=agent_metadata,
+            dynamic_trailing_blocks=dynamic_trailing_blocks,
         )
         async with openai.AsyncOpenAI(**self._resolve_client_args()) as client:
             try:

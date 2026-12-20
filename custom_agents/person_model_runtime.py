@@ -464,10 +464,14 @@ def new_summary_agent(default_model: Any, *, system_prompt: str) -> Agent:
 
     from strands import Agent
     from strands.agent.conversation_manager.null_conversation_manager import NullConversationManager
+    from custom_agents.prompt_caching import clone_model_without_cache_config
 
     model = current_summary_model()
+    selected_model = clone_model_without_cache_config(
+        model if model is not None else default_model
+    )
     return Agent(
-        model=model if model is not None else default_model,
+        model=selected_model,
         tools=[],
         system_prompt=system_prompt,
         conversation_manager=NullConversationManager(),
