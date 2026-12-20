@@ -27,6 +27,7 @@ from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_steering_runtime import RuntimeSteeringPlugin
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+from custom_agents.turn_provenance import TurnProvenanceHook
 from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
 from custom_agents.worker_steering_hold import WorkerSteeringHoldPlugin
 
@@ -133,6 +134,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
 
     agent_hooks = [
         tool_result_offloader,
+        TurnProvenanceHook(agent),
         guardrails,
         ReconnectControlBarrierPlugin(agent),
         WorkerSteeringHoldPlugin(agent),

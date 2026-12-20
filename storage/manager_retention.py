@@ -296,6 +296,7 @@ def _prune_quiet_scheduled_runs(
                 has_thread_tags=table_exists(conn, dialect, "conversation_thread_tags"),
                 has_epochs=table_exists(conn, dialect, "conversation_context_epochs"),
                 has_working_briefs=table_exists(conn, dialect, "task_working_briefs"),
+                has_provenance_taint=table_exists(conn, dialect, "task_provenance_taint"),
             )
             for rel_table, rel_count in conv_related.items():
                 _add_related(related, rel_table, rel_count)

@@ -266,6 +266,9 @@ class ConversationStore:
         context_summary_text: Optional[str] = None,
         artifact_summary: Optional[list[dict[str, Any]]] = None,
         summary_generator: Optional[str] = None,
+        origin_class: Optional[str] = None,
+        external_content_tainted: Optional[bool] = None,
+        taint_sources: Optional[Sequence[str]] = None,
     ) -> Optional[dict[str, Any]]:
         return self._repository.update_turn_completion(
             task_id=task_id,
@@ -280,7 +283,34 @@ class ConversationStore:
             context_summary_text=context_summary_text,
             artifact_summary=artifact_summary,
             summary_generator=summary_generator,
+            origin_class=origin_class,
+            external_content_tainted=external_content_tainted,
+            taint_sources=taint_sources,
         )
+
+    def record_task_provenance_taint(
+        self,
+        root_task_id: str,
+        *,
+        team_id: Optional[str] = None,
+        tainted: bool,
+        taint_sources: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        return self._repository.record_task_provenance_taint(
+            root_task_id,
+            team_id=team_id,
+            tainted=tainted,
+            taint_sources=taint_sources,
+        )
+
+    def get_task_provenance_taint(self, root_task_id: str) -> Optional[dict[str, Any]]:
+        return self._repository.get_task_provenance_taint(root_task_id)
+
+    def get_tasks_provenance_taint(
+        self,
+        root_task_ids: Sequence[str],
+    ) -> dict[str, dict[str, Any]]:
+        return self._repository.get_tasks_provenance_taint(root_task_ids)
 
     def update_turn_delivery(
         self,

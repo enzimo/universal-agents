@@ -249,6 +249,7 @@ TURN_SELECT_COLUMNS = """
     gateway_context_json, attachments_json, attachments_recorded,
     memory_review_status, memory_review_job_id, memory_review_queued_at_utc,
     memory_reviewed_at_utc, memory_reviewed_by_agent_id,
+    origin_class, external_content_tainted, taint_sources_json,
     created_at, updated_at
 """
 
@@ -387,7 +388,29 @@ class ConversationRepository(Protocol):
         context_summary_text: Optional[str] = None,
         artifact_summary: Optional[list[dict[str, Any]]] = None,
         summary_generator: Optional[str] = None,
+        origin_class: Optional[str] = None,
+        external_content_tainted: Optional[bool] = None,
+        taint_sources: Optional[Sequence[str]] = None,
     ) -> Optional[dict[str, Any]]: ...
+
+    def record_task_provenance_taint(
+        self,
+        root_task_id: str,
+        *,
+        team_id: Optional[str] = None,
+        tainted: bool,
+        taint_sources: Sequence[str] = (),
+    ) -> dict[str, Any]: ...
+
+    def get_task_provenance_taint(
+        self,
+        root_task_id: str,
+    ) -> Optional[dict[str, Any]]: ...
+
+    def get_tasks_provenance_taint(
+        self,
+        root_task_ids: Sequence[str],
+    ) -> dict[str, dict[str, Any]]: ...
 
     def update_turn_delivery(
         self,
@@ -816,6 +839,9 @@ class _RelationalConversationRepository:
                     memory_review_queued_at_utc TEXT,
                     memory_reviewed_at_utc TEXT,
                     memory_reviewed_by_agent_id TEXT,
+                    origin_class TEXT NOT NULL DEFAULT '',
+                    external_content_tainted INTEGER NOT NULL DEFAULT 0,
+                    taint_sources_json TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY (conversation_id, task_id)
                 )
                 """
@@ -840,6 +866,43 @@ class _RelationalConversationRepository:
             ensure_column(conn, "conversation_task_links", "memory_review_queued_at_utc", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_task_links", "memory_reviewed_at_utc", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_task_links", "memory_reviewed_by_agent_id", "TEXT", logger=self._logger)
+            ensure_column(
+                conn,
+                "conversation_task_links",
+                "origin_class",
+                "TEXT NOT NULL DEFAULT ''",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "conversation_task_links",
+                "external_content_tainted",
+                "INTEGER NOT NULL DEFAULT 0",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "conversation_task_links",
+                "taint_sources_json",
+                "TEXT NOT NULL DEFAULT '[]'",
+                logger=self._logger,
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_provenance_taint (
+                    root_task_id TEXT PRIMARY KEY,
+                    team_id TEXT,
+                    external_content_tainted INTEGER NOT NULL DEFAULT 0,
+                    taint_sources_json TEXT NOT NULL DEFAULT '[]',
+                    recorded_clean INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_provenance_taint_updated "
+                "ON task_provenance_taint(updated_at)"
+            )
             # The turn's files (storage.turn_attachments); NULL or [] when none were recorded.
             ensure_column(conn, "conversation_task_links", "attachments_json", "TEXT", logger=self._logger)
             # 1 when all of the turn's own request files are recorded, 0 when some or all
@@ -1353,6 +1416,20 @@ class _RelationalConversationRepository:
             gateway_context = json.loads(gateway_context_raw)
         except json.JSONDecodeError:
             gateway_context = {}
+        taint_sources_raw = row["taint_sources_json"] or "[]"
+        try:
+            parsed_taint_sources = json.loads(taint_sources_raw)
+        except json.JSONDecodeError:
+            parsed_taint_sources = []
+        taint_sources = (
+            [str(item) for item in parsed_taint_sources if str(item or "").strip()]
+            if isinstance(parsed_taint_sources, list)
+            else []
+        )
+        # Pre-upgrade or unrecorded turns with empty origin_class decode as "unknown"
+        # rather than silently assuming clean person authorship.
+        raw_origin = str(row["origin_class"] or "").strip()
+        origin_class = raw_origin if raw_origin else "unknown"
         return {
             "conversation_id": row["conversation_id"],
             "task_id": row["task_id"],
@@ -1393,6 +1470,9 @@ class _RelationalConversationRepository:
             "memory_review_queued_at_utc": row["memory_review_queued_at_utc"],
             "memory_reviewed_at_utc": row["memory_reviewed_at_utc"],
             "memory_reviewed_by_agent_id": row["memory_reviewed_by_agent_id"],
+            "origin_class": origin_class,
+            "external_content_tainted": bool(row["external_content_tainted"]),
+            "taint_sources": taint_sources,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1827,6 +1907,9 @@ class _RelationalConversationRepository:
         context_summary_text: Optional[str] = None,
         artifact_summary: Optional[list[dict[str, Any]]] = None,
         summary_generator: Optional[str] = None,
+        origin_class: Optional[str] = None,
+        external_content_tainted: Optional[bool] = None,
+        taint_sources: Optional[Sequence[str]] = None,
     ) -> Optional[dict[str, Any]]:
         turn = self.get_turn_by_task_id(task_id)
         if not turn:
@@ -1844,6 +1927,18 @@ class _RelationalConversationRepository:
         )
         artifact_summary_json = json.dumps(artifact_summary if artifact_summary is not None else turn.get("artifact_summary") or [])
         generated_at = utc_now_iso() if summary_generator or user_request_summary or assistant_response_summary or context_summary_text or artifact_summary else turn.get("summary_generated_at")
+        existing_tainted = bool(turn.get("external_content_tainted"))
+        merged_tainted = existing_tainted or bool(external_content_tainted)
+        existing_sources = [str(item) for item in (turn.get("taint_sources") or []) if str(item or "").strip()]
+        new_sources = [str(item).strip() for item in (taint_sources or ()) if str(item or "").strip()]
+        merged_sources = sorted(set(existing_sources) | set(new_sources))[:64]
+        existing_origin = str(turn.get("origin_class") or "").strip()
+        if merged_tainted:
+            resolved_origin = "external_tainted"
+        elif origin_class is not None and str(origin_class).strip():
+            resolved_origin = str(origin_class).strip()
+        else:
+            resolved_origin = existing_origin if existing_origin and existing_origin != "unknown" else ""
         now_ts = utc_now_iso()
         with self._connect() as conn:
             conn.execute(
@@ -1852,7 +1947,9 @@ class _RelationalConversationRepository:
                 SET task_status = {self._dialect.bind}, final_answer_text = {self._dialect.bind}, clarification_summary_text = {self._dialect.bind},
                     execution_history_text = {self._dialect.bind}, turn_summary_text = {self._dialect.bind}, user_request_summary = {self._dialect.bind},
                     assistant_response_summary = {self._dialect.bind}, context_summary_text = {self._dialect.bind}, artifact_summary_json = {self._dialect.bind},
-                    summary_generator = {self._dialect.bind}, summary_generated_at = {self._dialect.bind}, tool_artifact_manifest_json = {self._dialect.bind}, updated_at = {self._dialect.bind}
+                    summary_generator = {self._dialect.bind}, summary_generated_at = {self._dialect.bind}, tool_artifact_manifest_json = {self._dialect.bind},
+                    origin_class = {self._dialect.bind}, external_content_tainted = {self._dialect.bind}, taint_sources_json = {self._dialect.bind},
+                    updated_at = {self._dialect.bind}
                 WHERE task_id = {self._dialect.bind}
                 """,
                 (
@@ -1868,6 +1965,9 @@ class _RelationalConversationRepository:
                     summary_generator if summary_generator is not None else turn.get("summary_generator", ""),
                     generated_at,
                     manifest_json,
+                    resolved_origin,
+                    1 if merged_tainted else 0,
+                    json.dumps(merged_sources),
                     now_ts,
                     task_id,
                 ),
@@ -1883,6 +1983,137 @@ class _RelationalConversationRepository:
                 )
             conn.commit()
         return self.get_turn_by_task_id(task_id)
+
+    def record_task_provenance_taint(
+        self,
+        root_task_id: str,
+        *,
+        team_id: Optional[str] = None,
+        tainted: bool,
+        taint_sources: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Durably record per-root-task provenance taint with atomic monotonic OR semantics.
+
+        Once ``external_content_tainted`` is set for a ``root_task_id``, later clean
+        handlings, resumes, restarts, or subtask finishes never clear it.
+        """
+
+        clean_root = str(root_task_id or "").strip()
+        if not clean_root:
+            raise ValueError("root_task_id is required to record task provenance taint.")
+        clean_team = str(team_id or "").strip() or None
+        incoming_sources = [str(item).strip() for item in taint_sources if str(item or "").strip()]
+        now_ts = utc_now_iso()
+        bind = self._dialect.bind
+        row_lock = " FOR UPDATE" if self._dialect == POSTGRES else ""
+
+        with self._write() as conn:
+            conn.execute(
+                f"""
+                INSERT INTO task_provenance_taint (
+                    root_task_id, team_id, external_content_tainted, taint_sources_json, recorded_clean, updated_at
+                )
+                VALUES ({bind}, {bind}, 0, '[]', 0, {bind})
+                ON CONFLICT(root_task_id) DO NOTHING
+                """,
+                (clean_root, clean_team, now_ts),
+            )
+            row = conn.execute(
+                f"""
+                SELECT team_id, external_content_tainted, taint_sources_json, recorded_clean
+                FROM task_provenance_taint
+                WHERE root_task_id = {bind}{row_lock}
+                """,
+                (clean_root,),
+            ).fetchone()
+            existing_team = row["team_id"] if row else None
+            existing_tainted = bool(row["external_content_tainted"]) if row else False
+            existing_clean = bool(row["recorded_clean"]) if row else False
+            try:
+                parsed_existing = json.loads((row["taint_sources_json"] if row else None) or "[]")
+            except json.JSONDecodeError:
+                parsed_existing = []
+            existing_sources = (
+                [str(item).strip() for item in parsed_existing if str(item or "").strip()]
+                if isinstance(parsed_existing, list)
+                else []
+            )
+            merged_tainted = existing_tainted or bool(tainted)
+            merged_clean = existing_clean or (not bool(tainted))
+            merged_sources = sorted(set(existing_sources) | set(incoming_sources))[:64]
+            resolved_team = existing_team or clean_team
+            conn.execute(
+                f"""
+                UPDATE task_provenance_taint
+                SET team_id = {bind}, external_content_tainted = {bind},
+                    taint_sources_json = {bind}, recorded_clean = {bind}, updated_at = {bind}
+                WHERE root_task_id = {bind}
+                """,
+                (
+                    resolved_team,
+                    1 if merged_tainted else 0,
+                    json.dumps(merged_sources),
+                    1 if merged_clean else 0,
+                    now_ts,
+                    clean_root,
+                ),
+            )
+        return {
+            "root_task_id": clean_root,
+            "team_id": resolved_team,
+            "external_content_tainted": merged_tainted,
+            "taint_sources": merged_sources,
+            "recorded_clean": merged_clean,
+            "updated_at": now_ts,
+        }
+
+    def get_task_provenance_taint(self, root_task_id: str) -> Optional[dict[str, Any]]:
+        clean_root = str(root_task_id or "").strip()
+        if not clean_root:
+            return None
+        found = self.get_tasks_provenance_taint([clean_root])
+        return found.get(clean_root)
+
+    def get_tasks_provenance_taint(
+        self,
+        root_task_ids: Sequence[str],
+    ) -> dict[str, dict[str, Any]]:
+        unique_ids = sorted({str(tid or "").strip() for tid in root_task_ids if str(tid or "").strip()})
+        if not unique_ids:
+            return {}
+        bind = self._dialect.bind
+        placeholders = ", ".join(bind for _ in unique_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT root_task_id, team_id, external_content_tainted, taint_sources_json,
+                       recorded_clean, updated_at
+                FROM task_provenance_taint
+                WHERE root_task_id IN ({placeholders})
+                """,
+                tuple(unique_ids),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                parsed_sources = json.loads(row["taint_sources_json"] or "[]")
+            except json.JSONDecodeError:
+                parsed_sources = []
+            sources = (
+                [str(item) for item in parsed_sources if str(item or "").strip()]
+                if isinstance(parsed_sources, list)
+                else []
+            )
+            rid = str(row["root_task_id"])
+            out[rid] = {
+                "root_task_id": rid,
+                "team_id": row["team_id"],
+                "external_content_tainted": bool(row["external_content_tainted"]),
+                "taint_sources": sources,
+                "recorded_clean": bool(row["recorded_clean"]),
+                "updated_at": row["updated_at"],
+            }
+        return out
 
     def update_turn_delivery(
         self,
@@ -4078,7 +4309,17 @@ def prune_conversation_turns_for_cleanup_in_tx(
     ):
         return False, counts
 
+    deleted_task_ids: list[str] = []
     if "conversation_task_links" in existing_tables:
+        if "task_provenance_taint" in existing_tables:
+            deleted_task_ids = [
+                str(r["task_id"])
+                for r in conn.execute(
+                    f"SELECT task_id FROM conversation_task_links WHERE conversation_id = {p} AND turn_index <= {p} "
+                    f"AND created_at < {p}",
+                    (*through, selected_at),
+                ).fetchall()
+            ]
         _add(
             "conversation_task_links",
             conn.execute(
@@ -4087,6 +4328,16 @@ def prune_conversation_turns_for_cleanup_in_tx(
                 (*through, selected_at),
             ),
         )
+    if deleted_task_ids and "task_provenance_taint" in existing_tables:
+        taint_deleted = 0
+        for tid in deleted_task_ids:
+            cur = conn.execute(
+                f"DELETE FROM task_provenance_taint WHERE root_task_id = {p}",
+                (tid,),
+            )
+            taint_deleted += int(cur.rowcount or 0)
+        if taint_deleted > 0:
+            counts["task_provenance_taint"] = counts.get("task_provenance_taint", 0) + taint_deleted
     if "conversation_turn_tags" in existing_tables:
         _add(
             "conversation_turn_tags",
@@ -4350,6 +4601,7 @@ def delete_conversation_turn_batch_in_tx(
     has_thread_tags: bool,
     has_epochs: bool,
     has_working_briefs: bool = False,
+    has_provenance_taint: bool = False,
 ) -> tuple[int, dict[str, int]]:
     """Delete a batch of ``(conversation_id, task_id, turn_index)`` rows and any newly emptied threads.
 
@@ -4397,6 +4649,16 @@ def delete_conversation_turn_batch_in_tx(
             )
             briefs_deleted += int(cur.rowcount or 0)
         _add("task_working_briefs", briefs_deleted)
+
+    if has_provenance_taint:
+        taint_deleted = 0
+        for _conv_id, task_id, _turn_index in items:
+            cur = conn.execute(
+                f"DELETE FROM task_provenance_taint WHERE root_task_id = {p}",
+                (task_id,),
+            )
+            taint_deleted += int(cur.rowcount or 0)
+        _add("task_provenance_taint", taint_deleted)
 
     conv_ids = list(dict.fromkeys(item[0] for item in items))
     if has_threads and conv_ids:
