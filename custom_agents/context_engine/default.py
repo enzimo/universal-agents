@@ -836,20 +836,23 @@ class DefaultContextEngine:
         )
 
         # Build the optional Layer-4 Active Working Brief using only the headroom remaining below
-        # hard_limit so the brief never pushes an otherwise valid turn over the hard context limit.
-        brief_markdown = ""
+        # hard_limit (reserving warning_headroom when already past soft_limit) so neither the
+        # ordinary working brief nor the coding workspace block can push a turn over hard_limit
+        # or crowd out the model-visible soft-limit warning.
+        warning_headroom = (
+            180
+            if (
+                hard_limit is not None
+                and soft_limit is not None
+                and estimated_tokens >= soft_limit
+                and estimated_tokens + 180 <= hard_limit
+            )
+            else 0
+        )
+        base_brief_markdown = ""
         if is_top_level_conversation and conversation_id and incoming_task is not None:
             effective_brief_budget = brief_budget
             if hard_limit is not None:
-                warning_headroom = (
-                    180
-                    if (
-                        soft_limit is not None
-                        and estimated_tokens >= soft_limit
-                        and estimated_tokens + 180 <= hard_limit
-                    )
-                    else 0
-                )
                 remaining_for_brief = max(0, hard_limit - estimated_tokens - warning_headroom)
                 effective_brief_budget = min(brief_budget, remaining_for_brief)
             if hard_limit is None or effective_brief_budget >= 40:
@@ -878,8 +881,9 @@ class DefaultContextEngine:
                     max_tokens=effective_brief_budget,
                 )
                 if brief_result.emitted and brief_result.markdown:
-                    brief_markdown = brief_result.markdown
+                    base_brief_markdown = brief_result.markdown
 
+        brief_markdown = base_brief_markdown
         # In coding workload mode, append deterministic bounded workspace/git and recent
         # verification state to the Layer-4 Active Working Brief (including delegated coding turns).
         if (
@@ -890,8 +894,12 @@ class DefaultContextEngine:
         ):
             coding_budget = min(240, brief_budget)
             if hard_limit is not None:
-                existing_brief_tokens = self.estimate_tokens(brief_markdown) if brief_markdown else 0
-                remaining_for_coding = max(0, hard_limit - estimated_tokens - existing_brief_tokens)
+                existing_brief_tokens = self.estimate_tokens(base_brief_markdown) if base_brief_markdown else 0
+                wrapper_tokens = 12
+                remaining_for_coding = max(
+                    0,
+                    hard_limit - estimated_tokens - warning_headroom - existing_brief_tokens - wrapper_tokens,
+                )
                 coding_budget = min(coding_budget, remaining_for_coding)
             if hard_limit is None or coding_budget >= 60:
                 active_tid = request.execution_task_id or incoming_task.task_id
@@ -912,43 +920,64 @@ class DefaultContextEngine:
                 )
                 if coding_block:
                     brief_markdown = (
-                        f"{brief_markdown}\n{coding_block}"
-                        if brief_markdown
+                        f"{base_brief_markdown}\n{coding_block}"
+                        if base_brief_markdown
                         else f"[Active Working Brief]\n{coding_block}"
                     )
 
         if brief_markdown:
-            candidate_dynamic_parts = [
-                *dynamic_parts[:brief_dynamic_insert_idx],
-                brief_markdown,
-                *dynamic_parts[brief_dynamic_insert_idx:],
-            ]
-            candidate_dynamic_prompt = self._build_prompt(
-                candidate_dynamic_parts,
-                final_text=current_request_context,
-                suffix_text=provider_prompt_suffix,
-            )
-            candidate_estimated = self._estimate_layered_tokens(
-                stable_prompt=stable_prompt,
-                history_tokens=history_tokens,
-                current_user_block=current_user_block,
-                dynamic_prompt=candidate_dynamic_prompt,
-            )
-            if hard_limit is None or candidate_estimated <= hard_limit:
-                dynamic_parts = candidate_dynamic_parts
-                dynamic_prompt = candidate_dynamic_prompt
-                estimated_tokens = candidate_estimated
-                working_brief_text = brief_markdown
-                sections.insert(
-                    brief_section_insert_idx,
-                    self._section(
-                        name="active_working_brief",
-                        text=working_brief_text,
-                        priority=76,
-                        pinned=True,
-                        source="WorkingBriefManager.build_and_persist",
-                    ),
+            brief_candidates = [brief_markdown]
+            if base_brief_markdown and brief_markdown != base_brief_markdown:
+                brief_candidates.append(base_brief_markdown)
+            reserve_warning = (
+                180
+                if (
+                    hard_limit is not None
+                    and soft_limit is not None
+                    and estimated_tokens + 180 <= hard_limit
                 )
+                else 0
+            )
+            for chosen_brief in brief_candidates:
+                candidate_dynamic_parts = [
+                    *dynamic_parts[:brief_dynamic_insert_idx],
+                    chosen_brief,
+                    *dynamic_parts[brief_dynamic_insert_idx:],
+                ]
+                candidate_dynamic_prompt = self._build_prompt(
+                    candidate_dynamic_parts,
+                    final_text=current_request_context,
+                    suffix_text=provider_prompt_suffix,
+                )
+                candidate_estimated = self._estimate_layered_tokens(
+                    stable_prompt=stable_prompt,
+                    history_tokens=history_tokens,
+                    current_user_block=current_user_block,
+                    dynamic_prompt=candidate_dynamic_prompt,
+                )
+                effective_brief_ceiling = hard_limit
+                if (
+                    effective_brief_ceiling is not None
+                    and soft_limit is not None
+                    and candidate_estimated >= soft_limit
+                ):
+                    effective_brief_ceiling = effective_brief_ceiling - reserve_warning
+                if effective_brief_ceiling is None or candidate_estimated <= effective_brief_ceiling:
+                    dynamic_parts = candidate_dynamic_parts
+                    dynamic_prompt = candidate_dynamic_prompt
+                    estimated_tokens = candidate_estimated
+                    working_brief_text = chosen_brief
+                    sections.insert(
+                        brief_section_insert_idx,
+                        self._section(
+                            name="active_working_brief",
+                            text=working_brief_text,
+                            priority=76,
+                            pinned=True,
+                            source="WorkingBriefManager.build_and_persist",
+                        ),
+                    )
+                    break
 
         prompt = self._join_prompt_tiers(
             stable_prompt,
@@ -1250,8 +1279,10 @@ class DefaultContextEngine:
 
         if not self.inner_loop_context.get("enabled", True):
             return None
+        effective_config = dict(self.inner_loop_context)
+        effective_config["workload_profile"] = self.workload_profile
         return FILTERED_TOOL_RESULT_CONTEXT_PORT.require().create_filtered_tool_result_manager(
-            config=self.inner_loop_context,
+            config=effective_config,
             storage=storage,
             logger_=self.logger,
             model=self.model,

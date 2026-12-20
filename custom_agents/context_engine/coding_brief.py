@@ -73,10 +73,13 @@ class CodingWorkspaceState:
 
     branch: Optional[str] = None
     head_sha: Optional[str] = None
+    repo_rel_path: Optional[str] = None
     task_changed_files: tuple[str, ...] = ()
     task_changed_overflow: int = 0
     index_modified_files: tuple[str, ...] = ()
     index_modified_overflow: int = 0
+    index_entries_scanned: int = 0
+    index_entries_total: int = 0
     verifications: tuple[VerificationSummary, ...] = ()
     git_skipped_reason: Optional[str] = None
 
@@ -87,6 +90,7 @@ class CodingWorkspaceState:
             or self.head_sha
             or self.task_changed_files
             or self.index_modified_files
+            or (self.index_entries_total > self.index_entries_scanned)
             or self.verifications
         )
 
@@ -270,11 +274,16 @@ def _read_index_modified_files(
     git_dir: Path,
     allowed_roots: Sequence[Path],
     logger: logging.Logger,
-) -> tuple[tuple[str, ...], int]:
-    """Compare v2/v3 ``.git/index`` entries against working-tree stat metadata (bounded)."""
+) -> tuple[tuple[str, ...], int, int, int]:
+    """Compare v2/v3 ``.git/index`` entries against working-tree stat metadata (bounded).
+
+    Returns ``(modified_paths, overflow_count, scanned_entries, total_entries)``.
+    Skips submodule gitlinks (mode 160000), v3 skip-worktree/intent-to-add
+    entries, and absolute or parent-escaping paths.
+    """
     index_path = (git_dir / "index").resolve()
     if not _is_within_roots(index_path, allowed_roots) or not index_path.is_file():
-        return (), 0
+        return (), 0, 0, 0
     try:
         size = index_path.stat().st_size
         if size < 12 or size > MAX_INDEX_BYTES:
@@ -283,7 +292,7 @@ def _read_index_modified_files(
                 "event=coding_brief_git_index_size_skipped size_bytes=%s",
                 size,
             )
-            return (), 0
+            return (), 0, 0, 0
         data = index_path.read_bytes()
     except OSError as exc:
         logger.warning(
@@ -292,7 +301,7 @@ def _read_index_modified_files(
             index_path,
             exc,
         )
-        return (), 0
+        return (), 0, 0, 0
 
     sig, version, entry_count = struct.unpack(">4sII", data[:12])
     if sig != b"DIRC":
@@ -301,7 +310,7 @@ def _read_index_modified_files(
             "event=coding_brief_git_index_invalid_signature path=%s",
             index_path,
         )
-        return (), 0
+        return (), 0, 0, 0
     if version not in (2, 3):
         logger.info(
             "Skipping git index scan in coding brief for unsupported index version. "
@@ -309,26 +318,30 @@ def _read_index_modified_files(
             version,
             index_path,
         )
-        return (), 0
+        return (), 0, 0, 0
 
     offset = 12
     modified: list[str] = []
     overflow = 0
     scan_limit = min(entry_count, MAX_INDEX_ENTRIES)
+    scanned = 0
     data_len = len(data)
+    resolved_repo_root = repo_root.expanduser().resolve()
     for _ in range(scan_limit):
         if offset + 62 > data_len:
             break
         # Index v2/v3 entry header: 10 big-endian uint32 + 20-byte sha1 + uint16 flags = 62 bytes.
-        _cs, _cn, mtime_sec, _mn, _dev, _ino, _mode, _uid, _gid, file_size = struct.unpack(
+        _cs, _cn, mtime_sec, _mn, _dev, _ino, mode, _uid, _gid, file_size = struct.unpack(
             ">10I", data[offset : offset + 40]
         )
         flags = struct.unpack(">H", data[offset + 60 : offset + 62])[0]
         entry_start = offset
         offset += 62
+        ext_flags = 0
         if version == 3 and (flags & 0x4000):
             if offset + 2 > data_len:
                 break
+            ext_flags = struct.unpack(">H", data[offset : offset + 2])[0]
             offset += 2
         nul = data.find(b"\x00", offset)
         if nul == -1:
@@ -338,10 +351,16 @@ def _read_index_modified_files(
         entry_len = (nul - entry_start) + 1
         pad = (8 - (entry_len % 8)) % 8
         offset = nul + 1 + pad
+        scanned += 1
 
-        if not raw_rel or ".." in Path(raw_rel).parts:
+        # Skip submodule gitlinks (mode 160000) and v3 skip-worktree (0x4000) / intent-to-add (0x2000).
+        if (mode & 0o170000) == 0o160000:
             continue
-        full_path = repo_root / raw_rel
+        if ext_flags & (0x4000 | 0x2000):
+            continue
+        if not raw_rel or raw_rel.startswith("/") or Path(raw_rel).is_absolute() or ".." in Path(raw_rel).parts:
+            continue
+        full_path = resolved_repo_root / raw_rel
         try:
             st = full_path.lstat()
         except FileNotFoundError:
@@ -355,7 +374,7 @@ def _read_index_modified_files(
                 modified.append(raw_rel)
             else:
                 overflow += 1
-    return tuple(modified), overflow
+    return tuple(modified), overflow, scanned, entry_count
 
 
 def _normalize_task_file_path(raw: str, *, scope: WorkspaceScope) -> Optional[str]:
@@ -399,33 +418,110 @@ def _extract_path_from_input_preview(input_preview: str) -> list[str]:
     return found
 
 
-def _extract_command_from_input_preview(input_preview: str) -> str:
-    text = str(input_preview or "").strip()
-    if not text:
-        return ""
-    if text.startswith("{"):
+def _extract_commands_from_call(call: Mapping[str, Any]) -> list[str]:
+    """Return verification-candidate command strings from structured call fields or legacy preview."""
+    raw_commands = call.get("commands")
+    if isinstance(raw_commands, list):
+        found = [
+            sanitize_single_line_metadata(item, max_chars=140)
+            for item in raw_commands
+            if isinstance(item, str) and item.strip()
+        ]
+        if found:
+            return found
+
+    input_preview = str(call.get("input") or "").strip()
+    if not input_preview:
+        return []
+    if input_preview.startswith("{"):
         try:
-            parsed = json.loads(text)
+            parsed = json.loads(input_preview)
         except (json.JSONDecodeError, ValueError):
             parsed = None
         if isinstance(parsed, Mapping):
+            cmd_val = parsed.get("command")
+            if isinstance(cmd_val, list):
+                out: list[str] = []
+                for entry in cmd_val:
+                    if isinstance(entry, str) and entry.strip():
+                        out.append(sanitize_single_line_metadata(entry, max_chars=140))
+                    elif isinstance(entry, Mapping) and isinstance(entry.get("command"), str):
+                        out.append(sanitize_single_line_metadata(entry["command"], max_chars=140))
+                if out:
+                    return out
             for key in ("command", "cmd", "code", "script"):
                 val = parsed.get(key)
                 if isinstance(val, str) and val.strip():
-                    return sanitize_single_line_metadata(val, max_chars=140)
-    return sanitize_single_line_metadata(text, max_chars=140)
+                    return [sanitize_single_line_metadata(val, max_chars=140)]
+    return [sanitize_single_line_metadata(input_preview, max_chars=140)]
+
+
+def _extract_call_paths(call: Mapping[str, Any]) -> list[str]:
+    raw_paths = call.get("paths")
+    if isinstance(raw_paths, list):
+        found = [str(p).strip() for p in raw_paths if isinstance(p, str) and str(p).strip()]
+        if found:
+            return found
+    return _extract_path_from_input_preview(str(call.get("input") or ""))
+
+
+def _record_call_into_summary(
+    call: Mapping[str, Any],
+    *,
+    scope: WorkspaceScope,
+    changed_ordered: list[str],
+    changed_seen: set[str],
+    verifications: list[VerificationSummary],
+    candidate_dirs: list[str],
+) -> None:
+    tool_name = str(call.get("tool") or "").strip()
+    input_preview = str(call.get("input") or "")
+    status = str(call.get("status") or "unknown").strip()
+    result_preview = sanitize_single_line_metadata(str(call.get("result_preview") or ""), max_chars=140)
+
+    for wd in call.get("work_dirs") or ():
+        if isinstance(wd, str) and wd.strip():
+            candidate_dirs.append(wd.strip())
+
+    if tool_name in _FILE_MUTATION_TOOLS and status != "error":
+        py_action = str(call.get("action") or "").strip().lower()
+        is_py_non_mutating = tool_name == "python_env" and (
+            (py_action and py_action not in {"write_file", "delete"})
+            or (not py_action and not any(tok in input_preview for tok in ("write_file", "delete")))
+        )
+        if not is_py_non_mutating:
+            for raw_path in _extract_call_paths(call):
+                norm = _normalize_task_file_path(raw_path, scope=scope)
+                if norm:
+                    candidate_dirs.append(raw_path)
+                    if norm not in changed_seen:
+                        changed_seen.add(norm)
+                        changed_ordered.append(norm)
+
+    if tool_name in _VERIFICATION_TOOLS:
+        for cmd in _extract_commands_from_call(call):
+            if cmd and _VERIFICATION_COMMAND_RE.search(cmd):
+                verifications.append(
+                    VerificationSummary(
+                        tool=tool_name,
+                        command=cmd,
+                        status=sanitize_single_line_metadata(status, max_chars=32),
+                        result_preview=result_preview,
+                    )
+                )
 
 
 def _extract_task_changes_and_verifications(
     task: Any,
     *,
     scope: WorkspaceScope,
-) -> tuple[tuple[str, ...], int, tuple[VerificationSummary, ...]]:
-    """Extract deterministic changed files and recent verification calls from task execution history."""
+) -> tuple[tuple[str, ...], int, tuple[VerificationSummary, ...], tuple[str, ...]]:
+    """Extract deterministic changed files, recent verifications, and candidate repo hints from task history."""
     history = getattr(task, "execution_history", None) or ()
     changed_ordered: list[str] = []
     changed_seen: set[str] = set()
     verifications: list[VerificationSummary] = []
+    candidate_dirs: list[str] = []
 
     for entry in history:
         details = getattr(entry, "details", None)
@@ -433,37 +529,40 @@ def _extract_task_changes_and_verifications(
             continue
         if details.get("event") == TURN_WORK_EVENT:
             for call in details.get("tool_calls") or ():
-                if not isinstance(call, Mapping):
-                    continue
-                tool_name = str(call.get("tool") or "").strip()
-                input_preview = str(call.get("input") or "")
-                status = str(call.get("status") or "unknown").strip()
-                result_preview = sanitize_single_line_metadata(
-                    str(call.get("result_preview") or ""), max_chars=140
-                )
-                if tool_name in _FILE_MUTATION_TOOLS and status != "error":
-                    if tool_name == "python_env" and not any(
-                        tok in input_preview for tok in ("write_file", "delete")
-                    ):
-                        pass
-                    else:
-                        for raw_path in _extract_path_from_input_preview(input_preview):
-                            norm = _normalize_task_file_path(raw_path, scope=scope)
-                            if norm and norm not in changed_seen:
-                                changed_seen.add(norm)
-                                changed_ordered.append(norm)
-                if tool_name in _VERIFICATION_TOOLS:
-                    cmd = _extract_command_from_input_preview(input_preview)
-                    if cmd and _VERIFICATION_COMMAND_RE.search(cmd):
-                        verifications.append(
-                            VerificationSummary(
-                                tool=tool_name,
-                                command=cmd,
-                                status=sanitize_single_line_metadata(status, max_chars=32),
-                                result_preview=result_preview,
-                            )
-                        )
+                if isinstance(call, Mapping):
+                    _record_call_into_summary(
+                        call,
+                        scope=scope,
+                        changed_ordered=changed_ordered,
+                        changed_seen=changed_seen,
+                        verifications=verifications,
+                        candidate_dirs=candidate_dirs,
+                    )
+            for raw_path in details.get("trailing_edited_paths") or ():
+                if isinstance(raw_path, str) and raw_path.strip():
+                    norm = _normalize_task_file_path(raw_path, scope=scope)
+                    if norm:
+                        candidate_dirs.append(raw_path)
+                        if norm not in changed_seen:
+                            changed_seen.add(norm)
+                            changed_ordered.append(norm)
+            for wd in details.get("trailing_work_dirs") or ():
+                if isinstance(wd, str) and wd.strip():
+                    candidate_dirs.append(wd.strip())
+            for call in details.get("recent_verifications") or ():
+                if isinstance(call, Mapping):
+                    _record_call_into_summary(
+                        call,
+                        scope=scope,
+                        changed_ordered=changed_ordered,
+                        changed_seen=changed_seen,
+                        verifications=verifications,
+                        candidate_dirs=candidate_dirs,
+                    )
         else:
+            raw_wd = details.get("work_dir")
+            if isinstance(raw_wd, str) and raw_wd.strip():
+                candidate_dirs.append(raw_wd.strip())
             raw_ver_cmd = details.get("verification_command")
             if isinstance(raw_ver_cmd, str) and raw_ver_cmd.strip():
                 verifications.append(
@@ -484,14 +583,54 @@ def _extract_task_changes_and_verifications(
                 val = details.get(key)
                 if isinstance(val, str) and val.strip():
                     norm = _normalize_task_file_path(val, scope=scope)
-                    if norm and norm not in changed_seen:
-                        changed_seen.add(norm)
-                        changed_ordered.append(norm)
+                    if norm:
+                        candidate_dirs.append(val)
+                        if norm not in changed_seen:
+                            changed_seen.add(norm)
+                            changed_ordered.append(norm)
 
     kept_changed = tuple(changed_ordered[-MAX_CHANGED_FILES:])
     overflow = max(0, len(changed_ordered) - len(kept_changed))
     recent_verifications = tuple(verifications[-MAX_VERIFICATION_ITEMS:])
-    return kept_changed, overflow, recent_verifications
+    return kept_changed, overflow, recent_verifications, tuple(candidate_dirs)
+
+
+def _discover_repo_root(
+    *,
+    scope: WorkspaceScope,
+    candidate_hints: Sequence[str],
+    max_walk_depth: int = 8,
+) -> Path:
+    """Walk upward from the most recent in-scope task work_dir/path to find the nearest ``.git``, falling back to ``scope.home``."""
+    resolved_home = scope.home.expanduser().resolve()
+    seen_starts: set[Path] = set()
+    for raw in reversed(candidate_hints):
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            continue
+        raw_path = Path(cleaned)
+        if not raw_path.is_absolute():
+            if ".." in raw_path.parts:
+                continue
+            candidate = (resolved_home / raw_path).resolve()
+        else:
+            candidate = raw_path.expanduser().resolve()
+        if not _is_within_roots(candidate, scope.roots):
+            continue
+        start_dir = candidate if candidate.is_dir() else candidate.parent
+        if start_dir in seen_starts:
+            continue
+        seen_starts.add(start_dir)
+        current = start_dir
+        for _ in range(max_walk_depth + 1):
+            if not _is_within_roots(current, scope.roots):
+                break
+            if (current / ".git").exists():
+                return current
+            if current == resolved_home or current.parent == current:
+                break
+            current = current.parent
+    return resolved_home
 
 
 def build_coding_workspace_state(
@@ -504,45 +643,58 @@ def build_coding_workspace_state(
     log = logger or _LOGGER
     branch: Optional[str] = None
     head_sha: Optional[str] = None
+    repo_rel_path: Optional[str] = None
     index_modified: tuple[str, ...] = ()
     index_overflow = 0
+    index_scanned = 0
+    index_total = 0
     git_skipped_reason: Optional[str] = None
 
+    task_changed: tuple[str, ...] = ()
+    task_overflow = 0
+    verifications: tuple[VerificationSummary, ...] = ()
+    candidate_hints: tuple[str, ...] = ()
+    if task is not None:
+        task_changed, task_overflow, verifications, candidate_hints = _extract_task_changes_and_verifications(
+            task,
+            scope=scope,
+        )
+
+    repo_root = _discover_repo_root(scope=scope, candidate_hints=candidate_hints)
     git_dir, common_dir, git_skipped_reason = _resolve_git_dirs(
-        scope.home,
+        repo_root,
         allowed_roots=scope.roots,
         logger=log,
     )
     if git_dir is not None and common_dir is not None:
+        try:
+            rel = repo_root.resolve().relative_to(scope.home.expanduser().resolve())
+            repo_rel_path = None if str(rel) in ("", ".") else str(rel)
+        except ValueError:
+            repo_rel_path = repo_root.name
         branch, head_sha = _read_git_head(
             git_dir=git_dir,
             common_dir=common_dir,
             allowed_roots=scope.roots,
             logger=log,
         )
-        index_modified, index_overflow = _read_index_modified_files(
-            repo_root=scope.home,
+        index_modified, index_overflow, index_scanned, index_total = _read_index_modified_files(
+            repo_root=repo_root,
             git_dir=git_dir,
             allowed_roots=scope.roots,
             logger=log,
         )
 
-    task_changed: tuple[str, ...] = ()
-    task_overflow = 0
-    verifications: tuple[VerificationSummary, ...] = ()
-    if task is not None:
-        task_changed, task_overflow, verifications = _extract_task_changes_and_verifications(
-            task,
-            scope=scope,
-        )
-
     return CodingWorkspaceState(
         branch=branch,
         head_sha=head_sha,
+        repo_rel_path=repo_rel_path,
         task_changed_files=task_changed,
         task_changed_overflow=task_overflow,
         index_modified_files=index_modified,
         index_modified_overflow=index_overflow,
+        index_entries_scanned=index_scanned,
+        index_entries_total=index_total,
         verifications=verifications,
         git_skipped_reason=git_skipped_reason,
     )
@@ -579,7 +731,12 @@ def render_coding_workspace_brief(
     if state.branch or state.head_sha:
         branch_label = sanitize_single_line_metadata(state.branch or "unknown", max_chars=80)
         head_part = f" @ {sanitize_single_line_metadata(state.head_sha, max_chars=16)}" if state.head_sha else ""
-        _try_add([f"Git: {branch_label}{head_part}"])
+        repo_part = (
+            f" ({sanitize_single_line_metadata(state.repo_rel_path, max_chars=60)})"
+            if state.repo_rel_path
+            else ""
+        )
+        _try_add([f"Git{repo_part}: {branch_label}{head_part}"])
 
     if state.task_changed_files:
         suffix = f" (+{state.task_changed_overflow} more)" if state.task_changed_overflow else ""
@@ -588,12 +745,19 @@ def render_coding_workspace_brief(
         )
         _try_add([f"Task edited files: {rendered_files}{suffix}"])
 
+    partial_index_note = (
+        f" (index checked for {state.index_entries_scanned} of {state.index_entries_total} files)"
+        if state.index_entries_total > state.index_entries_scanned > 0
+        else ""
+    )
     if state.index_modified_files:
         suffix = f" (+{state.index_modified_overflow} more)" if state.index_modified_overflow else ""
         rendered_idx = ", ".join(
             sanitize_single_line_metadata(path, max_chars=80) for path in state.index_modified_files
         )
-        _try_add([f"Modified since last index: {rendered_idx}{suffix}"])
+        _try_add([f"Modified since last index: {rendered_idx}{suffix}{partial_index_note}"])
+    elif partial_index_note:
+        _try_add([f"Modified since last index: none detected{partial_index_note}"])
 
     if state.verifications:
         ver_lines: list[str] = []

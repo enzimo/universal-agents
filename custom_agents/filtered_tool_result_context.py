@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_INNER_LOOP_CONTEXT_CONFIG: Dict[str, Any] = {
     "enabled": True,
+    "workload_profile": "chat",
     "max_total_tokens": 225000,
     "warning_ratio": 0.75,
     "aggressive_ratio": 0.90,
@@ -48,6 +49,15 @@ DEFAULT_INNER_LOOP_CONTEXT_CONFIG: Dict[str, Any] = {
         "threshold_ratio": 0.85,
         "target_ratio": 0.75,
         "fallback_context_window_tokens": None,
+    },
+    "coding_clarity_clearing": {
+        "enabled": True,
+        "frontier_trigger_tokens": 56000,
+        "frontier_target_tokens": 32000,
+        "small_window_cutoff_tokens": 64000,
+        "small_trigger_tokens": 30000,
+        "small_target_tokens": 18000,
+        "min_batch_reduction_tokens": 2000,
     },
     "reactive_overflow": {
         "max_total_recovery_attempts": 3,
@@ -116,6 +126,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         self._pending_tool_result_ids: set[str] = set()
         self._pending_model_call_event: BeforeModelCallEvent | None = None
         self._projected_pressure_missing_limit_warned = False
+        self._coding_clarity_next_trigger_tokens: Optional[int] = None
         self._active_invocation_state: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
             f"filtered_tool_result_context_invocation_state_{id(self)}",
             default=None,
@@ -201,6 +212,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         self._seen_tool_result_ids.clear()
         self._pending_tool_result_ids.clear()
         self._pending_model_call_event = None
+        self._coding_clarity_next_trigger_tokens = None
         self._active_invocation_state.set(getattr(event, "invocation_state", {}) or {})
 
     def _on_before_model_call(self, event: BeforeModelCallEvent) -> None:
@@ -351,7 +363,12 @@ class FilteredToolResultConversationManager(ConversationManager):
         projected_pressure_metadata: Optional[Dict[str, Any]],
     ) -> int:
         if not force_aggressive and total_tokens < int(max_total * aggressive_ratio):
-            return 0
+            return self._maybe_clear_coding_clarity_batch(
+                agent,
+                messages,
+                total_tokens=total_tokens,
+                unseen_tool_result_ids=unseen_tool_result_ids,
+            )
         target_tokens = forced_target_tokens if forced_target_tokens is not None else int(max_total * warning_ratio)
         # Only a provider's actual rejection (reduce_context) may shrink results
         # the model has not read yet. Projected pressure is an early signal with
@@ -368,6 +385,108 @@ class FilteredToolResultConversationManager(ConversationManager):
         )
         if projected_pressure_metadata is not None:
             self._log_projected_pressure_reduction(projected_pressure_metadata, reduced_count)
+        return reduced_count
+
+    def _coding_clarity_config(self) -> Dict[str, Any]:
+        value = self.config.get("coding_clarity_clearing")
+        return dict(value) if isinstance(value, dict) else {}
+
+    def _coding_clarity_thresholds(self, agent: Any) -> Optional[tuple[str, int, int, int, Optional[int]]]:
+        """Return ``(tier, trigger_tokens, target_tokens, min_batch_reduction, window_limit)`` when active."""
+        workload = str(self.config.get("workload_profile") or "chat").strip().lower()
+        if workload != "coding":
+            return None
+        cfg = self._coding_clarity_config()
+        if not bool(cfg.get("enabled", True)):
+            return None
+
+        window_limit = (
+            self._positive_int(getattr(getattr(agent, "model", None), "context_window_limit", None))
+            or self._positive_int(getattr(self.model, "context_window_limit", None))
+            or self._positive_int(self._projected_pressure_config().get("fallback_context_window_tokens"))
+        )
+        small_cutoff = self._positive_int(cfg.get("small_window_cutoff_tokens")) or 64000
+        min_batch = self._positive_int(cfg.get("min_batch_reduction_tokens")) or 2000
+
+        if window_limit is not None and window_limit <= small_cutoff:
+            raw_trigger = self._positive_int(cfg.get("small_trigger_tokens")) or 30000
+            raw_target = self._positive_int(cfg.get("small_target_tokens")) or 18000
+            trigger = min(raw_trigger, max(1, int(window_limit * 0.90)))
+            target = min(raw_target, max(1, int(trigger * 0.65)))
+            return "small", trigger, target, min_batch, window_limit
+
+        trigger = self._positive_int(cfg.get("frontier_trigger_tokens")) or 56000
+        target = min(self._positive_int(cfg.get("frontier_target_tokens")) or 32000, max(1, trigger - 1000))
+        return "frontier", trigger, target, min_batch, window_limit
+
+    def _maybe_clear_coding_clarity_batch(
+        self,
+        agent: Any,
+        messages: list[dict[str, Any]],
+        *,
+        total_tokens: int,
+        unseen_tool_result_ids: set[str],
+    ) -> int:
+        """Clear stale already-seen tool results in coarse hysteresis batches for coding workloads.
+
+        Leaves every unseen tool result untouched and performs zero mutations
+        between batches so prompt-cache prefixes remain byte-identical until the
+        next coarse ceiling is reached.
+        """
+        thresholds = self._coding_clarity_thresholds(agent)
+        if thresholds is None:
+            return 0
+        tier, trigger_tokens, target_tokens, min_batch_reduction, window_limit = thresholds
+        effective_trigger = (
+            max(trigger_tokens, self._coding_clarity_next_trigger_tokens)
+            if self._coding_clarity_next_trigger_tokens is not None
+            else trigger_tokens
+        )
+        if total_tokens < effective_trigger:
+            return 0
+
+        eligible = self._reducible_tool_blocks(
+            messages,
+            skip_tool_result_ids=unseen_tool_result_ids,
+            preserve_recent=True,
+            require_seen=True,
+        )
+        effective_min_batch = min(min_batch_reduction, max(1, (trigger_tokens - target_tokens) // 4))
+        reclaimable_estimate = sum(max(0, self.estimate_tokens(block.text) - 80) for block in eligible)
+        if reclaimable_estimate < effective_min_batch:
+            return 0
+
+        reduced_count = self._aggressively_reduce_tool_results(
+            agent,
+            messages,
+            target_tokens=target_tokens,
+            skip_tool_result_ids=unseen_tool_result_ids,
+            preserve_recent=True,
+            require_seen=True,
+            reason="coding clarity batch clearing of stale seen tool results",
+        )
+        if reduced_count <= 0:
+            return 0
+
+        tokens_after = self._message_token_count(messages)
+        hysteresis_band = max(min_batch_reduction, (trigger_tokens - target_tokens) // 2)
+        next_trigger = max(trigger_tokens, tokens_after + hysteresis_band)
+        self._coding_clarity_next_trigger_tokens = next_trigger
+        task_id = self.storage.identity_for(agent).get("task_id")
+        self.logger.info(
+            "event=coding_clarity_batch_cleared workload_profile=coding task_id=%s tier=%s "
+            "tokens_before=%s tokens_after=%s trigger_tokens=%s target_tokens=%s "
+            "next_trigger_tokens=%s reduced_tool_results=%s context_window_limit=%s",
+            task_id,
+            tier,
+            total_tokens,
+            tokens_after,
+            effective_trigger,
+            target_tokens,
+            next_trigger,
+            reduced_count,
+            window_limit,
+        )
         return reduced_count
 
     def _log_projected_pressure_reduction(
@@ -432,16 +551,14 @@ class FilteredToolResultConversationManager(ConversationManager):
             raise error
         raise ContextWindowOverflowException(message)
 
-    def _aggressively_reduce_tool_results(
+    def _reducible_tool_blocks(
         self,
-        agent: Any,
         messages: list[dict[str, Any]],
         *,
-        target_tokens: int,
         skip_tool_result_ids: set[str],
         preserve_recent: bool = True,
         require_seen: bool = True,
-    ) -> int:
+    ) -> list[_ToolTextBlock]:
         preserve_recent_count = self._positive_int(self.config.get("preserve_recent_messages")) or 8
         oldest_allowed_index = max(0, len(messages) - preserve_recent_count) if preserve_recent else len(messages)
         blocks = [
@@ -459,6 +576,25 @@ class FilteredToolResultConversationManager(ConversationManager):
                 block.tool_use_id not in self._seen_tool_result_ids,
                 -self.estimate_tokens(block.text),
             )
+        )
+        return blocks
+
+    def _aggressively_reduce_tool_results(
+        self,
+        agent: Any,
+        messages: list[dict[str, Any]],
+        *,
+        target_tokens: int,
+        skip_tool_result_ids: set[str],
+        preserve_recent: bool = True,
+        require_seen: bool = True,
+        reason: str = "active transcript exceeded aggressive inner-loop token budget",
+    ) -> int:
+        blocks = self._reducible_tool_blocks(
+            messages,
+            skip_tool_result_ids=skip_tool_result_ids,
+            preserve_recent=preserve_recent,
+            require_seen=require_seen,
         )
 
         reduced_count = 0
@@ -478,7 +614,7 @@ class FilteredToolResultConversationManager(ConversationManager):
             existing_metadata = self._replacement_metadata(text)
             replacement = self._build_replacement_text(
                 filter_name="artifact_only_context_reduction",
-                reason="active transcript exceeded aggressive inner-loop token budget",
+                reason=reason,
                 text=text,
                 artifact_path=artifact_path,
                 artifact_only=True,

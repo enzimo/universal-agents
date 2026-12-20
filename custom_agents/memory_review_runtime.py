@@ -29,7 +29,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from access_control.ownership import PRIVATE_READ, RESOURCE_CONVERSATION, private_access
-from custom_agents.coding_workload_profile import is_coding_worker_for_memory_review
+from custom_agents.coding_workload_profile import (
+    coding_specialist_reason,
+    is_coding_worker_for_memory_review,
+)
 from custom_agents.memory_plugins.base import ReviewJobRef
 from runtime_settings.memory_config import (
     bank_agent_write_tools_enabled,
@@ -437,7 +440,6 @@ def enqueue_conversation_window_review_job(
     trigger: str,
     allow_partial: bool = False,
     is_team_lead: bool = False,
-    workload_profile: str | None = None,
     agent_definition_workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
@@ -463,16 +465,22 @@ def enqueue_conversation_window_review_job(
         return None
     if trigger != "stale_conversation" and is_coding_worker_for_memory_review(
         named_agent_type=named_agent_type,
-        workload_profile=workload_profile,
         is_team_lead=is_team_lead,
         agent_definition_workload_profile=agent_definition_workload_profile,
     ):
         if logger is not None:
+            reason = coding_specialist_reason(
+                named_agent_type,
+                is_team_lead=is_team_lead,
+                agent_definition_workload_profile=agent_definition_workload_profile,
+            )
             logger.debug(
                 "Skipping MemReviewAgent conversation window enqueue for coding worker turn. "
-                "event=memory_review_coding_worker_skipped named_agent_type=%s workload_profile=%s",
+                "event=memory_review_coding_worker_skipped named_agent_type=%s "
+                "agent_definition_workload_profile=%s reason=%s",
                 named_agent_type,
-                workload_profile,
+                agent_definition_workload_profile,
+                reason,
             )
         return None
     if memory_review_store is None or conversation_store is None or not team_id:
@@ -665,7 +673,6 @@ def enqueue_pre_compaction_review_job(
     turns_to_compact: Sequence[Mapping[str, Any]],
     memory_config: dict[str, Any] | None,
     is_team_lead: bool = False,
-    workload_profile: str | None = None,
     agent_definition_workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
@@ -683,16 +690,22 @@ def enqueue_pre_compaction_review_job(
         return None
     if is_coding_worker_for_memory_review(
         named_agent_type=named_agent_type,
-        workload_profile=workload_profile,
         is_team_lead=is_team_lead,
         agent_definition_workload_profile=agent_definition_workload_profile,
     ):
         if logger is not None:
+            reason = coding_specialist_reason(
+                named_agent_type,
+                is_team_lead=is_team_lead,
+                agent_definition_workload_profile=agent_definition_workload_profile,
+            )
             logger.debug(
                 "Skipping MemReviewAgent pre-compaction enqueue for coding worker turn. "
-                "event=memory_review_pre_compaction_coding_worker_skipped named_agent_type=%s workload_profile=%s",
+                "event=memory_review_pre_compaction_coding_worker_skipped named_agent_type=%s "
+                "agent_definition_workload_profile=%s reason=%s",
                 named_agent_type,
-                workload_profile,
+                agent_definition_workload_profile,
+                reason,
             )
         return None
     if memory_review_store is None or conversation_store is None or not team_id:

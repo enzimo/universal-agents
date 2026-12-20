@@ -130,6 +130,70 @@ def tool_calls_from_messages(
     return calls
 
 
+def _sanitize_short(value: Any, max_chars: int = 240) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
+
+
+def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
+    """Capture bounded structured path/command/work_dir fields before input preview truncation."""
+    if not isinstance(tool_input, Mapping):
+        return {}
+    meta: dict[str, Any] = {}
+    if name == "file_write":
+        raw_path = tool_input.get("path") or tool_input.get("file_path")
+        if isinstance(raw_path, str) and raw_path.strip():
+            meta["paths"] = [_sanitize_short(raw_path, 240)]
+    elif name == "file_move":
+        raw_dest = tool_input.get("destination") or tool_input.get("dest") or tool_input.get("target_path")
+        if isinstance(raw_dest, str) and raw_dest.strip():
+            meta["paths"] = [_sanitize_short(raw_dest, 240)]
+    elif name == "python_env":
+        action = _sanitize_short(tool_input.get("action"), 32).lower()
+        if action:
+            meta["action"] = action
+        if action == "write_file":
+            raw_path = tool_input.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                meta["paths"] = [_sanitize_short(raw_path, 240)]
+        raw_wd = tool_input.get("work_dir")
+        if isinstance(raw_wd, str) and raw_wd.strip():
+            meta["work_dirs"] = [_sanitize_short(raw_wd, 240)]
+        raw_cmd = tool_input.get("command")
+        if isinstance(raw_cmd, str) and raw_cmd.strip():
+            meta["commands"] = [_sanitize_short(raw_cmd, MAX_INPUT_PREVIEW_CHARS)]
+        elif action == "run" and isinstance(tool_input.get("path"), str) and str(tool_input.get("path")).strip():
+            meta["commands"] = [_sanitize_short(tool_input.get("path"), MAX_INPUT_PREVIEW_CHARS)]
+    elif name == "shell":
+        commands: list[str] = []
+        work_dirs: list[str] = []
+        raw_wd = tool_input.get("work_dir")
+        if isinstance(raw_wd, str) and raw_wd.strip():
+            work_dirs.append(_sanitize_short(raw_wd, 240))
+        raw_cmd = tool_input.get("command")
+        if isinstance(raw_cmd, str) and raw_cmd.strip():
+            commands.append(_sanitize_short(raw_cmd, MAX_INPUT_PREVIEW_CHARS))
+        elif isinstance(raw_cmd, list):
+            for item in raw_cmd:
+                if isinstance(item, str) and item.strip():
+                    if len(commands) < 4:
+                        commands.append(_sanitize_short(item, MAX_INPUT_PREVIEW_CHARS))
+                elif isinstance(item, Mapping):
+                    sub_cmd = item.get("command")
+                    if isinstance(sub_cmd, str) and sub_cmd.strip() and len(commands) < 4:
+                        commands.append(_sanitize_short(sub_cmd, MAX_INPUT_PREVIEW_CHARS))
+                    sub_wd = item.get("work_dir")
+                    if isinstance(sub_wd, str) and sub_wd.strip():
+                        clean_wd = _sanitize_short(sub_wd, 240)
+                        if clean_wd not in work_dirs and len(work_dirs) < 4:
+                            work_dirs.append(clean_wd)
+        if commands:
+            meta["commands"] = commands
+        if work_dirs:
+            meta["work_dirs"] = work_dirs
+    return meta
+
+
 def _tool_call(
     tool_use: Mapping[str, Any],
     excluded: set[str],
@@ -145,11 +209,13 @@ def _tool_call(
         tool_input = tool_use.get("input")
     if not name or name in excluded:
         return None
-    return {
+    call: dict[str, Any] = {
         "tool": name,
         "input": _preview(tool_input, MAX_INPUT_PREVIEW_CHARS),
         "status": "no_result",
     }
+    call.update(_capture_call_metadata(name, tool_input))
+    return call
 
 
 def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
@@ -158,27 +224,120 @@ def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
     call = by_id.get(str(tool_result.get("toolUseId") or ""))
     if call is not None:
         call["status"] = str(tool_result.get("status") or "unknown")
-        if call.get("tool") in {"shell", "python_env"}:
-            preview = _extract_shell_result_preview(tool_result)
+        tool_name = str(call.get("tool") or "")
+        if tool_name in {"shell", "python_env"}:
+            preview = _extract_shell_result_preview(tool_result, tool_name=tool_name)
             if preview:
                 call["result_preview"] = preview
 
 
-def _extract_shell_result_preview(tool_result: Mapping[str, Any]) -> str:
+def _last_non_empty_line(text: str) -> str:
+    for line in reversed(str(text or "").splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _parse_shell_command_block(raw: str) -> Optional[tuple[Optional[int], str]]:
+    """Parse one per-command block formatted by ``non_interactive_shell._format_tool_content``."""
+    if "Exit Code:" not in raw or ("Output:" not in raw and "Error:" not in raw):
+        return None
+    exit_code: Optional[int] = None
+    for line in raw.splitlines():
+        if line.startswith("Exit Code:"):
+            raw_code = line.split(":", 1)[1].strip()
+            try:
+                exit_code = int(raw_code)
+            except ValueError:
+                exit_code = None
+            break
+
+    output_text = ""
+    error_text = ""
+    out_marker = "\nOutput:"
+    err_marker = "\nError:"
+    sandbox_marker = "\nSandbox:"
+    out_idx = raw.find(out_marker)
+    err_idx = raw.find(err_marker, out_idx + len(out_marker) if out_idx != -1 else 0)
+    if out_idx != -1:
+        out_start = out_idx + len(out_marker)
+        out_end = err_idx if err_idx != -1 else len(raw)
+        output_text = raw[out_start:out_end]
+    if err_idx != -1:
+        err_start = err_idx + len(err_marker)
+        sb_idx = raw.find(sandbox_marker, err_start)
+        error_text = raw[err_start : sb_idx if sb_idx != -1 else len(raw)]
+
+    summary_line = _last_non_empty_line(output_text) or _last_non_empty_line(error_text)
+    if exit_code is not None:
+        rendered = f"exit {exit_code}: {summary_line}" if summary_line else f"exit {exit_code}"
+    else:
+        rendered = summary_line
+    return exit_code, _preview(rendered, MAX_INPUT_PREVIEW_CHARS) if rendered else ""
+
+
+def _extract_python_env_result_preview(texts: list[str]) -> str:
+    for raw in reversed(texts):
+        stripped = raw.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(parsed, Mapping):
+            continue
+        cmd_res = parsed.get("command_result")
+        if not isinstance(cmd_res, Mapping):
+            continue
+        raw_code = cmd_res.get("exit_code")
+        summary_line = _last_non_empty_line(str(cmd_res.get("output") or "")) or _last_non_empty_line(
+            str(cmd_res.get("error") or "")
+        )
+        if raw_code is not None:
+            rendered = f"exit {raw_code}: {summary_line}" if summary_line else f"exit {raw_code}"
+        else:
+            rendered = summary_line
+        if rendered:
+            return _preview(rendered, MAX_INPUT_PREVIEW_CHARS)
+    return ""
+
+
+def _extract_shell_result_preview(tool_result: Mapping[str, Any], *, tool_name: str = "shell") -> str:
     """Capture a single-line bounded outcome preview for shell/python_env calls."""
     content = tool_result.get("content")
     if not isinstance(content, list):
         return ""
-    for block in content:
-        if not isinstance(block, Mapping):
+    texts = [
+        block["text"]
+        for block in content
+        if isinstance(block, Mapping) and isinstance(block.get("text"), str) and block["text"].strip()
+    ]
+    if not texts:
+        return ""
+
+    if tool_name == "python_env":
+        py_preview = _extract_python_env_result_preview(texts)
+        if py_preview:
+            return py_preview
+
+    parsed_blocks: list[tuple[Optional[int], str]] = []
+    for raw in texts:
+        parsed = _parse_shell_command_block(raw)
+        if parsed is not None and parsed[1]:
+            parsed_blocks.append(parsed)
+    if parsed_blocks:
+        failing = [item for item in parsed_blocks if item[0] not in (None, 0)]
+        chosen = failing[-1] if failing else parsed_blocks[-1]
+        return chosen[1]
+
+    for raw in reversed(texts):
+        if raw.lstrip().startswith("Execution Summary:"):
             continue
-        raw = block.get("text")
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        lines = [line.strip() for line in raw.splitlines() if line.strip()]
-        if not lines:
-            continue
-        return _preview(lines[-1], MAX_INPUT_PREVIEW_CHARS)
+        line = _last_non_empty_line(raw)
+        if line:
+            return _preview(line, MAX_INPUT_PREVIEW_CHARS)
     return ""
 
 
@@ -308,14 +467,36 @@ def note_details(
     """The ``details`` of a saved note; tool calls past the bound are counted."""
 
     shown = tool_calls[:MAX_TOOL_CALLS_PER_NOTE]
-    return {
+    overflow = tool_calls[MAX_TOOL_CALLS_PER_NOTE:]
+    details: dict[str, Any] = {
         "event": TURN_WORK_EVENT,
         "started_wait": started_wait,
         "ended_by": ended_by,
         "tool_calls": shown,
-        "tool_calls_not_shown": max(0, len(tool_calls) - len(shown)),
+        "tool_calls_not_shown": len(overflow),
         "sent": sent,
     }
+    if overflow:
+        trailing_verifications = [
+            call for call in overflow if str(call.get("tool") or "") in {"shell", "python_env"}
+        ][-2:]
+        if trailing_verifications:
+            details["recent_verifications"] = trailing_verifications
+        trailing_paths: list[str] = []
+        trailing_work_dirs: list[str] = []
+        for call in overflow:
+            if str(call.get("status") or "") != "error":
+                for p in call.get("paths") or ():
+                    if isinstance(p, str) and p not in trailing_paths:
+                        trailing_paths.append(p)
+            for wd in call.get("work_dirs") or ():
+                if isinstance(wd, str) and wd not in trailing_work_dirs:
+                    trailing_work_dirs.append(wd)
+        if trailing_paths:
+            details["trailing_edited_paths"] = trailing_paths[-12:]
+        if trailing_work_dirs:
+            details["trailing_work_dirs"] = trailing_work_dirs[-4:]
+    return details
 
 
 def note_summary(details: Mapping[str, Any]) -> str:

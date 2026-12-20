@@ -26,6 +26,23 @@ def _normalize_profile(raw: Optional[str]) -> Optional[str]:
     return cleaned if cleaned in VALID_WORKLOAD_PROFILES else None
 
 
+def coding_specialist_reason(
+    named_agent_type: Optional[str],
+    *,
+    is_team_lead: bool = False,
+    agent_definition_workload_profile: Optional[str] = None,
+) -> Optional[str]:
+    """Return why an agent is treated as a coding specialist, or ``None`` if it is not."""
+    if is_team_lead:
+        return None
+    declared = _normalize_profile(agent_definition_workload_profile)
+    if declared is not None:
+        return "definition_declares_coding" if declared == "coding" else None
+    if str(named_agent_type or "").strip() == CODE_WRITING_AGENT_TYPE:
+        return "coding_specialist_type"
+    return None
+
+
 def is_coding_specialist(
     named_agent_type: Optional[str],
     *,
@@ -33,12 +50,14 @@ def is_coding_specialist(
     agent_definition_workload_profile: Optional[str] = None,
 ) -> bool:
     """Return True when the agent is a non-lead coding specialist."""
-    if is_team_lead:
-        return False
-    declared = _normalize_profile(agent_definition_workload_profile)
-    if declared is not None:
-        return declared == "coding"
-    return str(named_agent_type or "").strip() == CODE_WRITING_AGENT_TYPE
+    return (
+        coding_specialist_reason(
+            named_agent_type,
+            is_team_lead=is_team_lead,
+            agent_definition_workload_profile=agent_definition_workload_profile,
+        )
+        is not None
+    )
 
 
 def resolve_effective_workload_profile(
@@ -67,7 +86,6 @@ def resolve_effective_workload_profile(
 def is_coding_worker_for_memory_review(
     *,
     named_agent_type: Optional[str] = None,
-    workload_profile: Optional[str] = None,
     is_team_lead: bool = False,
     agent_definition_workload_profile: Optional[str] = None,
 ) -> bool:
@@ -78,19 +96,20 @@ def is_coding_worker_for_memory_review(
     compactor ``workload_profile`` setting, so setting the team compactor to
     ``coding`` never silences memory review for non-coding workers.
     """
-    del workload_profile
-    if is_team_lead:
-        return False
-    return is_coding_specialist(
-        named_agent_type,
-        is_team_lead=False,
-        agent_definition_workload_profile=agent_definition_workload_profile,
+    return (
+        coding_specialist_reason(
+            named_agent_type,
+            is_team_lead=is_team_lead,
+            agent_definition_workload_profile=agent_definition_workload_profile,
+        )
+        is not None
     )
 
 
 __all__ = [
     "CODE_WRITING_AGENT_TYPE",
     "VALID_WORKLOAD_PROFILES",
+    "coding_specialist_reason",
     "is_coding_specialist",
     "is_coding_worker_for_memory_review",
     "resolve_effective_workload_profile",
