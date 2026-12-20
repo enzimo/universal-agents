@@ -37,12 +37,26 @@ from strands import tool
 
 from access_control.ownership import PRIVATE_UPDATE
 from custom_agents.memory_review_runtime import (
+    CONVERSATION_WINDOW_REVIEW_KIND,
+    COREMEM_AUDIT_REVIEW_KIND,
     FACT_SUMMARY_REVIEW_KIND,
+    USERMEM_AUDIT_REVIEW_KIND,
     expected_fact_summary_hashes,
     fact_summary_conversation_id,
     handle_failed_memory_review_job,
 )
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS, PinnedMemoryCommand
+from custom_agents.turn_provenance import (
+    PERSON_EVIDENCE_ORIGIN_CLASSES,
+    collect_turn_assistant_texts,
+    extract_person_authored_text,
+    has_any_person_topic_overlap,
+    has_unbacked_tainted_overlap,
+    is_grounded_in_person_text,
+    is_turn_tainted_or_post_taint,
+    normalize_origin_class,
+)
+from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.enums import ChangeRefusal
 from custom_tools.action_inputs import actions, input_problem
 from ua_kernel.provider_contract import ToolProvider
@@ -76,12 +90,13 @@ MemorySort = Literal["memory_id", "newest", "valid_from_utc", "invalid_after_utc
 TopicTagsAction = Literal["list", "tag_thread", "tag_turn", "untag", "find"]
 
 _FACT_DETAILS = ("tags", "valid_from_utc", "invalid_after_utc", "metadata")
+_REVIEW_PROVENANCE = ("review_job_id", "source_turn_index")
 MEMORY_ACTIONS = actions(
     list=((), ("start", "end", "sort")),
-    create=(("fact_text",), _FACT_DETAILS),
-    replace=(("memory_id", "record_digest"), ("fact_text", *_FACT_DETAILS)),
-    delete=(("memory_id", "record_digest"), ()),
-    undo=(("event_id",), ()),
+    create=(("fact_text",), (*_FACT_DETAILS, *_REVIEW_PROVENANCE)),
+    replace=(("memory_id", "record_digest"), ("fact_text", *_FACT_DETAILS, *_REVIEW_PROVENANCE)),
+    delete=(("memory_id", "record_digest"), _REVIEW_PROVENANCE),
+    undo=(("event_id",), _REVIEW_PROVENANCE),
     summarize=(("memory_id", "record_digest", "summary_text"), ()),
 )
 TOPIC_TAGS_ACTIONS = actions(
@@ -134,6 +149,14 @@ def _validate_memory_inputs(action: Any, bank: Any, inputs: dict[str, Any]) -> s
         isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id <= 0
     ):
         return f"memory_id must be a positive integer, not {memory_id!r}."
+    source_turn_index = inputs.get("source_turn_index")
+    if source_turn_index is not None and (
+        isinstance(source_turn_index, bool) or not isinstance(source_turn_index, int) or source_turn_index <= 0
+    ):
+        return f"source_turn_index must be a positive integer, not {source_turn_index!r}."
+    review_job_id = inputs.get("review_job_id")
+    if review_job_id is not None and (not isinstance(review_job_id, str) or not review_job_id.strip()):
+        return f"review_job_id must be a non-empty string, not {review_job_id!r}."
     return None
 
 
@@ -262,6 +285,315 @@ def _authorize_fact_summary_write(
     return tuple(allowed_hashes), matched_job_id, None
 
 
+def _audit_job_fact_ids(payload: dict[str, Any]) -> set[int]:
+    """Extract all memory_ids listed in a coremem_audit or usermem_audit job payload."""
+    ids: set[int] = set()
+    raw_facts = payload.get("facts")
+    if not isinstance(raw_facts, list):
+        return ids
+    for entry in raw_facts:
+        if not isinstance(entry, dict):
+            continue
+        if "memory_id" in entry:
+            try:
+                ids.add(int(entry["memory_id"]))
+            except (TypeError, ValueError):
+                pass
+        nested = entry.get("facts")
+        if isinstance(nested, list):
+            for fact in nested:
+                if isinstance(fact, dict) and "memory_id" in fact:
+                    try:
+                        ids.add(int(fact["memory_id"]))
+                    except (TypeError, ValueError):
+                        pass
+    return ids
+
+
+def _load_existing_pinned_fact(
+    agent: Any,
+    *,
+    bank: str,
+    memory_id: int,
+    person: str,
+) -> Optional[Any]:
+    repo = getattr(getattr(agent, "stores", None), "pinned_memory_repository", None)
+    if repo is None:
+        return None
+    if bank == COREMEM_BANK:
+        rows = repo.list_coremem(team_id=str(getattr(agent, "team_id", "") or ""))
+    else:
+        rows = repo.list_usermem(canonical_user_id=person)
+    for row in rows:
+        if int(getattr(row, "memory_id", -1)) == int(memory_id):
+            return row
+    return None
+
+
+def _collect_post_taint_assistant_texts(
+    conv_store: Any,
+    *,
+    conversation_id: str,
+    turn: dict[str, Any],
+    source_turn_index: int,
+    earliest_tainted_turn: Optional[int],
+) -> list[str]:
+    texts = collect_turn_assistant_texts(turn)
+    if earliest_tainted_turn is None or earliest_tainted_turn >= source_turn_index:
+        return texts
+    start_turn = max(1, int(earliest_tainted_turn), source_turn_index - 49)
+    try:
+        prior_turns = conv_store.get_conversation_turns(
+            conversation_id=conversation_id,
+            start_turn=start_turn,
+            limit=min(50, max(1, source_turn_index - start_turn)),
+        )
+    except Exception:
+        return texts
+    for prior in prior_turns or ():
+        if not isinstance(prior, dict):
+            continue
+        try:
+            idx = int(prior.get("turn_index") or 0)
+        except (TypeError, ValueError):
+            continue
+        if idx < source_turn_index:
+            texts.extend(collect_turn_assistant_texts(prior))
+    return texts
+
+
+def _metadata_and_tags_text(
+    *,
+    tags: Optional[List[str]],
+    metadata: Optional[Dict[str, Any]],
+) -> str:
+    parts: list[str] = []
+    if tags:
+        parts.append(" ".join(str(tag) for tag in tags))
+    if metadata:
+        parts.append(json.dumps(metadata, sort_keys=True, default=str))
+    return " ".join(parts).strip()
+
+
+def _authorize_conversation_window_write(
+    agent: Any,
+    *,
+    action: str,
+    bank: str,
+    person: str,
+    payload: dict[str, Any],
+    job: Any,
+    source_turn_index: Optional[int],
+    memory_id: Optional[int],
+    fact_text: Optional[str],
+    tags: Optional[List[str]],
+    metadata: Optional[Dict[str, Any]],
+) -> Optional[tuple[str, str]]:
+    if source_turn_index is None or isinstance(source_turn_index, bool) or source_turn_index <= 0:
+        return (
+            "source_turn_required",
+            f"MemReviewAgent must pass source_turn_index when calling memory(action={action!r}) on a conversation_window review job.",
+        )
+    reviewed_range = payload.get("reviewed_turn_range")
+    raw_indexes = reviewed_range.get("unreviewed_turn_indexes") if isinstance(reviewed_range, dict) else None
+    unreviewed_indexes = {
+        int(idx) for idx in (raw_indexes or ()) if isinstance(idx, int) and not isinstance(idx, bool)
+    }
+    if source_turn_index not in unreviewed_indexes:
+        return (
+            "source_turn_not_in_job",
+            f"Turn {source_turn_index} is not an unreviewed turn in review job {job.review_job_id}.",
+        )
+    conv_store = _conversation_store_for_agent(agent)
+    conversation_id = str(payload.get("conversation_id") or getattr(job, "conversation_id", "") or "").strip()
+    if conv_store is None or not conversation_id:
+        return (
+            "conversation_store_missing",
+            "Conversation store is unavailable, so source turn provenance cannot be verified.",
+        )
+    turns = conv_store.get_conversation_turns(
+        conversation_id=conversation_id,
+        start_turn=source_turn_index,
+        limit=1,
+    )
+    turn = next(
+        (row for row in (turns or ()) if isinstance(row, dict) and int(row.get("turn_index") or -1) == source_turn_index),
+        None,
+    )
+    if turn is None:
+        return (
+            "source_turn_not_found",
+            f"Turn {source_turn_index} could not be found in conversation {conversation_id}.",
+        )
+    origin_class = normalize_origin_class(turn.get("origin_class"))
+    if origin_class not in PERSON_EVIDENCE_ORIGIN_CLASSES:
+        return (
+            "non_person_origin",
+            f"Turn {source_turn_index} has origin_class={origin_class!r} and cannot authorize memory changes.",
+        )
+    person_authored_text = extract_person_authored_text(turn)
+    if not person_authored_text:
+        return (
+            "person_evidence_required",
+            f"Turn {source_turn_index} contains no person-authored text to authorize memory changes.",
+        )
+    try:
+        earliest_tainted = conv_store.get_earliest_tainted_turn_index(conversation_id)
+    except Exception:
+        # Fail closed: if we cannot read conversation taint history, treat the turn as post-taint.
+        earliest_tainted = 1
+    tainted_or_post_taint = is_turn_tainted_or_post_taint(turn, earliest_tainted_turn=earliest_tainted)
+    omitted_texts = (
+        _collect_post_taint_assistant_texts(
+            conv_store,
+            conversation_id=conversation_id,
+            turn=turn,
+            source_turn_index=source_turn_index,
+            earliest_tainted_turn=earliest_tainted,
+        )
+        if tainted_or_post_taint
+        else []
+    )
+    extra_text = _metadata_and_tags_text(tags=tags, metadata=metadata)
+    if tainted_or_post_taint and extra_text and has_unbacked_tainted_overlap(
+        extra_text,
+        person_texts=[person_authored_text],
+        tainted_texts=omitted_texts,
+    ):
+        return (
+            "tainted_content_overlap",
+            "Refused memory change whose tags or metadata copy unbacked content from tainted or post-taint output.",
+        )
+    if action == "create" or (action == "replace" and fact_text):
+        candidate = str(fact_text or "")
+        if tainted_or_post_taint and has_unbacked_tainted_overlap(
+            candidate,
+            person_texts=[person_authored_text],
+            tainted_texts=omitted_texts,
+        ):
+            return (
+                "tainted_content_overlap",
+                "Refused memory fact that copies unbacked content from tainted or post-taint output.",
+            )
+        if not is_grounded_in_person_text(candidate, person_authored_text):
+            return (
+                "person_evidence_required",
+                f"Turn {source_turn_index}'s person-authored text does not support the proposed memory fact.",
+            )
+    elif action in {"replace", "delete"} and memory_id is not None:
+        existing = _load_existing_pinned_fact(agent, bank=bank, memory_id=memory_id, person=person)
+        if existing is not None and not has_any_person_topic_overlap(
+            str(getattr(existing, "fact_text", "") or ""),
+            person_authored_text,
+        ):
+            return (
+                "person_evidence_required",
+                f"Turn {source_turn_index}'s person-authored text does not reference {bank} #{memory_id}.",
+            )
+    return None
+
+
+def _authorize_memory_review_write(
+    agent: Any,
+    *,
+    action: str,
+    bank: str,
+    person: str,
+    review_job_id: Optional[str],
+    source_turn_index: Optional[int],
+    memory_id: Optional[int],
+    fact_text: Optional[str],
+    tags: Optional[List[str]],
+    metadata: Optional[Dict[str, Any]],
+) -> Optional[tuple[str, str]]:
+    """Hard write/undo gate enforcing provenance and job binding for MemReviewAgent."""
+    if getattr(agent, "named_agent_type", None) != MEM_REVIEW_AGENT_TYPE:
+        return None
+    if action not in {"create", "replace", "delete", "undo"}:
+        return None
+    job_id = str(review_job_id or "").strip()
+    if not job_id:
+        return (
+            "review_job_required",
+            f"MemReviewAgent must pass an active review_job_id when calling memory(action={action!r}).",
+        )
+    store = getattr(getattr(agent, "stores", None), "memory_review_store", None)
+    if store is None:
+        return (
+            "review_store_missing",
+            "Memory review store is not initialized, so review job provenance cannot be verified.",
+        )
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    agent_named_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+    agent_id = getattr(agent, "id", None)
+    job = store.get_review_job(job_id)
+    if (
+        job is None
+        or job.owner_team_id != team_id
+        or job.owner_named_agent_type != agent_named_type
+        or not review_job_in_scope(agent, job, action=PRIVATE_UPDATE)
+    ):
+        return (
+            "review_job_not_found",
+            f"Review job {job_id} was not found for this team, agent type, and person.",
+        )
+    if job.status not in {"queued", "claimed"}:
+        return (
+            "review_job_not_active",
+            f"Review job {job_id} is {job.status} and can no longer authorize memory changes.",
+        )
+    if job.status == "claimed" and job.claim_owner_agent_id != agent_id:
+        return (
+            "claimed_by_other_agent",
+            f"Review job {job_id} is claimed by another agent.",
+        )
+    payload = dict(job.source_payload or {})
+    if bank == USERMEM_BANK and str(payload.get("canonical_user_id") or "").strip() != person:
+        return (
+            "review_job_scope_mismatch",
+            f"Review job {job_id} does not match the person scope for usermem.",
+        )
+    review_kind = str(payload.get("review_kind") or "").strip()
+    if review_kind == CONVERSATION_WINDOW_REVIEW_KIND:
+        return _authorize_conversation_window_write(
+            agent,
+            action=action,
+            bank=bank,
+            person=person,
+            payload=payload,
+            job=job,
+            source_turn_index=source_turn_index,
+            memory_id=memory_id,
+            fact_text=fact_text,
+            tags=tags,
+            metadata=metadata,
+        )
+    if review_kind in {COREMEM_AUDIT_REVIEW_KIND, USERMEM_AUDIT_REVIEW_KIND}:
+        expected_bank = COREMEM_BANK if review_kind == COREMEM_AUDIT_REVIEW_KIND else USERMEM_BANK
+        if bank != expected_bank:
+            return (
+                "review_job_bank_mismatch",
+                f"Review job {job_id} ({review_kind}) only authorizes {expected_bank}, not {bank}.",
+            )
+        if action == "create":
+            return (
+                "audit_create_not_allowed",
+                f"Audit job {job_id} ({review_kind}) may only replace, delete, or undo listed facts.",
+            )
+        if action in {"replace", "delete"}:
+            listed_ids = _audit_job_fact_ids(payload)
+            if memory_id is None or int(memory_id) not in listed_ids:
+                return (
+                    "audit_fact_not_in_job",
+                    f"{bank} #{memory_id} is not listed in audit review job {job_id}.",
+                )
+        return None
+    return (
+        "review_kind_not_allowed",
+        f"Review job {job_id} with review_kind={review_kind!r} cannot authorize memory(action={action!r}).",
+    )
+
+
 @tool
 def memory(
     action: MemoryAction,
@@ -278,53 +610,47 @@ def memory(
     start: Optional[int] = None,
     end: Optional[int] = None,
     sort: Optional[MemorySort] = None,
+    review_job_id: Optional[str] = None,
+    source_turn_index: Optional[int] = None,
 ) -> str | dict[str, Any]:
-    """Read and change pinned memory facts: the team's (coremem) or the person's (usermem).
+    """Read and change pinned memory facts: team (`coremem`) or this person (`usermem`).
 
-    coremem holds facts every team member sees; usermem holds durable facts
-    about the person this task works for. Each fact has a numeric memory_id
-    and a record_digest naming its current version; each change returns an
-    event_id that undo reverses. A deleted fact's number is reused by the
-    next new fact.
+    Each fact has a numeric `memory_id` and `record_digest`; each change returns an `event_id`
+    that `undo` reverses. Deleted numbers are reused by new facts.
 
     Actions:
-    - `list`: active facts; `start` and `end` pick rows (1 to 50 default), `sort` orders them.
-    - `create`: add one fact (`fact_text`), optionally with `tags`, `valid_from_utc`, `invalid_after_utc`
-      and `metadata`.
-    - `replace`: change `memory_id`: any of `fact_text`, `tags`, `valid_from_utc`, `invalid_after_utc`
-      (`"never"` clears expiry) and `metadata`. Needs `record_digest`.
+    - `list`: active facts (`start`/`end` 1-50 default, `sort`).
+    - `create`: add `fact_text`, optional `tags`, `valid_from_utc`, `invalid_after_utc`, `metadata`.
+    - `replace`: update `memory_id` (`"never"` clears expiry). Needs `record_digest`.
     - `delete`: remove `memory_id`. Needs `record_digest`.
-    - `undo`: reverse a create, replace, delete or expiry by `event_id` while the fact is still as that change left it.
-    - `summarize`: memory review `fact_summary` jobs only; store `summary_text` for `memory_id`; the fact itself is unchanged. Needs `record_digest`.
+    - `undo`: reverse by `event_id` while the fact is still as that change left it.
+    - `summarize`: `fact_summary` jobs only; store `summary_text` for `memory_id`; the fact itself is unchanged. Needs `record_digest`.
 
-    `record_digest` comes from `list`, `read_memory_facts`, or your own create or replace; facts in your
-    instructions carry none, so read or list first. If the fact changed since you read it (edited, or
-    deleted and its number reused), the call is refused with `changed_since_read` and nothing changes:
-    read or list again and decide with the current fact.
+    Get `record_digest` from `list`, `read_memory_facts`, `create`, or `replace` (never prompt text).
+    Stale writes fail with `changed_since_read`; list or read again first.
 
-    While this request runs, another of the person's requests, their scheduled jobs, Settings, or for
-    coremem another team member may change a fact. Your next change to that fact is refused once with
-    `change_conflict`, `case_id` and `brief` (who changed which of fact_text, tags, metadata,
-    valid_from_utc, invalid_after_utc and when, current and planned values). After that you may change
-    only untouched fields; changing the same fields or deleting is refused with `needs_person_decision`:
-    leave the fact as is and tell the person in your reply what changed and what you planned. Creating
-    is never refused this way.
+    If another request, schedule, Settings, or team member changes a fact during this request,
+    Your next change to that fact is refused once with `change_conflict`, `case_id`, and `brief`.
+    After that, only untouched fields may change; same-field edits or deletes fail with
+    `needs_person_decision` (leave the fact as is and inform the person). Creating is never refused.
 
     Args:
-        action: What to do; see Actions.
-        bank: coremem (team) or usermem (this person).
-        memory_id: Fact to replace, delete or summarize.
-        record_digest: Fact's record_digest as read (replace, delete, summarize).
-        fact_text: Fact, as one durable statement.
-        summary_text: Summary text (`fact_summary` review jobs only).
-        tags: Topic tags for the fact.
-        valid_from_utc: Start time, ISO 8601 UTC.
-        invalid_after_utc: Expiry time, ISO 8601 UTC ("never" with replace clears it).
-        metadata: Structured details for the fact.
-        event_id: Change to undo, from an earlier result.
-        start: First row to list, from 1.
+        action: Action to run.
+        bank: `coremem` or `usermem`.
+        memory_id: Target fact ID.
+        record_digest: Fact's `record_digest` as read.
+        fact_text: Durable fact statement.
+        summary_text: Summary text (`fact_summary` jobs only).
+        tags: Topic tags.
+        valid_from_utc: Start time (ISO 8601 UTC).
+        invalid_after_utc: Expiry time (ISO 8601 UTC, or `"never"`).
+        metadata: Structured details.
+        event_id: Event to undo.
+        start: First row to list (from 1).
         end: Last row to list.
-        sort: Row order for list.
+        sort: Row order for `list`.
+        review_job_id: Active review job ID (required for MemReviewAgent writes/undo).
+        source_turn_index: Unreviewed turn index (required for MemReviewAgent conversation_window writes/undo).
     """
 
     agent = get_agent_ref()
@@ -343,6 +669,8 @@ def memory(
         "start": start,
         "end": end,
         "sort": sort,
+        "review_job_id": review_job_id,
+        "source_turn_index": source_turn_index,
     }
     problem = _validate_memory_inputs(action, bank, inputs)
     if problem is not None:
@@ -368,6 +696,22 @@ def memory(
             )
             if refusal is not None:
                 reason, message = refusal
+                return _refuse_memory(action, bank, memory_id, reason, message, agent=agent)
+        else:
+            review_refusal = _authorize_memory_review_write(
+                agent,
+                action=action,
+                bank=bank,
+                person=person,
+                review_job_id=review_job_id,
+                source_turn_index=source_turn_index,
+                memory_id=memory_id,
+                fact_text=fact_text,
+                tags=tags,
+                metadata=metadata,
+            )
+            if review_refusal is not None:
+                reason, message = review_refusal
                 return _refuse_memory(action, bank, memory_id, reason, message, agent=agent)
         command = PinnedMemoryCommand(
             bank=bank,

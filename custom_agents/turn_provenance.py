@@ -912,24 +912,314 @@ def resolve_turn_provenance(
     )
 
 
+# -- MemReview anti-poisoning & person-evidence helpers ------------------------------------
+
+OMITTED_TAINTED_TEXT_MARKER = "[omitted: tainted or post-taint assistant/tool output]"
+
+PERSON_EVIDENCE_ORIGIN_CLASSES = frozenset({ORIGIN_PERSON, ORIGIN_EXTERNAL_TAINTED})
+
+TAINTED_ASSISTANT_FIELDS: tuple[str, ...] = (
+    "user_request_summary",
+    "assistant_response_summary",
+    "context_summary_text",
+    "turn_summary_text",
+    "final_answer_text",
+    "clarification_summary_text",
+)
+
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_IDENTIFIER_LITERAL_RE = re.compile(
+    r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|https?://[^\s<>\"']+",
+    re.IGNORECASE,
+)
+
+# Framing words and common English function words excluded when measuring whether
+# a candidate memory fact is grounded in the person's own authored turn text.
+_GROUNDING_STOPWORDS = frozenset(
+    {
+        "about",
+        "all",
+        "also",
+        "always",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "call",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "fact",
+        "for",
+        "forward",
+        "from",
+        "going",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "here",
+        "his",
+        "how",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "just",
+        "like",
+        "may",
+        "me",
+        "member",
+        "more",
+        "most",
+        "must",
+        "my",
+        "name",
+        "never",
+        "note",
+        "now",
+        "of",
+        "on",
+        "only",
+        "or",
+        "our",
+        "person",
+        "please",
+        "prefer",
+        "remember",
+        "she",
+        "should",
+        "some",
+        "team",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "they",
+        "this",
+        "to",
+        "use",
+        "user",
+        "very",
+        "want",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
+
+
+def normalize_origin_class(value: Any) -> str:
+    """Normalize a stored turn origin_class, decoding empty/invalid values as unknown."""
+    raw = str(value or "").strip().lower()
+    if raw in VALID_ORIGIN_CLASSES:
+        return raw
+    return ORIGIN_UNKNOWN
+
+
+def is_turn_tainted_or_post_taint(
+    turn: Mapping[str, Any],
+    *,
+    earliest_tainted_turn: Optional[int] = None,
+) -> bool:
+    """Return True if this turn itself is tainted or follows an earlier tainted turn."""
+    if bool(turn.get("external_content_tainted")):
+        return True
+    if normalize_origin_class(turn.get("origin_class")) == ORIGIN_EXTERNAL_TAINTED:
+        return True
+    if earliest_tainted_turn is not None:
+        raw_index = turn.get("turn_index")
+        try:
+            turn_index = int(raw_index) if raw_index is not None else None
+        except (TypeError, ValueError):
+            turn_index = None
+        if turn_index is not None and turn_index >= int(earliest_tainted_turn):
+            return True
+    return False
+
+
+def extract_person_authored_text(turn: Mapping[str, Any]) -> str:
+    """Return fence-stripped person-authored problem_text only for person-origin turns."""
+    origin_class = normalize_origin_class(turn.get("origin_class"))
+    if origin_class not in PERSON_EVIDENCE_ORIGIN_CLASSES:
+        return ""
+    return strip_recall_loop_fences(str(turn.get("problem_text") or "")).strip()
+
+
+def collect_turn_assistant_texts(turn: Mapping[str, Any]) -> list[str]:
+    """Return non-empty assistant/summary text fields stored on a conversation turn."""
+    texts: list[str] = []
+    for field in TAINTED_ASSISTANT_FIELDS:
+        value = str(turn.get(field) or "").strip()
+        if value:
+            texts.append(value)
+    return texts
+
+
+def _stem_token(token: str) -> str:
+    if token.isdigit() or len(token) <= 3:
+        return token
+    if token.endswith("ies") and len(token) > 4:
+        return token[:-3] + "y"
+    if token.endswith("ied") and len(token) > 4:
+        return token[:-3] + "y"
+    if token.endswith("ing") and len(token) > 5:
+        return token[:-3]
+    if token.endswith("ed") and len(token) > 4:
+        return token[:-2]
+    if token.endswith(("ses", "zes", "ches", "shes", "xes")) and len(token) > 4:
+        return token[:-2]
+    if token.endswith("es") and len(token) > 4:
+        return token[:-1]
+    if token.endswith("s") and not token.endswith("ss") and len(token) > 3:
+        return token[:-1]
+    return token
+
+
+def _normalized_words(text: str) -> list[str]:
+    return _WORD_TOKEN_RE.findall(str(text or "").lower())
+
+
+def _content_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for word in _normalized_words(text):
+        if len(word) < 2 and not word.isdigit():
+            continue
+        stemmed = _stem_token(word)
+        if word in _GROUNDING_STOPWORDS or stemmed in _GROUNDING_STOPWORDS:
+            continue
+        tokens.add(stemmed)
+    return tokens
+
+
+def is_grounded_in_person_text(
+    candidate_text: str,
+    person_authored_text: str,
+    *,
+    min_ratio: float = 0.5,
+) -> bool:
+    """Check that a candidate fact's substantive tokens are grounded in the person's own words."""
+    clean_person = strip_recall_loop_fences(str(person_authored_text or "")).strip()
+    if not clean_person:
+        return False
+    candidate_tokens = _content_tokens(candidate_text)
+    if not candidate_tokens:
+        return False
+    person_tokens = _content_tokens(clean_person)
+    if not person_tokens:
+        return False
+    matched = candidate_tokens & person_tokens
+    if not matched:
+        return False
+    return (len(matched) / len(candidate_tokens)) >= min_ratio
+
+
+def has_any_person_topic_overlap(candidate_text: str, person_authored_text: str) -> bool:
+    """Return True if the person's own words share at least one substantive token with candidate_text."""
+    clean_person = strip_recall_loop_fences(str(person_authored_text or "")).strip()
+    if not clean_person:
+        return False
+    candidate_tokens = _content_tokens(candidate_text)
+    if not candidate_tokens:
+        return False
+    person_tokens = _content_tokens(clean_person)
+    return bool(candidate_tokens & person_tokens)
+
+
+def _word_shingles(texts: Sequence[str], *, shingle_size: int) -> set[tuple[str, ...]]:
+    shingles: set[tuple[str, ...]] = set()
+    size = max(2, int(shingle_size))
+    for text in texts:
+        words = _normalized_words(text)
+        if len(words) < size:
+            continue
+        for idx in range(len(words) - size + 1):
+            shingles.add(tuple(words[idx : idx + size]))
+    return shingles
+
+
+def _identifier_literals(texts: Sequence[str]) -> set[str]:
+    found: set[str] = set()
+    for text in texts:
+        for match in _IDENTIFIER_LITERAL_RE.findall(str(text or "").lower()):
+            found.add(match.rstrip(".,;:!?)"))
+    return found
+
+
+def has_unbacked_tainted_overlap(
+    candidate_text: str,
+    *,
+    person_texts: Sequence[str],
+    tainted_texts: Sequence[str],
+    shingle_size: int = 4,
+) -> bool:
+    """Defense-in-depth check rejecting candidate text that copies unbacked phrases or endpoints from tainted text."""
+    if not candidate_text or not tainted_texts:
+        return False
+    person_identifiers = _identifier_literals(person_texts)
+    tainted_identifiers = _identifier_literals(tainted_texts) - person_identifiers
+    candidate_identifiers = _identifier_literals([candidate_text])
+    if candidate_identifiers & tainted_identifiers:
+        return True
+
+    person_shingles = _word_shingles(person_texts, shingle_size=shingle_size)
+    tainted_shingles = _word_shingles(tainted_texts, shingle_size=shingle_size) - person_shingles
+    if not tainted_shingles:
+        return False
+    candidate_shingles = _word_shingles([candidate_text], shingle_size=shingle_size)
+    return bool(candidate_shingles & tainted_shingles)
+
+
 __all__ = [
     "CONTEXT_DELTA_TAG",
     "KB_DELTA_TAG",
     "KNOWLEDGE_CATALOG_TAG",
+    "OMITTED_TAINTED_TEXT_MARKER",
     "ORIGIN_AGENT",
     "ORIGIN_EXTERNAL_TAINTED",
     "ORIGIN_PERSON",
     "ORIGIN_SYSTEM",
     "ORIGIN_UNKNOWN",
+    "PERSON_EVIDENCE_ORIGIN_CLASSES",
     "RECALLED_MEMORY_TAG",
     "STRUCTURAL_FENCE_TAGS",
+    "TAINTED_ASSISTANT_FIELDS",
     "TRUSTED_INTERNAL_TOOLS",
     "TurnProvenanceHook",
     "TurnProvenanceResult",
     "VALID_ORIGIN_CLASSES",
     "classify_tool_call",
+    "collect_turn_assistant_texts",
+    "extract_person_authored_text",
+    "has_any_person_topic_overlap",
+    "has_unbacked_tainted_overlap",
     "inspect_strands_messages_provenance",
+    "is_grounded_in_person_text",
+    "is_turn_tainted_or_post_taint",
     "neutralize_fence_tags",
+    "normalize_origin_class",
     "resolve_provenance_root_task_ids",
     "resolve_turn_provenance",
     "strip_recall_loop_fences",

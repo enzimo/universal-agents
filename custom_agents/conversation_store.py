@@ -533,6 +533,9 @@ class ConversationStore:
             limit=limit,
         )
 
+    def get_earliest_tainted_turn_index(self, conversation_id: str) -> Optional[int]:
+        return self._repository.get_earliest_tainted_turn_index(conversation_id)
+
     def mark_turns_memory_review_queued(
         self,
         *,

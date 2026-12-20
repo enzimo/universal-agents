@@ -669,6 +669,8 @@ class ConversationRepository(Protocol):
         allow_partial: bool = False,
     ) -> Optional[dict[str, Any]]: ...
 
+    def get_earliest_tainted_turn_index(self, conversation_id: str) -> Optional[int]: ...
+
     def list_conversation_memory_review_candidates(
         self,
         *,
@@ -2444,7 +2446,21 @@ class _RelationalConversationRepository:
                 """,
                 (conversation_id, first_unreviewed, last_unreviewed),
             ).fetchall()
+            taint_row = conn.execute(
+                f"""
+                SELECT MIN(turn_index) AS earliest_tainted_turn
+                FROM conversation_task_links
+                WHERE conversation_id = {self._dialect.bind}
+                  AND (external_content_tainted = 1 OR origin_class = 'external_tainted')
+                """,
+                (conversation_id,),
+            ).fetchone()
 
+        earliest_tainted_turn = (
+            int(taint_row["earliest_tainted_turn"])
+            if taint_row is not None and taint_row["earliest_tainted_turn"] is not None
+            else None
+        )
         overlap_list = [
             turn
             for turn in (self._row_to_turn(row) for row in reversed(overlap_rows))
@@ -2467,8 +2483,25 @@ class _RelationalConversationRepository:
             "unreviewed_turn_indexes": unreviewed_indexes,
             "unreviewed_count": len(unreviewed_indexes),
             "overlap_turns": len(overlap_list),
+            "earliest_tainted_turn": earliest_tainted_turn,
             "turns": turns,
         }
+
+    def get_earliest_tainted_turn_index(self, conversation_id: str) -> Optional[int]:
+        """Return the smallest turn_index with external content taint in this conversation, if any."""
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT MIN(turn_index) AS earliest_tainted_turn
+                FROM conversation_task_links
+                WHERE conversation_id = {self._dialect.bind}
+                  AND (external_content_tainted = 1 OR origin_class = 'external_tainted')
+                """,
+                (conversation_id,),
+            ).fetchone()
+        if row is None or row["earliest_tainted_turn"] is None:
+            return None
+        return int(row["earliest_tainted_turn"])
 
     def list_conversation_memory_review_candidates(
         self,
