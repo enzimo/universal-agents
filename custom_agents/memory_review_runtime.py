@@ -129,17 +129,13 @@ def memory_review_dispatch_conversation(
 ) -> tuple[str | None, str | None, bool]:
     """Return ``(conversation_id, followup_to_task_id, can_dispatch)`` for a post-turn review send.
 
-    Fact-summary jobs always run outside the person's conversation (``None, None``)
-    so MemReviewAgent never reads, compacts, or alters the person's thread, and
-    retention prunes the ephemeral single-turn review thread.
+    Memory review tasks always run outside the person's conversation (``None, None``)
+    so MemReviewAgent never projects raw source-conversation turns (including tainted
+    assistant replies) or working briefs through Layer-3 context assembly; the source
+    ``conversation_id`` stays inside the review job payload only.
     """
-    if payload.get("review_kind") == FACT_SUMMARY_REVIEW_KIND:
-        return None, None, True
-    dispatch_conv = str(getattr(review_job, "dispatch_conversation_id", "") or "").strip() or None
-    dispatch_followup = str(getattr(review_job, "dispatch_followup_to_task_id", "") or "").strip() or None
-    conv_id = dispatch_conv or (str(payload.get("conversation_id") or "").strip() or None)
-    followup_id = dispatch_followup or (str(payload.get("task_id") or "").strip() or None)
-    return conv_id, followup_id, True
+    del review_job, payload
+    return None, None, True
 
 
 def memory_review_task_problem_statement(
@@ -358,6 +354,8 @@ def _turn_payload(
     )
     clean_problem = strip_recall_loop_fences(str(turn.get("problem_text") or "")).strip()
     person_authored = extract_person_authored_text(turn)
+    non_person_or_unknown = not person_authored
+    redact_assistant = tainted_or_post_taint or non_person_or_unknown
     raw_sources = turn.get("taint_sources")
     taint_sources = (
         [str(item) for item in raw_sources if str(item or "").strip()]
@@ -368,13 +366,18 @@ def _turn_payload(
     assistant_fields: dict[str, str] = {}
     for field in TAINTED_ASSISTANT_FIELDS:
         raw_value = str(turn.get(field) or "")
-        if tainted_or_post_taint:
+        if redact_assistant:
             assistant_fields[field] = OMITTED_TAINTED_TEXT_MARKER if raw_value.strip() else ""
         else:
             assistant_fields[field] = _truncate_text(
                 strip_recall_loop_fences(raw_value).strip(),
                 max_chars=max_text_chars,
             )
+
+    if non_person_or_unknown:
+        rendered_problem = OMITTED_TAINTED_TEXT_MARKER if clean_problem else ""
+    else:
+        rendered_problem = _truncate_text(clean_problem, max_chars=max_text_chars)
 
     return {
         "turn_index": turn.get("turn_index"),
@@ -386,11 +389,11 @@ def _turn_payload(
         "origin_class": origin_class,
         "external_content_tainted": external_content_tainted,
         "post_taint": bool(tainted_or_post_taint and not external_content_tainted),
-        "assistant_output_omitted": tainted_or_post_taint,
+        "assistant_output_omitted": redact_assistant,
         "taint_sources": taint_sources,
         "has_person_authored_text": bool(person_authored),
         "person_authored_text": _truncate_text(person_authored, max_chars=max_text_chars),
-        "problem_text": _truncate_text(clean_problem, max_chars=max_text_chars),
+        "problem_text": rendered_problem,
         **assistant_fields,
     }
 

@@ -3695,13 +3695,16 @@ class UniversalAgent(BaseModel):
             ),
         )
         review_job_id = str(getattr(review_job, "job_id", "") or "")
+        # Bind the dispatched review task to this exact review_job_id so MemReviewAgent
+        # cannot pivot to a different queued job (e.g. an audit job) during execution.
+        bound_correlation_id = f"memory_review:{review_job_id}" if review_job_id else new_id("memory_review")
         # The turn's own signed context names the person's request, which has
         # usually ended; the review works for their conversation review
         # schedule instead, or waits for its next run (task_context_runtime).
         base_review_meta = MessageMeta(
             from_agent_name=self.name,
             to_named_agent_type=MEM_REVIEW_AGENT_TYPE,
-            msg_correlation_id=new_id("memory_review"),
+            msg_correlation_id=bound_correlation_id,
             conversation_id=dispatch_conversation_id,
             followup_to_task_id=dispatch_followup_to_task_id,
             requester_type=RequesterType.AGENT_REQUESTER,

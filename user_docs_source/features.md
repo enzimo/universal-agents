@@ -243,8 +243,8 @@ always be traced and undone.
   report review fails, retrying with the same lesson finishes the review without
   saving a second copy, including after a restart.
 - Pages can be organized into hierarchical **topics** (up to four slash-separated
-  levels such as `engineering/deployment/nats`). Both Web Chat and agents
-  (`knowledge_search` with `topic_prefix`, `knowledge_write` with `topic`) can
+  levels below the space prefix, such as `team/engineering/deployment/nats`). Both Web Chat and agents
+  (`knowledge_search` with `topic_path`, `knowledge_write` with `topic_path`) can
   filter and file pages by topic.
 - When the team lead works on a request, it is shown a compact, cache-stable
   top-down catalog of your visible knowledge topics and pages

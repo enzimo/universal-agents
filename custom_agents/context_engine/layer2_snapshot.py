@@ -360,7 +360,7 @@ def render_context_deltas(deltas: Sequence[Mapping[str, Any]]) -> str:
                 action = str(change.get("action") or "update").strip() or "update"
                 space = str(change.get("space") or "").strip()
                 topic = str(change.get("topic_path") or "").strip()
-                topic_label = topic or f"{space} (uncategorized)"
+                topic_label = neutralize_context_delta_tags(topic or f"{space} (uncategorized)")
                 raw_line = neutralize_context_delta_tags(str(change.get("line") or "").strip()).lstrip("- ")
                 if raw_line:
                     kb_lines.append(f"[kb:{action}] ({topic_label}) {raw_line}")
@@ -368,7 +368,7 @@ def render_context_deltas(deltas: Sequence[Mapping[str, Any]]) -> str:
                 space = str(change.get("space") or "").strip()
                 topic = str(change.get("topic_path") or "").strip()
                 count = int(change.get("count") or 0)
-                topic_label = topic or f"{space} (uncategorized)"
+                topic_label = neutralize_context_delta_tags(topic or f"{space} (uncategorized)")
                 unit = "page" if count == 1 else "pages"
                 kb_lines.append(f"[kb:topic] {topic_label}: {count} {unit}")
         if lines:
@@ -583,6 +583,7 @@ def _diff_against_effective(
     live_snapshot: Mapping[str, Any],
     bank_status: Mapping[str, BankReadStatus],
     kb_catalog_status: BankReadStatus = "skipped",
+    kb_catalog_disabled: bool = False,
     check_removed_kb_pages: Optional[KBRemovedPagesChecker] = None,
     live_owner: Optional[str] = None,
 ) -> tuple[Optional[str], list[dict[str, Any]]]:
@@ -694,6 +695,9 @@ def _diff_against_effective(
                         "line": live_entry.get("line", ""),
                     }
                 )
+
+    if kb_catalog_disabled and has_base_kb_catalog:
+        return "kb_catalog_disabled", []
 
     if kb_catalog_status == "loaded":
         live_kb = live_snapshot.get("kb_catalog") if isinstance(live_snapshot.get("kb_catalog"), Mapping) else {}
@@ -808,6 +812,7 @@ class Layer2SnapshotManager:
         load_memory_banks: MemoryBankLoader,
         load_kb_catalog: Optional[KBCatalogLoader] = None,
         check_removed_kb_pages: Optional[KBRemovedPagesChecker] = None,
+        kb_catalog_disabled: bool = False,
         require_coremem: bool = True,
         require_usermem: bool = True,
         thread: Optional[Mapping[str, Any]] = None,
@@ -871,10 +876,11 @@ class Layer2SnapshotManager:
             )
         ):
             stored_doc = dict(latest_epoch["base_snapshot_json"])
+            excluded = sorted(degraded_set | ({"kb_catalog"} if kb_catalog_disabled else set()))
             return Layer2ReconcileResult(
                 snapshot_doc=stored_doc,
                 snapshot_sha256=str(latest_epoch.get("base_snapshot_sha256") or canonical_snapshot_sha256(stored_doc)),
-                snapshot_text=render_layer2_snapshot(stored_doc, exclude_sections=sorted(degraded_set)),
+                snapshot_text=render_layer2_snapshot(stored_doc, exclude_sections=excluded),
                 deltas=list(latest_epoch.get("deltas") or []),
                 delta_rev=int(latest_epoch.get("delta_rev") or 0),
                 snapshot_revision=int(latest_epoch.get("snapshot_revision") or 0),
@@ -971,6 +977,11 @@ class Layer2SnapshotManager:
                 bank_status=bank_status,
                 owner_canonical_user_id=live_owner,
                 kb_catalog_status=kb_catalog_status,
+                kb_catalog_disabled=kb_catalog_disabled,
+                has_stored_kb_catalog=bool(
+                    isinstance(current_epoch.get("base_snapshot_json"), Mapping)
+                    and isinstance(current_epoch["base_snapshot_json"].get("kb_catalog"), Mapping)
+                ),
                 require_coremem=require_coremem,
                 require_usermem=require_usermem,
             )
@@ -1068,6 +1079,7 @@ class Layer2SnapshotManager:
                     live_snapshot=live_doc,
                     bank_status=bank_status,
                     kb_catalog_status=kb_catalog_status,
+                    kb_catalog_disabled=kb_catalog_disabled,
                     check_removed_kb_pages=check_removed_kb_pages,
                     live_owner=live_owner,
                 )
@@ -1359,6 +1371,8 @@ class Layer2SnapshotManager:
         bank_status: Mapping[str, BankReadStatus],
         owner_canonical_user_id: Optional[str],
         kb_catalog_status: BankReadStatus = "skipped",
+        kb_catalog_disabled: bool = False,
+        has_stored_kb_catalog: bool = False,
         require_coremem: bool = True,
         require_usermem: bool = True,
     ) -> tuple[bool, Optional[str]]:
@@ -1372,7 +1386,12 @@ class Layer2SnapshotManager:
             return False, "memory_not_loaded"
         if require_usermem and owner_canonical_user_id and usermem_status != "loaded":
             return False, "memory_not_loaded"
-        if coremem_status != "loaded" and usermem_status != "loaded" and kb_catalog_status != "loaded":
+        if (
+            coremem_status != "loaded"
+            and usermem_status != "loaded"
+            and kb_catalog_status != "loaded"
+            and not (kb_catalog_disabled and has_stored_kb_catalog)
+        ):
             return False, "memory_not_loaded"
         return True, None
 

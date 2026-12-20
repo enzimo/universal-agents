@@ -265,10 +265,22 @@ class DefaultContextEngine:
         if incoming_task is not None and is_focused and request.execution_task_id is None:
             raise ValueError("Focused task context requires its original execution task id.")
 
-        conversation_id = getattr(request.incoming_meta, "conversation_id", None)
+        from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
+        from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
+
+        incoming_gw = getattr(request.incoming_meta, "gateway_context", None)
+        incoming_delivery_mode = str(getattr(incoming_gw, "delivery_mode", "") or "").strip().lower()
+        is_memory_review_task = (
+            str(self.named_agent_type or "").strip() == MEM_REVIEW_AGENT_TYPE
+            or incoming_delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
+        )
+        # Memory review tasks must never project raw source-conversation history or working briefs
+        # through Layer 3, so tainted assistant outputs omitted from the review payload cannot leak.
+        conversation_id = None if is_memory_review_task else getattr(request.incoming_meta, "conversation_id", None)
         is_top_level_conversation = bool(
             incoming_task is not None
             and not is_focused
+            and not is_memory_review_task
             and incoming_task.parent_task_id is None
             and conversation_id
         )
@@ -1326,15 +1338,19 @@ class DefaultContextEngine:
         user_cfg = mem_cfg.get(USERMEM_BANK) or {}
         core_enabled = bool(core_cfg.get("enabled", True)) and bool(core_cfg.get("hydrate_into_context", True))
         user_enabled = bool(user_cfg.get("enabled", True)) and bool(user_cfg.get("hydrate_into_context", True))
-        kb_catalog_eligible = bool(
+        kb_catalog_config_enabled = bool(
             self.knowledge_catalog_config.enabled
             and team_id
             and knowledge_repo is not None
-            and "kb_catalog" not in degraded_sections
-            and "knowledge_recall" not in degraded_sections
             and callable(getattr(knowledge_repo, "count_catalog_topics", None))
             and callable(getattr(knowledge_repo, "list_catalog_entries", None))
         )
+        kb_catalog_eligible = bool(
+            kb_catalog_config_enabled
+            and "kb_catalog" not in degraded_sections
+            and "knowledge_recall" not in degraded_sections
+        )
+        kb_catalog_disabled_by_config = not kb_catalog_config_enabled
         warnings: list[ContextSection] = []
         warned_banks: set[str] = set()
         kb_catalog_loaded = False
@@ -1474,6 +1490,7 @@ class DefaultContextEngine:
             load_memory_banks=_load_memory_banks,
             load_kb_catalog=_load_kb_catalog if kb_catalog_eligible else None,
             check_removed_kb_pages=check_removed_kb_pages,
+            kb_catalog_disabled=kb_catalog_disabled_by_config,
             require_coremem=require_coremem,
             require_usermem=require_usermem,
             min_summary_chars=fact_summary_min_chars(mem_cfg),
@@ -1486,7 +1503,8 @@ class DefaultContextEngine:
         # already renders the KB catalog (including on overflow-degraded turns
         # where an unrelated section was degraded and the stored snapshot was reused).
         kb_catalog_active = kb_catalog_loaded or (
-            kb_catalog_eligible
+            not kb_catalog_disabled_by_config
+            and kb_catalog_eligible
             and isinstance((reconciled.snapshot_doc or {}).get("kb_catalog"), Mapping)
         )
         refreshed_epoch = latest_epoch

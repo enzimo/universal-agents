@@ -1975,46 +1975,80 @@ class _RelationalConversationRepository:
         external_content_tainted: Optional[bool] = None,
         taint_sources: Optional[Sequence[str]] = None,
     ) -> Optional[dict[str, Any]]:
-        turn = self.get_turn_by_task_id(task_id)
-        if not turn:
-            return None
-        manifest_json = json.dumps(tool_artifact_manifest or turn.get("tool_artifact_manifest") or [])
-        clarification_text = (
-            clarification_summary_text
-            if clarification_summary_text is not None
-            else turn.get("clarification_summary_text", "")
-        )
-        history_text = (
-            execution_history_text
-            if execution_history_text is not None
-            else turn.get("execution_history_text", "")
-        )
-        artifact_summary_json = json.dumps(artifact_summary if artifact_summary is not None else turn.get("artifact_summary") or [])
-        generated_at = utc_now_iso() if summary_generator or user_request_summary or assistant_response_summary or context_summary_text or artifact_summary else turn.get("summary_generated_at")
-        existing_tainted = bool(turn.get("external_content_tainted"))
-        merged_tainted = existing_tainted or bool(external_content_tainted)
-        existing_sources = [str(item) for item in (turn.get("taint_sources") or []) if str(item or "").strip()]
-        new_sources = [str(item).strip() for item in (taint_sources or ()) if str(item or "").strip()]
-        merged_sources = sorted(set(existing_sources) | set(new_sources))[:64]
-        existing_origin = str(turn.get("origin_class") or "").strip()
-        if merged_tainted:
-            resolved_origin = "external_tainted"
-        elif origin_class is not None and str(origin_class).strip():
-            resolved_origin = str(origin_class).strip()
-        else:
-            resolved_origin = existing_origin if existing_origin and existing_origin != "unknown" else ""
+        b = self._dialect.bind
         now_ts = utc_now_iso()
         with self._connect() as conn:
+            conn.begin_write()
+            cid_row = conn.execute(
+                f"SELECT conversation_id FROM conversation_task_links WHERE task_id = {b}",
+                (task_id,),
+            ).fetchone()
+            if cid_row is None:
+                conn.rollback()
+                return None
+            conv_id = str(cid_row["conversation_id"] or "")
+            if self._dialect is POSTGRES and conv_id:
+                # Canonical lock order: conversation_threads before conversation_task_links.
+                conn.execute(
+                    f"SELECT conversation_id FROM conversation_threads WHERE conversation_id = {b} FOR UPDATE",
+                    (conv_id,),
+                ).fetchone()
+            lock_suffix = " FOR UPDATE" if self._dialect is POSTGRES else ""
+            row = conn.execute(
+                f"SELECT * FROM conversation_task_links WHERE task_id = {b}{lock_suffix}",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            turn = self._row_to_turn(row)
+            manifest_json = json.dumps(tool_artifact_manifest or turn.get("tool_artifact_manifest") or [])
+            clarification_text = (
+                clarification_summary_text
+                if clarification_summary_text is not None
+                else turn.get("clarification_summary_text", "")
+            )
+            history_text = (
+                execution_history_text
+                if execution_history_text is not None
+                else turn.get("execution_history_text", "")
+            )
+            artifact_summary_json = json.dumps(
+                artifact_summary if artifact_summary is not None else turn.get("artifact_summary") or []
+            )
+            generated_at = (
+                now_ts
+                if summary_generator
+                or user_request_summary
+                or assistant_response_summary
+                or context_summary_text
+                or artifact_summary
+                else turn.get("summary_generated_at")
+            )
+            existing_tainted = bool(turn.get("external_content_tainted"))
+            merged_tainted = existing_tainted or bool(external_content_tainted)
+            existing_sources = [str(item) for item in (turn.get("taint_sources") or []) if str(item or "").strip()]
+            new_sources = [str(item).strip() for item in (taint_sources or ()) if str(item or "").strip()]
+            merged_sources = sorted(set(existing_sources) | set(new_sources))[:64]
+            existing_origin = str(turn.get("origin_class") or "").strip()
+            incoming_origin = str(origin_class or "").strip() if origin_class is not None else ""
+            base_origin = incoming_origin or existing_origin
+            if base_origin in {"system", "agent", "unknown"}:
+                resolved_origin = base_origin
+            elif merged_tainted:
+                resolved_origin = "external_tainted"
+            else:
+                resolved_origin = base_origin if base_origin else ""
             conn.execute(
                 f"""
                 UPDATE conversation_task_links
-                SET task_status = {self._dialect.bind}, final_answer_text = {self._dialect.bind}, clarification_summary_text = {self._dialect.bind},
-                    execution_history_text = {self._dialect.bind}, turn_summary_text = {self._dialect.bind}, user_request_summary = {self._dialect.bind},
-                    assistant_response_summary = {self._dialect.bind}, context_summary_text = {self._dialect.bind}, artifact_summary_json = {self._dialect.bind},
-                    summary_generator = {self._dialect.bind}, summary_generated_at = {self._dialect.bind}, tool_artifact_manifest_json = {self._dialect.bind},
-                    origin_class = {self._dialect.bind}, external_content_tainted = {self._dialect.bind}, taint_sources_json = {self._dialect.bind},
-                    updated_at = {self._dialect.bind}
-                WHERE task_id = {self._dialect.bind}
+                SET task_status = {b}, final_answer_text = {b}, clarification_summary_text = {b},
+                    execution_history_text = {b}, turn_summary_text = {b}, user_request_summary = {b},
+                    assistant_response_summary = {b}, context_summary_text = {b}, artifact_summary_json = {b},
+                    summary_generator = {b}, summary_generated_at = {b}, tool_artifact_manifest_json = {b},
+                    origin_class = {b}, external_content_tainted = {b}, taint_sources_json = {b},
+                    updated_at = {b}
+                WHERE task_id = {b}
                 """,
                 (
                     task_status,
@@ -2040,8 +2074,8 @@ class _RelationalConversationRepository:
                 conn.execute(
                     f"""
                     UPDATE conversation_threads
-                    SET latest_task_id = {self._dialect.bind}, updated_at = {self._dialect.bind}, status = {self._dialect.bind}
-                    WHERE conversation_id = {self._dialect.bind}
+                    SET latest_task_id = {b}, updated_at = {b}, status = {b}
+                    WHERE conversation_id = {b}
                     """,
                     (task_id, now_ts, task_status, turn["conversation_id"]),
                 )
@@ -2557,7 +2591,10 @@ class _RelationalConversationRepository:
                 SELECT MIN(turn_index) AS earliest_tainted_turn
                 FROM conversation_task_links
                 WHERE conversation_id = {self._dialect.bind}
-                  AND (external_content_tainted = 1 OR origin_class = 'external_tainted')
+                  AND (
+                      external_content_tainted = 1
+                      OR COALESCE(origin_class, '') IN ('', 'external_tainted', 'unknown')
+                  )
                 """,
                 (conversation_id,),
             ).fetchone()
@@ -3095,12 +3132,15 @@ class _RelationalConversationRepository:
                     owner_agent_id=str(thread_row["owner_agent_id"] or ""),
                     source_task_id=task_id,
                     source_conversation_id=conversation_id,
-                    artifact_kind=artifact_type,
+                    artifact_kind="conversation_artifact",
                     sha256=raw_sha256,
                     media_type="text/plain",
                     size_bytes=len(raw_bytes),
                     retention_class=RETENTION_TASK,
-                    metadata={"conversation_artifact_id": artifact_id},
+                    metadata={
+                        "conversation_artifact_id": artifact_id,
+                        "artifact_type": artifact_type,
+                    },
                     initial_refs=((REF_KIND_TASK, task_id),) if task_id else (),
                     created_at_utc=now_ts,
                 )
@@ -3825,6 +3865,8 @@ class _RelationalConversationRepository:
                         ref_kind=REF_KIND_CONTEXT_EPOCH,
                         ref_id=context_epoch_id,
                         team_id=resolved_team_id,
+                        owner_canonical_user_id=resolved_owner,
+                        team_shared_only=(not resolved_owner),
                     )
                 )
                 if inactive_paths:
@@ -4896,6 +4938,7 @@ def ensure_conversation_epoch_columns(
 ) -> None:
     """Add snapshot, delta, and topic-checkpoint columns when conversation_context_epochs exists."""
 
+    begin_schema_setup(conn, "storage.conversation_context_epochs")
     if not table_exists(conn, dialect, "conversation_context_epochs"):
         return
     for col_name, col_type in (

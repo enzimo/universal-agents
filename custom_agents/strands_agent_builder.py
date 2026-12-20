@@ -133,9 +133,13 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
             **retry_strategy_config
         )
 
+    # Strands executes AfterToolCallEvent callbacks in reverse registration order
+    # (AfterToolCallEvent.should_reverse_callbacks is True). Registering
+    # TurnProvenanceHook AFTER tool_result_offloader ensures provenance inspects
+    # the raw tool result before the offloader replaces it with a manifest stub.
     agent_hooks = [
-        TurnProvenanceHook(agent),
         tool_result_offloader,
+        TurnProvenanceHook(agent),
         guardrails,
         ReconnectControlBarrierPlugin(agent),
         WorkerSteeringHoldPlugin(agent),

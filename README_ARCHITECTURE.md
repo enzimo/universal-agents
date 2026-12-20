@@ -11181,15 +11181,16 @@ direct database connections or widening trust boundaries:
 
 ### Hierarchical Knowledge Base Topics and Frozen Layer-2 Knowledge Catalog
 
-- **Hierarchical topic paths (`ua_kernel/knowledge/topic_path.py`, `storage/knowledge_repository.py`):**
+- **Hierarchical topic paths (`knowledge_base/text.py`, `storage/knowledge_repository.py`):**
   Every knowledge page and pending team contribution carries an optional
   normalized hierarchical `topic_path` (`""` for uncategorized pages, or up to
-  4 slash-separated lowercase segments such as `engineering/deployment/nats`).
+  4 slash-separated lowercase segments below the space prefix such as
+  `team/engineering/deployment/nats`).
   The additive `topic_path` column is backfilled on SQLite and PostgreSQL
   schema setup and carried in `team_transfer` knowledge exports (v3 with
   automatic v2->v3 upgrade). `knowledge_search` accepts an optional
-  `topic_prefix` filter so agents can search strictly within a topic subtree,
-  `knowledge_write` / `knowledge_propose_team_change` accept optional `topic`,
+  `topic_path` filter so agents can search strictly within a topic subtree,
+  `knowledge_write` / `knowledge_propose_team_change` accept optional `topic_path`,
   page topics are preserved across publish, revert, and merge, and Web Chat
   exposes topic badges and topic filtering.
 - **Frozen Layer-2 Hierarchical Knowledge Catalog and `<kb_delta>` (`custom_agents/context_engine/kb_catalog.py`, `layer2_snapshot.py`):**

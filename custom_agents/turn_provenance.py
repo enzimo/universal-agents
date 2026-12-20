@@ -25,6 +25,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -351,6 +354,48 @@ _CALL_TOOL_NAME = "call_tool"
 _RUN_TOOL_SCRIPT_NAME = "run_tool_script"
 _INSPECT_ARTIFACT_TOOL_NAME = "inspect_tool_result_artifact"
 _OFFLOADED_SCRIPT_MARKER = "run_tool_script:offloaded"
+_OFFLOADED_INSPECT_MARKER = "inspect_tool_result_artifact:offloaded"
+_TAINT_WRITE_MAX_ATTEMPTS = 3
+_TAINT_WRITE_RETRY_SLEEP_SECONDS = 0.01
+_MAX_FAILED_TAINT_LATCH_ENTRIES = 4096
+_FAILED_TAINT_LATCH_LOCK = threading.Lock()
+_FAILED_TAINT_LATCH: "OrderedDict[str, set[str]]" = OrderedDict()
+
+
+def _latch_unpersisted_taint(root_task_id: str, taint_sources: Sequence[str]) -> None:
+    clean_id = str(root_task_id or "").strip()
+    if not clean_id:
+        return
+    clean_sources = {str(src).strip() for src in taint_sources if str(src or "").strip()}
+    if not clean_sources:
+        clean_sources.add("provenance_write_failed")
+    with _FAILED_TAINT_LATCH_LOCK:
+        existing = _FAILED_TAINT_LATCH.get(clean_id)
+        if existing is None:
+            while len(_FAILED_TAINT_LATCH) >= _MAX_FAILED_TAINT_LATCH_ENTRIES:
+                _FAILED_TAINT_LATCH.popitem(last=False)
+            _FAILED_TAINT_LATCH[clean_id] = set(clean_sources)
+        else:
+            existing.update(clean_sources)
+            _FAILED_TAINT_LATCH.move_to_end(clean_id)
+
+
+def _peek_unpersisted_taint(root_task_ids: Sequence[str]) -> set[str]:
+    found: set[str] = set()
+    with _FAILED_TAINT_LATCH_LOCK:
+        for raw_id in root_task_ids:
+            clean_id = str(raw_id or "").strip()
+            if clean_id and clean_id in _FAILED_TAINT_LATCH:
+                found.update(_FAILED_TAINT_LATCH[clean_id])
+    return found
+
+
+def _clear_unpersisted_taint(root_task_id: str) -> None:
+    clean_id = str(root_task_id or "").strip()
+    if not clean_id:
+        return
+    with _FAILED_TAINT_LATCH_LOCK:
+        _FAILED_TAINT_LATCH.pop(clean_id, None)
 _SCHEDULE_PERMIT_PREFIX = "schedule:"
 _SYSTEM_REQUESTER_TYPES = frozenset(
     {"timer_req", "self_req", "system", "schedule", "scheduled", "timer", "heartbeat", "memory_review"}
@@ -527,6 +572,8 @@ def classify_tool_call(
             return True, ["inspect_tool_result_artifact:unknown"]
         origin_tool = _extract_artifact_origin_tool(tool_result)
         if not origin_tool or origin_tool == _INSPECT_ARTIFACT_TOOL_NAME:
+            if _is_offloaded_tool_result(tool_result):
+                return True, [_OFFLOADED_INSPECT_MARKER]
             return True, ["inspect_tool_result_artifact:unknown"]
         origin_ext, origin_sources = classify_tool_call(
             origin_tool,
@@ -608,7 +655,7 @@ def inspect_strands_messages_provenance(
         if (
             is_external
             and trust_durable_for_offloaded_scripts
-            and call_sources == [_OFFLOADED_SCRIPT_MARKER]
+            and call_sources in ([_OFFLOADED_SCRIPT_MARKER], [_OFFLOADED_INSPECT_MARKER])
         ):
             continue
         if is_external:
@@ -723,16 +770,18 @@ class TurnProvenanceHook(HookProvider):
             store = getattr(self.agent, "conversation_store", None)
         return store
 
-    def _record(self, *, tainted: bool, taint_sources: Sequence[str]) -> None:
-        store = self._resolve_store()
-        recorder = getattr(store, "record_task_provenance_taint", None) if store is not None else None
-        if not callable(recorder):
-            return
-        root_ids = resolve_provenance_root_task_ids(self.agent)
-        if not root_ids:
-            return
-        team_id = getattr(self.agent, "team_id", None)
-        for root_id in root_ids:
+    def _write_one(
+        self,
+        recorder: Any,
+        *,
+        root_id: str,
+        team_id: Optional[str],
+        tainted: bool,
+        taint_sources: Sequence[str],
+    ) -> bool:
+        attempts = _TAINT_WRITE_MAX_ATTEMPTS if tainted else 1
+        last_exc: Optional[Exception] = None
+        for attempt in range(attempts):
             try:
                 recorder(
                     root_id,
@@ -740,15 +789,47 @@ class TurnProvenanceHook(HookProvider):
                     tainted=tainted,
                     taint_sources=taint_sources,
                 )
+                return True
             except Exception as exc:
-                agent_logger = getattr(self.agent, "logger", None) or logger
-                agent_logger.warning(
-                    "Failed to record durable task provenance taint. "
-                    "event=task_provenance_taint_record_failed root_task_id=%s tainted=%s error=%s",
-                    root_id,
-                    tainted,
-                    exc,
-                )
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    time.sleep(_TAINT_WRITE_RETRY_SLEEP_SECONDS * (attempt + 1))
+        agent_logger = getattr(self.agent, "logger", None) or logger
+        agent_logger.warning(
+            "Failed to record durable task provenance taint. "
+            "event=task_provenance_taint_record_failed root_task_id=%s tainted=%s attempts=%s error=%s",
+            root_id,
+            tainted,
+            attempts,
+            last_exc,
+        )
+        return False
+
+    def _record(self, *, tainted: bool, taint_sources: Sequence[str]) -> None:
+        store = self._resolve_store()
+        recorder = getattr(store, "record_task_provenance_taint", None) if store is not None else None
+        root_ids = resolve_provenance_root_task_ids(self.agent)
+        if not root_ids:
+            return
+        team_id = getattr(self.agent, "team_id", None)
+        if not callable(recorder):
+            if tainted:
+                for root_id in root_ids:
+                    _latch_unpersisted_taint(root_id, taint_sources)
+            return
+        for root_id in root_ids:
+            ok = self._write_one(
+                recorder,
+                root_id=root_id,
+                team_id=team_id,
+                tainted=tainted,
+                taint_sources=taint_sources,
+            )
+            if ok:
+                if tainted:
+                    _clear_unpersisted_taint(root_id)
+            elif tainted:
+                _latch_unpersisted_taint(root_id, taint_sources)
 
     def _after_tool_call(self, event: AfterToolCallEvent) -> None:
         tool_use = getattr(event, "tool_use", None)
@@ -767,10 +848,35 @@ class TurnProvenanceHook(HookProvider):
         self._record(tainted=is_external, taint_sources=sources)
 
     def _after_invocation(self, event: AfterInvocationEvent) -> None:
-        # Monotonic OR: records clean completion for zero-tool turns without ever
-        # clearing an existing external_content_tainted=1 flag.
+        # Flush any unpersisted taint latched during transient DB write errors first.
+        # Only record clean completion for root tasks with no unpersisted taint remaining.
         del event
-        self._record(tainted=False, taint_sources=())
+        store = self._resolve_store()
+        recorder = getattr(store, "record_task_provenance_taint", None) if store is not None else None
+        root_ids = resolve_provenance_root_task_ids(self.agent)
+        if not root_ids or not callable(recorder):
+            return
+        team_id = getattr(self.agent, "team_id", None)
+        for root_id in root_ids:
+            latched = _peek_unpersisted_taint([root_id])
+            if latched:
+                flushed = self._write_one(
+                    recorder,
+                    root_id=root_id,
+                    team_id=team_id,
+                    tainted=True,
+                    taint_sources=sorted(latched),
+                )
+                if flushed:
+                    _clear_unpersisted_taint(root_id)
+                continue
+            self._write_one(
+                recorder,
+                root_id=root_id,
+                team_id=team_id,
+                tainted=False,
+                taint_sources=(),
+            )
 
 
 # -- Finalization provenance resolver -------------------------------------------------------
@@ -817,8 +923,13 @@ def resolve_turn_provenance(
     durable_read_failed = False
     durable_sources: set[str] = set()
 
+    lookup_ids = _collect_task_ids_for_provenance_lookup(task_manager, task_id) if task_id else []
+    latched_sources = _peek_unpersisted_taint(lookup_ids) if lookup_ids else set()
+    if latched_sources:
+        durable_tainted = True
+        durable_sources.update(latched_sources)
+
     if conversation_store is not None and task_id:
-        lookup_ids = _collect_task_ids_for_provenance_lookup(task_manager, task_id)
         batch_getter = getattr(conversation_store, "get_tasks_provenance_taint", None)
         single_getter = getattr(conversation_store, "get_task_provenance_taint", None)
         rows_by_id: Mapping[str, Mapping[str, Any]] = {}
@@ -858,17 +969,13 @@ def resolve_turn_provenance(
     tainted = durable_tainted or transcript_tainted
     merged_sources = sorted(durable_sources | set(transcript_sources))[:64]
 
-    if tainted:
-        return TurnProvenanceResult(
-            origin_class=ORIGIN_EXTERNAL_TAINTED,
-            external_content_tainted=True,
-            taint_sources=merged_sources,
-        )
-
     raw_requester = getattr(meta, "requester_type", None) or getattr(gw, "requester_type", None) or ""
     requester_type = str(getattr(raw_requester, "value", raw_requester) or "").strip().lower()
     delivery_mode = str(getattr(gw, "delivery_mode", None) or "").strip().lower()
 
+    # Classify non-person authorship BEFORE external_tainted so tainted system, scheduled,
+    # heartbeat, review, or agent-to-agent turns preserve their non-person origin_class
+    # (never promoted into PERSON_EVIDENCE_ORIGIN_CLASSES) while still recording taint.
     if (
         is_review_turn
         or requester_type in _SYSTEM_REQUESTER_TYPES
@@ -876,15 +983,22 @@ def resolve_turn_provenance(
     ):
         return TurnProvenanceResult(
             origin_class=ORIGIN_SYSTEM,
-            external_content_tainted=False,
-            taint_sources=[],
+            external_content_tainted=tainted,
+            taint_sources=merged_sources if tainted else [],
         )
 
     if requester_type in _AGENT_REQUESTER_TYPES:
         return TurnProvenanceResult(
             origin_class=ORIGIN_AGENT,
-            external_content_tainted=False,
-            taint_sources=[],
+            external_content_tainted=tainted,
+            taint_sources=merged_sources if tainted else [],
+        )
+
+    if tainted:
+        return TurnProvenanceResult(
+            origin_class=ORIGIN_EXTERNAL_TAINTED,
+            external_content_tainted=True,
+            taint_sources=merged_sources,
         )
 
     if durable_read_failed:
@@ -1044,10 +1158,10 @@ def is_turn_tainted_or_post_taint(
     *,
     earliest_tainted_turn: Optional[int] = None,
 ) -> bool:
-    """Return True if this turn itself is tainted or follows an earlier tainted turn."""
+    """Return True if this turn itself is tainted, unknown-origin (fail-closed), or follows an earlier tainted turn."""
     if bool(turn.get("external_content_tainted")):
         return True
-    if normalize_origin_class(turn.get("origin_class")) == ORIGIN_EXTERNAL_TAINTED:
+    if normalize_origin_class(turn.get("origin_class")) in {ORIGIN_EXTERNAL_TAINTED, ORIGIN_UNKNOWN}:
         return True
     if earliest_tainted_turn is not None:
         raw_index = turn.get("turn_index")

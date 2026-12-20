@@ -634,6 +634,7 @@ def test_artifact_repository_retention_grace_zero_days_live_objective_and_failed
             horizon=ObjectiveHorizon.FINITE,
             owner_agent_id="lead_1",
             team_id="team_ret",
+            owner_canonical_user_id="usr_alice",
             related_task_ids=["task_obj_kept"],
             success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
         )
@@ -1064,3 +1065,82 @@ def test_large_non_ascii_exclude_paths_and_uncapped_dry_run_and_conv_purge_item_
     assert conv_counts.items_removed == 1
     assert conv_counts.files_removed == 1
     assert not sess_file.exists()
+
+
+def test_conversation_offload_registers_conversation_artifact_kind_and_reports_under_conversation_artifacts(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """offload_large_text uses artifact_kind='conversation_artifact' and legacy 'tool_output' rows also report under CONVERSATION_ARTIFACTS."""
+    from storage.artifact_repository import RETENTION_TASK, create_artifact_repository
+
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.task_database_path)}})
+    art_repo = create_artifact_repository(settings)
+    store.ensure_thread(
+        conversation_id="conv_kind_check",
+        team_id="team_ret",
+        owner_canonical_user_id="usr_alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        requester_name="Alice",
+        requester_id="usr_alice",
+        root_task_id="t_kind_1",
+    )
+    offloaded = store.offload_large_text(
+        conversation_id="conv_kind_check",
+        task_id="t_kind_1",
+        artifact_type="tool_output",
+        raw_text="conversation offload payload" * 10,
+        summary_text="summary",
+    )
+    tracked = art_repo.get_artifact_by_path(
+        offloaded["storage_path"], team_id="team_ret", verified_person_id="usr_alice"
+    )
+    assert tracked is not None
+    assert tracked.artifact_kind == "conversation_artifact"
+    assert tracked.metadata.get("artifact_type") == "tool_output"
+
+    # Also seed a legacy tracked row with artifact_kind='tool_output' and backdate both past retention.
+    legacy_file = _file(layout.conversation_artifacts_dir / "conv_legacy" / "legacy.txt", "legacy payload", mtime=EXPIRED)
+    legacy_art = art_repo.register_artifact(
+        team_id="team_ret",
+        storage_path=str(legacy_file),
+        owner_canonical_user_id="usr_alice",
+        source_conversation_id="conv_legacy",
+        artifact_kind="tool_output",
+        size_bytes=len("legacy payload"),
+        retention_class=RETENTION_TASK,
+        created_at_utc=_iso(EXPIRED),
+    )
+    # Release task ref and backdate tracked row so both are eligible for sweep.
+    art_repo.release_all_references_for_target(ref_kind="task", ref_id="t_kind_1")
+    with sqlite3.connect(layout.task_database_path) as conn:
+        conn.execute(
+            "UPDATE artifacts SET created_at_utc = ? WHERE artifact_id = ?",
+            (_iso(EXPIRED), tracked.artifact_id),
+        )
+        conn.commit()
+    assert legacy_art.artifact_kind == "tool_output"
+
+    dry = remove_old_outputs(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        now=NOW,
+        dry_run=True,
+    )
+    assert _kind(dry, OutputKind.CONVERSATION_ARTIFACTS).items_removed == 2
+    assert _kind(dry, OutputKind.TOOL_RESULTS).items_removed == 0
+
+    real = remove_old_outputs(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        now=NOW,
+        dry_run=False,
+    )
+    assert _kind(real, OutputKind.CONVERSATION_ARTIFACTS).soft_deleted_items == 2
+    assert _kind(real, OutputKind.TOOL_RESULTS).soft_deleted_items == 0

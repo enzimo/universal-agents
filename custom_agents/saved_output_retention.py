@@ -383,7 +383,10 @@ def _counts_for_artifact_kind(
     tool_counts: OutputsRemoved,
     conv_counts: OutputsRemoved,
 ) -> OutputsRemoved:
-    if str(artifact_kind or "").strip().lower() == "conversation_artifact":
+    # ConversationArtifactOffloader previously stored artifact_type="tool_output"
+    # before registering as "conversation_artifact"; route both to conv_counts
+    # while ToolResultOffloader uses "tool_result".
+    if str(artifact_kind or "").strip().lower() in {"conversation_artifact", "tool_output"}:
         return conv_counts
     return tool_counts
 

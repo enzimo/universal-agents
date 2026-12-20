@@ -17,6 +17,7 @@ from .artifact_repository import (
     plan_protected_task_ids_from_dict,
     rebind_artifact_references_target_in_tx,
     release_artifact_references_for_targets_in_tx,
+    resolve_plan_owner_in_tx,
     sync_artifact_references_for_target_in_tx,
 )
 from .config import StorageSettings
@@ -209,6 +210,12 @@ class _RelationalPlanRepository:
                 plan_payload = plan.model_dump(mode="json")
                 paths = extract_artifact_paths_from_payload(plan_payload)
                 task_ids = plan_protected_task_ids_from_dict(plan_payload)
+                plan_owner = resolve_plan_owner_in_tx(
+                    conn,
+                    self._dialect,
+                    objective_id=plan.objective_id,
+                    root_conversation_id=plan.root_conversation_id,
+                )
                 sync_artifact_references_for_target_in_tx(
                     conn,
                     self._dialect,
@@ -217,6 +224,8 @@ class _RelationalPlanRepository:
                     ref_kind=REF_KIND_PLAN,
                     ref_id=record_id,
                     team_id=str(plan.team_id or ""),
+                    owner_canonical_user_id=plan_owner,
+                    team_shared_only=(not plan_owner),
                 )
             conn.commit()
 

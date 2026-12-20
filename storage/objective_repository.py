@@ -1284,6 +1284,7 @@ def _sync_objective_artifact_refs_in_tx(
         return
     paths = extract_artifact_paths_from_payload(objective.model_dump(mode="json"))
     task_ids = _objective_source_task_ids(objective)
+    owner = str(objective.owner_canonical_user_id or "").strip()
     sync_artifact_references_for_target_in_tx(
         conn,
         dialect,
@@ -1292,6 +1293,8 @@ def _sync_objective_artifact_refs_in_tx(
         ref_kind=REF_KIND_OBJECTIVE,
         ref_id=record_id,
         team_id=str(objective.team_id or ""),
+        owner_canonical_user_id=owner,
+        team_shared_only=(not owner),
     )
 
 

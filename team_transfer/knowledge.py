@@ -140,6 +140,7 @@ def _removed_people(source: ExportSource) -> set[str]:
 def _row_problem(table: KnowledgeTable, row: dict[str, Any]) -> str:
     """Why this version refuses the row, or an empty string."""
 
+    from knowledge_base.text import normalize_topic_path
     from ua_kernel.knowledge.vocabulary import KnowledgeSpace
     from storage.knowledge_repository import KNOWLEDGE_TABLE_COLUMNS, knowledge_row_converters
 
@@ -152,7 +153,22 @@ def _row_problem(table: KnowledgeTable, row: dict[str, Any]) -> str:
         if table in _SPACE_COLUMNS:
             KnowledgeSpace(str(row[_SPACE_COLUMNS[table]]))
         else:
-            knowledge_row_converters()[table_name](row)
+            converted = knowledge_row_converters()[table_name](row)
+            if "topic_path" in row:
+                raw_topic = row["topic_path"]
+                if not isinstance(raw_topic, str):
+                    raise ValueError("topic_path must be a string.")
+                if raw_topic:
+                    space = (
+                        converted.space
+                        if hasattr(converted, "space")
+                        else KnowledgeSpace(raw_topic.split("/", 1)[0])
+                    )
+                    canonical = normalize_topic_path(space, raw_topic)
+                    if canonical != raw_topic:
+                        raise ValueError(
+                            f"topic_path {raw_topic!r} is not canonical (expected {canonical!r})."
+                        )
     except (ValueError, TypeError, KeyError) as exc:
         return f"this version refuses it: {exc}"
     return ""

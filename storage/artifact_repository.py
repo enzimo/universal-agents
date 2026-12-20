@@ -38,6 +38,7 @@ from .postgres_connection import (
     ARTIFACT_REPOSITORY_WRITE_LOCK_KEY,
     ensure_storage_parent_dir,
 )
+from .read_only import repositories_are_read_only
 from .repository_base import (
     PostgresRepositoryMixin,
     SqliteRepositoryMixin,
@@ -117,7 +118,7 @@ _REQUIRED_ARTIFACT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("artifact_kind", "TEXT NOT NULL DEFAULT 'tool_result'"),
     ("sha256", "TEXT NOT NULL DEFAULT ''"),
     ("media_type", "TEXT NOT NULL DEFAULT 'application/octet-stream'"),
-    ("size_bytes", "INTEGER NOT NULL DEFAULT 0"),
+    ("size_bytes", "BIGINT NOT NULL DEFAULT 0"),
     ("retention_class", "TEXT NOT NULL DEFAULT 'task'"),
     ("state", "TEXT NOT NULL DEFAULT 'active'"),
     ("pre_hold_state", "TEXT"),
@@ -479,12 +480,71 @@ def acquire_artifact_write_lock_in_tx(conn: Any, dialect: SqlDialect) -> None:
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (ARTIFACT_REPOSITORY_WRITE_LOCK_KEY,))
 
 
+def _owner_scope_sql_clause(
+    dialect: SqlDialect,
+    *,
+    team_id: str = "",
+    owner_canonical_user_id: Optional[str] = None,
+    team_shared_only: bool = False,
+) -> Optional[tuple[str, tuple[Any, ...]]]:
+    """Build a strict tenant and owner SQL predicate, or return ``None`` to fail closed.
+
+    Scoping rules:
+    - ``team_shared_only=True``: requires non-empty ``team_id`` and matches only
+      ``owner_canonical_user_id = ''`` in that team (used for team ``coremem``
+      and team-shared Objectives/Plans/epochs).
+    - Non-empty ``team_id`` and non-empty ``owner_canonical_user_id``: matches
+      ``team_id = ? AND owner_canonical_user_id IN ('', ?)`` (caller's own or
+      same-team shared artifacts, never another person's or another team's).
+    - Non-empty ``team_id`` with empty owner: matches only
+      ``team_id = ? AND owner_canonical_user_id = ''``.
+    - Empty ``team_id`` with non-empty ``owner_canonical_user_id`` (for personal
+      ``usermem`` facts that are not scoped to one team): matches ONLY
+      ``owner_canonical_user_id = ?`` (never team-shared or other people's artifacts).
+    - Both empty: returns ``None`` so callers fail closed without global matching.
+    """
+    b = dialect.bind
+    clean_team = str(team_id or "").strip()
+    clean_owner = str(owner_canonical_user_id or "").strip()
+    if team_shared_only:
+        if not clean_team:
+            return None
+        return f"team_id = {b} AND owner_canonical_user_id = ''", (clean_team,)
+    if clean_team and clean_owner:
+        return (
+            f"team_id = {b} AND owner_canonical_user_id IN ('', {b})",
+            (clean_team, clean_owner),
+        )
+    if clean_team:
+        return f"team_id = {b} AND owner_canonical_user_id = ''", (clean_team,)
+    if clean_owner:
+        return f"owner_canonical_user_id = {b}", (clean_owner,)
+    return None
+
+
 def _lookup_artifact_by_candidates_in_tx(
     conn: Any,
     dialect: SqlDialect,
     norm_path: str,
+    *,
+    team_id: str = "",
+    owner_canonical_user_id: Optional[str] = None,
+    team_shared_only: bool = False,
 ) -> tuple[Optional[Any], Optional[str]]:
-    """Find the most recent artifact matching ``norm_path`` or its manifest candidate, returning ``(active_row, inactive_state)``."""
+    """Find the most recent scoped artifact matching ``norm_path`` or its manifest candidate.
+
+    Returns ``(active_row, inactive_state)``. Fails closed (``(None, None)``)
+    when caller tenant/owner scope is missing or does not own the artifact.
+    """
+    scope = _owner_scope_sql_clause(
+        dialect,
+        team_id=team_id,
+        owner_canonical_user_id=owner_canonical_user_id,
+        team_shared_only=team_shared_only,
+    )
+    if scope is None:
+        return None, None
+    scope_sql, scope_params = scope
     b = dialect.bind
     candidates = resolve_candidate_storage_paths(norm_path)
     placeholders = ", ".join(b for _ in candidates)
@@ -492,11 +552,11 @@ def _lookup_artifact_by_candidates_in_tx(
         f"""
         SELECT artifact_id, team_id, storage_path
         FROM {_ARTIFACTS_TABLE}
-        WHERE storage_path IN ({placeholders}) AND state = {b}
+        WHERE storage_path IN ({placeholders}) AND {scope_sql} AND state = {b}
         ORDER BY created_at_utc DESC
         LIMIT 1
         """,
-        (*candidates, STATE_ACTIVE),
+        (*candidates, *scope_params, STATE_ACTIVE),
     ).fetchone()
     if active is not None:
         return active, None
@@ -504,11 +564,11 @@ def _lookup_artifact_by_candidates_in_tx(
         f"""
         SELECT state
         FROM {_ARTIFACTS_TABLE}
-        WHERE storage_path IN ({placeholders}) AND state != {b}
+        WHERE storage_path IN ({placeholders}) AND {scope_sql} AND state != {b}
         ORDER BY updated_at_utc DESC
         LIMIT 1
         """,
-        (*candidates, STATE_ACTIVE),
+        (*candidates, *scope_params, STATE_ACTIVE),
     ).fetchone()
     if inactive is not None:
         return None, str(inactive[0])
@@ -523,15 +583,17 @@ def classify_and_bind_artifact_references_by_paths_in_tx(
     ref_kind: str,
     ref_id: str,
     team_id: str = "",
+    owner_canonical_user_id: Optional[str] = None,
+    team_shared_only: bool = False,
 ) -> tuple[list[str], list[str], list[str]]:
-    """Bind active artifacts matching ``storage_paths`` and classify missing ones.
+    """Bind active artifacts matching ``storage_paths`` within caller scope and classify missing ones.
 
     Returns ``(bound_paths, inactive_paths, untracked_paths)`` where:
-    - ``bound_paths`` matched an ``active`` artifact and now hold a live reference;
-    - ``inactive_paths`` matched a tracked artifact in ``soft_deleted``, ``held``,
-      or ``purged`` state (safe to drop from new citations);
-    - ``untracked_paths`` have no row in ``artifacts`` (for example pre-upgrade
-      legacy files).
+    - ``bound_paths`` matched an in-scope ``active`` artifact and now hold a live reference;
+    - ``inactive_paths`` matched an in-scope tracked artifact in ``soft_deleted``,
+      ``held``, or ``purged`` state (safe to drop from new citations);
+    - ``untracked_paths`` have no in-scope row in ``artifacts`` (for example
+      pre-upgrade legacy files or paths belonging to another person or team).
     """
     normalized_kind = normalize_ref_kind(ref_kind)
     clean_ref_id = str(ref_id or "").strip()
@@ -553,7 +615,14 @@ def classify_and_bind_artifact_references_by_paths_in_tx(
         if norm_path in seen:
             continue
         seen.add(norm_path)
-        active_row, inactive_state = _lookup_artifact_by_candidates_in_tx(conn, dialect, norm_path)
+        active_row, inactive_state = _lookup_artifact_by_candidates_in_tx(
+            conn,
+            dialect,
+            norm_path,
+            team_id=team_id,
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_shared_only=team_shared_only,
+        )
         if active_row is None:
             if inactive_state is not None:
                 inactive.append(norm_path)
@@ -581,12 +650,13 @@ def bind_artifact_references_by_paths_in_tx(
     ref_kind: str,
     ref_id: str,
     team_id: str = "",
+    owner_canonical_user_id: Optional[str] = None,
+    team_shared_only: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Bind references to active artifacts matching ``storage_paths`` inside the caller's tx.
+    """Bind references to in-scope active artifacts matching ``storage_paths`` inside the caller's tx.
 
     Returns ``(bound_paths, missing_or_inactive_paths)``. Only ``active`` artifacts
-    receive references so callers never create dangling citations to purged or
-    soft-deleted files.
+    visible to the caller's tenant and owner scope receive references.
     """
     bound, inactive, untracked = classify_and_bind_artifact_references_by_paths_in_tx(
         conn,
@@ -595,6 +665,8 @@ def bind_artifact_references_by_paths_in_tx(
         ref_kind=ref_kind,
         ref_id=ref_id,
         team_id=team_id,
+        owner_canonical_user_id=owner_canonical_user_id,
+        team_shared_only=team_shared_only,
     )
     return bound, [*inactive, *untracked]
 
@@ -712,18 +784,62 @@ def plan_protected_task_ids_from_dict(data: Mapping[str, Any]) -> list[str]:
     return ids
 
 
+def resolve_plan_owner_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    objective_id: Optional[str] = None,
+    root_conversation_id: Optional[str] = None,
+) -> str:
+    """Resolve a Plan's canonical owner person from its linked Objective or root conversation."""
+    b = dialect.bind
+    clean_obj = str(objective_id or "").strip()
+    if clean_obj and table_exists(conn, dialect, "objectives"):
+        row = conn.execute(
+            f"""
+            SELECT owner_canonical_user_id
+            FROM objectives
+            WHERE objective_id = {b}
+              AND COALESCE(owner_canonical_user_id, '') != ''
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (clean_obj,),
+        ).fetchone()
+        if row is not None:
+            owner = str(_row_val(row, "owner_canonical_user_id", 0) or "").strip()
+            if owner:
+                return owner
+    clean_conv = str(root_conversation_id or "").strip()
+    if clean_conv and table_exists(conn, dialect, "conversation_threads"):
+        row = conn.execute(
+            f"""
+            SELECT owner_canonical_user_id
+            FROM conversation_threads
+            WHERE conversation_id = {b}
+            LIMIT 1
+            """,
+            (clean_conv,),
+        ).fetchone()
+        if row is not None:
+            owner = str(_row_val(row, "owner_canonical_user_id", 0) or "").strip()
+            if owner:
+                return owner
+    return ""
+
+
 def _discover_live_task_owners_in_tx(
     conn: Any,
     dialect: SqlDialect,
     *,
     task_id: str,
     team_ids: Sequence[str],
-) -> list[tuple[str, str, str]]:
-    """Find live durable Objective and Plan record IDs that protect ``task_id``."""
+) -> list[tuple[str, str, str, str]]:
+    """Find live durable Objective and Plan record IDs that protect ``task_id``, with ``(kind, ref_id, team_id, owner)``."""
     b = dialect.bind
     like_pattern = f'%"{_escape_like_literal(task_id)}"%'
     clean_teams = sorted({str(t or "").strip() for t in team_ids if str(t or "").strip()})
-    targets: list[tuple[str, str, str]] = []
+    targets: list[tuple[str, str, str, str]] = []
 
     if table_exists(conn, dialect, "objectives"):
         term_marks = ", ".join(b for _ in _TERMINAL_OBJECTIVE_STATUS_VALUES)
@@ -736,7 +852,7 @@ def _discover_live_task_owners_in_tx(
         params.extend([task_id, task_id, like_pattern])
         rows = conn.execute(
             f"""
-            SELECT objective_record_id, team_id, objective_data
+            SELECT objective_record_id, team_id, owner_canonical_user_id, objective_data
             FROM objectives
             WHERE status NOT IN ({term_marks})
               {team_clause}AND (
@@ -750,7 +866,8 @@ def _discover_live_task_owners_in_tx(
         for row in rows:
             rec_id = str(_row_val(row, "objective_record_id", 0) or "").strip()
             row_team = str(_row_val(row, "team_id", 1) or "").strip()
-            raw_json = _row_val(row, "objective_data", 2)
+            row_owner = str(_row_val(row, "owner_canonical_user_id", 2) or "").strip()
+            raw_json = _row_val(row, "objective_data", 3)
             if not rec_id or not raw_json:
                 continue
             try:
@@ -765,6 +882,7 @@ def _discover_live_task_owners_in_tx(
                 continue
             if not isinstance(data, Mapping):
                 continue
+            resolved_owner = row_owner or str(data.get("owner_canonical_user_id") or "").strip()
             protected = objective_protected_task_ids(
                 horizon=data.get("horizon"),
                 created_by_task_id=data.get("created_by_task_id"),
@@ -773,7 +891,7 @@ def _discover_live_task_owners_in_tx(
                 recovery_task_ids=data.get("recovery_task_ids") or (),
             )
             if task_id in protected:
-                targets.append((REF_KIND_OBJECTIVE, rec_id, row_team))
+                targets.append((REF_KIND_OBJECTIVE, rec_id, row_team, resolved_owner))
 
     if table_exists(conn, dialect, "plans"):
         term_marks = ", ".join(b for _ in _TERMINAL_PLAN_STATUS_VALUES)
@@ -786,7 +904,7 @@ def _discover_live_task_owners_in_tx(
         params.extend([task_id, like_pattern])
         rows = conn.execute(
             f"""
-            SELECT plan_record_id, team_id, plan_data
+            SELECT plan_record_id, team_id, objective_id, root_conversation_id, plan_data
             FROM plans
             WHERE status NOT IN ({term_marks})
               {team_clause}AND (
@@ -799,7 +917,9 @@ def _discover_live_task_owners_in_tx(
         for row in rows:
             rec_id = str(_row_val(row, "plan_record_id", 0) or "").strip()
             row_team = str(_row_val(row, "team_id", 1) or "").strip()
-            raw_json = _row_val(row, "plan_data", 2)
+            row_obj_id = str(_row_val(row, "objective_id", 2) or "").strip()
+            row_conv_id = str(_row_val(row, "root_conversation_id", 3) or "").strip()
+            raw_json = _row_val(row, "plan_data", 4)
             if not rec_id or not raw_json:
                 continue
             try:
@@ -815,7 +935,13 @@ def _discover_live_task_owners_in_tx(
             if not isinstance(data, Mapping):
                 continue
             if task_id in plan_protected_task_ids_from_dict(data):
-                targets.append((REF_KIND_PLAN, rec_id, row_team))
+                plan_owner = resolve_plan_owner_in_tx(
+                    conn,
+                    dialect,
+                    objective_id=row_obj_id or data.get("objective_id"),
+                    root_conversation_id=row_conv_id or data.get("root_conversation_id"),
+                )
+                targets.append((REF_KIND_PLAN, rec_id, row_team, plan_owner))
 
     return targets
 
@@ -840,7 +966,7 @@ def _handoff_task_artifacts_to_live_owners_in_tx(
     if clean_team:
         art_rows = conn.execute(
             f"""
-            SELECT artifact_id, team_id
+            SELECT artifact_id, team_id, owner_canonical_user_id
             FROM {_ARTIFACTS_TABLE}
             WHERE state = {b}
               AND team_id = {b}
@@ -851,7 +977,7 @@ def _handoff_task_artifacts_to_live_owners_in_tx(
     else:
         art_rows = conn.execute(
             f"""
-            SELECT artifact_id, team_id
+            SELECT artifact_id, team_id, owner_canonical_user_id
             FROM {_ARTIFACTS_TABLE}
             WHERE state = {b}
               AND source_task_id = {b}
@@ -862,15 +988,19 @@ def _handoff_task_artifacts_to_live_owners_in_tx(
         return 0
 
     artifacts = [
-        (str(_row_val(r, "artifact_id", 0)), str(_row_val(r, "team_id", 1) or "").strip())
+        (
+            str(_row_val(r, "artifact_id", 0)),
+            str(_row_val(r, "team_id", 1) or "").strip(),
+            str(_row_val(r, "owner_canonical_user_id", 2) or "").strip(),
+        )
         for r in art_rows
         if _row_val(r, "artifact_id", 0)
     ]
-    art_teams = [t for _, t in artifacts if t]
+    art_teams = [t for _, t, _ in artifacts if t]
 
-    resolved_targets: list[tuple[str, str, str]] = []
+    resolved_targets: list[tuple[str, str, str, str]] = []
     seen_targets: set[tuple[str, str]] = set()
-    for disc_kind, disc_ref_id, disc_team in _discover_live_task_owners_in_tx(
+    for disc_kind, disc_ref_id, disc_team, disc_owner in _discover_live_task_owners_in_tx(
         conn,
         dialect,
         task_id=clean_task,
@@ -878,16 +1008,18 @@ def _handoff_task_artifacts_to_live_owners_in_tx(
     ):
         if (disc_kind, disc_ref_id) not in seen_targets:
             seen_targets.add((disc_kind, disc_ref_id))
-            resolved_targets.append((disc_kind, disc_ref_id, disc_team))
+            resolved_targets.append((disc_kind, disc_ref_id, disc_team, disc_owner))
 
     if not resolved_targets:
         return 0
 
     now = utc_now_iso()
     inserted = 0
-    for aid, art_team in artifacts:
-        for target_kind, target_ref_id, target_team in resolved_targets:
-            if target_team and art_team and target_team != art_team:
+    for aid, art_team, art_owner in artifacts:
+        for target_kind, target_ref_id, target_team, target_owner in resolved_targets:
+            if not target_team or (art_team and target_team != art_team):
+                continue
+            if art_owner and target_owner != art_owner:
                 continue
             _insert_ref_ignore_in_tx(
                 conn,
@@ -911,13 +1043,14 @@ def sync_artifact_references_for_target_in_tx(
     ref_kind: str,
     ref_id: str,
     team_id: str = "",
+    owner_canonical_user_id: Optional[str] = None,
+    team_shared_only: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Synchronize the exact set of active artifact references held by ``(ref_kind, ref_id)``.
+    """Synchronize the exact set of active in-scope artifact references held by ``(ref_kind, ref_id)``.
 
-    Binds active artifacts matching either explicit ``storage_paths`` OR
-    ``source_task_id IN source_task_ids`` (scoped by ``team_id`` when provided).
-    Fast-paths with zero write lock when nothing matches and the target
-    currently holds no artifact references.
+    Acquires ``ARTIFACT_REPOSITORY_WRITE_LOCK_KEY`` before reading existing
+    references or artifacts so PostgreSQL ``READ COMMITTED`` transactions never
+    observe stale reference sets across concurrent updates.
     """
     normalized_kind = normalize_ref_kind(ref_kind)
     clean_ref_id = str(ref_id or "").strip()
@@ -928,52 +1061,16 @@ def sync_artifact_references_for_target_in_tx(
     b = dialect.bind
     clean_paths = [str(p).strip() for p in storage_paths if str(p or "").strip()]
     clean_tasks = sorted({str(t).strip() for t in source_task_ids if str(t or "").strip()})
+
+    # Lock BEFORE reading artifact_references or artifacts to eliminate READ COMMITTED TOCTOU.
+    acquire_artifact_write_lock_in_tx(conn, dialect)
     if not clean_paths and not clean_tasks:
-        existing_any = conn.execute(
-            f"SELECT 1 FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id = {b} LIMIT 1",
-            (normalized_kind, clean_ref_id),
-        ).fetchone()
-        if existing_any is None:
-            return [], []
-        acquire_artifact_write_lock_in_tx(conn, dialect)
         conn.execute(
             f"DELETE FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id = {b}",
             (normalized_kind, clean_ref_id),
         )
         return [], []
 
-    # Fast check: when only source_task_ids are supplied (no explicit paths), avoid
-    # taking the artifact write lock if neither matching active artifacts nor existing refs exist.
-    if not clean_paths and clean_tasks:
-        clean_team = str(team_id or "").strip()
-        existing_any = conn.execute(
-            f"SELECT 1 FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id = {b} LIMIT 1",
-            (normalized_kind, clean_ref_id),
-        ).fetchone()
-        if existing_any is None:
-            has_task_art = False
-            for start in range(0, len(clean_tasks), 200):
-                chunk = clean_tasks[start : start + 200]
-                marks = ", ".join(b for _ in chunk)
-                if clean_team:
-                    probe = conn.execute(
-                        f"SELECT 1 FROM {_ARTIFACTS_TABLE} "
-                        f"WHERE state = {b} AND team_id = {b} AND source_task_id IN ({marks}) LIMIT 1",
-                        (STATE_ACTIVE, clean_team, *chunk),
-                    ).fetchone()
-                else:
-                    probe = conn.execute(
-                        f"SELECT 1 FROM {_ARTIFACTS_TABLE} "
-                        f"WHERE state = {b} AND source_task_id IN ({marks}) LIMIT 1",
-                        (STATE_ACTIVE, *chunk),
-                    ).fetchone()
-                if probe is not None:
-                    has_task_art = True
-                    break
-            if not has_task_art:
-                return [], []
-
-    acquire_artifact_write_lock_in_tx(conn, dialect)
     now = utc_now_iso()
     desired_aids: dict[str, str] = {}
     bound: list[str] = []
@@ -984,7 +1081,14 @@ def sync_artifact_references_for_target_in_tx(
         if norm_path in seen:
             continue
         seen.add(norm_path)
-        active_row, _inactive_state = _lookup_artifact_by_candidates_in_tx(conn, dialect, norm_path)
+        active_row, _inactive_state = _lookup_artifact_by_candidates_in_tx(
+            conn,
+            dialect,
+            norm_path,
+            team_id=team_id,
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_shared_only=team_shared_only,
+        )
         if active_row is None:
             missing.append(norm_path)
             continue
@@ -993,35 +1097,32 @@ def sync_artifact_references_for_target_in_tx(
         bound.append(norm_path)
 
     if clean_tasks:
-        clean_team = str(team_id or "").strip()
-        for start in range(0, len(clean_tasks), 200):
-            chunk = clean_tasks[start : start + 200]
-            marks = ", ".join(b for _ in chunk)
-            if clean_team:
+        scope = _owner_scope_sql_clause(
+            dialect,
+            team_id=team_id,
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_shared_only=team_shared_only,
+        )
+        if scope is not None:
+            scope_sql, scope_params = scope
+            for start in range(0, len(clean_tasks), 200):
+                chunk = clean_tasks[start : start + 200]
+                marks = ", ".join(b for _ in chunk)
                 task_rows = conn.execute(
                     f"""
                     SELECT artifact_id, team_id, storage_path
                     FROM {_ARTIFACTS_TABLE}
-                    WHERE state = {b} AND team_id = {b} AND source_task_id IN ({marks})
+                    WHERE state = {b} AND {scope_sql} AND source_task_id IN ({marks})
                     """,
-                    (STATE_ACTIVE, clean_team, *chunk),
+                    (STATE_ACTIVE, *scope_params, *chunk),
                 ).fetchall()
-            else:
-                task_rows = conn.execute(
-                    f"""
-                    SELECT artifact_id, team_id, storage_path
-                    FROM {_ARTIFACTS_TABLE}
-                    WHERE state = {b} AND source_task_id IN ({marks})
-                    """,
-                    (STATE_ACTIVE, *chunk),
-                ).fetchall()
-            for row in task_rows:
-                aid = str(_row_val(row, "artifact_id", 0))
-                desired_aids[aid] = str(team_id or _row_val(row, "team_id", 1) or "")
-                spath = str(_row_val(row, "storage_path", 2) or "")
-                if spath and spath not in seen:
-                    seen.add(spath)
-                    bound.append(spath)
+                for row in task_rows:
+                    aid = str(_row_val(row, "artifact_id", 0))
+                    desired_aids[aid] = str(team_id or _row_val(row, "team_id", 1) or "")
+                    spath = str(_row_val(row, "storage_path", 2) or "")
+                    if spath and spath not in seen:
+                        seen.add(spath)
+                        bound.append(spath)
 
     existing_rows = conn.execute(
         f"SELECT artifact_id FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id = {b}",
@@ -1072,6 +1173,8 @@ def rebind_artifact_references_target_in_tx(
     ):
         return 0
     b = dialect.bind
+    # Lock BEFORE reading artifact_references to prevent READ COMMITTED TOCTOU.
+    acquire_artifact_write_lock_in_tx(conn, dialect)
     existing_rows = conn.execute(
         f"""
         SELECT artifact_id, team_id, created_at_utc
@@ -1082,7 +1185,6 @@ def rebind_artifact_references_target_in_tx(
     ).fetchall()
     if not existing_rows:
         return 0
-    acquire_artifact_write_lock_in_tx(conn, dialect)
     for row in existing_rows:
         _insert_ref_ignore_in_tx(
             conn,
@@ -1100,44 +1202,29 @@ def rebind_artifact_references_target_in_tx(
     return max(0, int(getattr(cur, "rowcount", 0) or 0))
 
 
-def register_artifact_in_tx(
+def _register_or_reactivate_artifact_in_tx(
     conn: Any,
     dialect: SqlDialect,
     *,
-    team_id: str,
-    storage_path: str,
-    owner_canonical_user_id: str = "",
-    owner_agent_id: str = "",
-    source_task_id: str = "",
-    source_conversation_id: str = "",
-    source_tool_name: str = "",
-    source_tool_use_id: str = "",
-    artifact_kind: str = "conversation_artifact",
-    sha256: str = "",
-    media_type: str = "text/plain",
-    size_bytes: int = 0,
-    retention_class: str = RETENTION_SESSION,
-    metadata: Optional[Mapping[str, Any]] = None,
-    initial_refs: Sequence[tuple[str, str]] = (),
-    created_at_utc: Optional[str] = None,
-) -> Optional[str]:
-    """Register an artifact and initial references inside an existing write transaction.
-
-    Returns the registered ``artifact_id``, or ``None`` if the ``artifacts``
-    table has not been initialized in this database yet.
-    """
-    clean_team = str(team_id or "").strip()
-    if not clean_team or not table_exists(conn, dialect, _ARTIFACTS_TABLE):
-        return None
-    norm_path = normalize_storage_path(storage_path)
-    norm_class = normalize_retention_class(retention_class)
-    clean_owner = str(owner_canonical_user_id or "").strip()
-    clean_agent = str(owner_agent_id or "").strip()
-    now = created_at_utc or utc_now_iso()
-    meta_json = json.dumps(dict(metadata or {}), sort_keys=True, default=str)
+    clean_team: str,
+    norm_path: str,
+    clean_owner: str,
+    clean_agent: str,
+    source_task_id: str,
+    source_conversation_id: str,
+    source_tool_name: str,
+    source_tool_use_id: str,
+    artifact_kind: str,
+    sha256: str,
+    media_type: str,
+    size_bytes: int,
+    norm_class: str,
+    meta_json: str,
+    validated_refs: Sequence[tuple[str, str]],
+    now: str,
+) -> str:
+    """Shared in-tx registration, reactivation, and idempotent update helper."""
     b = dialect.bind
-    acquire_artifact_write_lock_in_tx(conn, dialect)
-
     existing = conn.execute(
         f"""
         SELECT artifact_id, team_id, owner_canonical_user_id, state
@@ -1149,18 +1236,112 @@ def register_artifact_in_tx(
         (norm_path, STATE_PURGED),
     ).fetchone()
     if existing is not None:
-        if (
-            str(existing[3]) == STATE_HELD
-            or str(existing[1] or "") != clean_team
-            or str(existing[2] or "") != clean_owner
-        ):
-            raise ArtifactConflictError(f"Storage path {norm_path!r} collides with another artifact.")
-        artifact_id = str(existing[0])
+        existing_id = str(_row_val(existing, "artifact_id", 0))
+        existing_team = str(_row_val(existing, "team_id", 1) or "")
+        existing_owner = str(_row_val(existing, "owner_canonical_user_id", 2) or "")
+        existing_state = str(_row_val(existing, "state", 3) or "")
+        if existing_state == STATE_HELD:
+            raise ArtifactConflictError(
+                f"Storage path {norm_path!r} belongs to held artifact {existing_id} and cannot be overwritten."
+            )
+        if existing_team != clean_team or existing_owner != clean_owner:
+            raise ArtifactConflictError(
+                f"Storage path {norm_path!r} belongs to another owner or team and cannot be taken over."
+            )
+        # Mark any prior unremoved purged tombstones at this path as superseded
+        # so a later sweep never unlinks the reactivated/active file on disk.
+        conn.execute(
+            f"""
+            UPDATE {_ARTIFACTS_TABLE}
+            SET file_removed_at_utc = {b},
+                updated_at_utc = {b}
+            WHERE storage_path = {b} AND state = {b} AND file_removed_at_utc IS NULL
+            """,
+            (now, now, norm_path, STATE_PURGED),
+        )
+        if existing_state == STATE_SOFT_DELETED:
+            conn.execute(
+                f"""
+                UPDATE {_ARTIFACTS_TABLE}
+                SET team_id = {b},
+                    owner_canonical_user_id = {b},
+                    owner_agent_id = {b},
+                    source_task_id = {b},
+                    source_conversation_id = {b},
+                    source_tool_name = {b},
+                    source_tool_use_id = {b},
+                    artifact_kind = {b},
+                    sha256 = {b},
+                    media_type = {b},
+                    size_bytes = {b},
+                    retention_class = {b},
+                    state = {b},
+                    soft_deleted_at_utc = NULL,
+                    updated_at_utc = {b},
+                    metadata_json = {b}
+                WHERE artifact_id = {b}
+                """,
+                (
+                    clean_team,
+                    clean_owner,
+                    clean_agent,
+                    str(source_task_id or ""),
+                    str(source_conversation_id or ""),
+                    str(source_tool_name or ""),
+                    str(source_tool_use_id or ""),
+                    str(artifact_kind or "tool_result"),
+                    str(sha256 or ""),
+                    str(media_type or "application/octet-stream"),
+                    max(0, int(size_bytes or 0)),
+                    norm_class,
+                    STATE_ACTIVE,
+                    now,
+                    meta_json,
+                    existing_id,
+                ),
+            )
+            _insert_audit_in_tx(
+                conn,
+                dialect,
+                artifact_id=existing_id,
+                team_id=clean_team,
+                actor_person_id=clean_owner,
+                actor_agent_id=clean_agent,
+                event_type="reactivated",
+                detail={"sha256": str(sha256 or ""), "retention_class": norm_class},
+                created_at_utc=now,
+            )
+        else:
+            # Idempotent re-registration of an active artifact updates digest/size/metadata.
+            conn.execute(
+                f"""
+                UPDATE {_ARTIFACTS_TABLE}
+                SET sha256 = CASE WHEN {b} != '' THEN {b} ELSE sha256 END,
+                    size_bytes = CASE WHEN {b} > 0 THEN {b} ELSE size_bytes END,
+                    media_type = CASE WHEN {b} != '' THEN {b} ELSE media_type END,
+                    updated_at_utc = {b},
+                    metadata_json = {b}
+                WHERE artifact_id = {b}
+                """,
+                (
+                    str(sha256 or ""),
+                    str(sha256 or ""),
+                    max(0, int(size_bytes or 0)),
+                    max(0, int(size_bytes or 0)),
+                    str(media_type or ""),
+                    str(media_type or ""),
+                    now,
+                    meta_json,
+                    existing_id,
+                ),
+            )
+        artifact_id = existing_id
     else:
         conn.execute(
             f"""
             UPDATE {_ARTIFACTS_TABLE}
-            SET file_removed_at_utc = {b}, updated_at_utc = {b}
+            SET file_removed_at_utc = {b},
+                updated_at_utc = {b}
             WHERE storage_path = {b} AND state = {b} AND file_removed_at_utc IS NULL
             """,
             (now, now, norm_path, STATE_PURGED),
@@ -1189,10 +1370,10 @@ def register_artifact_in_tx(
                 str(source_conversation_id or ""),
                 str(source_tool_name or ""),
                 str(source_tool_use_id or ""),
-                str(artifact_kind or "conversation_artifact"),
+                str(artifact_kind or "tool_result"),
                 norm_path,
                 str(sha256 or ""),
-                str(media_type or "text/plain"),
+                str(media_type or "application/octet-stream"),
                 max(0, int(size_bytes or 0)),
                 norm_class,
                 STATE_ACTIVE,
@@ -1209,23 +1390,84 @@ def register_artifact_in_tx(
             actor_person_id=clean_owner,
             actor_agent_id=clean_agent,
             event_type="registered",
-            detail={"retention_class": norm_class, "artifact_kind": str(artifact_kind or "conversation_artifact")},
+            detail={"retention_class": norm_class, "artifact_kind": str(artifact_kind or "tool_result")},
             created_at_utc=now,
         )
+    for norm_rk, clean_rid in validated_refs:
+        _insert_ref_ignore_in_tx(
+            conn,
+            dialect,
+            artifact_id=artifact_id,
+            ref_kind=norm_rk,
+            ref_id=clean_rid,
+            team_id=clean_team,
+            created_at_utc=now,
+        )
+    return artifact_id
+
+
+def register_artifact_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    storage_path: str,
+    owner_canonical_user_id: str = "",
+    owner_agent_id: str = "",
+    source_task_id: str = "",
+    source_conversation_id: str = "",
+    source_tool_name: str = "",
+    source_tool_use_id: str = "",
+    artifact_kind: str = "conversation_artifact",
+    sha256: str = "",
+    media_type: str = "text/plain",
+    size_bytes: int = 0,
+    retention_class: str = RETENTION_SESSION,
+    metadata: Optional[Mapping[str, Any]] = None,
+    initial_refs: Sequence[tuple[str, str]] = (),
+    created_at_utc: Optional[str] = None,
+) -> Optional[str]:
+    """Register or reactivate an artifact and initial references inside an existing write transaction.
+
+    Returns the registered ``artifact_id``, or ``None`` if the ``artifacts``
+    table has not been initialized in this database yet.
+    """
+    clean_team = str(team_id or "").strip()
+    if not clean_team or not table_exists(conn, dialect, _ARTIFACTS_TABLE):
+        return None
+    norm_path = normalize_storage_path(storage_path)
+    norm_class = normalize_retention_class(retention_class)
+    clean_owner = str(owner_canonical_user_id or "").strip()
+    clean_agent = str(owner_agent_id or "").strip()
+    now = created_at_utc or utc_now_iso()
+    meta_json = json.dumps(dict(metadata or {}), sort_keys=True, default=str)
+    validated_refs: list[tuple[str, str]] = []
     for rk, rid in initial_refs:
         norm_rk = normalize_ref_kind(rk)
         clean_rid = str(rid or "").strip()
         if clean_rid:
-            _insert_ref_ignore_in_tx(
-                conn,
-                dialect,
-                artifact_id=artifact_id,
-                ref_kind=norm_rk,
-                ref_id=clean_rid,
-                team_id=clean_team,
-                created_at_utc=now,
-            )
-    return artifact_id
+            validated_refs.append((norm_rk, clean_rid))
+    acquire_artifact_write_lock_in_tx(conn, dialect)
+    return _register_or_reactivate_artifact_in_tx(
+        conn,
+        dialect,
+        clean_team=clean_team,
+        norm_path=norm_path,
+        clean_owner=clean_owner,
+        clean_agent=clean_agent,
+        source_task_id=str(source_task_id or ""),
+        source_conversation_id=str(source_conversation_id or ""),
+        source_tool_name=str(source_tool_name or ""),
+        source_tool_use_id=str(source_tool_use_id or ""),
+        artifact_kind=str(artifact_kind or "conversation_artifact"),
+        sha256=str(sha256 or ""),
+        media_type=str(media_type or "text/plain"),
+        size_bytes=max(0, int(size_bytes or 0)),
+        norm_class=norm_class,
+        meta_json=meta_json,
+        validated_refs=validated_refs,
+        now=now,
+    )
 
 
 def release_artifact_references_for_targets_in_tx(
@@ -1234,22 +1476,32 @@ def release_artifact_references_for_targets_in_tx(
     *,
     ref_kind: str,
     ref_ids: Sequence[str],
+    preserve_held_artifacts: bool = False,
 ) -> int:
-    """Release all references for ``(ref_kind, ref_id)`` inside the caller's transaction."""
+    """Release references for ``(ref_kind, ref_id)`` inside the caller's transaction."""
     normalized_kind = normalize_ref_kind(ref_kind)
     clean_ids = sorted({str(rid or "").strip() for rid in ref_ids if str(rid or "").strip()})
     if not clean_ids or not table_exists(conn, dialect, _ARTIFACT_REFS_TABLE):
         return 0
     acquire_artifact_write_lock_in_tx(conn, dialect)
     b = dialect.bind
+    skip_held = preserve_held_artifacts and table_exists(conn, dialect, _ARTIFACTS_TABLE)
     total = 0
     for start in range(0, len(clean_ids), 200):
         chunk = clean_ids[start : start + 200]
         placeholders = ", ".join(b for _ in chunk)
-        cur = conn.execute(
-            f"DELETE FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id IN ({placeholders})",
-            (normalized_kind, *chunk),
-        )
+        if skip_held:
+            cur = conn.execute(
+                f"DELETE FROM {_ARTIFACT_REFS_TABLE} "
+                f"WHERE ref_kind = {b} AND ref_id IN ({placeholders}) "
+                f"AND artifact_id NOT IN (SELECT artifact_id FROM {_ARTIFACTS_TABLE} WHERE state = {b})",
+                (normalized_kind, *chunk, STATE_HELD),
+            )
+        else:
+            cur = conn.execute(
+                f"DELETE FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id IN ({placeholders})",
+                (normalized_kind, *chunk),
+            )
         total += max(0, int(getattr(cur, "rowcount", 0) or 0))
     return total
 
@@ -1794,7 +2046,9 @@ class ArtifactRepository(Protocol):
         *,
         ref_kind: str,
         ref_id: str,
-        team_id: str = "",
+        team_id: Optional[str] = None,
+        verified_person_id: Optional[str] = None,
+        system_override: bool = False,
     ) -> bool: ...
 
     def add_reference_by_path(
@@ -1803,7 +2057,9 @@ class ArtifactRepository(Protocol):
         *,
         ref_kind: str,
         ref_id: str,
-        team_id: str = "",
+        team_id: Optional[str] = None,
+        verified_person_id: Optional[str] = None,
+        system_override: bool = False,
     ) -> bool: ...
 
     def release_reference(
@@ -1812,6 +2068,9 @@ class ArtifactRepository(Protocol):
         *,
         ref_kind: str,
         ref_id: str,
+        team_id: Optional[str] = None,
+        verified_person_id: Optional[str] = None,
+        system_override: bool = False,
     ) -> int: ...
 
     def release_all_references_for_target(
@@ -1828,7 +2087,14 @@ class ArtifactRepository(Protocol):
         team_id: str = "",
     ) -> int: ...
 
-    def list_references(self, artifact_id: str) -> list[ArtifactReferenceRow]: ...
+    def list_references(
+        self,
+        artifact_id: str,
+        *,
+        team_id: Optional[str] = None,
+        verified_person_id: Optional[str] = None,
+        system_override: bool = False,
+    ) -> list[ArtifactReferenceRow]: ...
 
     def set_retention_class(
         self,
@@ -1949,6 +2215,8 @@ class _RelationalArtifactRepository:
                 raise
 
     def _init_schema(self) -> None:
+        if repositories_are_read_only():
+            return
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute(
@@ -1966,7 +2234,7 @@ class _RelationalArtifactRepository:
                     storage_path TEXT NOT NULL,
                     sha256 TEXT NOT NULL DEFAULT '',
                     media_type TEXT NOT NULL DEFAULT 'application/octet-stream',
-                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    size_bytes BIGINT NOT NULL DEFAULT 0,
                     retention_class TEXT NOT NULL DEFAULT 'task',
                     state TEXT NOT NULL DEFAULT 'active',
                     pre_hold_state TEXT,
@@ -2132,7 +2400,8 @@ class _RelationalArtifactRepository:
     ) -> bool:
         if system_override:
             return True
-        if team_id is not None and str(team_id).strip() != artifact.team_id:
+        clean_team = str(team_id or "").strip()
+        if not clean_team or clean_team != artifact.team_id:
             return False
         if artifact.owner_canonical_user_id:
             caller_person = str(verified_person_id or "").strip()
@@ -2175,199 +2444,27 @@ class _RelationalArtifactRepository:
             validated_refs.append((norm_rk, clean_rid))
         meta_json = json.dumps(dict(metadata or {}), sort_keys=True, default=str)
         now = created_at_utc or utc_now_iso()
-        b = self._dialect.bind
 
         with self._write() as conn:
-            existing = conn.execute(
-                f"""
-                SELECT * FROM {_ARTIFACTS_TABLE}
-                WHERE storage_path = {b} AND state != {b}
-                ORDER BY created_at_utc DESC
-                LIMIT 1
-                """,
-                (norm_path, STATE_PURGED),
-            ).fetchone()
-            if existing is not None:
-                existing_state = str(existing["state"])
-                existing_id = str(existing["artifact_id"])
-                if existing_state == STATE_HELD:
-                    raise ArtifactConflictError(
-                        f"Storage path {norm_path!r} belongs to held artifact {existing_id} and cannot be overwritten."
-                    )
-                existing_team = str(existing["team_id"] or "")
-                existing_owner = str(existing["owner_canonical_user_id"] or "")
-                if existing_team != clean_team or existing_owner != clean_owner:
-                    raise ArtifactConflictError(
-                        f"Storage path {norm_path!r} belongs to another owner or team and cannot be taken over."
-                    )
-                # Mark any prior unremoved purged tombstones at this path as superseded
-                # so a later sweep never unlinks the reactivated/active file on disk.
-                conn.execute(
-                    f"""
-                    UPDATE {_ARTIFACTS_TABLE}
-                    SET file_removed_at_utc = {b},
-                        updated_at_utc = {b}
-                    WHERE storage_path = {b} AND state = {b} AND file_removed_at_utc IS NULL
-                    """,
-                    (now, now, norm_path, STATE_PURGED),
-                )
-                if existing_state == STATE_SOFT_DELETED:
-                    conn.execute(
-                        f"""
-                        UPDATE {_ARTIFACTS_TABLE}
-                        SET team_id = {b},
-                            owner_canonical_user_id = {b},
-                            owner_agent_id = {b},
-                            source_task_id = {b},
-                            source_conversation_id = {b},
-                            source_tool_name = {b},
-                            source_tool_use_id = {b},
-                            artifact_kind = {b},
-                            sha256 = {b},
-                            media_type = {b},
-                            size_bytes = {b},
-                            retention_class = {b},
-                            state = {b},
-                            soft_deleted_at_utc = NULL,
-                            updated_at_utc = {b},
-                            metadata_json = {b}
-                        WHERE artifact_id = {b}
-                        """,
-                        (
-                            clean_team,
-                            clean_owner,
-                            clean_agent,
-                            str(source_task_id or ""),
-                            str(source_conversation_id or ""),
-                            str(source_tool_name or ""),
-                            str(source_tool_use_id or ""),
-                            str(artifact_kind or "tool_result"),
-                            str(sha256 or ""),
-                            str(media_type or "application/octet-stream"),
-                            max(0, int(size_bytes or 0)),
-                            norm_class,
-                            STATE_ACTIVE,
-                            now,
-                            meta_json,
-                            existing_id,
-                        ),
-                    )
-                    _insert_audit_in_tx(
-                        conn,
-                        self._dialect,
-                        artifact_id=existing_id,
-                        team_id=clean_team,
-                        actor_person_id=clean_owner,
-                        actor_agent_id=clean_agent,
-                        event_type="reactivated",
-                        detail={"sha256": str(sha256 or ""), "retention_class": norm_class},
-                        created_at_utc=now,
-                    )
-                else:
-                    # Idempotent re-registration of an active artifact updates digest/size/metadata.
-                    conn.execute(
-                        f"""
-                        UPDATE {_ARTIFACTS_TABLE}
-                        SET sha256 = CASE WHEN {b} != '' THEN {b} ELSE sha256 END,
-                            size_bytes = CASE WHEN {b} > 0 THEN {b} ELSE size_bytes END,
-                            media_type = CASE WHEN {b} != '' THEN {b} ELSE media_type END,
-                            updated_at_utc = {b},
-                            metadata_json = {b}
-                        WHERE artifact_id = {b}
-                        """,
-                        (
-                            str(sha256 or ""),
-                            str(sha256 or ""),
-                            max(0, int(size_bytes or 0)),
-                            max(0, int(size_bytes or 0)),
-                            str(media_type or ""),
-                            str(media_type or ""),
-                            now,
-                            meta_json,
-                            existing_id,
-                        ),
-                    )
-                for norm_rk, clean_rid in validated_refs:
-                    _insert_ref_ignore_in_tx(
-                        conn,
-                        self._dialect,
-                        artifact_id=existing_id,
-                        ref_kind=norm_rk,
-                        ref_id=clean_rid,
-                        team_id=clean_team,
-                        created_at_utc=now,
-                    )
-                loaded = self._load_artifact_in_conn(conn, existing_id)
-                assert loaded is not None
-                return loaded
-
-            # Mark any prior unremoved purged tombstones at this path as superseded
-            # so a later sweep never unlinks the newly registered file on disk.
-            conn.execute(
-                f"""
-                UPDATE {_ARTIFACTS_TABLE}
-                SET file_removed_at_utc = {b},
-                    updated_at_utc = {b}
-                WHERE storage_path = {b} AND state = {b} AND file_removed_at_utc IS NULL
-                """,
-                (now, now, norm_path, STATE_PURGED),
-            )
-            artifact_id = new_id("art")
-            conn.execute(
-                f"""
-                INSERT INTO {_ARTIFACTS_TABLE} (
-                    artifact_id, team_id, owner_canonical_user_id, owner_agent_id,
-                    source_task_id, source_conversation_id, source_tool_name, source_tool_use_id,
-                    artifact_kind, storage_path, sha256, media_type, size_bytes,
-                    retention_class, state, pre_hold_state, created_at_utc, updated_at_utc,
-                    soft_deleted_at_utc, held_at_utc, purged_at_utc, file_removed_at_utc,
-                    metadata_json
-                ) VALUES (
-                    {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b},
-                    {b}, {b}, NULL, {b}, {b}, NULL, NULL, NULL, NULL, {b}
-                )
-                """,
-                (
-                    artifact_id,
-                    clean_team,
-                    clean_owner,
-                    clean_agent,
-                    str(source_task_id or ""),
-                    str(source_conversation_id or ""),
-                    str(source_tool_name or ""),
-                    str(source_tool_use_id or ""),
-                    str(artifact_kind or "tool_result"),
-                    norm_path,
-                    str(sha256 or ""),
-                    str(media_type or "application/octet-stream"),
-                    max(0, int(size_bytes or 0)),
-                    norm_class,
-                    STATE_ACTIVE,
-                    now,
-                    now,
-                    meta_json,
-                ),
-            )
-            for norm_rk, clean_rid in validated_refs:
-                _insert_ref_ignore_in_tx(
-                    conn,
-                    self._dialect,
-                    artifact_id=artifact_id,
-                    ref_kind=norm_rk,
-                    ref_id=clean_rid,
-                    team_id=clean_team,
-                    created_at_utc=now,
-                )
-            _insert_audit_in_tx(
+            artifact_id = _register_or_reactivate_artifact_in_tx(
                 conn,
                 self._dialect,
-                artifact_id=artifact_id,
-                team_id=clean_team,
-                actor_person_id=clean_owner,
-                actor_agent_id=clean_agent,
-                event_type="registered",
-                detail={"retention_class": norm_class, "artifact_kind": str(artifact_kind or "tool_result")},
-                created_at_utc=now,
+                clean_team=clean_team,
+                norm_path=norm_path,
+                clean_owner=clean_owner,
+                clean_agent=clean_agent,
+                source_task_id=str(source_task_id or ""),
+                source_conversation_id=str(source_conversation_id or ""),
+                source_tool_name=str(source_tool_name or ""),
+                source_tool_use_id=str(source_tool_use_id or ""),
+                artifact_kind=str(artifact_kind or "tool_result"),
+                sha256=str(sha256 or ""),
+                media_type=str(media_type or "application/octet-stream"),
+                size_bytes=max(0, int(size_bytes or 0)),
+                norm_class=norm_class,
+                meta_json=meta_json,
+                validated_refs=validated_refs,
+                now=now,
             )
             loaded = self._load_artifact_in_conn(conn, artifact_id)
             assert loaded is not None
@@ -2518,30 +2615,37 @@ class _RelationalArtifactRepository:
         *,
         ref_kind: str,
         ref_id: str,
-        team_id: str = "",
+        team_id: Optional[str] = None,
+        verified_person_id: Optional[str] = None,
+        system_override: bool = False,
     ) -> bool:
-        """Atomically attach a live reference only if the artifact is currently ``active``."""
+        """Atomically attach a live reference only if the artifact is ``active`` and authorized."""
         norm_kind = normalize_ref_kind(ref_kind)
         clean_ref_id = str(ref_id or "").strip()
         clean_aid = str(artifact_id or "").strip()
         if not clean_aid or not clean_ref_id:
             raise ArtifactInputError("artifact_id and ref_id must be non-empty.")
-        b = self._dialect.bind
         now = utc_now_iso()
         with self._write() as conn:
-            row = conn.execute(
-                f"SELECT team_id, state FROM {_ARTIFACTS_TABLE} WHERE artifact_id = {b}",
-                (clean_aid,),
-            ).fetchone()
-            if row is None or str(row["state"]) != STATE_ACTIVE:
+            artifact = self._load_artifact_in_conn(conn, clean_aid)
+            if artifact is None or artifact.state != STATE_ACTIVE:
                 return False
+            if not self._is_caller_authorized(
+                artifact,
+                team_id=team_id,
+                verified_person_id=verified_person_id,
+                system_override=system_override,
+            ):
+                raise ArtifactAccessDeniedError(
+                    f"Caller is not authorized to reference artifact {clean_aid}."
+                )
             _insert_ref_ignore_in_tx(
                 conn,
                 self._dialect,
                 artifact_id=clean_aid,
                 ref_kind=norm_kind,
                 ref_id=clean_ref_id,
-                team_id=str(team_id or row["team_id"] or ""),
+                team_id=str(team_id or artifact.team_id or ""),
                 created_at_utc=now,
             )
             return True
@@ -2552,17 +2656,60 @@ class _RelationalArtifactRepository:
         *,
         ref_kind: str,
         ref_id: str,
-        team_id: str = "",
+        team_id: Optional[str] = None,
+        verified_person_id: Optional[str] = None,
+        system_override: bool = False,
     ) -> bool:
         norm_path = normalize_storage_path(storage_path)
+        norm_kind = normalize_ref_kind(ref_kind)
+        clean_ref_id = str(ref_id or "").strip()
+        if not clean_ref_id:
+            raise ArtifactInputError("ref_id must be non-empty.")
         with self._write() as conn:
+            if system_override:
+                b = self._dialect.bind
+                candidates = resolve_candidate_storage_paths(norm_path)
+                placeholders = ", ".join(b for _ in candidates)
+                clean_team = str(team_id or "").strip()
+                if clean_team:
+                    row = conn.execute(
+                        f"SELECT artifact_id, team_id FROM {_ARTIFACTS_TABLE} "
+                        f"WHERE storage_path IN ({placeholders}) AND team_id = {b} AND state = {b} "
+                        f"ORDER BY created_at_utc DESC LIMIT 1",
+                        (*candidates, clean_team, STATE_ACTIVE),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        f"SELECT artifact_id, team_id FROM {_ARTIFACTS_TABLE} "
+                        f"WHERE storage_path IN ({placeholders}) AND state = {b} "
+                        f"ORDER BY created_at_utc DESC LIMIT 1",
+                        (*candidates, STATE_ACTIVE),
+                    ).fetchone()
+                if row is None:
+                    return False
+                _insert_ref_ignore_in_tx(
+                    conn,
+                    self._dialect,
+                    artifact_id=str(_row_val(row, "artifact_id", 0)),
+                    ref_kind=norm_kind,
+                    ref_id=clean_ref_id,
+                    team_id=str(clean_team or _row_val(row, "team_id", 1) or ""),
+                    created_at_utc=utc_now_iso(),
+                )
+                return True
+            clean_team = str(team_id or "").strip()
+            if not clean_team:
+                return False
+            clean_person = str(verified_person_id or "").strip()
             bound, _ = bind_artifact_references_by_paths_in_tx(
                 conn,
                 self._dialect,
                 storage_paths=[norm_path],
-                ref_kind=ref_kind,
-                ref_id=ref_id,
-                team_id=team_id,
+                ref_kind=norm_kind,
+                ref_id=clean_ref_id,
+                team_id=clean_team,
+                owner_canonical_user_id=clean_person or None,
+                team_shared_only=(not clean_person),
             )
             return bool(bound)
 
@@ -2572,6 +2719,9 @@ class _RelationalArtifactRepository:
         *,
         ref_kind: str,
         ref_id: str,
+        team_id: Optional[str] = None,
+        verified_person_id: Optional[str] = None,
+        system_override: bool = False,
     ) -> int:
         norm_kind = normalize_ref_kind(ref_kind)
         clean_ref_id = str(ref_id or "").strip()
@@ -2580,6 +2730,18 @@ class _RelationalArtifactRepository:
             return 0
         b = self._dialect.bind
         with self._write() as conn:
+            artifact = self._load_artifact_in_conn(conn, clean_aid)
+            if artifact is None:
+                return 0
+            if not self._is_caller_authorized(
+                artifact,
+                team_id=team_id,
+                verified_person_id=verified_person_id,
+                system_override=system_override,
+            ):
+                raise ArtifactAccessDeniedError(
+                    f"Caller is not authorized to release references on artifact {clean_aid}."
+                )
             cur = conn.execute(
                 f"""
                 DELETE FROM {_ARTIFACT_REFS_TABLE}
@@ -2627,9 +2789,29 @@ class _RelationalArtifactRepository:
                 ref_ids=[clean_task],
             )
 
-    def list_references(self, artifact_id: str) -> list[ArtifactReferenceRow]:
+    def list_references(
+        self,
+        artifact_id: str,
+        *,
+        team_id: Optional[str] = None,
+        verified_person_id: Optional[str] = None,
+        system_override: bool = False,
+    ) -> list[ArtifactReferenceRow]:
+        clean_aid = str(artifact_id or "").strip()
+        if not clean_aid:
+            return []
         b = self._dialect.bind
         with self._connect() as conn:
+            artifact = self._load_artifact_in_conn(conn, clean_aid)
+            if artifact is None:
+                return []
+            if not self._is_caller_authorized(
+                artifact,
+                team_id=team_id,
+                verified_person_id=verified_person_id,
+                system_override=system_override,
+            ):
+                return []
             rows = conn.execute(
                 f"""
                 SELECT artifact_id, ref_kind, ref_id, team_id, created_at_utc
@@ -2637,7 +2819,7 @@ class _RelationalArtifactRepository:
                 WHERE artifact_id = {b}
                 ORDER BY ref_kind ASC, ref_id ASC
                 """,
-                (str(artifact_id or "").strip(),),
+                (clean_aid,),
             ).fetchall()
         return [
             ArtifactReferenceRow(
@@ -3220,6 +3402,47 @@ class _RelationalArtifactRepository:
                 break
             cursor = page[-1]
 
+    def _held_ref_ids_from_person_held_rows_in_tx(
+        self,
+        conn: Any,
+        *,
+        source_table: str,
+        key_field: str,
+        candidate_ids: Sequence[str],
+    ) -> set[str]:
+        """Return candidate reference IDs currently held in ``person_held_rows`` for ``source_table``."""
+        if not candidate_ids or not table_exists(conn, self._dialect, "person_held_rows"):
+            return set()
+        want = {str(cid) for cid in candidate_ids if str(cid or "").strip()}
+        if not want:
+            return set()
+        b = self._dialect.bind
+        rows = conn.execute(
+            f"SELECT row_json FROM person_held_rows WHERE source_table = {b}",
+            (source_table,),
+        ).fetchall()
+        found: set[str] = set()
+        for row in rows:
+            raw_json = _row_val(row, "row_json", 0)
+            if not raw_json:
+                continue
+            try:
+                payload = json.loads(str(raw_json))
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                self._logger.warning(
+                    "Skipping unreadable person_held_rows payload during artifact reference reconciliation. "
+                    "event=artifact_reconcile_held_row_parse_failed source_table=%s error=%s",
+                    source_table,
+                    exc,
+                )
+                continue
+            if not isinstance(payload, Mapping):
+                continue
+            val = str(payload.get(key_field) or "").strip()
+            if val in want:
+                found.add(val)
+        return found
+
     def _stale_durable_ref_ids_for_page(
         self,
         conn: Any,
@@ -3236,11 +3459,19 @@ class _RelationalArtifactRepository:
 
         if ref_kind == REF_KIND_TASK:
             # Never treat "absent from process memory" as dead: drop a task reference ONLY
-            # when durable tables prove it finished AND no active/delegated/unfinished record keeps it open.
+            # when durable tables prove it finished AND no active/delegated/unfinished/held record keeps it open.
             terminal_statuses = ("completed", "failed", "cancelled", "aborted", "timed_out", "timeout")
             term_marks = ", ".join(b for _ in terminal_statuses)
             live_ids: set[str] = set()
             finished_ids: set[str] = set()
+            live_ids.update(
+                self._held_ref_ids_from_person_held_rows_in_tx(
+                    conn,
+                    source_table="conversation_task_links",
+                    key_field="task_id",
+                    candidate_ids=ref_ids,
+                )
+            )
             if table_exists(conn, self._dialect, "active_task_runtime_records"):
                 rows = conn.execute(
                     f"SELECT DISTINCT record_id FROM active_task_runtime_records "
@@ -3286,6 +3517,14 @@ class _RelationalArtifactRepository:
                 params,
             ).fetchall()
             present = {str(_row_val(r, "context_epoch_id", 0)) for r in rows}
+            present.update(
+                self._held_ref_ids_from_person_held_rows_in_tx(
+                    conn,
+                    source_table="conversation_context_epochs",
+                    key_field="context_epoch_id",
+                    candidate_ids=ref_ids,
+                )
+            )
             return [rid for rid in ref_ids if rid not in present]
 
         if ref_kind == REF_KIND_OBJECTIVE:
@@ -3322,6 +3561,14 @@ class _RelationalArtifactRepository:
                 params,
             ).fetchall()
             live = {str(_row_val(r, "fact_uuid", 0)) for r in rows}
+            live.update(
+                self._held_ref_ids_from_person_held_rows_in_tx(
+                    conn,
+                    source_table="pinned_memory_facts_active",
+                    key_field="fact_uuid",
+                    candidate_ids=ref_ids,
+                )
+            )
             return [rid for rid in ref_ids if rid not in live]
 
         return []
@@ -3385,6 +3632,7 @@ class _RelationalArtifactRepository:
                         self._dialect,
                         ref_kind=kind,
                         ref_ids=stale_ids,
+                        preserve_held_artifacts=True,
                     )
             if kind_removed:
                 removed[kind] = kind_removed
@@ -3521,6 +3769,7 @@ __all__ = [
     "register_artifact_in_tx",
     "release_artifact_references_for_targets_in_tx",
     "resolve_candidate_storage_paths",
+    "resolve_plan_owner_in_tx",
     "restore_held_person_artifacts_in_tx",
     "sync_artifact_references_for_target_in_tx",
 ]

@@ -454,9 +454,10 @@ def _run_per_group_cap(
         excess_pks = [row[0] for row in rows]
         with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
             conn.begin_write()
+            # Canonical lock order: delete table rows BEFORE acquiring ARTIFACT_REPOSITORY_WRITE_LOCK_KEY.
+            deleted = _delete_by_single_key(conn, dialect, table, pk_column, excess_pks)
             if on_deleted_ids_in_tx is not None and excess_pks:
                 on_deleted_ids_in_tx(conn, dialect, excess_pks)
-            deleted = _delete_by_single_key(conn, dialect, table, pk_column, excess_pks)
             conn.commit()
         total_deleted += deleted
         batches += 1

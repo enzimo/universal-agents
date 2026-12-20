@@ -448,6 +448,44 @@ def _collect_post_taint_assistant_texts(
     return texts
 
 
+_SAFE_METADATA_KEYS: frozenset[str] = frozenset(
+    {"domain", "category", "topic", "source", "confidence", "scope", "kind"}
+)
+_TEMPORAL_GROUNDING_WORDS: frozenset[str] = frozenset(
+    {
+        "until",
+        "after",
+        "before",
+        "expire",
+        "expires",
+        "expired",
+        "expiry",
+        "expiration",
+        "temporary",
+        "temporarily",
+        "permanent",
+        "permanently",
+        "forever",
+        "never",
+        "starting",
+        "start",
+        "from",
+        "through",
+        "thru",
+        "today",
+        "tomorrow",
+        "week",
+        "weeks",
+        "month",
+        "months",
+        "year",
+        "years",
+        "day",
+        "days",
+    }
+)
+
+
 def _metadata_and_tags_text(
     *,
     tags: Optional[List[str]],
@@ -459,6 +497,127 @@ def _metadata_and_tags_text(
     if metadata:
         parts.append(json.dumps(metadata, sort_keys=True, default=str))
     return " ".join(parts).strip()
+
+
+def _groundable_tags_and_metadata_text(
+    *,
+    tags: Optional[List[str]],
+    metadata: Optional[Dict[str, Any]],
+) -> str:
+    """Extract tag values plus metadata values (and non-standard metadata keys) for person-text grounding."""
+    parts: list[str] = []
+    if tags:
+        parts.extend(str(tag).strip() for tag in tags if str(tag or "").strip())
+    if isinstance(metadata, dict):
+        for key, value in sorted(metadata.items()):
+            clean_key = str(key or "").strip()
+            if clean_key and clean_key.lower() not in _SAFE_METADATA_KEYS:
+                parts.append(clean_key)
+            if isinstance(value, (dict, list)):
+                parts.append(json.dumps(value, sort_keys=True, default=str))
+            elif value is not None:
+                text = str(value).strip()
+                if text:
+                    parts.append(text)
+    return " ".join(parts).strip()
+
+
+def _validity_bound_is_grounded(
+    bound_value: str,
+    person_authored_text: str,
+    *,
+    tainted_or_post_taint: bool,
+) -> bool:
+    clean_bound = str(bound_value or "").strip()
+    if not clean_bound:
+        return True
+    if is_grounded_in_person_text(clean_bound, person_authored_text):
+        return True
+    if tainted_or_post_taint:
+        return False
+    lowered_person = person_authored_text.lower()
+    words = {tok.strip(".,:;!?()[]{}\"'") for tok in lowered_person.split()}
+    if clean_bound.lower() == "never":
+        return bool(words & {"never", "permanent", "permanently", "forever", "indefinitely", "remove", "clear"})
+    return bool(words & _TEMPORAL_GROUNDING_WORDS) or any(ch.isdigit() for ch in person_authored_text)
+
+
+def _check_task_review_job_binding(
+    agent: Any,
+    *,
+    job_id: str,
+    review_kind: str,
+) -> Optional[tuple[str, str]]:
+    """Bind MemReviewAgent writes strictly to the running task's dispatched or scheduled review job(s)."""
+    from custom_agents.memory_review_runtime import memory_review_schedule_kind
+    from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
+    from custom_tools.runtime_context import active_task_context
+
+    _task_id, meta = active_task_context(agent)
+    msg_corr = str(getattr(meta, "msg_correlation_id", "") or "").strip()
+    gw_ctx = getattr(meta, "gateway_context", None)
+    delivery_mode = str(getattr(gw_ctx, "delivery_mode", "") or "").strip().lower()
+
+    # 1. Verify signed schedule kind when running under a signed schedule or scheduled_job_id.
+    signed_schedule_id = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
+    try:
+        from custom_agents.access_runtime import runtime_access, task_access
+
+        principal, _person, _tid = task_access(agent, runtime_access(agent))
+        if getattr(principal, "schedule_id", None):
+            signed_schedule_id = str(principal.schedule_id).strip()
+    except (AttributeError, RuntimeError, ValueError):
+        pass
+    if signed_schedule_id:
+        sched_store = getattr(getattr(agent, "stores", None), "schedule_store", None)
+        getter = getattr(sched_store, "get_schedule", None) if sched_store is not None else None
+        sched = getter(signed_schedule_id) if callable(getter) else None
+        sched_name = getattr(sched, "schedule_name", None) if sched is not None else signed_schedule_id
+        sched_kind = memory_review_schedule_kind(sched_name)
+        if sched_kind is not None:
+            allowed_kinds = (
+                {CONVERSATION_WINDOW_REVIEW_KIND, FACT_SUMMARY_REVIEW_KIND}
+                if sched_kind == CONVERSATION_WINDOW_REVIEW_KIND
+                else {sched_kind}
+            )
+            if review_kind not in allowed_kinds:
+                return (
+                    "review_job_schedule_mismatch",
+                    f"Running {sched_kind} review schedule cannot authorize {review_kind} job {job_id}.",
+                )
+
+    # 2. Enforce exact bound review_job_id(s) set by the trusted dispatcher or schedule preparer.
+    if msg_corr.startswith("memory_review:"):
+        bound_id = msg_corr[len("memory_review:") :].strip()
+        if not bound_id or job_id != bound_id:
+            return (
+                "review_job_not_bound_to_task",
+                f"Active memory review task is bound to review_job_id {bound_id!r}, not {job_id!r}.",
+            )
+        return None
+    if msg_corr.startswith("memory_review_batch:"):
+        rest = msg_corr[len("memory_review_batch:") :]
+        batch_kind, _, ids_csv = rest.partition(":")
+        allowed_kinds = (
+            {CONVERSATION_WINDOW_REVIEW_KIND, FACT_SUMMARY_REVIEW_KIND}
+            if batch_kind == CONVERSATION_WINDOW_REVIEW_KIND
+            else {batch_kind}
+        )
+        bound_ids = {item.strip() for item in ids_csv.split(",") if item.strip()}
+        if review_kind not in allowed_kinds or job_id not in bound_ids:
+            return (
+                "review_job_not_bound_to_task",
+                f"Review job {job_id!r} ({review_kind}) is not bound to this scheduled memory review batch.",
+            )
+        return None
+
+    # Dispatched post-turn memory_review tasks must always carry an explicit job binding.
+    if delivery_mode == MEMORY_REVIEW_DELIVERY_MODE:
+        return (
+            "review_job_binding_missing",
+            "Active memory review task carries no bound review_job_id.",
+        )
+    return None
 
 
 def _authorize_conversation_window_write(
@@ -475,6 +634,8 @@ def _authorize_conversation_window_write(
     fact_text: Optional[str],
     tags: Optional[List[str]],
     metadata: Optional[Dict[str, Any]],
+    valid_from_utc: Optional[str] = None,
+    invalid_after_utc: Optional[str] = None,
 ) -> Optional[tuple[str, str]]:
     if source_turn_index is None or isinstance(source_turn_index, bool) or source_turn_index <= 0:
         return (
@@ -556,6 +717,26 @@ def _authorize_conversation_window_write(
             "tainted_content_overlap",
             "Refused memory change whose tags or metadata copy unbacked content from tainted or post-taint output.",
         )
+    if action in {"create", "replace"}:
+        groundable_extra = _groundable_tags_and_metadata_text(tags=tags, metadata=metadata)
+        if groundable_extra and not is_grounded_in_person_text(groundable_extra, person_authored_text):
+            return (
+                "person_evidence_required",
+                f"Turn {source_turn_index}'s person-authored text does not support the proposed tags or metadata.",
+            )
+        for bound_name, bound_val in (
+            ("valid_from_utc", valid_from_utc),
+            ("invalid_after_utc", invalid_after_utc),
+        ):
+            if bound_val is not None and not _validity_bound_is_grounded(
+                str(bound_val),
+                person_authored_text,
+                tainted_or_post_taint=tainted_or_post_taint,
+            ):
+                return (
+                    "person_evidence_required",
+                    f"Turn {source_turn_index}'s person-authored text does not support setting {bound_name}.",
+                )
     if action == "create" or (action == "replace" and fact_text):
         candidate = str(fact_text or "")
         if tainted_or_post_taint and has_unbacked_tainted_overlap(
@@ -625,6 +806,8 @@ def _authorize_memory_review_write(
     fact_text: Optional[str],
     tags: Optional[List[str]],
     metadata: Optional[Dict[str, Any]],
+    valid_from_utc: Optional[str] = None,
+    invalid_after_utc: Optional[str] = None,
 ) -> Optional[tuple[str, str]]:
     """Hard write/undo gate enforcing provenance and job binding for MemReviewAgent."""
     if getattr(agent, "named_agent_type", None) != MEM_REVIEW_AGENT_TYPE:
@@ -674,6 +857,13 @@ def _authorize_memory_review_write(
             f"Review job {job_id} does not match the person scope for usermem.",
         )
     review_kind = str(payload.get("review_kind") or "").strip()
+    binding_refusal = _check_task_review_job_binding(
+        agent,
+        job_id=job_id,
+        review_kind=review_kind,
+    )
+    if binding_refusal is not None:
+        return binding_refusal
     if review_kind == CONVERSATION_WINDOW_REVIEW_KIND:
         if action == "clear_summary":
             return (
@@ -693,6 +883,8 @@ def _authorize_memory_review_write(
             fact_text=fact_text,
             tags=tags,
             metadata=metadata,
+            valid_from_utc=valid_from_utc,
+            invalid_after_utc=invalid_after_utc,
         )
     if review_kind == FACT_SUMMARY_REVIEW_KIND and action == "clear_summary":
         job_bank = str(payload.get("bank") or "").strip().lower()
@@ -865,6 +1057,8 @@ def memory(
                 fact_text=fact_text,
                 tags=tags,
                 metadata=metadata,
+                valid_from_utc=valid_from_utc,
+                invalid_after_utc=invalid_after_utc,
             )
             if review_refusal is not None:
                 reason, message = review_refusal

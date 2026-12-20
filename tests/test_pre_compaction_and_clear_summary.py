@@ -39,10 +39,12 @@ from storage.conversation_repository import (
 )
 from storage.pinned_memory_repository import (
     SqlitePinnedMemoryRepository,
+    create_pinned_memory_repository,
     fact_text_sha256,
     pinned_memory_record_digest,
 )
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
+from tests.knowledge_support import BACKENDS, knowledge_storage
 from tests.memory_support import SYSTEM_MEMORY_WRITER
 from tests.task_work_support import set_agent_ref
 
@@ -241,213 +243,214 @@ def test_pre_compaction_hook_enqueues_bounded_deduplicated_review_and_fails_open
     assert any("event=pre_compaction_memory_review_failed" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("bank", ["usermem", "coremem"])
 def test_clear_summary_preserves_fact_invalidates_layer2_and_declines_resummary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bank: str
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bank: str
 ) -> None:
     """clear_summary drops summary_text without touching fact_text/updated_at_utc/record_digest/events, invalidates Layer 2, and declines re-summary until text changes."""
     use_signed_contexts(monkeypatch)
-    db_path = str(tmp_path / f"clear_summary_{bank}.db")
     log = logging.getLogger("test_clear_summary")
-    conv_store = ConversationStore(db_path=db_path, logger=log, artifacts_dir=tmp_path / "artifacts")
-    review_store = MemoryReviewStore(db_path=db_path, logger=log)
-    pinned_repo = SqlitePinnedMemoryRepository(db_path, logger=log)
-    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
-
-    long_fact = (
-        "Production deployments require two peer approvals, a green staging smoke run, "
-        "and a 15-minute canary window before promoting to 100 percent traffic."
-    )
-    if bank == "coremem":
-        created = pinned_repo.create_coremem(
-            writer=SYSTEM_MEMORY_WRITER,
-            team_id=TEAM,
-            fact_text=long_fact,
-            capacity=20,
+    with knowledge_storage(backend, tmp_path) as storage:
+        conv_store = ConversationStore(
+            db_path=str(tmp_path / f"clear_summary_{bank}.db"),
+            logger=log,
+            artifacts_dir=tmp_path / "artifacts",
+            storage_settings=storage,
         )
-    else:
-        created = pinned_repo.create_usermem(
-            writer=SYSTEM_MEMORY_WRITER,
-            canonical_user_id=PERSON,
-            fact_text=long_fact,
-            capacity=20,
+        review_store = MemoryReviewStore(
+            db_path=str(tmp_path / f"clear_summary_{bank}.db"),
+            logger=log,
+            storage_settings=storage,
         )
-    fact_before = created.fact
-    digest_before = pinned_memory_record_digest(fact_before)
-    updated_before = fact_before.updated_at_utc
+        pinned_repo = create_pinned_memory_repository(storage, logger=log)
 
-    # Summarize the fact first.
-    if bank == "coremem":
-        summarized = pinned_repo.summarize_coremem(
-            team_id=TEAM,
-            memory_id=fact_before.memory_id,
-            summary_text="Bad summary that omitted canary window.",
-            expected_record_digest=digest_before,
-            max_summary_chars=120,
-            allowed_fact_text_hashes=(fact_text_sha256(long_fact),),
+        long_fact = (
+            "Production deployments require two peer approvals, a green staging smoke run, "
+            "and a 15-minute canary window before promoting to 100 percent traffic."
         )
-    else:
-        summarized = pinned_repo.summarize_usermem(
-            canonical_user_id=PERSON,
-            memory_id=fact_before.memory_id,
-            summary_text="Bad summary that omitted canary window.",
-            expected_record_digest=digest_before,
-            max_summary_chars=120,
-            allowed_fact_text_hashes=(fact_text_sha256(long_fact),),
+        if bank == "coremem":
+            created = pinned_repo.create_coremem(
+                writer=SYSTEM_MEMORY_WRITER,
+                team_id=TEAM,
+                fact_text=long_fact,
+                capacity=20,
+            )
+        else:
+            created = pinned_repo.create_usermem(
+                writer=SYSTEM_MEMORY_WRITER,
+                canonical_user_id=PERSON,
+                fact_text=long_fact,
+                capacity=20,
+            )
+        fact_before = created.fact
+        digest_before = pinned_memory_record_digest(fact_before)
+        updated_before = fact_before.updated_at_utc
+
+        if bank == "coremem":
+            summarized = pinned_repo.summarize_coremem(
+                team_id=TEAM,
+                memory_id=fact_before.memory_id,
+                summary_text="Bad summary that omitted canary window.",
+                expected_record_digest=digest_before,
+                max_summary_chars=120,
+                allowed_fact_text_hashes=(fact_text_sha256(long_fact),),
+            )
+        else:
+            summarized = pinned_repo.summarize_usermem(
+                canonical_user_id=PERSON,
+                memory_id=fact_before.memory_id,
+                summary_text="Bad summary that omitted canary window.",
+                expected_record_digest=digest_before,
+                max_summary_chars=120,
+                allowed_fact_text_hashes=(fact_text_sha256(long_fact),),
+            )
+        assert summarized is not None
+        assert summarized.has_current_summary() is True
+
+        _seed_conversation(conv_store, conv_id="conv_l2", count=1)
+        conv_store.commit_context_epoch(
+            conversation_id="conv_l2",
+            expected_epoch_id=None,
+            through_turn_index=1,
+            preserved_suffix_start_turn=2,
+            summary_markdown="Epoch 1",
+            summary_json={"summary_markdown": "Epoch 1"},
+            base_snapshot_json={"version": 1, "rendered_text": "cached"},
+            compactor_type="heuristic_sliding_window",
+            trigger="manual",
+            owner_canonical_user_id=PERSON,
         )
-    assert summarized is not None
-    assert summarized.has_current_summary() is True
+        epoch_before = conv_store.get_latest_context_epoch("conv_l2")
+        assert epoch_before is not None and epoch_before["base_snapshot_json"] is not None
 
-    # Seed an active conversation with a stored Layer-2 snapshot epoch to verify transactional invalidation.
-    _seed_conversation(conv_store, conv_id="conv_l2", count=1)
-    conv_store.commit_context_epoch(
-        conversation_id="conv_l2",
-        expected_epoch_id=None,
-        through_turn_index=1,
-        preserved_suffix_start_turn=2,
-        summary_markdown="Epoch 1",
-        summary_json={"summary_markdown": "Epoch 1"},
-        base_snapshot_json={"version": 1, "rendered_text": "cached"},
-        compactor_type="heuristic_sliding_window",
-        trigger="manual",
-        owner_canonical_user_id=PERSON,
-    )
-    epoch_before = conv_store.get_latest_context_epoch("conv_l2")
-    assert epoch_before is not None and epoch_before["base_snapshot_json"] is not None
+        with pinned_repo._connect() as conn:  # type: ignore[attr-defined]
+            events_before = conn.execute("SELECT COUNT(*) FROM pinned_memory_fact_events").fetchone()[0]
 
-    # Count events before clear_summary.
-    with pinned_repo._connect() as conn:
-        events_before = conn.execute("SELECT COUNT(*) FROM pinned_memory_fact_events").fetchone()[0]
-
-    # Enqueue an audit job so MemReviewAgent is authorized to call clear_summary.
-    audit_job = enqueue_pinned_memory_audit_job(
-        memory_review_store=review_store,
-        pinned_memory_repository=pinned_repo,
-        team_id=TEAM,
-        named_agent_type=MEM_REVIEW_AGENT_TYPE,
-        agent_id="memreview_1",
-        memory_config=MEMORY_CONFIG,
-        bank=bank,
-        canonical_user_id=PERSON,
-    )
-    assert audit_job is not None
-
-    reviewer = SimpleNamespace(
-        id="memreview_1",
-        name="MemReviewAgent",
-        team_id=TEAM,
-        named_agent_type=MEM_REVIEW_AGENT_TYPE,
-        logger=log,
-        memory_config=MEMORY_CONFIG,
-        authorization_config={"enabled": False},
-        task_manager=SignedTaskManager(team_id=TEAM, person_id=PERSON, storage_settings=storage),
-        stores=AgentStoreRegistry(
-            conversation_store=conv_store,
+        audit_job = enqueue_pinned_memory_audit_job(
             memory_review_store=review_store,
             pinned_memory_repository=pinned_repo,
-        ),
-    )
-    set_agent_ref(reviewer)
-    try:
-        ok, payload = _call_memory(
-            action="clear_summary",
-            bank=bank,
-            memory_id=fact_before.memory_id,
-            record_digest=digest_before,
-            review_job_id=audit_job.job_id,
-        )
-    finally:
-        set_agent_ref(None)
-
-    assert ok is True, payload
-    assert payload["ok"] is True
-    assert payload["summary_text"] is None
-    assert payload["record_digest"] == digest_before
-
-    # Verify fact_text, updated_at_utc, record_digest, and events are untouched; summary_declined_sha256 is set.
-    rows = (
-        pinned_repo.list_coremem(team_id=TEAM)
-        if bank == "coremem"
-        else pinned_repo.list_usermem(canonical_user_id=PERSON)
-    )
-    assert len(rows) == 1
-    after = rows[0]
-    assert after.fact_text == long_fact
-    assert after.updated_at_utc == updated_before
-    assert pinned_memory_record_digest(after) == digest_before
-    assert after.summary_text is None
-    assert after.has_current_summary() is False
-    assert after.summary_declined_sha256 == fact_text_sha256(long_fact)
-
-    with pinned_repo._connect() as conn:
-        events_after = conn.execute("SELECT COUNT(*) FROM pinned_memory_fact_events").fetchone()[0]
-    assert events_after == events_before
-
-    # Layer-2 snapshot was cleared in the same transaction.
-    epoch_after = conv_store.get_latest_context_epoch("conv_l2")
-    assert epoch_after is not None
-    assert epoch_after["base_snapshot_json"] is None
-    assert epoch_after["rebake_required"] is True
-    assert epoch_after["rebake_reason"] == "memory_summary_cleared"
-
-    # Re-summarization must NOT be enqueued for this unchanged fact text.
-    enqueued_again = enqueue_fact_summary_review_job(
-        memory_review_store=review_store,
-        pinned_memory_repository=pinned_repo,
-        team_id=TEAM,
-        named_agent_type="TeamLead",
-        agent_id="lead_1",
-        is_team_lead=True,
-        task=Task(task_id="t_after", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
-        msg_meta=MessageMeta(
-            conversation_id="conv_l2",
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id=PERSON),
-        ),
-        canonical_user_id=PERSON,
-        task_status="completed",
-        memory_config=MEMORY_CONFIG,
-        bank=bank,
-    )
-    assert enqueued_again is None
-
-    # Updating fact_text clears summary_declined_sha256 so the new version can be summarized again.
-    updated_text = long_fact + " Notify on-call before promoting."
-    if bank == "coremem":
-        pinned_repo.replace_coremem(
-            writer=SYSTEM_MEMORY_WRITER,
             team_id=TEAM,
-            memory_id=after.memory_id,
-            fact_text=updated_text,
-            expected_record_digest=digest_before,
-        )
-    else:
-        pinned_repo.replace_usermem(
-            writer=SYSTEM_MEMORY_WRITER,
+            named_agent_type=MEM_REVIEW_AGENT_TYPE,
+            agent_id="memreview_1",
+            memory_config=MEMORY_CONFIG,
+            bank=bank,
             canonical_user_id=PERSON,
-            memory_id=after.memory_id,
-            fact_text=updated_text,
-            expected_record_digest=digest_before,
         )
-    enqueued_after_edit = enqueue_fact_summary_review_job(
-        memory_review_store=review_store,
-        pinned_memory_repository=pinned_repo,
-        team_id=TEAM,
-        named_agent_type="TeamLead",
-        agent_id="lead_1",
-        is_team_lead=True,
-        task=Task(task_id="t_after2", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
-        msg_meta=MessageMeta(
-            conversation_id="conv_l2",
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id=PERSON),
-        ),
-        canonical_user_id=PERSON,
-        task_status="completed",
-        memory_config=MEMORY_CONFIG,
-        bank=bank,
-    )
-    assert enqueued_after_edit is not None
+        assert audit_job is not None
+
+        reviewer = SimpleNamespace(
+            id="memreview_1",
+            name="MemReviewAgent",
+            team_id=TEAM,
+            named_agent_type=MEM_REVIEW_AGENT_TYPE,
+            logger=log,
+            memory_config=MEMORY_CONFIG,
+            authorization_config={"enabled": False},
+            task_manager=SignedTaskManager(team_id=TEAM, person_id=PERSON, storage_settings=storage),
+            stores=AgentStoreRegistry(
+                conversation_store=conv_store,
+                memory_review_store=review_store,
+                pinned_memory_repository=pinned_repo,
+            ),
+        )
+        set_agent_ref(reviewer)
+        try:
+            ok, payload = _call_memory(
+                action="clear_summary",
+                bank=bank,
+                memory_id=fact_before.memory_id,
+                record_digest=digest_before,
+                review_job_id=audit_job.job_id,
+            )
+        finally:
+            set_agent_ref(None)
+
+        assert ok is True, payload
+        assert payload["ok"] is True
+        assert payload["summary_text"] is None
+        assert payload["record_digest"] == digest_before
+
+        rows = (
+            pinned_repo.list_coremem(team_id=TEAM)
+            if bank == "coremem"
+            else pinned_repo.list_usermem(canonical_user_id=PERSON)
+        )
+        assert len(rows) == 1
+        after = rows[0]
+        assert after.fact_text == long_fact
+        assert after.updated_at_utc == updated_before
+        assert pinned_memory_record_digest(after) == digest_before
+        assert after.summary_text is None
+        assert after.has_current_summary() is False
+        assert after.summary_declined_sha256 == fact_text_sha256(long_fact)
+
+        with pinned_repo._connect() as conn:  # type: ignore[attr-defined]
+            events_after = conn.execute("SELECT COUNT(*) FROM pinned_memory_fact_events").fetchone()[0]
+        assert events_after == events_before
+
+        epoch_after = conv_store.get_latest_context_epoch("conv_l2")
+        assert epoch_after is not None
+        assert epoch_after["base_snapshot_json"] is None
+        assert epoch_after["rebake_required"] is True
+        assert epoch_after["rebake_reason"] == "memory_summary_cleared"
+
+        enqueued_again = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamLead",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=Task(task_id="t_after", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
+            msg_meta=MessageMeta(
+                conversation_id="conv_l2",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id=PERSON),
+            ),
+            canonical_user_id=PERSON,
+            task_status="completed",
+            memory_config=MEMORY_CONFIG,
+            bank=bank,
+        )
+        assert enqueued_again is None
+
+        updated_text = long_fact + " Notify on-call before promoting."
+        if bank == "coremem":
+            pinned_repo.replace_coremem(
+                writer=SYSTEM_MEMORY_WRITER,
+                team_id=TEAM,
+                memory_id=after.memory_id,
+                fact_text=updated_text,
+                expected_record_digest=digest_before,
+            )
+        else:
+            pinned_repo.replace_usermem(
+                writer=SYSTEM_MEMORY_WRITER,
+                canonical_user_id=PERSON,
+                memory_id=after.memory_id,
+                fact_text=updated_text,
+                expected_record_digest=digest_before,
+            )
+        enqueued_after_edit = enqueue_fact_summary_review_job(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            team_id=TEAM,
+            named_agent_type="TeamLead",
+            agent_id="lead_1",
+            is_team_lead=True,
+            task=Task(task_id="t_after2", task_type=MessageMetaType.REQUEST, problem_statement="hi"),
+            msg_meta=MessageMeta(
+                conversation_id="conv_l2",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id=PERSON),
+            ),
+            canonical_user_id=PERSON,
+            task_status="completed",
+            memory_config=MEMORY_CONFIG,
+            bank=bank,
+        )
+        assert enqueued_after_edit is not None
 
 
 def test_clear_summary_enforces_stale_digest_and_memreview_job_scoping(
@@ -569,5 +572,49 @@ def test_clear_summary_enforces_stale_digest_and_memreview_job_scoping(
             review_job_id=fs_job.review_job_id,
         )
         assert ok is True, cleared
+    finally:
+        set_agent_ref(None)
+
+    # TeamLead (TeamArchitect) can call clear_summary directly without a review_job_id.
+    lead_fact = pinned_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=PERSON,
+        fact_text="Lead-owned preference: always include cost breakdown tables in quarterly reviews.",
+        capacity=20,
+    ).fact
+    lead_digest = pinned_memory_record_digest(lead_fact)
+    pinned_repo.summarize_usermem(
+        canonical_user_id=PERSON,
+        memory_id=lead_fact.memory_id,
+        summary_text="Include cost breakdown.",
+        expected_record_digest=lead_digest,
+        max_summary_chars=120,
+        allowed_fact_text_hashes=(fact_text_sha256(lead_fact.fact_text),),
+    )
+    team_lead = SimpleNamespace(
+        id="lead_1",
+        name="TeamLead",
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        logger=log,
+        memory_config=MEMORY_CONFIG,
+        authorization_config={"enabled": False},
+        task_manager=SignedTaskManager(team_id=TEAM, person_id=PERSON, storage_settings=storage),
+        stores=AgentStoreRegistry(
+            conversation_store=conv_store,
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+        ),
+    )
+    set_agent_ref(team_lead)
+    try:
+        ok, lead_cleared = _call_memory(
+            action="clear_summary",
+            bank="usermem",
+            memory_id=lead_fact.memory_id,
+            record_digest=lead_digest,
+        )
+        assert ok is True, lead_cleared
+        assert lead_cleared["summary_text"] is None
     finally:
         set_agent_ref(None)

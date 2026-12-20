@@ -230,10 +230,10 @@ def test_conversation_offload_and_epoch_commit_bind_drop_inactive_and_release_on
         owner_canonical_user_id=ALICE,
     )
     ep1_id = ep1["context_epoch_id"]
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(live_art.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(live_art.artifact_id, system_override=True)] == [
         (REF_KIND_CONTEXT_EPOCH, ep1_id)
     ]
-    assert art_repo.list_references(dead_art.artifact_id) == []
+    assert art_repo.list_references(dead_art.artifact_id, system_override=True) == []
     assert dead_path not in str(ep1.get("rehydration_manifest") or "")
 
     # Path 1: Cap pruning inside commit_context_epoch releases pruned epoch's reference.
@@ -253,7 +253,7 @@ def test_conversation_offload_and_epoch_commit_bind_drop_inactive_and_release_on
         )
         prior_id = nxt["context_epoch_id"]
     # ep1 was pruned by MAX_CONTEXT_EPOCHS_PER_CONVERSATION -> live_art reference released!
-    assert art_repo.list_references(live_art.artifact_id) == []
+    assert art_repo.list_references(live_art.artifact_id, system_override=True) == []
 
     # Path 2: prune_conversation_turns_for_cleanup_in_tx releases epoch references.
     ep_clean = conv_store.commit_context_epoch(
@@ -268,7 +268,7 @@ def test_conversation_offload_and_epoch_commit_bind_drop_inactive_and_release_on
         trigger="post_turn",
         owner_canonical_user_id=ALICE,
     )
-    assert len(art_repo.list_references(live_art.artifact_id)) == 1
+    assert len(art_repo.list_references(live_art.artifact_id, system_override=True)) == 1
     with conv_store._repository._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         prune_conversation_turns_for_cleanup_in_tx(
@@ -282,7 +282,7 @@ def test_conversation_offload_and_epoch_commit_bind_drop_inactive_and_release_on
         )
         conn.commit()
     assert ep_clean["context_epoch_id"]
-    assert art_repo.list_references(live_art.artifact_id) == []
+    assert art_repo.list_references(live_art.artifact_id, system_override=True) == []
 
     # Path 3: delete_conversation_turn_batch_in_tx (deleting empty conversation) releases epoch references.
     conv_store.ensure_thread(
@@ -319,7 +319,7 @@ def test_conversation_offload_and_epoch_commit_bind_drop_inactive_and_release_on
         trigger="post_turn",
         owner_canonical_user_id=ALICE,
     )
-    assert len(art_repo.list_references(live_art.artifact_id)) == 1
+    assert len(art_repo.list_references(live_art.artifact_id, system_override=True)) == 1
     with conv_store._repository._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         delete_conversation_turn_batch_in_tx(
@@ -335,7 +335,7 @@ def test_conversation_offload_and_epoch_commit_bind_drop_inactive_and_release_on
             has_provenance_taint=False,
         )
         conn.commit()
-    assert art_repo.list_references(live_art.artifact_id) == []
+    assert art_repo.list_references(live_art.artifact_id, system_override=True) == []
 
     # Path 4: _prune_conversation_context_epochs_legacy in manager_retention releases epoch references.
     conv_store.ensure_thread(
@@ -372,7 +372,7 @@ def test_conversation_offload_and_epoch_commit_bind_drop_inactive_and_release_on
         trigger="post_turn",
         owner_canonical_user_id=ALICE,
     )
-    assert len(art_repo.list_references(live_art.artifact_id)) == 1
+    assert len(art_repo.list_references(live_art.artifact_id, system_override=True)) == 1
     rule = rule_by_id("conversation_context_epochs_legacy")
     rule_keep1 = SimpleNamespace(**{**rule.__dict__, "keep_newest": 1})
     import time
@@ -389,7 +389,7 @@ def test_conversation_offload_and_epoch_commit_bind_drop_inactive_and_release_on
     )
     outcome = _prune_conversation_context_epochs_legacy(settings, ctx)
     assert outcome.rows == 1
-    assert art_repo.list_references(live_art.artifact_id) == []
+    assert art_repo.list_references(live_art.artifact_id, system_override=True) == []
 
 
 def test_objective_plan_and_memory_bind_and_release_artifact_references_end_to_end(
@@ -422,10 +422,11 @@ def test_objective_plan_and_memory_bind_and_release_artifact_references_end_to_e
         horizon=ObjectiveHorizon.FINITE,
         owner_agent_id="lead_1",
         team_id=TEAM,
+        owner_canonical_user_id=ALICE,
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
     )
     obj_repo.insert_objective(obj)
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id, system_override=True)] == [
         (REF_KIND_OBJECTIVE, "lead_1::obj_1")
     ]
     # Expired sweep skips artifact while Objective is active.
@@ -442,7 +443,7 @@ def test_objective_plan_and_memory_bind_and_release_artifact_references_end_to_e
         owner_agent_id="lead_1",
         change=lambda rec: (setattr(rec, "status", ObjectiveStatus.SATISFIED) or True),
     )
-    assert art_repo.list_references(art.artifact_id) == []
+    assert art_repo.list_references(art.artifact_id, system_override=True) == []
 
     # Re-activating + deleting via delete_objective_record_in_tx also releases ref.
     obj_repo.change_objective(
@@ -450,33 +451,50 @@ def test_objective_plan_and_memory_bind_and_release_artifact_references_end_to_e
         owner_agent_id="lead_1",
         change=lambda rec: (setattr(rec, "status", ObjectiveStatus.ACTIVE) or True),
     )
-    assert len(art_repo.list_references(art.artifact_id)) == 1
+    assert len(art_repo.list_references(art.artifact_id, system_override=True)) == 1
     with art_repo._write() as conn:
         delete_objective_record_in_tx(conn, SQLITE, objective_record_id="lead_1::obj_1")
-    assert art_repo.list_references(art.artifact_id) == []
+    assert art_repo.list_references(art.artifact_id, system_override=True) == []
 
     # 2. Plan binds on save_plan -> completing releases -> delete_plan_record_in_tx releases!
+    conv_store_p = ConversationStore(
+        db_path=str(tmp_path / "records.db"),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        logger=log,
+        storage_settings=settings,
+    )
+    conv_store_p.ensure_thread(
+        conversation_id="conv_plan_1",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id="t_1",
+    )
     plan = PlanRecord(
         plan_id="plan_1",
         owner_agent_id="lead_1",
         team_id=TEAM,
         root_task_id="t_1",
+        root_conversation_id="conv_plan_1",
         plan_summary=f"Review output at {art_path}",
         status=PlanStatus.ACTIVE,
     )
     plan_repo.save_plan(plan)
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id, system_override=True)] == [
         (REF_KIND_PLAN, "lead_1::plan_1")
     ]
     plan_done = plan.model_copy(update={"status": PlanStatus.COMPLETED})
     plan_repo.save_plan(plan_done)
-    assert art_repo.list_references(art.artifact_id) == []
+    assert art_repo.list_references(art.artifact_id, system_override=True) == []
 
     plan_repo.save_plan(plan)
-    assert len(art_repo.list_references(art.artifact_id)) == 1
+    assert len(art_repo.list_references(art.artifact_id, system_override=True)) == 1
     with art_repo._write() as conn:
         delete_plan_record_in_tx(conn, SQLITE, plan_record_id="lead_1::plan_1")
-    assert art_repo.list_references(art.artifact_id) == []
+    assert art_repo.list_references(art.artifact_id, system_override=True) == []
 
     # 3. Pinned memory binds on create, updates on replace, and releases on delete!
     mem = mem_repo.create_usermem(
@@ -485,7 +503,7 @@ def test_objective_plan_and_memory_bind_and_release_artifact_references_end_to_e
         fact_text=f"Reference benchmark stored at {art_path}",
         capacity=10,
     ).fact
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id, system_override=True)] == [
         (REF_KIND_MEMORY, mem.fact_uuid)
     ]
     replaced = mem_repo.replace_usermem(
@@ -496,7 +514,7 @@ def test_objective_plan_and_memory_bind_and_release_artifact_references_end_to_e
         expected_record_digest=pinned_memory_record_digest(mem),
     )
     assert replaced is not None
-    assert art_repo.list_references(art.artifact_id) == []
+    assert art_repo.list_references(art.artifact_id, system_override=True) == []
 
     # Re-add path in metadata and verify delete releases it.
     replaced2 = mem_repo.replace_usermem(
@@ -507,14 +525,14 @@ def test_objective_plan_and_memory_bind_and_release_artifact_references_end_to_e
         expected_record_digest=pinned_memory_record_digest(replaced.fact),
     )
     assert replaced2 is not None
-    assert len(art_repo.list_references(art.artifact_id)) == 1
+    assert len(art_repo.list_references(art.artifact_id, system_override=True)) == 1
     mem_repo.delete_usermem(
         writer=SYSTEM_MEMORY_WRITER,
         canonical_user_id=ALICE,
         memory_id=mem.memory_id,
         expected_record_digest=pinned_memory_record_digest(replaced2.fact),
     )
-    assert art_repo.list_references(art.artifact_id) == []
+    assert art_repo.list_references(art.artifact_id, system_override=True) == []
 
     # With all references released, the expired sweep soft-deletes art cleanly.
     s_final = art_repo.sweep_expired_artifacts(
@@ -556,13 +574,14 @@ def test_objectives_and_plans_protect_task_artifacts_without_paths_in_text_and_h
         horizon=ObjectiveHorizon.FINITE,
         owner_agent_id="lead_old",
         team_id=TEAM,
+        owner_canonical_user_id=ALICE,
         related_task_ids=["T_obj"],
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
     )
     obj_repo.insert_objective(obj)
     # Archive T_obj -> task ref gone, Objective ref still protects art_obj!
     assert release_task_artifacts(art_repo, "T_obj") == 1
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_obj.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_obj.artifact_id, system_override=True)] == [
         (REF_KIND_OBJECTIVE, "lead_old::obj_task_ref")
     ]
     s_protected = art_repo.sweep_expired_artifacts(
@@ -587,7 +606,7 @@ def test_objectives_and_plans_protect_task_artifacts_without_paths_in_text_and_h
             == 1
         )
         conn.commit()
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_obj.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_obj.artifact_id, system_override=True)] == [
         (REF_KIND_OBJECTIVE, "lead_new::obj_task_ref")
     ]
 
@@ -597,7 +616,7 @@ def test_objectives_and_plans_protect_task_artifacts_without_paths_in_text_and_h
         owner_agent_id="lead_new",
         change=lambda rec: (setattr(rec, "status", ObjectiveStatus.SATISFIED) or True),
     )
-    assert art_repo.list_references(art_obj.artifact_id) == []
+    assert art_repo.list_references(art_obj.artifact_id, system_override=True) == []
     s_obj_done = art_repo.sweep_expired_artifacts(
         cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
         soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
@@ -605,6 +624,22 @@ def test_objectives_and_plans_protect_task_artifacts_without_paths_in_text_and_h
     assert s_obj_done.soft_deleted_ids == (art_obj.artifact_id,)
 
     # Same for Plan with root_task_id="T_plan" and NO paths in text + owner rebind!
+    conv_plan = ConversationStore(
+        db_path=str(tmp_path / "obj_plan_tasks.db"),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        logger=log,
+        storage_settings=settings,
+    )
+    conv_plan.ensure_thread(
+        conversation_id="conv_plan_task",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        owner_agent_id="lead_old",
+        owner_agent_name="TeamLead",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id="T_plan",
+    )
     art_plan = art_repo.register_artifact(
         team_id=TEAM,
         storage_path=str(tmp_path / "state" / "tool_results" / "T_plan" / "res2" / "manifest.json"),
@@ -619,12 +654,13 @@ def test_objectives_and_plans_protect_task_artifacts_without_paths_in_text_and_h
         owner_agent_id="lead_old",
         team_id=TEAM,
         root_task_id="T_plan",
+        root_conversation_id="conv_plan_task",
         plan_summary="Execute research plan.",  # NO file paths in text!
         status=PlanStatus.ACTIVE,
     )
     plan_repo.save_plan(plan)
     assert release_task_artifacts(art_repo, "T_plan") == 1
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_plan.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_plan.artifact_id, system_override=True)] == [
         (REF_KIND_PLAN, "lead_old::plan_task_ref")
     ]
     rebound_plan = plan.model_copy(update={"owner_agent_id": "lead_new"})
@@ -641,11 +677,11 @@ def test_objectives_and_plans_protect_task_artifacts_without_paths_in_text_and_h
             == 1
         )
         conn.commit()
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_plan.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_plan.artifact_id, system_override=True)] == [
         (REF_KIND_PLAN, "lead_new::plan_task_ref")
     ]
     plan_repo.save_plan(rebound_plan.model_copy(update={"status": PlanStatus.COMPLETED}))
-    assert art_repo.list_references(art_plan.artifact_id) == []
+    assert art_repo.list_references(art_plan.artifact_id, system_override=True) == []
 
 
 def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_scope_and_paging(
@@ -724,7 +760,9 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         "m_unknown_task",
         "z_finished_task",
     ):
-        assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_TASK, ref_id=tid, team_id=TEAM)
+        assert art_repo.add_reference(
+            art.artifact_id, ref_kind=REF_KIND_TASK, ref_id=tid, team_id=TEAM, system_override=True
+        )
 
     # 2. Context epoch references (1 live, 1 stale):
     live_ep = conv_store.commit_context_epoch(
@@ -740,9 +778,11 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         owner_canonical_user_id=ALICE,
     )
     live_ep_id = live_ep["context_epoch_id"]
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_CONTEXT_EPOCH, ref_id=live_ep_id, team_id=TEAM)
     assert art_repo.add_reference(
-        art.artifact_id, ref_kind=REF_KIND_CONTEXT_EPOCH, ref_id="ep_missing_stale", team_id=TEAM
+        art.artifact_id, ref_kind=REF_KIND_CONTEXT_EPOCH, ref_id=live_ep_id, team_id=TEAM, system_override=True
+    )
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_CONTEXT_EPOCH, ref_id="ep_missing_stale", team_id=TEAM, system_override=True
     )
 
     # 3. Objective references (1 live, 1 satisfied/terminal, 1 missing):
@@ -754,6 +794,7 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         horizon=ObjectiveHorizon.FINITE,
         owner_agent_id="lead_1",
         team_id=TEAM,
+        owner_canonical_user_id=ALICE,
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
     )
     done_obj = ObjectiveRecord(
@@ -765,14 +806,19 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         status=ObjectiveStatus.SATISFIED,
         owner_agent_id="lead_1",
         team_id=TEAM,
+        owner_canonical_user_id=ALICE,
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
     )
     obj_repo.insert_objective(live_obj)
     obj_repo.insert_objective(done_obj)
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_live", team_id=TEAM)
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_done", team_id=TEAM)
     assert art_repo.add_reference(
-        art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_missing", team_id=TEAM
+        art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_live", team_id=TEAM, system_override=True
+    )
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_done", team_id=TEAM, system_override=True
+    )
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_OBJECTIVE, ref_id="lead_1::obj_missing", team_id=TEAM, system_override=True
     )
 
     # 4. Plan references (1 live, 1 completed/terminal, 1 missing):
@@ -790,9 +836,15 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
     )
     plan_repo.save_plan(live_plan)
     plan_repo.save_plan(done_plan)
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_live", team_id=TEAM)
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_done", team_id=TEAM)
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_missing", team_id=TEAM)
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_live", team_id=TEAM, system_override=True
+    )
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_done", team_id=TEAM, system_override=True
+    )
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_PLAN, ref_id="lead_1::plan_missing", team_id=TEAM, system_override=True
+    )
 
     # 5. Memory references (1 live, 1 stale):
     live_mem = mem_repo.create_usermem(
@@ -801,8 +853,12 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         fact_text="Active user fact.",
         capacity=10,
     ).fact
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_MEMORY, ref_id=live_mem.fact_uuid, team_id=TEAM)
-    assert art_repo.add_reference(art.artifact_id, ref_kind=REF_KIND_MEMORY, ref_id="fact_deleted_stale", team_id=TEAM)
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_MEMORY, ref_id=live_mem.fact_uuid, team_id=TEAM, system_override=True
+    )
+    assert art_repo.add_reference(
+        art.artifact_id, ref_kind=REF_KIND_MEMORY, ref_id="fact_deleted_stale", team_id=TEAM, system_override=True
+    )
 
     # Finished task in ANOTHER team -> MUST NOT be touched when reconciling TEAM!
     other_art = art_repo.register_artifact(
@@ -811,7 +867,11 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         owner_canonical_user_id=ALICE,
     )
     assert art_repo.add_reference(
-        other_art.artifact_id, ref_kind=REF_KIND_TASK, ref_id="z_other_finished", team_id="team_other"
+        other_art.artifact_id,
+        ref_kind=REF_KIND_TASK,
+        ref_id="z_other_finished",
+        team_id="team_other",
+        system_override=True,
     )
     now_iso = datetime.now(timezone.utc).isoformat()
     with art_repo._write() as conn:
@@ -854,7 +914,7 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         REF_KIND_PLAN: 2,
         REF_KIND_MEMORY: 1,
     }
-    remaining = {(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id)}
+    remaining = {(r.ref_kind, r.ref_id) for r in art_repo.list_references(art.artifact_id, system_override=True)}
     assert remaining == {
         (REF_KIND_TASK, "a_still_active"),
         (REF_KIND_TASK, "b_open_delegated"),
@@ -866,7 +926,9 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         (REF_KIND_MEMORY, live_mem.fact_uuid),
     }
     # Other team's reference is untouched.
-    assert [r.ref_id for r in art_repo.list_references(other_art.artifact_id)] == ["z_other_finished"]
+    assert [r.ref_id for r in art_repo.list_references(other_art.artifact_id, system_override=True)] == [
+        "z_other_finished"
+    ]
 
 
 def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_path: Path) -> None:
@@ -887,6 +949,7 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
         horizon=ObjectiveHorizon.FINITE,
         owner_agent_id="lead_1",
         team_id=TEAM,
+        owner_canonical_user_id=ALICE,
         related_task_ids=["T_real_obj"],
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
     )
@@ -900,6 +963,7 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
         horizon=ObjectiveHorizon.FINITE,
         owner_agent_id="lead_2",
         team_id="team_other",
+        owner_canonical_user_id=ALICE,
         related_task_ids=["T_real_obj"],
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
     )
@@ -918,7 +982,7 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
 
     # Archive T_real_obj -> atomic handoff gives (objective, lead_1::obj_real) before dropping (task, T_real_obj).
     assert release_task_artifacts(art_repo, "T_real_obj") == 1
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_obj.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_obj.artifact_id, system_override=True)] == [
         (REF_KIND_OBJECTIVE, "lead_1::obj_real")
     ]
     sweep_active = art_repo.sweep_expired_artifacts(
@@ -934,7 +998,7 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
         owner_agent_id="lead_1",
         change=lambda rec: (setattr(rec, "status", ObjectiveStatus.SATISFIED) or True),
     )
-    assert art_repo.list_references(art_obj.artifact_id) == []
+    assert art_repo.list_references(art_obj.artifact_id, system_override=True) == []
     sweep_done = art_repo.sweep_expired_artifacts(
         cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
         soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
@@ -942,11 +1006,28 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
     assert sweep_done.soft_deleted_ids == (art_obj.artifact_id,)
 
     # 2. Real Plan step task order: save Plan with step task "T_real_step" FIRST, offload AFTER, archive WITHOUT saving Plan again.
+    conv_real = ConversationStore(
+        db_path=str(tmp_path / "real_order_handoff.db"),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        logger=log,
+        storage_settings=settings,
+    )
+    conv_real.ensure_thread(
+        conversation_id="conv_real_plan",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id="T_plan_root",
+    )
     plan = PlanRecord(
         plan_id="plan_real",
         owner_agent_id="lead_1",
         team_id=TEAM,
         root_task_id="T_plan_root",
+        root_conversation_id="conv_real_plan",
         plan_steps=[
             PlanStepRecord(
                 title="Fetch benchmarks",
@@ -968,7 +1049,7 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
         created_at_utc="2025-01-01T00:00:00+00:00",
     )
     assert release_task_artifacts(art_repo, "T_real_step") == 1
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_plan.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_plan.artifact_id, system_override=True)] == [
         (REF_KIND_PLAN, "lead_1::plan_real")
     ]
     sweep_plan_active = art_repo.sweep_expired_artifacts(
@@ -977,7 +1058,7 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
     )
     assert sweep_plan_active.soft_deleted_ids == ()
     plan_repo.save_plan(plan.model_copy(update={"status": PlanStatus.COMPLETED}))
-    assert art_repo.list_references(art_plan.artifact_id) == []
+    assert art_repo.list_references(art_plan.artifact_id, system_override=True) == []
     sweep_plan_done = art_repo.sweep_expired_artifacts(
         cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
         soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
@@ -993,6 +1074,7 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
         horizon=ObjectiveHorizon.FINITE,
         owner_agent_id="lead_1",
         team_id=TEAM,
+        owner_canonical_user_id=ALICE,
         related_task_ids=["T_crash"],
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
     )
@@ -1014,7 +1096,7 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
             "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch_crash', 'T_crash', 'completed')"
         )
     assert reconcile_durable_stale_artifact_references(art_repo, team_id=TEAM) == {REF_KIND_TASK: 1}
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_crash.artifact_id)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(art_crash.artifact_id, system_override=True)] == [
         (REF_KIND_OBJECTIVE, "lead_1::obj_crash")
     ]
 
@@ -1038,6 +1120,7 @@ def test_standing_and_recurring_objectives_cap_protected_related_tasks(tmp_path:
         horizon=ObjectiveHorizon.STANDING,
         owner_agent_id="lead_1",
         team_id=TEAM,
+        owner_canonical_user_id=ALICE,
         created_by_task_id="T_create",
         recovery_task_ids=["T_recovery"],
         related_task_ids=related,
@@ -1078,19 +1161,19 @@ def test_standing_and_recurring_objectives_cap_protected_related_tasks(tmp_path:
     aid_keep_last = _reg_and_archive(related[-1])  # newest
 
     for kept_id in (aid_create, aid_recovery):
-        assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(kept_id)] == [
+        assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(kept_id, system_override=True)] == [
             (REF_KIND_OBJECTIVE, "lead_1::obj_standing")
         ]
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(aid_plan_root)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(aid_plan_root, system_override=True)] == [
         (REF_KIND_PLAN, "lead_1::plan_standing")
     ]
     for kept_both in (aid_keep_first, aid_keep_last):
-        assert {(r.ref_kind, r.ref_id) for r in art_repo.list_references(kept_both)} == {
+        assert {(r.ref_kind, r.ref_id) for r in art_repo.list_references(kept_both, system_override=True)} == {
             (REF_KIND_OBJECTIVE, "lead_1::obj_standing"),
             (REF_KIND_PLAN, "lead_1::plan_standing"),
         }
-    assert art_repo.list_references(aid_old_1) == []
-    assert art_repo.list_references(aid_old_5) == []
+    assert art_repo.list_references(aid_old_1, system_override=True) == []
+    assert art_repo.list_references(aid_old_5, system_override=True) == []
 
     sweep = art_repo.sweep_expired_artifacts(
         cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
@@ -1107,12 +1190,13 @@ def test_standing_and_recurring_objectives_cap_protected_related_tasks(tmp_path:
         horizon=ObjectiveHorizon.RECURRING,
         owner_agent_id="lead_1",
         team_id=TEAM,
+        owner_canonical_user_id=ALICE,
         related_task_ids=["R_01"],
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Sent")],
     )
     obj_repo.insert_objective(rec_obj)
     aid_r01 = _reg_and_archive("R_01")
-    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(aid_r01)] == [
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(aid_r01, system_override=True)] == [
         (REF_KIND_OBJECTIVE, "lead_1::obj_recurring")
     ]
     # Link cap more runs (R_02..R_21), pushing R_01 out of the protected window.
@@ -1122,7 +1206,7 @@ def test_standing_and_recurring_objectives_cap_protected_related_tasks(tmp_path:
         owner_agent_id="lead_1",
         change=lambda rec: (rec.related_task_ids.extend(extra_runs) or True),
     )
-    assert art_repo.list_references(aid_r01) == []
+    assert art_repo.list_references(aid_r01, system_override=True) == []
 
 
 def test_memory_undo_replace_invalidates_layer2_before_syncing_artifact_refs(
@@ -1169,3 +1253,361 @@ def test_memory_undo_replace_invalidates_layer2_before_syncing_artifact_refs(
 
     mem_repo.undo_memory_event(replaced.event_id, writer=SYSTEM_MEMORY_WRITER)
     assert call_order == ["invalidate_layer2", "sync_artifacts"]
+
+
+def test_cross_person_and_cross_team_artifact_path_pinning_refused(tmp_path: Path) -> None:
+    """Another person or another team mentioning Alice's artifact path cannot pin it against sweep or History Cleanup."""
+    settings = _settings(tmp_path, "cross_pin.db")
+    log = logging.getLogger("test_cross_pin")
+    art_repo = create_artifact_repository(settings, logger=log)
+    obj_repo = create_objective_repository(settings, logger=log)
+    plan_repo = create_plan_repository(settings, logger=log)
+    mem_repo = SqlitePinnedMemoryRepository(str(tmp_path / "cross_pin.db"), logger=log)
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "cross_pin.db"),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        logger=log,
+        storage_settings=settings,
+    )
+
+    alice_path = str(tmp_path / "state" / "tool_results" / "t_alice_secret" / "r1" / "manifest.json")
+    alice_art = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=alice_path,
+        owner_canonical_user_id=ALICE,
+        source_task_id="t_alice_secret",
+        retention_class=RETENTION_TASK,
+        created_at_utc="2025-01-01T00:00:00+00:00",
+    )
+
+    # 1. Bob mentions Alice's path in Bob's usermem -> MUST NOT pin Alice's artifact.
+    mem_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id="usr_bob",
+        fact_text=f"Look at {alice_path}",
+        capacity=10,
+    )
+    # 2. Team coremem mentions Alice's personal path -> MUST NOT pin Alice's personal artifact.
+    mem_repo.create_coremem(
+        writer=SYSTEM_MEMORY_WRITER,
+        team_id=TEAM,
+        fact_text=f"Team note mentioning {alice_path}",
+        capacity=10,
+    )
+    # 3. Bob's Objective, team-shared Objective, and other-team Objective -> MUST NOT pin Alice's artifact.
+    for oid, owner, tid in (
+        ("obj_bob", "usr_bob", TEAM),
+        ("obj_team_shared", None, TEAM),
+        ("obj_other_team", ALICE, "team_other"),
+    ):
+        obj_repo.insert_objective(
+            ObjectiveRecord(
+                objective_id=oid,
+                title=oid,
+                desired_outcome=f"Cite {alice_path}",
+                why="Pin attempt",
+                horizon=ObjectiveHorizon.FINITE,
+                owner_agent_id="lead_1",
+                team_id=tid,
+                owner_canonical_user_id=owner,
+                related_task_ids=["t_alice_secret"],
+                success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+            )
+        )
+    # 4. Bob's Plan and context epoch mention Alice's path -> MUST NOT pin Alice's artifact.
+    conv_store.ensure_thread(
+        conversation_id="conv_bob",
+        team_id=TEAM,
+        owner_canonical_user_id="usr_bob",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        requester_name="Bob",
+        requester_id="usr_bob",
+        root_task_id="t_bob",
+    )
+    plan_repo.save_plan(
+        PlanRecord(
+            plan_id="plan_bob",
+            owner_agent_id="lead_1",
+            team_id=TEAM,
+            root_task_id="t_bob",
+            root_conversation_id="conv_bob",
+            plan_summary=f"Steal {alice_path}",
+            related_task_ids=["t_alice_secret"],
+            status=PlanStatus.ACTIVE,
+        )
+    )
+    conv_store.commit_context_epoch(
+        conversation_id="conv_bob",
+        expected_epoch_id=None,
+        through_turn_index=1,
+        preserved_suffix_start_turn=2,
+        summary_markdown="Bob epoch",
+        summary_json={"summary_markdown": "Bob epoch"},
+        rehydration_manifest=[{"artifact_manifest_path": alice_path}],
+        compactor_type="heuristic_sliding_window",
+        trigger="post_turn",
+        owner_canonical_user_id="usr_bob",
+    )
+
+    assert art_repo.list_references(alice_art.artifact_id, system_override=True) == []
+    sweep = art_repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert sweep.soft_deleted_ids == (alice_art.artifact_id,)
+
+
+def test_departure_hold_survives_stale_reconciliation_and_restores_intact(tmp_path: Path) -> None:
+    """reconcile_durable_stale_references preserves held memory/epoch/task references on both held personal and team-shared artifacts."""
+    from storage.person_departure_repository import PersonDepartureRepository
+
+    settings = _settings(tmp_path, "depart_reconcile.db")
+    log = logging.getLogger("test_depart_reconcile")
+    art_repo = create_artifact_repository(settings, logger=log)
+    mem_repo = SqlitePinnedMemoryRepository(str(tmp_path / "depart_reconcile.db"), logger=log)
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "depart_reconcile.db"),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        logger=log,
+        storage_settings=settings,
+    )
+    dep_repo = PersonDepartureRepository(settings)
+
+    alice_path = str(tmp_path / "state" / "tool_results" / "t_hold_1" / "alice" / "manifest.json")
+    team_path = str(tmp_path / "state" / "tool_results" / "t_hold_2" / "shared" / "manifest.json")
+    alice_art = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=alice_path,
+        owner_canonical_user_id=ALICE,
+        retention_class=RETENTION_TASK,
+        created_at_utc="2025-01-01T00:00:00+00:00",
+    )
+    team_art = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=team_path,
+        owner_canonical_user_id="",
+        retention_class=RETENTION_TASK,
+        created_at_utc="2025-01-01T00:00:00+00:00",
+    )
+
+    mem = mem_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        fact_text=f"Keep output {alice_path}",
+        capacity=10,
+    ).fact
+    conv_store.ensure_thread(
+        conversation_id="conv_depart",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id="t_hold_1",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_depart",
+        task_id="t_hold_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        correlation_id="c_hold_1",
+        problem_text="Work",
+        task_status="running",
+        owner_canonical_user_id=ALICE,
+    )
+    ep = conv_store.commit_context_epoch(
+        conversation_id="conv_depart",
+        expected_epoch_id=None,
+        through_turn_index=1,
+        preserved_suffix_start_turn=2,
+        summary_markdown="Departing epoch",
+        summary_json={"summary_markdown": "Departing epoch"},
+        rehydration_manifest=[
+            {"artifact_manifest_path": alice_path},
+            {"artifact_manifest_path": team_path},
+        ],
+        compactor_type="heuristic_sliding_window",
+        trigger="post_turn",
+        owner_canonical_user_id=ALICE,
+    )
+
+    dep_repo.hold_person_records(TEAM, ALICE, at=datetime.now(timezone.utc))
+    removed = reconcile_durable_stale_artifact_references(art_repo, team_id=TEAM)
+    assert removed == {}
+
+    sweep_during_hold = art_repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert sweep_during_hold.soft_deleted_ids == ()
+
+    dep_repo.restore_person_records(TEAM, ALICE)
+    alice_refs = {(r.ref_kind, r.ref_id) for r in art_repo.list_references(alice_art.artifact_id, system_override=True)}
+    team_refs = {(r.ref_kind, r.ref_id) for r in art_repo.list_references(team_art.artifact_id, system_override=True)}
+    assert (REF_KIND_MEMORY, mem.fact_uuid) in alice_refs
+    assert (REF_KIND_CONTEXT_EPOCH, ep["context_epoch_id"]) in alice_refs
+    assert (REF_KIND_CONTEXT_EPOCH, ep["context_epoch_id"]) in team_refs
+    sweep_after_restore = art_repo.sweep_expired_artifacts(
+        cutoffs_by_class={RETENTION_TASK: "2026-01-01T00:00:00+00:00"},
+        soft_delete_grace_cutoff_utc="2000-01-01T00:00:00+00:00",
+    )
+    assert sweep_after_restore.soft_deleted_ids == ()
+
+
+def test_canonical_lock_order_in_pinned_memory_and_manager_retention(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """PinnedMemoryRepository and manager_retention follow total lock order: threads -> rows -> artifact lock -> coordination lock."""
+    from storage import manager_retention as mr_mod
+    from storage import pinned_memory_repository as pm_mod
+    from storage.pinned_memory_repository import fact_text_sha256
+
+    db_path = str(tmp_path / "canonical_lock.db")
+    log = logging.getLogger("test_canonical_lock")
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    art_repo = create_artifact_repository(settings, logger=log)
+    mem_repo = SqlitePinnedMemoryRepository(db_path, logger=log)
+    conv_store = ConversationStore(
+        db_path=db_path,
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        logger=log,
+        storage_settings=settings,
+    )
+
+    art_path = str(tmp_path / "state" / "tool_results" / "t_lock" / "x" / "manifest.json")
+    art_repo.register_artifact(team_id=TEAM, storage_path=art_path, owner_canonical_user_id=ALICE)
+
+    live_fact = mem_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        fact_text=f"Long live fact referencing {art_path} with details for summary clearing.",
+        capacity=10,
+    ).fact
+    digest = pinned_memory_record_digest(live_fact)
+    mem_repo.summarize_usermem(
+        canonical_user_id=ALICE,
+        memory_id=live_fact.memory_id,
+        summary_text="Short summary.",
+        expected_record_digest=digest,
+        max_summary_chars=120,
+        allowed_fact_text_hashes=(fact_text_sha256(live_fact.fact_text),),
+    )
+    # Create the expired fact AFTER summarize_usermem so clear_summary_usermem's _prune_scope expires it!
+    mem_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        fact_text=f"Expired fact referencing {art_path}",
+        valid_from_utc="2020-01-01T00:00:00+00:00",
+        invalid_after_utc="2020-01-02T00:00:00+00:00",
+        capacity=10,
+    )
+
+    events: list[str] = []
+    orig_lock_threads = pm_mod.lock_conversation_threads_for_snapshot_clear_in_tx
+    orig_release_refs = pm_mod.release_artifact_references_for_targets_in_tx
+    orig_on_removed = pm_mod.on_record_removed
+
+    def _spy_threads(*args, **kwargs):
+        events.append("threads")
+        return orig_lock_threads(*args, **kwargs)
+
+    def _spy_release(*args, **kwargs):
+        events.append("artifact_lock")
+        return orig_release_refs(*args, **kwargs)
+
+    def _spy_coord(*args, **kwargs):
+        events.append("coordination_lock")
+        return orig_on_removed(*args, **kwargs)
+
+    monkeypatch.setattr(pm_mod, "lock_conversation_threads_for_snapshot_clear_in_tx", _spy_threads)
+    monkeypatch.setattr(pm_mod, "release_artifact_references_for_targets_in_tx", _spy_release)
+    monkeypatch.setattr(pm_mod, "on_record_removed", _spy_coord)
+
+    events.clear()
+    mem_repo.clear_summary_usermem(
+        canonical_user_id=ALICE,
+        memory_id=live_fact.memory_id,
+        expected_record_digest=digest,
+    )
+    assert events == ["threads", "artifact_lock", "coordination_lock"]
+
+    events.clear()
+    mem_repo.delete_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        memory_id=live_fact.memory_id,
+        expected_record_digest=digest,
+    )
+    assert events == ["threads", "artifact_lock", "coordination_lock"]
+
+    conv_store.ensure_thread(
+        conversation_id="conv_cap_order",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id="t_cap",
+    )
+    ep1 = conv_store.commit_context_epoch(
+        conversation_id="conv_cap_order",
+        expected_epoch_id=None,
+        through_turn_index=1,
+        preserved_suffix_start_turn=2,
+        summary_markdown="Ep 1",
+        summary_json={"summary_markdown": "Ep 1"},
+        rehydration_manifest=[{"artifact_manifest_path": art_path}],
+        compactor_type="heuristic_sliding_window",
+        trigger="post_turn",
+        owner_canonical_user_id=ALICE,
+    )
+    conv_store.commit_context_epoch(
+        conversation_id="conv_cap_order",
+        expected_epoch_id=ep1["context_epoch_id"],
+        through_turn_index=2,
+        preserved_suffix_start_turn=3,
+        summary_markdown="Ep 2",
+        summary_json={"summary_markdown": "Ep 2"},
+        rehydration_manifest=[],
+        compactor_type="heuristic_sliding_window",
+        trigger="post_turn",
+        owner_canonical_user_id=ALICE,
+    )
+
+    ret_events: list[str] = []
+    orig_del_key = mr_mod._delete_by_single_key
+    orig_mr_release = mr_mod.release_artifact_references_for_targets_in_tx
+
+    def _spy_del(*args, **kwargs):
+        ret_events.append("delete_rows")
+        return orig_del_key(*args, **kwargs)
+
+    def _spy_mr_release(*args, **kwargs):
+        ret_events.append("artifact_lock")
+        return orig_mr_release(*args, **kwargs)
+
+    monkeypatch.setattr(mr_mod, "_delete_by_single_key", _spy_del)
+    monkeypatch.setattr(mr_mod, "release_artifact_references_for_targets_in_tx", _spy_mr_release)
+
+    import time
+
+    rule = rule_by_id("conversation_context_epochs_legacy")
+    rule_keep1 = SimpleNamespace(**{**rule.__dict__, "keep_newest": 1})
+    now_dt = datetime.now(timezone.utc)
+    ctx = RetentionRuleContext(
+        rule=rule_keep1,  # type: ignore[arg-type]
+        now=now_dt,
+        cutoff=now_dt,
+        retention_days=0,
+        batch_size=50,
+        dry_run=False,
+        deadline_monotonic=time.monotonic() + 30.0,
+    )
+    outcome = _prune_conversation_context_epochs_legacy(settings, ctx)
+    assert outcome.rows == 1
+    assert ret_events == ["delete_rows", "artifact_lock"]
