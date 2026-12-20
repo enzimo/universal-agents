@@ -254,6 +254,7 @@ class KnowledgeRepository(Protocol):
         team_id: str,
         reader_person_id: str,
         limit: int = 1000,
+        per_topic_limit: int = 20,
     ) -> list[KnowledgeCatalogEntry]: ...
 
     def get_pages_status_by_ids(
@@ -996,38 +997,75 @@ class _RelationalKnowledgeRepository:
         team_id: str,
         reader_person_id: str,
         limit: int = 1000,
+        per_topic_limit: int = 20,
     ) -> list[KnowledgeCatalogEntry]:
-        """List active non-saved-ask page metadata in deterministic non-recency order without reading full bodies."""
+        """List active non-saved-ask page metadata in deterministic non-recency order without reading full bodies.
+
+        Uses ``ROW_NUMBER() OVER (PARTITION BY space, topic_path ...)`` and selects
+        across topics round-robin before applying the global ``LIMIT``, so a large
+        uncategorized bucket never starves categorized topics, then returns entries
+        in deterministic ``(space, topic_path, page_type_rank, slug, page_id)`` order.
+        """
 
         where, params = self._catalog_visibility_filter(
             team_id=team_id,
             reader_person_id=reader_person_id,
         )
         p = self._dialect.bind
+        cap_per_topic = max(1, int(per_topic_limit))
+        cap_total = max(1, int(limit))
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT p.page_id, p.team_id, p.space, p.owner_person_id, p.slug,
-                       COALESCE(p.topic_path, '') AS topic_path,
-                       p.title, p.page_type, p.summary, p.tags_json, p.revision, p.updated_at_utc
-                FROM knowledge_pages p
-                WHERE {where}
-                ORDER BY CASE p.space WHEN 'personal' THEN 0 ELSE 1 END,
-                         COALESCE(p.topic_path, '') ASC,
-                         CASE p.page_type
-                             WHEN 'decision' THEN 0
-                             WHEN 'how-to' THEN 1
-                             WHEN 'concept' THEN 2
-                             WHEN 'reference' THEN 3
-                             WHEN 'lesson' THEN 4
-                             ELSE 5
-                         END,
-                         p.slug ASC,
-                         p.page_id ASC
+                WITH ranked AS (
+                    SELECT p.page_id, p.team_id, p.space, p.owner_person_id, p.slug,
+                           COALESCE(p.topic_path, '') AS topic_path,
+                           p.title, p.page_type, p.summary, p.tags_json, p.revision, p.updated_at_utc,
+                           CASE p.space WHEN 'personal' THEN 0 ELSE 1 END AS space_rank,
+                           CASE p.page_type
+                               WHEN 'decision' THEN 0
+                               WHEN 'how-to' THEN 1
+                               WHEN 'concept' THEN 2
+                               WHEN 'reference' THEN 3
+                               WHEN 'lesson' THEN 4
+                               ELSE 5
+                           END AS type_rank,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY p.space, COALESCE(p.topic_path, '')
+                               ORDER BY CASE p.page_type
+                                            WHEN 'decision' THEN 0
+                                            WHEN 'how-to' THEN 1
+                                            WHEN 'concept' THEN 2
+                                            WHEN 'reference' THEN 3
+                                            WHEN 'lesson' THEN 4
+                                            ELSE 5
+                                        END,
+                                        p.slug ASC,
+                                        p.page_id ASC
+                           ) AS topic_rn
+                    FROM knowledge_pages p
+                    WHERE {where}
+                )
+                SELECT page_id, team_id, space, owner_person_id, slug, topic_path,
+                       title, page_type, summary, tags_json, revision, updated_at_utc,
+                       space_rank, type_rank
+                FROM ranked
+                WHERE topic_rn <= {p}
+                ORDER BY topic_rn ASC, space_rank ASC, topic_path ASC, type_rank ASC, slug ASC, page_id ASC
                 LIMIT {p}
                 """,
-                (*params, max(1, int(limit))),
+                (*params, cap_per_topic, cap_total),
             ).fetchall()
+        ordered_rows = sorted(
+            rows,
+            key=lambda row: (
+                int(row["space_rank"]),
+                str(row["topic_path"] or ""),
+                int(row["type_rank"]),
+                str(row["slug"]),
+                str(row["page_id"]),
+            ),
+        )
         return [
             KnowledgeCatalogEntry(
                 page_id=str(row["page_id"]),
@@ -1043,7 +1081,7 @@ class _RelationalKnowledgeRepository:
                 revision=int(row["revision"]),
                 updated_at_utc=str(row["updated_at_utc"]),
             )
-            for row in rows
+            for row in ordered_rows
         ]
 
     def get_pages_status_by_ids(

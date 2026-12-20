@@ -94,7 +94,6 @@ from config_loader import (
     lookup_configured_model_capabilities,
     lookup_configured_model_request_constraints,
 )
-from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
 from custom_agents.person_model_runtime import (
     select_turn_model,
     turn_context_window,
@@ -1601,9 +1600,6 @@ class UniversalAgent(BaseModel):
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),
-            knowledge_catalog_config=KnowledgeCatalogConfig.from_raw(
-                (self.knowledge_config or {}).get("catalog")
-            ),
             adapters=ContextEngineAdapters(
                 build_request_time_context=lambda meta: build_request_time_context(
                     meta,

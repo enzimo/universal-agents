@@ -6728,3 +6728,80 @@ def test_frozen_kb_catalog_transient_error_is_fail_safe_and_legacy_snapshot_upgr
     assert r_err.persisted is False
     assert r_err.ephemeral_reason == "kb_catalog_read_error"
     assert store.get_latest_context_epoch(conv_id)["base_snapshot_sha256"] == stored_sha_before_err
+
+    # Transient DB error during check_removed_kb_pages (when a rendered page is displaced)
+    # must also fail safe: return ephemeral kb_catalog_read_error without crashing or mutating the stored epoch.
+    svc.write(
+        system_actor,
+        "team/a-priority-decision",
+        DraftInput(
+            title="Priority Decision",
+            summary="Displaces onboarding under max_expanded_pages=1.",
+            body="Decision body.",
+            page_type="decision",
+            topic_path="team/ops/onboarding",
+        ),
+    )
+    from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
+
+    def _boom_status(_ids):
+        raise RuntimeError("database is locked")
+
+    r_check_err = mgr.reconcile(
+        store=store,
+        conversation_id=conv_id,
+        latest_epoch=store.get_latest_context_epoch(conv_id),
+        agent_type="TeamArchitect",
+        owner_canonical_user_id="alice",
+        request_timezone="UTC",
+        sections={"workspace_user_context": "Workspace: /ws"},
+        load_memory_banks=empty_banks,
+        load_kb_catalog=lambda: (
+            load_knowledge_catalog_snapshot(
+                knowledge_repository=kb_repo,
+                team_id=team_id,
+                verified_person="alice",
+                config=KnowledgeCatalogConfig(token_budget=4000, max_expanded_pages=1),
+            ),
+            "loaded",
+        ),
+        check_removed_kb_pages=_boom_status,
+    )
+    assert r_check_err.persisted is False
+    assert r_check_err.ephemeral_reason == "kb_catalog_read_error"
+    assert store.get_latest_context_epoch(conv_id)["base_snapshot_sha256"] == stored_sha_before_err
+
+
+def test_kb_catalog_topic_overflow_preserves_sorted_prefix_and_respects_token_budget() -> None:
+    """Topic overflow stops at the first overflowing topic in sorted order and reserves the overflow line inside the token budget."""
+    from custom_agents.context_engine.kb_catalog import (
+        KnowledgeCatalogConfig,
+        build_knowledge_catalog_snapshot,
+    )
+
+    # Construct topics where an early long topic overflows, followed by a much shorter topic.
+    topic_counts = [
+        ("team", f"team/domain-{i:03d}/subtopic-name", 2)
+        for i in range(60)
+    ]
+    topic_counts.append(("team", "team/z/a", 1))
+
+    def _estimator(text: str) -> int:
+        return max(1, len(text) // 4) if text else 0
+
+    cfg = KnowledgeCatalogConfig(token_budget=2000, max_expanded_pages=50)
+    # Small context window (8_192) clamps effective_token_budget to 682 tokens so topics overflow cleanly.
+    window = 8_192
+    effective_budget = cfg.effective_token_budget(window)
+    snap = build_knowledge_catalog_snapshot(
+        topic_counts=topic_counts,
+        entries=[],
+        config=cfg,
+        context_window_tokens=window,
+        estimate_tokens_fn=_estimator,
+    )
+    rendered = snap["rendered_text"]
+    assert "more topics" in rendered or "more topic" in rendered
+    # The trailing short topic team/z/a must NOT be included out of order after omitted topics.
+    assert "team/z/a" not in rendered
+    assert _estimator(rendered) <= effective_budget

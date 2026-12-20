@@ -171,13 +171,14 @@ def build_knowledge_catalog_snapshot(
     wrapper_overhead_tokens = estimator(wrap_knowledge_catalog_block("\n".join(header_lines))) + 32
     remaining_tokens = max(0, budget - wrapper_overhead_tokens)
 
-    # Pass 1: Include as many topic headers as fit within the budget, recording
-    # overflow topics as one compact summary line when hundreds of topics exist.
+    # Pass 1: Include a strict sorted prefix of topic headers within the budget.
+    # Stop at the first topic that would overflow once at least one topic is shown,
+    # count it and every later topic into the overflow summary line, and reserve
+    # that line's exact token cost before Pass 2 expands individual pages.
     shown_buckets: list[dict[str, Any]] = []
-    omitted_topics_count = 0
-    omitted_pages_count = 0
+    overflow_line = ""
     spaces_seen: set[str] = set()
-    for item in normalized_counts:
+    for idx, item in enumerate(normalized_counts):
         space = item["space"]
         topic = item["topic_path"]
         count = item["count"]
@@ -188,12 +189,30 @@ def build_knowledge_catalog_snapshot(
         unit = "page" if count == 1 else "pages"
         topic_line = f"- {label} ({count} {unit})"
         line_cost = estimator(topic_line) + 1
-        # Keep a small reserve for the potential overflow summary line.
-        reserve_for_overflow = 24 if omitted_topics_count == 0 else 0
-        if shown_buckets and (extra_cost + line_cost + reserve_for_overflow) > remaining_tokens:
-            omitted_topics_count += 1
-            omitted_pages_count += count
-            continue
+        has_more_after = (idx + 1) < len(normalized_counts)
+        if has_more_after:
+            rem_topics = len(normalized_counts) - (idx + 1)
+            rem_pages = sum(other["count"] for other in normalized_counts[idx + 1 :])
+            t_word = "topic" if rem_topics == 1 else "topics"
+            p_word = "page" if rem_pages == 1 else "pages"
+            candidate_overflow = (
+                f'- ... and {rem_topics} more {t_word} ({rem_pages} {p_word}); '
+                'use knowledge_search(query="...") to browse.'
+            )
+            overflow_reserve = estimator(candidate_overflow) + 1
+        else:
+            overflow_reserve = 0
+        if shown_buckets and (extra_cost + line_cost + overflow_reserve) > remaining_tokens:
+            omitted_topics_count = len(normalized_counts) - idx
+            omitted_pages_count = sum(other["count"] for other in normalized_counts[idx:])
+            topic_word = "topic" if omitted_topics_count == 1 else "topics"
+            page_word = "page" if omitted_pages_count == 1 else "pages"
+            overflow_line = (
+                f'- ... and {omitted_topics_count} more {topic_word} ({omitted_pages_count} {page_word}); '
+                'use knowledge_search(query="...") to browse.'
+            )
+            remaining_tokens = max(0, remaining_tokens - (estimator(overflow_line) + 1))
+            break
         spaces_seen.add(space)
         shown_buckets.append(item)
         remaining_tokens = max(0, remaining_tokens - extra_cost - line_cost)
@@ -282,13 +301,8 @@ def build_knowledge_catalog_snapshot(
                 body_lines.append(more_line)
                 remaining_tokens = max(0, remaining_tokens - estimator(more_line))
 
-    if omitted_topics_count > 0:
-        topic_word = "topic" if omitted_topics_count == 1 else "topics"
-        page_word = "page" if omitted_pages_count == 1 else "pages"
-        body_lines.append(
-            f'- ... and {omitted_topics_count} more {topic_word} ({omitted_pages_count} {page_word}); '
-            'use knowledge_search(query="...") to browse.'
-        )
+    if overflow_line:
+        body_lines.append(overflow_line)
 
     rendered = wrap_knowledge_catalog_block("\n".join(body_lines))
     return {

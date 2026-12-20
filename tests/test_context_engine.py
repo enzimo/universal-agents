@@ -2826,3 +2826,87 @@ def test_default_context_engine_freezes_kb_catalog_skips_volatile_knowledge_reca
     assert a2.stable_prompt == a1.stable_prompt
     assert '<kb_delta rev="1">' in a2.layer2_deltas_text
     assert "team/rollback-guide" in a2.layer2_deltas_text
+
+    # On an overflow-degraded turn where an unrelated section (task_history) is degraded,
+    # the stored frozen KB catalog is reused and duplicate volatile knowledge_recall is still skipped.
+    req3_degraded = _request(
+        incoming_content=Task(
+            task_id="task_kb_3",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Show me the Deploy Runbook steps.",
+        ),
+        incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        incoming_meta=MessageMeta(
+            from_agent_name="Alice",
+            conversation_id=conv_id,
+            msg_correlation_id="c_kb_3",
+        ),
+        incoming_message_json="{}",
+        degraded_sections=("task_history",),
+    )
+    a3 = engine.assemble(req3_degraded)
+    assert '<knowledge_catalog read_only="true">' in a3.stable_prompt
+    assert not any(sec.name == "knowledge_recall" for sec in a3.sections)
+
+    # A KB-only agent (pinned_memory_repository=None, knowledge_repository present) persists its frozen KB catalog cleanly.
+    kb_only_mpm = MemoryPluginManager(
+        agent_id="lead_kb_only",
+        team_id=team_id,
+        named_agent_type="TeamArchitect",
+        verified_person_of=lambda _m: "alice",
+        is_team_lead=True,
+        pinned_memory_repository=None,
+        knowledge_repository=kb_repo,
+        conversation_store=store,
+    )
+    kb_only_engine = DefaultContextEngine(
+        agent_id="lead_kb_only",
+        named_agent_type="TeamArchitect",
+        team_id=team_id,
+        is_team_lead=True,
+        logger=logging.getLogger("test.kb_only"),
+        task_manager=_AnyTaskManager(),
+        conversation_store=store,
+        conversation_compactor=_ConversationCompactor(),
+        memory_plugin_manager=kb_only_mpm,
+        system_prompt="System prompt text",
+        context_window_tokens=128_000,
+        reserved_output_tokens=4_000,
+        model=_CountingModel(),
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "Request Time Context:\n- 2026-12-20T10:00:00Z",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "Team Routing Context:\n- engineer",
+            verified_person_of=lambda _m: "alice",
+        ),
+    )
+    conv_kb_only = "conv_kb_only"
+    store.ensure_thread(
+        conversation_id=conv_kb_only,
+        team_id=team_id,
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_kb_only",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="task_kb_only_1",
+    )
+    req_kb_only = _request(
+        incoming_content=Task(
+            task_id="task_kb_only_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Summarize our deploy guides.",
+        ),
+        incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        incoming_meta=MessageMeta(
+            from_agent_name="Alice",
+            conversation_id=conv_kb_only,
+            msg_correlation_id="c_kb_only_1",
+        ),
+        incoming_message_json="{}",
+    )
+    a_kb_only = kb_only_engine.assemble(req_kb_only)
+    assert '<knowledge_catalog read_only="true">' in a_kb_only.stable_prompt
+    assert a_kb_only.layer2_snapshot_revision is not None and a_kb_only.layer2_snapshot_revision >= 1
+    assert store.get_latest_context_epoch(conv_kb_only) is not None

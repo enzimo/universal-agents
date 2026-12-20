@@ -649,3 +649,53 @@ def test_knowledge_repository_upgrades_legacy_tables_without_topic_path_in_place
     assert categorized is not None
     assert categorized.topic_path == "team/platform/guides"
     assert categorized.revision == 2
+
+
+def test_list_catalog_entries_partitions_by_topic_so_uncategorized_pages_never_starve_topics(
+    store,
+) -> None:
+    """Windowed per-topic partitioning guarantees categorized topics receive candidate rows even with many uncategorized pages."""
+    svc = service(store)
+    author = person("alice")
+
+    for idx in range(25):
+        svc.write(
+            author,
+            f"team/legacy-page-{idx:02d}",
+            DraftInput(title=f"Legacy Page {idx:02d}", body=f"Legacy content {idx}."),
+        )
+    svc.write(
+        author,
+        "team/release-policy",
+        DraftInput(
+            title="Release Policy",
+            body="Release body.",
+            page_type="decision",
+            topic_path="team/engineering/releases",
+        ),
+    )
+    svc.write(
+        author,
+        "team/incident-runbook",
+        DraftInput(
+            title="Incident Runbook",
+            body="Runbook body.",
+            page_type="how-to",
+            topic_path="team/ops/incidents",
+        ),
+    )
+
+    entries = store.list_catalog_entries(
+        team_id=author.team_id,
+        reader_person_id="",
+        limit=12,
+        per_topic_limit=5,
+    )
+    topics_returned = {entry.topic_path for entry in entries}
+    assert "" in topics_returned
+    assert "team/engineering/releases" in topics_returned
+    assert "team/ops/incidents" in topics_returned
+    # Per-topic cap limits uncategorized pages to at most 5 rows.
+    assert sum(1 for entry in entries if entry.topic_path == "") <= 5
+    # Output remains deterministically ordered by topic_path ascending.
+    assert [entry.topic_path for entry in entries] == sorted(entry.topic_path for entry in entries)

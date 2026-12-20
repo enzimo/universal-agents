@@ -69,6 +69,10 @@ KBRemovedPagesChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, str, s
 _UNSET: Any = object()
 
 
+class _KBCatalogReadError(Exception):
+    """Internal signal that a transient KB read failed during Layer-2 reconciliation."""
+
+
 def neutralize_context_delta_tags(text: str) -> str:
     """Neutralize literal structural fence and delta tags inside content text."""
 
@@ -719,7 +723,10 @@ def _diff_against_effective(
         if missing_page_ids:
             if not callable(check_removed_kb_pages):
                 return "kb_page_removed", []
-            statuses = check_removed_kb_pages(missing_page_ids)
+            try:
+                statuses = check_removed_kb_pages(missing_page_ids)
+            except Exception as exc:
+                raise _KBCatalogReadError(str(exc)) from exc
             expected_owner = str(live_owner or "").strip()
             for pid in missing_page_ids:
                 info = statuses.get(pid)
@@ -801,6 +808,8 @@ class Layer2SnapshotManager:
         load_memory_banks: MemoryBankLoader,
         load_kb_catalog: Optional[KBCatalogLoader] = None,
         check_removed_kb_pages: Optional[KBRemovedPagesChecker] = None,
+        require_coremem: bool = True,
+        require_usermem: bool = True,
         thread: Optional[Mapping[str, Any]] = None,
         expected_owner_canonical_user_id: Any = _UNSET,
         expected_agent_type: Optional[str] = None,
@@ -906,6 +915,8 @@ class Layer2SnapshotManager:
                 bank_status=pre_status,
                 owner_canonical_user_id=live_owner,
                 kb_catalog_status=pre_kb_status,
+                require_coremem=require_coremem,
+                require_usermem=require_usermem,
             )
             if not banks_ok:
                 return self._ephemeral_result(
@@ -960,6 +971,8 @@ class Layer2SnapshotManager:
                 bank_status=bank_status,
                 owner_canonical_user_id=live_owner,
                 kb_catalog_status=kb_catalog_status,
+                require_coremem=require_coremem,
+                require_usermem=require_usermem,
             )
             if not banks_ok:
                 return self._ephemeral_result(
@@ -1048,15 +1061,37 @@ class Layer2SnapshotManager:
                 kb_catalog=kb_catalog if kb_catalog_status == "loaded" else None,
                 min_summary_chars=min_summary_chars,
             )
-            rebake_reason, delta_changes = _diff_against_effective(
-                base_snapshot=stored_doc,
-                deltas=stored_deltas,
-                live_snapshot=live_doc,
-                bank_status=bank_status,
-                kb_catalog_status=kb_catalog_status,
-                check_removed_kb_pages=check_removed_kb_pages,
-                live_owner=live_owner,
-            )
+            try:
+                rebake_reason, delta_changes = _diff_against_effective(
+                    base_snapshot=stored_doc,
+                    deltas=stored_deltas,
+                    live_snapshot=live_doc,
+                    bank_status=bank_status,
+                    kb_catalog_status=kb_catalog_status,
+                    check_removed_kb_pages=check_removed_kb_pages,
+                    live_owner=live_owner,
+                )
+            except _KBCatalogReadError as exc:
+                self.logger.warning(
+                    "Transient KB read failed during Layer-2 removed-page verification; "
+                    "using ephemeral snapshot and preserving stored epoch. "
+                    "event=layer2_kb_catalog_removal_check_failed conversation_id=%s error=%s",
+                    conversation_id,
+                    exc,
+                )
+                return self._ephemeral_result(
+                    agent_type=agent_type,
+                    owner_canonical_user_id=live_owner,
+                    display_timezone=request_timezone,
+                    sections=sections,
+                    coremem_rows=coremem_rows,
+                    usermem_rows=usermem_rows,
+                    kb_catalog=kb_catalog,
+                    min_summary_chars=min_summary_chars,
+                    degraded_sections=degraded_set,
+                    context_epoch_id=epoch_id,
+                    ephemeral_reason="kb_catalog_read_error",
+                )
 
             # No changes -> reuse frozen snapshot and deltas byte-identically.
             if rebake_reason is None and not delta_changes:
@@ -1324,6 +1359,8 @@ class Layer2SnapshotManager:
         bank_status: Mapping[str, BankReadStatus],
         owner_canonical_user_id: Optional[str],
         kb_catalog_status: BankReadStatus = "skipped",
+        require_coremem: bool = True,
+        require_usermem: bool = True,
     ) -> tuple[bool, Optional[str]]:
         coremem_status = bank_status.get(COREMEM_BANK)
         usermem_status = bank_status.get(USERMEM_BANK)
@@ -1331,9 +1368,11 @@ class Layer2SnapshotManager:
             return False, "memory_read_error"
         if kb_catalog_status == "error":
             return False, "kb_catalog_read_error"
-        if coremem_status != "loaded":
+        if require_coremem and coremem_status != "loaded":
             return False, "memory_not_loaded"
-        if owner_canonical_user_id and usermem_status != "loaded":
+        if require_usermem and owner_canonical_user_id and usermem_status != "loaded":
+            return False, "memory_not_loaded"
+        if coremem_status != "loaded" and usermem_status != "loaded" and kb_catalog_status != "loaded":
             return False, "memory_not_loaded"
         return True, None
 

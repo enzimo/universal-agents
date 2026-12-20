@@ -1442,14 +1442,26 @@ class DefaultContextEngine:
                 return None, "error"
 
         check_removed_kb_pages = None
-        if kb_catalog_eligible and callable(getattr(knowledge_repo, "get_pages_status_by_ids", None)):
+        status_fn = (
+            getattr(knowledge_repo, "get_pages_status_by_ids", None)
+            if kb_catalog_eligible
+            else None
+        )
+        if callable(status_fn):
             def _check_removed(page_ids: Sequence[str]) -> Mapping[str, tuple[str, str, str]]:
-                return knowledge_repo.get_pages_status_by_ids(
+                raw_statuses = status_fn(
                     team_id=str(team_id),
                     page_ids=page_ids,
                 )
+                return {
+                    str(pid): (str(info[0]), str(info[1]), str(info[2]))
+                    for pid, info in dict(raw_statuses).items()
+                }
 
             check_removed_kb_pages = _check_removed
+
+        require_coremem = bool(core_enabled and team_id and pinned_repo is not None)
+        require_usermem = bool(user_enabled and pinned_repo is not None)
 
         reconciled = self.layer2_snapshot_manager.reconcile(
             store=self.conversation_store,
@@ -1462,11 +1474,20 @@ class DefaultContextEngine:
             load_memory_banks=_load_memory_banks,
             load_kb_catalog=_load_kb_catalog if kb_catalog_eligible else None,
             check_removed_kb_pages=check_removed_kb_pages,
+            require_coremem=require_coremem,
+            require_usermem=require_usermem,
             min_summary_chars=fact_summary_min_chars(mem_cfg),
             context_window_tokens=self._window(),
             is_top_level=is_top_level,
             is_focused=is_focused,
             degraded_sections=sorted(degraded_sections),
+        )
+        # Skip duplicate volatile knowledge_recall whenever the frozen snapshot
+        # already renders the KB catalog (including on overflow-degraded turns
+        # where an unrelated section was degraded and the stored snapshot was reused).
+        kb_catalog_active = kb_catalog_loaded or (
+            kb_catalog_eligible
+            and isinstance((reconciled.snapshot_doc or {}).get("kb_catalog"), Mapping)
         )
         refreshed_epoch = latest_epoch
         if (
@@ -1490,7 +1511,7 @@ class DefaultContextEngine:
                     reconciled.context_epoch_id,
                     exc,
                 )
-        return reconciled, refreshed_epoch, warnings, kb_catalog_loaded
+        return reconciled, refreshed_epoch, warnings, kb_catalog_active
 
     @staticmethod
     def _extract_text_and_commit(raw: Any) -> tuple[str, Optional[Callable[[], None]]]:
