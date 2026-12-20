@@ -617,6 +617,11 @@ class ConversationStore:
 
         return self._repository.list_artifact_paths_created_before(cutoff, after_path=after_path, limit=limit)
 
+    def is_path_cited_by_context_epoch(self, storage_path: str) -> bool:
+        """Return True if any active context epoch manifest cites ``storage_path``."""
+
+        return self._repository.is_path_cited_by_context_epoch(storage_path)
+
     def stored_text_bytes_by_owner(self) -> dict[str, int]:
         """Bytes of each person's conversation text here (``custom_agents.storage_usage_runtime``)."""
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any, Optional
 
 from storage.artifact_repository import (
@@ -21,7 +20,6 @@ def release_task_artifacts(
     task_id: str,
     *,
     team_id: str = "",
-    handoff_targets: Sequence[tuple[str, str]] = (),
 ) -> int:
     """Hand off active task artifacts to live owning Objectives/Plans, then release task refs."""
     clean_id = str(task_id or "").strip()
@@ -30,7 +28,6 @@ def release_task_artifacts(
     return artifact_repository.release_task_references_with_handoff(
         clean_id,
         team_id=team_id,
-        handoff_targets=handoff_targets,
     )
 
 

@@ -809,6 +809,8 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
             retention_days=retention_days,
             conversation_records=agent.stores.conversation_store,
             notify_grace=lambda result: tell_administrators_of_grace_period(agent, result),
+            artifact_repository=getattr(agent.stores, "artifact_repository", None),
+            team_id=str(getattr(agent, "team_id", "") or "") or None,
         )
     except Exception:
         agent.logger.exception(

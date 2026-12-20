@@ -1020,12 +1020,13 @@ def test_objective_and_plan_real_execution_order_handoff_on_task_archive(tmp_pat
 
 
 def test_standing_and_recurring_objectives_cap_protected_related_tasks(tmp_path: Path) -> None:
-    """Standing and recurring Objectives protect creation/recovery tasks plus only the newest N related tasks."""
+    """Standing/recurring Objectives and active Plans protect core tasks plus only the newest N related tasks."""
     settings = _settings(tmp_path, "standing_cap.db")
     log = logging.getLogger("test_standing_cap")
     art_repo = create_artifact_repository(settings, logger=log)
     assert isinstance(art_repo, SqliteArtifactRepository)
     obj_repo = create_objective_repository(settings, logger=log)
+    plan_repo = create_plan_repository(settings, logger=log)
 
     cap = MAX_STANDING_OBJECTIVE_PROTECTED_TASKS
     related = [f"T_run_{idx:02d}" for idx in range(1, cap + 6)]  # 25 related tasks when cap=20
@@ -1043,6 +1044,17 @@ def test_standing_and_recurring_objectives_cap_protected_related_tasks(tmp_path:
         success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Ongoing")],
     )
     obj_repo.insert_objective(standing_obj)
+    # Active Plan linked to the standing Objective lists the exact same 25 runs (must also enforce cap!).
+    standing_plan = PlanRecord(
+        plan_id="plan_standing",
+        objective_id="obj_standing",
+        owner_agent_id="lead_1",
+        team_id=TEAM,
+        root_task_id="T_plan_root",
+        related_task_ids=list(related),
+        status=PlanStatus.ACTIVE,
+    )
+    plan_repo.save_plan(standing_plan)
 
     def _reg_and_archive(tid: str) -> str:
         row = art_repo.register_artifact(
@@ -1059,15 +1071,24 @@ def test_standing_and_recurring_objectives_cap_protected_related_tasks(tmp_path:
 
     aid_create = _reg_and_archive("T_create")
     aid_recovery = _reg_and_archive("T_recovery")
-    aid_old_1 = _reg_and_archive(related[0])  # outside newest 20
-    aid_old_5 = _reg_and_archive(related[4])  # outside newest 20
+    aid_plan_root = _reg_and_archive("T_plan_root")
+    aid_old_1 = _reg_and_archive(related[0])  # outside newest 20 for BOTH Objective and Plan
+    aid_old_5 = _reg_and_archive(related[4])  # outside newest 20 for BOTH Objective and Plan
     aid_keep_first = _reg_and_archive(related[5])  # oldest inside newest 20
     aid_keep_last = _reg_and_archive(related[-1])  # newest
 
-    for kept_id in (aid_create, aid_recovery, aid_keep_first, aid_keep_last):
+    for kept_id in (aid_create, aid_recovery):
         assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(kept_id)] == [
             (REF_KIND_OBJECTIVE, "lead_1::obj_standing")
         ]
+    assert [(r.ref_kind, r.ref_id) for r in art_repo.list_references(aid_plan_root)] == [
+        (REF_KIND_PLAN, "lead_1::plan_standing")
+    ]
+    for kept_both in (aid_keep_first, aid_keep_last):
+        assert {(r.ref_kind, r.ref_id) for r in art_repo.list_references(kept_both)} == {
+            (REF_KIND_OBJECTIVE, "lead_1::obj_standing"),
+            (REF_KIND_PLAN, "lead_1::plan_standing"),
+        }
     assert art_repo.list_references(aid_old_1) == []
     assert art_repo.list_references(aid_old_5) == []
 

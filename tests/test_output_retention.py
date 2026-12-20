@@ -456,3 +456,292 @@ def artifact_paths(layout: InstanceLayout) -> tuple[Path, Path]:
     kept = _file(layout.conversation_artifacts_dir / "conv_1" / "task_1_artifact_kept.txt", "kept")
     deleted = layout.conversation_artifacts_dir / "conv_1" / "task_1_artifact_deleted.txt"
     return kept, deleted
+
+
+# -- reference-counted artifact repository integration -------------------------------------
+
+
+def test_over_500_old_protected_conversation_artifacts_do_not_stall_cleanup_and_stay_intact(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """Over 500 old protected conversation_artifacts rows are skipped in SQL without stalling the 500-row batch loop."""
+    from storage.artifact_repository import REF_KIND_OBJECTIVE, create_artifact_repository
+
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.task_database_path)}})
+    art_repo = create_artifact_repository(settings)
+
+    protected_paths: list[Path] = []
+    # Seed 520 (> RECORD_BATCH=500) old protected rows + files in one fast transaction.
+    now_iso = _iso(EXPIRED)
+    with sqlite3.connect(layout.task_database_path) as conn:
+        for i in range(520):
+            p = _file(layout.conversation_artifacts_dir / "conv_prot" / f"prot_{i:04d}.txt", f"p{i}", mtime=EXPIRED)
+            protected_paths.append(p)
+            conn.execute(
+                """
+                INSERT INTO conversation_artifacts
+                    (artifact_id, conversation_id, task_id, artifact_type, storage_path, summary_text, created_at)
+                VALUES (?, 'conv_prot', 't_prot', 'tool_output', ?, 'protected', ?)
+                """,
+                (f"ca_prot_{i:04d}", str(p), now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    artifact_id, team_id, owner_canonical_user_id, owner_agent_id,
+                    source_task_id, source_conversation_id, source_tool_name, source_tool_use_id,
+                    artifact_kind, storage_path, sha256, media_type, size_bytes,
+                    retention_class, state, created_at_utc, updated_at_utc, metadata_json
+                ) VALUES (
+                    ?, 'team_ret', 'usr_alice', 'lead_1', 't_prot', 'conv_prot', '', '',
+                    'conversation_artifact', ?, '', 'text/plain', 4,
+                    'task', 'active', ?, ?, '{}'
+                )
+                """,
+                (f"art_prot_{i:04d}", str(p), now_iso, now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO artifact_references (artifact_id, ref_kind, ref_id, team_id, created_at_utc)
+                VALUES (?, ?, 'lead_1::obj_live', 'team_ret', ?)
+                """,
+                (f"art_prot_{i:04d}", REF_KIND_OBJECTIVE, now_iso),
+            )
+        # Seed 3 old UNPROTECTED rows that MUST be deleted even though they sort AFTER the 520 protected rows.
+        unprotected_paths: list[Path] = []
+        later_expired_iso = _iso(EXPIRED + 10.0)
+        for j in range(3):
+            up = _file(layout.conversation_artifacts_dir / "conv_unprot" / f"old_{j}.txt", f"u{j}", mtime=EXPIRED)
+            unprotected_paths.append(up)
+            conn.execute(
+                """
+                INSERT INTO conversation_artifacts
+                    (artifact_id, conversation_id, task_id, artifact_type, storage_path, summary_text, created_at)
+                VALUES (?, 'conv_unprot', 't_unprot', 'tool_output', ?, 'unprotected', ?)
+                """,
+                (f"ca_unprot_{j}", str(up), later_expired_iso),
+            )
+        conn.commit()
+
+    # Dry run counts ONLY the 3 unprotected records.
+    dry = remove_old_outputs(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        now=NOW,
+        dry_run=True,
+    )
+    assert _kind(dry, OutputKind.CONVERSATION_ARTIFACTS).items_removed == 3
+
+    # Real run deletes ONLY the 3 unprotected rows & files, terminates cleanly, and keeps all 520 protected ones.
+    res = remove_old_outputs(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        now=NOW,
+    )
+    conv_counts = _kind(res, OutputKind.CONVERSATION_ARTIFACTS)
+    assert conv_counts.items_removed == 3
+    assert not conv_counts.failed
+    assert len(_artifact_ids(layout)) == 520
+    assert all(p.is_file() for p in protected_paths)
+    assert all(not up.exists() for up in unprotected_paths)
+
+
+def test_pre_upgrade_context_epoch_cited_outputs_survive_retention_without_artifact_repo_row(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """Pre-upgrade context epochs citing untracked tool results or conversation artifacts protect them from deletion."""
+    old_tool_folder = _tool_result(layout, "task_pre_upgrade", EXPIRED)
+    old_manifest = old_tool_folder / "manifest.json"
+    old_conv_art = store.offload_large_text(
+        conversation_id="conv_pre",
+        task_id="task_pre_upgrade",
+        artifact_type="tool_output",
+        raw_text="legacy output",
+        summary_text="summary",
+    )
+    _age_artifact(layout, old_conv_art, EXPIRED)
+
+    store.ensure_thread(
+        conversation_id="conv_pre",
+        team_id="team_ret",
+        owner_canonical_user_id="usr_alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        requester_name="Alice",
+        requester_id="usr_alice",
+        root_task_id="task_pre_upgrade",
+    )
+    store.commit_context_epoch(
+        conversation_id="conv_pre",
+        expected_epoch_id=None,
+        through_turn_index=1,
+        preserved_suffix_start_turn=2,
+        summary_markdown="Pre-upgrade epoch citing old outputs",
+        summary_json={"summary_markdown": "Pre-upgrade epoch"},
+        rehydration_manifest=[
+            {"storage_path": str(old_manifest)},
+            {"storage_path": str(old_conv_art["storage_path"])},
+        ],
+        compactor_type="heuristic_sliding_window",
+        trigger="post_turn",
+        owner_canonical_user_id="usr_alice",
+    )
+
+    res = remove_old_outputs(layout, retention_days=DAYS, conversation_records=store, now=NOW)
+    assert not _kind(res, OutputKind.TOOL_RESULTS).failed
+    assert not _kind(res, OutputKind.CONVERSATION_ARTIFACTS).failed
+    assert old_manifest.is_file()
+    assert Path(old_conv_art["storage_path"]).is_file()
+    assert old_conv_art["artifact_id"] in _artifact_ids(layout)
+
+
+def test_artifact_repository_retention_grace_zero_days_live_objective_and_failed_unlink_retry(
+    layout: InstanceLayout, store: ConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ArtifactRepository sweep respects retention_days=0, 7-day grace, live Objectives, and retries failed unlinks."""
+    from custom_agents import saved_output_retention as retention_mod
+    from custom_agents.artifact_references import release_task_artifacts
+    from custom_agents.saved_output_retention import remove_old_outputs_and_record
+    from custom_messages.enums import ObjectiveHorizon
+    from custom_messages.records.objectives import ObjectiveRecord, ObjectiveSuccessCriterion
+    from storage.artifact_repository import (
+        REF_KIND_TASK,
+        RETENTION_TASK,
+        STATE_ACTIVE,
+        STATE_PURGED,
+        STATE_SOFT_DELETED,
+        create_artifact_repository,
+    )
+    from storage.objective_repository import create_objective_repository
+
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.task_database_path)}})
+    art_repo = create_artifact_repository(settings)
+    obj_repo = create_objective_repository(settings)
+
+    # 1. Active Objective linked to task_obj_kept; standalone task_expired has no Objective.
+    obj_repo.insert_objective(
+        ObjectiveRecord(
+            objective_id="obj_keep",
+            title="Keep report data",
+            desired_outcome="Active analysis",
+            why="Ongoing",
+            horizon=ObjectiveHorizon.FINITE,
+            owner_agent_id="lead_1",
+            team_id="team_ret",
+            related_task_ids=["task_obj_kept"],
+            success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+        )
+    )
+    kept_folder = _tool_result(layout, "task_obj_kept", EXPIRED)
+    exp_folder = _tool_result(layout, "task_expired", EXPIRED)
+
+    a_kept = art_repo.register_artifact(
+        team_id="team_ret",
+        storage_path=str(kept_folder / "manifest.json"),
+        owner_canonical_user_id="usr_alice",
+        source_task_id="task_obj_kept",
+        retention_class=RETENTION_TASK,
+        initial_refs=[(REF_KIND_TASK, "task_obj_kept")],
+        created_at_utc=_iso(EXPIRED),
+    )
+    a_exp = art_repo.register_artifact(
+        team_id="team_ret",
+        storage_path=str(exp_folder / "manifest.json"),
+        owner_canonical_user_id="usr_alice",
+        source_task_id="task_expired",
+        retention_class=RETENTION_TASK,
+        initial_refs=[(REF_KIND_TASK, "task_expired")],
+        created_at_utc=_iso(EXPIRED),
+    )
+    # Archive both tasks: task_obj_kept hands off to obj_keep; task_expired becomes unreferenced.
+    release_task_artifacts(art_repo, "task_obj_kept", team_id="team_ret")
+    release_task_artifacts(art_repo, "task_expired", team_id="team_ret")
+
+    # 2. retention_days=0 leaves everything active and on disk.
+    remove_old_outputs(
+        layout,
+        retention_days=0,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        now=NOW,
+    )
+    assert art_repo.get_artifact(a_exp.artifact_id, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]
+    assert exp_folder.is_dir() and kept_folder.is_dir()
+
+    # 3. During the 7-day grace period, nothing is mutated or deleted.
+    grace_day0 = remove_old_outputs_and_record(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        notify_grace=lambda _r: None,
+        now=NOW,
+    )
+    assert grace_day0.dry_run is True
+    assert art_repo.get_artifact(a_exp.artifact_id, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]
+    assert exp_folder.is_dir()
+
+    # 4. After the 7-day installation grace: first active sweep soft-deletes a_exp (folder stays during soft-delete grace!),
+    #    while a_kept (referenced by live Objective) remains ACTIVE!
+    after_grace = NOW + GRACE_DAYS * SECONDS_PER_DAY + MINUTE
+    remove_old_outputs_and_record(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        notify_grace=lambda _r: None,
+        now=after_grace,
+    )
+    soft_row = art_repo.get_artifact(a_exp.artifact_id, include_soft_deleted=True, system_override=True)
+    assert soft_row is not None and soft_row.state == STATE_SOFT_DELETED
+    assert exp_folder.is_dir(), "soft-deleted artifact stays recoverable on disk during soft-delete grace"
+    assert kept_folder.is_dir()
+
+    # 5. After soft-delete grace expires, simulate a failed file unlink -> row is purged with file_removed_at_utc=None.
+    after_soft_grace = after_grace + 8 * SECONDS_PER_DAY
+    real_purge = retention_mod._purge_artifact_storage_path
+    monkeypatch.setattr(retention_mod, "_purge_artifact_storage_path", lambda *args, **kwargs: False)
+    remove_old_outputs_and_record(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        notify_grace=lambda _r: None,
+        now=after_soft_grace,
+    )
+    purged_row = art_repo.get_artifact(a_exp.artifact_id, include_purged=True, system_override=True)
+    assert purged_row is not None and purged_row.state == STATE_PURGED
+    assert purged_row.file_removed_at_utc is None
+    assert exp_folder.is_dir()
+    assert art_repo.list_unremoved_purged_artifacts() == [(a_exp.artifact_id, str(exp_folder / "manifest.json"))]
+
+    # 6. Restore real unlinking and run the next sweep -> crash retry removes exp_folder and confirms file_removed_at_utc!
+    monkeypatch.setattr(retention_mod, "_purge_artifact_storage_path", real_purge)
+    retry_res = remove_old_outputs_and_record(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        notify_grace=lambda _r: None,
+        now=after_soft_grace + MINUTE,
+    )
+    assert not _kind(retry_res, OutputKind.TOOL_RESULTS).failed
+    assert not exp_folder.exists()
+    assert not exp_folder.parent.exists()
+    confirmed = art_repo.get_artifact(a_exp.artifact_id, include_purged=True, system_override=True)
+    assert confirmed is not None and confirmed.file_removed_at_utc is not None
+    assert art_repo.list_unremoved_purged_artifacts() == []
+    # Live Objective's folder is STILL intact!
+    assert (kept_folder / "manifest.json").is_file()
+    assert art_repo.get_artifact(a_kept.artifact_id, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]

@@ -34,6 +34,12 @@ from custom_agents.saved_output_retention import (
 )
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import runtime_layout
+from storage.artifact_repository import (
+    STATE_ACTIVE,
+    STATE_HELD,
+    STATE_PURGED,
+    STATE_SOFT_DELETED,
+)
 
 DEFAULT_MAX_CHARS = 6000
 HARD_MAX_CHARS = 12000
@@ -104,7 +110,76 @@ def _deleted_under_retention(result_folder: Path) -> Optional[Dict[str, Any]]:
     )
 
 
+def _artifact_repo_status_error(
+    manifest: Path,
+    *,
+    already_authorized: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Return a non-retryable unavailable/deleted error when the artifact repository marks this output inactive."""
+    agent = get_agent_ref()
+    stores = getattr(agent, "stores", None) if agent is not None else None
+    repo = getattr(stores, "artifact_repository", None)
+    if repo is None:
+        return None
+    owner: Optional[str] = None
+    if not already_authorized:
+        from custom_agents.access_runtime import verified_person_id
+
+        owner = verified_person_id(agent)
+    row = repo.get_artifact_by_path(
+        str(manifest),
+        team_id=str(getattr(agent, "team_id", "") or "") or None,
+        verified_person_id=owner,
+        include_soft_deleted=True,
+        include_held=True,
+        include_purged=True,
+        system_override=already_authorized,
+    )
+    if row is None or row.state == STATE_ACTIVE:
+        return None
+    if row.state == STATE_SOFT_DELETED:
+        return _json_result(
+            "error",
+            {
+                "status": "failed",
+                "failure_stage": "artifact_read",
+                "failure_reason": DELETED_OUTPUT_REASON,
+                "message": (
+                    "The saved output was deleted and is pending permanent removal. "
+                    "Only its summary remains. Run the tool again if you need the content."
+                ),
+                "retryable": False,
+            },
+        )
+    if row.state == STATE_HELD:
+        return _json_result(
+            "error",
+            {
+                "status": "failed",
+                "failure_stage": "artifact_read",
+                "failure_reason": "artifact_unavailable",
+                "message": "This saved output is currently held and unavailable for inspection.",
+                "retryable": False,
+            },
+        )
+    if row.state == STATE_PURGED:
+        return _json_result(
+            "error",
+            {
+                "status": "failed",
+                "failure_stage": "artifact_read",
+                "failure_reason": DELETED_OUTPUT_REASON,
+                "message": deleted_output_note(retention_days_of(agent)),
+                "retryable": False,
+            },
+        )
+    return None
+
+
 def _missing_manifest(manifest: Path) -> Dict[str, Any]:
+    repo_error = _artifact_repo_status_error(manifest)
+    if repo_error is not None:
+        return repo_error
     deleted = _deleted_under_retention(manifest.parent)
     if deleted is not None:
         return deleted
@@ -113,6 +188,9 @@ def _missing_manifest(manifest: Path) -> Dict[str, Any]:
 
 def _block_path_failure(manifest: Path, error: str) -> Dict[str, Any]:
     # A block lost with its whole folder since the manifest was read: the cleanup deleted the result meanwhile.
+    repo_error = _artifact_repo_status_error(manifest, already_authorized=True)
+    if repo_error is not None:
+        return repo_error
     deleted = _deleted_under_retention(manifest.parent)
     if deleted is not None:
         return deleted
@@ -327,6 +405,10 @@ def inspect_tool_result_artifact(
 
     if not _owns_artifact(data):
         return _json_result("error", {"status": "failed", "failure_reason": "artifact_owner_required", "message": "Only this agent's tool results for the current task owner are available.", "retryable": False})
+
+    repo_status_error = _artifact_repo_status_error(manifest, already_authorized=True)
+    if repo_status_error is not None:
+        return repo_status_error
 
     origin_tool_name = str(data.get("tool_name") or "").strip()
 

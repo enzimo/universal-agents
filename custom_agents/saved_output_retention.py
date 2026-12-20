@@ -94,6 +94,14 @@ from typing import Any, Callable, ClassVar, Iterator, Mapping
 
 from ua_kernel import safe_open
 from ua_kernel.safe_open import UnsafePath
+from storage.artifact_repository import (
+    DEFAULT_SOFT_DELETE_GRACE_DAYS,
+    RETENTION_OBJECTIVE,
+    RETENTION_SESSION,
+    RETENTION_TASK,
+    RETENTION_TRANSIENT,
+    normalize_storage_path,
+)
 from storage.scratch_retention import person_area_folders
 from custom_messages.research_names import is_result_folder_name
 from default_values import TOOL_POLICY_DEFAULTS
@@ -101,6 +109,7 @@ from old_file_cleanup import (
     FOLDER_FLAGS,
     SECONDS_PER_DAY,
     SKIPPED_NOT_FILE_OR_FOLDER,
+    SKIPPED_PROTECTED_ARTIFACT,
     OldFilesRemoved,
     note_skipped,
     note_open_failure,
@@ -229,11 +238,225 @@ class OutputRetentionResult:
 # -- the whole cleanup -----------------------------------------------------------------
 
 
+# Maximum artifact-repository sweep batches per maintenance run.
+MAX_ARTIFACT_SWEEP_BATCHES = 20
+
+
+def _artifact_sweep_cutoffs(retention_days: int, moment: float) -> tuple[dict[str, str], str]:
+    """Derive per-class retention cutoffs and the soft-delete grace cutoff from ``retention_days``."""
+    cutoffs = {
+        RETENTION_TRANSIENT: _iso(retention_cutoff(min(1, retention_days), moment)) or "",
+        RETENTION_SESSION: _iso(retention_cutoff(min(7, retention_days), moment)) or "",
+        RETENTION_TASK: _iso(retention_cutoff(retention_days, moment)) or "",
+        RETENTION_OBJECTIVE: _iso(retention_cutoff(retention_days, moment)) or "",
+    }
+    grace_days = min(DEFAULT_SOFT_DELETE_GRACE_DAYS, retention_days)
+    grace_cutoff = _iso(retention_cutoff(grace_days, moment)) or ""
+    return cutoffs, grace_cutoff
+
+
+def _build_protected_path_predicate(
+    artifact_repository: Any | None,
+    conversation_records: Any | None,
+    extra_protected_paths: set[str] | None = None,
+) -> Callable[[Path], bool] | None:
+    """Return a live DB predicate that skips tracked protected artifacts and epoch-cited outputs."""
+    repo_check = (
+        getattr(artifact_repository, "is_storage_path_protected", None)
+        if artifact_repository is not None
+        else None
+    )
+    epoch_check = (
+        getattr(conversation_records, "is_path_cited_by_context_epoch", None)
+        if conversation_records is not None
+        else None
+    )
+    if not callable(repo_check) and not callable(epoch_check) and not extra_protected_paths:
+        return None
+
+    def _is_protected(path: Path) -> bool:
+        raw = str(path)
+        if extra_protected_paths and os.path.normpath(raw) in extra_protected_paths:
+            return True
+        if callable(repo_check) and bool(repo_check(raw)):
+            return True
+        if callable(epoch_check) and bool(epoch_check(raw)):
+            return True
+        return False
+
+    return _is_protected
+
+
+def _purge_artifact_storage_path(
+    layout: InstanceLayout,
+    storage_path: str,
+    *,
+    tool_counts: OutputsRemoved,
+    conv_counts: OutputsRemoved,
+) -> bool:
+    """Unlink one purged artifact file or tool-result folder safely inside trusted output roots.
+
+    Returns True only when the target is confirmed absent on disk (deleted or already gone).
+    Permission or filesystem errors leave ``file_removed_at_utc`` unset so the next sweep retries.
+    """
+    raw = str(storage_path or "").strip()
+    if not raw:
+        return True
+    target = Path(os.path.abspath(raw))
+    tool_root = layout.tool_results_dir.expanduser().resolve()
+    conv_root = layout.conversation_artifacts_dir.expanduser().resolve()
+
+    # Case 1: tool-result manifest (remove its whole result folder, manifest.json first).
+    try:
+        rel_tool = target.relative_to(tool_root).parts
+    except ValueError:
+        rel_tool = ()
+    if rel_tool:
+        if target.name == TOOL_RESULT_MANIFEST_FILENAME and len(rel_tool) >= 2:
+            result_dir = target.parent
+            result_parts = rel_tool[:-1]
+            if not os.path.lexists(result_dir):
+                return True
+            failures_before = tool_counts.failures
+            try:
+                parent_fd = (
+                    safe_open.open_root(tool_root)
+                    if len(result_parts) == 1
+                    else safe_open.open_directory(tool_root, result_parts[:-1])
+                )
+            except UnsafePath as exc:
+                if exc.reason == safe_open.REASON_NOT_FOUND:
+                    return True
+                note_open_failure(tool_counts, result_dir, exc)
+                return False
+            try:
+                removed = remove_folder_tree(
+                    parent_fd,
+                    result_parts[-1],
+                    result_dir,
+                    tool_counts,
+                    first=TOOL_RESULT_MANIFEST_FILENAME,
+                )
+            finally:
+                os.close(parent_fd)
+            if not removed or tool_counts.failures > failures_before or os.path.lexists(result_dir):
+                return False
+            tool_counts.items_removed += 1
+            if len(result_parts) == 2:
+                try:
+                    root_fd = safe_open.open_root(tool_root)
+                except UnsafePath:
+                    return True
+                try:
+                    _remove_empty_folder(root_fd, result_parts[0], tool_counts)
+                finally:
+                    os.close(root_fd)
+            return True
+        if not os.path.lexists(target):
+            return True
+        failures_before = tool_counts.failures
+        remove_listed_file(tool_root, target, tool_counts)
+        return tool_counts.failures == failures_before and not os.path.lexists(target)
+
+    # Case 2: conversation artifact file.
+    try:
+        rel_conv = target.relative_to(conv_root).parts
+    except ValueError:
+        rel_conv = ()
+    if rel_conv:
+        if not os.path.lexists(target):
+            return True
+        failures_before = conv_counts.failures
+        remove_listed_file(conv_root, target, conv_counts)
+        return conv_counts.failures == failures_before and not os.path.lexists(target)
+
+    # Outside managed output roots: never unlink arbitrary filesystem paths.
+    if not os.path.lexists(target):
+        return True
+    logger.warning(
+        "Refusing to unlink purged artifact outside managed output roots. "
+        "event=artifact_purge_path_outside_roots path=%s",
+        target,
+    )
+    return False
+
+
+def _sweep_artifact_repository(
+    layout: InstanceLayout,
+    *,
+    artifact_repository: Any,
+    team_id: str | None,
+    retention_days: int,
+    moment: float,
+    dry_run: bool,
+    tool_counts: OutputsRemoved,
+    conv_counts: OutputsRemoved,
+) -> set[str]:
+    """Reconcile stale refs, sweep expired tracked artifacts, unlink purged files, and confirm removal.
+
+    Returns normalized paths whose unlink failed during this run so legacy age walks
+    do not bypass ``mark_artifact_files_removed`` tracking or double-report errors.
+    """
+    failed_paths: set[str] = set()
+    cutoffs, grace_cutoff = _artifact_sweep_cutoffs(retention_days, moment)
+    now_iso = _iso(moment)
+    if dry_run:
+        artifact_repository.sweep_expired_artifacts(
+            cutoffs_by_class=cutoffs,
+            soft_delete_grace_cutoff_utc=grace_cutoff,
+            dry_run=True,
+            limit=RECORD_BATCH,
+            now_utc=now_iso,
+        )
+        return failed_paths
+
+    reconcile = getattr(artifact_repository, "reconcile_durable_stale_references", None)
+    if callable(reconcile):
+        reconcile(team_id=team_id, batch_size=RECORD_BATCH)
+
+    for _batch in range(MAX_ARTIFACT_SWEEP_BATCHES):
+        sweep = artifact_repository.sweep_expired_artifacts(
+            cutoffs_by_class=cutoffs,
+            soft_delete_grace_cutoff_utc=grace_cutoff,
+            dry_run=False,
+            limit=RECORD_BATCH,
+            now_utc=now_iso,
+        )
+        confirmed_ids: list[str] = []
+        for artifact_id, storage_path in sweep.pending_file_removals:
+            if _purge_artifact_storage_path(
+                layout,
+                storage_path,
+                tool_counts=tool_counts,
+                conv_counts=conv_counts,
+            ):
+                confirmed_ids.append(artifact_id)
+            elif storage_path:
+                norm = normalize_storage_path(storage_path)
+                failed_paths.add(norm)
+                if os.path.basename(norm) == TOOL_RESULT_MANIFEST_FILENAME:
+                    failed_paths.add(os.path.dirname(norm))
+        if confirmed_ids:
+            artifact_repository.mark_artifact_files_removed(confirmed_ids, removed_at_utc=now_iso)
+
+        made_progress = bool(sweep.soft_deleted_ids or sweep.purged_ids or confirmed_ids)
+        more_work = (
+            len(sweep.soft_deleted_ids) >= RECORD_BATCH
+            or len(sweep.purged_ids) >= RECORD_BATCH
+            or len(sweep.pending_file_removals) >= RECORD_BATCH
+        )
+        if not made_progress or not more_work:
+            break
+    return failed_paths
+
+
 def remove_old_outputs(
     layout: InstanceLayout,
     *,
     retention_days: int,
     conversation_records: Any | None,
+    artifact_repository: Any | None = None,
+    team_id: str | None = None,
     now: float | None = None,
     dry_run: bool = False,
 ) -> OutputRetentionResult:
@@ -241,7 +464,9 @@ def remove_old_outputs(
 
     Each kind is cleaned on its own: a failure in one is logged and reported,
     and the others still run. With ``dry_run`` nothing is deleted and the
-    counts say what would have been (``OldFilesRemoved.dry_run``).
+    counts say what would have been (``OldFilesRemoved.dry_run``). When
+    ``artifact_repository`` is provided, reference-counted artifact sweeps run
+    first and live/soft-deleted/held artifacts are protected from age walks.
     """
 
     result = OutputRetentionResult(retention_days=retention_days, dry_run=dry_run)
@@ -253,19 +478,59 @@ def remove_old_outputs(
         return result
     moment = datetime.now(timezone.utc).timestamp() if now is None else now
     cutoff = retention_cutoff(retention_days, moment)
+    counts_by_kind = {kind: OutputsRemoved(kind=kind, dry_run=dry_run) for kind in OutputKind}
+    artifact_repo_failed = False
+    failed_purge_paths: set[str] = set()
+    if artifact_repository is not None:
+        try:
+            failed_purge_paths = _sweep_artifact_repository(
+                layout,
+                artifact_repository=artifact_repository,
+                team_id=team_id,
+                retention_days=retention_days,
+                moment=moment,
+                dry_run=dry_run,
+                tool_counts=counts_by_kind[OutputKind.TOOL_RESULTS],
+                conv_counts=counts_by_kind[OutputKind.CONVERSATION_ARTIFACTS],
+            )
+        except Exception:
+            artifact_repo_failed = True
+            counts_by_kind[OutputKind.TOOL_RESULTS].failed = True
+            counts_by_kind[OutputKind.CONVERSATION_ARTIFACTS].failed = True
+            logger.exception(
+                "Artifact repository retention sweep failed; skipping legacy tool-result and conversation-artifact "
+                "age walks on this run to protect referenced outputs. "
+                "event=output_retention_failed kind=artifact_repository"
+            )
+    protected_path = _build_protected_path_predicate(
+        artifact_repository, conversation_records, extra_protected_paths=failed_purge_paths
+    )
+
     steps: list[tuple[OutputKind, Callable[[OutputsRemoved], None]]] = [
-        (OutputKind.TOOL_RESULTS, lambda counts: _remove_old_tool_results(layout.tool_results_dir, cutoff, moment, counts)),
+        (
+            OutputKind.TOOL_RESULTS,
+            lambda counts: _remove_old_tool_results(
+                layout.tool_results_dir, cutoff, moment, counts, skip_path=protected_path
+            ),
+        ),
         (
             OutputKind.CONVERSATION_ARTIFACTS,
             lambda counts: _remove_old_conversation_artifacts(
-                conversation_records, layout.conversation_artifacts_dir, cutoff, counts
+                conversation_records,
+                layout.conversation_artifacts_dir,
+                cutoff,
+                counts,
+                skip_path=protected_path,
             ),
         ),
         (OutputKind.RESEARCH_RESULTS, lambda counts: _remove_old_research_results(layout.workspaces_dir, cutoff, moment, counts)),
         (OutputKind.EXECUTION_RUNS, lambda counts: _remove_old_execution_runs(layout.workspaces_dir, cutoff, moment, counts)),
     ]
     for kind, step in steps:
-        counts = OutputsRemoved(kind=kind, dry_run=dry_run)
+        counts = counts_by_kind[kind]
+        if artifact_repo_failed and kind in {OutputKind.TOOL_RESULTS, OutputKind.CONVERSATION_ARTIFACTS}:
+            result.kinds.append(counts)
+            continue
         try:
             step(counts)
         except Exception:
@@ -306,6 +571,8 @@ def remove_old_outputs_and_record(
     retention_days: int,
     conversation_records: Any | None,
     notify_grace: Callable[[OutputRetentionResult], None],
+    artifact_repository: Any | None = None,
+    team_id: str | None = None,
     now: float | None = None,
 ) -> OutputRetentionResult:
     """``remove_old_outputs`` with the grace period, then save what it did; a failed save is logged.
@@ -331,6 +598,8 @@ def remove_old_outputs_and_record(
         layout,
         retention_days=retention_days,
         conversation_records=conversation_records,
+        artifact_repository=artifact_repository,
+        team_id=team_id,
         now=moment,
         dry_run=dry_run,
     )
@@ -606,6 +875,7 @@ def _remove_old_results_in_task_folder(
     counts: OutputsRemoved,
     first: str | None = None,
     remove_old_empty: bool = False,
+    skip_path: Callable[[Path], bool] | None = None,
 ) -> None:
     """Delete each result folder in the task folder ``task_name`` written before ``cutoff``.
 
@@ -628,7 +898,11 @@ def _remove_old_results_in_task_folder(
             written = written_at(task, name, info, now) if stat.S_ISDIR(info.st_mode) else None
             if written is None or written >= cutoff:
                 continue
-            if remove_folder_tree(task, name, shown / name, counts, first=first):
+            result_shown = shown / name
+            if skip_path is not None and skip_path(result_shown):
+                note_skipped(counts, result_shown, SKIPPED_PROTECTED_ARTIFACT)
+                continue
+            if remove_folder_tree(task, name, result_shown, counts, first=first):
                 counts.items_removed += 1
         empty = not os.listdir(task)
     finally:
@@ -648,7 +922,14 @@ def _remove_empty_folder(parent: int, name: str, counts: OutputsRemoved) -> None
     counts.folders_removed += 1
 
 
-def _remove_old_tool_results(root_dir: Path, cutoff: float, now: float, counts: OutputsRemoved) -> None:
+def _remove_old_tool_results(
+    root_dir: Path,
+    cutoff: float,
+    now: float,
+    counts: OutputsRemoved,
+    *,
+    skip_path: Callable[[Path], bool] | None = None,
+) -> None:
     try:
         root = safe_open.open_root(root_dir)
     except UnsafePath as exc:
@@ -669,6 +950,7 @@ def _remove_old_tool_results(root_dir: Path, cutoff: float, now: float, counts: 
                 counts=counts,
                 first=TOOL_RESULT_MANIFEST_FILENAME,
                 remove_old_empty=True,
+                skip_path=skip_path,
             )
     finally:
         os.close(root)
@@ -707,6 +989,8 @@ def _remove_old_conversation_artifacts(
     artifacts_dir: Path,
     cutoff: float,
     counts: OutputsRemoved,
+    *,
+    skip_path: Callable[[Path], bool] | None = None,
 ) -> None:
     root_dir = artifacts_dir.expanduser().resolve()
     if records is None:
@@ -718,9 +1002,9 @@ def _remove_old_conversation_artifacts(
     elif counts.dry_run:
         cutoff_text = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
         counts.items_removed += records.count_artifacts_created_before(cutoff_text)
-        _count_recent_artifact_files(records, root_dir, cutoff, cutoff_text, counts)
+        _count_recent_artifact_files(records, root_dir, cutoff, cutoff_text, counts, skip_path=skip_path)
     else:
-        _remove_old_artifact_records(records, root_dir, cutoff, counts)
+        _remove_old_artifact_records(records, root_dir, cutoff, counts, skip_path=skip_path)
     # Then every older file, which also removes files no record names any more.
     try:
         root = safe_open.open_root(root_dir)
@@ -728,13 +1012,19 @@ def _remove_old_conversation_artifacts(
         note_open_failure(counts, root_dir, exc)
         return
     try:
-        remove_old_files(root, root_dir, cutoff, counts)
+        remove_old_files(root, root_dir, cutoff, counts, skip_path=skip_path)
     finally:
         os.close(root)
 
 
 def _count_recent_artifact_files(
-    records: Any, root_dir: Path, cutoff: float, cutoff_text: str, counts: OutputsRemoved
+    records: Any,
+    root_dir: Path,
+    cutoff: float,
+    cutoff_text: str,
+    counts: OutputsRemoved,
+    *,
+    skip_path: Callable[[Path], bool] | None = None,
 ) -> None:
     """Count expired records' files even when their mtimes changed; the age walk counts older files."""
 
@@ -746,15 +1036,20 @@ def _count_recent_artifact_files(
                 parts = Path(os.path.abspath(path)).relative_to(root_dir).parts
                 info = safe_open.entry_status(root_dir, parts)
             except (ValueError, UnsafePath):
-                remove_listed_file(root_dir, path, counts)  # log the same unsafe path as a real deletion
+                remove_listed_file(root_dir, path, counts, skip_path=skip_path)  # log the same unsafe path as a real deletion
                 continue
             if info is not None and info.st_mtime >= cutoff:
-                remove_listed_file(root_dir, path, counts)
+                remove_listed_file(root_dir, path, counts, skip_path=skip_path)
         after_path = paths[-1]
 
 
 def _remove_old_artifact_records(
-    records: Any, root_dir: Path, cutoff: float, counts: OutputsRemoved
+    records: Any,
+    root_dir: Path,
+    cutoff: float,
+    counts: OutputsRemoved,
+    *,
+    skip_path: Callable[[Path], bool] | None = None,
 ) -> None:
     """Records first, oldest first and in batches, then the files they named."""
 
@@ -763,7 +1058,7 @@ def _remove_old_artifact_records(
         paths = records.delete_artifacts_created_before(cutoff_text, limit=RECORD_BATCH)
         counts.items_removed += len(paths)
         for path in filter(None, paths):
-            remove_listed_file(root_dir, Path(path), counts)
+            remove_listed_file(root_dir, Path(path), counts, skip_path=skip_path)
         if len(paths) < RECORD_BATCH:
             return
 

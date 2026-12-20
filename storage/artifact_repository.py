@@ -664,7 +664,14 @@ def objective_protected_task_ids(
 
 
 def plan_protected_task_ids_from_dict(data: Mapping[str, Any]) -> list[str]:
-    """Collect task IDs whose offloaded outputs a Plan protects."""
+    """Collect task IDs whose offloaded outputs a Plan protects.
+
+    Always protects root, active-execution, source, recovery, plan-step, and
+    plan-action task IDs, plus the most recent
+    ``MAX_STANDING_OBJECTIVE_PROTECTED_TASKS`` entries of ``related_task_ids``
+    so active Plans attached to standing or recurring Objectives do not retain
+    every periodic run's artifacts indefinitely.
+    """
     ids: list[str] = []
     seen: set[str] = set()
 
@@ -677,8 +684,6 @@ def plan_protected_task_ids_from_dict(data: Mapping[str, Any]) -> list[str]:
     _add(data.get("root_task_id"))
     _add(data.get("active_execution_task_id"))
     _add(data.get("source_task_id"))
-    for tid in data.get("related_task_ids") or ():
-        _add(tid)
     for tid in data.get("recovery_task_ids") or ():
         _add(tid)
     for step in data.get("plan_steps") or ():
@@ -691,6 +696,16 @@ def plan_protected_task_ids_from_dict(data: Mapping[str, Any]) -> list[str]:
             _add(action.get("task_id"))
             _add(action.get("related_task_id"))
             _add(action.get("recovery_task_id"))
+
+    dedup_related: list[str] = []
+    seen_rel: set[str] = set()
+    for raw_tid in data.get("related_task_ids") or ():
+        clean = str(raw_tid or "").strip()
+        if clean and clean not in seen_rel:
+            seen_rel.add(clean)
+            dedup_related.append(clean)
+    for tid in dedup_related[-MAX_STANDING_OBJECTIVE_PROTECTED_TASKS:]:
+        _add(tid)
     return ids
 
 
@@ -808,9 +823,8 @@ def _handoff_task_artifacts_to_live_owners_in_tx(
     *,
     task_id: str,
     team_id: str = "",
-    handoff_targets: Sequence[tuple[str, str]] = (),
 ) -> int:
-    """Transfer active artifacts of ``task_id`` to live owning Objectives/Plans inside the write tx."""
+    """Transfer active artifacts produced by ``task_id`` to live owning Objectives/Plans inside the write tx."""
     clean_task = str(task_id or "").strip()
     if (
         not clean_task
@@ -823,39 +837,23 @@ def _handoff_task_artifacts_to_live_owners_in_tx(
     if clean_team:
         art_rows = conn.execute(
             f"""
-            SELECT DISTINCT a.artifact_id, a.team_id
-            FROM {_ARTIFACTS_TABLE} a
-            WHERE a.state = {b}
-              AND a.team_id = {b}
-              AND (
-                  a.source_task_id = {b}
-                  OR EXISTS (
-                      SELECT 1 FROM {_ARTIFACT_REFS_TABLE} r
-                      WHERE r.artifact_id = a.artifact_id
-                        AND r.ref_kind = {b}
-                        AND r.ref_id = {b}
-                  )
-              )
+            SELECT artifact_id, team_id
+            FROM {_ARTIFACTS_TABLE}
+            WHERE state = {b}
+              AND team_id = {b}
+              AND source_task_id = {b}
             """,
-            (STATE_ACTIVE, clean_team, clean_task, REF_KIND_TASK, clean_task),
+            (STATE_ACTIVE, clean_team, clean_task),
         ).fetchall()
     else:
         art_rows = conn.execute(
             f"""
-            SELECT DISTINCT a.artifact_id, a.team_id
-            FROM {_ARTIFACTS_TABLE} a
-            WHERE a.state = {b}
-              AND (
-                  a.source_task_id = {b}
-                  OR EXISTS (
-                      SELECT 1 FROM {_ARTIFACT_REFS_TABLE} r
-                      WHERE r.artifact_id = a.artifact_id
-                        AND r.ref_kind = {b}
-                        AND r.ref_id = {b}
-                  )
-              )
+            SELECT artifact_id, team_id
+            FROM {_ARTIFACTS_TABLE}
+            WHERE state = {b}
+              AND source_task_id = {b}
             """,
-            (STATE_ACTIVE, clean_task, REF_KIND_TASK, clean_task),
+            (STATE_ACTIVE, clean_task),
         ).fetchall()
     if not art_rows:
         return 0
@@ -869,12 +867,6 @@ def _handoff_task_artifacts_to_live_owners_in_tx(
 
     resolved_targets: list[tuple[str, str, str]] = []
     seen_targets: set[tuple[str, str]] = set()
-    for raw_kind, raw_ref_id in handoff_targets:
-        norm_kind = normalize_ref_kind(raw_kind)
-        clean_ref_id = str(raw_ref_id or "").strip()
-        if clean_ref_id and (norm_kind, clean_ref_id) not in seen_targets:
-            seen_targets.add((norm_kind, clean_ref_id))
-            resolved_targets.append((norm_kind, clean_ref_id, clean_team))
     for disc_kind, disc_ref_id, disc_team in _discover_live_task_owners_in_tx(
         conn,
         dialect,
@@ -1746,6 +1738,7 @@ class ArtifactRepository(Protocol):
         verified_person_id: Optional[str] = None,
         include_soft_deleted: bool = False,
         include_held: bool = False,
+        include_purged: bool = False,
         system_override: bool = False,
     ) -> Optional[ArtifactRow]: ...
 
@@ -1801,7 +1794,6 @@ class ArtifactRepository(Protocol):
         task_id: str,
         *,
         team_id: str = "",
-        handoff_targets: Sequence[tuple[str, str]] = (),
     ) -> int: ...
 
     def list_references(self, artifact_id: str) -> list[ArtifactReferenceRow]: ...
@@ -2383,6 +2375,7 @@ class _RelationalArtifactRepository:
         verified_person_id: Optional[str] = None,
         include_soft_deleted: bool = False,
         include_held: bool = False,
+        include_purged: bool = False,
         system_override: bool = False,
     ) -> Optional[ArtifactRow]:
         norm_path = normalize_storage_path(storage_path)
@@ -2391,6 +2384,8 @@ class _RelationalArtifactRepository:
             allowed_states.append(STATE_SOFT_DELETED)
         if include_held:
             allowed_states.append(STATE_HELD)
+        if include_purged:
+            allowed_states.append(STATE_PURGED)
         b = self._dialect.bind
         placeholders = ", ".join(b for _ in allowed_states)
         with self._connect() as conn:
@@ -2398,10 +2393,10 @@ class _RelationalArtifactRepository:
                 f"""
                 SELECT * FROM {_ARTIFACTS_TABLE}
                 WHERE storage_path = {b} AND state IN ({placeholders})
-                ORDER BY created_at_utc DESC
+                ORDER BY CASE WHEN state = {b} THEN 1 ELSE 0 END ASC, created_at_utc DESC
                 LIMIT 1
                 """,
-                (norm_path, *allowed_states),
+                (norm_path, *allowed_states, STATE_PURGED),
             ).fetchone()
             if row is None:
                 return None
@@ -2576,7 +2571,6 @@ class _RelationalArtifactRepository:
         task_id: str,
         *,
         team_id: str = "",
-        handoff_targets: Sequence[tuple[str, str]] = (),
     ) -> int:
         """Atomically hand off active task artifacts to live owning Objectives/Plans, then release ``(task, task_id)``."""
         clean_task = str(task_id or "").strip()
@@ -2588,7 +2582,6 @@ class _RelationalArtifactRepository:
                 self._dialect,
                 task_id=clean_task,
                 team_id=team_id,
-                handoff_targets=handoff_targets,
             )
             return release_artifact_references_for_targets_in_tx(
                 conn,
@@ -3220,14 +3213,31 @@ class _RelationalArtifactRepository:
                     )
                     if not stale_ids:
                         continue
-                    if kind == REF_KIND_TASK:
-                        for tid in stale_ids:
-                            _handoff_task_artifacts_to_live_owners_in_tx(
-                                conn,
-                                self._dialect,
-                                task_id=tid,
-                                team_id=str(team_id or ""),
-                            )
+                    if kind == REF_KIND_TASK and table_exists(conn, self._dialect, _ARTIFACTS_TABLE):
+                        b = self._dialect.bind
+                        marks = ", ".join(b for _ in stale_ids)
+                        clean_team = str(team_id or "").strip()
+                        if clean_team:
+                            owned_rows = conn.execute(
+                                f"SELECT DISTINCT source_task_id FROM {_ARTIFACTS_TABLE} "
+                                f"WHERE state = {b} AND team_id = {b} AND source_task_id IN ({marks})",
+                                (STATE_ACTIVE, clean_team, *stale_ids),
+                            ).fetchall()
+                        else:
+                            owned_rows = conn.execute(
+                                f"SELECT DISTINCT source_task_id FROM {_ARTIFACTS_TABLE} "
+                                f"WHERE state = {b} AND source_task_id IN ({marks})",
+                                (STATE_ACTIVE, *stale_ids),
+                            ).fetchall()
+                        for owned_row in owned_rows:
+                            tid = str(_row_val(owned_row, "source_task_id", 0) or "").strip()
+                            if tid:
+                                _handoff_task_artifacts_to_live_owners_in_tx(
+                                    conn,
+                                    self._dialect,
+                                    task_id=tid,
+                                    team_id=clean_team,
+                                )
                     kind_removed += release_artifact_references_for_targets_in_tx(
                         conn,
                         self._dialect,

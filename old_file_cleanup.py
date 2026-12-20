@@ -29,6 +29,7 @@ import errno
 import os
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -48,6 +49,7 @@ SKIPPED_TOO_DEEP = "too_deep"
 SKIPPED_CANNOT_OPEN = "cannot_open"
 SKIPPED_CANNOT_REMOVE = "cannot_remove"
 SKIPPED_OUTSIDE_FOLDER = "outside_cleaned_folder"
+SKIPPED_PROTECTED_ARTIFACT = "protected_artifact"
 
 
 @dataclass
@@ -79,13 +81,21 @@ def retention_cutoff(retention_days: int, now: float | None = None) -> float:
 
 
 def remove_old_files(
-    folder: int, shown: Path, cutoff: float, counts: OldFilesRemoved, *, depth: int = 0
+    folder: int,
+    shown: Path,
+    cutoff: float,
+    counts: OldFilesRemoved,
+    *,
+    depth: int = 0,
+    skip_path: Callable[[Path], bool] | None = None,
 ) -> None:
     """Delete regular files last changed before ``cutoff`` in the open ``folder`` and below it.
 
-    ``shown`` is the folder's path, for logs only. A folder below is removed
-    when it is empty afterwards and either this walk emptied it or it is itself
-    older than the cutoff; ``folder`` itself stays.
+    ``shown`` is the folder's path, for logs only. When ``skip_path`` is
+    supplied and returns True for an old file or folder, that entry is left in
+    place and logged as a protected artifact. A folder below is removed when it
+    is empty afterwards and either this walk emptied it or it is itself older
+    than the cutoff; ``folder`` itself stays.
     """
 
     for name in os.listdir(folder):
@@ -94,9 +104,9 @@ def remove_old_files(
         except FileNotFoundError:
             continue  # removed while we looked
         if stat.S_ISREG(info.st_mode):
-            remove_file_if_old(folder, name, info, shown, cutoff, counts)
+            remove_file_if_old(folder, name, info, shown, cutoff, counts, skip_path=skip_path)
         elif stat.S_ISDIR(info.st_mode):
-            _remove_subfolder(folder, name, info, shown, cutoff, counts, depth=depth)
+            _remove_subfolder(folder, name, info, shown, cutoff, counts, depth=depth, skip_path=skip_path)
         else:
             note_skipped(counts, shown / name, SKIPPED_NOT_FILE_OR_FOLDER)
 
@@ -184,7 +194,13 @@ def _remove_entry(folder: int, name: str, shown: Path, counts: OldFilesRemoved, 
         counts.bytes_removed += info.st_size
 
 
-def remove_listed_file(root: Path, path: Path, counts: OldFilesRemoved) -> None:
+def remove_listed_file(
+    root: Path,
+    path: Path,
+    counts: OldFilesRemoved,
+    *,
+    skip_path: Callable[[Path], bool] | None = None,
+) -> None:
     """Delete the regular file a record names, only inside ``root``, then its folder if that is now empty.
 
     ``root`` is the trusted folder the records' files are kept in (the
@@ -201,6 +217,9 @@ def remove_listed_file(root: Path, path: Path, counts: OldFilesRemoved) -> None:
         return
     if not parts:
         note_skipped(counts, path, SKIPPED_OUTSIDE_FOLDER)
+        return
+    if skip_path is not None and skip_path(root.joinpath(*parts)):
+        note_skipped(counts, root.joinpath(*parts), SKIPPED_PROTECTED_ARTIFACT)
         return
     try:
         info = safe_open.entry_status(root, parts)
@@ -263,11 +282,21 @@ def note_open_failure(counts: OldFilesRemoved, path: Path, exc: OSError) -> None
 
 
 def remove_file_if_old(
-    folder: int, name: str, info: os.stat_result, shown: Path, cutoff: float, counts: OldFilesRemoved
+    folder: int,
+    name: str,
+    info: os.stat_result,
+    shown: Path,
+    cutoff: float,
+    counts: OldFilesRemoved,
+    *,
+    skip_path: Callable[[Path], bool] | None = None,
 ) -> None:
     """Delete the regular file ``name`` in the open ``folder`` (path ``shown``) when ``info`` says it is old."""
 
     if info.st_mtime >= cutoff:
+        return
+    if skip_path is not None and skip_path(shown / name):
+        note_skipped(counts, shown / name, SKIPPED_PROTECTED_ARTIFACT)
         return
     try:
         # unlink never follows a link: if the file was swapped for one, the
@@ -292,6 +321,7 @@ def _remove_subfolder(
     counts: OldFilesRemoved,
     *,
     depth: int,
+    skip_path: Callable[[Path], bool] | None = None,
 ) -> None:
     path = shown / name
     if depth >= MAX_DEPTH:
@@ -304,12 +334,15 @@ def _remove_subfolder(
         return
     removed_before = counts.files_removed + counts.folders_removed
     try:
-        remove_old_files(child, path, cutoff, counts, depth=depth + 1)
+        remove_old_files(child, path, cutoff, counts, depth=depth + 1, skip_path=skip_path)
         empty = not os.listdir(child)
     finally:
         os.close(child)
     emptied_now = counts.files_removed + counts.folders_removed > removed_before
     if counts.dry_run or not empty or not (emptied_now or info.st_mtime < cutoff):
+        return
+    if skip_path is not None and skip_path(path):
+        note_skipped(counts, path, SKIPPED_PROTECTED_ARTIFACT)
         return
     try:
         os.rmdir(name, dir_fd=folder)
@@ -325,6 +358,7 @@ __all__ = [
     "SKIPPED_CANNOT_OPEN",
     "SKIPPED_NOT_FILE_OR_FOLDER",
     "SKIPPED_OUTSIDE_FOLDER",
+    "SKIPPED_PROTECTED_ARTIFACT",
     "OldFilesRemoved",
     "note_skipped",
     "note_open_failure",

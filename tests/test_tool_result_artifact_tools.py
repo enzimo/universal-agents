@@ -182,3 +182,92 @@ def _saved_result_folder(tmp_path: Path, days_ago: float) -> Path:
 
     written = datetime.now(timezone.utc) - timedelta(days=days_ago)
     return _tool_results_dir(tmp_path) / "task-1" / f"{written:%Y%m%dT%H%M%SZ}_tooluse_1_large_tool_0123456789abcdef"
+
+
+def test_inspect_tool_result_artifact_respects_artifact_repository_soft_deleted_held_and_purged_states(
+    tmp_path: Path, own_agent
+) -> None:
+    """Soft-deleted, held, and purged tracked artifacts return non-retryable unavailable/deleted errors."""
+    from types import SimpleNamespace
+
+    from custom_tools.tool_result_artifact_tools import inspect_tool_result_artifact
+    from storage.artifact_repository import (
+        RETENTION_TRANSIENT,
+        SqliteArtifactRepository,
+        hold_person_artifacts_in_tx,
+        restore_held_person_artifacts_in_tx,
+    )
+    from storage.sql_dialect import SQLITE
+
+    repo = SqliteArtifactRepository(str(tmp_path / "artifacts.db"))
+    own_agent.stores = SimpleNamespace(artifact_repository=repo)
+    manifest = _write_manifest(tmp_path)
+    art = repo.register_artifact(
+        team_id="team-1",
+        storage_path=str(manifest),
+        owner_canonical_user_id="alice",
+        owner_agent_id="agent-1",
+        source_task_id="task-1",
+        retention_class=RETENTION_TRANSIENT,
+    )
+
+    # 1. Active artifact reads normally.
+    ok = _payload(inspect_tool_result_artifact(str(manifest), action="manifest"))
+    assert ok["status"] == "success"
+
+    # 2. Soft-deleted artifact (file STILL on disk!) returns deleted_by_retention with retryable=False.
+    repo.soft_delete_artifact(art.artifact_id, team_id="team-1", verified_person_id="alice")
+    soft_err = _payload(inspect_tool_result_artifact(str(manifest), action="manifest"))
+    assert soft_err["status"] == "failed"
+    assert soft_err["failure_reason"] == "deleted_by_retention"
+    assert soft_err["retryable"] is False
+
+    # 3. Restored artifact reads normally again.
+    repo.restore_artifact(art.artifact_id, team_id="team-1", verified_person_id="alice")
+    assert _payload(inspect_tool_result_artifact(str(manifest), action="manifest"))["status"] == "success"
+
+    # 4. Held artifact (file STILL on disk!) returns artifact_unavailable with retryable=False.
+    with repo._write() as conn:
+        hold_person_artifacts_in_tx(conn, SQLITE, team_id="team-1", person_id="alice")
+    held_err = _payload(inspect_tool_result_artifact(str(manifest), action="manifest"))
+    assert held_err["status"] == "failed"
+    assert held_err["failure_reason"] == "artifact_unavailable"
+    assert held_err["retryable"] is False
+
+    # 5. Restore from hold, soft-delete, purge, and unlink file: missing manifest reports deleted_by_retention.
+    with repo._write() as conn:
+        restore_held_person_artifacts_in_tx(conn, SQLITE, team_id="team-1", person_id="alice")
+    repo.soft_delete_artifact(
+        art.artifact_id,
+        team_id="team-1",
+        verified_person_id="alice",
+        now_utc="2025-01-01T00:00:00+00:00",
+    )
+    repo.sweep_expired_artifacts(
+        cutoffs_by_class={},
+        soft_delete_grace_cutoff_utc="2026-01-01T00:00:00+00:00",
+    )
+    manifest.unlink()
+    # Provide signed context for Alice so _missing_manifest authorizes her to see the purged status.
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from tests.broker_access_support import signed_task_token
+
+    manager = TaskManager(db_path=str(tmp_path / "tasks.db"))
+    manager.set_owner_identity("agent-1", "Worker", "team-1", "Worker")
+    own_agent.task_manager = manager
+    signed = signed_task_token("alice", team_id="team-1", roles=("member",), root_task_id="task-1")
+    manager.add_task(
+        Task(task_id="task-1", task_type=MessageMetaType.REQUEST, problem_statement="Work"),
+        MessageHeader(),
+        MessageMeta(gateway_context=GatewayContext(canonical_user_id="alice", task_context=signed)),
+        owner_person_id="alice",
+    )
+    manager.update_main_task_state("task-1", ProgressState.IN_PROGRESS, "2026-09-21T00:00:00Z")
+
+    purged_err = _payload(inspect_tool_result_artifact(str(manifest), action="manifest"))
+    assert purged_err["status"] == "failed"
+    assert purged_err["failure_reason"] == "deleted_by_retention"
+    assert purged_err["retryable"] is False
