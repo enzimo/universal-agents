@@ -770,3 +770,76 @@ def test_shell_long_line_transcript_jsonl_logs_and_wide_csv_stay_inline(tmp_path
     bundle_payload = json.loads(bundle_event.result["content"][0]["text"])
     assert bundle_payload["offloaded_tool_result"] is True
     assert bundle_payload["filter"] == "javascript_or_bundle"
+
+
+def test_single_line_minified_scripts_with_exceptions_dates_or_role_keys_offload_eagerly(
+    tmp_path,
+):
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=_ApproxTokenModel(),
+        artifact_root=_artifact_root(tmp_path),
+    )
+    bind_task("task_minified_no_marker")
+
+    # 1. Single-line minified JS (~2,500-3,000 tokens) with many DOMException mentions and no bundle marker
+    minified_exceptions = (
+        "(function(e){"
+        + "".join(
+            f'function f{i}(a){{if(!a)throw new DOMException("err_{i}","InvalidStateError");return a+1;}}'
+            for i in range(120)
+        )
+        + "})(globalThis);"
+    )
+    assert 2000 <= len(minified_exceptions) // 4 <= 3500
+    exc_event = _tool_event("shell", minified_exceptions, tool_use_id="min_exc")
+    offloader._after_tool_call(exc_event)
+    exc_payload = json.loads(exc_event.result["content"][0]["text"])
+    assert exc_payload["offloaded_tool_result"] is True
+    assert exc_payload["filter"] == "javascript_or_bundle"
+
+    # 2. Single-line minified JS (~2,500-4,200 tokens) with many ISO date literals and arrow functions, no bundle marker
+    minified_dates = (
+        "const d=["
+        + ",".join(
+            f'()=>new Date("2026-12-19T12:{i // 60:02d}:{i % 60:02d}Z").getTime()+{i}'
+            for i in range(200)
+        )
+        + "];export default d;"
+    )
+    assert 2000 <= len(minified_dates) // 4 <= 4200
+    dates_event = _tool_event("shell", minified_dates, tool_use_id="min_dates")
+    offloader._after_tool_call(dates_event)
+    dates_payload = json.loads(dates_event.result["content"][0]["text"])
+    assert dates_payload["offloaded_tool_result"] is True
+    assert dates_payload["filter"] == "javascript_or_bundle"
+
+    # 3. Single-line minified JS (~2,500 tokens) with repeated role-like object keys and no bundle marker
+    minified_role_keys = (
+        "const r=["
+        + ",".join(
+            f'(e)=>({{user:e.u{i},assistant:e.a{i},action:e.act{i},tool:e.t{i},observation:e.o{i}}})'
+            for i in range(120)
+        )
+        + "];"
+    )
+    assert 2000 <= len(minified_role_keys) // 4 <= 3500
+    roles_event = _tool_event("shell", minified_role_keys, tool_use_id="min_roles")
+    offloader._after_tool_call(roles_event)
+    roles_payload = json.loads(roles_event.result["content"][0]["text"])
+    assert roles_payload["offloaded_tool_result"] is True
+    assert roles_payload["filter"] == "javascript_or_bundle"
+
+    # 4. Single-line minified CSS (~2,200 tokens) containing Exception strings and no <style> tag
+    minified_css = "".join(
+        f".Exception-{i}{{display:flex;color:#111;margin:4px;padding:4px;font-size:12px;}}"
+        for i in range(120)
+    )
+    assert 2000 <= len(minified_css) // 4 <= 3500
+    css_event = _tool_event("shell", minified_css, tool_use_id="min_css")
+    offloader._after_tool_call(css_event)
+    css_payload = json.loads(css_event.result["content"][0]["text"])
+    assert css_payload["offloaded_tool_result"] is True
+    assert css_payload["filter"] == "css_or_style_blob"

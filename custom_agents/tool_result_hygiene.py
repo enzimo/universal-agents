@@ -106,6 +106,25 @@ _JS_BUNDLE_MARKERS: tuple[str, ...] = (
     "webpackjsonp",
 )
 
+_LOG_TRACE_KEYWORDS: tuple[str, ...] = (
+    "Traceback",
+    "Exception",
+    "Caused by",
+    " ERROR ",
+    " WARN ",
+    " INFO ",
+    " DEBUG ",
+)
+
+_TRANSCRIPT_ROLE_MARKERS: tuple[str, ...] = (
+    "assistant:",
+    "user:",
+    "tool:",
+    "thought:",
+    "action:",
+    "observation:",
+)
+
 _COMMS_JSON_KEYS: frozenset[str] = frozenset(
     {
         "message_class",
@@ -579,12 +598,18 @@ def _match_xml_or_svg(
 def _match_log_or_trace(
     normalized: str, _lower: str, _metrics: _TextMetrics
 ) -> Optional[str]:
-    if _count_matches(
-        normalized, ("Traceback", "Exception", "Caused by", " ERROR ", " WARN ", " INFO ", " DEBUG ")
-    ) >= 6:
+    # Count matching non-empty lines rather than raw substrings so a
+    # single-line minified script containing repeated exception names or date
+    # literals cannot be mistaken for a multi-line log or traceback.
+    non_empty_lines = [line for line in normalized.splitlines() if line.strip()]
+    if _count_matching_lines(non_empty_lines, _LOG_TRACE_KEYWORDS, limit=6) >= 6:
         return "large log or traceback detected"
-    if len(_TIMESTAMP_LOG_RE.findall(normalized)) >= 10:
-        return "timestamped log payload detected"
+    timestamp_lines = 0
+    for line in non_empty_lines:
+        if _TIMESTAMP_LOG_RE.search(line):
+            timestamp_lines += 1
+            if timestamp_lines >= 10:
+                return "timestamped log payload detected"
     return None
 
 
@@ -609,9 +634,10 @@ def _match_html_boilerplate_text(
 def _match_agent_transcript(
     _normalized: str, lower: str, _metrics: _TextMetrics
 ) -> Optional[str]:
-    if _count_matches(
-        lower, ("assistant:", "user:", "tool:", "thought:", "action:", "observation:")
-    ) >= 8:
+    # Require role labels across separate lines so minified JS object literals
+    # containing repeated keys like user: or action: do not match as transcripts.
+    non_empty_lines = [line for line in lower.splitlines() if line.strip()]
+    if _count_matching_lines(non_empty_lines, _TRANSCRIPT_ROLE_MARKERS, limit=8) >= 8:
         return "agent/transcript payload detected"
     return None
 
@@ -663,6 +689,21 @@ def _looks_like_comms_json(value: Any) -> bool:
 
 def _count_matches(text: str, needles: Iterable[str]) -> int:
     return sum(text.count(needle) for needle in needles)
+
+
+def _count_matching_lines(
+    lines: Iterable[str],
+    needles: tuple[str, ...],
+    *,
+    limit: int,
+) -> int:
+    matches = 0
+    for line in lines:
+        if any(needle in line for needle in needles):
+            matches += 1
+            if matches >= limit:
+                return matches
+    return matches
 
 
 def _long_line_ratio(text: str) -> float:
