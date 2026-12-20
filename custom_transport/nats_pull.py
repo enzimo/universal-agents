@@ -78,7 +78,7 @@ def delivery_count(message: Any) -> Optional[int]:
 
     try:
         return int(message.metadata.num_delivered)
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         # Core NATS messages and test doubles carry no JetStream metadata.
         return None
 
@@ -412,7 +412,8 @@ class PullRunner:
             return False
         try:
             return bool(self._is_closed_fn())
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug("is_closed callback raised: %s", exc)
             return False
 
     def _is_connected(self) -> bool:
@@ -642,8 +643,8 @@ class PullRunner:
         except asyncio.CancelledError as exc:
             if current is not None and current.cancelling() > cancelling_before:
                 return exc
-        except (asyncio.TimeoutError, Exception):
-            pass
+        except (asyncio.TimeoutError, Exception) as exc:
+            self._logger.debug("Ignoring pull-loop cancellation error for subscription=%s: %s", self.name, exc)
         return None
 
     async def unsubscribe(self, *, join_timeout_seconds: float = 3.0) -> None:

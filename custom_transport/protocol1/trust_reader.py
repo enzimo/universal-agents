@@ -383,8 +383,8 @@ class TrustReader:
         if self._layout is not None and reader_nats_credential_path(self._layout, self.reader_id).exists():
             try:
                 self._active_reader_jwt = load_trust_reader_nats_credential(self._layout, self.reader_id).jwt
-            except Exception:  # noqa: BLE001 - handled on next rotation check
-                pass
+            except Exception as exc:  # noqa: BLE001 - handled on next rotation check
+                _LOGGER.debug("Could not preload trust reader JWT for %s: %s", self.reader_id, exc)
 
     def _is_reconnect_stalled(self) -> bool:
         """Detect a disconnected client whose background reconnect task exited without reconnecting (F-05)."""

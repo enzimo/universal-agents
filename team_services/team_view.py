@@ -302,7 +302,7 @@ def _stored_sequence(raw: Optional[tuple[int, bytes]]) -> int:
     try:
         document = json.loads(raw[1].decode("utf-8"))
         return int(document.get("sequence", 0))
-    except Exception:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError, AttributeError):
         return 0
 
 
@@ -313,7 +313,7 @@ def _stored_body(raw: Optional[tuple[int, bytes]]) -> Optional[Mapping[str, Any]
         document = json.loads(raw[1].decode("utf-8"))
         body = document.get("body")
         return body if isinstance(body, Mapping) else None
-    except Exception:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError, AttributeError):
         return None
 
 

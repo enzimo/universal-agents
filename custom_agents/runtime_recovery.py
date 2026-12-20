@@ -12,6 +12,7 @@ gone-lead inbox drains remain strictly for:
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence
@@ -526,7 +527,8 @@ async def _owner_snapshot_has_task(agent: Any, owner_id: str, task_id: str, by_o
         return False
     try:
         snap = decode_runtime_snapshot(row.runtime_state_json)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).debug("Ignoring unreadable runtime snapshot during task check: %s", exc)
         return False
     return any(
         item.task_id == task_id and item.task_id not in snap.subtask_to_parent_map
@@ -714,7 +716,8 @@ async def _adopt_remaining_untracked_owner_tasks(
     source_row = rows[0]
     try:
         snap = decode_runtime_snapshot(source_row.runtime_state_json)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).debug("Ignoring unreadable runtime snapshot during recovery scan: %s", exc)
         return
     all_top_level_ids = [
         item.task_id

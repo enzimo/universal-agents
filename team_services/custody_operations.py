@@ -284,7 +284,8 @@ class CustodyOperations:
                     refused.code,
                 )
                 continue
-            except Exception:
+            except Exception as exc:
+                _LOGGER.debug("Skipping unreadable host record key=%s for team=%s: %s", key, self._team_id, exc)
                 continue
             if stored is not None:
                 issued_at = parse_timestamp(stored.record.document.issued_at)

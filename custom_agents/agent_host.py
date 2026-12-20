@@ -514,14 +514,14 @@ class AgentProcessHost:
         # C21: Bind host reference so stand-in watchdogs can consult live TeamAgents.left_for_good.
         try:
             agent.protocol1.agent_host = self
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError):
             pass
         identity_settled: concurrent.futures.Future[None] = concurrent.futures.Future()
         identity_lock = threading.Lock()
         try:
             setattr(agent, "_protocol1_identity_settled", identity_settled)
             setattr(agent, "_protocol1_identity_lock", identity_lock)
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError):
             pass
         hosted = _HostedAgent(
             agent,
@@ -2089,7 +2089,7 @@ class AgentProcessHost:
                 return False
             try:
                 setattr(hosted.agent, "_runtime_identity_renaming", True)
-            except Exception:  # noqa: BLE001
+            except (AttributeError, TypeError):
                 pass
             return True
 
@@ -2097,7 +2097,7 @@ class AgentProcessHost:
         with hosted.identity_lock:
             try:
                 setattr(hosted.agent, "_runtime_identity_renaming", False)
-            except Exception:  # noqa: BLE001
+            except (AttributeError, TypeError):
                 pass
 
     async def _recover_lost_partition_agent_id(
@@ -2509,8 +2509,8 @@ class AgentProcessHost:
                 except asyncio.TimeoutError:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("Ignoring background host task error during stop: %s", exc)
         if hosted.subscription is not None:
             try:
                 await hosted.subscription.unsubscribe()
@@ -3538,8 +3538,8 @@ class AgentProcessHost:
                         await wait_in_flight(timeout=5.0)
                     except asyncio.CancelledError:
                         raise
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("Ignoring outbox wait_in_flight error during drain: %s", exc)
 
             pending_total = 0
             for outbox in outboxes:
@@ -3953,7 +3953,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     )
     try:
         setattr(agent, "_protocol1_pending_unowned_claim", pending_unowned_claim)
-    except Exception:  # noqa: BLE001
+    except (AttributeError, TypeError):
         pass
     if new_agent_id == str(getattr(agent, "id", "") or ""):
         return
@@ -4050,7 +4050,7 @@ async def wait_for_initial_identity_settlement(
     finally:
         try:
             setattr(agent, "_protocol1_pending_unowned_claim", False)
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError):
             pass
     if freeze:
         await _freeze_runtime_identity_atomically(agent)

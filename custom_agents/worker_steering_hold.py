@@ -166,11 +166,11 @@ def _parse_iso_opt(raw: Any) -> Optional[datetime]:
     text = raw.strip()
     try:
         return _utc(parse_timestamp(text))
-    except Exception:  # noqa: BLE001
+    except (ValueError, TypeError):
         pass
     try:
         return _utc(datetime.fromisoformat(text.replace("Z", "+00:00")))
-    except Exception:  # noqa: BLE001
+    except (ValueError, TypeError):
         return None
 
 
@@ -292,7 +292,8 @@ def is_outward_or_non_local_tool(
             cleaned_name,
             dict(arguments) if isinstance(arguments, Mapping) else {},
         )
-    except Exception:  # noqa: BLE001 - fail closed if catalog resolution fails
+    except Exception as exc:  # noqa: BLE001 - fail closed if catalog resolution fails
+        _LOGGER.warning("Catalog resolution failed for %s; failing closed: %s", cleaned_name, exc)
         return True
     if resolution.level is not AccessLevel.READ:
         return True
@@ -372,7 +373,8 @@ def is_custody_window_held_tool(
     args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
     try:
         resolution = catalog.resolve_function(cleaned_name, args_dict)
-    except Exception:  # noqa: BLE001 - fail closed if catalog resolution fails
+    except Exception as exc:  # noqa: BLE001 - fail closed if catalog resolution fails
+        _LOGGER.warning("Catalog resolution failed for %s; failing closed: %s", cleaned_name, exc)
         return True
     if resolution.level is AccessLevel.FULL:
         return True
@@ -423,8 +425,8 @@ def _wire_tool_id_for_name(agent: Any, tool_name: str) -> str:
         resolution = catalog.resolve_function(cleaned, {})
         if resolution.tool_id != "fn:unregistered":
             return sanitize_wire_tool_id(resolution.tool_id)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("Catalog tool_id resolution failed for %s: %s", cleaned, exc)
     return sanitize_wire_tool_id(cleaned)
 
 

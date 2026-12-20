@@ -1360,8 +1360,8 @@ class _RepositoryTransaction:
         except Exception:
             try:
                 connection.rollback()
-            except Exception:
-                pass
+            except Exception as rollback_exc:
+                logging.getLogger(__name__).debug("Ignoring rollback error during gateway transaction unwind: %s", rollback_exc)
             raise
         finally:
             if self._token is not None:

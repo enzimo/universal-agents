@@ -287,7 +287,8 @@ def _sync_check_reply(
         return None
     try:
         token = resolve_active_root_task_authority(agent)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not resolve active root task authority for task=%s: %s", active_tid, exc)
         return None
     if token is None:
         return None
@@ -565,7 +566,8 @@ def _writable_folder_keys_for_command(
     for folder_path in writable_paths:
         try:
             key = file_path_to_resource_key(folder_path, agent=agent, is_folder=True)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Skipping unmappable writable folder %r: %s", folder_path, exc)
             continue
         if key and key not in seen:
             seen.add(key)

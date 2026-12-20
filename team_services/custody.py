@@ -312,7 +312,7 @@ def live_authority_token(
         return None
     try:
         expires_at = parse_timestamp(raw_exp)
-    except Exception:
+    except (ValueError, TypeError):
         return None
     now_utc = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
     if expires_at <= now_utc:

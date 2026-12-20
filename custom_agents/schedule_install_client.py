@@ -362,7 +362,8 @@ async def _confirm_install_from_store(
         return None
     try:
         stored = await asyncio.to_thread(store.get_scheduled_message, schedule.schedule_id)
-    except Exception:
+    except Exception as exc:
+        logger.debug("Could not read schedule %s from local store: %s", schedule.schedule_id, exc)
         return None
     if stored is None:
         return None
