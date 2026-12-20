@@ -325,11 +325,23 @@ class WebsiteConversationHandlers:
                 owner_canonical_user_id=owner, session_key=session_key
             )
         session_details = self.application.sessions.get_session_details(session_key)
-        if session_details is not None and session_details.saved_knowledge_page is not None:
-            extra["saved_knowledge_page"] = session_details.saved_knowledge_page
-            extra["saved_knowledge_url"] = saved_knowledge_page_url(
-                session_details.saved_knowledge_page
+        if session_details is not None:
+            extra["session_status"] = session_details.status
+            if session_details.conversation_id:
+                extra["conversation_id"] = session_details.conversation_id
+            title_reader = getattr(self.application.sessions, "get_web_chat_session_title", None)
+            title = (
+                title_reader(session_key)
+                if callable(title_reader)
+                else (session_details.session_alias or None)
             )
+            if title:
+                extra["session_title"] = title
+            if session_details.saved_knowledge_page is not None:
+                extra["saved_knowledge_page"] = session_details.saved_knowledge_page
+                extra["saved_knowledge_url"] = saved_knowledge_page_url(
+                    session_details.saved_knowledge_page
+                )
         return web.json_response(
             {
                 "status": "ok",
@@ -712,6 +724,19 @@ class WebsiteConversationHandlers:
                 message=(
                     "This Ask conversation was saved to a knowledge page and can no longer receive messages."
                 ),
+            )
+        if existing_session.status != "active":
+            return web.json_response(
+                {
+                    "status": "refused",
+                    "code": "thread_archived",
+                    "error": {
+                        "code": "thread_archived",
+                        "message": "This chat is archived and can no longer receive messages.",
+                    },
+                },
+                status=409,
+                headers={"Cache-Control": "no-store"},
             )
         conversation_id = existing_session.conversation_id
         task_text = text or "User sent attachment(s)."

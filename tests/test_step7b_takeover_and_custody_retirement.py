@@ -702,46 +702,6 @@ def test_a4_runtime_task_custody_migrates_and_drops_idempotently_postgres() -> N
     _run_a4_runtime_task_custody_migration(storage)
 
 
-def test_a4_09_sqlite_fixture_retires_runtime_task_custody_cleanly(tmp_path: Path) -> None:
-    """A4: Loading the real 0.9-sqlite.sql fixture (which defines runtime_task_custody) and
-    initializing TeamCustodyRepository migrates any rows and drops runtime_task_custody."""
-
-    from tests.upgrade_schemas import read_schema_statements
-
-    fixture_path = Path(__file__).parent / "fixtures" / "upgrade" / "0.9-sqlite.sql"
-    db_path = tmp_path / "from_09.db"
-    with sqlite3.connect(str(db_path)) as conn:
-        for stmt in read_schema_statements(fixture_path):
-            if "USING vec0" in stmt:
-                continue
-            conn.execute(stmt)
-        conn.execute(
-            "INSERT INTO runtime_task_custody(team_id, task_id, holder_agent_id, holder_named_agent_type, claimed_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            ("team_09", "task_09_1", "lead_09", "TeamArchitect", NOW.isoformat()),
-        )
-        conn.commit()
-
-    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
-    custody = TeamCustodyRepository(storage)
-    row = custody.get("team_09", "task_09_1")
-    assert row is not None and row.holder_agent_id == "lead_09"
-
-    with sqlite3.connect(str(db_path)) as conn:
-        assert (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_task_custody'"
-            ).fetchone()
-            is None
-        )
-        assert (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_runtime_task_custody_holder'"
-            ).fetchone()
-            is None
-        )
-
-
 @pytest.fixture(autouse=True)
 def _reset_step7b_process_verifier():
     yield

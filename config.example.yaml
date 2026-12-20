@@ -908,7 +908,7 @@ delivery:
   digest_delivery_hour_local: 8                 # Local hour to release deferred-message digests.
   summarize_deferred: true                      # Summarize deferred messages before digest delivery.
   notification_routing:
-    mode: "source_thread_or_default"            # notify_user target="auto": "source_thread_or_default" or "default_target". To route all auto notifications to your default channel set to "default_target"
+    mode: "source_thread_or_default"            # "source_thread_or_default" or "default_target". In "default_target" mode, notify_user(target="auto") and scheduled task replies route to your default channel/target.
   urgent_keywords:                              # Keywords that bypass quiet hours.
   - urgent
   - asap

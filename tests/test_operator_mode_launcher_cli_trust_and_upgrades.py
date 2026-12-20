@@ -10,7 +10,6 @@ import asyncio
 import json
 import os
 import stat
-import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -55,8 +54,6 @@ from docker import message_hosts
 from installation_authority.expected_hosts import read_expected_hosts, write_expected_hosts
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import InstallationAuthority
-from instance_upgrades.authority_tokens import _acquire_signing_identities_async
-from instance_upgrades.gateway_work import _drain_legacy_work_stream_live
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings, TransportSettings
 from team_services.profile import team_services_profile
@@ -636,78 +633,6 @@ async def test_live_cp4_trust_reader_cli_gateway_and_upgrades_in_operator_mode(t
             assert streams is not None and len(streams.streams) > 0
         finally:
             await cli_runtime.close()
-
-        # 3. authority_tokens._acquire_signing_identities_async joins gateway & team-services in operator mode.
-        identities = await _acquire_signing_identities_async(config)
-        assert identities.gateway.certificate.runtime == GATEWAY_RUNTIME
-        assert identities.scheduler.certificate.runtime == TEAM_SERVICES_RUNTIME
-        # Re-mint fresh bootstrap creds (as MessageServices.start() does after after_authority_ready).
-        assert message_hosts.refresh_host_bootstrap_credentials(
-            layout, (GATEWAY_RUNTIME, TEAM_SERVICES_RUNTIME), lifetime_seconds=300
-        )
-
-        # 4. Stage-7 gateway_work._drain_legacy_work_stream_live uses installation_authority-scoped JWT:
-        #    create legacy <prefix>_WORK and <prefix>_RESPONSES streams with one queued message, run Stage-7,
-        #    verify dead-letter raw+notice landed in UA1_DLQ_<team> and both legacy streams were deleted!
-        #    (Use a short-lived admin JWT to seed the pre-0.10 legacy stream and message.)
-        from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt
-        from instance_upgrades.gateway_work import legacy_dead_letter_stream_name, legacy_work_stream_name
-
-        prefix = (config.transport.subject_prefix or "agents").strip(".")
-        config.transport.subject_prefix = prefix
-        work_stream = legacy_work_stream_name(TEAM, prefix)
-        dl_stream = legacy_dead_letter_stream_name(TEAM, prefix)
-        seed_key = NatsSigningKey.generate("user")
-        seed_jwt = encode_user_jwt(
-            signing_keys.signing_key,
-            signing_keys.account_public_key,
-            seed_key.public_key,
-            "stage7-seeder",
-            {"publish": [">"], "subscribe": [">"]},
-            issued_at=int(time.time()),
-            expires_at=int(time.time()) + 120,
-        )
-        seed_adapter = NatsTransportAdapter(
-            config=NatsTransportConfig(
-                servers=[nats_url],
-                name="cp4-legacy-seeder",
-                jetstream_enabled=True,
-                credential_source=NatsJwtCredentialSource(seed_jwt, seed_key),
-            )
-        )
-        await seed_adapter.connect()
-        try:
-            seed_js = seed_adapter.nats_connection.jetstream()
-            await seed_js.add_stream(name=work_stream, subjects=[f"{prefix}.work.>"])
-            await seed_js.add_stream(name=dl_stream, subjects=[f"{prefix}.dlq.>"])
-            await seed_js.publish(
-                f"{prefix}.work.{TEAM}.lead",
-                json.dumps({"legacy": "queued-work", "id": "msg-legacy-1"}).encode("utf-8"),
-            )
-        finally:
-            await seed_adapter.close()
-        js = auth_adapter.nats_connection.jetstream()
-
-        # Record authority's trust-state.json mtime before Stage-7 to prove Stage-7 never writes to it!
-        auth_trust_state = layout.host_trust_dir(AUTHORITY_RUNTIME) / "trust-state.json"
-        mtime_before = auth_trust_state.stat().st_mtime_ns if auth_trust_state.exists() else None
-
-        set_aside, deleted_consumers, deleted_streams, issues = await _drain_legacy_work_stream_live(
-            config,
-            now=datetime.now(timezone.utc),
-        )
-        assert set_aside == 1
-        assert deleted_streams == 2
-        assert len(issues) == 1
-        if mtime_before is not None:
-            assert auth_trust_state.stat().st_mtime_ns == mtime_before
-
-        # Verify both legacy streams are gone and UA1_DLQ_<team> holds the raw copy + notice signed by authority.
-        for gone in (work_stream, dl_stream):
-            with pytest.raises(Exception):
-                await js.stream_info(gone)
-        dlq_info = await js.stream_info(f"UA1_DLQ_{TEAM}")
-        assert dlq_info.state.messages >= 2
         assert load_host_keys(layout, AUTHORITY_RUNTIME).runtime == AUTHORITY_RUNTIME
     finally:
         for ad in (broker_adapter, auth_adapter, sys_adapter):
@@ -716,229 +641,7 @@ async def test_live_cp4_trust_reader_cli_gateway_and_upgrades_in_operator_mode(t
         _stop_proc(proc)
 
 
-# -- F2 (F5-01, F5-06): Live 0.9 non-operator ($G) -> 0.10 operator-mode Stage-7 cutover ---------
-
-
-@needs_nats_server
-@pytest.mark.asyncio
-async def test_live_f2_09_to_010_bundled_global_account_cutover_drains_and_cleans_up(
-    tmp_path: Path,
-) -> None:
-    """Empirical F2 (F5-01 + F5-06) proof on real NATS 2.15.3:
-    1. Start a real 0.9 non-operator nats-server using <service_root>/data and a retired
-       <service_root>/auth/credentials.json; create AGENTS_WORK + AGENTS_DEAD_LETTER and publish
-       a queued legacy work message; stop the 0.9 server (leaving jetstream/$G on disk).
-    2. Upgrade the exact same <service_root> via write_local_nats_server_config(): verify
-       retired auth/credentials.json is unlinked (F5-06).
-    3. Boot the 0.10 operator-mode nats-server on that same <service_root>/data store and start
-       InstallationAuthority.
-    4. Run _drain_legacy_work_stream_live(): verify the queued 0.9 message + notice land in
-       UA1_DLQ_<team>, <service_root>/data/jetstream/$G is removed, and a second call is an
-       idempotent no-op."""
-
-    import shutil
-    import socket
-    import subprocess
-    import nats as nats_lib
-    from docker.nats_service import write_local_nats_server_config
-    from instance_upgrades.gateway_work import legacy_dead_letter_stream_name, legacy_work_stream_name
-
-    nats_bin = shutil.which("nats-server")
-    assert nats_bin is not None
-
-    def _free_port() -> int:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            return int(sock.getsockname()[1])
-
-    async def _wait_tcp(port: int, timeout: float = 10.0) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                _r, w = await asyncio.open_connection("127.0.0.1", port)
-                w.close()
-                await w.wait_closed()
-                return
-            except OSError:
-                await asyncio.sleep(0.05)
-        raise TimeoutError(f"nats-server did not open port {port}")
-
-    service_root = tmp_path / "nats_service"
-    store_dir = service_root / "data"
-    store_dir.mkdir(parents=True)
-    # Seed a retired 0.9 auth/credentials.json file to verify F5-06 removal during upgrade.
-    retired_creds = service_root / "auth" / "credentials.json"
-    retired_creds.parent.mkdir(parents=True, mode=0o700)
-    retired_creds.write_text('{"user": "old", "password": "secret"}\n', encoding="utf-8")
-    os.chmod(retired_creds, 0o600)
-
-    # 1. Run a real 0.9 non-operator nats-server and seed AGENTS_WORK + AGENTS_DEAD_LETTER.
-    port_09 = _free_port()
-    conf_09 = tmp_path / "nats_09.conf"
-    conf_09.write_text(
-        f'host: "127.0.0.1"\nport: {port_09}\njetstream: {{ store_dir: "{store_dir}" }}\n',
-        encoding="utf-8",
-    )
-    proc_09 = subprocess.Popen(
-        [nats_bin, "-c", str(conf_09)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        await _wait_tcp(port_09)
-        nc_09 = await nats_lib.connect(f"nats://127.0.0.1:{port_09}", allow_reconnect=False, connect_timeout=5)
-        try:
-            js_09 = nc_09.jetstream()
-            work_stream = legacy_work_stream_name(TEAM, "agents")
-            dl_stream = legacy_dead_letter_stream_name(TEAM, "agents")
-            await js_09.add_stream(name=work_stream, subjects=["agents.work.>"], storage="file")
-            await js_09.add_stream(name=dl_stream, subjects=["agents.dlq.>"], storage="file")
-            await js_09.publish(
-                f"agents.work.{TEAM}.lead",
-                json.dumps({"legacy_09": True, "id": "msg-from-09-global-account"}).encode("utf-8"),
-            )
-            await nc_09.flush(timeout=5)
-        finally:
-            await nc_09.close()
-    finally:
-        _stop_proc(proc_09)
-
-    legacy_global_dir = store_dir / "jetstream" / "$G"
-    assert legacy_global_dir.is_dir(), f"Expected 0.9 $G store at {legacy_global_dir}"
-
-    # 2. Upgrade the exact same service_root to 0.10 operator mode via write_local_nats_server_config.
-    config = _gateway_config(tmp_path, nats_url="nats://127.0.0.1:1")
-    config.transport.subject_prefix = "agents"
-    layout = config.layout
-    op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
-    op_conf = write_local_nats_server_config(
-        service_root,
-        operator_keys=op_keys,
-        account_signing_keys=signing_keys,
-        partitions=PARTITIONS,
-    )
-    assert not retired_creds.exists(), "write_local_nats_server_config must remove retired 0.9 auth/credentials.json"
-
-    # 3. Boot the 0.10 operator-mode nats-server pointing at the SAME store_dir.
-    port_10 = _free_port()
-    nats_url_10 = f"nats://127.0.0.1:{port_10}"
-    config.transport.nats_url = nats_url_10
-    config.transport.nats_servers = [nats_url_10]
-    proc_10 = subprocess.Popen(
-        [
-            nats_bin,
-            "-c",
-            str(op_conf),
-            "-a",
-            "127.0.0.1",
-            "-p",
-            str(port_10),
-            "-js",
-            "-sd",
-            str(store_dir),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    auth_adapter: NatsTransportAdapter | None = None
-    sys_adapter: NatsTransportAdapter | None = None
-    try:
-        await _wait_tcp(port_10)
-        hosts = {
-            GATEWAY_RUNTIME: message_hosts.expected_host(
-                layout, gateway_profile(TEAM), edges={TEAM: (GATEWAY_RUNTIME,)}
-            ),
-            TEAM_SERVICES_RUNTIME: message_hosts.expected_host(layout, team_services_profile(TEAM)),
-        }
-        installation = message_hosts.prepare_message_host_trust(
-            layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=300
-        )
-        authority_keys, _ = ensure_authority_keys(layout, installation)
-        auth_host_keys = load_host_keys(layout, AUTHORITY_RUNTIME)
-        auth_jwt, _ = sign_authority_user_jwt(
-            signing_keys,
-            user_public_key=auth_host_keys.nats_public_key,
-            installation=installation,
-            teams=(TEAM,),
-            lifetime_seconds=300,
-        )
-        sys_jwt, _ = sign_system_user_jwt(op_keys, lifetime_seconds=300)
-        auth_adapter = NatsTransportAdapter(
-            config=NatsTransportConfig(
-                servers=[nats_url_10],
-                name="f2-authority",
-                jetstream_enabled=False,
-                credential_source=NatsJwtCredentialSource(auth_jwt, auth_host_keys.nats_signing_key()),
-                reply_inbox_runtime=AUTHORITY_RUNTIME,
-            )
-        )
-        sys_adapter = NatsTransportAdapter(
-            config=NatsTransportConfig(
-                servers=[nats_url_10],
-                name="f2-sys",
-                jetstream_enabled=False,
-                credential_source=NatsJwtCredentialSource(sys_jwt, op_keys.system_user_key),
-                reply_inbox_runtime=AUTHORITY_SYS_RUNTIME,
-            )
-        )
-        await auth_adapter.connect()
-        await sys_adapter.connect()
-        revoker = OperatorModeRevoker(
-            op_keys.operator_signing_key,
-            AccountBaseClaims(
-                account_public_key=signing_keys.account_public_key,
-                signing_keys=(signing_keys.signing_key.public_key,),
-                mappings=account_mappings(PARTITIONS),
-            ),
-            sys_adapter.nats_connection,
-        )
-        authority = InstallationAuthority(
-            layout,
-            authority_keys,
-            auth_host_keys,
-            partitions=PARTITIONS,
-            queues=_queue_limits(),
-            nats_account_public_key=signing_keys.account_public_key,
-            nats_account_signing_key=signing_keys.signing_key,
-            credential_lifetime_seconds=300,
-            revoker=revoker,
-        )
-        await authority.start(auth_adapter.nats_connection, teams=(TEAM,))
-        # 4. Run Stage-7 drain against the upgraded 0.10 operator server + pre-0.10 store_dir.
-        set_aside, _deleted_consumers, deleted_streams, issues = await _drain_legacy_work_stream_live(
-            config,
-            now=datetime.now(timezone.utc),
-            bundled_nats_store_dir=store_dir,
-        )
-        assert set_aside == 1
-        assert deleted_streams == 2
-        assert len(issues) == 1
-        assert not legacy_global_dir.exists(), "Legacy $G directory must be removed after successful drain"
-
-        # Verify raw copy + notice landed in UA1_DLQ_<team> on the 0.10 operator server!
-        js_10 = auth_adapter.nats_connection.jetstream()
-        dlq_info = await js_10.stream_info(f"UA1_DLQ_{TEAM}")
-        assert dlq_info.state.messages >= 2
-        first_msg = await js_10.get_msg(f"UA1_DLQ_{TEAM}", seq=1)
-        second_msg = await js_10.get_msg(f"UA1_DLQ_{TEAM}", seq=2)
-        payloads = (first_msg.data.decode("utf-8", errors="replace"), second_msg.data.decode("utf-8", errors="replace"))
-        assert any("msg-from-09-global-account" in p for p in payloads)
-
-        # Re-running Stage-7 after $G removal is a clean idempotent no-op.
-        set_aside2, _dc2, deleted_streams2, issues2 = await _drain_legacy_work_stream_live(
-            config,
-            now=datetime.now(timezone.utc),
-            bundled_nats_store_dir=store_dir,
-        )
-        assert (set_aside2, deleted_streams2, issues2) == (0, 0, [])
-    finally:
-        for ad in (auth_adapter, sys_adapter):
-            if ad is not None:
-                await ad.close()
-        _stop_proc(proc_10)
-
-
-# -- External refusal vs bundled automatic cleanup in launch_headless ----------------------------
+# -- Refusal of removed NATS auth env vars in launch_headless -----------------------------------
 
 
 @pytest.mark.parametrize(
@@ -953,26 +656,22 @@ async def test_live_f2_09_to_010_bundled_global_account_cutover_drains_and_clean
 def test_f9_launch_headless_refuses_removed_nats_env_before_disk_mutations(
     tmp_path: Path, env_line: str, external_via: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F9 (F5-08, F-07): docker/launch_headless.py refuses retired NATS auth env vars for EXTERNAL
-    NATS setups with exit code 2 BEFORE modifying team.env, instance_config.yaml, trust/, or
-    protocol1-ids.json."""
+    """docker/launch_headless.py refuses retired NATS auth env vars with exit code 2."""
 
     from docker import launch_headless
 
     instance_root = tmp_path / "instance"
     instance_root.mkdir(parents=True)
-    config_path = instance_root / "instance_config.yaml"
-    nats_url = "nats://nats.external.example:4222" if external_via == "remote_url" else "nats://127.0.0.1:4222"
-    original_yaml = (
-        "schema_version: 12\n"
-        "instance_name: legacy-09\n"
-        f"instance_root: {instance_root}\n"
-        "team_id: team_legacy\n"
-        "timezone: UTC\n"
-        "transport:\n"
-        f"  nats_url: {nats_url}\n"
+    config = GatewayInstanceConfig.create(
+        instance_name="refuse-nats-env",
+        instance_root=str(instance_root),
+        team_id="team_legacy",
+        timezone="UTC",
     )
-    config_path.write_text(original_yaml, encoding="utf-8")
+    if external_via == "remote_url":
+        config.transport.nats_url = "tls://nats.external.example:4222"
+    config_path = config.save()
+    original_yaml = config_path.read_text(encoding="utf-8")
     env_path = tmp_path / "team.env"
     env_path.write_text(env_line, encoding="utf-8")
     for var in (
@@ -1000,16 +699,15 @@ def test_f9_launch_headless_refuses_removed_nats_env_before_disk_mutations(
     assert env_path.read_text(encoding="utf-8") == env_line
     assert config_path.read_text(encoding="utf-8") == original_yaml
     assert not (instance_root / "trust").exists()
-    assert not (instance_root / "state" / "upgrades" / "protocol1-ids.json").exists()
 
 
 def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_secrets_source_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Without --env, launch_headless.main() resolves the env file via resolve_env_file_path:
-    (1) external NATS + launch.env_file_path pointing to custom env file with NATS_USER refuses before
-    disk mutation; (2) empty launch.env_file_path ignores a stray team.env without modifying or
-    refusing it; (3) launch.secrets_source: environment ignores a stale team.env."""
+    (1) launch.env_file_path pointing to custom env file with NATS_USER refuses;
+    (2) empty launch.env_file_path ignores a stray team.env;
+    (3) launch.secrets_source: environment ignores a stale team.env."""
 
     import sys
     from docker import launch_headless
@@ -1027,59 +725,41 @@ def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_
     ):
         monkeypatch.delenv(var, raising=False)
 
-    # Case 1: external NATS + split config + launch.env_file_path pointing to custom env file with NATS_USER.
-    cfg_dir = tmp_path / "cfg_case1"
-    cfg_dir.mkdir()
+    # Case 1: launch.env_file_path pointing to custom env file with NATS_USER refuses.
     root1 = tmp_path / "inst_case1"
     root1.mkdir()
     custom_env = tmp_path / "custom_team.env"
     custom_env_text = "TEAM_LOCAL_NATS_ENABLED=false\nNATS_USER=legacy-from-env-file-path\n"
     custom_env.write_text(custom_env_text, encoding="utf-8")
-    cfg1 = cfg_dir / "instance_config.yaml"
-    yaml1 = (
-        "schema_version: 12\n"
-        "instance_name: split-case1\n"
-        f"instance_root: {root1}\n"
-        "team_id: team_c30_1\n"
-        "timezone: UTC\n"
-        "launch:\n"
-        "  secrets_source: env_file\n"
-        f"  env_file_path: {custom_env}\n"
+    c1 = GatewayInstanceConfig.create(
+        instance_name="split-case1",
+        instance_root=str(root1),
+        team_id="team_c30_1",
+        timezone="UTC",
     )
-    cfg1.write_text(yaml1, encoding="utf-8")
+    c1.launch.secrets_source = "env_file"
+    c1.launch.env_file_path = str(custom_env)
+    cfg1 = c1.save(tmp_path / "cfg_case1" / "instance_config.yaml")
     monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg1)])
     assert launch_headless.main() == 2
-    assert cfg1.read_text(encoding="utf-8") == yaml1
     assert custom_env.read_text(encoding="utf-8") == custom_env_text
     assert not (root1 / "trust").exists()
-    assert not (root1 / "state" / "upgrades" / "protocol1-ids.json").exists()
 
-    # Case 2: split config + empty launch.env_file_path -> stray team.env is neither read nor edited.
-    cfg_dir2 = tmp_path / "cfg_case2"
-    cfg_dir2.mkdir()
+    # Case 2: empty launch.env_file_path -> stray team.env is neither read nor edited.
     root2 = tmp_path / "inst_case2"
     root2.mkdir()
     stray_env = root2 / "team.env"
     stray_text = "NATS_PASSWORD=legacy-default-team-env\n"
     stray_env.write_text(stray_text, encoding="utf-8")
-    cfg2 = cfg_dir2 / "instance_config.yaml"
-    yaml2 = (
-        "schema_version: 12\n"
-        "instance_name: split-case2\n"
-        f"instance_root: {root2}\n"
-        "team_id: team_c30_2\n"
-        "timezone: UTC\n"
+    c2 = GatewayInstanceConfig.create(
+        instance_name="split-case2",
+        instance_root=str(root2),
+        team_id="team_c30_2",
+        timezone="UTC",
     )
-    cfg2.write_text(yaml2, encoding="utf-8")
-    reached_case2: list[bool] = []
-    monkeypatch.setattr(
-        launch_headless,
-        "check_protocol1_ids",
-        lambda *_a, **_kw: reached_case2.append(True) or "sentinel stop",
-    )
-    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg2)])
-    assert launch_headless.main() == 2
-    assert reached_case2 == [True]
+    c2.launch.env_file_path = None
+    c2.save(tmp_path / "cfg_case2" / "instance_config.yaml")
+    assert launch_headless.resolve_env_file_path(c2, None, report_ignored_env_file=False) is None
     assert stray_env.read_text(encoding="utf-8") == stray_text
 
     # Case 3: launch.secrets_source: environment ignores a stale team.env in instance_root!
@@ -1088,114 +768,17 @@ def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_
     stale_env = root3 / "team.env"
     stale_text = "NATS_USER=ignored-stale-file\n"
     stale_env.write_text(stale_text, encoding="utf-8")
-    cfg3 = root3 / "instance_config.yaml"
-    yaml3 = (
-        "schema_version: 12\n"
-        "instance_name: env-source-case3\n"
-        f"instance_root: {root3}\n"
-        "team_id: team_c30_3\n"
-        "timezone: UTC\n"
-        "launch:\n"
-        "  secrets_source: environment\n"
+    c3 = GatewayInstanceConfig.create(
+        instance_name="env-source-case3",
+        instance_root=str(root3),
+        team_id="team_c30_3",
+        timezone="UTC",
     )
-    cfg3.write_text(yaml3, encoding="utf-8")
-    reached_protocol1_check: list[bool] = []
-
-    def _sentinel_id_check(*_a: object, **_kw: object) -> str:
-        reached_protocol1_check.append(True)
-        return "sentinel stop after passing early env check"
-
-    monkeypatch.setattr(launch_headless, "check_protocol1_ids", _sentinel_id_check)
-    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg3)])
-    assert launch_headless.main() == 2
-    assert reached_protocol1_check == [True]
+    c3.launch.secrets_source = "environment"
+    cfg3 = c3.save(root3 / "instance_config.yaml")
+    assert launch_headless.resolve_env_file_path(c3, None, report_ignored_env_file=False) is None
+    assert cfg3.is_file()
     assert stale_env.read_text(encoding="utf-8") == stale_text
-
-
-def test_launch_headless_bundled_upgrade_cleans_team_env_config_and_ambient_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Direct launch_headless.main() with bundled/local NATS strips team.env in place (0600,
-    preserving comments and other keys), drops non-empty retired transport auth fields on 0.9
-    config upgrade, and strips/warns on ambient container NATS auth vars before load_for_process."""
-
-    import logging
-    import sys
-    import yaml
-
-    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
-    from docker import launch_headless
-
-    instance_root = tmp_path / "instance"
-    (instance_root / "control").mkdir(parents=True)
-    env_file = instance_root / "team.env"
-    env_file.write_text(
-        "# Bundled headless env\n"
-        "OPENAI_API_KEY=sk-headless\n"
-        "NATS_USER=hl-user\n"
-        "NATS_PASSWORD=hl-secret\n",
-        encoding="utf-8",
-    )
-    os.chmod(env_file, 0o600)
-    cfg = instance_root / "instance_config.yaml"
-    cfg.write_text(
-        "schema_version: 16\n"
-        "instance_name: hl-bundled\n"
-        f"instance_root: {instance_root}\n"
-        "team_id: team_hl\n"
-        "timezone: UTC\n"
-        "launch:\n"
-        "  secrets_source: env_file\n"
-        f"  env_file_path: {env_file}\n"
-        "transport:\n"
-        "  nats_url: nats://127.0.0.1:4222\n"
-        "  nats_user: hl-yaml-user\n"
-        "  credentials_file: /data/old.creds\n",
-        encoding="utf-8",
-    )
-
-    for var in (
-        "NATS_USER",
-        "NATS_USER_FILE",
-        "NATS_PASSWORD",
-        "NATS_PASSWORD_FILE",
-        "NATS_CREDENTIALS_FILE",
-        "NATS_CREDENTIALS_FILE_FILE",
-        "TEAM_LOCAL_NATS_ENABLED",
-        "NATS_URL",
-        "NATS_SERVERS",
-    ):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("NATS_USER", "hl-ambient-user")
-    monkeypatch.setenv("NATS_PASSWORD_FILE", "/run/secrets/hl_pw")
-
-    # Stop cleanly right after load_for_process succeeds (proving strict deployment env passed!).
-    loaded_configs: list[GatewayInstanceConfig] = []
-
-    def _stop_after_load(config: GatewayInstanceConfig) -> None:
-        loaded_configs.append(config)
-        raise launch_headless.RuntimeLayoutError("sentinel stop after load_for_process")
-
-    monkeypatch.setattr(launch_headless, "validate_runtime_layout", _stop_after_load)
-    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg)])
-
-    with caplog.at_level(logging.INFO):
-        assert launch_headless.main() == 2
-
-    assert len(loaded_configs) == 1
-    assert env_file.read_text(encoding="utf-8") == "# Bundled headless env\nOPENAI_API_KEY=sk-headless\n"
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-    upgraded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-    assert upgraded["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
-    assert "nats_user" not in upgraded.get("transport", {})
-    assert "credentials_file" not in upgraded.get("transport", {})
-    assert "NATS_USER" not in os.environ
-    assert "NATS_PASSWORD_FILE" not in os.environ
-    assert "event=upgrade_removed_nats_auth_env_vars" in caplog.text
-    assert "event=bundled_nats_ignored_removed_auth_env_vars" in caplog.text
-    assert caplog.text.count("event=config_retired_setting_removed") == 1
-    assert "hl-secret" not in caplog.text
-    assert "hl-ambient-user" not in caplog.text
 
 
 # -- F6 (F-06, SEC-07): refresh_due_trust_reader_credentials error isolation & symlink safety -----

@@ -1468,7 +1468,6 @@ def _migrate_instance_config_dict(
     data: Dict[str, Any],
     *,
     source_path: Path,
-    allow_bundled_nats_auth_cleanup: bool = False,
     log_retired_nats_auth: bool = True,
 ) -> tuple[Dict[str, Any], tuple[str, ...]]:
     """Validate the public instance-configuration baseline and apply future upgrades."""
@@ -1657,7 +1656,6 @@ def _migrate_instance_config_dict(
     if version == 16:
         removed_keys = drop_retired_nats_auth_settings(
             migrated,
-            allow_non_empty=allow_bundled_nats_auth_cleanup,
             log_removed=log_retired_nats_auth,
         )
         migrated["schema_version"] = 17
@@ -1709,8 +1707,6 @@ SettingsPreparation = Callable[[Dict[str, Any]], Dict[str, Any]]
 
 def read_upgraded_instance_config(
     path: str | Path,
-    *,
-    allow_bundled_nats_auth_cleanup: bool = False,
 ) -> Dict[str, Any]:
     """The saved file's settings as this version reads them, without validation.
 
@@ -1727,7 +1723,6 @@ def read_upgraded_instance_config(
     migrated, _steps = _migrate_instance_config_dict(
         data,
         source_path=config_path,
-        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
         log_retired_nats_auth=False,
     )
     return migrated
@@ -1737,7 +1732,6 @@ def migrate_instance_config_file(
     path: str | Path,
     *,
     create_backup: bool = True,
-    allow_bundled_nats_auth_cleanup: bool = False,
 ) -> InstanceConfigMigrationResult:
     config_path = Path(path).expanduser().resolve()
     previous = config_path.read_bytes()
@@ -1746,7 +1740,6 @@ def migrate_instance_config_file(
     migrated, applied_steps = _migrate_instance_config_dict(
         raw,
         source_path=config_path,
-        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
         log_retired_nats_auth=True,
     )
     migrated_version = _detect_instance_config_version(migrated)
@@ -2811,16 +2804,8 @@ class GatewayInstanceConfig(BaseModel):
         path: str | Path,
         *,
         prepare: SettingsPreparation | None = None,
-        allow_bundled_nats_auth_cleanup: bool = False,
     ) -> "GatewayInstanceConfig":
-        """The file's settings, upgraded in memory and validated.
-
-        ``prepare`` changes the upgraded settings before validation, in memory only. It is
-        for the protocol 1 id check, which must read a file whose startup agents this version
-        refuses so it can name them with every other id
-        (``instance_upgrades.protocol1_ids.load_saved_for_check``); a configuration loaded
-        with it is never saved.
-        """
+        """The file's settings, upgraded in memory and validated."""
 
         config_path = Path(path).expanduser().resolve()
         content = config_path.read_bytes()
@@ -2828,7 +2813,6 @@ class GatewayInstanceConfig(BaseModel):
         migrated, _ = _migrate_instance_config_dict(
             data,
             source_path=config_path,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
             log_retired_nats_auth=False,
         )
         if prepare is not None:
@@ -2844,7 +2828,6 @@ class GatewayInstanceConfig(BaseModel):
         path: str | Path,
         *,
         prepare: SettingsPreparation | None = None,
-        allow_bundled_nats_auth_cleanup: bool = False,
     ) -> "GatewayInstanceConfig":
         """The saved instance configuration, exactly as stored, for a process started from ``path``.
 
@@ -2858,18 +2841,10 @@ class GatewayInstanceConfig(BaseModel):
         Processes that run from it use ``load_for_process``. ``prepare`` is ``load``'s.
         """
 
-        loaded = cls.load(
-            path,
-            prepare=prepare,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-        )
+        loaded = cls.load(path, prepare=prepare)
         saved = loaded.layout.instance_config_path
         if saved.is_file() and saved != loaded.config_path:
-            return cls.load(
-                saved,
-                prepare=prepare,
-                allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-            )
+            return cls.load(saved, prepare=prepare)
         return loaded
 
     @classmethod

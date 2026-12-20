@@ -53,10 +53,9 @@ from tests.broker_access_support import (
     signed_scheduler_task_context,
     signed_task_context,
 )
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-CEDAR_BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
-needs_cedar = pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
 
 class Completed:

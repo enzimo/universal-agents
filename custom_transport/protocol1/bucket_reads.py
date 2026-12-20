@@ -489,7 +489,7 @@ async def _still_held(js: Any, bucket: str, subject: str, awaited: set[str]) -> 
 def _message_revision(message: Any) -> int:
     try:
         meta = message.metadata
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         return 0
     seq = getattr(getattr(meta, "sequence", None), "stream", None)
     return int(seq) if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0 else 0

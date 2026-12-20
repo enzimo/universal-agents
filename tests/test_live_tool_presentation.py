@@ -38,9 +38,9 @@ from strands.hooks import AfterToolCallEvent, BeforeModelCallEvent, BeforeToolCa
 
 from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 from runtime_settings.tool_presentation_contract import TOOL_PRESENTATIONS
+from tests.cedar_test_support import CEDAR_BINARY, require_cedar_binary
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CEDAR_BINARY = PROJECT_ROOT / "target" / "debug" / "ua-cedar-authorizer"
 MAX_MODEL_CALLS = 14
 TEST_SKILLS = PROJECT_ROOT / "tests" / "data" / "tool_presentation_skills"
 # Before CallToolHook (custom_agents.tool_calling.CALL_TOOL_HOOK_ORDER, -200), which renames call_tool to its target.
@@ -358,8 +358,7 @@ def _settings() -> tuple[str, dict[str, str]]:
     values = {k: str(v or "") for k, v in dotenv_values(env_path).items()} if env_path.is_file() else {}
     if not base or not values.get("LITELLM_API_KEY"):
         pytest.skip("Set TEAM_NATS_PROVIDER_SMOKE_API_BASE and TEAM_NATS_LIVE_ENV with LITELLM_API_KEY.")
-    if not CEDAR_BINARY.is_file():
-        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    require_cedar_binary()
     return base, values
 
 

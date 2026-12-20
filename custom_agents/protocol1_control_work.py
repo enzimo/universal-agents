@@ -1343,7 +1343,8 @@ def can_send_team_stop(agent: Any) -> bool:
             identity = identity_provider()
             roles = getattr(getattr(identity, "certificate", None), "roles", ()) or ()
             return "lead_host" in roles or "team_services" in roles
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Identity provider failed while checking control sender roles: %s", exc)
             return False
     return False
 

@@ -58,6 +58,14 @@ class ConfigGatewayDeliveryPreferences:
             thread_id=target.thread_id or None,
         )
 
+    def current_notification_routing_mode(self) -> str:
+        """Return the latest ``delivery.notification_routing.mode`` value."""
+
+        self.refresh()
+        routing = getattr(self._config.delivery, "notification_routing", None)
+        mode = str(getattr(routing, "mode", "") or "source_thread_or_default").strip().lower()
+        return mode or "source_thread_or_default"
+
     def current_delivery_policy(self) -> GatewayDeliveryPolicy:
         """Return the latest delivery policy as an application-owned snapshot."""
 

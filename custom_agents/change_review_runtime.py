@@ -112,7 +112,7 @@ def change_case_store_for_agent(agent: Any) -> ChangeCaseStore | None:
         return None
     try:
         agent._change_case_store = store
-    except Exception:  # noqa: BLE001
+    except (AttributeError, TypeError):
         pass
     return store
 

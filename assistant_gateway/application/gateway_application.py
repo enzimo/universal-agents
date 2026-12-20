@@ -44,6 +44,7 @@ class GatewaySession:
     parallel_thread: bool = True
     # Personal knowledge page reference when this thread is a locked saved Ask conversation.
     saved_knowledge_page: str | None = None
+    status: str = "active"
 
 
 @dataclass(frozen=True)

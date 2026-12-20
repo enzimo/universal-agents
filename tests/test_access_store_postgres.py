@@ -49,6 +49,7 @@ from storage.access_repository import (
     DecisionInProgress,
 )
 from storage.config import StorageSettings, resolve_storage_settings
+from tests.cedar_test_support import require_cedar_binary
 
 pytestmark = [pytest.mark.live, pytest.mark.postgres, pytest.mark.integration]
 
@@ -865,7 +866,6 @@ def test_decide_all_backing_check_row_selection_and_broker_claim_under_postgres(
 ) -> None:
     """F5: Under PostgreSQL, decide_all records backing-check rows for http:* and procedure:tool_setup and broker claims once."""
 
-    from pathlib import Path
 
     from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient
@@ -880,9 +880,7 @@ def test_decide_all_backing_check_row_selection_and_broker_claim_under_postgres(
     )
     from access_control.call_arg_rules.web_research import EXA_SEARCH_URL
 
-    binary = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
-    if not binary.exists():
-        pytest.skip("ua-cedar-authorizer binary is required for AccessService PostgreSQL test")
+    binary = require_cedar_binary()
 
     monkeypatch.setattr(
         "access_control.decisions.standard_grants",

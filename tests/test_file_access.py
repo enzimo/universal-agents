@@ -20,6 +20,7 @@ from ua_kernel.ports.folder_sandbox import PathPolicyError
 from ua_kernel.instance_layout import InstanceLayout
 from tests.test_workspace_scope_policy import as_person
 from tests.test_workspace_scope_policy import layout as _scope_layout
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 layout = _scope_layout  # the same instance layout fixture, with alice and bob
 
@@ -145,10 +146,10 @@ def test_local_media_and_attachments_refuse_a_link_to_control(layout: InstanceLa
     assert "soul" not in json.dumps(attachment)
 
 
-BINARY = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 
 
-@pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_with_authorization_on_file_tools_ask_for_each_folder(layout: InstanceLayout) -> None:
     from datetime import datetime, timezone
 

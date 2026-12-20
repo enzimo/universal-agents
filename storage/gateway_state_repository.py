@@ -116,7 +116,6 @@ from .repository_base import (
 from .row_codecs import json_dumps_compact, json_dumps_sorted, utc_now_iso
 from .schema_setup import begin_schema_setup
 from .table_columns import ensure_column
-from .turn_attachments import relocate_steering_attachment
 
 # Web Chat agent-trail persistence invariants:
 # 1. Request membership: every request admitted as a thread's request carries a
@@ -516,14 +515,34 @@ def _transcript_message_from_row(row: Any) -> GatewayTranscriptMessage:
     )
 
 
-_TRANSCRIPT_MESSAGE_COLUMNS = """
-    schema_version, message_id, session_key, conversation_id,
-    owner_canonical_user_id, channel_name, chat_id, session_sequence,
-    event_sequence, role, content, message_type, message_level,
-    correlation_id, source_kind, source_id, idempotency_key,
-    attachment_references_json, delivery_status, reply_to_message_id,
-    created_at_utc, knowledge_view_summary_json
-"""
+_TRANSCRIPT_MESSAGE_COLUMN_NAMES = (
+    "schema_version",
+    "message_id",
+    "session_key",
+    "conversation_id",
+    "owner_canonical_user_id",
+    "channel_name",
+    "chat_id",
+    "session_sequence",
+    "event_sequence",
+    "role",
+    "content",
+    "message_type",
+    "message_level",
+    "correlation_id",
+    "source_kind",
+    "source_id",
+    "idempotency_key",
+    "attachment_references_json",
+    "delivery_status",
+    "reply_to_message_id",
+    "created_at_utc",
+    "knowledge_view_summary_json",
+)
+_TRANSCRIPT_MESSAGE_COLUMNS = ", ".join(_TRANSCRIPT_MESSAGE_COLUMN_NAMES)
+_QUALIFIED_TRANSCRIPT_MESSAGE_COLUMNS = ", ".join(
+    f"m.{col}" for col in _TRANSCRIPT_MESSAGE_COLUMN_NAMES
+)
 
 # Every gateway_tool_setups column; each is a ToolSetupRecord field of the same name.
 _TOOL_SETUP_COLUMN_NAMES = (
@@ -643,6 +662,10 @@ class GatewayStateRepository(
     ) -> list[tuple[str, str]]: ...
 
     def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None: ...
+
+    def get_session_first_ordinary_user_message(
+        self, session_key: str
+    ) -> tuple[str | None, str | None]: ...
 
     def find_announced_access_review_sessions(
         self,
@@ -883,18 +906,6 @@ class GatewayStateRepository(
     def get_attachment(self, attachment_id: str) -> Optional[AttachmentRecord]: ...
 
     def delete_uploads_created_before(self, cutoff: str, *, uploads_dir: str, limit: int) -> tuple[str, ...]: ...
-
-    def list_attachments_under(self, folder: str, *, after_id: str = "", limit: int) -> list[AttachmentRecord]: ...
-
-    def list_attachment_paths_containing(
-        self, text: str, *, after_id: str = "", limit: int
-    ) -> list[tuple[str, str]]: ...
-
-    def set_attachment_local_path(self, attachment_id: str, local_path: str) -> bool: ...
-
-    def relocate_held_guidance_attachment(
-        self, correlation_ids: Sequence[str], attachment_id: str, local_path: str
-    ) -> int: ...
 
     def delete_attachment(self, attachment_id: str) -> bool: ...
 
@@ -1336,8 +1347,8 @@ class _RepositoryTransaction:
         except Exception:
             try:
                 connection.rollback()
-            except Exception:
-                pass
+            except Exception as rollback_exc:
+                logging.getLogger(__name__).debug("Ignoring rollback error during gateway transaction unwind: %s", rollback_exc)
             raise
         finally:
             if self._token is not None:
@@ -4644,110 +4655,6 @@ class _RelationalGatewayStateRepository:
             conn.commit()
         return tuple(str(row[0] or "") for row in rows)
 
-    def list_attachments_under(self, folder: str, *, after_id: str = "", limit: int) -> list[AttachmentRecord]:
-        """Up to ``limit`` attachment records whose file path lies under ``folder``, by id after ``after_id``.
-
-        Matched with a trailing slash and a literal prefix comparison, as in
-        ``delete_uploads_created_before``. For the upgrade step that moves
-        files out of the adapter host's transfer folder
-        (``instance_upgrades.adapter_host_files``).
-        """
-
-        bind = self._dialect.bind
-        prefix = folder.rstrip("/") + "/"
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT attachment_id, session_key, conversation_id, correlation_id, filename, content_type, kind,
-                       size_bytes, sha256, local_path, nats_bucket, nats_object_name, created_at, expires_at,
-                       owner_canonical_user_id
-                FROM gateway_attachments
-                WHERE substr(local_path, 1, {bind}) = {bind} AND attachment_id > {bind}
-                ORDER BY attachment_id
-                LIMIT {bind}
-                """,
-                (len(prefix), prefix, after_id, int(limit)),
-            ).fetchall()
-        return [AttachmentRecord(**dict(row)) for row in rows]
-
-    def list_attachment_paths_containing(
-        self, text: str, *, after_id: str = "", limit: int
-    ) -> list[tuple[str, str]]:
-        """Up to ``limit`` (attachment id, file path) pairs whose path holds ``text``, by id after ``after_id``.
-
-        Matched literally and with case in both databases
-        (``SqlDialect.contains``), in any folder, unlike
-        ``list_attachments_under``. For the upgrade step that moves files out
-        of the adapter host's transfer folder
-        (``instance_upgrades.adapter_host_files``): it looks for records that
-        name a transfer file under another folder, which show the folder was
-        at another path under 0.9.13. Reads only the two columns.
-        """
-
-        bind = self._dialect.bind
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT attachment_id, local_path
-                FROM gateway_attachments
-                WHERE {self._dialect.contains("local_path")} AND attachment_id > {bind}
-                ORDER BY attachment_id
-                LIMIT {bind}
-                """,
-                (text, after_id, int(limit)),
-            ).fetchall()
-        return [(str(row[0]), str(row[1])) for row in rows]
-
-    def set_attachment_local_path(self, attachment_id: str, local_path: str) -> bool:
-        """Record where an attachment's file now is; False when there is no such record."""
-
-        bind = self._dialect.bind
-        with self._connect() as conn:
-            updated = conn.execute(
-                f"UPDATE gateway_attachments SET local_path = {bind} WHERE attachment_id = {bind}",
-                (local_path, attachment_id),
-            ).rowcount
-            conn.commit()
-        return bool(updated)
-
-    def relocate_held_guidance_attachment(
-        self, correlation_ids: Sequence[str], attachment_id: str, local_path: str
-    ) -> int:
-        """Point ``attachment_id``'s files in these held guidance copies at ``local_path``; how many changed.
-
-        For the upgrade step that moves files out of the adapter host's
-        transfer folder (``instance_upgrades.adapter_host_files``): the
-        gateway signs held guidance again from its stored copy at each send,
-        so the rewritten path is the one the team lead receives. Each copy is
-        read again (its row locked on PostgreSQL), so a copy the gateway
-        released meanwhile is skipped and one already pointing there is left
-        alone; only the matching entries' local storage references change
-        (``storage.turn_attachments.relocate_steering_attachment``). No
-        store-wide write lock is taken: apart from this step the gateway only
-        inserts and deletes held copies, so a copy that changes between the
-        read and the write (possible on SQLite, which takes no row lock) was
-        deleted, the update changes no row, and the count leaves it out.
-        """
-
-        bind = self._dialect.bind
-        row_lock = " FOR UPDATE" if self._dialect is POSTGRES else ""
-        changed = 0
-        with self._connect() as conn:
-            for correlation_id in correlation_ids:
-                row = conn.execute(
-                    f"SELECT steering_json FROM gateway_held_guidance WHERE correlation_id = {bind}{row_lock}",
-                    (correlation_id,),
-                ).fetchone()
-                relocated = relocate_steering_attachment(row["steering_json"], attachment_id, local_path) if row else None
-                if relocated is None:
-                    continue
-                changed += conn.execute(
-                    f"UPDATE gateway_held_guidance SET steering_json = {bind} WHERE correlation_id = {bind}",
-                    (relocated, correlation_id),
-                ).rowcount
-            conn.commit()
-        return changed
-
     def delete_attachment(self, attachment_id: str) -> bool:
         """Delete one attachment record (its file is left alone); False when there is none."""
 
@@ -5484,26 +5391,73 @@ class _RelationalGatewayStateRepository:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def get_session_first_ordinary_user_message(
+        self,
+        session_key: str,
+    ) -> tuple[str | None, str | None]:
+        """Return ``(content, attachment_references_json)`` of a session's first ordinary user message."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT t.content, t.attachment_references_json
+                FROM gateway_transcript_messages t
+                WHERE t.session_key = {bind}
+                  AND t.role = 'user'
+                  AND {_ordinary_message_sql("t", bind)}
+                ORDER BY t.session_sequence ASC
+                LIMIT 1
+                """,
+                (session_key, *_ORDINARY_MESSAGE_PARAMS),
+            ).fetchone()
+        if row is None:
+            return None, None
+        return (
+            str(row["content"]) if row["content"] is not None else None,
+            str(row["attachment_references_json"])
+            if row["attachment_references_json"] is not None
+            else None,
+        )
+
     def list_transcript_events(
         self,
         *,
         owner_canonical_user_id: str,
         after_event_sequence: int,
         limit: int,
+        channel_name: str = "website",
+        chat_id: str = "web-chat",
     ) -> list[GatewayTranscriptMessage]:
+        """Return live Web Chat transcript events for active sessions only.
+
+        Joins ``gateway_sessions`` with the same visibility filter as
+        ``list_web_chat_threads`` (``status = 'active'``, Web Chat channel/chat)
+        so messages belonging to archived or non-Web-Chat sessions never leak
+        into the live stream and cause temporary placeholder rows in the sidebar.
+        """
+
         bounded_limit = max(1, min(int(limit), 500))
+        bind = self._dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT {_TRANSCRIPT_MESSAGE_COLUMNS}
-                FROM gateway_transcript_messages
-                WHERE owner_canonical_user_id = {self._dialect.bind} AND event_sequence > {self._dialect.bind}
-                ORDER BY event_sequence ASC
-                LIMIT {self._dialect.bind}
+                SELECT {_QUALIFIED_TRANSCRIPT_MESSAGE_COLUMNS}
+                FROM gateway_transcript_messages m
+                JOIN gateway_sessions s ON s.session_key = m.session_key
+                WHERE m.owner_canonical_user_id = {bind}
+                  AND m.event_sequence > {bind}
+                  AND s.status = 'active'
+                  AND s.channel_name = {bind}
+                  AND s.chat_id = {bind}
+                ORDER BY m.event_sequence ASC
+                LIMIT {bind}
                 """,
                 (
                     owner_canonical_user_id,
                     max(0, int(after_event_sequence)),
+                    channel_name,
+                    chat_id,
                     bounded_limit,
                 ),
             ).fetchall()

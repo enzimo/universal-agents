@@ -2250,7 +2250,12 @@ class PartitionService:
         # Let listing failures propagate (fail closed) so reconcile never decides step-4 readiness on a partial cache (C19).
         prefix = f"host.{self.installation}.{runtime}."
         keys = await self.records.keys(CERTIFICATE_RECORD, prefix)
+        held_record = getattr(self.trust.store, "held_record", None)
         for key in keys:
+            # Host certificates at (installation, runtime, membership_epoch) are immutable once verified;
+            # skip re-reading and re-verifying already-held epochs so long-running instances stay O(new epochs).
+            if callable(held_record) and held_record(CERTIFICATE_RECORD, key) is not None:
+                continue
             with contextlib.suppress(FrameRefused):
                 await self.records.take_trust_record(CERTIFICATE_RECORD, key, now=now)
         return self.trust.store.certificates_of_runtime(self.installation, runtime)

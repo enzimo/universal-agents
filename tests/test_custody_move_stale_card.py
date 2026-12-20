@@ -103,15 +103,16 @@ from tests.protocol1_custody_support import (
     move_custody,
     send_team_work,
 )
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-custody-move"
 PERSON = PersonPrincipal(person_id="usr_alice", team_id=TEAM, roles=("admin",))
 NOW = datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc)
 TARGET = TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing")
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 class _NullInbox:

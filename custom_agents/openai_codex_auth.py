@@ -429,7 +429,7 @@ def decode_jwt_claims(token: str) -> dict[str, Any]:
         decoded = base64.urlsafe_b64decode(payload.encode("ascii"))
         claims = json.loads(decoded.decode("utf-8"))
         return claims if isinstance(claims, dict) else {}
-    except Exception:
+    except (ValueError, TypeError, UnicodeDecodeError):
         return {}
 
 

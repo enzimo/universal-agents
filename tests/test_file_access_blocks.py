@@ -70,10 +70,11 @@ from tests.broker_access_support import (
 from tests.task_work_support import set_agent_ref
 from tests.test_workspace_scope_policy import TEAM
 from tests.test_workspace_scope_policy import layout as _scope_layout
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 layout = _scope_layout
-BINARY = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+BINARY = CEDAR_BINARY
+pytestmark = needs_cedar
 
 OWNER = PersonPrincipal("owner-1", TEAM, ("owner",))
 ALICE = PersonPrincipal("alice", TEAM, ("member",))

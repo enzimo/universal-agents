@@ -40,6 +40,7 @@ from storage.schedule_repository import (
     normalize_schedule_kind,
 )
 from custom_agents.agent_runtime_state import AgentStoreRegistry
+from tests.cedar_test_support import require_cedar_binary
 
 
 def _pg_dsn() -> str:
@@ -456,9 +457,7 @@ def test_phase_s_cedar_access_control_enforces_schedule_kind_defaults(
 ) -> None:
     """C63: Real Cedar + access catalog enforce fn:schedule_kind_defaults (no ad hoc role checks)."""
 
-    cedar_bin = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
-    if not cedar_bin.is_file():
-        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    cedar_bin = require_cedar_binary()
 
     from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient

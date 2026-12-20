@@ -22,13 +22,14 @@ from access_control.operator_commands import (
 from custom_messages.contracts.access_v2 import GrantLifetime, GrantStatus, SubjectKind
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team_ua"
 NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 class Memberships:
@@ -181,7 +182,7 @@ def test_a_person_removes_their_own_link_and_administrators_remove_any(service) 
     assert service.store.list_links(TEAM, purpose=None) == []
 
 
-BINARY = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 
 
 def assistant_cli_service(config):

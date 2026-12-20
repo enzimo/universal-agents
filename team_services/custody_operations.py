@@ -284,7 +284,8 @@ class CustodyOperations:
                     refused.code,
                 )
                 continue
-            except Exception:
+            except Exception as exc:
+                _LOGGER.debug("Skipping unreadable host record key=%s for team=%s: %s", key, self._team_id, exc)
                 continue
             if stored is not None:
                 issued_at = parse_timestamp(stored.record.document.issued_at)
@@ -765,10 +766,15 @@ class CustodyOperations:
             return renewed
 
         prefix = f"host.{installation}.{runtime}."
+        held_record = getattr(trust.store, "held_record", None)
         for key in await records.keys("certificate", prefix):
             key_epoch = _epoch_from_certificate_key(key)
             if key_epoch is None or key_epoch < host_epoch:
                 continue
+            if callable(held_record):
+                with trust.lock:
+                    if held_record("certificate", key) is not None:
+                        continue
             with contextlib.suppress(FrameRefused):
                 await records.take_trust_record("certificate", key, now=now)
         return _newest_valid_at_or_above()

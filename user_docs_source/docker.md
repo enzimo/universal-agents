@@ -343,10 +343,7 @@ The installation authority creates and reconciles the team's protocol 1
 JetStream streams (`UA1_PART_<team>~<p>`, `UA1_POOL_WORK_<team>`,
 `UA1_EDGE_WORK_<team>`, `UA1_TEAM_WORK_<team>`, `UA1_DLQ_<team>`, and
 `OBJ_UA1_BLOBS`) and their consumers before
-`team-services`, the team lead, workers, and the gateway start. On upgrades
-from 0.9 or earlier 0.10 builds, the one-shot `upgrade gateway-work` step
-drains any remaining messages from legacy `<prefix>_WORK` into
-`UA1_DLQ_<team>` and deletes both `<prefix>_WORK` and `<prefix>_DEAD_LETTER`.
+`team-services`, the team lead, workers, and the gateway start.
 
 Once the team is running, a NATS outage of any length is waited out: every
 process keeps reconnecting and continues when NATS is back. A process whose
@@ -661,11 +658,8 @@ Authority tokens are signed by the gateway and team services host certificates
 that the installation authority manages automatically, so `team.env` and Docker
 secrets no longer carry `ACCESS_GATEWAY_SIGNING_KEY`,
 `ACCESS_SCHEDULER_SIGNING_KEY`, or `ACCESS_CONTEXT_VERIFY_KEYS` (or their
-`_FILE` variants). After a 0.9 instance's first 0.10 start converts stored
-records, the launcher removes retired signing-key lines from `team.env`
-automatically and strips any leftover container-environment or Docker-secret
-signing-key variables with a warning (while individually started runtime
-processes refuse them directly); see [Upgrading](upgrading.md).
+`_FILE` variants). Startup refuses those retired variables fail-closed; see
+[Upgrading](upgrading.md).
 
 ### Which process receives each secret
 

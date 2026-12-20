@@ -31,8 +31,9 @@ from custom_messages.contracts.access_v2 import (
 )
 from storage.config import resolve_storage_settings
 from tests.test_access_map_gateway import BINARY, LEAD, ROLES, TEAM, Harness, build_inbox, person_grant
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 MIA = PersonPrincipal("member-1", TEAM, ("member",))
 MAX = PersonPrincipal("member-2", TEAM, ("member",))

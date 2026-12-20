@@ -1071,7 +1071,6 @@ NATS_CLIENT_MODULES = frozenset(
         "installation_authority/queues.py",
         "installation_authority/revocation.py",
         "installation_authority/service.py",
-        "instance_upgrades/gateway_work.py",
         "protocol1_durable/durable_outbox.py",
         "protocol1_durable/durable_receiver.py",
         "team_services/lock.py",
@@ -1396,24 +1395,11 @@ _SQL_CREATE_RE = re.compile(
     re.IGNORECASE,
 )
 _SQL_NOT_TABLES = frozenset({"SET", "OR", "INTO", "FROM", "TABLE", "WHERE", "VALUES", "ON", "EXCLUDED"})
-_ALLOWED_UPGRADE_SQL_WRITERS = frozenset(
-    {
-        "instance_upgrades.authority_tokens",
-        "instance_upgrades.gateway_work",
-    }
-)
+_ALLOWED_UPGRADE_SQL_WRITERS: frozenset[str] = frozenset()
 FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {}
 # Pre-existing multi-writer tables written via imported table-name constants outside the 15-table scope.
 # Shrink-only: no new table or writer may be added here.
-FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES: dict[str, frozenset[str]] = {
-    "change_requests": frozenset({"storage.change_ledger", "storage.coordination_repository"}),
-    "coordination_pending_wait_ends": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-    "protocol1_operation_outcomes": frozenset({"storage.operation_outcomes", "storage.relayed_command_outcomes"}),
-    "resource_notes": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-    "work_claim_resources": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-    "work_claims": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-    "work_waits": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-}
+FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES: dict[str, frozenset[str]] = {}
 # Narrow DELETE-only dynamic bulk-deleter exception, pinned by (module, "DELETE", exact call-site count).
 _ALLOWED_DYNAMIC_BULK_DELETERS: frozenset[tuple[str, str, int]] = frozenset(
     {
@@ -2758,7 +2744,6 @@ def test_dynamic_owner_private_attr_ratchet() -> None:
 # Ratchet 8: instance_upgrades import boundary (permanent modules have zero imports).
 ALLOWED_INSTANCE_UPGRADES_IMPORTERS = frozenset(
     {
-        "assistant_cli",
         "docker.launch_headless",
         "docker.run_bundle",
     }
@@ -2780,58 +2765,7 @@ def test_instance_upgrades_import_boundary_ratchet() -> None:
 
 
 # Ratchet 9: Silent broad except ratchet (including empty containers []/{}/()/set()).
-FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
-    "assistant_cli.py": 2,
-    "assistant_gateway/application/tool_setup.py": 1,
-    "assistant_gateway/application/website_tasks.py": 1,
-    "assistant_gateway/attachments.py": 1,
-    "assistant_gateway/person_departure.py": 1,
-    "assistant_gateway/protocol1_work.py": 2,
-    "custom_agents/access_runtime.py": 2,
-    "custom_agents/agent_host.py": 8,
-    "custom_agents/change_review_runtime.py": 1,
-    "custom_agents/context_debug_dump.py": 4,
-    "custom_agents/lead_steering_context.py": 5,
-    "custom_agents/model_failover_runtime.py": 1,
-    "custom_agents/openai_codex_auth.py": 1,
-    "custom_agents/openai_codex_models.py": 3,
-    "custom_agents/pending_report_runtime.py": 2,
-    "custom_agents/protocol1_control_work.py": 1,
-    "custom_agents/protocol1_work.py": 15,
-    "custom_agents/record_busy_enrichment.py": 2,
-    "custom_agents/runtime_recovery.py": 2,
-    "custom_agents/schedule_install_client.py": 1,
-    "custom_agents/sdk/strands/turn.py": 1,
-    "custom_agents/stable_agent_identity.py": 1,
-    "custom_agents/strands_agent.py": 1,
-    "custom_agents/verified_sender.py": 1,
-    "custom_agents/worker_handback_runtime.py": 5,
-    "custom_agents/worker_mediation.py": 1,
-    "custom_agents/worker_steering_hold.py": 5,
-    "custom_agents/xai_oauth_auth.py": 1,
-    "custom_tools/providers/_configuration.py": 1,
-    "custom_tools/providers/access.py": 1,
-    "custom_tools/providers/change_review.py": 1,
-    "custom_tools/providers/diagnostics.py": 3,
-    "custom_tools/tool_script_runner.py": 1,
-    "custom_transport/nats_pull.py": 3,
-    "custom_transport/protocol1/bucket_reads.py": 1,
-    "custom_transport/protocol1/dead_letters.py": 1,
-    "custom_transport/protocol1/host_runtime.py": 1,
-    "custom_transport/protocol1/trust_reader.py": 1,
-    "protocol1_durable/durable_receiver.py": 1,
-    "runtime_hosting/ssh.py": 4,
-    "secure_tool_broker/credential_catalog_store.py": 1,
-    "secure_tool_broker/janitor.py": 1,
-    "storage/gateway_state_repository.py": 1,
-    "storage/runtime_state_repository.py": 1,
-    "storage/team_steering_sql.py": 1,
-    "team_services/custody.py": 1,
-    "team_services/custody_operations.py": 1,
-    "team_services/tasks.py": 1,
-    "team_services/team_view.py": 2,
-    "team_transfer/control.py": 2,
-}
+FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {}
 
 
 def _is_empty_container_expr(node: ast.AST | None) -> bool:
@@ -2904,7 +2838,6 @@ FROZEN_OS_PROCESS_EXEC_MODULES = frozenset(
         "docker.message_hosts",
         "docker.nats_service",
         "docker.run_bundle",
-        "instance_upgrades.gateway_work",
         "runtime_hosting.builds",
         "runtime_hosting.execution_adapters",
         "runtime_hosting.kubernetes",
@@ -5965,9 +5898,6 @@ _REQUIRED_ENTRY_POINT_WIRING: tuple[tuple[str, str, str, str, str], ...] = (
     ("assistant_cli", "_run_team_services_service", "_prepare_team_services_process", "wire_team_services_ports", "TEAM_SERVICES"),
     ("assistant_cli", "_run_installation_authority_service", "_prepare_authority_process", "wire_authority_ports", "AUTHORITY"),
     ("assistant_cli", "_run_execution_controller_service", "_prepare_execution_controller_process", "wire_execution_controller_ports", "EXECUTION_CONTROLLER"),
-    ("assistant_cli", "_upgrade_authority_tokens", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
-    ("assistant_cli", "_upgrade_gateway_work", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
-    ("assistant_cli", "_upgrade_adapter_host_files", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
     ("assistant_cli", "main", "_prepare_cli_process", "wire_cli_ports", "CLI"),
     ("assistant_cli", "main", "_prepare_team_transfer_process", "wire_team_transfer_ports", "TEAM_TRANSFER"),
     ("docker.launch_headless", "main", "_prepare_launcher_process", "wire_launcher_ports", "LAUNCHER"),
@@ -5996,11 +5926,7 @@ _PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
     "TEAM_SERVICES": ("team_services.process",),
     "AUTHORITY": ("installation_authority.process",),
     "EXECUTION_CONTROLLER": ("runtime_hosting.controller_service",),
-    "UPGRADE_CHILD": (
-        "instance_upgrades.authority_tokens",
-        "instance_upgrades.gateway_work",
-        "instance_upgrades.adapter_host_files",
-    ),
+    "UPGRADE_CHILD": ("instance_upgrades.registry",),
     "TEAM_TRANSFER": ("team_transfer.cli",),
     "MCP_SERVER": ("mcp.skills_mcp",),
     "LAUNCHER": ("docker.launch_headless", "docker.run_bundle", "docker.message_hosts"),
@@ -6035,6 +5961,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.sync_hub_cli_skills": "Skill sync helper; stdlib only.",
     "scripts.sync_setup_guide_renderer": "Setup-guide renderer sync; stdlib only.",
     "scripts.sync_work_report_renderer": "Work-report renderer sync; stdlib only.",
+    "scripts.template_version": "Template version checker and updater; stdlib only.",
     "scripts.upgrade_schema_fixture": "SQLite schema fixture upgrader; reaches no PortSlot.",
     "scripts.validate_release_tag": "Release tag validator; stdlib only.",
     "scripts.write_nats_mapping_config": "NATS mapping YAML writer; reaches no PortSlot.",
@@ -6265,7 +6192,6 @@ def test_ua_kernel_ports_protocols_stay_narrow_and_public() -> None:
         "docker.message_hosts": "DPc",
         "docker.nats_service": "DP9s",
         "docker.run_bundle": "DPc",
-        "instance_upgrades.gateway_work": "DP10",
         "runtime_hosting.builds": "DP7s",
         "runtime_hosting.execution_adapters": "DP7s",
         "runtime_hosting.kubernetes": "DP7s",

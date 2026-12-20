@@ -143,6 +143,10 @@ class SessionRepository(Protocol):
 
     def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None: ...
 
+    def get_session_first_ordinary_user_message(
+        self, session_key: str
+    ) -> tuple[str | None, str | None]: ...
+
     def find_announced_access_review_sessions(
         self,
         *,

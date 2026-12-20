@@ -51,6 +51,7 @@ from custom_messages.contracts.tool_setup_spec_v1 import ToolSetupSpecV1
 from storage.access_repository import AccessRepository, DecisionClaim, DecisionRecovery
 from storage.config import resolve_storage_settings
 from tests.test_access_store_postgres import NOW, OWNER, TEAM, _request
+from tests.cedar_test_support import require_cedar_binary
 
 
 def _http_tool(tool_id: str = "http:gitea", host: str = "gitea.example.com", *, setup: ToolSetupSpecV1 | None = None) -> ProposedHttpToolV1:
@@ -460,8 +461,7 @@ def _build_real_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from tests.task_work_support import set_agent_ref
     from tests.test_access_request_tools import BINARY, OWNER as REQ_OWNER, TEAM as REQ_TEAM, make_agent
 
-    if not BINARY.is_file():
-        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    require_cedar_binary()
 
     forget_task_context_keys()
     use_broker_authority_verifier()

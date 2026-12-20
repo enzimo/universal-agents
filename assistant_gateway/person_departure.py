@@ -151,7 +151,8 @@ class GatewayPersonDeparture:
             from custom_transport.protocol1.delivery_refs import DeliveryRefs as _DeliveryRefs
 
             self._delivery_refs = _DeliveryRefs.load(self._layout, self._team_id)
-        except Exception:  # noqa: BLE001 - caller decides whether missing key blocks deletion
+        except Exception as exc:  # noqa: BLE001 - caller decides whether missing key blocks deletion
+            logger.debug("DeliveryRefs unavailable for team=%s: %s", self._team_id, exc)
             return None
         return self._delivery_refs
 

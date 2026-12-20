@@ -22,6 +22,7 @@ from assistant_gateway.interactive_apps.signal import (
     SignalInteractiveApp as _SignalInteractiveApp,
 )
 from assistant_gateway.store import GatewayStateStore
+from tests.shared_test_doubles import RecordingBridge as _FakeBridge
 
 
 class SignalInteractiveApp(_SignalInteractiveApp):
@@ -60,14 +61,6 @@ class _FakeSignalClient:
         return self.served_attachments[attachment]
 
 
-class _FakeBridge:
-    def __init__(self, outbound_messages=None) -> None:
-        self.outbound_messages = list(outbound_messages or [])
-        self.inbound_messages = []
-
-    async def handle_inbound(self, inbound):
-        self.inbound_messages.append(inbound)
-        return list(self.outbound_messages)
 
 
 class _FakeGateway:

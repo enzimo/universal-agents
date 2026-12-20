@@ -34,7 +34,6 @@ from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
 from tests.broker_access_support import forget_task_context_keys
 from tests.scheduled_run_support import (
     ANN,
-    CEDAR,
     SCHEDULE_ID,
     TEAM,
     WORKER_ID,
@@ -53,6 +52,7 @@ from tests.scheduled_run_support import (
     subscribe,
     worker_agent,
 )
+from tests.cedar_test_support import needs_cedar
 
 
 @pytest.fixture
@@ -85,7 +85,7 @@ def _sign_body(
 # -- svc.scheduler signs a claimed run -------------------------------------------------
 
 
-@pytest.mark.skipif(not CEDAR.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_svc_scheduler_signs_a_workers_claimed_run_and_its_tool_calls_are_allowed(world, caplog) -> None:
     record_ann(world, PersonStanding.ACTIVE, ("member",))
     save_schedule(world)

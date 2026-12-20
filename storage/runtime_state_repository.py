@@ -2164,7 +2164,7 @@ class _RelationalRuntimeStateRepository:
                 continue
             try:
                 state = json.loads(snapshot.runtime_state_json)
-            except Exception:
+            except (json.JSONDecodeError, TypeError, ValueError):
                 continue
             if not isinstance(state, dict):
                 continue

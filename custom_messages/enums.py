@@ -29,9 +29,9 @@ class SystemScheduleKind(StrEnum):
     MEMORY_REVIEW_STALE_CONVERSATIONS = "memory_review_stale_conversations"
     INTERNAL_IMPROVEMENT = "internal_improvement"
     AFTER_ACTION_REPORT_REVIEW = "after_action_report_review"
-    # Pickup checks of the release before worker pools; kept only so a schedule
-    # left by an upgrade still parses and is dropped when it fires
-    # (scheduled_runtime.OBSOLETE_DELEGATION_ASSURANCE_PREFIX).
+    # Retired enum value kept only for Protocol 1.x wire-schema and
+    # team-transfer compatibility with older exports; no runtime code creates
+    # or schedules it anymore.
     DELEGATION_ASSURANCE = "delegation_assurance"
     ISOLATED_RECOVERY_CHECKPOINT = "isolated_recovery_checkpoint"
     PROVIDER_OVERLOAD_RETRY = "provider_overload_retry"

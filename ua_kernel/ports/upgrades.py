@@ -41,8 +41,6 @@ class UpgradeStepContext:
     gateway_env: Mapping[str, str] | None = None
     python_executable: str | None = None
     cli_entrypoint: Path | None = None
-    allow_unverifiable: bool = False
-    allow_bundled_nats_auth_cleanup: bool = False
     env_resolver: Callable[[Any, str | None], Path | None] | None = None
     env_loader: Callable[[Path | None], dict[str, str]] | None = None
     find_store: Callable[[], Any] | None = None

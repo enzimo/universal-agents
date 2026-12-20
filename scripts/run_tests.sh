@@ -24,8 +24,8 @@ EOF
 }
 
 # The previous minor version's tables: releases upgrade in place from it.
-UPGRADE_FROM="tests/fixtures/upgrade/0.9-sqlite.sql"
-UPGRADE_FROM_POSTGRES="tests/fixtures/upgrade/0.9-postgres.sql"
+UPGRADE_FROM="tests/fixtures/upgrade/0.10-sqlite.sql"
+UPGRADE_FROM_POSTGRES="tests/fixtures/upgrade/0.10-postgres.sql"
 
 profile="${1:-fast}"
 profile_args=()

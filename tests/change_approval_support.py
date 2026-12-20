@@ -43,10 +43,9 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.tool_result_support import tool_json
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-CEDAR_BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
-needs_cedar = pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 TASK_ID = "task_change"
 OWNER_ROLES = ("owner",)
 

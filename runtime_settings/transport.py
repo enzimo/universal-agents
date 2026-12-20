@@ -1,9 +1,12 @@
 """Transport configuration and contracts."""
 
 from __future__ import annotations
+from collections.abc import Callable
 import logging
 import os
+from pathlib import Path
 from typing import Any, Final, Mapping, Optional
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from custom_messages.contracts.runtime_v1 import TRANSPORT_NATS
 from default_values import (
@@ -23,6 +26,7 @@ from ua_kernel.nats_endpoints import (
     nats_endpoint_host,
     validate_nats_endpoints_tls_policy,
 )
+from ua_kernel.secrets_source import resolve_launch_env_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -580,3 +584,51 @@ class TransportSettings(BaseModel):
         if self.nats_servers:
             validate_nats_endpoints_tls_policy(self.nats_servers, setting_name="transport.nats_servers")
         return self
+
+
+def precheck_launch_nats_policy(
+    config_path: Path,
+    explicit_env_path: str | None,
+    *,
+    env_loader: Callable[[Path | None], dict[str, str]],
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Validate raw saved YAML and launch env NATS auth and TLS policy before any disk writes.
+
+    Runs in launchers before config loading or schema upgrades so retired shared NATS login
+    settings and plaintext non-loopback NATS endpoints are refused cleanly without mutating
+    instance files or leaking credentials through raw Pydantic validation dumps.
+    """
+
+    resolved_path = config_path.expanduser().resolve()
+    try:
+        loaded = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError:
+        return
+    raw_saved = dict(loaded) if isinstance(loaded, dict) else {}
+    raw_root = str(raw_saved.get("instance_root") or "").strip()
+    instance_root = (
+        Path(raw_root).expanduser().resolve()
+        if raw_root
+        else resolved_path.parent.resolve()
+    )
+    raw_launch = raw_saved.get("launch")
+    launch = raw_launch if isinstance(raw_launch, Mapping) else {}
+    raw_env_path = resolve_launch_env_file_path(
+        secrets_source=launch.get("secrets_source"),
+        configured_env_file_path=launch.get("env_file_path"),
+        explicit_env_path=explicit_env_path,
+        instance_root=instance_root,
+    )
+    env_file_values = env_loader(raw_env_path)
+    ambient = dict(os.environ if environ is None else environ)
+    combined_env = {**env_file_values, **ambient}
+
+    reject_removed_nats_auth_env_vars(combined_env)
+    drop_retired_nats_auth_settings(
+        dict(raw_saved),
+        allow_non_empty=False,
+        log_removed=False,
+    )
+    reject_plaintext_remote_nats_env_vars(combined_env)
+    reject_plaintext_remote_nats_config(raw_saved)

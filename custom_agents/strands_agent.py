@@ -1250,8 +1250,8 @@ class UniversalAgent(BaseModel):
                 try:
                     kwargs["id"] = host.draw_agent_id(prefix="agent")
                     auto_partition_id = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.getLogger(__name__).debug("Could not draw partition agent id for team=%s: %s", target_team, exc)
         super().__init__(**kwargs)
         if auto_partition_id:
             # Keep auto-generated partition IDs out of model_fields_set so _agent_consumer_scope

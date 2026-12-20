@@ -1,16 +1,22 @@
 """Task-sized writes and snapshot custody on the real persisted layout."""
 
 from dataclasses import replace
+import asyncio
 import json
+import logging
 import os
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from custom_agents.subtask_watchdog_runtime import (
+    prepare_local_task_finalization_before_dispatch,
+)
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
-from custom_messages.enums import MessageMetaType
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskHistoryEntry
+from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.task_results import TaskResultUpdate
 from storage.config import resolve_storage_settings
 from storage.runtime_custody import RuntimeRecoveryConflict
@@ -125,6 +131,93 @@ def test_durable_cancellation_wins_over_late_result(manager):
         manager.update_task_result("small", TaskResultUpdate(answer="too late")) is None
     )
     assert manager.get_task_info("small").task == before
+
+
+def test_result_write_accepts_and_persists_structured_task_answer(manager):
+    structured_answer = TaskAnswer(
+        answer="Completed structured report.",
+        tools_used=["search_knowledge"],
+        forwarded_from_task_id="sub_123",
+        forward_note="Forwarded verbatim.",
+        forwarded_text_file={"blob_id": "blob_1", "sha256": "a" * 64, "bytes": 42},
+        forwarded_artifacts=[{"name": "report.md", "blob_id": "blob_2"}],
+    )
+    updated = manager.update_task_result(
+        "small", TaskResultUpdate(answer=structured_answer)
+    )
+    assert updated is not None
+    assert updated.task.answer == structured_answer
+
+    # Verify deep-copy isolation from caller mutations.
+    structured_answer.tools_used.append("mutated_after_commit")
+    owned = manager.get_task_info("small")
+    assert owned is not None
+    assert isinstance(owned.task.answer, TaskAnswer)
+    assert owned.task.answer.tools_used == ["search_knowledge"]
+
+    # Verify persisted snapshot round-trips TaskAnswer cleanly.
+    repo = manager.runtime_state_store._repository
+    restored = json.loads(
+        repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[
+            0
+        ].runtime_state_json
+    )
+    tasks = {entry["task_id"]: Task.model_validate(entry["task"]) for entry in restored["tasks"]}
+    restored_answer = tasks["small"].answer
+    assert isinstance(restored_answer, TaskAnswer)
+    assert restored_answer.answer == "Completed structured report."
+    assert restored_answer.tools_used == ["search_knowledge"]
+    assert restored_answer.forwarded_from_task_id == "sub_123"
+    assert restored_answer.forward_note == "Forwarded verbatim."
+    assert restored_answer.forwarded_text_file == {"blob_id": "blob_1", "sha256": "a" * 64, "bytes": 42}
+    assert restored_answer.forwarded_artifacts == [{"name": "report.md", "blob_id": "blob_2"}]
+
+
+def test_prepare_local_task_finalization_before_dispatch_accepts_task_answer(manager):
+    notified: list[str] = []
+
+    async def _notify_context_after_turn(*, task_info, task_status):
+        notified.append(f"{task_info.task.task_id}:{task_status}")
+
+    agent = SimpleNamespace(
+        task_manager=manager,
+        stores=SimpleNamespace(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
+        notify_context_after_turn=_notify_context_after_turn,
+        logger=logging.getLogger("test_prepare_local_task_finalization"),
+        id=manager.identity.owner_agent_id,
+        name="Writer",
+        team_id=manager.identity.team_id,
+        named_agent_type="Worker",
+    )
+    incoming = manager.get_task_info("small").task
+    structured_answer = TaskAnswer(
+        answer="Worker report finished.",
+        tools_used=["list_files"],
+    )
+    outgoing = Task(
+        task_id=incoming.task_id,
+        task_type=MessageMetaType.RESPONSE,
+        answer=structured_answer,
+    )
+
+    prepared = asyncio.run(
+        prepare_local_task_finalization_before_dispatch(
+            agent,
+            incoming_task=incoming,
+            outgoing_task=outgoing,
+        )
+    )
+    assert prepared is True
+    assert notified == [f"small:{ProgressState.COMPLETED.value}"]
+    updated = manager.get_task_info("small")
+    assert updated is not None
+    assert updated.state == ProgressState.FINALIZING_PLAN
+    assert updated.task.answer == structured_answer
 
 
 def test_partial_write_invalidates_a_previously_read_recovery_version(manager):

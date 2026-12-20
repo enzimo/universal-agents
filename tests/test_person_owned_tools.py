@@ -52,9 +52,10 @@ from custom_messages.contracts.access_v2 import (
 )
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-own"
 LEAD = "TeamArchitect"
 ADMIN = PersonPrincipal("admin-1", TEAM, ("admin",))
@@ -66,7 +67,7 @@ TOOL = TargetRefV1(kind=TargetKind.TOOL, id="fn:history_cleanup")
 CHANGE = TargetRefV1(kind=TargetKind.OPERATION, id="fn:history_cleanup#change:history_cleanup")
 NOW = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 @dataclass

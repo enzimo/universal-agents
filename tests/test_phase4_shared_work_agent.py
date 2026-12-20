@@ -313,8 +313,8 @@ def _make_wait_ended_delivery(
         kind="wait.ended",
         message_id=msg_id,
         idempotency_key=f"wait.ended:{wait_id}",
-        issued_at="2026-12-07T19:00:00.000Z",
-        expires_at="2026-12-14T19:00:00.000Z",
+        issued_at=format_timestamp(stored_at),
+        expires_at=format_timestamp(stored_at + timedelta(days=7)),
         issuer=SimpleNamespace(installation="inst_1", team=team_id, runtime="rt_ts", agent=None, session=None),
         audience=SimpleNamespace(installation="inst_1", team=team_id, target="agent", id=audience_agent_id),
     )
@@ -1916,7 +1916,11 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
             ends_by=NOW + timedelta(minutes=35),
         )
         conn.commit()
-    repo.update_request_metadata(team_id="team_sw", request_id="req_alice_2", kind=RequestKind.SCHEDULED_RUN.value, title="Morning digest")
+    from storage.change_ledger import update_request_registry_metadata
+    with repo.connect() as conn:
+        conn.begin_write()
+        update_request_registry_metadata(conn, repo.dialect, team_id="team_sw", request_id="req_alice_2", kind=RequestKind.SCHEDULED_RUN.value, title="Morning digest")
+        conn.commit()
 
     ctx1 = build_shared_work_context_for_agent(agent, info.meta, task_id="req_alice_1", now=NOW, monotonic_now=100.0)
     assert "1 request (1 is a scheduled run; 1 holds claims)" in ctx1.text
@@ -2632,8 +2636,12 @@ def test_cp13_record_busy_enrichment_privacy_quoting_check_rpc_and_write_refused
             ),
         )
         conn.commit()
-    repo.update_request_metadata(team_id="team_sw", request_id="req_alice_other", title="Q4 Board Deck")
-    repo.update_request_metadata(team_id="team_sw", request_id="req_bob_secret", title="Bob Secret Title")
+    from storage.change_ledger import update_request_registry_metadata
+    with repo.connect() as conn:
+        conn.begin_write()
+        update_request_registry_metadata(conn, repo.dialect, team_id="team_sw", request_id="req_alice_other", title="Q4 Board Deck")
+        update_request_registry_metadata(conn, repo.dialect, team_id="team_sw", request_id="req_bob_secret", title="Bob Secret Title")
+        conn.commit()
 
     # 1. File tool refusal for same-person claim: quotes external text, includes notes & choices,
     #    and records write_refused via operations_runtime.run_sync (C55)!
@@ -3076,8 +3084,12 @@ def test_phase_d_shell_and_python_env_hold_once_on_writable_folder_claims_and_ru
                     ),
                 )
                 conn.commit()
-            repo.update_request_metadata(team_id="team_sw", request_id="req_other_alice", title="Q4 Forecast")
-            repo.update_request_metadata(team_id="team_sw", request_id="req_other_bob", title="Bob Confidential")
+            from storage.change_ledger import update_request_registry_metadata
+            with repo.connect() as conn:
+                conn.begin_write()
+                update_request_registry_metadata(conn, repo.dialect, team_id="team_sw", request_id="req_other_alice", title="Q4 Forecast")
+                update_request_registry_metadata(conn, repo.dialect, team_id="team_sw", request_id="req_other_bob", title="Bob Confidential")
+                conn.commit()
 
             # 3. shell(claims_seen=False) holds without running, shows Alice's quoted claim+note & redacts Bob!
             held = shell(command="echo should_not_run", tool_context=fake_ctx)  # type: ignore[arg-type]

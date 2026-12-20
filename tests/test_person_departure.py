@@ -138,9 +138,11 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from custom_messages.wire.kinds import PROTOCOL
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
+from tests.shared_test_doubles import InMemorySecretsStore as _Secrets
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team_departure"
 LEAD = "TeamArchitect"
 OLIVE, OTTO, ADAM, MIA = "olive", "otto", "adam", "mia"
@@ -151,7 +153,7 @@ ROLES = {OLIVE: "owner", OTTO: "owner", ADAM: "admin", MIA: "member"}
 # hold look expired once its seven days had passed on the calendar.
 START = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 class _Clock:
@@ -162,18 +164,6 @@ class _Clock:
         return self.now
 
 
-class _Secrets:
-    def hash_secret(self, raw_secret: str) -> str:
-        return f"hashed:{raw_secret}"
-
-    def new_web_user_token(self) -> str:
-        return "uauser_x"
-
-    def new_web_user_invite(self) -> str:
-        return "uainvite_x"
-
-    def new_link_code(self) -> str:
-        return "LINKCODE1"
 
 
 class _Comms:

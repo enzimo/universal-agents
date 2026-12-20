@@ -302,7 +302,8 @@ def latest_refused_action(agent: Any, task_id: str | None, tool_id: str | None) 
         return None
     try:
         access = runtime_access(agent)
-    except Exception:
+    except Exception as exc:
+        logger.debug("runtime_access unavailable while reading refused action for task=%s: %s", tid, exc)
         return None
     with access._refused_actions_lock:
         return access._refused_actions.get((tid, tool))
@@ -316,7 +317,8 @@ def clear_refused_actions_for_task(agent: Any, task_id: str | None) -> None:
         return
     try:
         access = runtime_access(agent)
-    except Exception:
+    except Exception as exc:
+        logger.debug("runtime_access unavailable while clearing refused actions for task=%s: %s", tid, exc)
         return
     with access._refused_actions_lock:
         stale = [key for key in list(access._refused_actions) if key[0] == tid]

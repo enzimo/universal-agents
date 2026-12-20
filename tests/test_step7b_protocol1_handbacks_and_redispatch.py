@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,11 +57,6 @@ from custom_messages.contracts.worker_handback_v1 import (
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
-from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from instance_upgrades.gateway_work import (
-    _convert_worker_task_handbacks,
-    _UpgradeContext,
-)
 from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_replay_ledger import ReplayStatus
@@ -70,7 +64,6 @@ from storage.schedule_occurrences import (
     ensure_occurrence_schema,
     occurrence_index_columns,
 )
-from storage.sql_dialect import SQLITE
 from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
 from storage.worker_handback_repository import (
     HANDBACK_STATUS_REDISPATCHED,
@@ -620,115 +613,6 @@ def test_contract_drain_other_contract_handback_never_escalates_and_scheduled_sk
         assert closed is not None and closed.state == "withdrawn"
 
     asyncio.run(_run())
-
-
-def test_decision_105_settled_handback_over_32_char_agent_id_loads_and_migrates_idempotently(
-    tmp_path: Path,
-) -> None:
-    """Decision 105: settled 0.9 handback rows with worker_agent_id > 32 chars load and migrate cleanly."""
-
-    db_path = tmp_path / "handbacks_d105.db"
-    from storage.config import resolve_storage_settings
-
-    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
-    repo = WorkerHandbackRepository(settings)
-
-    long_agent_id = "agent_legacy_worker_with_pre_protocol1_identifier_exceeding_32_chars_001"
-    assert len(long_agent_id) > 32
-    legacy_payload = {
-        "schema_version": 1,
-        "message_class": "WorkerTaskHandbackV1",
-        "handback_id": "hb_legacy_d105",
-        "team_id": TEAM,
-        "worker_agent_id": long_agent_id,
-        "worker_named_agent_type": "Researcher",
-        "evidence": {
-            "launch_id": "launch_legacy_1",
-            "lease_lost_at_utc": NOW.isoformat(),
-            "reason": "stale_launch_lease",
-            "recent_scheduler_errors": [],
-            "cause": WIND_DOWN_LEASE_LOST,
-        },
-        "handed_back": {
-            "task_id": "task_legacy_d105",
-            "disposition": HANDBACK_NOT_STARTED,
-            "prior_state": "accepted",
-            "task": {
-                "message_class": "Task",
-                "task_id": "task_legacy_d105",
-                "task_type": "request",
-                "problem_statement": "Legacy task",
-            },
-            "header": {"from_agent_id": "lead_1"},
-            "meta": {},
-            "schedule_id": None,
-            "dispatched_actions": [],
-        },
-    }
-    now_iso = NOW.isoformat()
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
-            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
-            (
-                "hb_legacy_d105",
-                TEAM,
-                "task_legacy_d105",
-                long_agent_id,
-                HANDBACK_NOT_STARTED,
-                HANDBACK_STATUS_REDISPATCHED,
-                now_iso,
-                now_iso,
-                json.dumps(legacy_payload),
-            ),
-        )
-        conn.commit()
-
-    # 1. Pre-migration legacy row with message_class='WorkerTaskHandbackV1' is rejected by
-    # decode_worker_handback_record before Stage-4 upgrade (C23), while repo readers skip
-    # unreadable historical rows defensively with a warning rather than poisoning maintenance (F6/DI-4).
-    from pydantic import ValidationError
-
-    from storage.worker_handback_repository import decode_worker_handback_record
-
-    with pytest.raises(ValidationError):
-        decode_worker_handback_record(json.dumps(legacy_payload))
-    assert repo.list_for_task(TEAM, "task_legacy_d105") == ()
-
-    # 2. gateway_work Stage-4 upgrade converts legacy WorkerTaskHandbackV1 JSON -> WorkerHandbackRecord JSON idempotently.
-    ctx_first = _UpgradeContext(
-        team_id=TEAM,
-        now=NOW,
-        delivery_refs=DeliveryRefs(team=TEAM, key=b"k" * 32),
-    )
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        _convert_worker_task_handbacks(conn, SQLITE, ctx_first)
-        conn.commit()
-        migrated_raw = conn.execute(
-            "SELECT payload_json FROM worker_task_handbacks WHERE handback_id = 'hb_legacy_d105'"
-        ).fetchone()[0]
-    assert ctx_first.counts.worker_handbacks_converted == 1
-    migrated_doc = json.loads(migrated_raw)
-    assert "message_class" not in migrated_doc
-    assert migrated_doc["worker_agent_id"] == long_agent_id
-
-    # 3. Second upgrade pass is an idempotent no-op.
-    ctx_second = _UpgradeContext(
-        team_id=TEAM,
-        now=NOW,
-        delivery_refs=DeliveryRefs(team=TEAM, key=b"k" * 32),
-    )
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        _convert_worker_task_handbacks(conn, SQLITE, ctx_second)
-        conn.commit()
-    assert ctx_second.counts.worker_handbacks_converted == 0
-
-    # 4. Repository still loads the migrated >32-char settled record cleanly.
-    loaded_after = repo.list_for_task(TEAM, "task_legacy_d105")
-    assert len(loaded_after) == 1
-    assert loaded_after[0].worker_agent_id == long_agent_id
 
 
 @pytest.mark.parametrize(

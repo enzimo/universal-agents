@@ -407,6 +407,8 @@ def _compose_transcript_runtime(
     id_generator: GatewayIdGenerator,
     event_output: GatewayEventOutput,
     resolve_display_name: Callable[[str], str | None] | None = None,
+    proactive_base_session_key: str = "",
+    default_owner_canonical_user_id: str | None = None,
 ) -> tuple[TranscriptRepository, GatewayTranscriptService, GatewayEventOutput]:
     """Build the transcript repository, the transcript service and the event output.
 
@@ -423,6 +425,8 @@ def _compose_transcript_runtime(
         session_repository=session_repository,
         id_generator=id_generator,
         resolve_display_name=resolve_display_name,
+        proactive_base_session_key=proactive_base_session_key,
+        default_owner_canonical_user_id=default_owner_canonical_user_id,
         logger=logger,
     )
     return (
@@ -826,6 +830,7 @@ def _build_delivery_projection(
     delivery_refs: Any,
     users_enabled: bool,
     manager_id_provider: Callable[[], str | None],
+    identity_repository: IdentityRepository | None = None,
     id_generator: GatewayIdGenerator | None = None,
     resolve_display_name: Callable[[str], str | None] | None = None,
 ) -> GatewayDeliveryProjection:
@@ -873,11 +878,45 @@ def _build_delivery_projection(
             enforce_owner_scope=users_enabled,
         )
 
+    def _resolve_default_target_session_for_owner(owner_id: str) -> Any:
+        from assistant_gateway.application.proactive_delivery import proactive_session_key
+        from assistant_gateway.application.session_service import GatewaySessionRoute
+
+        normalized_owner = str(owner_id or "").strip()
+        if not normalized_owner:
+            return _resolve_default_target_session()
+        if identity_repository is not None:
+            person = identity_repository.get_gateway_user(normalized_owner)
+            if person is not None and person.default_channel_name and person.default_chat_id:
+                session_key = proactive_session_key(
+                    config.heartbeat.session_key,
+                    owner=normalized_owner,
+                    default_owner=config.user.canonical_user_id,
+                )
+                return session_service.resolve_session(
+                    requested_session_key=session_key,
+                    default_session_key=session_key,
+                    manager_agent_id=manager_id_provider(),
+                    owner_canonical_user_id=normalized_owner,
+                    default_owner_canonical_user_id=normalized_owner,
+                    route=GatewaySessionRoute(
+                        channel_name=person.default_channel_name,
+                        user_id=normalized_owner,
+                        chat_id=person.default_chat_id,
+                        thread_id=person.default_thread_id or None,
+                    ),
+                    enforce_owner_scope=users_enabled,
+                )
+        if normalized_owner == config.user.canonical_user_id:
+            return _resolve_default_target_session()
+        return None
+
     return GatewayDeliveryProjection(
         settings=GatewayDeliveryProjectionSettings(
             default_session_key=config.user.default_session_key,
             default_target_session_key=proactive_default_key,
             default_owner_canonical_user_id=config.user.canonical_user_id,
+            proactive_base_session_key=config.heartbeat.session_key,
         ),
         sessions=sessions,
         delivery=delivery,
@@ -885,6 +924,8 @@ def _build_delivery_projection(
         attachments=attachments,
         delivery_refs=delivery_refs,
         resolve_default_target_session=_resolve_default_target_session,
+        resolve_default_target_session_for_owner=_resolve_default_target_session_for_owner,
+        notification_routing_mode=delivery_preferences.current_notification_routing_mode,
         id_generator=id_generator,
         resolve_display_name=resolve_display_name,
         logger=logger,
@@ -1232,6 +1273,8 @@ class UserGateway:
             id_generator=self._id_generator,
             event_output=self._event_output,
             resolve_display_name=_owner_display_name_resolver(self.identity_repository, config),
+            proactive_base_session_key=config.heartbeat.session_key,
+            default_owner_canonical_user_id=config.user.canonical_user_id,
         )
         ownership_bootstrap = ConfigGatewayOwnershipBootstrap(
             config=config,
@@ -1387,6 +1430,7 @@ class UserGateway:
             delivery_refs=schedule_delivery_refs,
             users_enabled=identity_users.enabled,
             manager_id_provider=_manager_id_provider(self, config.manager.manager_agent_id),
+            identity_repository=self.identity_repository,
             id_generator=self._id_generator,
             resolve_display_name=_owner_display_name_resolver(self.identity_repository, config),
         )
