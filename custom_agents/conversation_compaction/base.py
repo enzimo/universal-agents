@@ -1,5 +1,6 @@
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -18,6 +19,13 @@ class ConversationCompactionConfig:
     max_recent_turns: int = CONVERSATION_COMPACTION_DEFAULTS.max_recent_turns.value
     trigger_turn_count: Optional[int] = None
     trigger_message_count: Optional[int] = None
+    workload_profile: str = "chat"
+    max_active_history_tokens: Optional[int] = None
+    target_active_history_tokens: Optional[int] = None
+    target_recent_turns: Optional[int] = None
+    min_batch_turns: Optional[int] = None
+    warm_compaction_enabled: bool = True
+    compaction_timeout_seconds: float = 45.0
     compaction_model_provider: Optional[str] = None
     compaction_model_id: Optional[str] = None
     default_model_provider: str = LLM_DEFAULTS.provider.value
@@ -66,5 +74,9 @@ class ConversationCompactor(ABC):
         conversation_id: str,
         latest_request_text: str = "",
         exclude_task_id: Optional[str] = None,
+        force: bool = False,
+        trigger: str = "post_turn",
+        warm_prefix: Optional[Mapping[str, Any]] = None,
+        valid_memory_ids: Optional[Collection[str]] = None,
     ) -> CompactionResult:
         pass

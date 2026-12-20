@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional, Protocol
 
 CONVERSATION_ATTACHMENTS_SECTION = "conversation_attachments"
+MAX_SYNOPSIS_LIST_ENTRIES = 40
 
 
 @dataclass
@@ -130,6 +131,7 @@ class ConversationFinalizePort(Protocol):
 
 __all__ = [
     "CONVERSATION_ATTACHMENTS_SECTION",
+    "MAX_SYNOPSIS_LIST_ENTRIES",
     "CompactionResult",
     "ConversationAttachmentsPort",
     "ConversationFinalizePort",

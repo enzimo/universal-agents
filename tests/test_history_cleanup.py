@@ -179,7 +179,7 @@ def _seed(agent: SimpleNamespace, person: str, conversation_id: str, title: str,
         _sql(agent, "UPDATE conversation_task_links SET created_at=?, updated_at=? WHERE task_id=?", (when, when, task_id))
         _sql(agent, "UPDATE completed_tasks SET timestamp=? WHERE task_id IN (?, ?)", (when, task_id, f"{task_id}_sub"))
         _sql(agent, "UPDATE conversation_artifacts SET created_at=? WHERE artifact_id=?", (when, artifact["artifact_id"]))
-    repo.create_context_epoch(
+    repo.commit_context_epoch(
         conversation_id=conversation_id,
         trigger="test",
         through_turn_index=len(ages),
@@ -441,7 +441,7 @@ def test_retry_after_manager_commit_keeps_restarted_turn_and_finishes_original_v
         problem_text="Keep this new question", task_status="completed", owner_canonical_user_id=person,
     )
     repo.tag_turn(conversation_id="conv_restart", turn_index=1, tag="kept")
-    repo.create_context_epoch(conversation_id="conv_restart", trigger="test", through_turn_index=1,
+    repo.commit_context_epoch(conversation_id="conv_restart", trigger="test", through_turn_index=1,
                               preserved_suffix_start_turn=2, summary_markdown="New summary")
     reviews = create_memory_review_repository(agent.storage)
     reviews.enqueue_review_job(owner_team_id=agent.team_id, owner_named_agent_type=LEAD, task_id="task_after_cleanup",

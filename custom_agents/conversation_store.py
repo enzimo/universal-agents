@@ -594,9 +594,6 @@ class ConversationStore:
 
         return self._repository.conversation_owners()
 
-    def create_context_epoch(self, **kwargs: Any) -> dict[str, Any]:
-        return self._repository.create_context_epoch(**kwargs)
-
     def commit_context_epoch(self, **kwargs: Any) -> dict[str, Any]:
         return self._repository.commit_context_epoch(**kwargs)
 

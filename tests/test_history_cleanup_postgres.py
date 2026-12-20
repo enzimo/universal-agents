@@ -109,7 +109,7 @@ def _seed(storage: StorageSettings, artifacts: Path, person: str, conversation_i
             )
         _execute(storage, "UPDATE conversation_task_links SET created_at=%s, updated_at=%s WHERE task_id=%s", (_days(age), _days(age), task_id))
         _execute(storage, "UPDATE completed_tasks SET timestamp=%s WHERE task_id IN (%s, %s)", (_days(age), task_id, f"{task_id}_sub"))
-    repo.create_context_epoch(
+    repo.commit_context_epoch(
         conversation_id=conversation_id, trigger="test", through_turn_index=len(ages),
         preserved_suffix_start_turn=len(ages) + 1, summary_markdown="summary",
     )
@@ -149,7 +149,7 @@ def test_the_manager_part_deletes_old_turns_and_tasks_on_postgres(storage: Stora
     repo.append_turn(conversation_id="pg_old", task_id="pg_after", followup_to_task_id=None, owner_agent_id="lead",
                      requester_name=None, requester_id=None, correlation_id=None, problem_text="Keep this question",
                      owner_canonical_user_id=ALICE)
-    repo.create_context_epoch(conversation_id="pg_old", trigger="test", through_turn_index=1,
+    repo.commit_context_epoch(conversation_id="pg_old", trigger="test", through_turn_index=1,
                               preserved_suffix_start_turn=2, summary_markdown="Keep this new summary")
     again = store.delete_manager_records(plan, task_ids=[task.task_id for task in tasks], turn_task_ids=[])
     assert again == counts, "a retry returns the committed result without deleting again"

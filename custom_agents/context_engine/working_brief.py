@@ -57,6 +57,7 @@ _KEY_ASSIGN_VALUE_RE = re.compile(
     r"\b([a-z][a-z0-9_.-]{1,48})\s*(?:=|:|\bto\b)\s*([A-Za-z0-9$./:@_-]+)",
     re.IGNORECASE,
 )
+_SENTENCE_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+|;")
 
 
 @dataclass(frozen=True)
@@ -151,23 +152,38 @@ def _assigns_superseded_decision(text: str, latest_by_key: Mapping[str, str]) ->
     return False
 
 
+def _strip_superseded_clauses(text: str, latest_by_key: Mapping[str, str]) -> str:
+    """Drop only sentences/clauses assigning a superseded parameter value, preserving standing rules."""
+    if not text or not latest_by_key:
+        return text
+    clauses = [part.strip() for part in _SENTENCE_CLAUSE_SPLIT_RE.split(text) if part.strip()]
+    if not clauses:
+        return ""
+    kept = [clause for clause in clauses if not _assigns_superseded_decision(clause, latest_by_key)]
+    return " ".join(kept).strip()
+
+
 def _build_fenced_topic_notes(
     *,
     checkpoint: StructuredTopicCheckpoint,
     active_topic: str,
+    sibling_topics: Sequence[str],
     prefix_lines: Sequence[str],
     budget: int,
     estimate_tokens_fn: Callable[[str], int],
 ) -> list[str]:
-    """Render conversation-derived topic notes strictly inside a content fence within ``budget``."""
+    """Render conversation-derived topic notes (including topic names) strictly inside a content fence."""
 
     topic = checkpoint.topics.get(active_topic)
     if topic is None:
         return []
 
-    note_lines: list[str] = []
+    note_lines: list[str] = [f"Topic: {active_topic}"]
+    if sibling_topics:
+        note_lines.append(f"Other active topics: {', '.join(sibling_topics[:6])}")
     seen_notes: set[str] = set()
     latest_by_key = _latest_decision_values_by_key(topic)
+    header_line_count = len(note_lines)
 
     def _assemble_with(candidate_notes: Sequence[str]) -> str:
         body = "\n".join(candidate_notes)
@@ -196,10 +212,9 @@ def _build_fenced_topic_notes(
     ) -> None:
         cleaned_items: list[str] = []
         for item in items:
-            truncated = _truncate_line(item)
+            candidate = _strip_superseded_clauses(str(item or ""), latest_by_key) if filter_superseded else str(item or "")
+            truncated = _truncate_line(candidate)
             if not truncated:
-                continue
-            if filter_superseded and _assigns_superseded_decision(truncated, latest_by_key):
                 continue
             dedup_key = truncated.lower()
             if dedup_key in seen_notes:
@@ -238,13 +253,15 @@ def _build_fenced_topic_notes(
     _append_group("Pending asks:", topic.pending_user_asks, limit=3, filter_superseded=True)
     _append_group("Open questions:", topic.open_questions, limit=3)
 
-    if not note_lines:
+    if len(note_lines) <= header_line_count:
         return []
     fenced = render_fenced_message_content(
         "\n".join(note_lines),
         label="WORKING NOTES FROM EARLIER TURNS",
         empty_placeholder="",
     )
+    if estimate_tokens_fn("\n".join([*prefix_lines, fenced])) > budget:
+        return []
     return [fenced]
 
 
@@ -260,7 +277,7 @@ def render_working_brief_markdown(
     """Render a compact, token-bounded Layer-4 working brief for ``active_topic``.
 
     Runtime-generated active context overrides appear in their own top section;
-    all conversation-derived working notes are enclosed in a content fence.
+    all conversation-derived topic names and working notes are enclosed in a content fence.
     """
 
     budget = max(80, int(max_tokens or DEFAULT_WORKING_BRIEF_MAX_TOKENS))
@@ -268,9 +285,7 @@ def render_working_brief_markdown(
         key for key in checkpoint.topics.keys() if key != active_topic and key != DEFAULT_TOPIC_KEY
     ]
 
-    lines: list[str] = [f"[Active Working Brief — Topic: {active_topic}]"]
-    if sibling_topics:
-        lines.append(f"Other active topics: {', '.join(sibling_topics[:6])}")
+    lines: list[str] = ["[Active Working Brief]"]
 
     def _try_append(candidate_lines: Sequence[str]) -> bool:
         if not candidate_lines:
@@ -295,10 +310,11 @@ def render_working_brief_markdown(
                     if not _try_append([bullet]):
                         break
 
-    # 2. Conversation-derived working notes strictly fenced as untrusted earlier-turn notes.
+    # 2. Conversation-derived topic names and working notes strictly fenced as untrusted earlier-turn notes.
     fenced_notes = _build_fenced_topic_notes(
         checkpoint=checkpoint,
         active_topic=active_topic,
+        sibling_topics=sibling_topics,
         prefix_lines=lines,
         budget=budget,
         estimate_tokens_fn=estimate_tokens_fn,

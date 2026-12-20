@@ -531,6 +531,7 @@ class DefaultContextEngine:
             self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
         elif incoming_task is not None:
             post_epoch_terminal_turns: list[dict[str, Any]] = []
+            brief_budget = DEFAULT_WORKING_BRIEF_MAX_TOKENS
             if is_top_level_conversation and conversation_id:
                 brief_budget, notice_reserve = self._post_history_reserves()
                 post_history_reserve = brief_budget + notice_reserve
@@ -609,44 +610,6 @@ class DefaultContextEngine:
                         source="NativeHistoryProjector.project",
                     )
 
-                lineage_key = str(request.execution_task_id or incoming_task.task_id or conversation_id)
-                brief_result = self.working_brief_manager.build_and_persist(
-                    store=self.conversation_store,
-                    lineage_key=lineage_key,
-                    owner_agent_id=self.agent_id,
-                    task_id=str(incoming_task.task_id or lineage_key),
-                    root_task_id=lineage_key,
-                    conversation_id=conversation_id,
-                    team_id=self.team_id,
-                    owner_canonical_user_id=verified_person,
-                    latest_epoch=effective_epoch,
-                    post_epoch_turns=post_epoch_terminal_turns,
-                    current_request_text=str(incoming_task.problem_statement or ""),
-                    reconciled_deltas=reconciled_deltas,
-                    context_epoch_id=(
-                        str(effective_epoch.get("context_epoch_id") or "") or None
-                        if isinstance(effective_epoch, Mapping)
-                        else None
-                    ),
-                    base_snapshot_sha256=layer2_snapshot_sha256,
-                    delta_rev=layer2_delta_rev,
-                    saved_outputs=getattr(getattr(self.history_projector, "config", None), "saved_outputs", None),
-                    max_tokens=brief_budget,
-                )
-                if brief_result.emitted and brief_result.markdown:
-                    # On severely constrained windows (no thread headroom left and near hard_limit),
-                    # omit non-delta working briefs so the preflight budget warning still fits.
-                    hard_cap = self._hard_limit_tokens()
-                    if (
-                        hard_cap is not None
-                        and available_thread_tokens == 0
-                        and brief_result.consolidated_delta_count == 0
-                        and hard_cap < 1000
-                    ):
-                        working_brief_text = ""
-                    else:
-                        working_brief_text = brief_result.markdown
-
             self._append_prompt_section(
                 sections,
                 dynamic_parts,
@@ -667,7 +630,7 @@ class DefaultContextEngine:
             )
             self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
 
-        # Layer 4: bounded <context_delta> overrides and compact topic-scoped Active Working Brief.
+        # Layer 4: bounded <context_delta> overrides and (inserted below within remaining headroom) Active Working Brief.
         self._append_prompt_section(
             sections,
             dynamic_parts,
@@ -677,15 +640,8 @@ class DefaultContextEngine:
             pinned=True,
             source="Layer2SnapshotManager.render_context_deltas",
         )
-        self._append_prompt_section(
-            sections,
-            dynamic_parts,
-            name="active_working_brief",
-            text=working_brief_text,
-            priority=76,
-            pinned=True,
-            source="WorkingBriefManager.build_and_persist",
-        )
+        brief_section_insert_idx = len(sections)
+        brief_dynamic_insert_idx = len(dynamic_parts)
 
         # Layer 5: trailing per-turn dynamic context, live digests, and the current request.
         for memory_section in turn_memory_sections:
@@ -820,6 +776,90 @@ class DefaultContextEngine:
             final_text=current_request_context,
             suffix_text=provider_prompt_suffix,
         )
+        max_tokens = self._window()
+        hard_limit = self._hard_limit_tokens()
+        soft_limit = int(hard_limit * self.soft_context_ratio) if hard_limit else None
+        estimated_tokens = self._estimate_layered_tokens(
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_prompt=dynamic_prompt,
+        )
+
+        # Build the optional Layer-4 Active Working Brief using only the headroom remaining below
+        # hard_limit so the brief never pushes an otherwise valid turn over the hard context limit.
+        if is_top_level_conversation and conversation_id and incoming_task is not None:
+            effective_brief_budget = brief_budget
+            if hard_limit is not None:
+                warning_headroom = (
+                    180
+                    if (
+                        soft_limit is not None
+                        and estimated_tokens >= soft_limit
+                        and estimated_tokens + 180 <= hard_limit
+                    )
+                    else 0
+                )
+                remaining_for_brief = max(0, hard_limit - estimated_tokens - warning_headroom)
+                effective_brief_budget = min(brief_budget, remaining_for_brief)
+            if hard_limit is None or effective_brief_budget >= 40:
+                lineage_key = str(request.execution_task_id or incoming_task.task_id or conversation_id)
+                brief_result = self.working_brief_manager.build_and_persist(
+                    store=self.conversation_store,
+                    lineage_key=lineage_key,
+                    owner_agent_id=self.agent_id,
+                    task_id=str(incoming_task.task_id or lineage_key),
+                    root_task_id=lineage_key,
+                    conversation_id=conversation_id,
+                    team_id=self.team_id,
+                    owner_canonical_user_id=verified_person,
+                    latest_epoch=effective_epoch,
+                    post_epoch_turns=post_epoch_terminal_turns,
+                    current_request_text=str(incoming_task.problem_statement or ""),
+                    reconciled_deltas=reconciled_deltas,
+                    context_epoch_id=(
+                        str(effective_epoch.get("context_epoch_id") or "") or None
+                        if isinstance(effective_epoch, Mapping)
+                        else None
+                    ),
+                    base_snapshot_sha256=layer2_snapshot_sha256,
+                    delta_rev=layer2_delta_rev,
+                    saved_outputs=getattr(getattr(self.history_projector, "config", None), "saved_outputs", None),
+                    max_tokens=effective_brief_budget,
+                )
+                if brief_result.emitted and brief_result.markdown:
+                    candidate_dynamic_parts = [
+                        *dynamic_parts[:brief_dynamic_insert_idx],
+                        brief_result.markdown,
+                        *dynamic_parts[brief_dynamic_insert_idx:],
+                    ]
+                    candidate_dynamic_prompt = self._build_prompt(
+                        candidate_dynamic_parts,
+                        final_text=current_request_context,
+                        suffix_text=provider_prompt_suffix,
+                    )
+                    candidate_estimated = self._estimate_layered_tokens(
+                        stable_prompt=stable_prompt,
+                        history_tokens=history_tokens,
+                        current_user_block=current_user_block,
+                        dynamic_prompt=candidate_dynamic_prompt,
+                    )
+                    if hard_limit is None or candidate_estimated <= hard_limit:
+                        dynamic_parts = candidate_dynamic_parts
+                        dynamic_prompt = candidate_dynamic_prompt
+                        estimated_tokens = candidate_estimated
+                        working_brief_text = brief_result.markdown
+                        sections.insert(
+                            brief_section_insert_idx,
+                            self._section(
+                                name="active_working_brief",
+                                text=working_brief_text,
+                                priority=76,
+                                pinned=True,
+                                source="WorkingBriefManager.build_and_persist",
+                            ),
+                        )
+
         prompt = self._join_prompt_tiers(
             stable_prompt,
             self._join_prompt_tiers(
@@ -828,15 +868,6 @@ class DefaultContextEngine:
             ),
         )
         source_lengths = self._source_lengths(sections)
-        estimated_tokens = self._estimate_layered_tokens(
-            stable_prompt=stable_prompt,
-            history_tokens=history_tokens,
-            current_user_block=current_user_block,
-            dynamic_prompt=dynamic_prompt,
-        )
-        max_tokens = self._window()
-        hard_limit = self._hard_limit_tokens()
-        soft_limit = int(hard_limit * self.soft_context_ratio) if hard_limit else None
         fill_ratio = round(estimated_tokens / hard_limit, 4) if hard_limit else None
         warnings = []
         if soft_limit is not None and estimated_tokens >= soft_limit:

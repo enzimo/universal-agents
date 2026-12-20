@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from access_control.ownership import PRIVATE_UPDATE, RESOURCE_CONVERSATION, private_access
@@ -63,7 +63,8 @@ class TopicOperations:
             self._logger.info("Deleted old stored topic replies. event=team_topic_outcomes_purged count=%s", purged)
         purge_briefs = getattr(self._conversations, "purge_terminal_or_orphaned_working_briefs", None)
         if callable(purge_briefs):
-            purged_briefs = await asyncio.to_thread(purge_briefs)
+            cutoff_iso = (self._clock() - timedelta(days=7)).isoformat()
+            purged_briefs = await asyncio.to_thread(purge_briefs, older_than_iso=cutoff_iso)
             if purged_briefs:
                 self._logger.info(
                     "Deleted orphaned or terminal task working briefs. event=team_working_briefs_purged count=%s",

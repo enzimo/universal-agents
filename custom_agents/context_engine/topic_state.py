@@ -924,16 +924,38 @@ def _strip_redundant_answer(context_summary_text: str, final_answer_text: str) -
     return summary
 
 
+def _sanitize_checkpoint_topic_keys(checkpoint: StructuredTopicCheckpoint) -> StructuredTopicCheckpoint:
+    """Normalize every topic key, title, and active_topic to the safe identifier alphabet."""
+
+    sanitized_topics: dict[str, TopicState] = {}
+    for raw_key, state in checkpoint.topics.items():
+        norm_key = normalize_topic_key(raw_key or state.topic_key)
+        clean_state = state.model_copy(
+            update={
+                "topic_key": norm_key,
+                "title": normalize_topic_key(state.title or norm_key),
+            }
+        )
+        existing = sanitized_topics.get(norm_key)
+        if existing is None or clean_state.last_turn_index >= existing.last_turn_index:
+            sanitized_topics[norm_key] = clean_state
+    norm_active = normalize_topic_key(checkpoint.active_topic)
+    if sanitized_topics and norm_active not in sanitized_topics:
+        norm_active = next(iter(sanitized_topics.keys()))
+    return checkpoint.model_copy(update={"active_topic": norm_active, "topics": sanitized_topics})
+
+
 def coerce_topic_checkpoint(raw: Mapping[str, Any] | StructuredTopicCheckpoint | None) -> StructuredTopicCheckpoint:
-    """Coerce stored topic_states_json or a model into a valid StructuredTopicCheckpoint."""
+    """Coerce stored topic_states_json or a model into a valid, key-sanitized StructuredTopicCheckpoint."""
     if isinstance(raw, StructuredTopicCheckpoint):
-        return raw.model_copy(deep=True)
+        return _sanitize_checkpoint_topic_keys(raw.model_copy(deep=True))
     if not isinstance(raw, Mapping) or not raw:
         return StructuredTopicCheckpoint()
     try:
-        return StructuredTopicCheckpoint.model_validate(dict(raw))
+        parsed = StructuredTopicCheckpoint.model_validate(dict(raw))
     except Exception:
         return StructuredTopicCheckpoint()
+    return _sanitize_checkpoint_topic_keys(parsed)
 
 
 def _upsert_topic_decision(

@@ -10,6 +10,7 @@ leaving the shared model untouched across concurrent execution lanes.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 from dataclasses import dataclass, replace
 import hashlib
@@ -98,6 +99,47 @@ _WARNED_MISSING_SCOPE_KEYS: set[str] = set()
 
 _SCOPE_KEY_CACHE_LOCK = threading.Lock()
 _SCOPE_KEY_CACHE: dict[str, Optional[bytes]] = {}
+
+_WARM_PREFIX_LOCK = threading.Lock()
+_WARM_PREFIX_BY_TASK: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_MAX_WARM_PREFIX_ENTRIES = 64
+
+
+def record_warm_compaction_prefix(
+    *,
+    task_id: str,
+    provider: str,
+    model_id: str,
+    system_prompt: Any,
+    cache_config: Optional[CacheConfig] = None,
+) -> None:
+    """Record an immutable Layer-1+2 system prefix snapshot for post-turn warm compaction."""
+
+    cleaned_task = str(task_id or "").strip()
+    if not cleaned_task or not system_prompt:
+        return
+    entry = {
+        "provider": str(provider or "").strip().lower(),
+        "model_id": str(model_id or "").strip().lower(),
+        "system_prompt": copy.deepcopy(system_prompt),
+        "cache_enabled": cache_config is not None,
+        "cache_config": copy.copy(cache_config) if cache_config is not None else None,
+    }
+    with _WARM_PREFIX_LOCK:
+        _WARM_PREFIX_BY_TASK[cleaned_task] = entry
+        _WARM_PREFIX_BY_TASK.move_to_end(cleaned_task)
+        while len(_WARM_PREFIX_BY_TASK) > _MAX_WARM_PREFIX_ENTRIES:
+            _WARM_PREFIX_BY_TASK.popitem(last=False)
+
+
+def pop_warm_compaction_prefix(task_id: Optional[str]) -> Optional[dict[str, Any]]:
+    """Pop and return the recorded warm compaction prefix snapshot for ``task_id``."""
+
+    cleaned_task = str(task_id or "").strip()
+    if not cleaned_task:
+        return None
+    with _WARM_PREFIX_LOCK:
+        return _WARM_PREFIX_BY_TASK.pop(cleaned_task, None)
 
 
 @dataclass(frozen=True)
@@ -672,9 +714,11 @@ __all__ = [
     "is_extended_ttl_rejected",
     "is_ttl_rejected",
     "is_upkeep_agent_type",
+    "pop_warm_compaction_prefix",
     "prompt_caching_policy_from_mapping",
     "record_extended_ttl_rejected",
     "record_ttl_rejected",
+    "record_warm_compaction_prefix",
     "resolve_cache_ttl",
     "resolve_upkeep_reasoning_effort",
     "stream_with_ttl_fallback",

@@ -456,28 +456,6 @@ class ConversationRepository(Protocol):
 
     def list_artifact_paths_created_before(self, cutoff: str, *, after_path: str, limit: int) -> tuple[str, ...]: ...
 
-    def create_context_epoch(
-        self,
-        *,
-        conversation_id: str,
-        trigger: str,
-        through_turn_index: int,
-        preserved_suffix_start_turn: int,
-        latest_task_id: Optional[str] = None,
-        summary_json: Optional[dict[str, Any]] = None,
-        summary_markdown: Optional[str] = None,
-        rehydration_manifest: Optional[dict[str, Any]] = None,
-        source_lengths_before: Optional[list[dict[str, Any]]] = None,
-        source_lengths_after: Optional[list[dict[str, Any]]] = None,
-        pre_compact_estimated_tokens: Optional[int] = None,
-        post_compact_estimated_tokens: Optional[int] = None,
-        compactor_type: Optional[str] = None,
-        created_by_agent_id: Optional[str] = None,
-        status: str = "active",
-        error_text: Optional[str] = None,
-        owner_canonical_user_id: Optional[str] = None,
-    ) -> dict[str, Any]: ...
-
     def commit_context_epoch(
         self,
         *,
@@ -2906,47 +2884,6 @@ class _RelationalConversationRepository:
             ).fetchall()
         return {str(row[0]): str(row[1]) for row in rows}
 
-    def create_context_epoch(
-        self,
-        *,
-        conversation_id: str,
-        trigger: str,
-        through_turn_index: int,
-        preserved_suffix_start_turn: int,
-        latest_task_id: Optional[str] = None,
-        summary_json: Optional[dict[str, Any]] = None,
-        summary_markdown: Optional[str] = None,
-        rehydration_manifest: Optional[dict[str, Any]] = None,
-        source_lengths_before: Optional[list[dict[str, Any]]] = None,
-        source_lengths_after: Optional[list[dict[str, Any]]] = None,
-        pre_compact_estimated_tokens: Optional[int] = None,
-        post_compact_estimated_tokens: Optional[int] = None,
-        compactor_type: Optional[str] = None,
-        created_by_agent_id: Optional[str] = None,
-        status: str = "active",
-        error_text: Optional[str] = None,
-        owner_canonical_user_id: Optional[str] = None,
-    ) -> dict[str, Any]:
-        return self.commit_context_epoch(
-            conversation_id=conversation_id,
-            trigger=trigger,
-            through_turn_index=int(through_turn_index),
-            preserved_suffix_start_turn=int(preserved_suffix_start_turn),
-            latest_task_id=latest_task_id,
-            summary_json=summary_json if summary_json is not None else {},
-            summary_markdown=summary_markdown if summary_markdown is not None else "",
-            rehydration_manifest=rehydration_manifest if rehydration_manifest is not None else {},
-            source_lengths_before=source_lengths_before if source_lengths_before is not None else [],
-            source_lengths_after=source_lengths_after if source_lengths_after is not None else [],
-            pre_compact_estimated_tokens=pre_compact_estimated_tokens,
-            post_compact_estimated_tokens=post_compact_estimated_tokens,
-            compactor_type=compactor_type,
-            created_by_agent_id=created_by_agent_id,
-            status=status,
-            error_text=error_text,
-            owner_canonical_user_id=owner_canonical_user_id,
-        )
-
     def _lock_conversation_thread_in_tx(self, conn: Any, conversation_id: str) -> None:
         if self._dialect == POSTGRES:
             conn.execute(
@@ -3747,14 +3684,14 @@ class _RelationalConversationRepository:
             deleted += int(getattr(cur, "rowcount", 0) or 0)
             if table_exists(conn, self._dialect, "completed_tasks"):
                 cur = conn.execute(
-                    f"""
+                    """
                     DELETE FROM task_working_briefs
-                    WHERE {unfinished_guard}
-                      AND EXISTS (
-                          SELECT 1 FROM completed_tasks c
-                          WHERE c.task_id = task_working_briefs.task_id
-                             OR c.task_id = task_working_briefs.root_task_id
-                      )
+                    WHERE EXISTS (
+                        SELECT 1 FROM completed_tasks c
+                        WHERE c.task_id = task_working_briefs.task_id
+                           OR c.task_id = task_working_briefs.root_task_id
+                           OR c.task_id = task_working_briefs.lineage_key
+                    )
                     """
                 )
                 deleted += int(getattr(cur, "rowcount", 0) or 0)
@@ -4153,17 +4090,6 @@ def clear_stored_layer2_snapshots_in_tx(
         """,
         (reason, now_ts, *params),
     )
-    if table_exists(conn, dialect, "task_working_briefs"):
-        conn.execute(
-            f"""
-            UPDATE task_working_briefs
-            SET base_snapshot_sha256 = NULL,
-                delta_rev = 0,
-                updated_at = {bind}
-            WHERE {where_sql}
-            """,
-            (now_ts, *params),
-        )
     return int(getattr(cur, "rowcount", 0) or 0)
 
 

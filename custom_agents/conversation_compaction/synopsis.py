@@ -7,8 +7,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
-# Maximum entries kept per synopsis list field (newest entries retained).
-MAX_SYNOPSIS_LIST_ENTRIES = 40
+from ua_kernel.ports.conversation import MAX_SYNOPSIS_LIST_ENTRIES
 
 # Ordered (markdown heading, synopsis_json key, prompt render limit) for every list field.
 # Rendered sections slice items[-limit:] in chronological order (oldest-of-the-newest to newest)

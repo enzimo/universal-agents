@@ -39,6 +39,8 @@ when admission dropped any. Later turns of the conversation find them by id.
 
 from __future__ import annotations
 
+import asyncio
+from copy import deepcopy
 import hashlib
 import logging
 from datetime import datetime, timezone
@@ -47,12 +49,13 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from access_control.ownership import conversation_continuation
 from custom_agents.conversation_attachments import AdmittedRequestFiles
-from custom_agents.conversation_compaction.synopsis import MAX_SYNOPSIS_LIST_ENTRIES
+from custom_agents.prompt_caching import pop_warm_compaction_prefix
 from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOT_APPLICABLE,
     DELIVERY_STATE_PENDING_GATEWAY,
 )
 from ua_kernel.ports.agent_state import ConversationSummaryGeneratorHandle
+from ua_kernel.ports.conversation import MAX_SYNOPSIS_LIST_ENTRIES
 from custom_agents.conversation_summary import (
     TurnSummaryRequest,
     build_turn_summary as build_turn_summary,
@@ -628,11 +631,13 @@ async def finalize_conversation_turn(
     publish: Optional[Callable[..., Awaitable[Any]]] = None,
     agent_name: Optional[str] = None,
 ) -> None:
-    """Persist detached turn data without transferring service or SDK ownership."""
+    """Persist detached turn data in Stage 1, then run compaction off-lane in Stage 2."""
+    task_id = getattr(getattr(task_info, "task", None), "task_id", None)
+    warm_prefix = pop_warm_compaction_prefix(task_id)
+
     operation = partial(
-        _finalize_conversation_turn,
+        _finalize_conversation_turn_storage,
         conversation_store=conversation_store,
-        conversation_compactor=conversation_compactor,
         conversation_artifact_offloader=conversation_artifact_offloader,
         task_manager=task_manager,
         logger=logger,
@@ -641,18 +646,73 @@ async def finalize_conversation_turn(
         named_agent_type=named_agent_type,
         summary_generator=summary_generator,
     )
-    compaction_result = await task_manager.operations_runtime.run(
+    stage1_meta = await task_manager.operations_runtime.run(
         operation,
         strands_messages=strands_messages,
         task_info=task_info,
         task_status=task_status,
     )
+    if not stage1_meta or not stage1_meta.get("should_compact") or conversation_compactor is None:
+        return
+
+    conversation_id = stage1_meta["conversation_id"]
+    meta_snapshot = deepcopy(getattr(task_info, "meta", None))
+    raw_timeout = getattr(
+        getattr(conversation_compactor, "config", None),
+        "compaction_timeout_seconds",
+        45.0,
+    )
+    timeout_seconds = max(0.05, float(raw_timeout or 45.0))
+
+    def _run_off_lane_compaction() -> Any:
+        from custom_agents.person_model_runtime import summaries_with_person_model
+
+        with summaries_with_person_model(meta_snapshot):
+            kwargs: Dict[str, Any] = {
+                "store": conversation_store,
+                "conversation_id": conversation_id,
+                "latest_request_text": "",
+            }
+            if warm_prefix is not None:
+                kwargs["warm_prefix"] = warm_prefix
+            return conversation_compactor.compact_if_needed(**kwargs)
+
+    compaction_result = None
+    try:
+        compaction_result = await asyncio.wait_for(
+            asyncio.to_thread(_run_off_lane_compaction),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[%s] Post-turn conversation compaction timed out after %.2fs; "
+            "turn completion is already persisted. "
+            "event=conversation_compaction_timeout conversation_id=%s task_id=%s timeout_seconds=%.2f",
+            agent_id,
+            timeout_seconds,
+            conversation_id,
+            task_id or "unknown",
+            timeout_seconds,
+        )
+        return
+    except Exception as exc:
+        logger.warning(
+            "[%s] Post-turn conversation compaction failed; turn completion is already persisted. "
+            "event=conversation_compaction_failed conversation_id=%s task_id=%s error_type=%s error=%s",
+            agent_id,
+            conversation_id,
+            task_id or "unknown",
+            type(exc).__name__,
+            exc,
+        )
+        return
+
     if compaction_result is not None and getattr(compaction_result, "summary_trimmed", False):
         await maybe_notify_conversation_summary_trimmed(
             conversation_store=conversation_store,
-            conversation_id=getattr(getattr(task_info, "meta", None), "conversation_id", None),
+            conversation_id=conversation_id,
             compaction_result=compaction_result,
-            task_id=getattr(getattr(task_info, "task", None), "task_id", None),
+            task_id=task_id,
             parent_task_id=getattr(getattr(task_info, "task", None), "parent_task_id", None),
             msg_meta=getattr(task_info, "meta", None),
             msg_header=getattr(task_info, "header", None),
@@ -664,10 +724,9 @@ async def finalize_conversation_turn(
         )
 
 
-def _finalize_conversation_turn(
+def _finalize_conversation_turn_storage(
     *,
     conversation_store: Any,
-    conversation_compactor: Any,
     conversation_artifact_offloader: Any,
     strands_messages: List[Dict[str, Any]],
     task_manager: Any,
@@ -678,7 +737,8 @@ def _finalize_conversation_turn(
     team_id: Optional[str],
     named_agent_type: Optional[str],
     summary_generator: Optional[ConversationSummaryGeneratorHandle] = None,
-) -> Any:
+) -> Optional[Dict[str, Any]]:
+    del team_id
     if (
         conversation_store is None
         or not task_info.meta
@@ -692,6 +752,7 @@ def _finalize_conversation_turn(
         ProgressState.FAILED.value,
         ProgressState.CANCELLED.value,
     }
+    interrupted = task_status in {ProgressState.FAILED.value, ProgressState.CANCELLED.value}
     try:
         final_answer_text = stringify_task_answer(task_info.task.answer)
         if task_info.task.errors:
@@ -712,7 +773,6 @@ def _finalize_conversation_turn(
         )
         # Stop and failure cleanup must finish even when the model service is down.
         # Use deterministic summaries here and defer optional compaction to a normal turn.
-        interrupted = task_status in {ProgressState.FAILED.value, ProgressState.CANCELLED.value}
         generator = None if interrupted else summary_generator
         if generator is None:
             from custom_agents.conversation_summary import (
@@ -769,11 +829,48 @@ def _finalize_conversation_turn(
         owner_named_agent_type=named_agent_type,
         delivery_mode=getattr(getattr(task_info.meta, "gateway_context", None), "delivery_mode", None),
     )
-    if conversation_compactor is not None and not interrupted and not review_turn:
-        with summaries_with_person_model(task_info.meta):
-            return conversation_compactor.compact_if_needed(
-                store=conversation_store,
-                conversation_id=task_info.meta.conversation_id,
-                latest_request_text="",
-            )
-    return None
+    return {
+        "should_compact": bool(not interrupted and not review_turn),
+        "conversation_id": task_info.meta.conversation_id,
+    }
+
+
+def _finalize_conversation_turn(
+    *,
+    conversation_store: Any,
+    conversation_compactor: Any,
+    conversation_artifact_offloader: Any,
+    strands_messages: List[Dict[str, Any]],
+    task_manager: Any,
+    task_info: Any,
+    task_status: str,
+    logger: logging.Logger,
+    agent_id: str,
+    team_id: Optional[str],
+    named_agent_type: Optional[str],
+    summary_generator: Optional[ConversationSummaryGeneratorHandle] = None,
+) -> Any:
+    """Synchronous two-stage turn finalization helper used in unit tests."""
+    stage1 = _finalize_conversation_turn_storage(
+        conversation_store=conversation_store,
+        conversation_artifact_offloader=conversation_artifact_offloader,
+        strands_messages=strands_messages,
+        task_manager=task_manager,
+        task_info=task_info,
+        task_status=task_status,
+        logger=logger,
+        agent_id=agent_id,
+        team_id=team_id,
+        named_agent_type=named_agent_type,
+        summary_generator=summary_generator,
+    )
+    if not stage1 or not stage1.get("should_compact") or conversation_compactor is None:
+        return None
+    from custom_agents.person_model_runtime import summaries_with_person_model
+
+    with summaries_with_person_model(task_info.meta):
+        return conversation_compactor.compact_if_needed(
+            store=conversation_store,
+            conversation_id=stage1["conversation_id"],
+            latest_request_text="",
+        )

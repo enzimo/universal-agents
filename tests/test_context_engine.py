@@ -1970,8 +1970,12 @@ def test_active_working_brief_gating_consolidation_survival_cleanup_and_owner_is
     )
     assert a3.layer2_delta_rev == 2
     assert a3.working_brief_text
-    assert "[Active Working Brief — Topic: billing-worker]" in a3.working_brief_text
-    assert "Other active topics: payments-reconciler" in a3.working_brief_text
+    assert a3.working_brief_text.splitlines()[0] == "[Active Working Brief]"
+    fenced_body = a3.working_brief_text.split("<<<BEGIN WORKING NOTES FROM EARLIER TURNS>>>", 1)[1].split(
+        "<<<END WORKING NOTES FROM EARLIER TURNS>>>", 1
+    )[0]
+    assert "Topic: billing-worker" in fenced_body
+    assert "Other active topics: payments-reconciler" in fenced_body
     # Consolidated LWW override keeps the winning rev-2 value and drops the superseded rev-1 value.
     assert "Deploy window is 04:00 UTC." in a3.working_brief_text
     assert "Deploy window is 02:00 UTC." not in a3.working_brief_text
@@ -1997,7 +2001,7 @@ def test_active_working_brief_gating_consolidation_survival_cleanup_and_owner_is
             incoming_message_json="{}",
         )
     )
-    assert "[Active Working Brief — Topic: billing-worker]" in a_restarted.working_brief_text
+    assert "Topic: billing-worker" in a_restarted.working_brief_text
 
     # 4. Owner isolation: another person never reuses usr_1's persisted brief.
     other_brief = restarted_engine.working_brief_manager._load_owned_persisted_brief(
@@ -2164,7 +2168,8 @@ def test_deleted_coremem_and_usermem_never_persist_in_working_brief_or_reappear_
     if stored_before_delete is not None:
         assert secret not in json.dumps(stored_before_delete)
 
-    # 3. Delete the fact: stored brief row immediately has no secret and delta_rev=0.
+    # 3. Delete the fact: stored brief row has no secret (never persisted memory text),
+    # and clear_stored_layer2_snapshots does not need to write to task_working_briefs.
     if bank == "coremem":
         mem_repo.delete_coremem(team_id="team_1", memory_id=created.fact.memory_id, writer=writer)
     else:
@@ -2172,7 +2177,6 @@ def test_deleted_coremem_and_usermem_never_persist_in_working_brief_or_reappear_
     stored_after_delete = store.get_working_brief(lineage_key="task_context_1", owner_agent_id="lead_1")
     if stored_after_delete is not None:
         assert secret not in json.dumps(stored_after_delete)
-        assert stored_after_delete["delta_rev"] == 0
 
     # 4. Next two prompts must NEVER contain the deleted secret or stale override summary.
     for turn_num in (3, 4):
@@ -2259,7 +2263,12 @@ def test_assembly_near_context_limit_with_large_digests_unfinished_turns_and_ful
                 verified_person_of=lambda _m: None,
             ),
         )
-        for digest_chars in (9_000, 10_500, 12_000, 14_000, 16_000):
+        digest_sizes = (
+            (9_000, 10_500, 12_000, 14_000, 16_000, 26_000, 29_500)
+            if unfinished_count == 0
+            else (9_000, 10_500, 12_000, 14_000, 16_000, 26_000, 28_000)
+        )
+        for digest_chars in digest_sizes:
             team_view_box["text"] = "Team View:\n" + ("w" * digest_chars)
             assembly = engine.assemble(
                 _request(
@@ -2276,7 +2285,74 @@ def test_assembly_near_context_limit_with_large_digests_unfinished_turns_and_ful
             assert assembly.estimated_tokens <= 8_000, (
                 f"Exceeded hard limit for unfinished={unfinished_count}, digest={digest_chars}: {assembly.estimated_tokens}"
             )
-            assert assembly.working_brief_text
+            if digest_chars <= 16_000:
+                assert assembly.working_brief_text
+
+    # Tighter 2,000-token window with a 6,000-char digest also trims/omits the optional brief instead of failing.
+    tight_store = ConversationStore(
+        db_path=str(tmp_path / "near_limit_2000.db"),
+        artifacts_dir=tmp_path / "artifacts_2000",
+    )
+    tight_store.ensure_thread(
+        conversation_id="conv_tight_2000",
+        team_id="team_1",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="t1",
+    )
+    tight_store.append_turn(
+        conversation_id="conv_tight_2000",
+        task_id="t1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="User",
+        requester_id="user_1",
+        correlation_id="c1",
+        problem_text="Topic: tight-svc\nSet retry_limit = 3.",
+        task_status="completed",
+    )
+    tight_store.update_turn_completion(
+        task_id="t1",
+        task_status="completed",
+        final_answer_text="Applied retry_limit = 3.",
+        turn_summary_text="Applied retry_limit = 3.",
+    )
+    tight_engine = DefaultContextEngine(
+        agent_id="lead_1",
+        named_agent_type="TeamArchitect",
+        team_id="team_1",
+        logger=logging.getLogger("test.near_limit_2000"),
+        task_manager=_TaskManager(),
+        conversation_store=tight_store,
+        conversation_compactor=_ConversationCompactor(),
+        system_prompt="System prompt text",
+        context_window_tokens=2_000,
+        reserved_output_tokens=0,
+        model=_CountingModel(),
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "Request Time Context:\n- 2026-12-19T10:00:00Z",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "Team Routing Context:\n- engineer",
+            build_team_view_context=lambda _m: "Team View:\n" + ("w" * 6_000),
+            verified_person_of=lambda _m: None,
+        ),
+    )
+    tight_assembly = tight_engine.assemble(
+        _request(
+            incoming_content=Task(
+                task_id="task_context_1",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Continue tight check.",
+            ),
+            incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+            incoming_meta=MessageMeta(conversation_id="conv_tight_2000", msg_correlation_id="c2"),
+            incoming_message_json="{}",
+        )
+    )
+    assert tight_assembly.estimated_tokens <= 2_000
 
 
 def test_working_brief_drops_replaced_values_and_never_repeats_same_sentence_under_two_headings() -> None:
@@ -2288,7 +2364,7 @@ def test_working_brief_drops_replaced_values_and_never_repeats_same_sentence_und
         {
             "turn_index": 1,
             "task_id": "t1",
-            "problem_text": "Topic: billing\nSet retry_limit = 5.",
+            "problem_text": "Topic: billing\nYou must never deploy on Fridays. Set retry_limit = 5.",
             "final_answer_text": "Done.",
             "context_summary_text": "",
             "tool_artifact_manifest": [],
@@ -2303,11 +2379,11 @@ def test_working_brief_drops_replaced_values_and_never_repeats_same_sentence_und
         },
     ]
     cp, _ = merge_topic_states_heuristic(None, turns)
-    # 'retry_limit' must not trigger the 'limit' constraint marker.
-    assert not any("retry_limit = 5" in c for c in cp.topics["billing"].constraints)
     brief_md, _ = render_working_brief_markdown(checkpoint=cp, active_topic="billing")
     assert "retry_limit = 5" not in brief_md
     assert "retry_limit = 7" in brief_md
+    # Standing constraint in the same multi-sentence turn survives when only the parameter clause is replaced.
+    assert "You must never deploy on Fridays." in brief_md
     # The sentence with 'must keep latency below 200ms' appears at most once (never under both Constraints and Goals).
     assert brief_md.count("must keep latency below 200ms") == 1
 
@@ -2413,7 +2489,10 @@ async def test_working_brief_cleanup_on_failed_finalization_task_archive_and_sta
     run_task_archive_callbacks(tm, "t_arch", "completed")
     assert store.get_working_brief(lineage_key="t_arch", owner_agent_id="lead_1") is None
 
-    # 3. Periodic TopicOperations.purge_outcomes sweep removes orphaned briefs as well.
+    # 3. Periodic TopicOperations.purge_outcomes sweep removes:
+    # (a) orphaned finished-turn briefs,
+    # (b) briefs archived in completed_tasks even if a crash left conversation_task_links in_progress, and
+    # (c) aged orphan briefs with no matching turn row (older than 7 days).
     _seed_brief("t_periodic_orphan", "conv_cf4")
     store.append_turn(
         conversation_id="conv_cf4",
@@ -2426,6 +2505,36 @@ async def test_working_brief_cleanup_on_failed_finalization_task_archive_and_sta
         problem_text="Finished earlier.",
         task_status="completed",
     )
+    _seed_brief("t_archived_crash", "conv_cf5")
+    store.append_turn(
+        conversation_id="conv_cf5",
+        task_id="t_archived_crash",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="Alice",
+        requester_id="usr_1",
+        correlation_id="c_arch_crash",
+        problem_text="Archived before turn row updated.",
+        task_status="in_progress",
+    )
+    tm.task_archive_repository.save_completed_task(
+        archive_id="arch_t_archived_crash",
+        task_id="t_archived_crash",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        team_id="team_1",
+        task_json=json.dumps({"task_id": "t_archived_crash"}),
+        status="completed",
+        owner_canonical_user_id="usr_1",
+    )
+    _seed_brief("t_aged_noturn", "conv_cf6")
+    import sqlite3 as _sqlite3
+    with _sqlite3.connect(db_path) as _conn:
+        _conn.execute(
+            "UPDATE task_working_briefs SET updated_at = ? WHERE task_id = ?",
+            ("2020-01-01T00:00:00+00:00", "t_aged_noturn"),
+        )
+        _conn.commit()
     ops = TopicOperations(
         conversations=store._repository,
         people=SimpleNamespace(team_id="team_1"),
@@ -2434,3 +2543,5 @@ async def test_working_brief_cleanup_on_failed_finalization_task_archive_and_sta
     )
     await ops.purge_outcomes()
     assert store.get_working_brief(lineage_key="t_periodic_orphan", owner_agent_id="lead_1") is None
+    assert store.get_working_brief(lineage_key="t_archived_crash", owner_agent_id="lead_1") is None
+    assert store.get_working_brief(lineage_key="t_aged_noturn", owner_agent_id="lead_1") is None

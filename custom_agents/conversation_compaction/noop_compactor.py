@@ -1,5 +1,6 @@
 import math
-from typing import Dict, List, Optional
+from collections.abc import Collection, Mapping
+from typing import Any, Dict, List, Optional
 
 from custom_agents.conversation_compaction.base import (
     ConversationCompactionConfig,
@@ -76,7 +77,12 @@ class NoOpConversationCompactor(ConversationCompactor):
         conversation_id: str,
         latest_request_text: str = "",
         exclude_task_id: Optional[str] = None,
+        force: bool = False,
+        trigger: str = "post_turn",
+        warm_prefix: Optional[Mapping[str, Any]] = None,
+        valid_memory_ids: Optional[Collection[str]] = None,
     ) -> CompactionResult:
+        del force, trigger, warm_prefix, valid_memory_ids
         turns = store.get_recent_turns(conversation_id, include_pending_delivery=False)
         turns = [turn for turn in turns if not is_memory_review_turn(turn)]
         if exclude_task_id:

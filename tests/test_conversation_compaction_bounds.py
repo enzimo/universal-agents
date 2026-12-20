@@ -220,8 +220,8 @@ def test_300_turn_compaction_keeps_bounded_current_synopsis_and_20_delta_epochs(
     assert "summary_markdown" not in latest_epoch["summary_json"]
     assert "goals" not in latest_epoch["summary_json"]
     added = latest_epoch["summary_json"]["added"]
-    assert len(added.get("goals", [])) == 1
-    assert "Goal turn 292" in added["goals"][0]
+    assert len(added.get("goals", [])) >= 2
+    assert any("Goal turn 292" in item for item in added["goals"])
     assert "Goal turn 292" in latest_epoch["summary_markdown"]
 
     # NativeHistoryProjector still projects the latest epoch cleanly.
@@ -658,7 +658,8 @@ def test_manual_compact_conversation_context_uses_after_turn_index_and_compact_m
     assert "manual_epoch" in payload
     manual_epoch = payload["manual_epoch"]
     assert manual_epoch["summary_json"]["mode"] == "manual"
-    assert manual_epoch["summary_json"]["summary_list_counts"]["goals"] == 34
+    # Manual compaction rolls up the 2 uncompacted turns (11..12) on top of the 34 prior goals -> 36.
+    assert manual_epoch["summary_json"]["summary_list_counts"]["goals"] == 36
     assert "goals" not in manual_epoch["summary_json"]
     assert after_args and all(arg == 10 for arg in after_args)
 

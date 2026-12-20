@@ -1,25 +1,59 @@
 import logging
 import math
 import re
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from custom_agents.context_engine.topic_state import (
+    StructuredTopicCheckpoint,
+    coerce_topic_checkpoint,
+    merge_topic_states_heuristic,
+    render_topic_checkpoint_markdown,
+)
 from custom_agents.conversation_compaction.base import (
     ConversationCompactionConfig,
     ConversationCompactor,
 )
-from ua_kernel.ports.conversation import CompactionResult
+from custom_agents.conversation_compaction.gate1_verifier import (
+    Gate1VerificationResult,
+    verify_checkpoint_gate1,
+)
 from custom_agents.conversation_compaction.synopsis import (
     MAX_SYNOPSIS_LIST_ENTRIES,
     build_context_epoch_delta,
+    build_manual_epoch_summary_json,
     cap_synopsis_list,
     dedupe_newest_wins,
     render_synopsis_markdown,
 )
+from custom_agents.conversation_compaction.watermark_policy import (
+    BatchCompactionPlan,
+    resolve_watermark_thresholds,
+    select_compaction_batch,
+)
 from custom_agents.conversation_store import ConversationStore
-from custom_agents.saved_output_retention import with_deleted_outputs_marked
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
-from storage.conversation_repository import is_memory_review_turn
+from custom_agents.saved_output_retention import with_deleted_outputs_marked
+from storage.conversation_repository import (
+    ContextEpochConflictError,
+    is_memory_review_turn,
+)
+from ua_kernel.ports.conversation import CompactionResult
+
+
+@dataclass(frozen=True)
+class BatchCompactionOutcome:
+    """Structured result from compacting one contiguous batch of completed turns."""
+
+    merged_synopsis: Dict[str, Any]
+    trimmed_fields: set[str]
+    gate1: Gate1VerificationResult
+    warm_compaction_attempted: bool = False
+    warm_compaction_used: bool = False
+    warm_compaction_cache_read_tokens: int = 0
+    extra_diagnostics: Dict[str, Any] = field(default_factory=dict)
 
 
 def _utc_now() -> str:
@@ -259,35 +293,84 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             sections.append("## Current Request\n" + latest_request_text.strip())
         return "\n\n".join([section for section in sections if section]).strip()
 
-    def _create_context_epoch(
+    def _compact_batch(
         self,
         *,
-        store: ConversationStore,
+        previous_synopsis: Dict[str, Any],
+        prior_checkpoint: StructuredTopicCheckpoint,
+        turns: List[Dict[str, Any]],
+        warm_prefix: Optional[Mapping[str, Any]] = None,
+        valid_memory_ids: Optional[Collection[str]] = None,
+    ) -> BatchCompactionOutcome:
+        del warm_prefix
+        merged_synopsis, trimmed_fields = HeuristicSlidingWindowCompactor._merge_synopsis_with_stats(
+            self,
+            previous_synopsis,
+            turns,
+        )
+        raw_checkpoint, _topic_trimmed = merge_topic_states_heuristic(
+            prior_checkpoint,
+            turns,
+            saved_outputs=self.config.saved_outputs,
+        )
+        summary_md = (
+            str(merged_synopsis.get("summary_markdown") or "").strip()
+            or render_topic_checkpoint_markdown(raw_checkpoint)
+        )
+        raw_checkpoint = raw_checkpoint.model_copy(update={"summary_markdown": summary_md})
+        gate1 = verify_checkpoint_gate1(
+            raw_checkpoint,
+            turns=turns,
+            prior_checkpoint=prior_checkpoint,
+            valid_memory_ids=valid_memory_ids,
+            from_llm=False,
+            logger=self.logger,
+        )
+        if gate1.checkpoint.summary_markdown:
+            merged_synopsis["summary_markdown"] = gate1.checkpoint.summary_markdown
+        return BatchCompactionOutcome(
+            merged_synopsis=merged_synopsis,
+            trimmed_fields=trimmed_fields,
+            gate1=gate1,
+        )
+
+    def _build_epoch_commit_payload(
+        self,
+        *,
         conversation_id: str,
         thread: Dict[str, Any],
+        latest_epoch: Optional[Dict[str, Any]],
         raw_turns_before: List[Dict[str, Any]],
-        compacted_turns: List[Dict[str, Any]],
-        merged_synopsis: Dict[str, Any],
-        new_summarized_through: int,
+        plan: BatchCompactionPlan,
+        outcome: BatchCompactionOutcome,
+        previous_synopsis: Dict[str, Any],
         pre_compact_estimated_tokens: int,
-        post_compact_estimated_tokens: Optional[int] = None,
-        trigger: str = "post_turn",
-        previous_synopsis: Optional[Dict[str, Any]] = None,
-        trimmed_fields: Optional[set[str]] = None,
-    ) -> Optional[Dict[str, Any]]:
-        creator = getattr(store, "create_context_epoch", None)
-        if not callable(creator):
-            return None
-        source_turn_ids = [str(turn.get("task_id") or "") for turn in compacted_turns if turn.get("task_id")]
-        all_turn_indexes = [int(turn.get("turn_index") or 0) for turn in raw_turns_before if turn.get("turn_index")]
+        post_compact_estimated_tokens: int,
+        remaining_raw_turns: List[Dict[str, Any]],
+        trigger: str,
+        force: bool,
+    ) -> Dict[str, Any]:
+        compacted_turns = list(plan.turns_to_compact)
+        new_summarized_through = int(compacted_turns[-1]["turn_index"])
+        all_turn_indexes = [
+            int(turn.get("turn_index") or 0)
+            for turn in raw_turns_before
+            if turn.get("turn_index")
+        ]
         latest_turn_index = max(all_turn_indexes or [new_summarized_through])
-        preserved_suffix_start = min(latest_turn_index + 1, int(new_summarized_through) + 1)
-        source_epoch = None
-        latest_epoch_getter = getattr(store, "get_latest_context_epoch", None)
-        if callable(latest_epoch_getter):
-            source_epoch = latest_epoch_getter(conversation_id)
+        preserved_suffix_start = min(latest_turn_index + 1, new_summarized_through + 1)
+        source_turn_ids = [
+            str(turn.get("task_id") or "")
+            for turn in compacted_turns
+            if turn.get("task_id")
+        ]
+        source_epoch_ids = (
+            [latest_epoch.get("context_epoch_id")]
+            if isinstance(latest_epoch, dict) and latest_epoch.get("context_epoch_id")
+            else []
+        )
         rehydration_manifest = {
-            "source_turn_range": [1, int(new_summarized_through)],
+            "source_turn_range": [1, new_summarized_through],
             "source_turn_ids": source_turn_ids,
             "source_summary_fields": [
                 "user_request_summary",
@@ -296,56 +379,103 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 "artifact_summary_json",
                 "tool_artifact_manifest_json",
             ],
-            "source_epoch_ids": (
-                [source_epoch.get("context_epoch_id")]
-                if isinstance(source_epoch, dict) and source_epoch.get("context_epoch_id")
-                else []
-            ),
+            "source_epoch_ids": source_epoch_ids,
             "artifact_refs": self._artifact_refs(compacted_turns),
             "preserved_suffix_start_turn": preserved_suffix_start,
             "summary_layering": "epoch_rollup; lower-level turn summaries and prior epochs are not overwritten",
+            "compaction_reason": plan.reason,
+            "batch_turn_count": len(compacted_turns),
         }
         epoch_summary_json = build_context_epoch_delta(
             previous_synopsis or {},
-            merged_synopsis,
+            outcome.merged_synopsis,
             compacted_turns=compacted_turns,
-            trimmed_fields=trimmed_fields or (),
+            trimmed_fields=outcome.trimmed_fields,
         )
-        try:
-            return creator(
-                conversation_id=conversation_id,
-                trigger=trigger,
-                through_turn_index=int(new_summarized_through),
-                preserved_suffix_start_turn=preserved_suffix_start,
-                latest_task_id=thread.get("latest_task_id"),
-                summary_json=epoch_summary_json,
-                summary_markdown=merged_synopsis.get("summary_markdown", ""),
-                rehydration_manifest=rehydration_manifest,
-                source_lengths_before=[
-                    {
-                        "name": "conversation_compaction_candidate",
-                        "estimated_tokens": pre_compact_estimated_tokens,
-                        "raw_turn_count": len(raw_turns_before),
-                    }
-                ],
-                source_lengths_after=(
-                    [
-                        {
-                            "name": "conversation_compaction_candidate",
-                            "estimated_tokens": post_compact_estimated_tokens,
-                            "raw_turn_count": max(0, len(raw_turns_before) - len(compacted_turns)),
-                        }
-                    ]
-                    if post_compact_estimated_tokens is not None
-                    else []
-                ),
-                pre_compact_estimated_tokens=pre_compact_estimated_tokens,
-                post_compact_estimated_tokens=post_compact_estimated_tokens,
-                compactor_type=self.compactor_type,
+        if trigger == "manual":
+            manual_meta = build_manual_epoch_summary_json(
+                outcome.merged_synopsis,
+                through_turn_index=new_summarized_through,
             )
-        except Exception as exc:
-            self.logger.warning("Failed to create context epoch for conversation %s: %s", conversation_id, exc)
-            return None
+            epoch_summary_json["mode"] = manual_meta["mode"]
+            epoch_summary_json["summary_list_counts"] = manual_meta["summary_list_counts"]
+        now_ts = _utc_now()
+        thread_compaction_update = {
+            "synopsis_json": outcome.merged_synopsis,
+            "synopsis_markdown": outcome.merged_synopsis.get("summary_markdown", ""),
+            "summarized_through_turn_index": new_summarized_through,
+            "last_token_estimate": post_compact_estimated_tokens,
+            "last_compacted_at": now_ts,
+            "compaction_version": int(thread.get("compaction_version", 1) or 1) + 1,
+            "compactor_type": self.compactor_type,
+            "compaction_state": {
+                "raw_turn_count": len(remaining_raw_turns),
+                "last_mode": "compacted",
+                "last_reason": plan.reason,
+                "last_batch_size": len(compacted_turns),
+                "quality_degraded": outcome.gate1.quality_degraded,
+                "warm_compaction_attempted": outcome.warm_compaction_attempted,
+                "warm_compaction_used": outcome.warm_compaction_used,
+                "warm_compaction_cache_read_tokens": outcome.warm_compaction_cache_read_tokens,
+                "blocked_by_unfinished_turn_index": plan.blocked_by_unfinished_turn_index,
+            },
+        }
+        verification_report = {
+            **outcome.gate1.diagnostics,
+            "warm_compaction_attempted": outcome.warm_compaction_attempted,
+            "warm_compaction_used": outcome.warm_compaction_used,
+            "warm_compaction_cache_read_tokens": outcome.warm_compaction_cache_read_tokens,
+            **outcome.extra_diagnostics,
+        }
+        payload: Dict[str, Any] = {
+            "conversation_id": conversation_id,
+            "trigger": trigger,
+            "expected_epoch_id": (
+                latest_epoch.get("context_epoch_id")
+                if isinstance(latest_epoch, dict)
+                else None
+            ),
+            "through_turn_index": new_summarized_through,
+            "preserved_suffix_start_turn": preserved_suffix_start,
+            "latest_task_id": thread.get("latest_task_id"),
+            "summary_json": epoch_summary_json,
+            "summary_markdown": outcome.merged_synopsis.get("summary_markdown", ""),
+            "rehydration_manifest": rehydration_manifest,
+            "source_lengths_before": [
+                {
+                    "name": "conversation_compaction_candidate",
+                    "estimated_tokens": pre_compact_estimated_tokens,
+                    "raw_turn_count": len(raw_turns_before),
+                }
+            ],
+            "source_lengths_after": [
+                {
+                    "name": "conversation_compaction_candidate",
+                    "estimated_tokens": post_compact_estimated_tokens,
+                    "raw_turn_count": len(remaining_raw_turns),
+                }
+            ],
+            "pre_compact_estimated_tokens": pre_compact_estimated_tokens,
+            "post_compact_estimated_tokens": post_compact_estimated_tokens,
+            "compactor_type": self.compactor_type,
+            "owner_canonical_user_id": thread.get("owner_canonical_user_id"),
+            # Clear frozen Layer-2 snapshot atomically so the next turn rebakes cleanly against the new epoch.
+            "base_snapshot_sha256": None,
+            "base_snapshot_json": None,
+            "delta_rev": 0,
+            "deltas": [],
+            "topic_states": outcome.gate1.checkpoint.model_dump(mode="json"),
+            "quality_degraded": outcome.gate1.quality_degraded,
+            "verification_report": verification_report,
+            "rebake_required": True,
+            "rebake_reason": "manual_compaction" if force else "batch_compaction",
+            "thread_compaction_update": thread_compaction_update,
+        }
+        if isinstance(latest_epoch, dict) and latest_epoch.get("context_epoch_id"):
+            payload["expected_snapshot_revision"] = int(
+                latest_epoch.get("snapshot_revision") or 0
+            )
+        return payload
 
     def _artifact_refs(self, turns: List[Dict[str, Any]]) -> List[str]:
         refs: List[str] = []
@@ -365,164 +495,174 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
         conversation_id: str,
         latest_request_text: str = "",
         exclude_task_id: Optional[str] = None,
+        force: bool = False,
+        trigger: str = "post_turn",
+        warm_prefix: Optional[Mapping[str, Any]] = None,
+        valid_memory_ids: Optional[Collection[str]] = None,
     ) -> CompactionResult:
         thread = store.get_thread(conversation_id)
         if not thread:
             return CompactionResult(compacted=False, token_estimate=0, prompt_context="")
 
-        compacted = False
-        any_trimmed = False
-        last_epoch: Optional[Dict[str, Any]] = None
-        last_through_turn_index: Optional[int] = None
-        while True:
-            summarized_through = int(thread.get("summarized_through_turn_index", 0) or 0)
-            turns = store.get_recent_turns(
+        latest_epoch_getter = getattr(store, "get_latest_context_epoch", None)
+        latest_epoch = (
+            latest_epoch_getter(conversation_id)
+            if callable(latest_epoch_getter)
+            else None
+        )
+        effective_through = max(
+            int(thread.get("summarized_through_turn_index", 0) or 0),
+            int((latest_epoch or {}).get("through_turn_index", 0) or 0),
+        )
+        turns = store.get_recent_turns(
+            conversation_id,
+            include_pending_delivery=False,
+            after_turn_index=effective_through,
+        )
+        turns = [turn for turn in turns if not is_memory_review_turn(turn)]
+        if exclude_task_id:
+            turns = [turn for turn in turns if turn["task_id"] != exclude_task_id]
+        raw_turns = [
+            turn for turn in turns if int(turn.get("turn_index") or 0) > effective_through
+        ]
+        candidate = self._candidate_prompt_context(
+            thread=thread,
+            turns=raw_turns,
+            latest_request_text=latest_request_text,
+        )
+        token_estimate = self.estimate_prompt_tokens(candidate)
+        synopsis_section = self._render_synopsis_section(thread)
+        base_tokens = self.estimate_prompt_tokens(synopsis_section) if synopsis_section else 0
+
+        thresholds = resolve_watermark_thresholds(
+            context_window_tokens=self.config.context_window_tokens,
+            workload_profile=self.config.workload_profile,
+            trigger_ratio=self.config.trigger_ratio,
+            target_ratio=self.config.target_ratio,
+            min_recent_turns=self.config.min_recent_turns,
+            max_recent_turns=self.config.max_recent_turns,
+            trigger_turn_count=self.config.trigger_turn_count,
+            target_recent_turns=self.config.target_recent_turns,
+            max_active_history_tokens=self.config.max_active_history_tokens,
+            target_active_history_tokens=self.config.target_active_history_tokens,
+            min_batch_turns=self.config.min_batch_turns,
+        )
+        plan = select_compaction_batch(
+            turns=raw_turns,
+            thresholds=thresholds,
+            estimate_turn_tokens=lambda turn: self.estimate_prompt_tokens(self._render_raw_turn(dict(turn))),
+            base_tokens=base_tokens,
+            force=force,
+        )
+
+        if not plan.should_compact:
+            store.update_thread_token_estimate(
                 conversation_id,
-                include_pending_delivery=False,
-                after_turn_index=summarized_through,
-            )
-            turns = [turn for turn in turns if not is_memory_review_turn(turn)]
-            if exclude_task_id:
-                turns = [turn for turn in turns if turn["task_id"] != exclude_task_id]
-            raw_turns = [turn for turn in turns if int(turn["turn_index"]) > summarized_through]
-            candidate = self._candidate_prompt_context(
-                thread=thread,
-                turns=raw_turns,
-                latest_request_text=latest_request_text,
-            )
-            token_estimate = self.estimate_prompt_tokens(candidate)
-            over_turn_limit = bool(
-                self.config.trigger_turn_count and len(raw_turns) > self.config.trigger_turn_count
-            )
-            over_recent_limit = len(raw_turns) > self.config.max_recent_turns
-            over_token_limit = token_estimate > int(self.config.context_window_tokens * self.config.trigger_ratio)
-
-            if not (over_token_limit or over_recent_limit or over_turn_limit):
-                store.update_thread_token_estimate(
-                    conversation_id,
-                    token_estimate=token_estimate,
-                    compactor_type=self.compactor_type,
-                    compaction_state={
-                        "raw_turn_count": len(raw_turns),
-                        "last_mode": "raw",
-                    },
-                )
-                return CompactionResult(
-                    compacted=compacted,
-                    token_estimate=token_estimate,
-                    prompt_context=candidate,
-                    context_epoch_id=(last_epoch or {}).get("context_epoch_id"),
-                    through_turn_index=last_through_turn_index,
-                    preserved_suffix_start_turn=(last_epoch or {}).get("preserved_suffix_start_turn"),
-                    summary_trimmed=any_trimmed,
-                    summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
-                )
-
-            if len(raw_turns) <= max(1, self.config.min_recent_turns):
-                store.update_thread_token_estimate(
-                    conversation_id,
-                    token_estimate=token_estimate,
-                    compactor_type=self.compactor_type,
-                    compaction_state={
-                        "raw_turn_count": len(raw_turns),
-                        "last_mode": "minimum_recent_only",
-                    },
-                )
-                return CompactionResult(
-                    compacted=compacted,
-                    token_estimate=token_estimate,
-                    prompt_context=candidate,
-                    context_epoch_id=(last_epoch or {}).get("context_epoch_id"),
-                    through_turn_index=last_through_turn_index,
-                    preserved_suffix_start_turn=(last_epoch or {}).get("preserved_suffix_start_turn"),
-                    summary_trimmed=any_trimmed,
-                    summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
-                )
-
-            turns_to_compact = [raw_turns[0]]
-            previous_synopsis = thread.get("synopsis_json") or {}
-            merged_synopsis, trimmed_fields = self._merge_synopsis_with_stats(
-                previous_synopsis,
-                turns_to_compact,
-            )
-            if trimmed_fields:
-                any_trimmed = True
-            new_summarized_through = turns_to_compact[-1]["turn_index"]
-            now_ts = _utc_now()
-            store.update_thread_compaction(
-                conversation_id,
-                synopsis_json=merged_synopsis,
-                synopsis_markdown=merged_synopsis.get("summary_markdown", ""),
-                summarized_through_turn_index=new_summarized_through,
-                last_compacted_at=now_ts,
-                compaction_version=int(thread.get("compaction_version", 1) or 1) + 1,
+                token_estimate=token_estimate,
                 compactor_type=self.compactor_type,
                 compaction_state={
-                    "raw_turn_count": len(raw_turns) - len(turns_to_compact),
-                    "last_mode": "compacted",
+                    "raw_turn_count": len(raw_turns),
+                    "eligible_turn_count": plan.eligible_turn_count,
+                    "blocked_by_unfinished_turn_index": plan.blocked_by_unfinished_turn_index,
+                    "last_mode": plan.reason,
+                    "trigger_tokens": thresholds.trigger_tokens,
+                    "target_tokens": thresholds.target_tokens,
+                    "trigger_turns": thresholds.trigger_turns,
+                    "target_turns": thresholds.target_turns,
                 },
             )
-            compacted = True
-            thread = store.get_thread(conversation_id) or thread
+            return CompactionResult(
+                compacted=False,
+                token_estimate=token_estimate,
+                prompt_context=candidate,
+                context_epoch_id=(latest_epoch or {}).get("context_epoch_id"),
+                through_turn_index=effective_through or None,
+                preserved_suffix_start_turn=(latest_epoch or {}).get("preserved_suffix_start_turn"),
+                summary_trimmed=False,
+                summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
+            )
 
-            refreshed_through = int(thread.get("summarized_through_turn_index", 0) or 0)
-            refreshed_turns = store.get_recent_turns(
+        previous_synopsis = thread.get("synopsis_json") or {}
+        prior_checkpoint = coerce_topic_checkpoint(
+            (latest_epoch or {}).get("topic_states") if isinstance(latest_epoch, Mapping) else None
+        )
+        turns_to_compact = list(plan.turns_to_compact)
+        outcome = self._compact_batch(
+            previous_synopsis=previous_synopsis,
+            prior_checkpoint=prior_checkpoint,
+            turns=turns_to_compact,
+            warm_prefix=warm_prefix,
+            valid_memory_ids=valid_memory_ids,
+        )
+
+        new_summarized_through = int(turns_to_compact[-1]["turn_index"])
+        remaining_raw_turns = [
+            turn for turn in raw_turns if int(turn.get("turn_index") or 0) > new_summarized_through
+        ]
+        refreshed_thread_preview = {
+            **thread,
+            "synopsis_json": outcome.merged_synopsis,
+            "synopsis_markdown": outcome.merged_synopsis.get("summary_markdown", ""),
+            "summarized_through_turn_index": new_summarized_through,
+        }
+        refreshed_candidate = self._candidate_prompt_context(
+            thread=refreshed_thread_preview,
+            turns=remaining_raw_turns,
+            latest_request_text=latest_request_text,
+        )
+        refreshed_tokens = self.estimate_prompt_tokens(refreshed_candidate)
+
+        commit_payload = self._build_epoch_commit_payload(
+            conversation_id=conversation_id,
+            thread=thread,
+            latest_epoch=latest_epoch if isinstance(latest_epoch, dict) else None,
+            raw_turns_before=raw_turns,
+            plan=plan,
+            outcome=outcome,
+            previous_synopsis=previous_synopsis,
+            pre_compact_estimated_tokens=token_estimate,
+            post_compact_estimated_tokens=refreshed_tokens,
+            remaining_raw_turns=remaining_raw_turns,
+            trigger=trigger,
+            force=force,
+        )
+        try:
+            epoch = store.commit_context_epoch(**commit_payload)
+        except ContextEpochConflictError as exc:
+            self.logger.warning(
+                "Skipped conversation compaction commit due to CAS epoch conflict. "
+                "event=conversation_compaction_cas_conflict conversation_id=%s error=%s",
                 conversation_id,
-                include_pending_delivery=False,
-                after_turn_index=refreshed_through,
+                exc,
             )
-            refreshed_turns = [turn for turn in refreshed_turns if not is_memory_review_turn(turn)]
-            if exclude_task_id:
-                refreshed_turns = [turn for turn in refreshed_turns if turn["task_id"] != exclude_task_id]
-            refreshed_raw_turns = [
-                turn for turn in refreshed_turns
-                if int(turn["turn_index"]) > refreshed_through
-            ]
-            refreshed_candidate = self._candidate_prompt_context(
-                thread=thread,
-                turns=refreshed_raw_turns,
-                latest_request_text=latest_request_text,
+            return CompactionResult(
+                compacted=False,
+                token_estimate=token_estimate,
+                prompt_context=candidate,
+                context_epoch_id=(latest_epoch or {}).get("context_epoch_id"),
+                through_turn_index=effective_through or None,
+                preserved_suffix_start_turn=(latest_epoch or {}).get("preserved_suffix_start_turn"),
+                summary_trimmed=False,
+                summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
             )
-            refreshed_tokens = self.estimate_prompt_tokens(refreshed_candidate)
-            epoch = self._create_context_epoch(
-                store=store,
-                conversation_id=conversation_id,
-                thread=thread,
-                raw_turns_before=raw_turns,
-                compacted_turns=turns_to_compact,
-                merged_synopsis=merged_synopsis,
-                new_summarized_through=int(new_summarized_through),
-                pre_compact_estimated_tokens=token_estimate,
-                post_compact_estimated_tokens=refreshed_tokens,
-                previous_synopsis=previous_synopsis,
-                trimmed_fields=trimmed_fields,
-            )
-            if epoch:
-                last_epoch = epoch
-                last_through_turn_index = int(new_summarized_through)
-            if (
-                refreshed_tokens <= int(self.config.context_window_tokens * self.config.target_ratio)
-                and len(refreshed_raw_turns) <= self.config.max_recent_turns
-            ):
-                store.update_thread_token_estimate(
-                    conversation_id,
-                    token_estimate=refreshed_tokens,
-                    compactor_type=self.compactor_type,
-                    compaction_state={
-                        "raw_turn_count": len(refreshed_raw_turns),
-                        "last_mode": "compacted",
-                    },
-                )
-                return CompactionResult(
-                    compacted=compacted,
-                    token_estimate=refreshed_tokens,
-                    prompt_context=refreshed_candidate,
-                    context_epoch_id=(epoch or {}).get("context_epoch_id"),
-                    through_turn_index=int(new_summarized_through),
-                    preserved_suffix_start_turn=(epoch or {}).get("preserved_suffix_start_turn"),
-                    summary_trimmed=any_trimmed,
-                    summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
-                )
+
+        return CompactionResult(
+            compacted=True,
+            token_estimate=refreshed_tokens,
+            prompt_context=refreshed_candidate,
+            context_epoch_id=epoch.get("context_epoch_id"),
+            through_turn_index=new_summarized_through,
+            preserved_suffix_start_turn=epoch.get("preserved_suffix_start_turn"),
+            summary_trimmed=bool(outcome.trimmed_fields),
+            summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
+            quality_degraded=outcome.gate1.quality_degraded,
+            topic_count=len(outcome.gate1.checkpoint.topics),
+            compacted_turn_count=len(turns_to_compact),
+            warm_compaction_attempted=outcome.warm_compaction_attempted,
+            warm_compaction_used=outcome.warm_compaction_used,
+            warm_compaction_cache_read_tokens=outcome.warm_compaction_cache_read_tokens,
+            layer2_rebaked=True,
+        )
 
     def build_prompt_context(
         self,

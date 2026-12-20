@@ -29,6 +29,7 @@ from custom_agents.prompt_caching import (
     compute_prompt_cache_key,
     is_upkeep_agent_type,
     prompt_caching_policy_from_mapping,
+    record_warm_compaction_prefix,
     resolve_cache_ttl,
     stream_with_ttl_fallback,
     sync_learned_model_state,
@@ -1103,6 +1104,20 @@ def register_prompt_cache_middleware(
         )
 
         base_model = context.model
+        if (
+            cache_config is not None
+            and not fields["is_one_shot"]
+            and not fields["is_background_upkeep"]
+            and fields["task_id"]
+            and effective_system_prompt
+        ):
+            record_warm_compaction_prefix(
+                task_id=str(fields["task_id"]),
+                provider=provider,
+                model_id=model_id,
+                system_prompt=effective_system_prompt,
+                cache_config=cache_config,
+            )
 
         async def _call_stream(
             active_cfg: Optional[CacheConfig],

@@ -260,7 +260,7 @@ def test_create_context_epoch_caps_rows_to_newest_20_per_conversation(tmp_path: 
         )
 
     for index in range(1, 31):
-        repo.create_context_epoch(
+        repo.commit_context_epoch(
             conversation_id="conv_cap_a",
             trigger="post_turn",
             through_turn_index=index,
@@ -268,7 +268,7 @@ def test_create_context_epoch_caps_rows_to_newest_20_per_conversation(tmp_path: 
             summary_json={"delta_version": 1, "added": {"goals": [f"Goal {index}"]}},
             summary_markdown=f"Summary {index}",
         )
-    repo.create_context_epoch(
+    repo.commit_context_epoch(
         conversation_id="conv_cap_b",
         trigger="post_turn",
         through_turn_index=1,
@@ -292,7 +292,7 @@ def test_create_context_epoch_caps_rows_to_newest_20_per_conversation(tmp_path: 
     epochs = repo.list_context_epochs("conv_cap_a", limit=50)
     assert [epoch["epoch_index"] for epoch in epochs] == list(range(30, 10, -1))
 
-    next_epoch = repo.create_context_epoch(
+    next_epoch = repo.commit_context_epoch(
         conversation_id="conv_cap_a",
         trigger="post_turn",
         through_turn_index=31,
@@ -444,7 +444,7 @@ def test_postgres_conversation_repository_emits_postgres_sql_for_new_operations(
     executed.clear()
 
     repo.get_recent_turns("conv_pg", include_pending_delivery=False, after_turn_index=7)
-    repo.create_context_epoch(
+    repo.commit_context_epoch(
         conversation_id="conv_pg",
         trigger="post_turn",
         through_turn_index=8,
@@ -1746,6 +1746,79 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
     assert not t_hold.is_alive()
     assert hold_errors == []
 
+    # Deadlock-freedom proof: delete_conversation_turn_batch_in_tx locking task_working_briefs
+    # concurrently with clear_stored_layer2_snapshots_in_tx (during coremem delete) never deadlocks.
+    import uuid as _uuid
+
+    conv_prune = f"pg_prune_{_uuid.uuid4().hex[:8]}"
+    repo_a.ensure_thread(
+        conversation_id=conv_prune,
+        team_id=team_dl,
+        owner_canonical_user_id=departing_person,
+        owner_agent_id="lead",
+        owner_agent_name="TeamArchitect",
+        requester_name="User",
+        requester_id=departing_person,
+        root_task_id=f"{conv_prune}_t1",
+    )
+    repo_a.append_turn(
+        conversation_id=conv_prune,
+        task_id=f"{conv_prune}_t1",
+        followup_to_task_id=None,
+        owner_agent_id="lead",
+        requester_name="User",
+        requester_id=departing_person,
+        correlation_id="c_prune",
+        problem_text="Prune turn",
+        task_status="completed",
+        owner_canonical_user_id=departing_person,
+    )
+    repo_a.upsert_working_brief(
+        lineage_key=f"{conv_prune}_t1",
+        owner_agent_id="lead",
+        task_id=f"{conv_prune}_t1",
+        root_task_id=f"{conv_prune}_t1",
+        conversation_id=conv_prune,
+        team_id=team_dl,
+        owner_canonical_user_id=departing_person,
+        context_epoch_id=None,
+        base_snapshot_sha256=None,
+        active_topic="general",
+        brief_json={"schema_version": 1},
+        brief_markdown="Prune brief",
+    )
+    cm_created = mem_repo.create_coremem(
+        team_id=team_dl,
+        fact_text="Core rule to delete concurrently with turn pruning.",
+        capacity=50,
+        writer=writer,
+    )
+    del_errors: list[BaseException] = []
+
+    def _run_coremem_delete() -> None:
+        try:
+            mem_repo.delete_coremem(
+                team_id=team_dl,
+                memory_id=cm_created.fact.memory_id,
+                writer=writer,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            del_errors.append(exc)
+
+    with connect_postgres(dsn, pooled=False) as conn_prune:
+        # Hold row lock on task_working_briefs first (matching delete_conversation_turn_batch_in_tx).
+        conn_prune.execute(
+            "DELETE FROM task_working_briefs WHERE conversation_id = %s",
+            (conv_prune,),
+        )
+        t_del = Thread(target=_run_coremem_delete, daemon=True)
+        t_del.start()
+        # delete_coremem must complete cleanly WITHOUT blocking on task_working_briefs!
+        t_del.join(timeout=10.0)
+        assert not t_del.is_alive(), "delete_coremem blocked on task_working_briefs lock!"
+        conn_prune.commit()
+    assert del_errors == []
+
 
 def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_working_briefs(
     tmp_path: Path, monkeypatch
@@ -1834,6 +1907,7 @@ def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_w
     sql_text = "\n".join(query for query, _ in executed)
     assert "FOR UPDATE" in sql_text
     assert "SET base_snapshot_json = NULL, deltas_json = NULL" in sql_text
+    assert "UPDATE task_working_briefs" not in sql_text
     assert "INSERT INTO task_working_briefs" in sql_text
     assert "ON CONFLICT (lineage_key, owner_agent_id) DO UPDATE" in sql_text
     assert "?" not in sql_text
