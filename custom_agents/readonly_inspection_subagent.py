@@ -49,7 +49,6 @@ from strands.types.tools import AgentTool, ToolGenerator, ToolSpec, ToolUse
 
 from custom_agents.prompt_caching import (
     clone_model_without_cache_config,
-    resolve_upkeep_reasoning_effort,
 )
 from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
 from custom_agents.token_estimation import estimate_tokens
@@ -92,21 +91,13 @@ READONLY_SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# Read-only tools whose content can carry untrusted external or repository text
-# and therefore conservatively taint the caller's turn provenance.
-_ALWAYS_TAINTED_SUBAGENT_TOOLS: frozenset[str] = frozenset(
-    {
-        "file_read",
-        "web_artifact_inspect",
-    }
-)
-
 _IN_READONLY_INSPECTION_SUBAGENT: ContextVar[bool] = ContextVar(
     "ua_in_readonly_inspection_subagent",
     default=False,
 )
 
 # Hard upper bounds so callers cannot bypass sub-agent resource limits.
+MIN_MAX_STEPS = 2
 HARD_MAX_STEPS = 10
 HARD_MAX_TOOL_CALLS = 20
 HARD_MAX_TOTAL_TOKENS = 64_000
@@ -114,6 +105,7 @@ HARD_MAX_TIMEOUT_SECONDS = 90.0
 HARD_MAX_SUMMARY_CHARS = 8_000
 MAX_QUESTION_CHARS = 4_000
 MAX_INNER_RESULT_CHARS = 24_000
+_TOKEN_WRAPUP_RATIO = 0.85
 
 _SUBAGENT_SYSTEM_PROMPT = (
     "You are a bounded, disposable read-only inspection helper running inside one agent turn.\n"
@@ -149,7 +141,7 @@ class ReadonlyInspectionLimits:
 
     def clamped(self) -> "ReadonlyInspectionLimits":
         return ReadonlyInspectionLimits(
-            max_steps=max(1, min(int(self.max_steps), HARD_MAX_STEPS)),
+            max_steps=max(MIN_MAX_STEPS, min(int(self.max_steps), HARD_MAX_STEPS)),
             max_tool_calls=max(1, min(int(self.max_tool_calls), HARD_MAX_TOOL_CALLS)),
             max_total_tokens=max(1_000, min(int(self.max_total_tokens), HARD_MAX_TOTAL_TOKENS)),
             timeout_seconds=max(1.0, min(float(self.timeout_seconds), HARD_MAX_TIMEOUT_SECONDS)),
@@ -227,6 +219,7 @@ class _InspectionSession:
     parent_tool_use: Any = None
     next_call_index: int = 0
     attempted_calls: int = 0
+    last_assistant_text: str = ""
     taint_sources_set: set[str] = field(default_factory=set)
     known_mcp_prefixes: tuple[str, ...] = ()
 
@@ -279,6 +272,13 @@ class _SubagentBudgetHook(HookProvider):
     def _after_model_call(self, event: AfterModelCallEvent) -> None:
         session = self._session
         stop_response = getattr(event, "stop_response", None)
+        if stop_response is None or getattr(event, "exception", None) is not None:
+            return
+        msg = getattr(stop_response, "message", None)
+        msg_text = _extract_message_text(msg)
+        if msg_text:
+            session.last_assistant_text = msg_text
+
         usage = _extract_stop_response_usage(stop_response)
         if usage is not None:
             inp, out, tot = usage
@@ -286,24 +286,60 @@ class _SubagentBudgetHook(HookProvider):
             session.run.output_tokens += out
             session.run.total_tokens += tot if tot > 0 else (inp + out)
         else:
-            # Deterministic fallback estimate when a stub/provider omits usage metadata.
-            msg = getattr(stop_response, "message", None)
+            # Fallback estimate when a model/provider omits metadata usage: count both
+            # input transcript sent on this step and output text produced.
+            agent_msgs = getattr(getattr(event, "agent", None), "messages", None)
+            est_in = estimate_tokens(json.dumps(agent_msgs, default=str)) if agent_msgs else 0
             est_out = estimate_tokens(json.dumps(msg, default=str)) if msg is not None else 0
+            logger.debug(
+                "Read-only inspection sub-agent model call omitted usage metadata; using token estimate. "
+                "event=readonly_subagent_usage_fallback_estimated est_input_tokens=%d est_output_tokens=%d",
+                est_in,
+                est_out,
+            )
+            session.run.input_tokens += est_in
             session.run.output_tokens += est_out
-            session.run.total_tokens += est_out
+            session.run.total_tokens += est_in + est_out
+
+
+def _extract_message_text(message: Any) -> str:
+    if not isinstance(message, Mapping):
+        return ""
+    parts: list[str] = []
+    for block in message.get("content") or ():
+        if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+            text = block["text"].strip()
+            if text:
+                parts.append(text)
+    return "\n".join(parts)
+
+
+def _extract_usage_mapping(raw: Any) -> Optional[tuple[int, int, int]]:
+    if not isinstance(raw, Mapping):
+        return None
+    inp = int(raw.get("inputTokens") or raw.get("input_tokens") or raw.get("prompt_tokens") or 0)
+    out = int(raw.get("outputTokens") or raw.get("output_tokens") or raw.get("completion_tokens") or 0)
+    tot = int(raw.get("totalTokens") or raw.get("total_tokens") or (inp + out))
+    if inp > 0 or out > 0 or tot > 0:
+        return inp, out, tot
+    return None
 
 
 def _extract_stop_response_usage(stop_response: Any) -> Optional[tuple[int, int, int]]:
+    """Extract per-step token usage from Strands' ``stop_response.message['metadata']['usage']``."""
     if stop_response is None:
         return None
+    msg = getattr(stop_response, "message", None)
+    if isinstance(msg, Mapping):
+        meta = msg.get("metadata")
+        if isinstance(meta, Mapping):
+            parsed = _extract_usage_mapping(meta.get("usage"))
+            if parsed is not None:
+                return parsed
     for attr in ("usage", "metrics"):
-        raw = getattr(stop_response, attr, None)
-        if isinstance(raw, Mapping):
-            inp = int(raw.get("inputTokens") or raw.get("input_tokens") or raw.get("prompt_tokens") or 0)
-            out = int(raw.get("outputTokens") or raw.get("output_tokens") or raw.get("completion_tokens") or 0)
-            tot = int(raw.get("totalTokens") or raw.get("total_tokens") or (inp + out))
-            if inp > 0 or out > 0 or tot > 0:
-                return inp, out, tot
+        parsed = _extract_usage_mapping(getattr(stop_response, attr, None))
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -342,9 +378,7 @@ def _classify_inner_call_taint(
     ok: bool,
     known_mcp_prefixes: Sequence[str],
 ) -> tuple[bool, list[str]]:
-    """Conservative external-content taint classification for one non-refused sub-agent tool call."""
-    if tool_name in _ALWAYS_TAINTED_SUBAGENT_TOOLS:
-        return True, [f"readonly_subagent:{tool_name}"]
+    """Classify one non-refused sub-agent tool call consistently with ``run_tool_script``."""
     if tool_name == "inspect_tool_result_artifact":
         if not ok:
             # Conservative fail-closed on failed artifact read whose provenance is unknown.
@@ -409,6 +443,28 @@ class _ReadonlyProxyTool(AgentTool):
                     "toolUseId": tool_use_id,
                     "status": "error",
                     "content": [{"text": f"Inspection stopped ({stop_reason})."}],
+                }
+            )
+            return
+
+        # Reserve the final model step for summarizing once step or soft token ceiling is reached.
+        # For max_steps == 2, allow step 1 to perform a read and reserve step 2 for the summary.
+        wrapup_step = max(2, session.limits.max_steps - 1)
+        token_wrapup_threshold = int(session.limits.max_total_tokens * _TOKEN_WRAPUP_RATIO)
+        if session.run.steps >= wrapup_step or (
+            session.limits.max_total_tokens > 0
+            and session.run.total_tokens >= token_wrapup_threshold
+            and session.run.total_tokens < session.limits.max_total_tokens
+        ):
+            msg = "This is your last step; answer now with what you have."
+            session.run.inner_calls.append(
+                {"tool": self._name, "ok": False, "refused": True, "error": msg}
+            )
+            yield ToolResultEvent(
+                {
+                    "toolUseId": tool_use_id,
+                    "status": "error",
+                    "content": [{"text": msg}],
                 }
             )
             return
@@ -513,58 +569,44 @@ def _select_subagent_model(
     *,
     model_override: Any = None,
 ) -> Any:
-    """Choose the fast/upkeep model (falling back to caller's main model) with caching disabled."""
+    """Choose the fast/upkeep model (or caller's default model with upkeep effort cap) and disable caching."""
     if model_override is not None:
         return clone_model_without_cache_config(model_override)
 
-    compaction_provider = str(getattr(agent, "compaction_model_provider", None) or "").strip()
-    compaction_model_id = str(getattr(agent, "compaction_model_id", None) or "").strip()
-    default_provider = str(getattr(agent, "model_provider", None) or "").strip()
-    default_model_id = str(getattr(agent, "model_id", None) or "").strip()
+    compaction_provider = str(getattr(agent, "compaction_model_provider", None) or "").strip() or None
+    compaction_model_id = str(getattr(agent, "compaction_model_id", None) or "").strip() or None
+    default_provider = str(getattr(agent, "model_provider", None) or "").strip() or None
+    default_model_id = str(getattr(agent, "model_id", None) or "").strip() or None
 
-    if compaction_provider or compaction_model_id:
-        provider = compaction_provider or default_provider
-        model_id = compaction_model_id or default_model_id
-        if provider and model_id:
-            try:
-                from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
-                from runtime_settings.runtime_paths import infer_instance_root
+    if (compaction_provider or default_provider) and (compaction_model_id or default_model_id):
+        try:
+            from custom_agents.strands_model_factory import build_upkeep_strands_model
+            from runtime_settings.runtime_paths import infer_instance_root
 
-                upkeep_effort = resolve_upkeep_reasoning_effort(
-                    getattr(agent, "prompt_caching", None),
-                    getattr(agent, "reasoning_effort", None),
-                    provider=provider,
-                    model_id=model_id,
-                    default_provider=default_provider or None,
-                    default_model_id=default_model_id or None,
-                )
-                built = build_strands_model(
-                    StrandsModelFactoryConfig(
-                        provider=provider,
-                        model_id=model_id,
-                        temperature=(
-                            getattr(agent, "temperature", None)
-                            if provider.lower() == "litellm"
-                            else None
-                        ),
-                        reasoning_effort=upkeep_effort,
-                        litellm_api_base=getattr(agent, "litellm_api_base", None),
-                        litellm_api_mode=str(getattr(agent, "litellm_api_mode", None) or "chat_completions"),
-                        openai_codex=getattr(agent, "openai_codex", None),
-                        xai_oauth=getattr(agent, "xai_oauth", None),
-                        instance_root=infer_instance_root(agent),
-                    )
-                )
-                return clone_model_without_cache_config(built)
-            except Exception as exc:  # noqa: BLE001 - fall back cleanly to caller model
-                logger.warning(
-                    "Failed to build upkeep model for read-only inspection sub-agent; falling back to caller model. "
-                    "event=readonly_subagent_upkeep_model_fallback agent_id=%s provider=%s model_id=%s error=%s",
-                    getattr(agent, "id", None),
-                    provider,
-                    model_id,
-                    exc,
-                )
+            return build_upkeep_strands_model(
+                upkeep_provider=compaction_provider,
+                upkeep_model_id=compaction_model_id,
+                default_provider=default_provider,
+                default_model_id=default_model_id,
+                prompt_caching=getattr(agent, "prompt_caching", None),
+                reasoning_effort=getattr(agent, "reasoning_effort", None),
+                temperature=getattr(agent, "temperature", None),
+                litellm_api_base=getattr(agent, "litellm_api_base", None),
+                litellm_api_mode=str(getattr(agent, "litellm_api_mode", None) or "chat_completions"),
+                openai_codex=getattr(agent, "openai_codex", None),
+                xai_oauth=getattr(agent, "xai_oauth", None),
+                instance_root=infer_instance_root(agent),
+                disable_cache_config=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back cleanly to caller model
+            logger.warning(
+                "Failed to build upkeep model for read-only inspection sub-agent; falling back to caller model. "
+                "event=readonly_subagent_upkeep_model_fallback agent_id=%s provider=%s model_id=%s error=%s",
+                getattr(agent, "id", None),
+                compaction_provider or default_provider,
+                compaction_model_id or default_model_id,
+                exc,
+            )
 
     caller_model = getattr(caller_strands_agent, "model", None)
     if caller_model is None:
@@ -774,6 +816,23 @@ async def run_readonly_inspection(
     )
     prompt = _build_subagent_prompt(clean_question, target_hints, effective_names)
 
+    def _apply_budget_exceeded(reason: str) -> None:
+        run.stopped = reason
+        if reason == "caller_task_stopped":
+            run.status = "error"
+            run.error = "Read-only inspection stopped because the caller task was stopped."
+            return
+        if session.last_assistant_text:
+            partial_text = session.last_assistant_text
+            if len(partial_text) > clamped.max_summary_chars:
+                partial_text = partial_text[: clamped.max_summary_chars - 1].rstrip() + "…"
+            run.summary = partial_text
+            run.status = "partial"
+            run.notes.append(f"Stopped at budget cap ({reason}); returning last available summary.")
+        else:
+            run.status = "error"
+            run.error = f"Read-only inspection stopped at budget cap ({reason})."
+
     token = _IN_READONLY_INSPECTION_SUBAGENT.set(True)
     try:
         result = await asyncio.wait_for(
@@ -788,7 +847,7 @@ async def run_readonly_inspection(
             timeout=clamped.timeout_seconds,
         )
         metrics_usage = _extract_result_metrics_usage(result)
-        if metrics_usage is not None and run.total_tokens == 0:
+        if metrics_usage is not None:
             run.input_tokens, run.output_tokens, run.total_tokens = metrics_usage
         raw_summary = _extract_agent_result_text(result)
         if len(raw_summary) > clamped.max_summary_chars:
@@ -801,28 +860,12 @@ async def run_readonly_inspection(
         run.timed_out = True
         run.stopped = "timeout"
         run.error = f"Read-only inspection timed out after {clamped.timeout_seconds:.1f}s."
-        if any(not c.get("refused") for c in run.inner_calls):
-            session.mark_taint(["readonly_subagent:timeout"])
     except _SubagentBudgetExceeded as exc:
-        run.stopped = exc.reason
-        if exc.reason == "caller_task_stopped":
-            run.status = "error"
-            run.error = "Read-only inspection stopped because the caller task was stopped."
-        else:
-            run.status = "error"
-            run.error = f"Read-only inspection stopped at budget cap ({exc.reason})."
-        if any(not c.get("refused") for c in run.inner_calls) and not run.external_content_tainted:
-            # Conservative when a sub-agent stopped mid-flight after reading potentially external sources.
-            pass
+        _apply_budget_exceeded(exc.reason)
     except Exception as exc:  # noqa: BLE001 - return structured error to caller without crashing turn
         orig = getattr(exc, "original_exception", None)
         if isinstance(orig, _SubagentBudgetExceeded):
-            run.stopped = orig.reason
-            run.status = "error"
-            if orig.reason == "caller_task_stopped":
-                run.error = "Read-only inspection stopped because the caller task was stopped."
-            else:
-                run.error = f"Read-only inspection stopped at budget cap ({orig.reason})."
+            _apply_budget_exceeded(orig.reason)
         else:
             logger.warning(
                 "Read-only inspection sub-agent failed. event=readonly_subagent_failed "
@@ -832,8 +875,6 @@ async def run_readonly_inspection(
             )
             run.status = "error"
             run.error = f"Read-only inspection failed: {exc}"
-            if any(not c.get("refused") for c in run.inner_calls):
-                session.mark_taint(["readonly_subagent:error"])
     finally:
         _IN_READONLY_INSPECTION_SUBAGENT.reset(token)
         _record_caller_usage(caller_invocation_state, run)
@@ -870,6 +911,7 @@ __all__ = [
     "HARD_MAX_TOOL_CALLS",
     "HARD_MAX_TOTAL_TOKENS",
     "INSPECT_WITH_SUBAGENT_TOOL_NAME",
+    "MIN_MAX_STEPS",
     "READONLY_SUBAGENT_ALLOWED_TOOLS",
     "ReadonlyInspectionLimits",
     "ReadonlyInspectionRun",

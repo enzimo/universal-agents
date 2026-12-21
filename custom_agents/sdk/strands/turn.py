@@ -3071,6 +3071,25 @@ class LLMTurnExecutor:
             }
             if manifest_payload is not None:
                 telemetry_metadata["context_manifest"] = manifest_payload
+            req_state = (
+                effective_invocation_state.get("request_state")
+                if isinstance(effective_invocation_state, dict)
+                else None
+            )
+            subagent_usage = (
+                req_state.get("readonly_subagent_usage")
+                if isinstance(req_state, dict)
+                else None
+            )
+            if isinstance(subagent_usage, dict) and int(subagent_usage.get("runs") or 0) > 0:
+                telemetry_metadata["readonly_subagent_usage"] = {
+                    "runs": int(subagent_usage.get("runs") or 0),
+                    "steps": int(subagent_usage.get("steps") or 0),
+                    "tool_calls": int(subagent_usage.get("tool_calls") or 0),
+                    "input_tokens": int(subagent_usage.get("input_tokens") or 0),
+                    "output_tokens": int(subagent_usage.get("output_tokens") or 0),
+                    "total_tokens": int(subagent_usage.get("total_tokens") or 0),
+                }
 
             record = build_turn_record(
                 turn_id=turn_id,

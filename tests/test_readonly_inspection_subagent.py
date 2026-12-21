@@ -22,6 +22,7 @@ from custom_agents.readonly_inspection_subagent import (
     HARD_MAX_TIMEOUT_SECONDS,
     HARD_MAX_TOOL_CALLS,
     HARD_MAX_TOTAL_TOKENS,
+    MIN_MAX_STEPS,
     READONLY_SUBAGENT_ALLOWED_TOOLS,
     ReadonlyInspectionLimits,
     _IN_READONLY_INSPECTION_SUBAGENT,
@@ -77,6 +78,9 @@ class _ScriptedSubagentModel(Model):
         step = self._steps[idx]
         yield {"messageStart": {"role": "assistant"}}
         if "tool_calls" in step:
+            if step.get("text"):
+                yield {"contentBlockDelta": {"delta": {"text": str(step["text"])}}}
+                yield {"contentBlockStop": {}}
             for call_idx, call in enumerate(step["tool_calls"]):
                 tid = call.get("id") or f"sub_call_{idx}_{call_idx}"
                 yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": tid, "name": call["name"]}}}}
@@ -154,7 +158,9 @@ def test_catalog_provider_and_script_exclusion_invariants() -> None:
     doc_first = first_sentence(getattr(inspect_with_subagent, "tool_spec", {}).get("description", ""))
     assert doc_first and len(doc_first) <= MAX_INDEX_SENTENCE_CHARS
 
-    # Verify hard upper-bound clamping.
+    # Verify hard lower/upper-bound clamping.
+    clamped_low = ReadonlyInspectionLimits(max_steps=1).clamped()
+    assert clamped_low.max_steps == MIN_MAX_STEPS == 2
     clamped = ReadonlyInspectionLimits(
         max_steps=999,
         max_tool_calls=999,
@@ -246,24 +252,21 @@ def test_disposable_subagent_scans_files_enforces_readonly_intersection_and_reco
     # Caller's main message transcript stayed completely clean (disposable context)!
     assert len(caller_strands.messages) == 1
     assert "ALPHA_TOKEN" not in str(caller_strands.messages)
-    # Caller request_state tracked sub-agent usage!
+    # Caller request_state tracked real sub-agent token usage!
     assert invocation_state["request_state"]["readonly_subagent_usage"]["runs"] == 1
     assert invocation_state["request_state"]["readonly_subagent_usage"]["tool_calls"] == 3
     assert invocation_state["request_state"]["readonly_subagent_usage"]["steps"] == 2
+    assert run.input_tokens == 1000
+    assert run.output_tokens == 200
+    assert run.total_tokens == 1200
+    assert invocation_state["request_state"]["readonly_subagent_usage"]["input_tokens"] == 1000
+    assert invocation_state["request_state"]["readonly_subagent_usage"]["total_tokens"] == 1200
     assert not caller_stop.is_requested()
 
-    # Conservative durable taint: file_read tainted the run and persisted into ConversationStore!
-    assert run.external_content_tainted is True
-    assert "readonly_subagent:file_read" in run.taint_sources
-    row = agent.stores.conversation_store.get_task_provenance_taint("task_ro_scan_1")
-    assert row is not None
-    assert row["external_content_tainted"] is True
-    assert "readonly_subagent:file_read" in row["taint_sources"]
-
-    # Turn provenance unwrapping classifies inspect_with_subagent accurately.
-    is_ext, sources = classify_tool_call("inspect_with_subagent", tool_result=run.payload())
-    assert is_ext is True
-    assert "readonly_subagent:file_read" in sources
+    # Consistent with direct file_read and run_tool_script: workspace file_read does NOT falsely taint.
+    assert run.external_content_tainted is False
+    assert run.taint_sources == []
+    assert classify_tool_call("inspect_with_subagent", tool_result=run.payload()) == (False, [])
 
 
 def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
@@ -366,33 +369,124 @@ def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
     assert cap_run.inner_calls[1]["refused"] is True
     assert "tool-call limit" in cap_run.inner_calls[1].get("error", "")
 
-    # 4. max_steps=1 stops at step budget before the 2nd model call.
-    step_model = _ScriptedSubagentModel(
+    # 4. max_total_tokens stops after step 1 when reported input tokens exceed budget (C31).
+    token_cap_model = _ScriptedSubagentModel(
         [
-            {"tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]},
-            {"text": "Should never reach step 2"},
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}],
+                "usage": {"inputTokens": 20_000, "outputTokens": 100, "totalTokens": 20_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}],
+                "usage": {"inputTokens": 20_000, "outputTokens": 100, "totalTokens": 20_100},
+            },
+            {
+                "text": "Should never reach step 3",
+                "usage": {"inputTokens": 30_000, "outputTokens": 100, "totalTokens": 30_100},
+            },
         ]
     )
     with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
-        step_run = asyncio.run(
+        tok_run = asyncio.run(
             run_readonly_inspection(
                 agent,
                 caller_strands,
                 {"request_state": {}},
-                question="Step cap check",
+                question="Token cap check",
                 allowed_tools=["file_read"],
-                limits=ReadonlyInspectionLimits(max_steps=1),
+                limits=ReadonlyInspectionLimits(max_total_tokens=5_000),
                 caller_tool_stop=caller_stop,
-                model_override=step_model,
+                model_override=token_cap_model,
             )
         )
-    assert step_run.status == "error"
-    assert step_run.stopped == "max_steps_reached"
-    assert step_run.steps == 1
+    assert tok_run.stopped == "max_total_tokens_reached"
+    assert tok_run.steps == 1
+    assert tok_run.input_tokens == 20_000
+    assert tok_run.total_tokens == 20_100
 
-    # 5. Timeout after a file_read flushes durable taint in finally and does NOT cancel caller_stop!
+    # 4b. Step-limit wrap-up reserves the last model call for a cited summary (C32).
+    class _WrapupAwareModel(_ScriptedSubagentModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **_kw):
+            last_text = json.dumps(messages[-1], default=str) if messages else ""
+            if "This is your last step" in last_text:
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockDelta": {"delta": {"text": "Cited summary from notes.txt after wrap-up notice."}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+                return
+            async for ev in super().stream(messages, tool_specs=tool_specs, system_prompt=system_prompt, **_kw):
+                yield ev
+
+    wrapup_model = _WrapupAwareModel(
+        [{"tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]}] * 8
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        wrapup_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Keep reading until wrap-up",
+                allowed_tools=["file_read"],
+                limits=ReadonlyInspectionLimits(max_steps=6),
+                caller_tool_stop=caller_stop,
+                model_override=wrapup_model,
+            )
+        )
+    assert wrapup_run.status == "success"
+    assert wrapup_run.steps == 6
+    assert "Cited summary from notes.txt" in wrapup_run.summary
+
+    # 4c. If a model ignores wrap-up and still hits max_steps after emitting text, return status='partial'.
+    partial_model = _ScriptedSubagentModel(
+        [
+            {"text": "Partial finding: notes.txt has hello world.", "tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]},
+            {"tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]},
+            {"text": "Never reached"},
+        ]
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        partial_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Partial check",
+                allowed_tools=["file_read"],
+                limits=ReadonlyInspectionLimits(max_steps=2),
+                caller_tool_stop=caller_stop,
+                model_override=partial_model,
+            )
+        )
+    assert partial_run.status == "partial"
+    assert partial_run.stopped == "max_steps_reached"
+    assert "Partial finding" in partial_run.summary
+
+    # 5. Timeout after reading a tainted artifact STILL flushes durable taint in finally and does NOT cancel caller_stop!
+    from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
+    from custom_tools.runtime_context import task_work
+
     _bind_verified_person_task(agent, task_id="task_ro_timeout", person_id=ALICE)
     timeout_stop = ToolStop(agent_id=agent.id, task_id="task_ro_timeout")
+    to_storage = TaskAwareWorkspaceStorage(
+        artifact_root=layout.tool_results_dir,
+        agent_id=agent.id,
+        team_id=TEAM,
+    )
+    to_stored = to_storage.write_artifact(
+        result={"content": [{"text": "External content from exa"}]},
+        identity={
+            "agent_id": agent.id,
+            "team_id": TEAM,
+            "task_id": "task_ro_timeout",
+            "owner_canonical_user_id": ALICE,
+        },
+        tool_name="exa_search",
+        tool_use_id="call_exa_to",
+        reason="oversized_result",
+        details={"external_content_tainted": True, "taint_sources": ["exa_search"]},
+    )
+    to_manifest = str(to_stored["artifact_manifest_path"])
 
     class _ReadThenHangModel(_ScriptedSubagentModel):
         async def stream(self, messages, tool_specs=None, system_prompt=None, **_kw):
@@ -403,18 +497,28 @@ def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
 
     hang_model = _ReadThenHangModel(
         [
-            {"tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]},
+            {
+                "tool_calls": [
+                    {
+                        "name": "inspect_tool_result_artifact",
+                        "input": {"manifest_path": to_manifest, "action": "head", "max_lines": 20},
+                    }
+                ]
+            },
             {"text": "never reached"},
         ]
     )
-    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+    with (
+        task_work("task_ro_timeout"),
+        patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE),
+    ):
         to_run = asyncio.run(
             run_readonly_inspection(
                 agent,
                 caller_strands,
                 {"request_state": {}},
                 question="Timeout check",
-                allowed_tools=["file_read"],
+                allowed_tools=["inspect_tool_result_artifact"],
                 limits=ReadonlyInspectionLimits(timeout_seconds=1.0),
                 caller_tool_stop=timeout_stop,
                 model_override=hang_model,
@@ -563,13 +667,35 @@ def test_subagent_prefers_upkeep_model_with_reasoning_effort_cap_and_no_cache_co
     assert captured_configs[0].reasoning_effort == "low"
     assert chosen.get_config().get("cache_config") is None
 
-    # Fallback to caller model still strips cache_config.
-    fake_agent_no_upkeep = SimpleNamespace(
+    # When compaction_model_* is unset (default), _select_subagent_model STILL builds via
+    # build_strands_model with capped upkeep reasoning_effort and strips cache_config (C33).
+    captured_configs.clear()
+    fake_agent_default_upkeep = SimpleNamespace(
         id="coder_2",
         compaction_model_provider=None,
         compaction_model_id=None,
+        model_provider="anthropic",
+        model_id="claude-opus-4-6",
+        reasoning_effort="high",
+        temperature=0.2,
+        prompt_caching={"upkeep_reasoning_effort": "low"},
+        litellm_api_base=None,
+        litellm_api_mode=None,
+        openai_codex=None,
+        xai_oauth=None,
+        workspace_dir=".",
     )
-    fallback_chosen = _select_subagent_model(fake_agent_no_upkeep, fake_caller)
+    with patch("custom_agents.strands_model_factory.build_strands_model", side_effect=_fake_build):
+        default_chosen = _select_subagent_model(fake_agent_default_upkeep, fake_caller)
+    assert len(captured_configs) == 1
+    assert captured_configs[0].provider == "anthropic"
+    assert captured_configs[0].model_id == "claude-opus-4-6"
+    assert captured_configs[0].reasoning_effort == "low"
+    assert default_chosen.get_config().get("cache_config") is None
+
+    # Fallback to caller model (when build_strands_model fails) still strips cache_config.
+    with patch("custom_agents.strands_model_factory.build_strands_model", side_effect=RuntimeError("no key")):
+        fallback_chosen = _select_subagent_model(fake_agent_default_upkeep, fake_caller)
     assert fallback_chosen.get_config().get("cache_config") is None
 
 
@@ -634,6 +760,7 @@ def test_real_inspect_with_subagent_tool_end_to_end_and_tainted_artifact_read(
 
     with (
         task_work("task_ro_e2e"),
+        patch("custom_agents.strands_model_factory.build_strands_model", return_value=sub_model),
         patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE),
         patch("custom_agents.access_runtime.verified_meta_person_id", return_value=ALICE),
     ):
@@ -653,4 +780,16 @@ def test_real_inspect_with_subagent_tool_end_to_end_and_tainted_artifact_read(
     assert any("exa_search" in s for s in payload["taint_sources"])
     taint_row = agent.stores.conversation_store.get_task_provenance_taint("task_ro_e2e")
     assert taint_row is not None and taint_row["external_content_tainted"] is True
+    # Also verify web_artifact_inspect is classified as external tainted via classify_tool_call.
+    is_ext_web, src_web = classify_tool_call(
+        "inspect_with_subagent",
+        tool_result={
+            "status": "success",
+            "inner_calls": [{"tool": "web_artifact_inspect", "ok": True, "refused": False, "tainted": True}],
+            "external_content_tainted": True,
+            "taint_sources": ["readonly_subagent:web_artifact_inspect"],
+        },
+    )
+    assert is_ext_web is True
+    assert "readonly_subagent:web_artifact_inspect" in src_web
 

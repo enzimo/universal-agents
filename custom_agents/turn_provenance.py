@@ -596,17 +596,12 @@ def classify_tool_call(
                 return True, [_OFFLOADED_SUBAGENT_MARKER]
             return True, ["inspect_with_subagent:unknown"]
         subagent_sources: set[str] = set()
-        executed_any = False
         for call in inner_calls:
             if not isinstance(call, Mapping) or call.get("refused") is True:
                 continue
-            executed_any = True
             inner_name = str(call.get("tool") or call.get("name") or "").strip()
             if call.get("tainted") is True:
                 subagent_sources.add(f"readonly_subagent:{inner_name or 'external'}")
-                continue
-            if inner_name in {"file_read", "web_artifact_inspect"}:
-                subagent_sources.add(f"readonly_subagent:{inner_name}")
                 continue
             if inner_name == _INSPECT_ARTIFACT_TOOL_NAME and call.get("tainted") is not False:
                 subagent_sources.add("readonly_subagent:inspect_tool_result_artifact")
@@ -618,12 +613,8 @@ def classify_tool_call(
             )
             if inner_ext:
                 subagent_sources.update(f"readonly_subagent:{src}" for src in inner_sources)
-        if payload.get("timed_out") is True and executed_any:
-            subagent_sources.add("readonly_subagent:timeout")
         if subagent_sources:
             return True, sorted(subagent_sources)
-        if payload.get("status") != "success" and executed_any and payload.get("external_content_tainted") is not False:
-            return True, ["readonly_subagent:error"]
         return False, []
 
     if name == _INSPECT_ARTIFACT_TOOL_NAME:
