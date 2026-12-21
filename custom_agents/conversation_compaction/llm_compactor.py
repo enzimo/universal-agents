@@ -42,6 +42,7 @@ from custom_agents.conversation_compaction.synopsis import (
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
 from custom_agents.person_model_runtime import current_summary_model, new_summary_agent
 from custom_agents.prompt_caching import (
+    build_upkeep_strands_model,
     clone_model_with_cache_config,
     clone_model_without_cache_config,
     resolve_upkeep_reasoning_effort,
@@ -49,7 +50,6 @@ from custom_agents.prompt_caching import (
     sync_learned_model_state,
 )
 from custom_agents.saved_output_retention import with_deleted_outputs_marked
-from custom_agents.strands_model_factory import build_upkeep_strands_model
 from ua_kernel.model_request_options import normalize_model_provider
 
 

@@ -741,6 +741,61 @@ async def stream_with_ttl_fallback(
             active_config = fallback
 
 
+def build_upkeep_strands_model(
+    *,
+    upkeep_provider: Optional[str],
+    upkeep_model_id: Optional[str],
+    default_provider: Optional[str],
+    default_model_id: Optional[str],
+    prompt_caching: Any = None,
+    reasoning_effort: Optional[str] = None,
+    temperature: Optional[float] = None,
+    context_window_tokens: Optional[int] = None,
+    litellm_api_base: Optional[str] = None,
+    litellm_api_mode: str = "chat_completions",
+    openai_codex: Optional[Mapping[str, Any]] = None,
+    xai_oauth: Optional[Mapping[str, Any]] = None,
+    instance_root: Optional[str] = None,
+    disable_cache_config: bool = False,
+) -> Any:
+    """Build an upkeep/fast Strands model with capped reasoning effort and optional cache suppression.
+
+    Shared by conversation compaction, conversation summaries, and disposable
+    read-only inspection sub-agents so upkeep reasoning-effort capping applies
+    uniformly whether a dedicated upkeep model is configured or the caller's
+    default provider/model is reused.
+    """
+    from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
+
+    provider = str(upkeep_provider or default_provider or "").strip()
+    model_id = str(upkeep_model_id or default_model_id or "").strip()
+    if not provider or not model_id:
+        raise ValueError("Upkeep model selection requires a provider and model_id.")
+    upkeep_effort = resolve_upkeep_reasoning_effort(
+        prompt_caching,
+        reasoning_effort,
+        provider=provider,
+        model_id=model_id,
+        default_provider=default_provider,
+        default_model_id=default_model_id,
+    )
+    built = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider=provider,
+            model_id=model_id,
+            temperature=temperature if provider.lower() == "litellm" else None,
+            reasoning_effort=upkeep_effort,
+            context_window_tokens=context_window_tokens,
+            litellm_api_base=litellm_api_base,
+            litellm_api_mode=litellm_api_mode,
+            openai_codex=openai_codex,
+            xai_oauth=xai_oauth,
+            instance_root=instance_root,
+        )
+    )
+    return clone_model_without_cache_config(built) if disable_cache_config else built
+
+
 __all__ = [
     "PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY",
     "PROMPT_CACHE_SCOPE_DOMAIN",
@@ -748,6 +803,7 @@ __all__ = [
     "STRANDS_LEARNED_MODEL_ATTRIBUTES",
     "UPKEEP_AGENT_TYPES",
     "build_cache_config",
+    "build_upkeep_strands_model",
     "clear_missing_scope_key_warnings",
     "clear_prompt_cache_scope_key_cache",
     "clear_rejected_extended_ttl_routes",

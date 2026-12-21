@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from default_values import LLM_DEFAULTS
 from custom_messages.contracts.task_v1 import Task, TaskAnswer
 from custom_messages.enums import TaskHistoryType
-from custom_agents.strands_model_factory import build_upkeep_strands_model
+from custom_agents.prompt_caching import build_upkeep_strands_model
 from storage.turn_attachments import summarize_file_records
 
 

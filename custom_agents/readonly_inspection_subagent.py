@@ -48,6 +48,7 @@ from strands.types._events import ToolResultEvent
 from strands.types.tools import AgentTool, ToolGenerator, ToolSpec, ToolUse
 
 from custom_agents.prompt_caching import (
+    build_upkeep_strands_model,
     clone_model_without_cache_config,
 )
 from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
@@ -580,7 +581,6 @@ def _select_subagent_model(
 
     if (compaction_provider or default_provider) and (compaction_model_id or default_model_id):
         try:
-            from custom_agents.strands_model_factory import build_upkeep_strands_model
             from runtime_settings.runtime_paths import infer_instance_root
 
             return build_upkeep_strands_model(
