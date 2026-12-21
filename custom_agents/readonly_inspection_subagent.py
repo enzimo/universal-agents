@@ -220,6 +220,8 @@ class _InspectionSession:
     parent_tool_use: Any = None
     next_call_index: int = 0
     attempted_calls: int = 0
+    last_step_input_tokens: int = 0
+    pending_step_result_tokens: int = 0
     last_assistant_text: str = ""
     taint_sources_set: set[str] = field(default_factory=set)
     known_mcp_prefixes: tuple[str, ...] = ()
@@ -281,8 +283,10 @@ class _SubagentBudgetHook(HookProvider):
             session.last_assistant_text = msg_text
 
         usage = _extract_stop_response_usage(stop_response)
+        session.pending_step_result_tokens = 0
         if usage is not None:
             inp, out, tot = usage
+            session.last_step_input_tokens = inp
             session.run.input_tokens += inp
             session.run.output_tokens += out
             session.run.total_tokens += tot if tot > 0 else (inp + out)
@@ -298,6 +302,7 @@ class _SubagentBudgetHook(HookProvider):
                 est_in,
                 est_out,
             )
+            session.last_step_input_tokens = est_in
             session.run.input_tokens += est_in
             session.run.output_tokens += est_out
             session.run.total_tokens += est_in + est_out
@@ -448,14 +453,34 @@ class _ReadonlyProxyTool(AgentTool):
             )
             return
 
-        # Reserve the final model step for summarizing once step or soft token ceiling is reached.
-        # For max_steps == 2, allow step 1 to perform a read and reserve step 2 for the summary.
-        wrapup_step = max(2, session.limits.max_steps - 1)
+        # Enforce token and step wrap-up before running another inner tool call:
+        # - Never run a call once max_total_tokens is already spent.
+        # - Refuse further calls once projected next-step tokens (total so far + last step input
+        #   + pending tool results from this step) or 85% of max_total_tokens is reached, or once
+        #   the final step (max_steps) is already underway, so the model produces a summary instead.
+        projected_next_total = (
+            session.run.total_tokens
+            + session.last_step_input_tokens
+            + session.pending_step_result_tokens
+        )
         token_wrapup_threshold = int(session.limits.max_total_tokens * _TOKEN_WRAPUP_RATIO)
-        if session.run.steps >= wrapup_step or (
-            session.limits.max_total_tokens > 0
-            and session.run.total_tokens >= token_wrapup_threshold
-            and session.run.total_tokens < session.limits.max_total_tokens
+        if session.run.total_tokens >= session.limits.max_total_tokens:
+            msg = "Token budget reached; answer now with what you have without calling more tools."
+            session.run.inner_calls.append(
+                {"tool": self._name, "ok": False, "refused": True, "error": msg}
+            )
+            yield ToolResultEvent(
+                {
+                    "toolUseId": tool_use_id,
+                    "status": "error",
+                    "content": [{"text": msg}],
+                }
+            )
+            return
+        if (
+            session.run.steps >= session.limits.max_steps
+            or projected_next_total >= session.limits.max_total_tokens
+            or session.run.total_tokens >= token_wrapup_threshold
         ):
             msg = "This is your last step; answer now with what you have."
             session.run.inner_calls.append(
@@ -555,6 +580,20 @@ class _ReadonlyProxyTool(AgentTool):
         session.run.inner_calls.append(call_record)
 
         rendered_text = _truncate_inner_value(value, session.limits.max_inner_result_chars)
+        session.pending_step_result_tokens += estimate_tokens(rendered_text)
+        projected_after_result = (
+            session.run.total_tokens
+            + session.last_step_input_tokens
+            + session.pending_step_result_tokens
+        )
+        if (
+            session.run.steps >= session.limits.max_steps - 1
+            or projected_after_result >= session.limits.max_total_tokens
+        ):
+            rendered_text = (
+                rendered_text
+                + "\n[Budget notice: Your next reply is your last; answer now without tools.]"
+            )
         yield ToolResultEvent(
             {
                 "toolUseId": tool_use_id,

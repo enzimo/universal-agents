@@ -830,7 +830,7 @@ def test_coding_brief_captures_realistic_long_edits_real_shell_output_late_runs_
         ]
     )
 
-    # Also seed an index-modified file inside projects/app to verify C29's explicit repo folder label.
+    # Also seed an index-modified file inside projects/app to verify the explicit repository-folder label.
     modified_in_repo = app_repo / "src" / "auth.py"
     modified_in_repo.parent.mkdir(parents=True, exist_ok=True)
     modified_in_repo.write_text("changed = True\n", encoding="utf-8")
@@ -886,7 +886,7 @@ def test_coding_brief_captures_realistic_long_edits_real_shell_output_late_runs_
     assert "Modified since last index (in projects/app): src/auth.py" in rendered
     assert "1 failed, 5 passed" in rendered
 
-    # Explicit C27 regression: 40 reads, failing pytest at call 41, then git status and git diff.
+    # Failing pytest after 40 reads, followed by git status and git diff, still shows as the latest verification.
     c27_msgs: list[dict] = []
     for idx in range(MAX_TOOL_CALLS_PER_NOTE):
         cid = f"r_{idx}"
@@ -1309,7 +1309,7 @@ def test_coding_clarity_batched_hysteresis_clearing_frontier_small_unseen_and_ca
     assert messages[: len(prefix_snapshot)] == prefix_snapshot
 
     # 2. High-floor clearing that stays above 56K: next_trigger prevents re-clearing on the next call,
-    #    then reaching next_trigger fires a second coarse clearing batch (C30).
+    #    then reaching next_trigger fires a second coarse clearing batch.
     hf_mgr = FilteredToolResultConversationManager(
         config={"preserve_recent_messages": 4},
         storage=storage,

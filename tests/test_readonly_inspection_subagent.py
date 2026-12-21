@@ -369,7 +369,8 @@ def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
     assert cap_run.inner_calls[1]["refused"] is True
     assert "tool-call limit" in cap_run.inner_calls[1].get("error", "")
 
-    # 4. max_total_tokens stops after step 1 when reported input tokens exceed budget (C31).
+    # 4. Token limit stops the run after the first step when reported input tokens exceed the budget,
+    #    without executing inner tool calls after the budget is spent.
     token_cap_model = _ScriptedSubagentModel(
         [
             {
@@ -403,12 +404,14 @@ def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
     assert tok_run.steps == 1
     assert tok_run.input_tokens == 20_000
     assert tok_run.total_tokens == 20_100
+    assert tok_run.inner_calls[0]["refused"] is True
 
-    # 4b. Step-limit wrap-up reserves the last model call for a cited summary (C32).
+    # 4b. Step-limit wrap-up appends the final-reply notice on step max_steps-1 (including max_steps=2)
+    #     so no read is wasted and the final step answers with a cited summary.
     class _WrapupAwareModel(_ScriptedSubagentModel):
         async def stream(self, messages, tool_specs=None, system_prompt=None, **_kw):
             last_text = json.dumps(messages[-1], default=str) if messages else ""
-            if "This is your last step" in last_text:
+            if "Your next reply is your last" in last_text or "This is your last step" in last_text:
                 yield {"messageStart": {"role": "assistant"}}
                 yield {"contentBlockDelta": {"delta": {"text": "Cited summary from notes.txt after wrap-up notice."}}}
                 yield {"contentBlockStop": {}}
@@ -435,9 +438,68 @@ def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
         )
     assert wrapup_run.status == "success"
     assert wrapup_run.steps == 6
+    assert sum(1 for c in wrapup_run.inner_calls if c["ok"]) == 5
     assert "Cited summary from notes.txt" in wrapup_run.summary
 
-    # 4c. If a model ignores wrap-up and still hits max_steps after emitting text, return status='partial'.
+    # Verify max_steps=2 allows one read on step 1 and wraps up on step 2 with a cited summary.
+    min_step_model = _WrapupAwareModel(
+        [{"tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]}] * 4
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        min_step_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Read once and summarize",
+                allowed_tools=["file_read"],
+                limits=ReadonlyInspectionLimits(max_steps=2),
+                caller_tool_stop=caller_stop,
+                model_override=min_step_model,
+            )
+        )
+    assert min_step_run.status == "success"
+    assert min_step_run.steps == 2
+    assert sum(1 for c in min_step_run.inner_calls if c["ok"]) == 1
+    assert "Cited summary from notes.txt" in min_step_run.summary
+
+    # 4c. Growing per-step usage (4K, 11K, 18K under default 32K budget with large reads)
+    #     triggers projected token wrap-up before the budget is exhausted and executes no post-budget reads.
+    (alice_scope.home / "large.txt").write_text("L" * 24_000, encoding="utf-8")
+    growing_model = _WrapupAwareModel(
+        [
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "large.txt"}}],
+                "usage": {"inputTokens": 4_000, "outputTokens": 100, "totalTokens": 4_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "large.txt"}}],
+                "usage": {"inputTokens": 11_000, "outputTokens": 100, "totalTokens": 11_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "large.txt"}}],
+                "usage": {"inputTokens": 18_000, "outputTokens": 100, "totalTokens": 18_100},
+            },
+        ]
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        growing_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Scan large file under default 32K budget",
+                allowed_tools=["file_read"],
+                caller_tool_stop=caller_stop,
+                model_override=growing_model,
+            )
+        )
+    assert growing_run.status == "success"
+    assert growing_run.summary
+    assert all(not c.get("refused") for c in growing_run.inner_calls)
+    assert len(growing_run.inner_calls) == 2
+
+    # 4d. If a model ignores wrap-up and still hits max_steps after emitting text, return status='partial'.
     partial_model = _ScriptedSubagentModel(
         [
             {"text": "Partial finding: notes.txt has hello world.", "tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]},
@@ -667,8 +729,8 @@ def test_subagent_prefers_upkeep_model_with_reasoning_effort_cap_and_no_cache_co
     assert captured_configs[0].reasoning_effort == "low"
     assert chosen.get_config().get("cache_config") is None
 
-    # When compaction_model_* is unset (default), _select_subagent_model STILL builds via
-    # build_strands_model with capped upkeep reasoning_effort and strips cache_config (C33).
+    # When compaction_model_* is unset (default), _select_subagent_model still builds via
+    # build_strands_model with capped upkeep reasoning_effort and strips cache_config.
     captured_configs.clear()
     fake_agent_default_upkeep = SimpleNamespace(
         id="coder_2",
@@ -792,4 +854,78 @@ def test_real_inspect_with_subagent_tool_end_to_end_and_tainted_artifact_read(
     )
     assert is_ext_web is True
     assert "readonly_subagent:web_artifact_inspect" in src_web
+
+
+def test_turn_telemetry_includes_readonly_subagent_usage_from_request_state() -> None:
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+    from ua_kernel.telemetry_context import TelemetryContext
+
+    emitted: list = []
+    executor = object.__new__(LLMTurnExecutor)
+    executor.logger = logging.getLogger("test_turn_telemetry_subagent")
+    executor.read_settings = lambda: SimpleNamespace(
+        id="coder_1",
+        name="CodeWritingAgent",
+        team_id=TEAM,
+        named_agent_type="CodeWritingAgent",
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+    )
+    executor.effects = SimpleNamespace(
+        telemetry_capture_settings=None,
+        emit_telemetry_turn=lambda record: emitted.append(record),
+    )
+
+    turn = SimpleNamespace(
+        telemetry_context=TelemetryContext(
+            team_id=TEAM,
+            owner_canonical_user_id=ALICE,
+            visibility_scope="person",
+            conversation_id="conv_telem",
+            top_level_task_id="task_telem",
+            task_id="task_telem",
+            parent_task_id=None,
+            objective_id=None,
+            schedule_id=None,
+            agent_id="coder_1",
+            agent_name="CodeWritingAgent",
+            named_agent_type="CodeWritingAgent",
+        ),
+        assembly=None,
+        failover_occurred=False,
+        failover_from_model=None,
+        failover_to_model=None,
+        failover_reason=None,
+    )
+    invocation_state = {
+        "request_state": {
+            "readonly_subagent_usage": {
+                "runs": 2,
+                "steps": 5,
+                "tool_calls": 7,
+                "input_tokens": 14_200,
+                "output_tokens": 640,
+                "total_tokens": 14_840,
+            }
+        }
+    }
+
+    executor._emit_turn_telemetry(
+        turn,
+        turn_id="turn_sub_telem_1",
+        outcome="success",
+        elapsed_ms=250,
+        invocation_state=invocation_state,
+    )
+    assert len(emitted) == 1
+    raw_meta = emitted[0].get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else json.loads(emitted[0]["metadata_json"])
+    assert meta["readonly_subagent_usage"] == {
+        "runs": 2,
+        "steps": 5,
+        "tool_calls": 7,
+        "input_tokens": 14_200,
+        "output_tokens": 640,
+        "total_tokens": 14_840,
+    }
 

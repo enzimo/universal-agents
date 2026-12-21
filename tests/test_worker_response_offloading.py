@@ -507,7 +507,7 @@ def test_inspect_tool_result_artifact_after_objective_handoff_and_provenance_cla
 def test_handle_subtask_response_offloads_preserves_forward_subtask_after_purge_and_bounds_inspect_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """End-to-end A1 wiring: handle_subtask_response offloads, forward_subtask survives purge, inspect_work_ledger stays bounded."""
+    """End-to-end wiring: handle_subtask_response offloads, forward_subtask survives purge, inspect_work_ledger stays bounded."""
     settings = _storage_settings(tmp_path, "e2e_a1.db")
     art_repo = create_artifact_repository(settings)
     conv_store = ConversationStore(
@@ -567,7 +567,7 @@ def test_handle_subtask_response_offloads_preserves_forward_subtask_after_purge_
     )
     tm.update_main_task_state(subtask_id, ProgressState.IN_PROGRESS, "2026-01-01T00:00:02+00:00")
 
-    # Simulate an oversized worker answer (200K+ chars containing the marker string, proving C14 cannot bypass offloading).
+    # Simulate an oversized worker answer (200K+ chars containing the marker string, proving untrusted text cannot bypass offloading).
     full_worker_answer = '"offloaded_worker_response": true\n' + _large_answer(
         "Decoded large worker file report", lines_count=2000
     )
