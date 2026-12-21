@@ -36,6 +36,19 @@ code. Expressions are limited in size (for example 2,000 characters and exact
 powers up to exponent 10,000), and a calculation that runs longer than 10
 seconds is stopped with an error the agent can act on.
 
+Every agent also holds `inspect_with_subagent` (`fn:readonly_inspection`, part
+of the standard `agent_runtime` tool set): a bounded, read-only inspection
+helper that scans multiple workspace files, offloaded artifacts, knowledge
+pages, or conversation/task history in a disposable context and returns only a
+compact cited summary. It runs strictly within the intersection of a fixed
+read-only allowlist and the tools the calling agent already holds (never write,
+shell, Python execution, delegation, MCP, or recursive tools), checks every
+inner call through the same access and person/team/workspace/artifact ownership
+guards as a direct call, enforces hard step, tool-call, token, and timeout caps
+with upkeep reasoning-effort limits, and propagates external-content taint back
+to the calling task's provenance record. Its usage is recorded in turn
+telemetry metadata (`readonly_subagent_usage`) and structured runtime logs.
+
 When authorization is enabled, an agent's tool list follows its access: it
 starts with its role's standard tools (including web research, which is part
 of internet access) and gets each other tool once it holds access for the

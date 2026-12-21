@@ -1633,6 +1633,33 @@ conversation history crosses a clarity ceiling:
   selects the clarity watermark profile (`"chat"`, `"objective"`, or
   `"coding"`). Smaller/local models compact around 24K–32K active history
   tokens and frontier models around 40K–48K tokens unless overridden.
+  - **Automatic `"coding"` selection and override order:** `CodeWritingAgent`
+    and any non-lead agent definition declaring `workload_profile: coding`
+    automatically use `"coding"` when the team-wide setting stays at its
+    default `"chat"`. Explicit overrides take precedence in this order:
+    (1) per-agent `agent_types.<Type>.agent.conversation_compactor.options.workload_profile`
+    (for example setting `"chat"` under `agent_types.CodeWritingAgent` to opt
+    out), (2) the `CONTEXT_COMPACTION_WORKLOAD_PROFILE` environment variable,
+    and (3) a non-default team-wide setting such as `"objective"`. Leaving the
+    team-wide setting at `"chat"` does not opt coding specialists out.
+  - **What `"coding"` enables:** In addition to coding compaction watermarks,
+    coding turns append a bounded, pure-Python workspace/git and recent
+    verification brief to Layer 4 (`CODING WORKSPACE STATE`, strictly within
+    the verified person's workspace scope) and enable batched hysteresis
+    clearing of stale already-seen tool results in
+    `agent.inner_loop_context.coding_clarity_clearing` (default `56000` ->
+    `32000` tokens for models with windows above `64000`, and `30000` ->
+    `18000` tokens for models at or below `64000`, leaving unseen tool results
+    untouched and prompt-cache prefixes unchanged between batches).
+  - **Memory review scope for coding specialists:** `MemReviewAgent` post-turn
+    and pre-compaction enqueueing skip turns belonging to non-lead coding
+    specialists (`CodeWritingAgent` and definitions declaring
+    `workload_profile: coding`, including direct person-to-coder turns). This
+    skip follows the agent's specialist identity rather than the compactor
+    setting, so setting the team-wide compactor to `"coding"` does not silence
+    memory review for non-coding workers or TeamLead, and a per-agent
+    compaction opt-out changes compaction and clearing without re-enabling
+    memory review on coding specialists.
 - `agent.conversation_compactor.options.max_active_history_tokens` /
   `target_active_history_tokens` (default `null`): optional explicit token
   ceiling and post-batch target; `null` derives both from the active model tier
@@ -2008,7 +2035,13 @@ Validate definitions before restart:
 
 Agent YAML lists the tools a type works with under `default_tools`, as tool
 catalog ids or tool set ids (`ua_definitions/agent_definitions/builtins.yaml`
-has examples); it cannot import arbitrary Python tools. With authorization on,
+has examples); it cannot import arbitrary Python tools. Specialist definitions
+may also set an optional `workload_profile` field (`"chat"`, `"objective"`, or
+`"coding"`); setting `workload_profile: coding` on a team-defined coding
+specialist enables automatic `"coding"` profile selection (Layer-4 workspace
+state, batched stale tool-result clearing, and coding-worker memory review
+exclusion) unless an operator explicitly overrides that type under
+`agent_types.<AgentType>`. With authorization on,
 `default_tools` only tell TeamLead what to give a new type, and the agent's
 tools follow the access it holds; with it off, they are the agent's tools. The
 removed fields `tool_capabilities` and `capability_registry_ids` are refused
