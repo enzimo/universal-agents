@@ -63,6 +63,7 @@ from custom_tools.providers.tool_loading import PROVIDER as TOOL_LOADING_PROVIDE
 from custom_tools.providers.tool_setup import PROVIDER as TOOL_SETUP_PROVIDER
 from custom_tools.providers.worker_pools import PROVIDER as WORKER_POOLS_PROVIDER
 from custom_tools.python_env_tool import python_env
+from custom_tools.readonly_inspection_tools import PROVIDER as READONLY_INSPECTION_PROVIDER
 from custom_tools.secure_cli_tool import secure_cli
 from custom_tools.single_page_site_tools import publish_single_page_site
 from custom_tools.tool_result_artifact_tools import inspect_tool_result_artifact
@@ -128,6 +129,7 @@ TOOL_PROVIDERS = (
     CHANGE_REVIEW_PROVIDER,
     TOOL_LOADING_PROVIDER,
     TOOL_SCRIPTS_PROVIDER,
+    READONLY_INSPECTION_PROVIDER,
     TOOL_SETUP_PROVIDER,
     CHANGES_PROVIDER,
     ACCESS_PROPOSALS_PROVIDER,

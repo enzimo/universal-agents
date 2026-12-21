@@ -49,7 +49,9 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # and scoped read-only telemetry inspection (fn:telemetry: get_telemetry_summary, get_telemetry_usage,
     # get_telemetry_observations, search_telemetry_actions, get_telemetry_timeline,
     # list_telemetry_traces, get_telemetry_trace) added 7 tools (204 total).
-    assert len(ALL_PROVIDER_TOOLS) == 204
+    # Bounded read-only sub-agent inspection (fn:readonly_inspection: inspect_with_subagent)
+    # added 1 tool (205 total).
+    assert len(ALL_PROVIDER_TOOLS) == 205
 
 
 def test_provider_rejects_module_with_multiple_operations():

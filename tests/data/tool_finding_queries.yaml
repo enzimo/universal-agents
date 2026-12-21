@@ -254,6 +254,11 @@ tools:
       - chain several read-only lookups in one step
       - run a small script that calls my tools and filters the results
       - loop over results and return only a summary
+  fn:readonly_inspection:
+    queries:
+      - inspect many files with a read-only sub-agent and return a cited summary
+      - scan large artifacts in a disposable context without bloating my conversation
+      - run a bounded read-only inspection sub-agent over files or history
   fn:tool_setup:
     queries:
       - set up the tools this request needs for the person

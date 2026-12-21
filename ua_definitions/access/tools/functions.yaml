@@ -765,6 +765,19 @@ tools:
     functions:
       run_tool_script: read
 
+  # Bounded, disposable-context read-only sub-agent inspection
+  # (custom_agents.readonly_inspection_subagent). Runs only the intersection of
+  # a fixed read-only allowlist and the caller's held/offered tools, through
+  # tool_script_runtime.check_call and execute_call so all access, budget, and
+  # person/team/workspace/artifact ownership boundaries remain enforced.
+  - tool_id: fn:readonly_inspection
+    provider: readonly_inspection
+    display_name: Read-only sub-agent inspection
+    description: Run a bounded read-only sub-agent over files, artifacts, knowledge, or history and return a compact cited summary.
+    tool_sets: [agent_runtime]
+    functions:
+      inspect_with_subagent: read
+
   # The team lead sets up the tools a request needs in one call, without asking
   # the person first (owner's decision 2026-09-28): trusted code checks access
   # for itself, a worker and the person, the person's sign-in or linked

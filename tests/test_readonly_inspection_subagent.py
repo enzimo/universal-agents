@@ -1,0 +1,656 @@
+"""Tests for bounded, disposable-context read-only sub-agent inspection (inspect_with_subagent)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from strands.hooks import BeforeToolCallEvent
+from strands.models import Model
+
+import custom_tools.registry  # noqa: F401
+from access_catalog.catalog import load_catalog
+from custom_agents import access_runtime
+from custom_agents.readonly_inspection_subagent import (
+    HARD_MAX_STEPS,
+    HARD_MAX_SUMMARY_CHARS,
+    HARD_MAX_TIMEOUT_SECONDS,
+    HARD_MAX_TOOL_CALLS,
+    HARD_MAX_TOTAL_TOKENS,
+    READONLY_SUBAGENT_ALLOWED_TOOLS,
+    ReadonlyInspectionLimits,
+    _IN_READONLY_INSPECTION_SUBAGENT,
+    _select_subagent_model,
+    run_readonly_inspection,
+)
+from custom_agents.strands_team import AGENT_TYPE_MAP, create_strands_agent
+from custom_agents.tool_index import MAX_INDEX_SENTENCE_CHARS, SCRIPT_EXCLUDED_TOOLS, first_sentence, script_inputs
+from custom_agents.turn_provenance import (
+    classify_tool_call,
+    inspect_strands_messages_provenance,
+)
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, RequesterType
+from custom_tools.readonly_inspection_tools import inspect_with_subagent
+from custom_tools.tool_stop import ToolStop
+from tests.task_work_support import set_agent_ref
+from ua_kernel.instance_layout import InstanceLayout, workspace_scope
+
+CATALOG = load_catalog(None)
+TEAM = "team_ro_inspect"
+ALICE = "usr_alice"
+BOB = "usr_bob"
+
+
+class _ScriptedSubagentModel(Model):
+    """Deterministic Strands Model driving tool_use and final-text responses."""
+
+    def __init__(self, steps: list[dict], *, sleep_seconds: float = 0.0) -> None:
+        self.config: dict = {"cache_config": {"enabled": True, "ttl": "5m"}}
+        self._steps = list(steps)
+        self._sleep_seconds = sleep_seconds
+        self.seen_tool_specs: list[list[str]] = []
+        self.seen_messages: list[list[dict]] = []
+
+    def update_config(self, **kwargs) -> None:
+        self.config.update(kwargs)
+
+    def get_config(self) -> dict:
+        return dict(self.config)
+
+    async def structured_output(self, *_a, **_k):
+        raise NotImplementedError
+
+    async def stream(self, messages, tool_specs=None, system_prompt=None, **_kw):
+        del system_prompt
+        self.seen_tool_specs.append(sorted(spec["name"] for spec in (tool_specs or [])))
+        self.seen_messages.append(list(messages))
+        if self._sleep_seconds > 0:
+            await asyncio.sleep(self._sleep_seconds)
+        idx = min(len(self.seen_tool_specs) - 1, len(self._steps) - 1)
+        step = self._steps[idx]
+        yield {"messageStart": {"role": "assistant"}}
+        if "tool_calls" in step:
+            for call_idx, call in enumerate(step["tool_calls"]):
+                tid = call.get("id") or f"sub_call_{idx}_{call_idx}"
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": tid, "name": call["name"]}}}}
+                yield {
+                    "contentBlockDelta": {
+                        "delta": {"toolUse": {"input": json.dumps(call.get("input") or {})}}
+                    }
+                }
+                yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            if "usage" in step:
+                yield {"metadata": {"usage": step["usage"]}}
+            return
+        yield {"contentBlockDelta": {"delta": {"text": str(step.get("text") or "")}}}
+        yield {"contentBlockStop": {}}
+        yield {"messageStop": {"stopReason": "end_turn"}}
+        if "usage" in step:
+            yield {"metadata": {"usage": step["usage"]}}
+
+
+def _build_real_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, agent_type: str = "CodeWritingAgent"):
+    instance_root = tmp_path / "instance"
+    db_path = tmp_path / f"{agent_type}.db"
+    monkeypatch.setenv("TEAM_INSTANCE_ROOT", str(instance_root))
+    cfg = dict(AGENT_TYPE_MAP[agent_type])
+    cfg.update(
+        {
+            "team_id": TEAM,
+            "is_team_lead": agent_type == "TeamArchitect",
+            "named_agent_type": agent_type,
+            "authorization_config": {"enabled": False},
+            "task_history_db_path": str(db_path),
+            "storage_sqlite_path": str(db_path),
+            "instance_root": str(instance_root),
+            "workspace_dir": str(InstanceLayout.at(instance_root).workspaces_dir),
+            "compaction_model_provider": None,
+            "compaction_model_id": None,
+        }
+    )
+    stub_main = _ScriptedSubagentModel([{"text": "main"}])
+    with patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=stub_main):
+        agent = create_strands_agent(cfg)
+    set_agent_ref(agent)
+    return agent, InstanceLayout.at(instance_root)
+
+
+def _bind_verified_person_task(agent, *, task_id: str, person_id: str) -> Task:
+    task = Task(task_id=task_id, problem_statement="Inspect files", task_type=MessageMetaType.REQUEST)
+    header = MessageHeader(
+        message_id=f"msg_{task_id}",
+        from_agent_id="gateway",
+        response_routing_key="gateway",
+        timestamp="2026-01-01T00:00:00+00:00",
+    )
+    meta = MessageMeta(
+        conversation_id=f"conv_{task_id}",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=person_id),
+    )
+    agent.task_manager.add_task(task, header=header, meta=meta, owner_person_id=person_id)
+    agent.task_manager.task_state.current_in_progress_task_id = task_id
+    return task
+
+
+def test_catalog_provider_and_script_exclusion_invariants() -> None:
+    tool = CATALOG.tools["fn:readonly_inspection"]
+    assert tool.tool_sets == ("agent_runtime",)
+    assert CATALOG.functions["inspect_with_subagent"].tool_id == "fn:readonly_inspection"
+    assert "fn:readonly_inspection" in SCRIPT_EXCLUDED_TOOLS
+    assert script_inputs(CATALOG, "inspect_with_subagent") is None
+    assert not (
+        READONLY_SUBAGENT_ALLOWED_TOOLS
+        & {"file_write", "file_move", "shell", "python_env", "delegate_to_agent", "call_tool", "run_tool_script", "inspect_with_subagent"}
+    )
+    doc_first = first_sentence(getattr(inspect_with_subagent, "tool_spec", {}).get("description", ""))
+    assert doc_first and len(doc_first) <= MAX_INDEX_SENTENCE_CHARS
+
+    # Verify hard upper-bound clamping.
+    clamped = ReadonlyInspectionLimits(
+        max_steps=999,
+        max_tool_calls=999,
+        max_total_tokens=999_999,
+        timeout_seconds=999.0,
+        max_summary_chars=99_999,
+    ).clamped()
+    assert clamped.max_steps == HARD_MAX_STEPS
+    assert clamped.max_tool_calls == HARD_MAX_TOOL_CALLS
+    assert clamped.max_total_tokens == HARD_MAX_TOTAL_TOKENS
+    assert clamped.timeout_seconds == HARD_MAX_TIMEOUT_SECONDS
+    assert clamped.max_summary_chars == HARD_MAX_SUMMARY_CHARS
+
+
+def test_disposable_subagent_scans_files_enforces_readonly_intersection_and_records_durable_taint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decided_tools: list[str] = []
+    orig_before = access_runtime.AccessDecisionHook.before_tool_call
+
+    async def _watch(self, event: BeforeToolCallEvent) -> None:
+        decided_tools.append(str(event.tool_use.get("name")))
+        await orig_before(self, event)
+
+    monkeypatch.setattr(access_runtime.AccessDecisionHook, "before_tool_call", _watch)
+
+    agent, layout = _build_real_agent(tmp_path, monkeypatch)
+    _bind_verified_person_task(agent, task_id="task_ro_scan_1", person_id=ALICE)
+
+    # Seed Alice's workspace files and Bob's private file.
+    alice_scope = workspace_scope(layout.workspaces_dir, ALICE)
+    (alice_scope.home / "src").mkdir(parents=True, exist_ok=True)
+    (alice_scope.home / "src" / "a.py").write_text("ALPHA_TOKEN = 'alpha-123'\n", encoding="utf-8")
+    (alice_scope.home / "src" / "b.py").write_text("BETA_TOKEN = 'beta-456'\n", encoding="utf-8")
+
+    bob_scope = workspace_scope(layout.workspaces_dir, BOB)
+    bob_scope.home.mkdir(parents=True, exist_ok=True)
+    bob_secret = bob_scope.home / "secret.txt"
+    bob_secret.write_text("BOB_PRIVATE_SECRET\n", encoding="utf-8")
+
+    sub_model = _ScriptedSubagentModel(
+        [
+            {
+                "tool_calls": [
+                    {"name": "file_read", "input": {"path": "src/a.py"}},
+                    {"name": "file_read", "input": {"path": "src/b.py"}},
+                    {"name": "file_read", "input": {"path": str(bob_secret)}},
+                ],
+                "usage": {"inputTokens": 400, "outputTokens": 120, "totalTokens": 520},
+            },
+            {
+                "text": "Found ALPHA_TOKEN in src/a.py:1 and BETA_TOKEN in src/b.py:1; Bob's file was refused.",
+                "usage": {"inputTokens": 600, "outputTokens": 80, "totalTokens": 680},
+            },
+        ]
+    )
+
+    caller_strands = agent.strands_runtime.strands_agent
+    caller_strands.messages = [{"role": "user", "content": [{"text": "parent turn message"}]}]
+    invocation_state: dict = {"request_state": {}}
+    caller_stop = ToolStop(agent_id=agent.id, task_id="task_ro_scan_1")
+
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                invocation_state,
+                question="Where are ALPHA_TOKEN and BETA_TOKEN defined?",
+                target_hints=["src/a.py", "src/b.py"],
+                allowed_tools=["file_read", "file_write", "shell", "inspect_with_subagent", "run_tool_script"],
+                caller_tool_stop=caller_stop,
+                model_override=sub_model,
+            )
+        )
+
+    assert run.status == "success"
+    assert "ALPHA_TOKEN" in run.summary
+    # Strict read-only intersection: mutating/execution/recursive tools were stripped!
+    assert run.allowed_tools == ["file_read"]
+    assert set(run.ignored_requested_tools) >= {"file_write", "shell", "inspect_with_subagent", "run_tool_script"}
+    assert sub_model.seen_tool_specs[0] == ["file_read"]
+    # Every inner call passed through AccessDecisionHook on the caller's Strands agent!
+    assert decided_tools.count("file_read") == 3
+    # Bob's private file was refused by workspace ownership boundary!
+    assert run.inner_calls[0]["ok"] is True
+    assert run.inner_calls[1]["ok"] is True
+    assert run.inner_calls[2]["ok"] is False
+    # Caller's main message transcript stayed completely clean (disposable context)!
+    assert len(caller_strands.messages) == 1
+    assert "ALPHA_TOKEN" not in str(caller_strands.messages)
+    # Caller request_state tracked sub-agent usage!
+    assert invocation_state["request_state"]["readonly_subagent_usage"]["runs"] == 1
+    assert invocation_state["request_state"]["readonly_subagent_usage"]["tool_calls"] == 3
+    assert invocation_state["request_state"]["readonly_subagent_usage"]["steps"] == 2
+    assert not caller_stop.is_requested()
+
+    # Conservative durable taint: file_read tainted the run and persisted into ConversationStore!
+    assert run.external_content_tainted is True
+    assert "readonly_subagent:file_read" in run.taint_sources
+    row = agent.stores.conversation_store.get_task_provenance_taint("task_ro_scan_1")
+    assert row is not None
+    assert row["external_content_tainted"] is True
+    assert "readonly_subagent:file_read" in row["taint_sources"]
+
+    # Turn provenance unwrapping classifies inspect_with_subagent accurately.
+    is_ext, sources = classify_tool_call("inspect_with_subagent", tool_result=run.payload())
+    assert is_ext is True
+    assert "readonly_subagent:file_read" in sources
+
+
+def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    deny_flag = {"active": False}
+    orig_before = access_runtime.AccessDecisionHook.before_tool_call
+
+    async def _conditional_deny(self, event: BeforeToolCallEvent) -> None:
+        if deny_flag["active"]:
+            event.cancel_tool = "Access denied by policy for test"
+            return
+        await orig_before(self, event)
+
+    monkeypatch.setattr(access_runtime.AccessDecisionHook, "before_tool_call", _conditional_deny)
+
+    agent, layout = _build_real_agent(tmp_path, monkeypatch)
+    _bind_verified_person_task(agent, task_id="task_ro_caps", person_id=ALICE)
+    alice_scope = workspace_scope(layout.workspaces_dir, ALICE)
+    alice_scope.home.mkdir(parents=True, exist_ok=True)
+    (alice_scope.home / "notes.txt").write_text("hello world\n", encoding="utf-8")
+
+    caller_strands = agent.strands_runtime.strands_agent
+    caller_stop = ToolStop(agent_id=agent.id, task_id="task_ro_caps")
+
+    # 1. Recursion guard refuses nested call immediately without running tools.
+    tok = _IN_READONLY_INSPECTION_SUBAGENT.set(True)
+    try:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            rec_run = asyncio.run(
+                run_readonly_inspection(
+                    agent,
+                    caller_strands,
+                    {"request_state": {}},
+                    question="Recursive attempt",
+                    caller_tool_stop=caller_stop,
+                )
+            )
+    finally:
+        _IN_READONLY_INSPECTION_SUBAGENT.reset(tok)
+    assert rec_run.status == "error"
+    assert "Recursive" in (rec_run.error or "")
+    assert rec_run.no_tools_executed is True
+    assert "event=readonly_subagent_recursion_refused" in caplog.text
+    assert classify_tool_call("inspect_with_subagent", tool_result=rec_run.payload()) == (False, [])
+
+    # 2. AccessDecisionHook refusal on caller's agent blocks inner call inside sub-agent.
+    deny_flag["active"] = True
+    try:
+        with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+            deny_model = _ScriptedSubagentModel(
+                [
+                    {"tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]},
+                    {"text": "Access was denied."},
+                ]
+            )
+            deny_run = asyncio.run(
+                run_readonly_inspection(
+                    agent,
+                    caller_strands,
+                    {"request_state": {}},
+                    question="Read notes.txt",
+                    allowed_tools=["file_read"],
+                    caller_tool_stop=caller_stop,
+                    model_override=deny_model,
+                )
+            )
+    finally:
+        deny_flag["active"] = False
+    assert deny_run.inner_calls[0]["ok"] is False
+    assert "Access denied by policy for test" in deny_run.inner_calls[0].get("error", "")
+
+    # 3. max_tool_calls=1 refuses the 2nd tool call cleanly.
+    cap_model = _ScriptedSubagentModel(
+        [
+            {
+                "tool_calls": [
+                    {"name": "file_read", "input": {"path": "notes.txt"}},
+                    {"name": "file_read", "input": {"path": "notes.txt"}},
+                ]
+            },
+            {"text": "Done after cap."},
+        ]
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        cap_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Read twice",
+                allowed_tools=["file_read"],
+                limits=ReadonlyInspectionLimits(max_tool_calls=1),
+                caller_tool_stop=caller_stop,
+                model_override=cap_model,
+            )
+        )
+    assert cap_run.inner_calls[0]["ok"] is True
+    assert cap_run.inner_calls[1]["refused"] is True
+    assert "tool-call limit" in cap_run.inner_calls[1].get("error", "")
+
+    # 4. max_steps=1 stops at step budget before the 2nd model call.
+    step_model = _ScriptedSubagentModel(
+        [
+            {"tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]},
+            {"text": "Should never reach step 2"},
+        ]
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        step_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Step cap check",
+                allowed_tools=["file_read"],
+                limits=ReadonlyInspectionLimits(max_steps=1),
+                caller_tool_stop=caller_stop,
+                model_override=step_model,
+            )
+        )
+    assert step_run.status == "error"
+    assert step_run.stopped == "max_steps_reached"
+    assert step_run.steps == 1
+
+    # 5. Timeout after a file_read flushes durable taint in finally and does NOT cancel caller_stop!
+    _bind_verified_person_task(agent, task_id="task_ro_timeout", person_id=ALICE)
+    timeout_stop = ToolStop(agent_id=agent.id, task_id="task_ro_timeout")
+
+    class _ReadThenHangModel(_ScriptedSubagentModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **_kw):
+            if len(self.seen_tool_specs) == 1:
+                await asyncio.sleep(5.0)
+            async for ev in super().stream(messages, tool_specs=tool_specs, system_prompt=system_prompt, **_kw):
+                yield ev
+
+    hang_model = _ReadThenHangModel(
+        [
+            {"tool_calls": [{"name": "file_read", "input": {"path": "notes.txt"}}]},
+            {"text": "never reached"},
+        ]
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        to_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Timeout check",
+                allowed_tools=["file_read"],
+                limits=ReadonlyInspectionLimits(timeout_seconds=1.0),
+                caller_tool_stop=timeout_stop,
+                model_override=hang_model,
+            )
+        )
+    assert to_run.status == "error"
+    assert to_run.timed_out is True
+    assert to_run.stopped == "timeout"
+    assert not timeout_stop.is_requested()  # Caller turn MUST NOT be cancelled!
+    assert to_run.external_content_tainted is True
+    taint_row = agent.stores.conversation_store.get_task_provenance_taint("task_ro_timeout")
+    assert taint_row is not None and taint_row["external_content_tainted"] is True
+
+    # 6. Pre-requested caller ToolStop refuses immediately without running model calls.
+    stopped_handle = ToolStop(agent_id=agent.id, task_id="task_ro_stopped")
+    stopped_handle.request("user_cancelled")
+    stopped_run = asyncio.run(
+        run_readonly_inspection(
+            agent,
+            caller_strands,
+            {"request_state": {}},
+            question="Should stop immediately",
+            caller_tool_stop=stopped_handle,
+            model_override=_ScriptedSubagentModel([{"text": "never"}]),
+        )
+    )
+    assert stopped_run.status == "error"
+    assert stopped_run.stopped == "caller_task_stopped"
+    assert stopped_run.steps == 0
+
+    # 7. Summary truncation respects max_summary_chars.
+    long_summary_model = _ScriptedSubagentModel([{"text": "S" * 1000}])
+    trunc_run = asyncio.run(
+        run_readonly_inspection(
+            agent,
+            caller_strands,
+            {"request_state": {}},
+            question="Truncate summary",
+            allowed_tools=["file_read"],
+            limits=ReadonlyInspectionLimits(max_summary_chars=300),
+            caller_tool_stop=caller_stop,
+            model_override=long_summary_model,
+        )
+    )
+    assert trunc_run.status == "success"
+    assert len(trunc_run.summary) <= 300
+
+
+def test_clean_internal_reads_stay_untainted_while_offloaded_or_tainted_artifact_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, _layout = _build_real_agent(tmp_path, monkeypatch)
+    _bind_verified_person_task(agent, task_id="task_ro_clean", person_id=ALICE)
+    caller_strands = agent.strands_runtime.strands_agent
+
+    # Sub-agent reads ONLY an internal clean tool (get_execution_digest).
+    clean_model = _ScriptedSubagentModel(
+        [
+            {"tool_calls": [{"name": "get_execution_digest", "input": {}}]},
+            {"text": "Execution digest is clean."},
+        ]
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        clean_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Summarize current execution digest",
+                allowed_tools=["get_execution_digest"],
+                caller_tool_stop=ToolStop(agent_id=agent.id, task_id="task_ro_clean"),
+                model_override=clean_model,
+            )
+        )
+    assert clean_run.status == "success"
+    assert clean_run.external_content_tainted is False
+    assert clean_run.taint_sources == []
+    assert classify_tool_call("inspect_with_subagent", tool_result=clean_run.payload()) == (False, [])
+
+    # Missing/unparseable or offloaded inspect_with_subagent payload fails closed in classify_tool_call.
+    assert classify_tool_call("inspect_with_subagent", tool_result=None)[0] is True
+    offloaded_stub = {
+        "content": [
+            {
+                "text": json.dumps(
+                    {
+                        "offloaded": True,
+                        "artifact_manifest_path": "/tmp/state/tool_results/subagent/manifest.json",
+                    }
+                )
+            }
+        ]
+    }
+    ext_off, src_off = classify_tool_call("inspect_with_subagent", tool_result=offloaded_stub)
+    assert ext_off is True
+    assert src_off == ["inspect_with_subagent:offloaded"]
+
+    # When pre-offload durable provenance already proved clean, inspect_strands_messages_provenance trusts it.
+    msgs = [
+        {"role": "assistant", "content": [{"toolUse": {"toolUseId": "sub1", "name": "inspect_with_subagent", "input": {"question": "q"}}}]},
+        {"role": "user", "content": [{"toolResult": {"toolUseId": "sub1", "status": "success", "content": offloaded_stub["content"]}}]},
+    ]
+    _, tainted_no_durable, _ = inspect_strands_messages_provenance(msgs, trust_durable_for_offloaded_scripts=False)
+    _, tainted_with_durable, _ = inspect_strands_messages_provenance(msgs, trust_durable_for_offloaded_scripts=True)
+    assert tainted_no_durable is True
+    assert tainted_with_durable is False
+
+
+def test_subagent_prefers_upkeep_model_with_reasoning_effort_cap_and_no_cache_config() -> None:
+    captured_configs: list = []
+
+    class _FakeBuiltModel:
+        def __init__(self, cfg):
+            self.config = {"cache_config": {"enabled": True}, "model_id": cfg.model_id}
+
+        def get_config(self):
+            return dict(self.config)
+
+    def _fake_build(cfg):
+        captured_configs.append(cfg)
+        return _FakeBuiltModel(cfg)
+
+    fake_agent = SimpleNamespace(
+        id="coder_1",
+        compaction_model_provider="openai",
+        compaction_model_id="gpt-5-mini",
+        model_provider="anthropic",
+        model_id="claude-opus-4-6",
+        reasoning_effort="high",
+        temperature=0.2,
+        prompt_caching={"upkeep_reasoning_effort": "low"},
+        litellm_api_base=None,
+        litellm_api_mode=None,
+        openai_codex=None,
+        xai_oauth=None,
+        workspace_dir=".",
+    )
+    fake_caller = SimpleNamespace(model=_ScriptedSubagentModel([{"text": "fallback"}]))
+
+    with patch("custom_agents.strands_model_factory.build_strands_model", side_effect=_fake_build):
+        chosen = _select_subagent_model(fake_agent, fake_caller)
+
+    assert len(captured_configs) == 1
+    assert captured_configs[0].provider == "openai"
+    assert captured_configs[0].model_id == "gpt-5-mini"
+    assert captured_configs[0].reasoning_effort == "low"
+    assert chosen.get_config().get("cache_config") is None
+
+    # Fallback to caller model still strips cache_config.
+    fake_agent_no_upkeep = SimpleNamespace(
+        id="coder_2",
+        compaction_model_provider=None,
+        compaction_model_id=None,
+    )
+    fallback_chosen = _select_subagent_model(fake_agent_no_upkeep, fake_caller)
+    assert fallback_chosen.get_config().get("cache_config") is None
+
+
+def test_real_inspect_with_subagent_tool_end_to_end_and_tainted_artifact_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
+
+    agent, layout = _build_real_agent(tmp_path, monkeypatch)
+    _bind_verified_person_task(agent, task_id="task_ro_e2e", person_id=ALICE)
+
+    # Write a tainted tool-result artifact (origin tool = exa_search) owned by Alice on task_ro_e2e.
+    storage = TaskAwareWorkspaceStorage(
+        artifact_root=layout.tool_results_dir,
+        agent_id=agent.id,
+        team_id=TEAM,
+    )
+    stored = storage.write_artifact(
+        result={"content": [{"text": "External web search finding: CVE-2026-9999 affects parser."}]},
+        identity={
+            "agent_id": agent.id,
+            "team_id": TEAM,
+            "task_id": "task_ro_e2e",
+            "owner_canonical_user_id": ALICE,
+        },
+        tool_name="exa_search",
+        tool_use_id="call_exa_1",
+        reason="oversized_result",
+        details={"external_content_tainted": True, "taint_sources": ["exa_search"]},
+    )
+    manifest_path = str(stored["artifact_manifest_path"])
+
+    sub_model = _ScriptedSubagentModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "name": "inspect_tool_result_artifact",
+                        "input": {
+                            "manifest_path": manifest_path,
+                            "action": "head",
+                            "max_lines": 50,
+                        },
+                    }
+                ]
+            },
+            {"text": f"Found CVE-2026-9999 in artifact {manifest_path}."},
+        ]
+    )
+
+    from custom_tools.runtime_context import task_work
+    from ua_kernel.ports.tool_stop import TOOL_STOP_STATE_KEY
+
+    caller_strands = agent.strands_runtime.strands_agent
+    caller_strands.model = sub_model
+    e2e_stop = ToolStop(agent_id=agent.id, task_id="task_ro_e2e")
+    tool_ctx = SimpleNamespace(
+        agent=caller_strands,
+        tool_use={"toolUseId": "outer_sub_1", "name": "inspect_with_subagent", "input": {"question": "What CVE?"}},
+        invocation_state={"request_state": {}, TOOL_STOP_STATE_KEY: e2e_stop},
+    )
+
+    with (
+        task_work("task_ro_e2e"),
+        patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE),
+        patch("custom_agents.access_runtime.verified_meta_person_id", return_value=ALICE),
+    ):
+        tool_result = asyncio.run(
+            inspect_with_subagent._tool_func(
+                question="What CVE was found in the artifact?",
+                tool_context=tool_ctx,
+                target_hints=[manifest_path],
+                allowed_tools=["inspect_tool_result_artifact"],
+            )
+        )
+
+    assert tool_result["status"] == "success"
+    payload = json.loads(tool_result["content"][0]["text"])
+    assert "CVE-2026-9999" in payload["summary"]
+    assert payload["external_content_tainted"] is True
+    assert any("exa_search" in s for s in payload["taint_sources"])
+    taint_row = agent.stores.conversation_store.get_task_provenance_taint("task_ro_e2e")
+    assert taint_row is not None and taint_row["external_content_tainted"] is True
+
