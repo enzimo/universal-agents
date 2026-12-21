@@ -830,6 +830,9 @@ class _TurnState:
     # The latest Strands call's own invocation_state copy (holding its fresh
     # request_state), captured without leaking Strands bookkeeping into invoke_kwargs.
     last_call_invocation_state: dict[str, Any] | None = None
+    # Cumulative read-only sub-agent inspection usage summed across all model
+    # calls in this turn so retries or checkpoint passes do not drop earlier calls.
+    accumulated_readonly_subagent_usage: dict[str, int] = field(default_factory=dict)
     # The turn's callback handler; the Strands agent's own during each call.
     callback_handler: Callable[..., None] = field(init=False)
     # The turn's count of fresh reinvocations after the provider rejected its
@@ -2424,18 +2427,57 @@ class LLMTurnExecutor:
             )
 
     @staticmethod
-    def _post_invocation_state(turn: _TurnState) -> Optional[dict[str, Any]]:
-        """Return the latest call's invocation_state copy, or the turn's base dict before any call ran."""
+    def _accumulate_readonly_subagent_usage(
+        turn: _TurnState,
+        invocation_state: Optional[dict[str, Any]],
+    ) -> None:
+        """Sum one call's read-only sub-agent usage into ``turn.accumulated_readonly_subagent_usage``."""
 
+        if not isinstance(invocation_state, dict):
+            return
+        req_state = invocation_state.get("request_state")
+        if not isinstance(req_state, dict):
+            return
+        usage = req_state.get("readonly_subagent_usage")
+        if not isinstance(usage, dict) or int(usage.get("runs") or 0) <= 0:
+            return
+        acc = getattr(turn, "accumulated_readonly_subagent_usage", None)
+        if not isinstance(acc, dict):
+            acc = {}
+            turn.accumulated_readonly_subagent_usage = acc
+        for key in ("runs", "steps", "tool_calls", "input_tokens", "output_tokens", "total_tokens"):
+            acc[key] = int(acc.get(key) or 0) + int(usage.get(key) or 0)
+
+    @staticmethod
+    def _post_invocation_state(turn: _TurnState) -> Optional[dict[str, Any]]:
+        """Return the latest call's invocation_state copy with turn-wide sub-agent usage merged."""
+
+        base: Optional[dict[str, Any]] = None
         last_state = getattr(turn, "last_call_invocation_state", None)
         if isinstance(last_state, dict):
-            return last_state
-        invoke_kwargs = getattr(turn, "invoke_kwargs", None)
-        if isinstance(invoke_kwargs, dict):
-            base_state = invoke_kwargs.get("invocation_state")
-            if isinstance(base_state, dict):
-                return base_state
-        return None
+            base = last_state
+        else:
+            invoke_kwargs = getattr(turn, "invoke_kwargs", None)
+            if isinstance(invoke_kwargs, dict):
+                base_state = invoke_kwargs.get("invocation_state")
+                if isinstance(base_state, dict):
+                    base = base_state
+        acc = getattr(turn, "accumulated_readonly_subagent_usage", None)
+        if not isinstance(acc, dict) or int(acc.get("runs") or 0) <= 0:
+            return base
+        merged = dict(base) if isinstance(base, dict) else {}
+        req_state = merged.get("request_state")
+        merged_req = dict(req_state) if isinstance(req_state, dict) else {}
+        merged_req["readonly_subagent_usage"] = {
+            "runs": int(acc.get("runs") or 0),
+            "steps": int(acc.get("steps") or 0),
+            "tool_calls": int(acc.get("tool_calls") or 0),
+            "input_tokens": int(acc.get("input_tokens") or 0),
+            "output_tokens": int(acc.get("output_tokens") or 0),
+            "total_tokens": int(acc.get("total_tokens") or 0),
+        }
+        merged["request_state"] = merged_req
+        return merged
 
     async def _run_prepared_turn(self, turn: _TurnState) -> ContentType:
         """Run and recover inside the cancellation owner, including error-handler awaits."""
@@ -3349,6 +3391,9 @@ class LLMTurnExecutor:
                             call_error_kind = type(call_exc).__name__
                             raise
                         finally:
+                            self._accumulate_readonly_subagent_usage(
+                                turn, call_invocation_state
+                            )
                             elapsed_ms = max(
                                 0, int(round((time.monotonic() - call_started) * 1000.0))
                             )

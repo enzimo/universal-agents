@@ -160,6 +160,9 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
     strands_model: Any = None
     strands_parts: StrandsParts | None = None
     strands_generation: int = 0
+    # Cached team upkeep model for bounded read-only sub-agent inspection; keyed on
+    # generation and model/endpoint configuration so rebuilds invalidate it cleanly.
+    readonly_subagent_upkeep_model_cache: tuple[tuple[Any, ...], Any] | None = None
     # A person's own model for the current turn (custom_agents.person_model_runtime).
     person_models: PersonModelState | None = None
     context_engine: ContextEngine | None = None
@@ -216,6 +219,7 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
             self.context_debug_dump_plugin,
             self.skills_fingerprint,
         ) = snapshot
+        self.readonly_subagent_upkeep_model_cache = None
 
 
 @dataclass(slots=True, repr=False)

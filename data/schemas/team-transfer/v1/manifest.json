@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 37
+      "schema_version": 38
     },
     {
       "name": "operator_secrets",

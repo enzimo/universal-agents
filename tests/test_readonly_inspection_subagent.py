@@ -1086,3 +1086,164 @@ def test_readonly_subagent_propagates_child_tool_stop_links_caller_stop_and_logs
     assert "stopped=caller_task_stopped" in completed_logs[-1]
 
 
+def test_turn_state_accumulates_readonly_subagent_usage_across_multiple_calls() -> None:
+    """Multi-call turns preserve cumulative read-only sub-agent usage in post-invocation telemetry."""
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+    from ua_kernel.telemetry_context import TelemetryContext
+
+    emitted: list[dict] = []
+    executor = object.__new__(LLMTurnExecutor)
+    executor.logger = logging.getLogger("test.readonly_subagent_multicall")
+    executor.read_settings = lambda: SimpleNamespace(
+        id="coder_1",
+        name="CodeWritingAgent",
+        team_id=TEAM,
+        named_agent_type="CodeWritingAgent",
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+    )
+    executor.effects = SimpleNamespace(
+        telemetry_capture_settings=None,
+        emit_telemetry_turn=lambda record: emitted.append(record),
+    )
+
+    call1_state = {
+        "request_state": {
+            "readonly_subagent_usage": {
+                "runs": 1,
+                "steps": 3,
+                "tool_calls": 4,
+                "input_tokens": 8_000,
+                "output_tokens": 350,
+                "total_tokens": 8_350,
+            }
+        }
+    }
+    call2_state = {"request_state": {}}
+
+    turn = SimpleNamespace(
+        telemetry_context=TelemetryContext(
+            team_id=TEAM,
+            owner_canonical_user_id=ALICE,
+            visibility_scope="person",
+            conversation_id="conv_multi",
+            top_level_task_id="task_multi",
+            task_id="task_multi",
+            parent_task_id=None,
+            objective_id=None,
+            schedule_id=None,
+            agent_id="coder_1",
+            agent_name="CodeWritingAgent",
+            named_agent_type="CodeWritingAgent",
+        ),
+        assembly=None,
+        last_call_invocation_state=None,
+        accumulated_readonly_subagent_usage={},
+        failover_occurred=False,
+        failover_from_model=None,
+        failover_to_model=None,
+        failover_reason=None,
+    )
+
+    turn.last_call_invocation_state = call1_state
+    LLMTurnExecutor._accumulate_readonly_subagent_usage(turn, call1_state)
+    turn.last_call_invocation_state = call2_state
+    LLMTurnExecutor._accumulate_readonly_subagent_usage(turn, call2_state)
+
+    post_state = LLMTurnExecutor._post_invocation_state(turn)
+    assert post_state is not None
+    assert post_state["request_state"]["readonly_subagent_usage"] == {
+        "runs": 1,
+        "steps": 3,
+        "tool_calls": 4,
+        "input_tokens": 8_000,
+        "output_tokens": 350,
+        "total_tokens": 8_350,
+    }
+    # Does not mutate call2's own request_state in place.
+    assert "readonly_subagent_usage" not in call2_state["request_state"]
+
+    # Fallback turn telemetry (invocation_state=None) still emits the accumulated sub-agent usage.
+    executor._emit_turn_telemetry(
+        turn,
+        turn_id="turn_multi_1",
+        outcome="failed",
+        elapsed_ms=400,
+        invocation_state=None,
+    )
+    assert len(emitted) == 1
+    raw_meta = emitted[0].get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else json.loads(emitted[0]["metadata_json"])
+    assert meta["readonly_subagent_usage"]["runs"] == 1
+    assert meta["readonly_subagent_usage"]["total_tokens"] == 8_350
+
+
+def test_select_subagent_model_caches_team_upkeep_model_and_invalidates_on_generation_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated team upkeep selections reuse one cached model client and invalidate on model rebuild."""
+    from custom_agents._ports import PERSON_MODEL_BUNDLE_PORT
+    from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
+
+    built_instances: list[object] = []
+
+    def _fake_build(**_kw: object) -> object:
+        inst = SimpleNamespace(tag=f"upkeep_{len(built_instances) + 1}")
+        built_instances.append(inst)
+        return inst
+
+    monkeypatch.setattr("custom_agents.readonly_inspection_subagent.build_upkeep_strands_model", _fake_build)
+    active_bundle: list[object | None] = [None]
+    fake_port = SimpleNamespace(active_bundle=lambda _agent: active_bundle[0])
+
+    runtime_state = AgentStrandsRuntimeState(strands_generation=1)
+    agent = SimpleNamespace(
+        id="lead_cache",
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        compaction_model_provider="anthropic",
+        compaction_model_id="claude-haiku-4-5",
+        prompt_caching={"enabled": True, "upkeep_reasoning_effort": "low"},
+        reasoning_effort="high",
+        temperature=0.0,
+        context_window_tokens=200_000,
+        litellm_api_base=None,
+        litellm_api_mode="chat_completions",
+        openai_codex=None,
+        xai_oauth=None,
+        strands_runtime=runtime_state,
+    )
+    caller_sa = SimpleNamespace(model=None)
+
+    class _PersonalModel:
+        def __init__(self) -> None:
+            self.config = {"model_id": "personal-local"}
+
+        def get_config(self) -> dict:
+            return dict(self.config)
+
+    with PERSON_MODEL_BUNDLE_PORT.override(fake_port):
+        first = _select_subagent_model(agent, caller_sa)
+        second = _select_subagent_model(agent, caller_sa)
+        assert first is second
+        assert len(built_instances) == 1
+
+        # Model rebuild bumps strands_generation and invalidates the cached team upkeep client.
+        runtime_state.strands_generation = 2
+        third = _select_subagent_model(agent, caller_sa)
+        assert third is not first
+        assert len(built_instances) == 2
+
+        # Active personal model bypasses the team cache without overwriting it.
+        active_bundle[0] = SimpleNamespace(model=_PersonalModel())
+        personal_selected = _select_subagent_model(agent, caller_sa)
+        assert getattr(personal_selected, "config", {}).get("model_id") == "personal-local"
+        assert len(built_instances) == 2
+
+        active_bundle[0] = None
+        fourth = _select_subagent_model(agent, caller_sa)
+        assert fourth is third
+        assert len(built_instances) == 2
+
+
+
