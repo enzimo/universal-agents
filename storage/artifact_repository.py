@@ -1900,6 +1900,7 @@ def mark_artifact_files_removed_in_tx(
     artifact_ids: Sequence[str],
     *,
     removed_at_utc: Optional[str] = None,
+    record_audit: bool = True,
 ) -> int:
     """Record ``file_removed_at_utc`` on purged artifacts after confirming file deletion on disk."""
     clean_ids = sorted({str(aid or "").strip() for aid in artifact_ids if str(aid or "").strip()})
@@ -1928,14 +1929,15 @@ def mark_artifact_files_removed_in_tx(
         )
         if int(getattr(cur, "rowcount", 0) or 0) > 0:
             updated += 1
-            _insert_audit_in_tx(
-                conn,
-                dialect,
-                artifact_id=aid,
-                team_id=str(row[0] or ""),
-                event_type="file_removed",
-                created_at_utc=now,
-            )
+            if record_audit:
+                _insert_audit_in_tx(
+                    conn,
+                    dialect,
+                    artifact_id=aid,
+                    team_id=str(row[0] or ""),
+                    event_type="file_removed",
+                    created_at_utc=now,
+                )
     return updated
 
 

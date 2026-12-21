@@ -953,7 +953,14 @@ class PersonDepartureRepository(DualBackendStore):
                 if not spath or not os.path.lexists(spath)
             ]
             if removed_ids:
-                mark_artifact_files_removed_in_tx(conn, self.dialect, removed_ids)
+                # Hold-expiry purge already cleared departed-person audit rows above,
+                # so avoid appending new audit rows for those purged artifact IDs.
+                mark_artifact_files_removed_in_tx(
+                    conn,
+                    self.dialect,
+                    removed_ids,
+                    record_audit=False,
+                )
             conn.commit()
         return int(deleted or 0) + len(purged_artifacts)
 

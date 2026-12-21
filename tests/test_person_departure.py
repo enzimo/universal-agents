@@ -2233,7 +2233,12 @@ def test_person_departure_holds_restores_and_purges_tracked_artifacts_without_af
             success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
         )
     )
-    assert any(r.ref_kind == REF_KIND_OBJECTIVE for r in art_repo.list_references(a_mia_tool.artifact_id))
+    assert any(
+        r.ref_kind == REF_KIND_OBJECTIVE
+        for r in art_repo.list_references(
+            a_mia_tool.artifact_id, team_id=TEAM, verified_person_id=MIA
+        )
+    )
 
     # 1. Holding MIA's records marks her artifacts HELD (hidden from normal queries), leaves files on disk, and leaves OLIVE untouched.
     now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
@@ -2251,12 +2256,22 @@ def test_person_departure_holds_restores_and_purges_tracked_artifacts_without_af
     assert departures.restore_person_records(TEAM, MIA) >= 2
     restored_tool = art_repo.get_artifact(a_mia_tool.artifact_id, team_id=TEAM, verified_person_id=MIA)
     assert restored_tool is not None and restored_tool.state == STATE_ACTIVE
-    assert any(r.ref_kind == REF_KIND_TASK and r.ref_id == "task_mia" for r in art_repo.list_references(a_mia_tool.artifact_id))
+    assert any(
+        r.ref_kind == REF_KIND_TASK and r.ref_id == "task_mia"
+        for r in art_repo.list_references(
+            a_mia_tool.artifact_id, team_id=TEAM, verified_person_id=MIA
+        )
+    )
     assert mia_manifest.is_file() and mia_conv_file.is_file()
 
     # 3. Deleting personal records on removal drops Objective refs; holding + expiry purge removes files, rows, refs, and PII audit logs!
     departures.delete_person_records(MIA, include_objectives=True)
-    assert not any(r.ref_kind == REF_KIND_OBJECTIVE for r in art_repo.list_references(a_mia_tool.artifact_id))
+    assert not any(
+        r.ref_kind == REF_KIND_OBJECTIVE
+        for r in art_repo.list_references(
+            a_mia_tool.artifact_id, team_id=TEAM, verified_person_id=MIA
+        )
+    )
     departures.record_hold(TEAM, MIA, at=now, hold_until=now + timedelta(days=30))
     departures.hold_person_records(TEAM, MIA, at=now)
     held_paths = departures.held_artifact_paths(TEAM, MIA)
@@ -2271,7 +2286,7 @@ def test_person_departure_holds_restores_and_purges_tracked_artifacts_without_af
         purged = art_repo.get_artifact(aid, include_purged=True, system_override=True)
         assert purged is not None and purged.state == STATE_PURGED
         assert purged.file_removed_at_utc is not None
-        assert art_repo.list_references(aid) == []
+        assert art_repo.list_references(aid, system_override=True) == []
         assert art_repo.list_audit_events(artifact_id=aid) == []
     assert [e for e in art_repo.list_audit_events(team_id=TEAM) if e.actor_person_id == MIA] == []
     # OLIVE's artifact and file remain completely untouched.

@@ -50,9 +50,9 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # Schedules v11 (v0.10.0) upgrades to v12 (test_team_transfer_schedules).
         if name == "schedules":
             allowed.add(11)
-        # Settings v30 (v0.10.0) through v36 upgrade to v37 (test_team_transfer_settings).
+        # Settings v30 (v0.10.0) through v37 upgrade to v38 (test_team_transfer_settings).
         if name == "settings":
-            allowed.update({30, 31, 32, 33, 34, 35, 36})
+            allowed.update({30, 31, 32, 33, 34, 35, 36, 37})
         assert version in allowed, f"the conversion step from {name} version {version} has no supported export case"
         assert target == sections[name].schema_version
     for name, raw in fixtures.items():
@@ -107,7 +107,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
     source_sections, expected_problem = {
         "0.8.5": (
             (SettingsAsV085(), PeopleSection(), AccessAsV085()),
-            "This file's settings section is version 3, but this version of Universal Agents reads versions 30, 31, 32, 33, 34, 35, 36 and 37.",
+            "This file's settings section is version 3, but this version of Universal Agents reads versions 30, 31, 32, 33, 34, 35, 36, 37 and 38.",
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),
@@ -115,7 +115,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
         ),
         "0.9.15": (
             (SettingsAsV0915(), PeopleSection(), AccessSection()),
-            "This file's settings section is version 9, but this version of Universal Agents reads versions 30, 31, 32, 33, 34, 35, 36 and 37.",
+            "This file's settings section is version 9, but this version of Universal Agents reads versions 30, 31, 32, 33, 34, 35, 36, 37 and 38.",
         ),
     }[source_release]
     monkeypatch.setattr(service, "application_version", lambda: source_release)

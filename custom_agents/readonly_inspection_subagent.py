@@ -611,13 +611,60 @@ class _ReadonlyProxyTool(AgentTool):
         )
 
 
+def _stable_cache_value(value: Any) -> Any:
+    """Convert nested config objects into deterministic hashable values for model caching."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Mapping):
+        return tuple(
+            sorted((str(k), _stable_cache_value(v)) for k, v in value.items())
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_stable_cache_value(v) for v in value)
+    if hasattr(value, "model_dump") and callable(value.model_dump):
+        try:
+            return _stable_cache_value(value.model_dump(mode="json"))
+        except Exception as exc:  # noqa: BLE001 - fall back to repr on custom test stubs
+            logger.debug("Could not model_dump sub-agent cache key part: %s", exc)
+    return repr(value)
+
+
+def _upkeep_model_cache_key(
+    agent: Any,
+    *,
+    compaction_provider: Optional[str],
+    compaction_model_id: Optional[str],
+    default_provider: Optional[str],
+    default_model_id: Optional[str],
+    instance_root: Any,
+) -> tuple[Any, ...]:
+    strands_runtime = getattr(agent, "strands_runtime", None)
+    generation = getattr(strands_runtime, "strands_generation", 0)
+    return (
+        generation,
+        compaction_provider,
+        compaction_model_id,
+        default_provider,
+        default_model_id,
+        _stable_cache_value(getattr(agent, "prompt_caching", None)),
+        _stable_cache_value(getattr(agent, "reasoning_effort", None)),
+        _stable_cache_value(getattr(agent, "temperature", None)),
+        _stable_cache_value(getattr(agent, "context_window_tokens", None)),
+        _stable_cache_value(getattr(agent, "litellm_api_base", None)),
+        str(getattr(agent, "litellm_api_mode", None) or "chat_completions"),
+        _stable_cache_value(getattr(agent, "openai_codex", None)),
+        _stable_cache_value(getattr(agent, "xai_oauth", None)),
+        str(instance_root or ""),
+    )
+
+
 def _select_subagent_model(
     agent: Any,
     caller_strands_agent: Any,
     *,
     model_override: Any = None,
 ) -> Any:
-    """Choose the personal model if active, else the fast/upkeep or default model with caching disabled."""
+    """Choose the personal model if active, else a cached team upkeep/default model with caching disabled."""
     if model_override is not None:
         return clone_model_without_cache_config(model_override)
 
@@ -636,7 +683,25 @@ def _select_subagent_model(
         try:
             from runtime_settings.runtime_paths import infer_instance_root
 
-            return build_upkeep_strands_model(
+            instance_root = infer_instance_root(agent)
+            strands_runtime = getattr(agent, "strands_runtime", None)
+            cache_key = _upkeep_model_cache_key(
+                agent,
+                compaction_provider=compaction_provider,
+                compaction_model_id=compaction_model_id,
+                default_provider=default_provider,
+                default_model_id=default_model_id,
+                instance_root=instance_root,
+            )
+            cached = (
+                getattr(strands_runtime, "readonly_subagent_upkeep_model_cache", None)
+                if strands_runtime is not None
+                else None
+            )
+            if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key and cached[1] is not None:
+                return cached[1]
+
+            built = build_upkeep_strands_model(
                 upkeep_provider=compaction_provider,
                 upkeep_model_id=compaction_model_id,
                 default_provider=default_provider,
@@ -649,9 +714,12 @@ def _select_subagent_model(
                 litellm_api_mode=str(getattr(agent, "litellm_api_mode", None) or "chat_completions"),
                 openai_codex=getattr(agent, "openai_codex", None),
                 xai_oauth=getattr(agent, "xai_oauth", None),
-                instance_root=infer_instance_root(agent),
+                instance_root=instance_root,
                 disable_cache_config=True,
             )
+            if strands_runtime is not None and hasattr(strands_runtime, "readonly_subagent_upkeep_model_cache"):
+                strands_runtime.readonly_subagent_upkeep_model_cache = (cache_key, built)
+            return built
         except Exception as exc:  # noqa: BLE001 - fall back cleanly to caller model
             logger.warning(
                 "Failed to build upkeep model for read-only inspection sub-agent; falling back to caller model. "
