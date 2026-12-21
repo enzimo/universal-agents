@@ -1651,10 +1651,11 @@ conversation history crosses a clarity ceiling:
     `32000` tokens for models with windows above `64000`, and `30000` ->
     `18000` tokens for models at or below `64000`, leaving unseen tool results
     untouched and prompt-cache prefixes unchanged between batches).
-  - **Memory review scope for coding specialists:** `MemReviewAgent` post-turn
-    and pre-compaction enqueueing skip turns belonging to non-lead coding
-    specialists (`CodeWritingAgent` and definitions declaring
-    `workload_profile: coding`, including direct person-to-coder turns). This
+  - **Memory review scope for coding specialists:** `MemReviewAgent` post-turn,
+    pre-compaction, and stale-conversation enqueueing skip turns belonging to
+    non-lead coding specialists (`CodeWritingAgent` and definitions declaring
+    `workload_profile: coding`, including direct person-to-coder turns, without
+    consuming stale-conversation quota). This
     skip follows the agent's specialist identity rather than the compactor
     setting, so setting the team-wide compactor to `"coding"` does not silence
     memory review for non-coding workers or TeamLead, and a per-agent

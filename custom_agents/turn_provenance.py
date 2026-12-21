@@ -502,6 +502,78 @@ def _extract_artifact_origin_tool(tool_result: Any) -> str:
     return ""
 
 
+def _classify_readonly_subagent_tool_call(
+    tool_result: Any,
+    *,
+    known_mcp_prefixes: Sequence[str] = (),
+    depth: int = 0,
+) -> tuple[bool, list[str]]:
+    """Classify external-content taint for an ``inspect_with_subagent`` result payload."""
+    payload = _extract_result_mapping(tool_result)
+    if not isinstance(payload, Mapping):
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_SUBAGENT_MARKER]
+        return True, ["inspect_with_subagent:unknown"]
+    if payload.get("no_tools_executed") is True and not payload.get("inner_calls"):
+        return False, []
+    if payload.get("external_content_tainted") is True:
+        raw_sources = payload.get("taint_sources")
+        cleaned = (
+            [str(src).strip() for src in raw_sources if str(src or "").strip()]
+            if isinstance(raw_sources, list)
+            else []
+        )
+        return True, sorted(set(cleaned)) or ["readonly_subagent:external"]
+    inner_calls = payload.get("inner_calls")
+    if not isinstance(inner_calls, list):
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_SUBAGENT_MARKER]
+        return True, ["inspect_with_subagent:unknown"]
+    subagent_sources: set[str] = set()
+    for call in inner_calls:
+        if not isinstance(call, Mapping) or call.get("refused") is True:
+            continue
+        inner_name = str(call.get("tool") or call.get("name") or "").strip()
+        if call.get("tainted") is True:
+            subagent_sources.add(f"readonly_subagent:{inner_name or 'external'}")
+            continue
+        if inner_name == _INSPECT_ARTIFACT_TOOL_NAME:
+            if call.get("tainted") is not False:
+                subagent_sources.add("readonly_subagent:inspect_tool_result_artifact")
+            continue
+        inner_ext, inner_sources = classify_tool_call(
+            inner_name,
+            known_mcp_prefixes=known_mcp_prefixes,
+            _depth=depth + 1,
+        )
+        if inner_ext:
+            subagent_sources.update(f"readonly_subagent:{src}" for src in inner_sources)
+    if subagent_sources:
+        return True, sorted(subagent_sources)
+    return False, []
+
+
+def _classify_worker_response_artifact_call(
+    payload: Any,
+    tool_result: Any,
+) -> tuple[bool, list[str]]:
+    """Classify provenance taint for an inspected offloaded ``worker_response`` artifact."""
+    if isinstance(payload, Mapping):
+        if (
+            payload.get("external_content_tainted") is False
+            and payload.get("provenance_recorded_clean") is True
+        ):
+            return False, []
+        raw_sources = payload.get("taint_sources")
+        if isinstance(raw_sources, list):
+            cleaned = [f"artifact:{str(src).strip()}" for src in raw_sources if str(src or "").strip()]
+            if cleaned:
+                return True, sorted(set(cleaned))
+    if _is_offloaded_tool_result(tool_result):
+        return True, [_OFFLOADED_INSPECT_MARKER]
+    return True, ["artifact:worker_response"]
+
+
 def classify_tool_call(
     tool_name: str,
     *,
@@ -575,47 +647,11 @@ def classify_tool_call(
         return False, []
 
     if name == _INSPECT_WITH_SUBAGENT_NAME:
-        payload = _extract_result_mapping(tool_result)
-        if not isinstance(payload, Mapping):
-            if _is_offloaded_tool_result(tool_result):
-                return True, [_OFFLOADED_SUBAGENT_MARKER]
-            return True, ["inspect_with_subagent:unknown"]
-        if payload.get("no_tools_executed") is True and not payload.get("inner_calls"):
-            return False, []
-        if payload.get("external_content_tainted") is True:
-            raw_sources = payload.get("taint_sources")
-            cleaned = (
-                [str(src).strip() for src in raw_sources if str(src or "").strip()]
-                if isinstance(raw_sources, list)
-                else []
-            )
-            return True, sorted(set(cleaned)) or ["readonly_subagent:external"]
-        inner_calls = payload.get("inner_calls")
-        if not isinstance(inner_calls, list):
-            if _is_offloaded_tool_result(tool_result):
-                return True, [_OFFLOADED_SUBAGENT_MARKER]
-            return True, ["inspect_with_subagent:unknown"]
-        subagent_sources: set[str] = set()
-        for call in inner_calls:
-            if not isinstance(call, Mapping) or call.get("refused") is True:
-                continue
-            inner_name = str(call.get("tool") or call.get("name") or "").strip()
-            if call.get("tainted") is True:
-                subagent_sources.add(f"readonly_subagent:{inner_name or 'external'}")
-                continue
-            if inner_name == _INSPECT_ARTIFACT_TOOL_NAME and call.get("tainted") is not False:
-                subagent_sources.add("readonly_subagent:inspect_tool_result_artifact")
-                continue
-            inner_ext, inner_sources = classify_tool_call(
-                inner_name,
-                known_mcp_prefixes=known_mcp_prefixes,
-                _depth=_depth + 1,
-            )
-            if inner_ext:
-                subagent_sources.update(f"readonly_subagent:{src}" for src in inner_sources)
-        if subagent_sources:
-            return True, sorted(subagent_sources)
-        return False, []
+        return _classify_readonly_subagent_tool_call(
+            tool_result,
+            known_mcp_prefixes=known_mcp_prefixes,
+            depth=_depth,
+        )
 
     if name == _INSPECT_ARTIFACT_TOOL_NAME:
         if _depth >= 2:
@@ -628,20 +664,7 @@ def classify_tool_call(
             else ""
         )
         if artifact_kind == "worker_response" or origin_tool == "worker_response":
-            if isinstance(payload, Mapping):
-                if (
-                    payload.get("external_content_tainted") is False
-                    and payload.get("provenance_recorded_clean") is True
-                ):
-                    return False, []
-                raw_sources = payload.get("taint_sources")
-                if isinstance(raw_sources, list):
-                    cleaned = [f"artifact:{str(src).strip()}" for src in raw_sources if str(src or "").strip()]
-                    if cleaned:
-                        return True, sorted(set(cleaned))
-            if _is_offloaded_tool_result(tool_result):
-                return True, [_OFFLOADED_INSPECT_MARKER]
-            return True, ["artifact:worker_response"]
+            return _classify_worker_response_artifact_call(payload, tool_result)
         if isinstance(payload, Mapping) and payload.get("external_content_tainted") is True:
             raw_sources = payload.get("taint_sources")
             cleaned = (

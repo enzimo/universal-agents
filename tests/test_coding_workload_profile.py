@@ -930,8 +930,8 @@ def test_coding_brief_index_skips_submodules_skip_worktree_abs_paths_and_notes_p
 ) -> None:
     import struct
 
+    from custom_agents.context_engine._git_workspace import MAX_INDEX_ENTRIES
     from custom_agents.context_engine.coding_brief import (
-        MAX_INDEX_ENTRIES,
         build_coding_workspace_state,
         render_coding_workspace_brief,
     )
@@ -1463,3 +1463,420 @@ def test_coding_clarity_batched_hysteresis_clearing_frontier_small_unseen_and_ca
     assert isinstance(built_mgr, FilteredToolResultConversationManager)
     assert built_mgr.workload_profile == "coding"
     assert "workload_profile" not in built_mgr.config
+
+
+def test_stale_conversation_review_skips_coding_worker_without_consuming_quota(tmp_path: Path) -> None:
+    """Scheduled stale-conversation review skips CodeWritingAgent threads and preserves quota for TeamArchitect."""
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.memory_review_runtime import enqueue_stale_conversation_review_jobs
+    from storage.memory_review_repository import create_memory_review_repository
+
+    settings = _storage_settings(tmp_path, "stale_coder.db")
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "stale_coder.db"),
+        artifacts_dir=tmp_path / "conv_art",
+        storage_settings=settings,
+    )
+    review_store = create_memory_review_repository(settings)
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()
+
+    # Seed two stale direct CodeWritingAgent conversations and one stale TeamArchitect conversation.
+    for conv_id, agent_id, agent_type, task_id in (
+        ("conv_coder_stale_1", "coder_1", "CodeWritingAgent", "t_coder_1"),
+        ("conv_coder_stale_2", "coder_2", "CodeWritingAgent", "t_coder_2"),
+        ("conv_lead_stale_1", "lead_1", "TeamArchitect", "t_lead_1"),
+    ):
+        conv_store.ensure_thread(
+            conversation_id=conv_id,
+            team_id=TEAM,
+            owner_canonical_user_id=ALICE,
+            owner_agent_id=agent_id,
+            owner_agent_name=agent_type,
+            owner_named_agent_type=agent_type,
+            requester_name=ALICE,
+            requester_id=ALICE,
+            root_task_id=task_id,
+        )
+        conv_store.append_turn(
+            conversation_id=conv_id,
+            task_id=task_id,
+            followup_to_task_id=None,
+            owner_agent_id=agent_id,
+            owner_named_agent_type=agent_type,
+            requester_type=RequesterType.USER_REQUESTER.value,
+            requester_name=ALICE,
+            requester_id=ALICE,
+            correlation_id=f"corr_{task_id}",
+            problem_text="Please remember my deployment preference.",
+            task_status="completed",
+            owner_canonical_user_id=ALICE,
+            gateway_context={"canonical_user_id": ALICE},
+        )
+        conv_store.update_turn_completion(
+            task_id=task_id,
+            task_status="completed",
+            final_answer_text="Noted.",
+            turn_summary_text="User shared deployment preference.",
+        )
+    # Age all three threads so they qualify as stale.
+    with conv_store._repository._connect() as conn:  # noqa: SLF001 - age timestamps in test fixture
+        conn.execute("UPDATE conversation_threads SET updated_at = ?", (old_ts,))
+        conn.commit()
+
+    memory_cfg = {
+        "pinned_memory": {"automatic_creation_enabled": True},
+        "review": {
+            "enabled": True,
+            "stale_conversation_after_seconds": 60,
+            "max_stale_conversations_per_run": 1,
+        },
+    }
+    jobs = enqueue_stale_conversation_review_jobs(
+        memory_review_store=review_store,
+        conversation_store=conv_store,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        canonical_user_id=ALICE,
+        memory_config=memory_cfg,
+    )
+    assert len(jobs) == 1
+    queued_job = review_store.get_review_job(jobs[0].job_id)
+    assert queued_job is not None
+    assert queued_job.source_payload.get("conversation_id") == "conv_lead_stale_1"
+
+
+def test_coding_brief_prioritizes_verification_redacts_secrets_and_handles_corrupt_git_and_symlinks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify verification priority, progressive path capping, secret redaction, symlink/corrupt/SHA-256 index guards, and assemble fault tolerance."""
+    import json
+    import logging
+    import struct
+    from types import SimpleNamespace
+
+    from custom_agents.context_engine.base import ContextAssemblyRequest
+    from custom_agents.context_engine.coding_brief import (
+        CodingWorkspaceState,
+        VerificationSummary,
+        build_coding_workspace_state,
+        render_coding_workspace_brief,
+    )
+    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.turn_work_notes import (
+        classify_python_env_path,
+        note_details,
+        tool_calls_from_messages,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader
+    from ua_kernel.instance_layout import workspace_scope
+
+    # 1. Shared python_env path validator rejects backslashes, absolute paths, and '..' identically in overflow and brief.
+    assert classify_python_env_path("src/ok.py", env_name="analysis") == ("python_envs/analysis/src/ok.py", None)
+    assert classify_python_env_path("..\\escape.py", env_name="analysis") == (None, None)
+    assert classify_python_env_path("/etc/passwd", env_name="analysis") == (None, None)
+    assert classify_python_env_path("sub/../../escape.py", env_name="analysis") == (None, None)
+
+    # 2. Recent verification stays prioritized ahead of 12 long edited paths and progressively caps paths.
+    long_paths = tuple(f"services/very_long_package_name/submodule_{i}/implementation_module_{i}.py" for i in range(12))
+    crowded_state = CodingWorkspaceState(
+        branch="feat/priority",
+        head_sha="1234567890ab",
+        task_changed_files=long_paths,
+        task_changed_overflow=3,
+        index_modified_files=("services/very_long_package_name/submodule_11/implementation_module_11.py",),
+        verifications=(
+            VerificationSummary(
+                tool="shell\ninjected",
+                command="OPENAI_API_KEY=sk-proj-secret1234567890abcdef pytest -q tests/test_core.py",
+                status="error",
+                result_preview="exit 1: Bearer secretTokenValue999999 ghp_1234567890abcdef1234567890 failed",
+            ),
+        ),
+    )
+    rendered, _ = render_coding_workspace_brief(crowded_state, max_tokens=160)
+    assert "Recent verification:" in rendered
+    assert "pytest -q tests/test_core.py" in rendered
+    assert "Task edited files:" in rendered
+    assert "more)" in rendered
+    assert "sk-proj-secret1234567890abcdef" not in rendered
+    assert "ghp_1234567890abcdef1234567890" not in rendered
+    assert "secretTokenValue999999" not in rendered
+    assert "OPENAI_API_KEY=[REDACTED]" in rendered
+    assert "[shell injected: error]" in rendered
+
+    # 3. Capture-time redaction strips inline env secrets and tokens from turn_work_before_wait details too.
+    secret_msgs = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "toolUse": {
+                        "toolUseId": "tu_sec",
+                        "name": "shell",
+                        "input": {"command": "API_TOKEN=supersecretvalue999 pytest -q"},
+                    }
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "toolResult": {
+                        "toolUseId": "tu_sec",
+                        "status": "error",
+                        "content": [
+                            {
+                                "text": "Exit Code: 1\nOutput:\nfailed with ghp_1234567890abcdef1234567890\nError:\n"
+                            }
+                        ],
+                    }
+                }
+            ],
+        },
+    ]
+    captured_calls = tool_calls_from_messages(secret_msgs)
+    captured_details = note_details(tool_calls=captured_calls, sent=[], started_wait=True, ended_by="waiting")
+    serialized_details = json.dumps(captured_details)
+    assert "supersecretvalue999" not in serialized_details
+    assert "ghp_1234567890abcdef1234567890" not in serialized_details
+    assert "API_TOKEN=[REDACTED]" in serialized_details
+
+    # 4. Symlinked .git/commondir escaping WorkspaceScope is refused before opening.
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    outside_common = outside / "commondir_target"
+    outside_common.write_text(str(outside) + "\n", encoding="utf-8")
+
+    ws_sym = tmp_path / "ws_sym"
+    scope_sym = workspace_scope(ws_sym, ALICE)
+    wt_gitdir = scope_sym.home / ".worktree_git"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (wt_gitdir / "commondir").symlink_to(outside_common)
+    (scope_sym.home / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    sym_state = build_coding_workspace_state(scope=scope_sym, task=None)
+    assert sym_state.git_skipped_reason == "gitdir_outside_scope"
+    assert sym_state.branch is None
+
+    # 5. Multi-stage conflicts deduplicate, intermediate symlink parents are skipped, and SHA-256 repos skip index cleanly.
+    ws_idx = tmp_path / "ws_idx"
+    scope_idx = workspace_scope(ws_idx, ALICE)
+    git_dir = scope_idx.home / ".git"
+    (git_dir / "refs" / "heads").mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (git_dir / "refs" / "heads" / "main").write_text("a" * 40 + "\n", encoding="utf-8")
+    (scope_idx.home / "conflict.py").write_text("merged\n", encoding="utf-8")
+    (scope_idx.home / "escape_link").symlink_to(outside)
+
+    def _v2_entry(rel_path: str) -> bytes:
+        path_bytes = rel_path.encode("utf-8")
+        hdr = struct.pack(">10I20sH", 0, 0, 1, 0, 0, 0, 0o100644, 0, 0, 999, b"\x11" * 20, min(len(path_bytes), 0x0FFF))
+        raw = hdr + path_bytes + b"\x00"
+        pad = (8 - (len(raw) % 8)) % 8
+        return raw + (b"\x00" * pad)
+
+    entries = [_v2_entry("conflict.py"), _v2_entry("conflict.py"), _v2_entry("escape_link/secret.txt")]
+    (git_dir / "index").write_bytes(struct.pack(">4sII", b"DIRC", 2, len(entries)) + b"".join(entries))
+    dedup_state = build_coding_workspace_state(scope=scope_idx, task=None)
+    assert dedup_state.index_modified_files == ("conflict.py",)
+
+    # Corrupt index bytes never raise.
+    (git_dir / "index").write_bytes(b"DIRC\x00\x00\x00\x02\x00\x00\x00\x05\x00\x01")
+    corrupt_state = build_coding_workspace_state(scope=scope_idx, task=None)
+    assert corrupt_state.branch == "main"
+    assert corrupt_state.index_modified_files == ()
+
+    # SHA-256 objectformat repo skips index scan gracefully.
+    (git_dir / "config").write_text("[extensions]\n\tobjectformat = sha256\n", encoding="utf-8")
+    (git_dir / "index").write_bytes(struct.pack(">4sII", b"DIRC", 2, len(entries)) + b"".join(entries))
+    sha256_state = build_coding_workspace_state(scope=scope_idx, task=None)
+    assert sha256_state.index_modified_files == ()
+
+    # 6. DefaultContextEngine.assemble attributes coding-only briefs cleanly and catches unexpected build errors.
+    task = Task(task_id="t_code_only", problem_statement="Implement fix", task_type=MessageMetaType.REQUEST)
+    fake_tm = SimpleNamespace(
+        get_task=lambda tid: task if tid == "t_code_only" else None,
+        get_task_info=lambda _tid: None,
+        render_earlier_turn_work_markdown=lambda _tid: "",
+        render_execution_digest_markdown=lambda **_kw: "",
+        summarize_task_history_markdown=lambda **_kw: "",
+        render_task_query_history_markdown=lambda *_a, **_kw: "",
+    )
+    adapters = ContextEngineAdapters(
+        build_request_time_context=lambda _m: "",
+        build_request_conversation_context=lambda _m, _t: "",
+        build_team_routing_prompt_context=lambda: "",
+        verified_person_of=lambda _m: ALICE,
+    )
+    fake_model = SimpleNamespace(
+        count_tokens=lambda messages=None, **_kw: max(1, len(str(messages or "")) // 4)
+    )
+    engine = DefaultContextEngine(
+        agent_id="coder_1",
+        logger=logging.getLogger("test_coding_only_source"),
+        task_manager=fake_tm,
+        conversation_store=None,
+        conversation_compactor=None,
+        system_prompt="coder",
+        model=fake_model,
+        workspace_dir=str(ws_idx),
+        is_team_lead=False,
+        named_agent_type="CodeWritingAgent",
+        team_id=TEAM,
+        workload_profile="coding",
+        adapters=adapters,
+    )
+    meta = MessageMeta(
+        conversation_id=None,
+        requester_type=RequesterType.AGENT_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE),
+    )
+    req = ContextAssemblyRequest(
+        incoming_content=task,
+        incoming_header=MessageHeader(
+            message_id="m_co", from_agent_id="lead_1", response_routing_key="lead_1", timestamp="2026-01-01T00:00:00+00:00"
+        ),
+        incoming_meta=meta,
+        identity_meta=meta,
+        incoming_message_json="{}",
+        execution_task_id="t_code_only",
+    )
+    asm_ok = engine.assemble(req)
+    brief_sections = [s for s in asm_ok.sections if s.name == "active_working_brief"]
+    assert len(brief_sections) == 1
+    assert brief_sections[0].source == "CodingWorkspaceBrief"
+
+    # If build_coding_workspace_state raises unexpectedly, assemble logs coding_brief_build_failed and succeeds.
+    caplog.set_level(logging.WARNING, logger="test_coding_only_source")
+    original_builder = __import__(
+        "custom_agents.context_engine.default", fromlist=["build_coding_workspace_state"]
+    ).build_coding_workspace_state
+    import custom_agents.context_engine.default as default_ce_mod
+
+    default_ce_mod.build_coding_workspace_state = lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[assignment]
+    try:
+        asm_err = engine.assemble(req)
+        assert asm_err.prompt
+        assert any("coding_brief_build_failed" in r.getMessage() for r in caplog.records)
+    finally:
+        default_ce_mod.build_coding_workspace_state = original_builder  # type: ignore[assignment]
+
+
+def test_coding_clarity_clearing_handles_oserror_resets_after_reduce_and_validates_config(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify ENOSPC resilience, hysteresis reset after reduce_context, and strict config validation."""
+    import logging
+    from types import SimpleNamespace
+
+    from pydantic import ValidationError
+    from strands.hooks import AfterModelCallEvent, BeforeModelCallEvent
+
+    from custom_agents.filtered_tool_result_context import FilteredToolResultConversationManager
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+    from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
+    from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
+    from ua_kernel.instance_layout import InstanceLayout
+
+    # 1. Strict config validation rejects invalid coding_clarity_clearing values on defaults and overrides.
+    for bad_clearing in (
+        "off",
+        False,
+        {"enabled": "false"},
+        {"enabled": 0},
+        {"unknown_knob": 123},
+        {"frontier_trigger_tokens": 20000, "frontier_target_tokens": 20000},
+        {"small_trigger_tokens": 10000, "small_target_tokens": 12000},
+        {"min_batch_reduction_tokens": -5},
+        {"min_batch_reduction_tokens": True},
+    ):
+        with pytest.raises(ValidationError):
+            AgentRuntimeDefaultsSettings(inner_loop_context={"coding_clarity_clearing": bad_clearing})
+        with pytest.raises(ValidationError):
+            AgentRuntimeOverrideSettings(inner_loop_context={"coding_clarity_clearing": bad_clearing})
+    # Partial target above default frontier_trigger_tokens is also rejected on defaults after merging defaults.
+    with pytest.raises(ValidationError):
+        AgentRuntimeDefaultsSettings(inner_loop_context={"coding_clarity_clearing": {"frontier_target_tokens": 999999}})
+
+    valid_defaults = AgentRuntimeDefaultsSettings(
+        inner_loop_context={
+            "coding_clarity_clearing": {
+                "enabled": False,
+                "frontier_trigger_tokens": 60000,
+                "frontier_target_tokens": 30000,
+            }
+        }
+    )
+    assert valid_defaults.inner_loop_context["coding_clarity_clearing"]["enabled"] is False
+
+    # 2. OSError during optional coding clarity clearing logs warning and does not crash _on_before_model_call.
+    layout = InstanceLayout.at(tmp_path / "inst_enospc")
+    layout.ensure_directories()
+    storage = TaskAwareWorkspaceStorage(artifact_root=layout.tool_results_dir)
+    model = SimpleNamespace(
+        context_window_limit=200_000,
+        count_tokens=lambda messages=None, **_kw: max(1, len(str(messages or "")) // 4),
+    )
+
+    def _pair(tid: str, chars: int) -> list[dict]:
+        return [
+            {"role": "assistant", "content": [{"toolUse": {"toolUseId": tid, "name": "shell", "input": {"command": "ls"}}}]},
+            {"role": "user", "content": [{"toolResult": {"toolUseId": tid, "status": "success", "content": [{"text": "X" * chars}]}}]},
+        ]
+
+    mgr = FilteredToolResultConversationManager(
+        config={
+            "max_total_tokens": 20_000,
+            "warning_ratio": 0.99,
+            "aggressive_ratio": 0.99,
+            "preserve_recent_messages": 2,
+            "coding_clarity_clearing": {
+                "enabled": True,
+                "frontier_trigger_tokens": 12_000,
+                "frontier_target_tokens": 4_000,
+                "min_batch_reduction_tokens": 1_000,
+            },
+        },
+        storage=storage,
+        model=model,
+        workload_profile="coding",
+    )
+    msgs: list[dict] = []
+    for i in range(4):
+        msgs.extend(_pair(f"ok_{i}", 16_000))
+    agent = SimpleNamespace(
+        messages=msgs,
+        model=model,
+        workspace_dir=str(tmp_path),
+        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime(), current_task_id="t_enospc"),
+    )
+    # Mark first 4 seen (total ~16K, above trigger, so first call would clear if not for OSError; seed seen directly).
+    mgr._seen_tool_result_ids.update({"ok_0", "ok_1", "ok_2", "ok_3"})
+
+    def _raise_enospc(*_a, **_kw):
+        raise OSError("No space left on device")
+
+    orig_reduce = mgr._aggressively_reduce_tool_results
+    mgr._aggressively_reduce_tool_results = _raise_enospc  # type: ignore[method-assign]
+    caplog.set_level(logging.WARNING)
+    before_ev = BeforeModelCallEvent(agent=agent, invocation_state={})
+    mgr._on_before_model_call(before_ev)
+    assert any("coding_clarity_batch_clear_failed" in r.getMessage() for r in caplog.records)
+
+    # 3. After a successful clearing batch raises _coding_clarity_next_trigger_tokens, reduce_context resets it to None.
+    mgr._aggressively_reduce_tool_results = orig_reduce  # type: ignore[method-assign]
+    mgr._on_before_model_call(BeforeModelCallEvent(agent=agent, invocation_state={}))
+    mgr._on_after_model_call(
+        AfterModelCallEvent(agent=agent, invocation_state={}, stop_response=SimpleNamespace(message={}), exception=None, retry=False)
+    )
+    assert mgr._coding_clarity_next_trigger_tokens is not None
+
+    # Add fresh large tool results above max_total_tokens and trigger reduce_context -> hysteresis resets to None.
+    msgs.extend(_pair("overflow_1", 40_000))
+    msgs.extend(_pair("overflow_2", 40_000))
+    mgr.reduce_context(agent, invocation_state={})
+    assert mgr._coding_clarity_next_trigger_tokens is None
+

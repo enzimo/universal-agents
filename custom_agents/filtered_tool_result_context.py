@@ -173,6 +173,8 @@ class FilteredToolResultConversationManager(ConversationManager):
             reduce_current_tool_results=True,
             emit_pressure_warnings=False,
         )
+        if changed_blocks > 0:
+            self._coding_clarity_next_trigger_tokens = None
         tokens_after = self._message_token_count(messages)
         fingerprint_after = self._message_fingerprint(messages)
         projected_before, projected_after, fixed_overhead = self._projected_totals(
@@ -386,6 +388,8 @@ class FilteredToolResultConversationManager(ConversationManager):
             require_seen=not include_current,
         )
         if projected_pressure_metadata is not None:
+            if reduced_count > 0:
+                self._coding_clarity_next_trigger_tokens = None
             self._log_projected_pressure_reduction(projected_pressure_metadata, reduced_count)
         return reduced_count
 
@@ -398,7 +402,14 @@ class FilteredToolResultConversationManager(ConversationManager):
         if self.workload_profile != "coding":
             return None
         cfg = self._coding_clarity_config()
-        if not bool(cfg.get("enabled", True)):
+        raw_enabled = cfg.get("enabled", True)
+        if isinstance(raw_enabled, bool):
+            enabled = raw_enabled
+        elif isinstance(raw_enabled, str):
+            enabled = raw_enabled.strip().lower() not in {"false", "0", "no", "off", ""}
+        else:
+            enabled = bool(raw_enabled)
+        if not enabled:
             return None
 
         window_limit = (
@@ -462,15 +473,26 @@ class FilteredToolResultConversationManager(ConversationManager):
         if reclaimable_estimate < effective_min_batch:
             return 0
 
-        reduced_count = self._aggressively_reduce_tool_results(
-            agent,
-            messages,
-            target_tokens=target_tokens,
-            skip_tool_result_ids=unseen_tool_result_ids,
-            preserve_recent=True,
-            require_seen=True,
-            reason="coding clarity batch clearing of stale seen tool results",
-        )
+        try:
+            reduced_count = self._aggressively_reduce_tool_results(
+                agent,
+                messages,
+                target_tokens=target_tokens,
+                skip_tool_result_ids=unseen_tool_result_ids,
+                preserve_recent=True,
+                require_seen=True,
+                reason="coding clarity batch clearing of stale seen tool results",
+            )
+        except OSError as exc:
+            task_id = self.storage.identity_for(agent).get("task_id")
+            self.logger.warning(
+                "Skipping optional coding clarity batch clearing due to storage I/O error. "
+                "event=coding_clarity_batch_clear_failed workload_profile=coding task_id=%s tier=%s error=%s",
+                task_id,
+                tier,
+                exc,
+            )
+            return 0
         if reduced_count <= 0:
             return 0
 

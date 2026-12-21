@@ -10775,14 +10775,16 @@ direct database connections or widening trust boundaries:
   (default 6,000 tokens; when `max_tool_result_tokens_per_call` is set,
   `min(6000, max(2000, cap // 2))`). Responses above the threshold are saved
   into `state/tool_results` and registered in `ArtifactRepository` with owner,
-  team, task, objective, and durable taint provenance metadata; TeamLead
+  team, task, and durable taint provenance metadata (with objective references
+  transferred on `release_task_artifacts` when an active Objective links the
+  parent task via `related_task_ids`); TeamLead
   receives a compact summary plus the artifact handle readable via
   `inspect_tool_result_artifact` (including across tasks within the same
   objective for the verified person). `WorkLedger.result_answer` retains the
   verbatim answer so `forward_subtask` delivers the full worker output to the
   person without loss even after artifact retention cleanup, while
   `inspect_work_ledger` bounds its returned text view.
-- **Coding workload profile (`custom_agents/coding_workload_profile.py`, `custom_agents/context_engine/coding_brief.py`, `custom_agents/context_engine/default.py`, `custom_agents/filtered_tool_result_context.py`):**
+- **Coding workload profile (`custom_agents/coding_workload_profile.py`, `custom_agents/context_engine/_git_workspace.py`, `custom_agents/context_engine/coding_brief.py`, `custom_agents/context_engine/default.py`, `custom_agents/filtered_tool_result_context.py`):**
   - *Definition-driven selection:* Coding-specialist detection keys on an agent
     definition declaring `workload_profile: "coding"` (as the built-in
     `CodeWritingAgent` bundle does, with an exact `CodeWritingAgent` fallback
@@ -10792,12 +10794,14 @@ direct database connections or widening trust boundaries:
     and `CONTEXT_COMPACTION_WORKLOAD_PROFILE` take precedence over
     auto-selection; a team-wide default `"chat"` does not opt out coding
     specialists.
-  - *Memory review scoping:* Post-turn and pre-compaction `MemReviewAgent`
-    enqueueing skip turns belonging to non-lead coding specialists
-    (`is_coding_worker_for_memory_review`, keyed on specialist identity rather
-    than the team-wide compactor profile so a team-wide `coding` compactor
-    setting never silences non-coding workers). Person-facing TeamLead turns
-    continue queuing normally; direct person-to-coder turns are also skipped.
+  - *Memory review scoping:* Post-turn, pre-compaction, and stale-conversation
+    `MemReviewAgent` enqueueing skip turns belonging to non-lead coding
+    specialists (`is_coding_worker_for_memory_review`, keyed on specialist
+    identity rather than the team-wide compactor profile so a team-wide
+    `coding` compactor setting never silences non-coding workers).
+    Person-facing TeamLead turns continue queuing normally; direct
+    person-to-coder turns are skipped without consuming stale-conversation
+    review quota.
   - *Pure-Python Layer-4 coding brief:* On `coding` turns (including delegated
     coding turns), `DefaultContextEngine` appends a bounded, content-fenced
     `CODING WORKSPACE STATE` block to Layer 4 without modifying Layers 1–3 or

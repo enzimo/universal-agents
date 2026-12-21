@@ -2,20 +2,16 @@
 
 Builds a bounded snapshot of workspace/git state and recent verification
 outcomes for coding turns without spawning any OS subprocesses:
-- Git branch and short HEAD commit read directly from ``.git/HEAD``, loose refs,
-  and ``packed-refs`` strictly inside the verified ``WorkspaceScope`` (handling
-  both normal repositories and worktree ``.git`` pointer files when ``gitdir``
-  and ``commondir`` stay inside the allowed workspace roots).
+- Git branch, short HEAD commit, and bounded v2/v3 ``.git/index`` stat scan
+  delegated to ``custom_agents.context_engine._git_workspace`` strictly within
+  the verified ``WorkspaceScope``.
 - Changed files collected primarily from the current task's recorded file
   writes/moves in ``task.execution_history`` (``turn_work_before_wait`` tool
-  calls for ``file_write``, ``file_move``, and ``python_env`` write/delete),
-  supplemented optionally by a capped stat comparison of ``.git/index`` v2/v3
-  entries labelled ``Modified since last index``. Unsupported index versions
-  (such as v4) and gitdirs outside the verified workspace scope are skipped
-  with a structured log event.
+  calls for ``file_write``, ``file_move``, and ``python_env`` writes).
 - Recent verification command and result extracted from ``turn_work_before_wait``
-  ``shell`` / ``python_env`` tool call records (``tool``, ``input``, ``status``,
-  and ``result_preview``) or structured ``verification_command`` history details.
+  ``shell`` / ``python_env`` tool call records or structured
+  ``verification_command`` history details, redacted defensively before render
+  and prioritized ahead of long file lists within the token budget.
 """
 
 from __future__ import annotations
@@ -26,15 +22,24 @@ import json
 import logging
 from pathlib import Path
 import re
-import struct
 from typing import Any, Optional
 
+from custom_agents.context_engine._git_workspace import (
+    MAX_CHANGED_FILES,
+    discover_repo_root,
+    is_within_roots,
+    read_git_head,
+    read_index_modified_files,
+    resolve_git_dirs,
+)
 from custom_agents.context_engine.layer2_snapshot import neutralize_context_delta_tags
 from custom_agents.token_estimation import estimate_tokens
 from custom_agents.turn_work_notes import (
     TURN_WORK_EVENT,
     VERIFICATION_TOOLS as _VERIFICATION_TOOLS,
+    classify_python_env_path,
     is_verification_command,
+    redact_coding_text,
 )
 from custom_agents.verified_sender import render_fenced_message_content, sanitize_single_line_metadata
 from ua_kernel.instance_layout import WorkspaceScope
@@ -42,11 +47,6 @@ from ua_kernel.instance_layout import WorkspaceScope
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_CODING_BRIEF_MAX_TOKENS = 240
-MAX_CHANGED_FILES = 12
-MAX_INDEX_ENTRIES = 2000
-MAX_INDEX_BYTES = 8 * 1024 * 1024
-MAX_PACKED_REFS_BYTES = 256 * 1024
-MAX_HEAD_BYTES = 4096
 MAX_VERIFICATION_ITEMS = 2
 
 _FILE_MUTATION_TOOLS = frozenset({"file_write", "file_move", "python_env"})
@@ -96,295 +96,13 @@ class CodingWorkspaceState:
         )
 
 
-def _is_within_roots(candidate: Path, roots: Sequence[Path]) -> bool:
-    try:
-        resolved = candidate.expanduser().resolve()
-    except OSError:
-        return False
-    for root in roots:
-        try:
-            resolved.relative_to(root.expanduser().resolve())
-            return True
-        except ValueError:
-            continue
-    return False
-
-
-def _resolve_git_dirs(
-    repo_root: Path,
-    *,
-    allowed_roots: Sequence[Path],
-    logger: logging.Logger,
-) -> tuple[Optional[Path], Optional[Path], Optional[str]]:
-    """Resolve ``(git_dir, common_dir, skipped_reason)`` strictly inside ``allowed_roots``."""
-    dot_git = repo_root / ".git"
-    if not dot_git.exists():
-        return None, None, None
-    if dot_git.is_dir():
-        git_dir = dot_git.resolve()
-        if not _is_within_roots(git_dir, allowed_roots):
-            logger.warning(
-                "Skipping git state in coding working brief because gitdir is outside workspace scope. "
-                "event=coding_brief_gitdir_outside_scope path=%s",
-                git_dir,
-            )
-            return None, None, "gitdir_outside_scope"
-        return git_dir, git_dir, None
-
-    if dot_git.is_file():
-        try:
-            raw = dot_git.read_bytes()[:MAX_HEAD_BYTES].decode("utf-8", errors="replace").strip()
-        except OSError as exc:
-            logger.warning(
-                "Failed to read .git pointer file while building coding brief. "
-                "event=coding_brief_git_pointer_read_failed path=%s error=%s",
-                dot_git,
-                exc,
-            )
-            return None, None, "git_pointer_unreadable"
-        if not raw.lower().startswith("gitdir:"):
-            return None, None, "git_pointer_invalid"
-        raw_target = raw.split(":", 1)[1].strip()
-        target_path = Path(raw_target)
-        git_dir = (target_path if target_path.is_absolute() else (repo_root / target_path)).resolve()
-        if not _is_within_roots(git_dir, allowed_roots) or not git_dir.is_dir():
-            logger.warning(
-                "Skipping git state in coding working brief because worktree gitdir is outside workspace scope. "
-                "event=coding_brief_gitdir_outside_scope gitdir=%s",
-                git_dir,
-            )
-            return None, None, "gitdir_outside_scope"
-        common_dir = git_dir
-        commondir_file = git_dir / "commondir"
-        if commondir_file.is_file():
-            try:
-                raw_common = commondir_file.read_bytes()[:MAX_HEAD_BYTES].decode("utf-8", errors="replace").strip()
-                if raw_common:
-                    cpath = Path(raw_common)
-                    resolved_common = (cpath if cpath.is_absolute() else (git_dir / cpath)).resolve()
-                    if not _is_within_roots(resolved_common, allowed_roots):
-                        logger.warning(
-                            "Skipping git state in coding working brief because worktree commondir is outside workspace scope. "
-                            "event=coding_brief_gitdir_outside_scope commondir=%s",
-                            resolved_common,
-                        )
-                        return None, None, "gitdir_outside_scope"
-                    common_dir = resolved_common
-            except OSError as exc:
-                logger.warning(
-                    "Failed to read git commondir while building coding brief. "
-                    "event=coding_brief_commondir_read_failed path=%s error=%s",
-                    commondir_file,
-                    exc,
-                )
-        return git_dir, common_dir, None
-
-    return None, None, None
-
-
-def _resolve_ref_sha(
-    ref_name: str,
-    *,
-    git_dir: Path,
-    common_dir: Path,
-    allowed_roots: Sequence[Path],
-    logger: logging.Logger,
-) -> Optional[str]:
-    clean_ref = ref_name.strip().lstrip("/")
-    if not clean_ref or ".." in Path(clean_ref).parts:
-        return None
-    for base in (git_dir, common_dir):
-        ref_file = (base / clean_ref).resolve()
-        if _is_within_roots(ref_file, allowed_roots) and ref_file.is_file():
-            try:
-                val = ref_file.read_bytes()[:MAX_HEAD_BYTES].decode("utf-8", errors="replace").strip()
-                if re.fullmatch(r"[0-9a-fA-F]{7,64}", val):
-                    return val[:12].lower()
-            except OSError as exc:
-                logger.warning(
-                    "Failed to read git ref file while building coding brief. "
-                    "event=coding_brief_ref_read_failed path=%s error=%s",
-                    ref_file,
-                    exc,
-                )
-    packed_refs = (common_dir / "packed-refs").resolve()
-    if _is_within_roots(packed_refs, allowed_roots) and packed_refs.is_file():
-        try:
-            with packed_refs.open("rb") as fh:
-                raw_packed = fh.read(MAX_PACKED_REFS_BYTES).decode("utf-8", errors="replace")
-            for line in raw_packed.splitlines():
-                stripped = line.strip()
-                if not stripped or stripped.startswith(("#", "^")):
-                    continue
-                parts = stripped.split(None, 1)
-                if len(parts) == 2 and parts[1].strip() == clean_ref:
-                    sha = parts[0].strip()
-                    if re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
-                        return sha[:12].lower()
-        except OSError as exc:
-            logger.warning(
-                "Failed to read git packed-refs while building coding brief. "
-                "event=coding_brief_packed_refs_read_failed path=%s error=%s",
-                packed_refs,
-                exc,
-            )
-    return None
-
-
-def _read_git_head(
-    *,
-    git_dir: Path,
-    common_dir: Path,
-    allowed_roots: Sequence[Path],
-    logger: logging.Logger,
-) -> tuple[Optional[str], Optional[str]]:
-    head_file = (git_dir / "HEAD").resolve()
-    if not _is_within_roots(head_file, allowed_roots) or not head_file.is_file():
-        return None, None
-    try:
-        raw_head = head_file.read_bytes()[:MAX_HEAD_BYTES].decode("utf-8", errors="replace").strip()
-    except OSError as exc:
-        logger.warning(
-            "Failed to read git HEAD while building coding brief. "
-            "event=coding_brief_head_read_failed path=%s error=%s",
-            head_file,
-            exc,
-        )
-        return None, None
-    if not raw_head:
-        return None, None
-    if raw_head.startswith("ref:"):
-        ref_name = raw_head[4:].strip()
-        branch = ref_name[len("refs/heads/") :] if ref_name.startswith("refs/heads/") else ref_name
-        sha = _resolve_ref_sha(
-            ref_name,
-            git_dir=git_dir,
-            common_dir=common_dir,
-            allowed_roots=allowed_roots,
-            logger=logger,
-        )
-        return branch or None, sha
-    if re.fullmatch(r"[0-9a-fA-F]{7,64}", raw_head):
-        return "detached", raw_head[:12].lower()
-    return None, None
-
-
-def _read_index_modified_files(
-    *,
-    repo_root: Path,
-    git_dir: Path,
-    allowed_roots: Sequence[Path],
-    logger: logging.Logger,
-) -> tuple[tuple[str, ...], int, int, int]:
-    """Compare v2/v3 ``.git/index`` entries against working-tree stat metadata (bounded).
-
-    Returns ``(modified_paths, overflow_count, scanned_entries, total_entries)``.
-    Skips submodule gitlinks (mode 160000), v3 skip-worktree/intent-to-add
-    entries, and absolute or parent-escaping paths.
-    """
-    index_path = (git_dir / "index").resolve()
-    if not _is_within_roots(index_path, allowed_roots) or not index_path.is_file():
-        return (), 0, 0, 0
-    try:
-        size = index_path.stat().st_size
-        if size < 12 or size > MAX_INDEX_BYTES:
-            logger.info(
-                "Skipping git index scan in coding brief because index size is outside bounds. "
-                "event=coding_brief_git_index_size_skipped size_bytes=%s",
-                size,
-            )
-            return (), 0, 0, 0
-        data = index_path.read_bytes()
-    except OSError as exc:
-        logger.warning(
-            "Failed to read git index while building coding brief. "
-            "event=coding_brief_git_index_read_failed path=%s error=%s",
-            index_path,
-            exc,
-        )
-        return (), 0, 0, 0
-
-    sig, version, entry_count = struct.unpack(">4sII", data[:12])
-    if sig != b"DIRC":
-        logger.warning(
-            "Skipping unrecognized git index signature in coding brief. "
-            "event=coding_brief_git_index_invalid_signature path=%s",
-            index_path,
-        )
-        return (), 0, 0, 0
-    if version not in (2, 3):
-        logger.info(
-            "Skipping git index scan in coding brief for unsupported index version. "
-            "event=coding_brief_git_index_unsupported_version version=%s path=%s",
-            version,
-            index_path,
-        )
-        return (), 0, 0, 0
-
-    offset = 12
-    modified: list[str] = []
-    overflow = 0
-    scan_limit = min(entry_count, MAX_INDEX_ENTRIES)
-    scanned = 0
-    data_len = len(data)
-    resolved_repo_root = repo_root.expanduser().resolve()
-    for _ in range(scan_limit):
-        if offset + 62 > data_len:
-            break
-        # Index v2/v3 entry header: 10 big-endian uint32 + 20-byte sha1 + uint16 flags = 62 bytes.
-        _cs, _cn, mtime_sec, _mn, _dev, _ino, mode, _uid, _gid, file_size = struct.unpack(
-            ">10I", data[offset : offset + 40]
-        )
-        flags = struct.unpack(">H", data[offset + 60 : offset + 62])[0]
-        entry_start = offset
-        offset += 62
-        ext_flags = 0
-        if version == 3 and (flags & 0x4000):
-            if offset + 2 > data_len:
-                break
-            ext_flags = struct.unpack(">H", data[offset : offset + 2])[0]
-            offset += 2
-        nul = data.find(b"\x00", offset)
-        if nul == -1:
-            break
-        raw_rel = data[offset:nul].decode("utf-8", errors="replace")
-        # Pad entry length to a multiple of 8 bytes (at least 1 NUL terminator).
-        entry_len = (nul - entry_start) + 1
-        pad = (8 - (entry_len % 8)) % 8
-        offset = nul + 1 + pad
-        scanned += 1
-
-        # Skip submodule gitlinks (mode 160000) and v3 skip-worktree (0x4000) / intent-to-add (0x2000).
-        if (mode & 0o170000) == 0o160000:
-            continue
-        if ext_flags & (0x4000 | 0x2000):
-            continue
-        if not raw_rel or raw_rel.startswith("/") or Path(raw_rel).is_absolute() or ".." in Path(raw_rel).parts:
-            continue
-        full_path = resolved_repo_root / raw_rel
-        try:
-            st = full_path.lstat()
-        except FileNotFoundError:
-            is_changed = True
-        except OSError:
-            continue
-        else:
-            is_changed = (int(st.st_size) != int(file_size)) or (int(st.st_mtime) != int(mtime_sec))
-        if is_changed:
-            if len(modified) < MAX_CHANGED_FILES:
-                modified.append(raw_rel)
-            else:
-                overflow += 1
-    return tuple(modified), overflow, scanned, entry_count
-
-
 def _normalize_task_file_path(raw: str, *, scope: WorkspaceScope) -> Optional[str]:
     cleaned = str(raw or "").strip()
-    if not cleaned:
+    if not cleaned or "\x00" in cleaned:
         return None
     p = Path(cleaned)
     if p.is_absolute():
-        if not _is_within_roots(p, scope.roots):
+        if not is_within_roots(p, scope.roots):
             return None
         try:
             return str(p.resolve().relative_to(scope.home.resolve()))
@@ -420,11 +138,11 @@ def _extract_path_from_input_preview(input_preview: str) -> list[str]:
 
 
 def _extract_commands_from_call(call: Mapping[str, Any]) -> list[str]:
-    """Return verification-candidate command strings from structured call fields or legacy preview."""
+    """Return redacted verification-candidate command strings from structured call fields or legacy preview."""
     raw_commands = call.get("commands")
     if isinstance(raw_commands, list):
         found = [
-            sanitize_single_line_metadata(item, max_chars=140)
+            sanitize_single_line_metadata(redact_coding_text(item), max_chars=140)
             for item in raw_commands
             if isinstance(item, str) and item.strip()
         ]
@@ -445,16 +163,18 @@ def _extract_commands_from_call(call: Mapping[str, Any]) -> list[str]:
                 out: list[str] = []
                 for entry in cmd_val:
                     if isinstance(entry, str) and entry.strip():
-                        out.append(sanitize_single_line_metadata(entry, max_chars=140))
+                        out.append(sanitize_single_line_metadata(redact_coding_text(entry), max_chars=140))
                     elif isinstance(entry, Mapping) and isinstance(entry.get("command"), str):
-                        out.append(sanitize_single_line_metadata(entry["command"], max_chars=140))
+                        out.append(
+                            sanitize_single_line_metadata(redact_coding_text(entry["command"]), max_chars=140)
+                        )
                 if out:
                     return out
             for key in ("command", "cmd", "code", "script"):
                 val = parsed.get(key)
                 if isinstance(val, str) and val.strip():
-                    return [sanitize_single_line_metadata(val, max_chars=140)]
-    return [sanitize_single_line_metadata(input_preview, max_chars=140)]
+                    return [sanitize_single_line_metadata(redact_coding_text(val), max_chars=140)]
+    return [sanitize_single_line_metadata(redact_coding_text(input_preview), max_chars=140)]
 
 
 def _extract_call_paths(call: Mapping[str, Any]) -> list[str]:
@@ -464,6 +184,30 @@ def _extract_call_paths(call: Mapping[str, Any]) -> list[str]:
         if found:
             return found
     return _extract_path_from_input_preview(str(call.get("input") or ""))
+
+
+def _record_python_env_writes(
+    call: Mapping[str, Any],
+    *,
+    input_preview: str,
+    changed_ordered: list[str],
+    changed_seen: set[str],
+    py_env_ordered: list[str],
+    py_env_seen: set[str],
+) -> None:
+    py_action = str(call.get("action") or "").strip().lower()
+    is_py_write = py_action == "write_file" or (not py_action and "write_file" in input_preview)
+    if not is_py_write:
+        return
+    env_name = str(call.get("env_name") or "").strip()
+    for raw_path in _extract_call_paths(call):
+        ws_path, env_path = classify_python_env_path(raw_path, env_name=env_name)
+        if ws_path and ws_path not in changed_seen:
+            changed_seen.add(ws_path)
+            changed_ordered.append(ws_path)
+        elif env_path and env_path not in py_env_seen:
+            py_env_seen.add(env_path)
+            py_env_ordered.append(env_path)
 
 
 def _record_call_into_summary(
@@ -477,10 +221,13 @@ def _record_call_into_summary(
     verifications: list[VerificationSummary],
     candidate_dirs: list[str],
 ) -> None:
-    tool_name = str(call.get("tool") or "").strip()
+    tool_name = sanitize_single_line_metadata(str(call.get("tool") or "").strip(), max_chars=32)
     input_preview = str(call.get("input") or "")
     status = str(call.get("status") or "unknown").strip()
-    result_preview = sanitize_single_line_metadata(str(call.get("result_preview") or ""), max_chars=140)
+    result_preview = sanitize_single_line_metadata(
+        redact_coding_text(str(call.get("result_preview") or "")),
+        max_chars=140,
+    )
 
     if tool_name != "python_env":
         for wd in call.get("work_dirs") or ():
@@ -489,30 +236,14 @@ def _record_call_into_summary(
 
     if tool_name in _FILE_MUTATION_TOOLS and status != "error":
         if tool_name == "python_env":
-            py_action = str(call.get("action") or "").strip().lower()
-            is_py_write = (
-                py_action == "write_file"
-                or (not py_action and "write_file" in input_preview)
+            _record_python_env_writes(
+                call,
+                input_preview=input_preview,
+                changed_ordered=changed_ordered,
+                changed_seen=changed_seen,
+                py_env_ordered=py_env_ordered,
+                py_env_seen=py_env_seen,
             )
-            if is_py_write:
-                env_name = str(call.get("env_name") or "").strip()
-                safe_env = (
-                    env_name
-                    if env_name and "/" not in env_name and "\\" not in env_name and ".." not in env_name
-                    else ""
-                )
-                for raw_path in _extract_call_paths(call):
-                    cleaned = str(raw_path or "").strip()
-                    if not cleaned or ".." in Path(cleaned).parts:
-                        continue
-                    if safe_env and not Path(cleaned).is_absolute():
-                        prefixed = f"python_envs/{safe_env}/{cleaned.lstrip('/')}"
-                        if prefixed not in changed_seen:
-                            changed_seen.add(prefixed)
-                            changed_ordered.append(prefixed)
-                    elif cleaned not in py_env_seen:
-                        py_env_seen.add(cleaned)
-                        py_env_ordered.append(cleaned)
         else:
             for raw_path in _extract_call_paths(call):
                 norm = _normalize_task_file_path(raw_path, scope=scope)
@@ -535,6 +266,105 @@ def _record_call_into_summary(
                 )
 
 
+def _record_turn_work_details(
+    details: Mapping[str, Any],
+    *,
+    scope: WorkspaceScope,
+    changed_ordered: list[str],
+    changed_seen: set[str],
+    py_env_ordered: list[str],
+    py_env_seen: set[str],
+    verifications: list[VerificationSummary],
+    candidate_dirs: list[str],
+) -> None:
+    for call in details.get("tool_calls") or ():
+        if isinstance(call, Mapping):
+            _record_call_into_summary(
+                call,
+                scope=scope,
+                changed_ordered=changed_ordered,
+                changed_seen=changed_seen,
+                py_env_ordered=py_env_ordered,
+                py_env_seen=py_env_seen,
+                verifications=verifications,
+                candidate_dirs=candidate_dirs,
+            )
+    for raw_path in details.get("trailing_edited_paths") or ():
+        if isinstance(raw_path, str) and raw_path.strip():
+            norm = _normalize_task_file_path(raw_path, scope=scope)
+            if norm:
+                if not norm.startswith("python_envs/"):
+                    candidate_dirs.append(raw_path)
+                if norm not in changed_seen:
+                    changed_seen.add(norm)
+                    changed_ordered.append(norm)
+    for raw_py_path in details.get("trailing_python_env_paths") or ():
+        if isinstance(raw_py_path, str) and raw_py_path.strip():
+            _, safe_py = classify_python_env_path(raw_py_path)
+            if safe_py and safe_py not in py_env_seen:
+                py_env_seen.add(safe_py)
+                py_env_ordered.append(safe_py)
+    for wd in details.get("trailing_work_dirs") or ():
+        if isinstance(wd, str) and wd.strip():
+            candidate_dirs.append(wd.strip())
+    for call in details.get("recent_verifications") or ():
+        if isinstance(call, Mapping):
+            _record_call_into_summary(
+                call,
+                scope=scope,
+                changed_ordered=changed_ordered,
+                changed_seen=changed_seen,
+                py_env_ordered=py_env_ordered,
+                py_env_seen=py_env_seen,
+                verifications=verifications,
+                candidate_dirs=candidate_dirs,
+            )
+
+
+def _record_generic_history_details(
+    entry: Any,
+    details: Mapping[str, Any],
+    *,
+    scope: WorkspaceScope,
+    changed_ordered: list[str],
+    changed_seen: set[str],
+    verifications: list[VerificationSummary],
+    candidate_dirs: list[str],
+) -> None:
+    raw_wd = details.get("work_dir")
+    if isinstance(raw_wd, str) and raw_wd.strip():
+        candidate_dirs.append(raw_wd.strip())
+    raw_ver_cmd = details.get("verification_command")
+    if isinstance(raw_ver_cmd, str) and raw_ver_cmd.strip():
+        verifications.append(
+            VerificationSummary(
+                tool=sanitize_single_line_metadata(
+                    str(details.get("tool") or "verification"),
+                    max_chars=32,
+                )
+                or "verification",
+                command=sanitize_single_line_metadata(redact_coding_text(raw_ver_cmd), max_chars=140),
+                status=sanitize_single_line_metadata(
+                    str(details.get("verification_status") or details.get("status") or "recorded"),
+                    max_chars=32,
+                ),
+                result_preview=sanitize_single_line_metadata(
+                    redact_coding_text(str(details.get("verification_result") or getattr(entry, "summary", "") or "")),
+                    max_chars=140,
+                ),
+            )
+        )
+    for key in ("file_path", "path"):
+        val = details.get(key)
+        if isinstance(val, str) and val.strip():
+            norm = _normalize_task_file_path(val, scope=scope)
+            if norm:
+                candidate_dirs.append(val)
+                if norm not in changed_seen:
+                    changed_seen.add(norm)
+                    changed_ordered.append(norm)
+
+
 def _extract_task_changes_and_verifications(
     task: Any,
     *,
@@ -554,77 +384,26 @@ def _extract_task_changes_and_verifications(
         if not isinstance(details, Mapping):
             continue
         if details.get("event") == TURN_WORK_EVENT:
-            for call in details.get("tool_calls") or ():
-                if isinstance(call, Mapping):
-                    _record_call_into_summary(
-                        call,
-                        scope=scope,
-                        changed_ordered=changed_ordered,
-                        changed_seen=changed_seen,
-                        py_env_ordered=py_env_ordered,
-                        py_env_seen=py_env_seen,
-                        verifications=verifications,
-                        candidate_dirs=candidate_dirs,
-                    )
-            for raw_path in details.get("trailing_edited_paths") or ():
-                if isinstance(raw_path, str) and raw_path.strip():
-                    norm = _normalize_task_file_path(raw_path, scope=scope)
-                    if norm:
-                        if not norm.startswith("python_envs/"):
-                            candidate_dirs.append(raw_path)
-                        if norm not in changed_seen:
-                            changed_seen.add(norm)
-                            changed_ordered.append(norm)
-            for raw_py_path in details.get("trailing_python_env_paths") or ():
-                if isinstance(raw_py_path, str) and raw_py_path.strip():
-                    cleaned = raw_py_path.strip()
-                    if ".." not in Path(cleaned).parts and cleaned not in py_env_seen:
-                        py_env_seen.add(cleaned)
-                        py_env_ordered.append(cleaned)
-            for wd in details.get("trailing_work_dirs") or ():
-                if isinstance(wd, str) and wd.strip():
-                    candidate_dirs.append(wd.strip())
-            for call in details.get("recent_verifications") or ():
-                if isinstance(call, Mapping):
-                    _record_call_into_summary(
-                        call,
-                        scope=scope,
-                        changed_ordered=changed_ordered,
-                        changed_seen=changed_seen,
-                        py_env_ordered=py_env_ordered,
-                        py_env_seen=py_env_seen,
-                        verifications=verifications,
-                        candidate_dirs=candidate_dirs,
-                    )
+            _record_turn_work_details(
+                details,
+                scope=scope,
+                changed_ordered=changed_ordered,
+                changed_seen=changed_seen,
+                py_env_ordered=py_env_ordered,
+                py_env_seen=py_env_seen,
+                verifications=verifications,
+                candidate_dirs=candidate_dirs,
+            )
         else:
-            raw_wd = details.get("work_dir")
-            if isinstance(raw_wd, str) and raw_wd.strip():
-                candidate_dirs.append(raw_wd.strip())
-            raw_ver_cmd = details.get("verification_command")
-            if isinstance(raw_ver_cmd, str) and raw_ver_cmd.strip():
-                verifications.append(
-                    VerificationSummary(
-                        tool=str(details.get("tool") or "verification"),
-                        command=sanitize_single_line_metadata(raw_ver_cmd, max_chars=140),
-                        status=sanitize_single_line_metadata(
-                            str(details.get("verification_status") or details.get("status") or "recorded"),
-                            max_chars=32,
-                        ),
-                        result_preview=sanitize_single_line_metadata(
-                            str(details.get("verification_result") or getattr(entry, "summary", "") or ""),
-                            max_chars=140,
-                        ),
-                    )
-                )
-            for key in ("file_path", "path"):
-                val = details.get(key)
-                if isinstance(val, str) and val.strip():
-                    norm = _normalize_task_file_path(val, scope=scope)
-                    if norm:
-                        candidate_dirs.append(val)
-                        if norm not in changed_seen:
-                            changed_seen.add(norm)
-                            changed_ordered.append(norm)
+            _record_generic_history_details(
+                entry,
+                details,
+                scope=scope,
+                changed_ordered=changed_ordered,
+                changed_seen=changed_seen,
+                verifications=verifications,
+                candidate_dirs=candidate_dirs,
+            )
 
     kept_changed = tuple(changed_ordered[-MAX_CHANGED_FILES:])
     overflow = max(0, len(changed_ordered) - len(kept_changed))
@@ -632,44 +411,6 @@ def _extract_task_changes_and_verifications(
     py_env_overflow = max(0, len(py_env_ordered) - len(kept_py_env))
     recent_verifications = tuple(verifications[-MAX_VERIFICATION_ITEMS:])
     return kept_changed, overflow, kept_py_env, py_env_overflow, recent_verifications, tuple(candidate_dirs)
-
-
-def _discover_repo_root(
-    *,
-    scope: WorkspaceScope,
-    candidate_hints: Sequence[str],
-    max_walk_depth: int = 8,
-) -> Path:
-    """Walk upward from the most recent in-scope task work_dir/path to find the nearest ``.git``, falling back to ``scope.home``."""
-    resolved_home = scope.home.expanduser().resolve()
-    seen_starts: set[Path] = set()
-    for raw in reversed(candidate_hints):
-        cleaned = str(raw or "").strip()
-        if not cleaned:
-            continue
-        raw_path = Path(cleaned)
-        if not raw_path.is_absolute():
-            if ".." in raw_path.parts:
-                continue
-            candidate = (resolved_home / raw_path).resolve()
-        else:
-            candidate = raw_path.expanduser().resolve()
-        if not _is_within_roots(candidate, scope.roots):
-            continue
-        start_dir = candidate if candidate.is_dir() else candidate.parent
-        if start_dir in seen_starts:
-            continue
-        seen_starts.add(start_dir)
-        current = start_dir
-        for _ in range(max_walk_depth + 1):
-            if not _is_within_roots(current, scope.roots):
-                break
-            if (current / ".git").exists():
-                return current
-            if current == resolved_home or current.parent == current:
-                break
-            current = current.parent
-    return resolved_home
 
 
 def build_coding_workspace_state(
@@ -708,8 +449,8 @@ def build_coding_workspace_state(
             scope=scope,
         )
 
-    repo_root = _discover_repo_root(scope=scope, candidate_hints=candidate_hints)
-    git_dir, common_dir, git_skipped_reason = _resolve_git_dirs(
+    repo_root = discover_repo_root(scope=scope, candidate_hints=candidate_hints)
+    git_dir, common_dir, git_skipped_reason = resolve_git_dirs(
         repo_root,
         allowed_roots=scope.roots,
         logger=log,
@@ -720,15 +461,16 @@ def build_coding_workspace_state(
             repo_rel_path = None if str(rel) in ("", ".") else str(rel)
         except ValueError:
             repo_rel_path = repo_root.name
-        branch, head_sha = _read_git_head(
+        branch, head_sha = read_git_head(
             git_dir=git_dir,
             common_dir=common_dir,
             allowed_roots=scope.roots,
             logger=log,
         )
-        index_modified, index_overflow, index_scanned, index_total = _read_index_modified_files(
+        index_modified, index_overflow, index_scanned, index_total = read_index_modified_files(
             repo_root=repo_root,
             git_dir=git_dir,
+            common_dir=common_dir,
             allowed_roots=scope.roots,
             logger=log,
         )
@@ -750,13 +492,48 @@ def build_coding_workspace_state(
     )
 
 
+def _format_verification_line(ver: VerificationSummary) -> str:
+    safe_tool = sanitize_single_line_metadata(ver.tool, max_chars=32) or "verification"
+    safe_status = sanitize_single_line_metadata(ver.status, max_chars=32) or "unknown"
+    safe_cmd = sanitize_single_line_metadata(redact_coding_text(ver.command), max_chars=140)
+    safe_preview = sanitize_single_line_metadata(redact_coding_text(ver.result_preview), max_chars=140)
+    detail = f" — {safe_preview}" if safe_preview else ""
+    return f"- [{safe_tool}: {safe_status}] {safe_cmd}{detail}"
+
+
+def _fit_path_list_line(
+    prefix: str,
+    paths: Sequence[str],
+    *,
+    existing_overflow: int,
+    trailing_note: str,
+    try_add: Callable[[Sequence[str]], bool],
+) -> bool:
+    """Fit as many most-recent paths as possible within remaining budget, appending (+N more)."""
+    sanitized = [sanitize_single_line_metadata(p, max_chars=80) for p in paths if str(p or "").strip()]
+    if not sanitized:
+        return False
+    for keep_count in range(len(sanitized), 0, -1):
+        omitted = existing_overflow + (len(sanitized) - keep_count)
+        suffix = f" (+{omitted} more)" if omitted else ""
+        rendered_paths = ", ".join(sanitized[-keep_count:])
+        if try_add([f"{prefix}: {rendered_paths}{suffix}{trailing_note}"]):
+            return True
+    return False
+
+
 def render_coding_workspace_brief(
     state: CodingWorkspaceState,
     *,
     max_tokens: int = DEFAULT_CODING_BRIEF_MAX_TOKENS,
     estimate_tokens_fn: Callable[[str], int] = estimate_tokens,
 ) -> tuple[str, int]:
-    """Render a compact, content-fenced coding workspace state block within ``max_tokens``."""
+    """Render a compact, content-fenced coding workspace state block within ``max_tokens``.
+
+    Prioritizes Git identity and Recent verification ahead of file lists, and
+    progressively caps rendered paths with ``(+N more)`` so long path lists
+    never drop recent test/verification results or index status.
+    """
     if not state.has_content:
         return "", 0
     budget = max(60, int(max_tokens or DEFAULT_CODING_BRIEF_MAX_TOKENS))
@@ -788,19 +565,28 @@ def render_coding_workspace_brief(
         )
         _try_add([f"Git{repo_part}: {branch_label}{head_part}"])
 
+    if state.verifications:
+        ver_lines = [_format_verification_line(ver) for ver in state.verifications]
+        if ver_lines and not _try_add(["Recent verification:", *ver_lines]):
+            _try_add(["Recent verification:", ver_lines[-1]])
+
     if state.task_changed_files:
-        suffix = f" (+{state.task_changed_overflow} more)" if state.task_changed_overflow else ""
-        rendered_files = ", ".join(
-            sanitize_single_line_metadata(path, max_chars=80) for path in state.task_changed_files
+        _fit_path_list_line(
+            "Task edited files",
+            state.task_changed_files,
+            existing_overflow=state.task_changed_overflow,
+            trailing_note="",
+            try_add=_try_add,
         )
-        _try_add([f"Task edited files: {rendered_files}{suffix}"])
 
     if state.python_env_changed_files:
-        suffix = f" (+{state.python_env_changed_overflow} more)" if state.python_env_changed_overflow else ""
-        rendered_py = ", ".join(
-            sanitize_single_line_metadata(path, max_chars=80) for path in state.python_env_changed_files
+        _fit_path_list_line(
+            "Python env files (request default env)",
+            state.python_env_changed_files,
+            existing_overflow=state.python_env_changed_overflow,
+            trailing_note="",
+            try_add=_try_add,
         )
-        _try_add([f"Python env files (request default env): {rendered_py}{suffix}"])
 
     partial_index_note = (
         f" (index checked for {state.index_entries_scanned} of {state.index_entries_total} files)"
@@ -813,22 +599,15 @@ def render_coding_workspace_brief(
         else ""
     )
     if state.index_modified_files:
-        suffix = f" (+{state.index_modified_overflow} more)" if state.index_modified_overflow else ""
-        rendered_idx = ", ".join(
-            sanitize_single_line_metadata(path, max_chars=80) for path in state.index_modified_files
+        _fit_path_list_line(
+            f"Modified since last index{index_scope_label}",
+            state.index_modified_files,
+            existing_overflow=state.index_modified_overflow,
+            trailing_note=partial_index_note,
+            try_add=_try_add,
         )
-        _try_add([f"Modified since last index{index_scope_label}: {rendered_idx}{suffix}{partial_index_note}"])
     elif partial_index_note:
         _try_add([f"Modified since last index{index_scope_label}: none detected{partial_index_note}"])
-
-    if state.verifications:
-        ver_lines: list[str] = []
-        for ver in state.verifications:
-            detail = f" — {ver.result_preview}" if ver.result_preview else ""
-            ver_lines.append(f"- [{ver.tool}: {ver.status}] {ver.command}{detail}")
-        if ver_lines:
-            if not _try_add(["Recent verification:", *ver_lines]):
-                _try_add(["Recent verification:", ver_lines[-1]])
 
     if not body_lines:
         return "", 0
@@ -839,8 +618,6 @@ def render_coding_workspace_brief(
 __all__ = [
     "CodingWorkspaceState",
     "DEFAULT_CODING_BRIEF_MAX_TOKENS",
-    "MAX_CHANGED_FILES",
-    "MAX_INDEX_ENTRIES",
     "VerificationSummary",
     "build_coding_workspace_state",
     "render_coding_workspace_brief",

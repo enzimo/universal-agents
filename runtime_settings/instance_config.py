@@ -805,7 +805,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.conversation_compactor.options.target_ratio": "Target ratio after compaction.",
     "agent.conversation_compactor.options.min_recent_turns": "Minimum recent turns to preserve.",
     "agent.conversation_compactor.options.max_recent_turns": "Optional explicit cap on recent raw turns; null lets clarity-capped watermark batch compaction decide.",
-    "agent.conversation_compactor.options.workload_profile": "Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
+    "agent.conversation_compactor.options.workload_profile": "Workload clarity profile for batch compaction watermarks (chat, objective, or coding); coding specialists auto-select coding unless explicitly overridden.",
     "agent.conversation_compactor.options.max_active_history_tokens": "Optional explicit active-history token ceiling that triggers batch compaction; null uses the model-tier and workload-profile clarity cap.",
     "agent.conversation_compactor.options.target_active_history_tokens": "Optional target active-history token budget after batch compaction; null uses the workload-profile target.",
     "agent.conversation_compactor.options.target_recent_turns": "Optional target number of recent raw turns preserved after a compaction batch.",

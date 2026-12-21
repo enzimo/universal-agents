@@ -84,8 +84,11 @@ def _owns_artifact(manifest: Dict[str, Any], manifest_path: Optional[Path] = Non
                     str(manifest_path),
                     team_id=str(getattr(agent, "team_id", "") or "") or None,
                     verified_person_id=owner,
+                    include_soft_deleted=True,
+                    include_held=True,
+                    include_purged=True,
                 )
-                if row is not None and row.state == STATE_ACTIVE and row.owner_agent_id == agent.id:
+                if row is not None and row.owner_agent_id == agent.id:
                     target_owner = row.owner_canonical_user_id
     return private_access(
         person_id=owner, owner_id=target_owner,

@@ -1188,3 +1188,55 @@ def test_version_36_export_takes_knowledge_catalog_defaults_and_v37_carries_choi
     assert imported_v37.agent.knowledge.catalog.token_budget == 2500
     assert imported_v37.agent.knowledge.catalog.max_expanded_pages == 60
     assert imported_v37.agent.knowledge.catalog.max_summary_chars == 90
+
+
+def test_coding_clarity_clearing_and_per_agent_workload_profile_opt_out_roundtrip(
+    tmp_path: Path,
+) -> None:
+    """Custom coding_clarity_clearing and per-agent workload_profile opt-out survive team-transfer export/import."""
+    from config_loader import build_runtime_config_from_instance_config, resolve_agent_type_settings
+    from runtime_settings.agents import AgentRuntimeOverrideSettings
+    from runtime_settings.instance_config import AgentTypeRuntimeSettings, GatewayInstanceConfig
+
+    def _configure_coding_settings(cfg: Any) -> None:
+        cfg.agent.inner_loop_context["coding_clarity_clearing"] = {
+            "enabled": True,
+            "frontier_trigger_tokens": 60000,
+            "frontier_target_tokens": 30000,
+            "small_window_cutoff_tokens": 64000,
+            "small_trigger_tokens": 28000,
+            "small_target_tokens": 16000,
+            "min_batch_reduction_tokens": 2500,
+        }
+        cfg.agent_types["CodeWritingAgent"] = AgentTypeRuntimeSettings(
+            agent=AgentRuntimeOverrideSettings(
+                conversation_compactor={
+                    "options": {
+                        "workload_profile": "chat",
+                    }
+                }
+            )
+        )
+
+    src_path, _ = _old_instance(tmp_path / "src-coding-roundtrip", _configure_coding_settings)
+    target_dir = tmp_path / "dst-coding-roundtrip"
+    plan = _import(
+        _export(tmp_path / "src-coding-roundtrip", src_path),
+        target_dir,
+        dry_run=False,
+    )
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported = GatewayInstanceConfig.load(target_dir / "instance_config.yaml")
+    runtime_cfg = build_runtime_config_from_instance_config(imported)
+    resolved_coder = resolve_agent_type_settings(runtime_cfg, "CodeWritingAgent")
+    assert resolved_coder["inner_loop_context"]["coding_clarity_clearing"] == {
+        "enabled": True,
+        "frontier_trigger_tokens": 60000,
+        "frontier_target_tokens": 30000,
+        "small_window_cutoff_tokens": 64000,
+        "small_trigger_tokens": 28000,
+        "small_target_tokens": 16000,
+        "min_batch_reduction_tokens": 2500,
+    }
+    assert resolved_coder["context_compaction_workload_profile"] == "chat"
+    assert resolved_coder["context_compaction_workload_profile_explicit"] is True

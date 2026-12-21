@@ -37,6 +37,7 @@ import uuid
 from custom_agents.token_estimation import count_text_tokens, estimate_tokens, truncate_to_token_budget
 from custom_agents.turn_provenance import peek_unpersisted_taint
 from storage.artifact_repository import (
+    ArtifactConflictError,
     ArtifactRepository,
     REF_KIND_TASK,
     RETENTION_TASK,
@@ -285,13 +286,18 @@ def resolve_subtask_provenance(
             taint_sources=tuple(sorted(taint_sources) or ["worker_response:provenance_read_failed"]),
         )
 
+    clean_subtask_id = str(subtask_id or "").strip()
+    subtask_row = rows_by_id.get(clean_subtask_id) if clean_subtask_id else None
+    recorded_clean = (
+        isinstance(subtask_row, Mapping)
+        and bool(subtask_row.get("recorded_clean"))
+        and not bool(subtask_row.get("external_content_tainted"))
+    )
     for row in rows_by_id.values():
         if not isinstance(row, Mapping):
             continue
         if bool(row.get("external_content_tainted")):
             tainted = True
-        if bool(row.get("recorded_clean")):
-            recorded_clean = True
         for src in row.get("taint_sources") or ():
             clean_src = str(src or "").strip()
             if clean_src:
@@ -350,10 +356,16 @@ def bounded_worker_response_fallback(
     subtask_id: str,
     summary_tokens: int = DEFAULT_WORKER_RESPONSE_SUMMARY_TOKENS,
     model: Any = None,
+    is_team_lead: bool = True,
 ) -> str:
     """Build a bounded inline preview when artifact offloading failed or conflicted."""
     raw = str(answer_text or "")
     summary = _build_compact_summary(raw, summary_tokens=summary_tokens, model=model)
+    forward_guidance = (
+        " Use forward_subtask to forward the complete verbatim worker answer when stored in the work ledger."
+        if is_team_lead
+        else ""
+    )
     payload = {
         "offloaded_worker_response": True,
         "status": "truncated_fallback",
@@ -363,8 +375,7 @@ def bounded_worker_response_fallback(
         "summary": summary,
         "message": (
             "The delegated worker response exceeded the inline prompt limit and could not be stored as an artifact. "
-            "Only opening and closing excerpts are shown (the middle is omitted). "
-            "Use forward_subtask to forward the complete verbatim worker answer when stored in the work ledger."
+            f"Only opening and closing excerpts are shown (the middle is omitted).{forward_guidance}"
         ),
     }
     return json.dumps(payload, indent=2, sort_keys=True)
@@ -449,6 +460,27 @@ def _existing_manifest_created_at(manifest_path: Path, *, log: logging.Logger) -
     return None
 
 
+def _cleanup_unlinked_files(paths: tuple[Path, ...], artifact_dir: Path, *, log: logging.Logger) -> None:
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.debug("Failed to clean up partial worker-response file %s: %s", path, exc)
+    try:
+        artifact_dir.rmdir()
+    except OSError as exc:
+        log.debug("Could not remove partial worker-response dir %s: %s", artifact_dir, exc)
+
+
+def _file_matches_bytes(path: Path, expected: bytes) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size != len(expected):
+            return False
+        return path.read_bytes() == expected
+    except OSError:
+        return False
+
+
 def maybe_offload_worker_response(
     answer_text: str,
     *,
@@ -469,6 +501,7 @@ def maybe_offload_worker_response(
     max_inline_tokens: int = DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS,
     summary_tokens: int = DEFAULT_WORKER_RESPONSE_SUMMARY_TOKENS,
     model: Any = None,
+    is_team_lead: bool = True,
     logger_: Optional[logging.Logger] = None,
 ) -> tuple[bool, Optional[OffloadedWorkerResponse]]:
     """Check token threshold and offload in one off-loop call.
@@ -503,6 +536,7 @@ def maybe_offload_worker_response(
         max_inline_tokens=max_inline_tokens,
         summary_tokens=summary_tokens,
         model=model,
+        is_team_lead=is_team_lead,
         logger_=logger_,
     )
     return True, offloaded
@@ -528,6 +562,7 @@ def offload_worker_response(
     max_inline_tokens: int = DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS,
     summary_tokens: int = DEFAULT_WORKER_RESPONSE_SUMMARY_TOKENS,
     model: Any = None,
+    is_team_lead: bool = True,
     logger_: Optional[logging.Logger] = None,
 ) -> Optional[OffloadedWorkerResponse]:
     """Offload an oversized worker response into ``state/tool_results`` and ``ArtifactRepository``.
@@ -618,23 +653,9 @@ def offload_worker_response(
     manifest_bytes = manifest_text.encode("utf-8")
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
 
-    try:
-        artifact_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(block_path, raw_bytes)
-        _atomic_write_bytes(manifest_path, manifest_bytes)
-    except OSError as exc:
-        log.warning(
-            "Failed to write offloaded worker-response artifact to disk; caller should fall back to bounded preview. "
-            "event=worker_response_offload_failed parent_task_id=%s subtask_id=%s path=%s error=%s",
-            clean_parent_id or "-",
-            clean_subtask_id or "-",
-            manifest_path,
-            exc,
-        )
-        return None
-
-    artifact_id: Optional[str] = None
-    if artifact_repository is not None and clean_team_id:
+    def _register_in_repo() -> tuple[Optional[str], bool]:
+        if artifact_repository is None or not clean_team_id:
+            return None, False
         try:
             row = artifact_repository.register_artifact(
                 team_id=clean_team_id,
@@ -663,7 +684,17 @@ def offload_worker_response(
                 },
                 initial_refs=((REF_KIND_TASK, clean_parent_id),) if clean_parent_id else (),
             )
-            artifact_id = row.artifact_id
+            return row.artifact_id, False
+        except ArtifactConflictError as exc:
+            log.warning(
+                "Refusing worker-response offload due to held or foreign artifact conflict under repository lock. "
+                "event=worker_response_offload_conflict parent_task_id=%s subtask_id=%s path=%s error=%s",
+                clean_parent_id or "-",
+                clean_subtask_id or "-",
+                manifest_path,
+                exc,
+            )
+            return None, True
         except Exception as exc:
             log.warning(
                 "Failed to register offloaded worker-response artifact in ArtifactRepository; "
@@ -674,6 +705,53 @@ def offload_worker_response(
                 manifest_path,
                 exc,
             )
+            return None, False
+
+    manifest_existed = manifest_path.exists()
+    block_existed = block_path.exists()
+    artifact_id: Optional[str] = None
+    registered_before_write = False
+
+    # When a manifest already exists at this deterministic path (replay or potential concurrent
+    # hold), authorize/register under the repository write lock BEFORE touching files on disk.
+    if manifest_existed and artifact_repository is not None and clean_team_id:
+        artifact_id, conflicted = _register_in_repo()
+        if conflicted:
+            return None
+        registered_before_write = True
+
+    wrote_block = False
+    wrote_manifest = False
+    try:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        if not (block_existed and _file_matches_bytes(block_path, raw_bytes)):
+            _atomic_write_bytes(block_path, raw_bytes)
+            wrote_block = not block_existed
+        if not (manifest_existed and _file_matches_bytes(manifest_path, manifest_bytes)):
+            _atomic_write_bytes(manifest_path, manifest_bytes)
+            wrote_manifest = not manifest_existed
+    except OSError as exc:
+        if wrote_block:
+            _cleanup_unlinked_files((block_path,), artifact_dir, log=log)
+        log.warning(
+            "Failed to write offloaded worker-response artifact to disk; caller should fall back to bounded preview. "
+            "event=worker_response_offload_failed parent_task_id=%s subtask_id=%s path=%s error=%s",
+            clean_parent_id or "-",
+            clean_subtask_id or "-",
+            manifest_path,
+            exc,
+        )
+        return None
+
+    if not registered_before_write and artifact_repository is not None and clean_team_id:
+        artifact_id, conflicted = _register_in_repo()
+        if conflicted:
+            to_remove = tuple(
+                p for p, created in ((manifest_path, wrote_manifest), (block_path, wrote_block)) if created
+            )
+            if to_remove:
+                _cleanup_unlinked_files(to_remove, artifact_dir, log=log)
+            return None
 
     summary_text = _build_compact_summary(raw_text, summary_tokens=summary_tokens, model=model)
     storage_note = (
@@ -681,6 +759,11 @@ def offload_worker_response(
         if artifact_id is not None
         else "The delegated worker response exceeded the inline prompt limit and was saved to a local file "
         "(artifact repository registration failed; retention tracking is unavailable)."
+    )
+    forward_clause = (
+        " or forward the complete verbatim worker answer to the person with forward_subtask"
+        if is_team_lead
+        else ""
     )
     replacement_payload = {
         "offloaded_worker_response": True,
@@ -694,8 +777,7 @@ def offload_worker_response(
         "summary": summary_text,
         "message": (
             f"{storage_note} The summary shows opening and closing excerpts and omits the middle. "
-            "Inspect specific sections with inspect_tool_result_artifact(manifest_path=..., action=...) "
-            "or forward the complete verbatim worker answer to the person with forward_subtask."
+            f"Inspect specific sections with inspect_tool_result_artifact(manifest_path=..., action=...){forward_clause}."
         ),
     }
     replacement_answer_text = json.dumps(replacement_payload, indent=2, sort_keys=True)

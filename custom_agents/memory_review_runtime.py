@@ -859,14 +859,18 @@ def enqueue_stale_conversation_review_jobs(
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=timezone.utc)
     stale_before = (now_dt.astimezone(timezone.utc) - timedelta(seconds=stale_after_seconds(settings))).isoformat()
+    max_jobs = max_stale_conversations_per_run(settings)
+    fetch_limit = min(500, max(max_jobs * 4, max_jobs + 10))
     candidates = conversation_store.list_conversation_memory_review_candidates(
         team_id=team_id,
         stale_before_utc=stale_before,
         canonical_user_id=canonical_user_id,
-        limit=max_stale_conversations_per_run(settings),
+        limit=fetch_limit,
     )
     jobs: list[ReviewJobRef] = []
     for candidate in candidates:
+        if len(jobs) >= max_jobs:
+            break
         conversation_id = candidate["conversation_id"]
         last_unreviewed_turn = int(candidate.get("last_unreviewed_turn") or 0)
         if last_unreviewed_turn <= 0:
@@ -878,6 +882,23 @@ def enqueue_stale_conversation_review_jobs(
         )
         turn = turns[0] if turns else None
         if not turn:
+            continue
+        turn_owner_type = str(turn.get("owner_named_agent_type") or "").strip() or None
+        if not turn_owner_type and hasattr(conversation_store, "get_thread"):
+            thread_row = conversation_store.get_thread(conversation_id)
+            if isinstance(thread_row, dict):
+                turn_owner_type = str(thread_row.get("owner_named_agent_type") or "").strip() or None
+        if turn_owner_type and is_coding_worker_for_memory_review(
+            named_agent_type=turn_owner_type,
+            is_team_lead=False,
+        ):
+            if logger is not None:
+                logger.debug(
+                    "Skipping stale-conversation MemReviewAgent enqueue for coding worker conversation. "
+                    "event=memory_review_stale_coding_worker_skipped conversation_id=%s owner_named_agent_type=%s",
+                    conversation_id,
+                    turn_owner_type,
+                )
             continue
         latest_task_id = str(turn.get("task_id") or new_id("memory_review"))
         task = Task(

@@ -40,6 +40,7 @@ already saw these inputs in the turn that made them.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping, Optional
 
@@ -48,6 +49,7 @@ from access_catalog.tool_use_unwrap import NameResolver, unwrap_tool_use
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, entry_written_by_this_task
 from custom_messages.enums import MessageMetaType
+from ua_kernel.redaction import redact_text
 
 # History entry ``details["event"]`` for a saved turn note.
 TURN_WORK_EVENT = "turn_work_before_wait"
@@ -99,6 +101,53 @@ CONTINUATION_NOTE = (
 )
 
 
+_INLINE_SECRET_ENV_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_])"""
+    r"""([A-Za-z_][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|APIKEY)[A-Za-z0-9_]*)"""
+    r"""\s*=\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s"'`;&|]+)"""
+)
+_AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+_URL_CREDENTIAL_RE = re.compile(r"(?i)(https?://[^/\s:@]+):([^/\s@]+)@")
+
+
+def redact_coding_text(value: str) -> str:
+    """Redact known token formats, inline secret env assignments, auth headers, and URL passwords."""
+    text = redact_text(str(value or ""))
+    text = _INLINE_SECRET_ENV_RE.sub(r"\1=[REDACTED]", text)
+    text = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", text)
+    text = _URL_CREDENTIAL_RE.sub(r"\1:[REDACTED]@", text)
+    return text
+
+
+def classify_python_env_path(
+    raw_path: str,
+    *,
+    env_name: str = "",
+) -> tuple[Optional[str], Optional[str]]:
+    """Classify a ``python_env`` write path as ``(workspace_rel_path, env_scoped_path)``.
+
+    Rejects empty strings, NUL bytes, backslashes, ``..`` segments, and
+    absolute paths so callers in ``turn_work_notes`` and ``coding_brief``
+    enforce identical path validation.
+    """
+    cleaned = str(raw_path or "").strip()
+    if not cleaned or "\x00" in cleaned or "\\" in cleaned:
+        return None, None
+    path_obj = Path(cleaned)
+    if path_obj.is_absolute() or cleaned.startswith("/") or ".." in path_obj.parts:
+        return None, None
+    clean_env = str(env_name or "").strip()
+    if (
+        clean_env
+        and "\x00" not in clean_env
+        and "/" not in clean_env
+        and "\\" not in clean_env
+        and ".." not in clean_env
+    ):
+        return f"python_envs/{clean_env}/{cleaned.lstrip('/')}", None
+    return None, cleaned
+
+
 def _preview(value: Any, max_chars: int) -> str:
     if isinstance(value, str):
         text = value
@@ -107,7 +156,7 @@ def _preview(value: Any, max_chars: int) -> str:
             text = json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
         except (TypeError, ValueError):
             text = str(value)
-    text = " ".join(text.split())
+    text = redact_coding_text(" ".join(text.split()))
     return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
 
 
@@ -183,9 +232,9 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
                 meta["paths"] = [_sanitize_short(raw_path, 240)]
         raw_cmd = tool_input.get("command")
         if isinstance(raw_cmd, str) and raw_cmd.strip():
-            meta["commands"] = [_sanitize_short(raw_cmd, MAX_INPUT_PREVIEW_CHARS)]
+            meta["commands"] = [_sanitize_short(redact_coding_text(raw_cmd), MAX_INPUT_PREVIEW_CHARS)]
         elif action == "run" and isinstance(tool_input.get("path"), str) and str(tool_input.get("path")).strip():
-            meta["commands"] = [_sanitize_short(tool_input.get("path"), MAX_INPUT_PREVIEW_CHARS)]
+            meta["commands"] = [_sanitize_short(redact_coding_text(str(tool_input.get("path"))), MAX_INPUT_PREVIEW_CHARS)]
     elif name == "shell":
         commands: list[str] = []
         work_dirs: list[str] = []
@@ -194,16 +243,16 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
             work_dirs.append(_sanitize_short(raw_wd, 240))
         raw_cmd = tool_input.get("command")
         if isinstance(raw_cmd, str) and raw_cmd.strip():
-            commands.append(_sanitize_short(raw_cmd, MAX_INPUT_PREVIEW_CHARS))
+            commands.append(_sanitize_short(redact_coding_text(raw_cmd), MAX_INPUT_PREVIEW_CHARS))
         elif isinstance(raw_cmd, list):
             for item in raw_cmd:
                 if isinstance(item, str) and item.strip():
                     if len(commands) < 4:
-                        commands.append(_sanitize_short(item, MAX_INPUT_PREVIEW_CHARS))
+                        commands.append(_sanitize_short(redact_coding_text(item), MAX_INPUT_PREVIEW_CHARS))
                 elif isinstance(item, Mapping):
                     sub_cmd = item.get("command")
                     if isinstance(sub_cmd, str) and sub_cmd.strip() and len(commands) < 4:
-                        commands.append(_sanitize_short(sub_cmd, MAX_INPUT_PREVIEW_CHARS))
+                        commands.append(_sanitize_short(redact_coding_text(sub_cmd), MAX_INPUT_PREVIEW_CHARS))
                     sub_wd = item.get("work_dir")
                     if isinstance(sub_wd, str) and sub_wd.strip():
                         clean_wd = _sanitize_short(sub_wd, 240)
@@ -513,12 +562,11 @@ def note_details(
                     for p in call.get("paths") or ():
                         if not isinstance(p, str) or not p.strip():
                             continue
-                        if env_name and "/" not in env_name and ".." not in env_name:
-                            prefixed = f"python_envs/{env_name}/{p.lstrip('/')}"
-                            if prefixed not in trailing_paths:
-                                trailing_paths.append(prefixed)
-                        elif p not in trailing_py_env_paths:
-                            trailing_py_env_paths.append(p)
+                        ws_path, env_path = classify_python_env_path(p, env_name=env_name)
+                        if ws_path and ws_path not in trailing_paths:
+                            trailing_paths.append(ws_path)
+                        elif env_path and env_path not in trailing_py_env_paths:
+                            trailing_py_env_paths.append(env_path)
                 else:
                     for p in call.get("paths") or ():
                         if isinstance(p, str) and p not in trailing_paths:

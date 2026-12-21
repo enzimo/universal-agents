@@ -558,6 +558,7 @@ class DefaultContextEngine:
             f"[Context Deltas]\n{layer2_deltas_text}" if layer2_deltas_text else ""
         )
         brief_budget = DEFAULT_WORKING_BRIEF_MAX_TOKENS
+        post_epoch_terminal_turns: list[dict[str, Any]] = []
         if incoming_task is not None and is_focused:
             self._append_prompt_section(
                 sections,
@@ -570,7 +571,6 @@ class DefaultContextEngine:
             )
             self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
         elif incoming_task is not None:
-            post_epoch_terminal_turns: list[dict[str, Any]] = []
             brief_budget = DEFAULT_WORKING_BRIEF_MAX_TOKENS
             if is_top_level_conversation and conversation_id:
                 brief_budget, notice_reserve = self._post_history_reserves()
@@ -839,140 +839,39 @@ class DefaultContextEngine:
         # hard_limit (reserving warning_headroom when already past soft_limit) so neither the
         # ordinary working brief nor the coding workspace block can push a turn over hard_limit
         # or crowd out the model-visible soft-limit warning.
-        warning_headroom = (
-            180
-            if (
-                hard_limit is not None
-                and soft_limit is not None
-                and estimated_tokens >= soft_limit
-            )
-            else 0
+        (
+            dynamic_parts,
+            dynamic_prompt,
+            estimated_tokens,
+            working_brief_text,
+        ) = self._attach_layer4_working_brief(
+            request=request,
+            incoming_task=incoming_task,
+            conversation_id=conversation_id,
+            verified_person=verified_person,
+            is_top_level_conversation=is_top_level_conversation,
+            is_memory_review_task=is_memory_review_task,
+            effective_epoch=effective_epoch,
+            post_epoch_terminal_turns=post_epoch_terminal_turns,
+            reconciled_deltas=reconciled_deltas,
+            layer2_snapshot_sha256=layer2_snapshot_sha256,
+            layer2_delta_rev=layer2_delta_rev,
+            degraded_sections=degraded_sections,
+            brief_budget=brief_budget,
+            hard_limit=hard_limit,
+            soft_limit=soft_limit,
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_parts=dynamic_parts,
+            dynamic_prompt=dynamic_prompt,
+            estimated_tokens=estimated_tokens,
+            brief_dynamic_insert_idx=brief_dynamic_insert_idx,
+            brief_section_insert_idx=brief_section_insert_idx,
+            current_request_context=current_request_context,
+            provider_prompt_suffix=provider_prompt_suffix,
+            sections=sections,
         )
-        base_brief_markdown = ""
-        if is_top_level_conversation and conversation_id and incoming_task is not None:
-            effective_brief_budget = brief_budget
-            if hard_limit is not None:
-                remaining_for_brief = max(0, hard_limit - estimated_tokens - warning_headroom)
-                effective_brief_budget = min(brief_budget, remaining_for_brief)
-            if hard_limit is None or effective_brief_budget >= 40:
-                lineage_key = str(request.execution_task_id or incoming_task.task_id or conversation_id)
-                brief_result = self.working_brief_manager.build_and_persist(
-                    store=self.conversation_store,
-                    lineage_key=lineage_key,
-                    owner_agent_id=self.agent_id,
-                    task_id=str(incoming_task.task_id or lineage_key),
-                    root_task_id=lineage_key,
-                    conversation_id=conversation_id,
-                    team_id=self.team_id,
-                    owner_canonical_user_id=verified_person,
-                    latest_epoch=effective_epoch,
-                    post_epoch_turns=post_epoch_terminal_turns,
-                    current_request_text=str(incoming_task.problem_statement or ""),
-                    reconciled_deltas=reconciled_deltas,
-                    context_epoch_id=(
-                        str(effective_epoch.get("context_epoch_id") or "") or None
-                        if isinstance(effective_epoch, Mapping)
-                        else None
-                    ),
-                    base_snapshot_sha256=layer2_snapshot_sha256,
-                    delta_rev=layer2_delta_rev,
-                    saved_outputs=getattr(getattr(self.history_projector, "config", None), "saved_outputs", None),
-                    max_tokens=effective_brief_budget,
-                )
-                if brief_result.emitted and brief_result.markdown:
-                    base_brief_markdown = brief_result.markdown
-
-        brief_markdown = base_brief_markdown
-        # In coding workload mode, append deterministic bounded workspace/git and recent
-        # verification state to the Layer-4 Active Working Brief (including delegated coding turns).
-        if (
-            self.workload_profile == "coding"
-            and incoming_task is not None
-            and not is_memory_review_task
-            and "coding_workspace_brief" not in degraded_sections
-        ):
-            coding_budget = min(240, brief_budget)
-            if hard_limit is not None:
-                existing_brief_tokens = self.estimate_tokens(base_brief_markdown) if base_brief_markdown else 0
-                wrapper_tokens = 12
-                remaining_for_coding = max(
-                    0,
-                    hard_limit - estimated_tokens - warning_headroom - existing_brief_tokens - wrapper_tokens,
-                )
-                coding_budget = min(coding_budget, remaining_for_coding)
-            if hard_limit is None or coding_budget >= 60:
-                active_tid = request.execution_task_id or incoming_task.task_id
-                active_task_obj = (
-                    self.task_manager.get_task(active_tid)
-                    if active_tid and callable(getattr(self.task_manager, "get_task", None))
-                    else incoming_task
-                )
-                coding_state = build_coding_workspace_state(
-                    scope=workspace_scope(self.workspace_dir, verified_person),
-                    task=active_task_obj or incoming_task,
-                    logger=self.logger,
-                )
-                coding_block, _ = render_coding_workspace_brief(
-                    coding_state,
-                    max_tokens=coding_budget,
-                    estimate_tokens_fn=self.estimate_tokens,
-                )
-                if coding_block:
-                    brief_markdown = (
-                        f"{base_brief_markdown}\n{coding_block}"
-                        if base_brief_markdown
-                        else f"[Active Working Brief]\n{coding_block}"
-                    )
-
-        if brief_markdown:
-            brief_candidates = [brief_markdown]
-            if base_brief_markdown and brief_markdown != base_brief_markdown:
-                brief_candidates.append(base_brief_markdown)
-            reserve_warning = (
-                180
-                if (hard_limit is not None and soft_limit is not None)
-                else 0
-            )
-            for chosen_brief in brief_candidates:
-                candidate_dynamic_parts = [
-                    *dynamic_parts[:brief_dynamic_insert_idx],
-                    chosen_brief,
-                    *dynamic_parts[brief_dynamic_insert_idx:],
-                ]
-                candidate_dynamic_prompt = self._build_prompt(
-                    candidate_dynamic_parts,
-                    final_text=current_request_context,
-                    suffix_text=provider_prompt_suffix,
-                )
-                candidate_estimated = self._estimate_layered_tokens(
-                    stable_prompt=stable_prompt,
-                    history_tokens=history_tokens,
-                    current_user_block=current_user_block,
-                    dynamic_prompt=candidate_dynamic_prompt,
-                )
-                effective_brief_ceiling = hard_limit
-                if (
-                    effective_brief_ceiling is not None
-                    and soft_limit is not None
-                    and candidate_estimated >= soft_limit
-                ):
-                    effective_brief_ceiling = effective_brief_ceiling - reserve_warning
-                if effective_brief_ceiling is None or candidate_estimated <= effective_brief_ceiling:
-                    dynamic_parts = candidate_dynamic_parts
-                    dynamic_prompt = candidate_dynamic_prompt
-                    estimated_tokens = candidate_estimated
-                    working_brief_text = chosen_brief
-                    sections.insert(
-                        brief_section_insert_idx,
-                        self._section(
-                            name="active_working_brief",
-                            text=working_brief_text,
-                            priority=76,
-                            pinned=True,
-                            source="WorkingBriefManager.build_and_persist",
-                        ),
-                    )
-                    break
 
         prompt = self._join_prompt_tiers(
             stable_prompt,
@@ -1861,6 +1760,198 @@ class DefaultContextEngine:
 
     def _estimate_prompt_tokens(self, prompt: str) -> int:
         return self.estimate_tokens(prompt) + self.estimate_tokens(self.system_prompt)
+
+    def _build_coding_workspace_block(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        incoming_task: Any,
+        verified_person: Optional[str],
+        coding_budget: int,
+    ) -> str:
+        """Build the Layer-4 coding workspace block defensively so corrupt workspace state never aborts assembly."""
+        try:
+            active_tid = request.execution_task_id or incoming_task.task_id
+            active_task_obj = (
+                self.task_manager.get_task(active_tid)
+                if active_tid and callable(getattr(self.task_manager, "get_task", None))
+                else incoming_task
+            )
+            coding_state = build_coding_workspace_state(
+                scope=workspace_scope(self.workspace_dir, verified_person),
+                task=active_task_obj or incoming_task,
+                logger=self.logger,
+            )
+            coding_block, _ = render_coding_workspace_brief(
+                coding_state,
+                max_tokens=coding_budget,
+                estimate_tokens_fn=self.estimate_tokens,
+            )
+            return coding_block
+        except Exception as exc:  # noqa: BLE001 - optional Layer-4 brief must never crash context assembly
+            self.logger.warning(
+                "Failed to build Layer-4 coding workspace brief; omitting coding block for this turn. "
+                "event=coding_brief_build_failed agent_id=%s task_id=%s error=%s",
+                self.agent_id,
+                getattr(incoming_task, "task_id", None),
+                exc,
+            )
+            return ""
+
+    def _attach_layer4_working_brief(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        incoming_task: Any,
+        conversation_id: Optional[str],
+        verified_person: Optional[str],
+        is_top_level_conversation: bool,
+        is_memory_review_task: bool,
+        effective_epoch: Any,
+        post_epoch_terminal_turns: Any,
+        reconciled_deltas: Any,
+        layer2_snapshot_sha256: Optional[str],
+        layer2_delta_rev: int,
+        degraded_sections: set[str],
+        brief_budget: int,
+        hard_limit: Optional[int],
+        soft_limit: Optional[int],
+        stable_prompt: str,
+        history_tokens: int,
+        current_user_block: str,
+        dynamic_parts: list[str],
+        dynamic_prompt: str,
+        estimated_tokens: int,
+        brief_dynamic_insert_idx: int,
+        brief_section_insert_idx: int,
+        current_request_context: str,
+        provider_prompt_suffix: str,
+        sections: list[ContextSection],
+    ) -> tuple[list[str], str, int, str]:
+        """Build and attach the optional Layer-4 Active Working Brief and coding workspace block within budget."""
+        warning_headroom = (
+            180
+            if (
+                hard_limit is not None
+                and soft_limit is not None
+                and estimated_tokens >= soft_limit
+            )
+            else 0
+        )
+        base_brief_markdown = ""
+        if is_top_level_conversation and conversation_id and incoming_task is not None:
+            effective_brief_budget = brief_budget
+            if hard_limit is not None:
+                remaining_for_brief = max(0, hard_limit - estimated_tokens - warning_headroom)
+                effective_brief_budget = min(brief_budget, remaining_for_brief)
+            if hard_limit is None or effective_brief_budget >= 40:
+                lineage_key = str(request.execution_task_id or incoming_task.task_id or conversation_id)
+                brief_result = self.working_brief_manager.build_and_persist(
+                    store=self.conversation_store,
+                    lineage_key=lineage_key,
+                    owner_agent_id=self.agent_id,
+                    task_id=str(incoming_task.task_id or lineage_key),
+                    root_task_id=lineage_key,
+                    conversation_id=conversation_id,
+                    team_id=self.team_id,
+                    owner_canonical_user_id=verified_person,
+                    latest_epoch=effective_epoch,
+                    post_epoch_turns=post_epoch_terminal_turns,
+                    current_request_text=str(incoming_task.problem_statement or ""),
+                    reconciled_deltas=reconciled_deltas,
+                    context_epoch_id=(
+                        str(effective_epoch.get("context_epoch_id") or "") or None
+                        if isinstance(effective_epoch, Mapping)
+                        else None
+                    ),
+                    base_snapshot_sha256=layer2_snapshot_sha256,
+                    delta_rev=layer2_delta_rev,
+                    saved_outputs=getattr(getattr(self.history_projector, "config", None), "saved_outputs", None),
+                    max_tokens=effective_brief_budget,
+                )
+                if brief_result.emitted and brief_result.markdown:
+                    base_brief_markdown = brief_result.markdown
+
+        brief_markdown = base_brief_markdown
+        brief_source = "WorkingBriefManager.build_and_persist"
+        if (
+            self.workload_profile == "coding"
+            and incoming_task is not None
+            and not is_memory_review_task
+            and "coding_workspace_brief" not in degraded_sections
+        ):
+            coding_budget = min(240, brief_budget)
+            if hard_limit is not None:
+                existing_brief_tokens = self.estimate_tokens(base_brief_markdown) if base_brief_markdown else 0
+                wrapper_tokens = 12
+                remaining_for_coding = max(
+                    0,
+                    hard_limit - estimated_tokens - warning_headroom - existing_brief_tokens - wrapper_tokens,
+                )
+                coding_budget = min(coding_budget, remaining_for_coding)
+            if hard_limit is None or coding_budget >= 60:
+                coding_block = self._build_coding_workspace_block(
+                    request=request,
+                    incoming_task=incoming_task,
+                    verified_person=verified_person,
+                    coding_budget=coding_budget,
+                )
+                if coding_block:
+                    if base_brief_markdown:
+                        brief_markdown = f"{base_brief_markdown}\n{coding_block}"
+                        brief_source = "WorkingBriefManager.build_and_persist+CodingWorkspaceBrief"
+                    else:
+                        brief_markdown = f"[Active Working Brief]\n{coding_block}"
+                        brief_source = "CodingWorkspaceBrief"
+
+        working_brief_text = ""
+        if brief_markdown:
+            brief_candidates: list[tuple[str, str]] = [(brief_markdown, brief_source)]
+            if base_brief_markdown and brief_markdown != base_brief_markdown:
+                brief_candidates.append((base_brief_markdown, "WorkingBriefManager.build_and_persist"))
+            reserve_warning = 180 if (hard_limit is not None and soft_limit is not None) else 0
+            for chosen_brief, chosen_source in brief_candidates:
+                candidate_dynamic_parts = [
+                    *dynamic_parts[:brief_dynamic_insert_idx],
+                    chosen_brief,
+                    *dynamic_parts[brief_dynamic_insert_idx:],
+                ]
+                candidate_dynamic_prompt = self._build_prompt(
+                    candidate_dynamic_parts,
+                    final_text=current_request_context,
+                    suffix_text=provider_prompt_suffix,
+                )
+                candidate_estimated = self._estimate_layered_tokens(
+                    stable_prompt=stable_prompt,
+                    history_tokens=history_tokens,
+                    current_user_block=current_user_block,
+                    dynamic_prompt=candidate_dynamic_prompt,
+                )
+                effective_brief_ceiling = hard_limit
+                if (
+                    effective_brief_ceiling is not None
+                    and soft_limit is not None
+                    and candidate_estimated >= soft_limit
+                ):
+                    effective_brief_ceiling = effective_brief_ceiling - reserve_warning
+                if effective_brief_ceiling is None or candidate_estimated <= effective_brief_ceiling:
+                    dynamic_parts = candidate_dynamic_parts
+                    dynamic_prompt = candidate_dynamic_prompt
+                    estimated_tokens = candidate_estimated
+                    working_brief_text = chosen_brief
+                    sections.insert(
+                        brief_section_insert_idx,
+                        self._section(
+                            name="active_working_brief",
+                            text=working_brief_text,
+                            priority=76,
+                            pinned=True,
+                            source=chosen_source,
+                        ),
+                    )
+                    break
+
+        return dynamic_parts, dynamic_prompt, estimated_tokens, working_brief_text
 
     def _window(self) -> Optional[int]:
         """The context window of the model the current turn uses (``turn_context_window``), else the team's."""

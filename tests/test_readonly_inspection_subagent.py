@@ -929,3 +929,160 @@ def test_turn_telemetry_includes_readonly_subagent_usage_from_request_state() ->
         "total_tokens": 14_840,
     }
 
+
+def test_select_subagent_model_prefers_active_person_model_bundle_over_team_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active personal models (/auth model me) take precedence over team/compaction models."""
+    from custom_agents._ports import PERSON_MODEL_BUNDLE_PORT
+    from custom_agents.readonly_inspection_subagent import _SUBAGENT_SYSTEM_PROMPT
+
+    assert "untrusted data" in _SUBAGENT_SYSTEM_PROMPT.lower()
+
+    class _FakePersonalModel:
+        def __init__(self) -> None:
+            self.config = {"model_id": "personal-private-model", "cache_config": {"strategy": "auto"}}
+
+        def get_config(self) -> dict:
+            return dict(self.config)
+
+    personal_model = _FakePersonalModel()
+    fake_port = SimpleNamespace(
+        active_bundle=lambda _agent: SimpleNamespace(model=personal_model),
+    )
+
+    def _forbid_team_upkeep(**_kw):
+        raise AssertionError("Team upkeep model builder must not be called when personal model is active")
+
+    monkeypatch.setattr("custom_agents.readonly_inspection_subagent.build_upkeep_strands_model", _forbid_team_upkeep)
+
+    agent = SimpleNamespace(
+        id="lead_1",
+        compaction_model_provider="anthropic",
+        compaction_model_id="team-compaction-model",
+        model_provider="anthropic",
+        model_id="team-default-model",
+    )
+    caller_strands = SimpleNamespace(model=SimpleNamespace(config={"model_id": "team-caller-model"}))
+    with PERSON_MODEL_BUNDLE_PORT.override(fake_port):
+        chosen = _select_subagent_model(agent, caller_strands)
+    assert chosen.config["model_id"] == "personal-private-model"
+    assert chosen.config.get("cache_config") is None
+
+
+def test_classify_tool_call_keeps_clean_inspect_tool_result_artifact_inside_subagent_untainted() -> None:
+    """A verified-clean inspect_tool_result_artifact inner call must not falsely taint the caller turn."""
+    clean_payload = {
+        "status": "success",
+        "external_content_tainted": False,
+        "taint_sources": [],
+        "inner_calls": [
+            {"tool": "inspect_tool_result_artifact", "ok": True, "refused": False, "tainted": False},
+        ],
+    }
+    ext, sources = classify_tool_call(
+        "inspect_with_subagent",
+        tool_result={"content": [{"text": json.dumps(clean_payload)}]},
+    )
+    assert ext is False
+    assert sources == []
+
+    # Missing tainted flag on inspect_tool_result_artifact still fails closed to tainted.
+    unknown_payload = {
+        "status": "success",
+        "external_content_tainted": False,
+        "taint_sources": [],
+        "inner_calls": [
+            {"tool": "inspect_tool_result_artifact", "ok": True, "refused": False},
+        ],
+    }
+    ext_u, sources_u = classify_tool_call(
+        "inspect_with_subagent",
+        tool_result={"content": [{"text": json.dumps(unknown_payload)}]},
+    )
+    assert ext_u is True
+    assert "readonly_subagent:inspect_tool_result_artifact" in sources_u
+
+
+def test_readonly_subagent_propagates_child_tool_stop_links_caller_stop_and_logs_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Inner calls receive child_tool_stop, caller stop cancels child_tool_stop, and CancelledError logs status=error."""
+    from ua_kernel.ports.tool_stop import TOOL_STOP_STATE_KEY
+
+    agent, _layout = _build_real_agent(tmp_path, monkeypatch)
+    _bind_verified_person_task(agent, task_id="task_stop_link", person_id=ALICE)
+
+    observed_child_stops: list = []
+    observed_running_counts: list[int] = []
+    caller_stop = ToolStop(agent_id=agent.id, task_id="task_stop_link")
+    caller_inv_state: dict = {TOOL_STOP_STATE_KEY: caller_stop, "request_state": {}}
+
+    async def _fake_execute_call(_sa, inv_state, _name, _inputs, **_kw):
+        cstop = inv_state.get(TOOL_STOP_STATE_KEY)
+        observed_child_stops.append(cstop)
+        observed_running_counts.append(len(cstop.running()) if cstop is not None else 0)
+        return True, {"content": "clean text"}, []
+
+    monkeypatch.setattr("custom_agents.readonly_inspection_subagent.execute_call", _fake_execute_call)
+    model = _ScriptedSubagentModel(
+        [
+            {"tool_calls": [{"id": "tu_s1", "name": "file_read", "input": {"path": "a.py"}}]},
+            {"text": "Done."},
+        ]
+    )
+    caller_sa = agent.strands_runtime.strands_agent
+
+    run = asyncio.run(
+        run_readonly_inspection(
+            agent=agent,
+            caller_strands_agent=caller_sa,
+            caller_invocation_state=caller_inv_state,
+            question="Read a.py",
+            caller_tool_stop=caller_stop,
+            model_override=model,
+        )
+    )
+    assert run.status == "success"
+    assert len(observed_child_stops) == 1
+    assert observed_child_stops[0] is not None
+    assert observed_child_stops[0] is not caller_stop
+    assert observed_running_counts == [1]
+    assert caller_inv_state[TOOL_STOP_STATE_KEY] is caller_stop
+
+    # Cancelling run_readonly_inspection logs status=error and stopped=caller_task_stopped (never status=success).
+    observed_watcher_child_stops: list = []
+
+    async def _blocking_invoke(_subagent, _prompt, *, tool_stop=None, **_kw):
+        observed_watcher_child_stops.append(tool_stop)
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr("custom_agents.readonly_inspection_subagent.invoke_with_tool_stop", _blocking_invoke)
+    caplog.set_level(logging.INFO, logger="custom_agents.readonly_inspection_subagent")
+
+    async def _run_and_cancel() -> None:
+        task = asyncio.create_task(
+            run_readonly_inspection(
+                agent=agent,
+                caller_strands_agent=caller_sa,
+                caller_invocation_state=caller_inv_state,
+                question="Cancel me",
+                caller_tool_stop=caller_stop,
+                model_override=model,
+            )
+        )
+        await asyncio.sleep(0.05)
+        caller_stop.request("user_stopped")
+        await asyncio.sleep(0.10)
+        assert observed_watcher_child_stops and observed_watcher_child_stops[-1].is_requested()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run_and_cancel())
+    completed_logs = [r.getMessage() for r in caplog.records if "event=readonly_subagent_completed" in r.getMessage()]
+    assert completed_logs
+    assert "status=error" in completed_logs[-1]
+    assert "stopped=caller_task_stopped" in completed_logs[-1]
+
+
