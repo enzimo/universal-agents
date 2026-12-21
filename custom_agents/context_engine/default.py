@@ -845,7 +845,6 @@ class DefaultContextEngine:
                 hard_limit is not None
                 and soft_limit is not None
                 and estimated_tokens >= soft_limit
-                and estimated_tokens + 180 <= hard_limit
             )
             else 0
         )
@@ -931,11 +930,7 @@ class DefaultContextEngine:
                 brief_candidates.append(base_brief_markdown)
             reserve_warning = (
                 180
-                if (
-                    hard_limit is not None
-                    and soft_limit is not None
-                    and estimated_tokens + 180 <= hard_limit
-                )
+                if (hard_limit is not None and soft_limit is not None)
                 else 0
             )
             for chosen_brief in brief_candidates:

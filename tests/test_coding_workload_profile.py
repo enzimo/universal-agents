@@ -1164,6 +1164,30 @@ def test_coding_brief_preserves_soft_limit_warning_headroom_and_ordinary_brief_f
     assert "context_soft_limit_warning_omitted" not in [w.get("warning") for w in asm_fallback.warnings]
     assert bigger_ordinary in asm_fallback.dynamic_prompt
 
+    # Case 3: Pre-brief baseline sits inside (hard_limit - 180, hard_limit - 150) while already past
+    # soft_limit: warning headroom must NOT drop to zero above hard_limit - 180, so optional Layer-4
+    # briefs are skipped and the ~140-token model-visible soft-budget warning still fits cleanly.
+    cliff_hard_limit = baseline + 165
+    engine.context_window_tokens = cliff_hard_limit + engine.reserved_output_tokens
+    engine.soft_context_ratio = (baseline - 20) / cliff_hard_limit
+    engine.working_brief_manager = SimpleNamespace(
+        build_and_persist=lambda **_kw: SimpleNamespace(
+            emitted=True,
+            markdown=bigger_ordinary,
+            estimated_tokens=75,
+            cache_hit=False,
+            fingerprint="fp_cliff",
+        )
+    )
+    asm_cliff = engine.assemble(req)
+    cliff_warnings = [w.get("warning") for w in asm_cliff.warnings]
+    assert "context_soft_limit_reached" in cliff_warnings
+    assert "context_soft_limit_warning_omitted" not in cliff_warnings
+    assert "context_preflight_warning" in [s.name for s in asm_cliff.sections]
+    assert "active_working_brief" not in [s.name for s in asm_cliff.sections]
+    assert bigger_ordinary not in asm_cliff.dynamic_prompt
+    assert "CODING WORKSPACE STATE" not in asm_cliff.dynamic_prompt
+
 
 def test_coding_clarity_batched_hysteresis_clearing_frontier_small_unseen_and_cache_stability(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
