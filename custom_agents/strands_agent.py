@@ -1013,6 +1013,10 @@ class UniversalAgent(BaseModel):
         default=CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
         description="Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
     )
+    agent_definition_workload_profile: Optional[str] = Field(
+        default=None,
+        description="Optional workload profile declared on the agent's catalog definition.",
+    )
     context_compaction_max_active_history_tokens: Optional[int] = Field(
         default=CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
         description="Optional explicit active-history token ceiling that triggers batch compaction.",
@@ -1343,6 +1347,16 @@ class UniversalAgent(BaseModel):
                 shared_storage_settings,
                 logger=self.logger,
             )
+        if "context_compaction_workload_profile" not in self.model_fields_set:
+            from custom_agents.coding_workload_profile import resolve_effective_workload_profile
+
+            self.context_compaction_workload_profile = resolve_effective_workload_profile(
+                self.context_compaction_workload_profile,
+                named_agent_type=self.named_agent_type,
+                is_team_lead=self.is_team_lead,
+                explicit_override=False,
+                agent_definition_workload_profile=self.agent_definition_workload_profile,
+            )
         self.stores.conversation_compactor = build_conversation_compactor(
             self.conversation_compactor_type,
             config=ConversationCompactionConfig(
@@ -1617,6 +1631,7 @@ class UniversalAgent(BaseModel):
                 named_agent_type=self.named_agent_type,
                 verified_person_of=verified_person_of,
                 is_team_lead=self.is_team_lead,
+                agent_definition_workload_profile=self.agent_definition_workload_profile,
                 config=dict(self.memory_config or {}),
                 logger=self.logger,
                 memory_review_store=self.stores.memory_review_store,
@@ -1653,6 +1668,7 @@ class UniversalAgent(BaseModel):
             is_team_lead=self.is_team_lead,
             named_agent_type=self.named_agent_type,
             team_id=self.team_id,
+            workload_profile=self.context_compaction_workload_profile,
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),
@@ -3247,6 +3263,8 @@ class UniversalAgent(BaseModel):
             team_id=self.team_id,
             named_agent_type=self.named_agent_type,
             agent_id=self.id,
+            is_team_lead=self.is_team_lead,
+            agent_definition_workload_profile=self.agent_definition_workload_profile,
             thread=thread,
             turns_to_compact=turns_to_compact,
             memory_config=self.memory_config,

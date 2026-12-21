@@ -42,6 +42,7 @@ from custom_agents.conversation_compaction.synopsis import (
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
 from custom_agents.person_model_runtime import current_summary_model, new_summary_agent
 from custom_agents.prompt_caching import (
+    build_upkeep_strands_model,
     clone_model_with_cache_config,
     clone_model_without_cache_config,
     resolve_upkeep_reasoning_effort,
@@ -49,7 +50,6 @@ from custom_agents.prompt_caching import (
     sync_learned_model_state,
 )
 from custom_agents.saved_output_retention import with_deleted_outputs_marked
-from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 from ua_kernel.model_request_options import normalize_model_provider
 
 
@@ -261,29 +261,20 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         )
 
     def _build_model(self) -> Any:
-        provider = self.config.compaction_model_provider or self.config.default_model_provider
-        model_id = self.config.compaction_model_id or self.config.default_model_id
-        upkeep_effort = resolve_upkeep_reasoning_effort(
-            self.config.prompt_caching,
-            self.config.reasoning_effort,
-            provider=provider,
-            model_id=model_id,
+        return build_upkeep_strands_model(
+            upkeep_provider=self.config.compaction_model_provider,
+            upkeep_model_id=self.config.compaction_model_id,
             default_provider=self.config.default_model_provider,
             default_model_id=self.config.default_model_id,
-        )
-        return build_strands_model(
-            StrandsModelFactoryConfig(
-                provider=provider,
-                model_id=model_id,
-                temperature=self.config.temperature if str(provider).strip().lower() == "litellm" else None,
-                reasoning_effort=upkeep_effort,
-                context_window_tokens=self.config.context_window_tokens,
-                litellm_api_base=self.config.litellm_api_base,
-                litellm_api_mode=self.config.litellm_api_mode,
-                openai_codex=self.config.openai_codex,
-                xai_oauth=self.config.xai_oauth,
-                instance_root=self.config.instance_root,
-            )
+            prompt_caching=self.config.prompt_caching,
+            reasoning_effort=self.config.reasoning_effort,
+            temperature=self.config.temperature,
+            context_window_tokens=self.config.context_window_tokens,
+            litellm_api_base=self.config.litellm_api_base,
+            litellm_api_mode=self.config.litellm_api_mode,
+            openai_codex=self.config.openai_codex,
+            xai_oauth=self.config.xai_oauth,
+            instance_root=self.config.instance_root,
         )
 
     def _turn_payload(self, turn: Dict[str, Any]) -> Dict[str, Any]:

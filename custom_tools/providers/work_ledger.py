@@ -63,6 +63,16 @@ def _serialize_task(row: WorkLedgerTaskRow) -> dict[str, Any]:
 
 
 def _serialize_label(row: WorkLedgerLabelRow, *, task_label: Optional[str] = None) -> dict[str, Any]:
+    from custom_agents.worker_response_offloader import format_bounded_work_ledger_answer
+
+    meta = _scrub_metadata(row.metadata)
+    raw_answer = meta.get("result_answer")
+    if isinstance(raw_answer, Mapping):
+        raw_handle = meta.get("offloaded_answer_handle")
+        meta["result_answer"] = format_bounded_work_ledger_answer(
+            raw_answer,
+            offload_handle=raw_handle if isinstance(raw_handle, Mapping) else None,
+        )
     return {
         "label": row.label,
         "qualified_label": f"{task_label}.{row.label}" if task_label else row.label,
@@ -70,7 +80,7 @@ def _serialize_label(row: WorkLedgerLabelRow, *, task_label: Optional[str] = Non
         "state": row.state,
         "is_open": row.is_open,
         "summary": row.summary,
-        "metadata": _scrub_metadata(row.metadata),
+        "metadata": meta,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }

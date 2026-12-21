@@ -504,6 +504,9 @@ def _project_context(
                 CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
             ),
         ),
+        "context_compaction_workload_profile_explicit": bool(
+            agent_cfg.get("context_compaction_workload_profile_explicit", False)
+        ),
         "context_compaction_max_active_history_tokens": compactor_options.get(
             "max_active_history_tokens",
             agent_cfg.get(

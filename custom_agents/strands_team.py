@@ -487,6 +487,21 @@ def _transport_agent_kwargs(config: dict[str, Any]) -> dict[str, Any]:
 AGENT_TYPE_MAP: Dict[str, Dict] = load_agent_type_map()
 
 
+def _resolve_agent_workload_profile(config: dict[str, Any]) -> str:
+    from custom_agents.coding_workload_profile import resolve_effective_workload_profile
+
+    return resolve_effective_workload_profile(
+        config.get(
+            "context_compaction_workload_profile",
+            CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
+        ),
+        named_agent_type=config.get("named_agent_type"),
+        is_team_lead=bool(config.get("is_team_lead", False)),
+        explicit_override=bool(config.get("context_compaction_workload_profile_explicit", False)),
+        agent_definition_workload_profile=config.get("agent_definition_workload_profile"),
+    )
+
+
 def create_strands_agent(config: dict):
     """
     Creates and configures a Strands-backed UniversalAgent.
@@ -973,10 +988,8 @@ def create_strands_agent(config: dict):
         "context_compaction_trigger_message_count": config.get(
             "context_compaction_trigger_message_count"
         ),
-        "context_compaction_workload_profile": config.get(
-            "context_compaction_workload_profile",
-            CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
-        ),
+        "context_compaction_workload_profile": _resolve_agent_workload_profile(config),
+        "agent_definition_workload_profile": config.get("agent_definition_workload_profile"),
         "context_compaction_max_active_history_tokens": config.get(
             "context_compaction_max_active_history_tokens",
             CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,

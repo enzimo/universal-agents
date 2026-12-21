@@ -64,7 +64,7 @@ MAX_INDEX_SENTENCE_CHARS = 160
 # Strands interrupt cannot run inside a script either; those are marked
 # ``pauses_task: true`` in ``ua_definitions/access/tools/functions.yaml`` and
 # excluded automatically in ``script_inputs`` (for example ``fn:wait``'s ``wait``).
-SCRIPT_EXCLUDED_TOOLS = frozenset({"fn:tool_loading", "fn:tool_scripts"})
+SCRIPT_EXCLUDED_TOOLS = frozenset({"fn:tool_loading", "fn:tool_scripts", "fn:readonly_inspection"})
 SCRIPT_EXCLUDED_FUNCTIONS = frozenset({"load_local_media_for_model_context"})
 
 _SENTENCE_END = re.compile(r"(.+?[.!?])(?:\s|$)")

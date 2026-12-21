@@ -1487,7 +1487,11 @@ When `inspect_tool_result_artifact` or `web_artifact_inspect` answers
 `deleted_by_retention`, or a conversation's artifact list says an output was
 deleted under the retention policy, the output is gone and only its summary
 remains. Say so plainly and run the original tool again if the content is
-still needed; never retry the read or guess the content.
+still needed; never retry the read or guess the content. Oversized delegated
+worker responses follow the same saved-output lifecycle: inspect slices with
+`inspect_tool_result_artifact` (or scan across multiple artifacts or files in a
+disposable context with `inspect_with_subagent`), while `forward_subtask`
+continues to deliver the worker's recorded answer verbatim.
 
 An overdue saved-output cleanup means it has not completed successfully for
 two days. Permission errors and filesystem depth limits keep its previous

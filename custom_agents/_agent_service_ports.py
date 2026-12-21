@@ -260,6 +260,7 @@ class FilteredToolResultContextPort(Protocol):
         storage: WorkspaceArtifactStorageHandle,
         logger_: Optional[logging.Logger] = None,
         model: Any = None,
+        workload_profile: str = "chat",
     ) -> ConversationManager | None: ...
 
 

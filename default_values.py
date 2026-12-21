@@ -984,6 +984,15 @@ class AgentDefaultValues:
                 "target_ratio": 0.75,
                 "fallback_context_window_tokens": None,
             },
+            "coding_clarity_clearing": {
+                "enabled": True,
+                "frontier_trigger_tokens": 56000,
+                "frontier_target_tokens": 32000,
+                "small_window_cutoff_tokens": 64000,
+                "small_trigger_tokens": 30000,
+                "small_target_tokens": 18000,
+                "min_batch_reduction_tokens": 2000,
+            },
             "reactive_overflow": {
                 "max_total_recovery_attempts": 3,
                 "min_reduction_tokens": 1,

@@ -29,6 +29,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from access_control.ownership import PRIVATE_READ, RESOURCE_CONVERSATION, private_access
+from custom_agents.coding_workload_profile import (
+    coding_specialist_reason,
+    is_coding_worker_for_memory_review,
+)
 from custom_agents.memory_plugins.base import ReviewJobRef
 from runtime_settings.memory_config import (
     bank_agent_write_tools_enabled,
@@ -435,6 +439,8 @@ def enqueue_conversation_window_review_job(
     memory_config: dict[str, Any] | None,
     trigger: str,
     allow_partial: bool = False,
+    is_team_lead: bool = False,
+    agent_definition_workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
     """Queue a review of the conversation's unreviewed turns, made for ``canonical_user_id``.
@@ -456,6 +462,26 @@ def enqueue_conversation_window_review_job(
     if not pinned_memory_automatic_creation_enabled(memory_config):
         return None
     if named_agent_type == MEM_REVIEW_AGENT_TYPE and trigger != "stale_conversation":
+        return None
+    if trigger != "stale_conversation" and is_coding_worker_for_memory_review(
+        named_agent_type=named_agent_type,
+        is_team_lead=is_team_lead,
+        agent_definition_workload_profile=agent_definition_workload_profile,
+    ):
+        if logger is not None:
+            reason = coding_specialist_reason(
+                named_agent_type,
+                is_team_lead=is_team_lead,
+                agent_definition_workload_profile=agent_definition_workload_profile,
+            )
+            logger.debug(
+                "Skipping MemReviewAgent conversation window enqueue for coding worker turn. "
+                "event=memory_review_coding_worker_skipped named_agent_type=%s "
+                "agent_definition_workload_profile=%s reason=%s",
+                named_agent_type,
+                agent_definition_workload_profile,
+                reason,
+            )
         return None
     if memory_review_store is None or conversation_store is None or not team_id:
         return None
@@ -646,6 +672,8 @@ def enqueue_pre_compaction_review_job(
     thread: Mapping[str, Any],
     turns_to_compact: Sequence[Mapping[str, Any]],
     memory_config: dict[str, Any] | None,
+    is_team_lead: bool = False,
+    agent_definition_workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
     """Enqueue one bounded memory review job for unreviewed turns before compaction drops them.
@@ -659,6 +687,26 @@ def enqueue_pre_compaction_review_job(
     if not pinned_memory_automatic_creation_enabled(memory_config):
         return None
     if named_agent_type == MEM_REVIEW_AGENT_TYPE:
+        return None
+    if is_coding_worker_for_memory_review(
+        named_agent_type=named_agent_type,
+        is_team_lead=is_team_lead,
+        agent_definition_workload_profile=agent_definition_workload_profile,
+    ):
+        if logger is not None:
+            reason = coding_specialist_reason(
+                named_agent_type,
+                is_team_lead=is_team_lead,
+                agent_definition_workload_profile=agent_definition_workload_profile,
+            )
+            logger.debug(
+                "Skipping MemReviewAgent pre-compaction enqueue for coding worker turn. "
+                "event=memory_review_pre_compaction_coding_worker_skipped named_agent_type=%s "
+                "agent_definition_workload_profile=%s reason=%s",
+                named_agent_type,
+                agent_definition_workload_profile,
+                reason,
+            )
         return None
     if memory_review_store is None or conversation_store is None or not team_id:
         return None
@@ -811,14 +859,18 @@ def enqueue_stale_conversation_review_jobs(
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=timezone.utc)
     stale_before = (now_dt.astimezone(timezone.utc) - timedelta(seconds=stale_after_seconds(settings))).isoformat()
+    max_jobs = max_stale_conversations_per_run(settings)
+    fetch_limit = min(500, max(max_jobs * 4, max_jobs + 10))
     candidates = conversation_store.list_conversation_memory_review_candidates(
         team_id=team_id,
         stale_before_utc=stale_before,
         canonical_user_id=canonical_user_id,
-        limit=max_stale_conversations_per_run(settings),
+        limit=fetch_limit,
     )
     jobs: list[ReviewJobRef] = []
     for candidate in candidates:
+        if len(jobs) >= max_jobs:
+            break
         conversation_id = candidate["conversation_id"]
         last_unreviewed_turn = int(candidate.get("last_unreviewed_turn") or 0)
         if last_unreviewed_turn <= 0:
@@ -830,6 +882,23 @@ def enqueue_stale_conversation_review_jobs(
         )
         turn = turns[0] if turns else None
         if not turn:
+            continue
+        turn_owner_type = str(turn.get("owner_named_agent_type") or "").strip() or None
+        if not turn_owner_type and hasattr(conversation_store, "get_thread"):
+            thread_row = conversation_store.get_thread(conversation_id)
+            if isinstance(thread_row, dict):
+                turn_owner_type = str(thread_row.get("owner_named_agent_type") or "").strip() or None
+        if turn_owner_type and is_coding_worker_for_memory_review(
+            named_agent_type=turn_owner_type,
+            is_team_lead=False,
+        ):
+            if logger is not None:
+                logger.debug(
+                    "Skipping stale-conversation MemReviewAgent enqueue for coding worker conversation. "
+                    "event=memory_review_stale_coding_worker_skipped conversation_id=%s owner_named_agent_type=%s",
+                    conversation_id,
+                    turn_owner_type,
+                )
             continue
         latest_task_id = str(turn.get("task_id") or new_id("memory_review"))
         task = Task(

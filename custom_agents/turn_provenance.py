@@ -352,8 +352,10 @@ TRUSTED_INTERNAL_TOOLS: frozenset[str] = frozenset(
 
 _CALL_TOOL_NAME = "call_tool"
 _RUN_TOOL_SCRIPT_NAME = "run_tool_script"
+_INSPECT_WITH_SUBAGENT_NAME = "inspect_with_subagent"
 _INSPECT_ARTIFACT_TOOL_NAME = "inspect_tool_result_artifact"
 _OFFLOADED_SCRIPT_MARKER = "run_tool_script:offloaded"
+_OFFLOADED_SUBAGENT_MARKER = "inspect_with_subagent:offloaded"
 _OFFLOADED_INSPECT_MARKER = "inspect_tool_result_artifact:offloaded"
 _TAINT_WRITE_MAX_ATTEMPTS = 3
 _TAINT_WRITE_RETRY_SLEEP_SECONDS = 0.01
@@ -388,6 +390,11 @@ def _peek_unpersisted_taint(root_task_ids: Sequence[str]) -> set[str]:
             if clean_id and clean_id in _FAILED_TAINT_LATCH:
                 found.update(_FAILED_TAINT_LATCH[clean_id])
     return found
+
+
+def peek_unpersisted_taint(root_task_ids: Sequence[str]) -> set[str]:
+    """Return any in-process unpersisted taint sources latched for ``root_task_ids``."""
+    return _peek_unpersisted_taint(root_task_ids)
 
 
 def _clear_unpersisted_taint(root_task_id: str) -> None:
@@ -495,6 +502,78 @@ def _extract_artifact_origin_tool(tool_result: Any) -> str:
     return ""
 
 
+def _classify_readonly_subagent_tool_call(
+    tool_result: Any,
+    *,
+    known_mcp_prefixes: Sequence[str] = (),
+    depth: int = 0,
+) -> tuple[bool, list[str]]:
+    """Classify external-content taint for an ``inspect_with_subagent`` result payload."""
+    payload = _extract_result_mapping(tool_result)
+    if not isinstance(payload, Mapping):
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_SUBAGENT_MARKER]
+        return True, ["inspect_with_subagent:unknown"]
+    if payload.get("no_tools_executed") is True and not payload.get("inner_calls"):
+        return False, []
+    if payload.get("external_content_tainted") is True:
+        raw_sources = payload.get("taint_sources")
+        cleaned = (
+            [str(src).strip() for src in raw_sources if str(src or "").strip()]
+            if isinstance(raw_sources, list)
+            else []
+        )
+        return True, sorted(set(cleaned)) or ["readonly_subagent:external"]
+    inner_calls = payload.get("inner_calls")
+    if not isinstance(inner_calls, list):
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_SUBAGENT_MARKER]
+        return True, ["inspect_with_subagent:unknown"]
+    subagent_sources: set[str] = set()
+    for call in inner_calls:
+        if not isinstance(call, Mapping) or call.get("refused") is True:
+            continue
+        inner_name = str(call.get("tool") or call.get("name") or "").strip()
+        if call.get("tainted") is True:
+            subagent_sources.add(f"readonly_subagent:{inner_name or 'external'}")
+            continue
+        if inner_name == _INSPECT_ARTIFACT_TOOL_NAME:
+            if call.get("tainted") is not False:
+                subagent_sources.add("readonly_subagent:inspect_tool_result_artifact")
+            continue
+        inner_ext, inner_sources = classify_tool_call(
+            inner_name,
+            known_mcp_prefixes=known_mcp_prefixes,
+            _depth=depth + 1,
+        )
+        if inner_ext:
+            subagent_sources.update(f"readonly_subagent:{src}" for src in inner_sources)
+    if subagent_sources:
+        return True, sorted(subagent_sources)
+    return False, []
+
+
+def _classify_worker_response_artifact_call(
+    payload: Any,
+    tool_result: Any,
+) -> tuple[bool, list[str]]:
+    """Classify provenance taint for an inspected offloaded ``worker_response`` artifact."""
+    if isinstance(payload, Mapping):
+        if (
+            payload.get("external_content_tainted") is False
+            and payload.get("provenance_recorded_clean") is True
+        ):
+            return False, []
+        raw_sources = payload.get("taint_sources")
+        if isinstance(raw_sources, list):
+            cleaned = [f"artifact:{str(src).strip()}" for src in raw_sources if str(src or "").strip()]
+            if cleaned:
+                return True, sorted(set(cleaned))
+    if _is_offloaded_tool_result(tool_result):
+        return True, [_OFFLOADED_INSPECT_MARKER]
+    return True, ["artifact:worker_response"]
+
+
 def classify_tool_call(
     tool_name: str,
     *,
@@ -567,10 +646,33 @@ def classify_tool_call(
             return True, sorted(sources)
         return False, []
 
+    if name == _INSPECT_WITH_SUBAGENT_NAME:
+        return _classify_readonly_subagent_tool_call(
+            tool_result,
+            known_mcp_prefixes=known_mcp_prefixes,
+            depth=_depth,
+        )
+
     if name == _INSPECT_ARTIFACT_TOOL_NAME:
         if _depth >= 2:
             return True, ["inspect_tool_result_artifact:unknown"]
+        payload = _extract_result_mapping(tool_result)
         origin_tool = _extract_artifact_origin_tool(tool_result)
+        artifact_kind = (
+            str(payload.get("artifact_kind") or "").strip().lower()
+            if isinstance(payload, Mapping)
+            else ""
+        )
+        if artifact_kind == "worker_response" or origin_tool == "worker_response":
+            return _classify_worker_response_artifact_call(payload, tool_result)
+        if isinstance(payload, Mapping) and payload.get("external_content_tainted") is True:
+            raw_sources = payload.get("taint_sources")
+            cleaned = (
+                [f"artifact:{str(src).strip()}" for src in raw_sources if str(src or "").strip()]
+                if isinstance(raw_sources, list)
+                else []
+            )
+            return True, sorted(set(cleaned)) or [f"artifact:{origin_tool or 'unknown'}"]
         if not origin_tool or origin_tool == _INSPECT_ARTIFACT_TOOL_NAME:
             if _is_offloaded_tool_result(tool_result):
                 return True, [_OFFLOADED_INSPECT_MARKER]
@@ -655,7 +757,12 @@ def inspect_strands_messages_provenance(
         if (
             is_external
             and trust_durable_for_offloaded_scripts
-            and call_sources in ([_OFFLOADED_SCRIPT_MARKER], [_OFFLOADED_INSPECT_MARKER])
+            and call_sources
+            in (
+                [_OFFLOADED_SCRIPT_MARKER],
+                [_OFFLOADED_SUBAGENT_MARKER],
+                [_OFFLOADED_INSPECT_MARKER],
+            )
         ):
             continue
         if is_external:
@@ -753,6 +860,85 @@ def _known_mcp_prefixes_for_agent(agent: Any) -> tuple[str, ...]:
     return ()
 
 
+def _resolve_agent_conversation_store(agent: Any) -> Any:
+    stores = getattr(agent, "stores", None)
+    store = getattr(stores, "conversation_store", None) if stores is not None else None
+    if store is None:
+        store = getattr(agent, "conversation_store", None)
+    return store
+
+
+def _write_one_taint_record(
+    agent: Any,
+    recorder: Any,
+    *,
+    root_id: str,
+    team_id: Optional[str],
+    tainted: bool,
+    taint_sources: Sequence[str],
+) -> bool:
+    attempts = _TAINT_WRITE_MAX_ATTEMPTS if tainted else 1
+    last_exc: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            recorder(
+                root_id,
+                team_id=str(team_id) if team_id else None,
+                tainted=tainted,
+                taint_sources=taint_sources,
+            )
+            return True
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(_TAINT_WRITE_RETRY_SLEEP_SECONDS * (attempt + 1))
+    agent_logger = getattr(agent, "logger", None) or logger
+    agent_logger.warning(
+        "Failed to record durable task provenance taint. "
+        "event=task_provenance_taint_record_failed root_task_id=%s tainted=%s attempts=%s error=%s",
+        root_id,
+        tainted,
+        attempts,
+        last_exc,
+    )
+    return False
+
+
+def record_durable_task_taint(
+    agent: Any,
+    *,
+    tainted: bool,
+    taint_sources: Sequence[str],
+    task_id: Optional[str] = None,
+) -> None:
+    """Durably record provenance taint for the caller's root task(s) with retry and in-process latch fallback."""
+    store = _resolve_agent_conversation_store(agent)
+    recorder = getattr(store, "record_task_provenance_taint", None) if store is not None else None
+    root_ids = resolve_provenance_root_task_ids(agent, task_id=task_id)
+    if not root_ids:
+        return
+    team_id = getattr(agent, "team_id", None)
+    if not callable(recorder):
+        if tainted:
+            for root_id in root_ids:
+                _latch_unpersisted_taint(root_id, taint_sources)
+        return
+    for root_id in root_ids:
+        ok = _write_one_taint_record(
+            agent,
+            recorder,
+            root_id=root_id,
+            team_id=team_id,
+            tainted=tainted,
+            taint_sources=taint_sources,
+        )
+        if ok:
+            if tainted:
+                _clear_unpersisted_taint(root_id)
+        elif tainted:
+            _latch_unpersisted_taint(root_id, taint_sources)
+
+
 class TurnProvenanceHook(HookProvider):
     """Strands hook that durably records per-root-task provenance taint on every tool call and invocation."""
 
@@ -764,11 +950,7 @@ class TurnProvenanceHook(HookProvider):
         registry.add_callback(AfterInvocationEvent, self._after_invocation)
 
     def _resolve_store(self) -> Any:
-        stores = getattr(self.agent, "stores", None)
-        store = getattr(stores, "conversation_store", None) if stores is not None else None
-        if store is None:
-            store = getattr(self.agent, "conversation_store", None)
-        return store
+        return _resolve_agent_conversation_store(self.agent)
 
     def _write_one(
         self,
@@ -779,57 +961,17 @@ class TurnProvenanceHook(HookProvider):
         tainted: bool,
         taint_sources: Sequence[str],
     ) -> bool:
-        attempts = _TAINT_WRITE_MAX_ATTEMPTS if tainted else 1
-        last_exc: Optional[Exception] = None
-        for attempt in range(attempts):
-            try:
-                recorder(
-                    root_id,
-                    team_id=str(team_id) if team_id else None,
-                    tainted=tainted,
-                    taint_sources=taint_sources,
-                )
-                return True
-            except Exception as exc:
-                last_exc = exc
-                if attempt + 1 < attempts:
-                    time.sleep(_TAINT_WRITE_RETRY_SLEEP_SECONDS * (attempt + 1))
-        agent_logger = getattr(self.agent, "logger", None) or logger
-        agent_logger.warning(
-            "Failed to record durable task provenance taint. "
-            "event=task_provenance_taint_record_failed root_task_id=%s tainted=%s attempts=%s error=%s",
-            root_id,
-            tainted,
-            attempts,
-            last_exc,
+        return _write_one_taint_record(
+            self.agent,
+            recorder,
+            root_id=root_id,
+            team_id=team_id,
+            tainted=tainted,
+            taint_sources=taint_sources,
         )
-        return False
 
     def _record(self, *, tainted: bool, taint_sources: Sequence[str]) -> None:
-        store = self._resolve_store()
-        recorder = getattr(store, "record_task_provenance_taint", None) if store is not None else None
-        root_ids = resolve_provenance_root_task_ids(self.agent)
-        if not root_ids:
-            return
-        team_id = getattr(self.agent, "team_id", None)
-        if not callable(recorder):
-            if tainted:
-                for root_id in root_ids:
-                    _latch_unpersisted_taint(root_id, taint_sources)
-            return
-        for root_id in root_ids:
-            ok = self._write_one(
-                recorder,
-                root_id=root_id,
-                team_id=team_id,
-                tainted=tainted,
-                taint_sources=taint_sources,
-            )
-            if ok:
-                if tainted:
-                    _clear_unpersisted_taint(root_id)
-            elif tainted:
-                _latch_unpersisted_taint(root_id, taint_sources)
+        record_durable_task_taint(self.agent, tainted=tainted, taint_sources=taint_sources)
 
     def _after_tool_call(self, event: AfterToolCallEvent) -> None:
         tool_use = getattr(event, "tool_use", None)
@@ -1334,6 +1476,8 @@ __all__ = [
     "is_turn_tainted_or_post_taint",
     "neutralize_fence_tags",
     "normalize_origin_class",
+    "peek_unpersisted_taint",
+    "record_durable_task_taint",
     "resolve_provenance_root_task_ids",
     "resolve_turn_provenance",
     "strip_recall_loop_fences",

@@ -10766,6 +10766,92 @@ direct database connections or widening trust boundaries:
   `updated_at_utc`, or `record_digest`) so future review runs do not
   re-summarize unchanged text.
 
+### Oversized Worker-Response Offloading, Coding Workload Profile, and Bounded Read-Only Sub-Agent Inspection
+
+- **Automatic offloading of oversized delegated worker responses (`custom_agents/worker_response_offloader.py`, `custom_agents/task_message_runtime.py`, `custom_tools/providers/work_ledger.py`, `custom_tools/tool_result_artifact_tools.py`):**
+  Before a completed delegated worker's `task_response` text enters TeamLead's
+  prompt context, `_handle_task_response` runs an exact UTF-8 byte pre-check
+  and off-event-loop token check against the worker-response inline budget
+  (default 6,000 tokens; when `max_tool_result_tokens_per_call` is set,
+  `min(6000, max(2000, cap // 2))`). Responses above the threshold are saved
+  into `state/tool_results` and registered in `ArtifactRepository` with owner,
+  team, task, and durable taint provenance metadata (with objective references
+  transferred on `release_task_artifacts` when an active Objective links the
+  parent task via `related_task_ids`); TeamLead
+  receives a compact summary plus the artifact handle readable via
+  `inspect_tool_result_artifact` (including across tasks within the same
+  objective for the verified person). `WorkLedger.result_answer` retains the
+  verbatim answer so `forward_subtask` delivers the full worker output to the
+  person without loss even after artifact retention cleanup, while
+  `inspect_work_ledger` bounds its returned text view.
+- **Coding workload profile (`custom_agents/coding_workload_profile.py`, `custom_agents/context_engine/_git_workspace.py`, `custom_agents/context_engine/coding_brief.py`, `custom_agents/context_engine/default.py`, `custom_agents/filtered_tool_result_context.py`):**
+  - *Definition-driven selection:* Coding-specialist detection keys on an agent
+    definition declaring `workload_profile: "coding"` (as the built-in
+    `CodeWritingAgent` bundle does, with an exact `CodeWritingAgent` fallback
+    when constructed without a catalog definition) rather than agent-name
+    substrings, avoiding false matches on similarly named non-coding agents.
+    Per-agent overrides (`agent_types.<Type>.agent.conversation_compactor.options.workload_profile`)
+    and `CONTEXT_COMPACTION_WORKLOAD_PROFILE` take precedence over
+    auto-selection; a team-wide default `"chat"` does not opt out coding
+    specialists.
+  - *Memory review scoping:* Post-turn, pre-compaction, and stale-conversation
+    `MemReviewAgent` enqueueing skip turns belonging to non-lead coding
+    specialists (`is_coding_worker_for_memory_review`, keyed on specialist
+    identity rather than the team-wide compactor profile so a team-wide
+    `coding` compactor setting never silences non-coding workers).
+    Person-facing TeamLead turns continue queuing normally; direct
+    person-to-coder turns are skipped without consuming stale-conversation
+    review quota.
+  - *Pure-Python Layer-4 coding brief:* On `coding` turns (including delegated
+    coding turns), `DefaultContextEngine` appends a bounded, content-fenced
+    `CODING WORKSPACE STATE` block to Layer 4 without modifying Layers 1–3 or
+    spawning subprocesses. It discovers the repository from recorded in-scope
+    `shell` `work_dir` / edited-file paths (walking upward within
+    `WorkspaceScope.roots`, stopping at `scope.home`), reads `.git/HEAD`, loose
+    and packed refs, worktree `gitdir`/`commondir` pointers (refusing any path
+    outside `WorkspaceScope.roots`), and bounded v2/v3 `.git/index` stats
+    (skipping submodules, v3 skip-worktree/intent-to-add flags, and absolute
+    paths, and noting partial scans above 2,000 entries). It also summarizes
+    capped task-edited files (keeping `python_env` writes scoped to
+    `python_envs/<env_name>/...` or their own default-env label) and recent
+    shell/`python_env` verification outcomes (preserving late test/lint runs
+    past the 40-call turn-note limit) while reserving soft-limit warning
+    headroom and falling back to the ordinary working brief if combined output
+    would overflow.
+  - *Batched hysteresis clearing:* `FilteredToolResultConversationManager`
+    receives `workload_profile` as an explicit keyword argument and, on
+    `coding` turns, clears stale already-seen tool results in coarse batches
+    above the coding clarity ceiling (configured under
+    `agent.inner_loop_context.coding_clarity_clearing`: default 56K -> 32K for
+    models with windows above 64K; 30K -> 18K for windows at or below 64K) via
+    the existing `_reduce_for_pressure` / `_aggressively_reduce_tool_results`
+    path with a minimum net-savings guard and high-water cooldown. Unseen tool
+    results and recent messages are never mutated, and prompt-cache prefixes
+    remain byte-identical between batches. Native Anthropic
+    `clear_tool_uses_20250919` is intentionally kept disabled because the
+    installed Strands SDK strips `context_management` before requests are sent.
+- **Bounded disposable-context read-only sub-agent inspection (`custom_agents/readonly_inspection_subagent.py`, `custom_tools/readonly_inspection_tools.py`, `fn:readonly_inspection`):**
+  Every agent holds `inspect_with_subagent` (`fn:readonly_inspection` in
+  `agent_runtime`; excluded from `run_tool_script` via `SCRIPT_EXCLUDED_TOOLS`).
+  It runs a short disposable Strands `Agent` inside the caller's turn on the
+  same event loop (no NATS messages, no push consumers, and no new processes),
+  exposing only the intersection of `READONLY_SUBAGENT_ALLOWED_TOOLS` and the
+  caller's held/offered read-only tools through thin `AgentTool` proxies backed
+  by `tool_script_runtime.check_call` and `execute_call` with
+  `SequentialToolExecutor` and atomic pre-await call-slot reservation. It
+  selects the upkeep/fast model via the shared `build_upkeep_strands_model`
+  helper (applying `resolve_upkeep_reasoning_effort` even when reusing the
+  caller's default model and disabling prompt caching with
+  `clone_model_without_cache_config`), invokes Strands through
+  `invoke_with_tool_stop` on a child `ToolStopHandle` linked to the caller's
+  stop signal, enforces hard step/tool-call/token/timeout/summary caps from
+  real Strands per-step usage metadata (reserving the final step for a compact
+  cited summary or returning `status="partial"`), refuses recursion via a
+  `ContextVar` guard, surfaces `readonly_subagent_usage` in turn telemetry
+  metadata, and classifies inner calls consistently with `run_tool_script`
+  while flushing durable external-content taint in `finally:` via
+  `turn_provenance.record_durable_task_taint`.
+
 ### Backend-Neutral Reference-Counted Artifact Repository
 
 - **Single-writer store and lock ordering (`storage/artifact_repository.py`):**

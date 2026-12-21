@@ -222,6 +222,102 @@ def check_tool_names(field: str, names: Optional[list[str]]) -> Optional[list[st
     return names
 
 
+_CODING_CLARITY_INT_FIELDS = (
+    "frontier_trigger_tokens",
+    "frontier_target_tokens",
+    "small_window_cutoff_tokens",
+    "small_trigger_tokens",
+    "small_target_tokens",
+    "min_batch_reduction_tokens",
+)
+_CODING_CLARITY_ALLOWED_KEYS = frozenset({"enabled", *_CODING_CLARITY_INT_FIELDS})
+
+
+def validate_coding_clarity_clearing_config(
+    value: Any,
+    *,
+    field_prefix: str = "agent.inner_loop_context.coding_clarity_clearing",
+) -> Optional[Dict[str, Any]]:
+    """Strictly validate ``inner_loop_context.coding_clarity_clearing`` settings."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(
+            f"{field_prefix} must be a mapping of clearing options (got {type(value).__name__})."
+        )
+    unknown = sorted(set(value) - _CODING_CLARITY_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(
+            f"{field_prefix} contains unknown option(s): {', '.join(unknown)}."
+        )
+    out = dict(value)
+    if "enabled" in out and not isinstance(out["enabled"], bool):
+        raise ValueError(
+            f"{field_prefix}.enabled must be a boolean (true or false), not {type(out['enabled']).__name__}."
+        )
+    for key in _CODING_CLARITY_INT_FIELDS:
+        if key not in out:
+            continue
+        raw = out[key]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            raise ValueError(f"{field_prefix}.{key} must be a positive integer.")
+    frontier_trigger = out.get("frontier_trigger_tokens")
+    frontier_target = out.get("frontier_target_tokens")
+    if (
+        isinstance(frontier_trigger, int)
+        and isinstance(frontier_target, int)
+        and frontier_target >= frontier_trigger
+    ):
+        raise ValueError(
+            f"{field_prefix}.frontier_target_tokens ({frontier_target}) must be less than "
+            f"frontier_trigger_tokens ({frontier_trigger})."
+        )
+    small_trigger = out.get("small_trigger_tokens")
+    small_target = out.get("small_target_tokens")
+    if (
+        isinstance(small_trigger, int)
+        and isinstance(small_target, int)
+        and small_target >= small_trigger
+    ):
+        raise ValueError(
+            f"{field_prefix}.small_target_tokens ({small_target}) must be less than "
+            f"small_trigger_tokens ({small_trigger})."
+        )
+    return out
+
+
+def validate_inner_loop_context_config(
+    value: Any,
+    *,
+    merge_defaults: bool = False,
+    field_prefix: str = "agent.inner_loop_context",
+) -> Any:
+    """Validate ``inner_loop_context`` (and optionally merge defaults)."""
+    if value is None:
+        if not merge_defaults:
+            return None
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{field_prefix} must be a mapping (got {type(value).__name__}).")
+    if "coding_clarity_clearing" in value:
+        validate_coding_clarity_clearing_config(
+            value["coding_clarity_clearing"],
+            field_prefix=f"{field_prefix}.coding_clarity_clearing",
+        )
+    if not merge_defaults:
+        return value
+    merged = _merge_missing_defaults(
+        value,
+        copy.deepcopy(AGENT_DEFAULTS.inner_loop_context.value),
+    )
+    if "coding_clarity_clearing" in merged:
+        merged["coding_clarity_clearing"] = validate_coding_clarity_clearing_config(
+            merged["coding_clarity_clearing"],
+            field_prefix=f"{field_prefix}.coding_clarity_clearing",
+        )
+    return merged
+
+
 class AgentRuntimeDefaultsSettings(BaseModel):
     schedule_workers: ScheduleWorkersConfig = Field(default_factory=ScheduleWorkersConfig)
     worker_pools: WorkerPoolsConfig = Field(default_factory=WorkerPoolsConfig)
@@ -488,10 +584,7 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     @field_validator("inner_loop_context", mode="before")
     @classmethod
     def _merge_inner_loop_context_defaults(cls, value: Any) -> Any:
-        return _merge_missing_defaults(
-            value or {},
-            copy.deepcopy(AGENT_DEFAULTS.inner_loop_context.value),
-        )
+        return validate_inner_loop_context_config(value, merge_defaults=True)
 
     @field_validator("runtime_budget_policy", mode="before")
     @classmethod
@@ -620,6 +713,15 @@ class AgentRuntimeOverrideSettings(BaseModel):
     @classmethod
     def _validate_override_conversation_compactor(cls, value: Any) -> Any:
         return validate_conversation_compactor_config(value)
+
+    @field_validator("inner_loop_context", mode="before")
+    @classmethod
+    def _validate_override_inner_loop_context(cls, value: Any) -> Any:
+        return validate_inner_loop_context_config(
+            value,
+            merge_defaults=False,
+            field_prefix="agent_types.<agent_type>.agent.inner_loop_context",
+        )
 
     @field_validator("external_mcp_servers", mode="before")
     @classmethod

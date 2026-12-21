@@ -21,7 +21,12 @@ from storage.config import StorageSettings
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.heartbeat_repository import HeartbeatItemRecord, HeartbeatSourceRecord
 from storage.team_custody_repository import TeamCustodyRepository
-from storage.work_ledger_sql import WorkLedgerLabelRow, WorkLedgerTaskRow
+from storage.work_ledger_sql import (
+    WorkLedgerApplyResult,
+    WorkLedgerChanges,
+    WorkLedgerLabelRow,
+    WorkLedgerTaskRow,
+)
 from storage.work_ledger_types import LedgerVisibilityScope, ResolvedLabelRef
 from storage.worker_pool_repository import WorkerPoolRepository
 from ua_kernel.agent_request_errors import AskBlocked, SessionlessAgent
@@ -191,6 +196,13 @@ class WorkLedgerHandle(Protocol):
         metadata: Optional[Mapping[str, Any]] = None,
         durable: bool = True,
     ) -> WorkLedgerLabelRow: ...
+
+    def apply_changes(
+        self,
+        changes: WorkLedgerChanges,
+        *,
+        durable: bool = False,
+    ) -> WorkLedgerApplyResult: ...
 
     def get_label_by_record_id(
         self,

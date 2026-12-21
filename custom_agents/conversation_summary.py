@@ -11,8 +11,7 @@ from pydantic import BaseModel, Field
 from default_values import LLM_DEFAULTS
 from custom_messages.contracts.task_v1 import Task, TaskAnswer
 from custom_messages.enums import TaskHistoryType
-from custom_agents.prompt_caching import resolve_upkeep_reasoning_effort
-from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
+from custom_agents.prompt_caching import build_upkeep_strands_model
 from storage.turn_attachments import summarize_file_records
 
 
@@ -274,28 +273,19 @@ class LLMTurnSummaryGenerator:
             self._summarization_model = None
 
     def _build_model(self) -> Any:
-        provider = self.config.summary_model_provider or self.config.default_model_provider
-        model_id = self.config.summary_model_id or self.config.default_model_id
-        upkeep_effort = resolve_upkeep_reasoning_effort(
-            self.config.prompt_caching,
-            self.config.reasoning_effort,
-            provider=provider,
-            model_id=model_id,
+        return build_upkeep_strands_model(
+            upkeep_provider=self.config.summary_model_provider,
+            upkeep_model_id=self.config.summary_model_id,
             default_provider=self.config.default_model_provider,
             default_model_id=self.config.default_model_id,
-        )
-        return build_strands_model(
-            StrandsModelFactoryConfig(
-                provider=provider,
-                model_id=model_id,
-                temperature=self.config.temperature if str(provider).strip().lower() == "litellm" else None,
-                reasoning_effort=upkeep_effort,
-                litellm_api_base=self.config.litellm_api_base,
-                litellm_api_mode=self.config.litellm_api_mode,
-                openai_codex=self.config.openai_codex,
-                xai_oauth=self.config.xai_oauth,
-                instance_root=self.config.instance_root,
-            )
+            prompt_caching=self.config.prompt_caching,
+            reasoning_effort=self.config.reasoning_effort,
+            temperature=self.config.temperature,
+            litellm_api_base=self.config.litellm_api_base,
+            litellm_api_mode=self.config.litellm_api_mode,
+            openai_codex=self.config.openai_codex,
+            xai_oauth=self.config.xai_oauth,
+            instance_root=self.config.instance_root,
         )
 
     def summarize_turn(self, request: TurnSummaryRequest) -> TurnSummaryResult:

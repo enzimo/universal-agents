@@ -55,6 +55,8 @@ class PinnedMemoryReviewPlugin:
         team_id: str | None = None,
         named_agent_type: str | None = None,
         agent_id: str | None = None,
+        is_team_lead: bool = False,
+        agent_definition_workload_profile: str | None = None,
         memory_config: dict[str, Any] | None = None,
         verified_person_of: VerifiedPersonOf | None = None,
     ):
@@ -63,6 +65,8 @@ class PinnedMemoryReviewPlugin:
         self.team_id = team_id
         self.named_agent_type = named_agent_type
         self.agent_id = agent_id
+        self.is_team_lead = bool(is_team_lead)
+        self.agent_definition_workload_profile = agent_definition_workload_profile
         self.memory_config = memory_config or {}
         self.verified_person_of = verified_person_of
 
@@ -95,6 +99,8 @@ class PinnedMemoryReviewPlugin:
             memory_config=self.memory_config,
             trigger="turn_cadence",
             allow_partial=False,
+            is_team_lead=self.is_team_lead,
+            agent_definition_workload_profile=self.agent_definition_workload_profile,
             logger=getattr(request, "logger", None),
         )
         if job is None:
