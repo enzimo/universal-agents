@@ -17,7 +17,7 @@ When something behaves differently than its saved setting suggests, or a
 person asks what is wrong with the setup, point administrators to the Status
 page (Settings → Status). It lists, among others, environment variables
 that override saved settings or saved model keys, endpoints without a model
-key, rejected keys, MCP servers that do not load, degraded memory search, and
+key, rejected keys, MCP servers that do not load, and
 message stream size warnings (when any team work or dead-letter stream —
 `UA1_PART_*`, `UA1_POOL_WORK_*`, `UA1_EDGE_WORK_*`, `UA1_TEAM_WORK_*`,
 `UA1_DLQ_*` — or the temporary blob store `OBJ_UA1_BLOBS` reaches

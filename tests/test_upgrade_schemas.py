@@ -11,7 +11,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -230,7 +230,11 @@ def test_upgraded_db_with_unloadable_vec0_entry_opens_stores_runs_cleanup_retent
     from storage.task_archive_repository import create_task_archive_repository
 
     statements = read_schema_statements(FIXTURE)
-    vector_stmt = next(stmt for stmt in statements if is_vector_table(stmt))
+    # Explicit 0.10 vec0 definition so this test does not depend on the fixture retaining a vec0 line.
+    vector_stmt = (
+        "CREATE VIRTUAL TABLE memory_graph_vectors USING vec0("
+        "record_kind TEXT, record_id TEXT, subject_id TEXT, embedding_profile_id TEXT, embedding float[2])"
+    )
     path = tmp_path / "upgraded_vec0.db"
     shadow_tables = (
         "memory_graph_vectors_rowids",
@@ -368,40 +372,6 @@ def test_upgraded_db_with_unloadable_vec0_entry_opens_stores_runs_cleanup_retent
         assert check_conn.execute("SELECT COUNT(*) FROM memory_graph_vector_index_state").fetchone()[0] == 0
         for shadow in shadow_tables:
             assert check_conn.execute(f"SELECT COUNT(*) FROM {shadow}").fetchone()[0] == 0, shadow
-
-
-def test_configured_alternate_driver_seeds_and_captures_an_active_store(tmp_path, monkeypatch):
-    from functools import partial
-    import storage.repository_base as repo_base
-    from storage.heartbeat_repository import create_heartbeat_repository
-
-    # A separate module has a separate connect attribute, as pysqlite3 does.
-    driver = ModuleType("alternate_sqlite")
-    driver.__dict__.update(sqlite3.__dict__)
-    driver.connect = upgrade_schemas._original_connect
-    monkeypatch.setattr(upgrade_schemas, "_DRIVERS", (driver,))
-    monkeypatch.setitem(upgrade_schemas._ORIGINAL_CONNECTS, driver, driver.connect)
-    monkeypatch.setattr(repo_base, "connect_sqlite", partial(repo_base.connect_sqlite, sqlite_module=driver))
-    fixture = tmp_path / "older.sql"
-    fixture.write_text("CREATE TABLE older (value TEXT);\n")
-    capture = tmp_path / "capture.sql"
-    options = {"--upgrade-from": str(fixture), "--capture-schema": str(capture)}
-    plugins: list[object] = []
-    config = SimpleNamespace(
-        getoption=options.get, stash={}, pluginmanager=SimpleNamespace(register=lambda plugin, name: plugins.append(plugin))
-    )
-    upgrade_schemas.pytest_configure(config)
-    try:
-        db_path = tmp_path / "heartbeat.db"
-        settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
-        repo = create_heartbeat_repository(settings, logger=logging.getLogger("test.alt_driver"))
-        with repo._connect() as conn:
-            assert "older" in _tables(conn)
-    finally:
-        upgrade_schemas.pytest_unconfigure(config)
-    plugins[0].pytest_sessionfinish(session=SimpleNamespace(exitstatus=0), exitstatus=0)
-    assert any("CREATE TABLE IF NOT EXISTS heartbeat_items" in statement for statement in read_schema_statements(capture))
-    assert driver.connect is upgrade_schemas._original_connect
 
 
 def test_concurrent_first_open_seeds_once(tmp_path, monkeypatch):

@@ -297,7 +297,6 @@ def connect_sqlite(
     *,
     logger: logging.Logger | None = None,
     row_factory: Any | None = None,
-    sqlite_module: Any = sqlite3,
     busy_timeout_ms: int = DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
     defer_flush: bool = False,
 ) -> sqlite3.Connection:
@@ -317,19 +316,19 @@ def connect_sqlite(
     started = time.perf_counter()
     if repositories_are_read_only():
         # Do not create a file, switch journal mode, or open a held writer.
-        conn = sqlite_module.connect(
+        conn = sqlite3.connect(
             Path(db_path).resolve().as_uri() + "?mode=ro",
             uri=True,
             timeout=normalized_timeout_ms / 1000.0,
-            factory=_owned_connection_type(sqlite_module.Connection),
+            factory=_owned_connection_type(sqlite3.Connection),
         )
         conn.row_factory = row_factory
         conn.execute("PRAGMA query_only=ON")
         return conn
-    conn = sqlite_module.connect(
+    conn = sqlite3.connect(
         db_path,
         timeout=normalized_timeout_ms / 1000.0,
-        factory=_owned_connection_type(sqlite_module.Connection),
+        factory=_owned_connection_type(sqlite3.Connection),
     )
     try:
         if row_factory is not None:
@@ -339,7 +338,7 @@ def connect_sqlite(
             db_path=db_path,
             logger=logger,
             busy_timeout_ms=normalized_timeout_ms,
-            operational_error_type=getattr(sqlite_module, "OperationalError", sqlite3.OperationalError),
+            operational_error_type=sqlite3.OperationalError,
         )
     except BaseException:
         conn.close()
@@ -356,11 +355,11 @@ def connect_sqlite(
     conn.slow_log_path = db_path
     conn.wrote = False
     if _should_enable_wal(db_path):
-        _hold_open(db_path, sqlite_module=sqlite_module, logger=logger, busy_timeout_ms=normalized_timeout_ms)
+        _hold_open(db_path, logger=logger, busy_timeout_ms=normalized_timeout_ms)
     return conn
 
 
-def _hold_open(db_path: str, *, sqlite_module: Any, logger: logging.Logger | None, busy_timeout_ms: int) -> None:
+def _hold_open(db_path: str, *, logger: logging.Logger | None, busy_timeout_ms: int) -> None:
     """Keep one idle connection to this file open for the process's life (module docstring)."""
 
     key = os.path.realpath(db_path)
@@ -371,7 +370,7 @@ def _hold_open(db_path: str, *, sqlite_module: Any, logger: logging.Logger | Non
     # Opened outside the lock: on a stalled file system the open can wait a
     # long time, and every other open in the process takes this lock.
     # Never used for statements; any thread may close it when it is evicted.
-    held = sqlite_module.connect(db_path, timeout=busy_timeout_ms / 1000.0, check_same_thread=False)
+    held = sqlite3.connect(db_path, timeout=busy_timeout_ms / 1000.0, check_same_thread=False)
     try:
         held.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
         _keep_wal_on_close(held, db_path=db_path, logger=logger)

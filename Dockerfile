@@ -281,11 +281,6 @@ RUN python -m venv /opt/skillspector \
     && /opt/skillspector/bin/python -m pip install --require-hashes -r /app/requirements.skillspector.lock.txt \
     && ln -s /opt/skillspector/bin/skillspector /usr/local/bin/skillspector \
     && skillspector --version
-RUN if [ "${INSTALL_SQLITE}" = "true" ]; then \
-        python -c "import sqlite3, sqlite_vec; conn = sqlite3.connect(':memory:'); sqlite_vec.load(conn); print(conn.execute('SELECT vec_version()').fetchone()[0])"; \
-    else \
-        echo "Skipping sqlite-vec smoke check because INSTALL_SQLITE=${INSTALL_SQLITE}"; \
-    fi
 RUN python -c "import audioop, discord, nacl, nats"
 
 COPY assistant_gateway/interactive_apps/photon_sidecar/package.json assistant_gateway/interactive_apps/photon_sidecar/package-lock.json /app/assistant_gateway/interactive_apps/photon_sidecar/

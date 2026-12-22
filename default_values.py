@@ -1277,7 +1277,7 @@ class GatewayDefaultValues:
     )
     storage_warnings_team_step_gb: DefaultValue[int] = default_value(
         5,
-        "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, the memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
+        "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, workspaces/team, and workspaces/agents) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
         onboarding_overridable=False,
     )
     storage_warnings_nearing_limit_percent: DefaultValue[int] = default_value(

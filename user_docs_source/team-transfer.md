@@ -56,7 +56,7 @@ type against this release's agents and the specialist definitions selected for
 import. Unknown types, bare type names, and another team's subjects are refused.
 The team lead's access for one person remains limited to that person's work.
 
-Conversation and task history, the learned memory graph, workspace files, audit
+Conversation and task history, workspace files, audit
 logs, queued tasks, and waiting approvals do not move. Automation jobs and managed
 services are listed for manual setup rather than imported. Missed one-time runs
 are imported turned off; recurring schedules resume counting from import.

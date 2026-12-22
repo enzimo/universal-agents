@@ -244,7 +244,7 @@ Key ownership boundaries and guarded exceptions enforced by
     companion schema module such as `storage.change_ledger_schema`), plus
     `storage.db_locks` lease tables (`storage.change_ledger`, `storage.db_locks`,
     `storage.execution_control_repository`, `storage.gateway_state_repository`,
-    `storage.knowledge_repository`, `storage.memory_graph_repository`,
+    `storage.knowledge_repository`,
     `storage.thread_record_sql`, `storage.work_ledger_sql`). Own-table helpers that
     accept a table parameter (`_put_immutable`, `_rename_or_copy_column`,
     `import_rows`) must validate the parameter against an allowlist constant before
@@ -6996,7 +6996,7 @@ each read from the launcher's list of environment overrides (names only,
 `docker/settings_environment.py`), the broker's model key status and the
 configured endpoints, every agent's own findings carried in its status
 heartbeat (`AgentStatus.status_findings`, `custom_agents/status_findings.py`:
-MCP servers that do not load, degraded memory search, skill refresh errors,
+MCP servers that do not load, skill refresh errors,
 schedules for administrators, and receive loops that stopped), whether TeamLead
 reports, its own configuration and receive loops, storage filling up
 (`assistant_gateway/storage_capacity.py`), and the team's message streams
@@ -7719,9 +7719,7 @@ the desktop app never offers an older version.
   carry every column, so it logs no additions. Without the lock, a caller
   still does not fail on a column added after its read (`ADD COLUMN IF NOT
   EXISTS` on PostgreSQL, a re-read after "duplicate column" on SQLite). SQLite
-  catches the connection's own `OperationalError`, because the `pysqlite3`
-  driver used by memory graphs on macOS has a separate exception class from
-  the standard-library driver. Columns come before the indexes, which may name
+  catches the connection's `OperationalError`. Columns come before the indexes, which may name
   them. PostgreSQL finds the table through the search path, as the store's own
   statements do, so an instance kept in its own schema works. The default
   keeps older rows correct, as the change ledger's `*` does (see "Upgrading in
@@ -7769,14 +7767,14 @@ the desktop app never offers an older version.
   release changes in those tables, comparing indexes and triggers by their
   whole statements, and exits with status 1 when an older database differs in
   a way `CREATE ... IF NOT EXISTS` does not fix. Replay runs tables first,
-  then added columns, then indexes and triggers; it loads sqlite-vec and
-  rejects errors other than duplicate definitions, columns a table already
-  has and indexes on later-added columns. The
-  fixture also retains the dimension-specific `memory_graph_vectors` table:
-  a dedicated test loads the complete fixture with a stored embedding and
-  proves it remains searchable without recreating that table. It is separate
-  because other tests use different embedding dimensions. Both SQLite drivers
-  (`sqlite3` and macOS's `pysqlite3`) are intercepted, and a test helper that
+  then added columns, then indexes and triggers; it skips retired `vec0`
+  virtual tables from 0.10 fixtures and rejects errors other than duplicate
+  definitions, columns a table already has and indexes on later-added columns.
+  A dedicated upgrade test constructs an upgraded 0.10 SQLite database holding
+  an unloadable `vec0` entry and its shadow tables and proves active stores,
+  storage-growth inspection, manager retention, and history cleanup (including
+  legacy vector table purging) work cleanly without `sqlite-vec`. Standard-library
+  `sqlite3` is intercepted, and a test helper that
   wraps `connect` leaves the decision to the store that called it. A failure to
   create the older tables fails the run even when product code catches the
   error. In upgrade and capture runs, tests that spawn worker processes
@@ -10728,14 +10726,17 @@ direct database connections or widening trust boundaries:
   which are excluded from the catalog). Configured under
   `agent.knowledge.catalog` (`enabled`, `token_budget` 2000–6000 scaled down
   on <=64K windows, `max_expanded_pages`, `max_summary_chars`).
-- **Structural recall-loop fences and retired eager `memory_graph` startup:**
+- **Structural recall-loop fences and retired legacy `memory_graph` subsystem:**
   Memory hydration and KB catalog sections are wrapped in explicit read-only
   XML fences (`<recalled_memory read_only="true">`,
   `<knowledge_catalog read_only="true">`) with inner closing-tag neutralization
   so recalled text can never escape its fence or feed back into memory writes.
-  Unused `memory_graph` startup initialization is retired from agent boot
-  (retaining lazy opening only when a legacy history-cleanup order still lists
-  non-empty `case_memory_ids`).
+  The legacy `memory_graph` subsystem and `sqlite-vec` extension plumbing are
+  retired; `storage/history_cleanup_repository.py` and `storage/manager_retention.py`
+  retain conditional `table_exists` cleanup guards for upgraded 0.10.x databases,
+  and SQLite history cleanup empties any residual `memory_graph_vector*` metadata
+  and shadow tables directly in-transaction (and when finishing pre-upgrade orders
+  that journaled `case_memory_ids`) without loading `sqlite-vec`.
 
 ### Per-Turn External-Content Provenance and Memory Review Anti-Poisoning
 

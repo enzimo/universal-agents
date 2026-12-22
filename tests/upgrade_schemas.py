@@ -4,11 +4,11 @@ A release upgrades an instance in place from every earlier release of its own
 minor version and of the previous one (AGENTS.md, "Change Process"), so every
 store has to open the tables those releases created and add what they lack.
 With ``--upgrade-from tests/fixtures/upgrade/0.10-sqlite.sql`` each new SQLite
-database a store creates starts with the oldest form of every table a 0.9
+database a store creates starts with the oldest form of every table a 0.10
 release created, so a store that misses an upgrade step fails the tests that
-use it. Dimension-specific vec0 tables are checked separately with a stored
-embedding and the complete historical fixture (tests/test_upgrade_schemas.py).
-Both stdlib sqlite3 and the memory store's macOS pysqlite3 driver are hooked.
+use it. Retired ``vec0`` virtual tables from 0.10 fixtures are skipped during
+general seeding and covered separately by the unloadable-``vec0`` upgrade test
+(tests/test_upgrade_schemas.py).
 Tests that spawn workers prepare their shared store in the parent first when
 these hooks are on (``connection_hooks_active``): spawned interpreters do not
 inherit pytest's hooks. Databases a test creates itself keep the tables the test builds, and
@@ -32,7 +32,6 @@ tables, so such a failure also fails the run, after the test that met it.
 from __future__ import annotations
 
 import os
-import importlib
 import re
 import sqlite3
 import sys
@@ -57,14 +56,7 @@ _SCHEMA_PREFIXES = (
     "CREATE VIEW",
 )
 _original_connect = sqlite3.connect
-
-try:
-    pysqlite3 = importlib.import_module("pysqlite3")
-except ImportError:
-    _DRIVERS: tuple[Any, ...]
-    _DRIVERS = (sqlite3,)
-else:
-    _DRIVERS = (sqlite3, pysqlite3)
+_DRIVERS: tuple[Any, ...] = (sqlite3,)
 _ORIGINAL_CONNECTS = {driver: driver.connect for driver in _DRIVERS}
 
 
@@ -152,9 +144,9 @@ def read_schema_statements(path: Path) -> tuple[str, ...]:
 
 class _Schemas:
     def __init__(self, *, seed: tuple[str, ...], capture: Path | None):
-        # A vec0 table's dimension varies across tests. The full historical
-        # fixture, including stored vectors, is exercised by its dedicated test
-        # rather than forcing one embedding dimension on every test database.
+        # Skip retired sqlite-vec vec0 virtual tables from historical 0.10
+        # fixtures (no sqlite-vec extension is loaded); an explicit upgrade test
+        # covers opening stores and running cleanup with an unloadable vec0 entry.
         self._seed = tuple(statement for statement in seed if not is_vector_table(statement))
         self._capture = capture
         self._captured: dict[str, None] = {}

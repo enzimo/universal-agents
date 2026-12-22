@@ -1101,9 +1101,9 @@ only pinned memories, and also read instances older than the team transfer.
 
 `assistant_cli.py memory export` and `memory import` copy pinned memories from
 an old instance to a new one: the team's memory (`coremem`, the facts every
-agent sees) and each person's memory (`usermem`). The learned memory graph and
-derived summaries of long facts are not included; the new instance builds its
-own. Both work on SQLite or PostgreSQL.
+agent sees) and each person's memory (`usermem`). Derived summaries of long
+facts are not included; the new instance builds its own. Both work on SQLite
+or PostgreSQL.
 
 You run both commands with the new version. The export only reads the old
 instance, and the old instance may run an earlier version:

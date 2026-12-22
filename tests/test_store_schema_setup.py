@@ -57,6 +57,7 @@ from storage.scheduled_run_problems import ScheduledRunProblems
 from storage.solution_variation_repository import create_solution_variation_repository
 from storage.sqlite_connection import connect_sqlite
 from storage.stuck_work_repository import StuckWorkRepository
+from storage.table_columns import table_column_names
 from storage.task_archive_repository import create_task_archive_repository
 from storage.tool_setup_run_repository import ToolSetupRunRepository
 from storage.worker_handback_repository import WorkerHandbackRepository
@@ -233,6 +234,28 @@ def test_processes_opening_a_store_at_once_all_start(store, postgres_settings, t
 
     _make_older(postgres_settings, {})
     assert _open_at_once(store, postgres_settings, tmp_path) == []
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_processes_upgrading_older_heartbeat_table_at_once_all_start_and_log_each_column_once(
+    postgres_settings, tmp_path, caplog
+):
+    """Concurrent openers adding missing columns serialize cleanly and log each added column once."""
+
+    create_heartbeat_repository(postgres_settings)
+    older = {"heartbeat_items": ["source_key", "objective_id"]}
+    _make_older(postgres_settings, older)
+
+    with caplog.at_level(logging.INFO):
+        assert _open_at_once("heartbeat", postgres_settings, tmp_path) == []
+
+    added = sorted(record.getMessage().rsplit("table=", 1)[1] for record in caplog.records if ADDED in record.getMessage())
+    assert added == [f"heartbeat_items column={col}" for col in sorted(older["heartbeat_items"])]
+    with _connect(postgres_settings) as conn:
+        cols = table_column_names(conn, "heartbeat_items")
+        for col in older["heartbeat_items"]:
+            assert col in cols
 
 
 def test_f10_ensure_replay_ledger_table_acquires_module_advisory_lock_on_postgres() -> None:

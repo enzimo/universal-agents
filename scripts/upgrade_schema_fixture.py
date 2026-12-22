@@ -38,7 +38,6 @@ tests/upgrade_schemas.py and this script copied in:
 from __future__ import annotations
 
 import argparse
-import importlib
 import re
 import sqlite3
 import subprocess
@@ -53,10 +52,6 @@ HEADER = """-- Oldest form of every table, index and trigger the {label} release
 -- with the columns they added when a store opened, for tests that start from an
 -- earlier release's database (--upgrade-from, tests/upgrade_schemas.py). Built by
 -- scripts/upgrade_schema_fixture.py merge from --capture-schema runs of {sources}.
-"""
-VECTOR_NOTE = """-- vec0 takes each instance's embedding dimension; this is the first one a test created.
--- The general upgrade run leaves vec0 tables out, and a dedicated test loads them with a
--- stored embedding (tests/test_upgrade_schemas.py).
 """
 RELEASE = "-- release: "
 SKIPPED = "-- skipped: "
@@ -110,12 +105,7 @@ def _replay_order(statement: str) -> int:
 def build(statements: list[str]) -> sqlite3.Connection:
     """Run the statements on a new database; the first form of each table wins."""
 
-    # Match the memory store's extension-capable driver on macOS too.
-    try:
-        driver = importlib.import_module("pysqlite3")
-    except ImportError:
-        driver = sqlite3
-    conn: sqlite3.Connection = driver.connect(":memory:")
+    conn: sqlite3.Connection = sqlite3.connect(":memory:")
     try:
         for statement in sorted(statements, key=_replay_order):
             if is_vector_table(statement):
@@ -124,7 +114,7 @@ def build(statements: list[str]) -> sqlite3.Connection:
                 continue
             try:
                 conn.execute(statement)
-            except driver.OperationalError as exc:
+            except sqlite3.OperationalError as exc:
                 if not _expected_conflict(statement, str(exc)):
                     raise
     except BaseException:
@@ -213,8 +203,6 @@ def merge(out: Path, captures: list[Path], label: str | None = None) -> None:
                 merged.setdefault(name, table)
     lines = [HEADER.format(label=label, sources=", ".join(releases))]
     for name in sorted(merged):
-        if is_vector_table(merged[name]["sql"]):
-            lines.append(VECTOR_NOTE)
         lines.append(merged[name]["sql"] + ";\n")
         lines.extend(sql + ";\n" for _kind, sql in merged[name]["extra"].values())
     out.write_text("".join(lines), encoding="utf-8")
@@ -240,9 +228,6 @@ def diff(fixture: Path, capture: Path) -> int:
             needs_step(f"{name}: no longer created; upgraded databases keep it")
             continue
         o, n = old[name], new[name]
-        if is_vector_table(o["sql"]) and not _same_statement(o["sql"], n["sql"]):
-            # PRAGMA table_info omits vec0's column types and dimensions.
-            needs_step(f"{name}: ~ virtual table definition {o['sql']} -> {n['sql']}")
         for column, spec in n["columns"].items():
             if column not in o["columns"]:
                 needs_step(f"{name}: + column {column} {spec[0]} (not null={bool(spec[1])}, default={spec[2]})")

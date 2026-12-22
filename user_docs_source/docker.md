@@ -122,8 +122,7 @@ a matching standalone archive.
 When SQLite tooling is selected, both images install `sqlite3`, `libsqlite3-0`
 and `libsqlite3-dev` from the configured Debian Trixie repositories. Debian
 replaces older package revisions on its live mirrors, so the default does not
-pin a revision such as `3.46.1-7+deb13u1`. Python and sqlite-vec still undergo
-the image's extension-loading smoke check.
+pin a revision such as `3.46.1-7+deb13u1`.
 
 `SQLITE_VERSION` remains an optional exact build argument, also forwarded by
 `build_docker_image.sh`. Use it only when that revision is available for the
