@@ -55,7 +55,7 @@ from storage.conversation_repository import (
 from storage.memory_review_repository import delete_memory_review_jobs_for_conversation_turns_in_tx
 from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import table_exists
+from storage.sql_dialect import SQLITE, table_exists
 from storage.task_archive_repository import delete_completed_tasks_for_owner_in_tx
 
 logger = logging.getLogger(__name__)
@@ -75,6 +75,30 @@ _MEMORY_GRAPH_TASK_TABLES = (
     "case_memories",
     "memory_episodes",
 )
+# Static DELETE statements for retired SQLite sqlite-vec shadow/metadata tables (0.10.x DBs).
+# Without the retired sqlite-vec extension, DELETE/DROP on the virtual table itself raises
+# "no such module: vec0", whereas clearing its ordinary shadow tables and metadata tables
+# works directly and removes all stored embeddings and record IDs.
+_LEGACY_VECTOR_PURGE_SQL: tuple[tuple[str, str], ...] = (
+    ("memory_graph_vector_records", "DELETE FROM memory_graph_vector_records"),
+    ("memory_graph_vector_index_state", "DELETE FROM memory_graph_vector_index_state"),
+    ("memory_graph_vectors_rowids", "DELETE FROM memory_graph_vectors_rowids"),
+    ("memory_graph_vectors_chunks", "DELETE FROM memory_graph_vectors_chunks"),
+    ("memory_graph_vectors_vector_chunks00", "DELETE FROM memory_graph_vectors_vector_chunks00"),
+    ("memory_graph_vectors_metadatachunks00", "DELETE FROM memory_graph_vectors_metadatachunks00"),
+    ("memory_graph_vectors_metadatachunks01", "DELETE FROM memory_graph_vectors_metadatachunks01"),
+    ("memory_graph_vectors_metadatachunks02", "DELETE FROM memory_graph_vectors_metadatachunks02"),
+    ("memory_graph_vectors_metadatachunks03", "DELETE FROM memory_graph_vectors_metadatachunks03"),
+    ("memory_graph_vectors_metadatatext00", "DELETE FROM memory_graph_vectors_metadatatext00"),
+    ("memory_graph_vectors_metadatatext01", "DELETE FROM memory_graph_vectors_metadatatext01"),
+    ("memory_graph_vectors_metadatatext02", "DELETE FROM memory_graph_vectors_metadatatext02"),
+    ("memory_graph_vectors_metadatatext03", "DELETE FROM memory_graph_vectors_metadatatext03"),
+    ("memory_graph_vectors_info", "DELETE FROM memory_graph_vectors_info"),
+)
+_LEGACY_VECTOR_VIRTUAL_TABLE = "memory_graph_vectors"
+_KNOWN_LEGACY_VECTOR_TABLES = frozenset(name for name, _sql in _LEGACY_VECTOR_PURGE_SQL) | {
+    _LEGACY_VECTOR_VIRTUAL_TABLE,
+}
 _BATCH = 400
 
 # Said wherever a clean-up is described: memory is not part of it (owner's
@@ -726,7 +750,6 @@ class HistoryCleanupRepository(DualBackendStore):
                 raise PermissionError("The history clean-up has not been approved for deletion.")
             deleted_tasks = sorted(set(task_ids))
             turn_tasks = sorted(set(turn_task_ids))
-            case_ids = self._case_memory_ids(conn, plan, turn_tasks) if plan.deletes_conversations else []
             tables = {
                 table
                 for table in (
@@ -759,6 +782,7 @@ class HistoryCleanupRepository(DualBackendStore):
                 for item in ordered_conversations:
                     self._delete_conversation_turns(conn, item, plan.selected_at, tables, counts)
                 self._delete_memory_graph_rows(conn, plan, turn_tasks, tables, add)
+                self._purge_legacy_vector_tables_in_tx(conn, counts)
             if plan.deletes_tasks and "completed_tasks" in tables:
                 deleted_completed = delete_completed_tasks_for_owner_in_tx(
                     conn,
@@ -806,7 +830,6 @@ class HistoryCleanupRepository(DualBackendStore):
                 (json.dumps({
                     "rows": counts,
                     "finished_task_chars": task_chars,
-                    "case_memory_ids": case_ids,
                     "task_grant_ids": sorted(set(deleted_tasks) | set(turn_tasks)),
                     "purged_artifact_files": [[aid, spath] for aid, spath in sorted(purged_artifacts.items())],
                 }, sort_keys=True), plan.order_id),
@@ -850,7 +873,7 @@ class HistoryCleanupRepository(DualBackendStore):
     def _delete_memory_graph_rows(
         self, conn: Any, plan: HistoryCleanupPlanV1, turn_task_ids: list[str], tables: set[str], add: Any
     ) -> None:
-        """Memory-graph rows made from the deleted turns (vectors: ``MemoryGraphRepository.forget_case_memories``)."""
+        """Delete legacy memory-graph rows made from the deleted turns on upgraded 0.10.x databases."""
 
         p = self.dialect.bind
         whole = [item.conversation_id for item in plan.conversations if item.whole]
@@ -868,30 +891,54 @@ class HistoryCleanupRepository(DualBackendStore):
                     (*batch, plan.selected_at),
                 ))
 
-    def case_memory_ids(self, plan: HistoryCleanupPlanV1, turn_task_ids: Iterable[str]) -> list[str]:
-        """The memory graph's case memories a plan deletes, so their vectors go too."""
+    def _purge_legacy_vector_tables_in_tx(self, conn: Any, counts: dict[str, int]) -> dict[str, int]:
+        """Empty retired SQLite vec0 shadow tables and vector metadata tables without loading sqlite-vec."""
 
-        with self._connect() as conn:
-            return self._case_memory_ids(conn, plan, turn_task_ids)
-
-    def _case_memory_ids(self, conn: Any, plan: HistoryCleanupPlanV1, turn_task_ids: Iterable[str]) -> list[str]:
-        p = self.dialect.bind
-        found: set[str] = set()
-        whole = [item.conversation_id for item in plan.conversations if item.whole]
-        if not self._table_exists(conn, "case_memories"):
-            return []
-        for batch in _batches(sorted(set(turn_task_ids))):
-            marks = ", ".join(p for _ in batch)
-            rows = conn.execute(f"SELECT case_memory_id FROM case_memories WHERE task_id IN ({marks})", tuple(batch))
-            found.update(str(row["case_memory_id"]) for row in rows.fetchall())
-        for batch in _batches(whole):
-            marks = ", ".join(p for _ in batch)
-            rows = conn.execute(
-                f"SELECT case_memory_id FROM case_memories WHERE conversation_id IN ({marks}) AND created_at < {p}",
-                (*batch, plan.selected_at),
+        if self.dialect != SQLITE:
+            return {}
+        existing = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'memory_graph_vector%'"
+            ).fetchall()
+        }
+        if not existing:
+            return {}
+        unexpected = sorted(existing - _KNOWN_LEGACY_VECTOR_TABLES)
+        if unexpected:
+            logger.warning(
+                "Encountered unexpected legacy memory_graph vector table(s) during history clean-up. "
+                "event=history_cleanup_unexpected_legacy_vector_table tables=%s",
+                ",".join(unexpected),
             )
-            found.update(str(row["case_memory_id"]) for row in rows.fetchall())
-        return sorted(found)
+        purged: dict[str, int] = {}
+        for table, sql in _LEGACY_VECTOR_PURGE_SQL:
+            if table not in existing:
+                continue
+            cursor = conn.execute(sql)
+            deleted = max(int(getattr(cursor, "rowcount", 0) or 0), 0)
+            if deleted > 0:
+                purged[table] = deleted
+                counts[table] = counts.get(table, 0) + deleted
+        if purged:
+            logger.info(
+                "Purged retired SQLite memory-graph vector index rows during history clean-up. "
+                "event=history_cleanup_legacy_vectors_purged rows=%s",
+                json.dumps(purged, sort_keys=True),
+            )
+        return purged
+
+    def purge_legacy_memory_graph_vectors(self) -> dict[str, int]:
+        """Idempotently empty retired SQLite vector index tables (used for unfinished pre-upgrade orders)."""
+
+        if self.dialect != SQLITE:
+            return {}
+        counts: dict[str, int] = {}
+        with self._connect() as conn:
+            conn.begin_write()
+            purged = self._purge_legacy_vector_tables_in_tx(conn, counts)
+            conn.commit()
+        return purged
 
 
 def remove_recorded_files(root: Path | None, paths: Iterable[str]) -> tuple[int, int, int]:

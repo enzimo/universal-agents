@@ -38,7 +38,6 @@ class MemoryPluginManager:
         config: Optional[dict[str, Any]] = None,
         logger: Optional[logging.Logger] = None,
         memory_review_store: Any = None,
-        memory_graph_repository: Any = None,
         pinned_memory_repository: Any = None,
         knowledge_repository: Any = None,
         conversation_store: Any = None,
@@ -58,7 +57,6 @@ class MemoryPluginManager:
         self.config = normalize_memory_config(config)
         self.logger = logger or logging.getLogger(__name__)
         self.memory_review_store = memory_review_store
-        self.memory_graph_repository = memory_graph_repository
         self.pinned_memory_repository = pinned_memory_repository
         self.knowledge_repository = knowledge_repository
         self.conversation_store = conversation_store
@@ -118,7 +116,6 @@ class MemoryPluginManager:
             current_utc=current_utc or datetime.now(timezone.utc).isoformat(),
             conversation_id=getattr(meta, "conversation_id", None),
             gateway_context=gateway_context,
-            memory_graph_repository=self.memory_graph_repository,
             pinned_memory_repository=self.pinned_memory_repository,
             knowledge_repository=self.knowledge_repository,
             conversation_store=self.conversation_store,

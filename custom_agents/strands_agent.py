@@ -662,16 +662,6 @@ class UniversalAgent(BaseModel):
         ge=1,
         description="Maximum deduplicated skill descriptions shown in the prompt menu; all skills remain activatable",
     )
-    memory_graph_enabled: bool = Field(
-        default_factory=lambda: (
-            os.getenv(
-                "MEMORY_GRAPH_ENABLED",
-                str(AGENT_DEFAULTS.memory_graph_enabled.value).lower(),
-            ).lower()
-            in ("true", "1", "yes")
-        ),
-        description="Enable graph-backed memory infrastructure where supported.",
-    )
     memory_config: MemoryConfig = Field(
         default_factory=lambda: dict(AGENT_DEFAULTS.memory.value),
         description="Memory plugin manager, pinned memory, and domain memory configuration.",
@@ -1187,7 +1177,6 @@ class UniversalAgent(BaseModel):
     _llm_turn_executor: Optional[llm_turn_runtime.LLMTurnExecutor] = PrivateAttr(
         default=None
     )
-    _memory_graph_available: bool = PrivateAttr(default=False)
     # This agent's last liveness decision per purpose and owner, so each change
     # is logged once, and senders whose clocks run ahead (agent_liveness).
     _liveness_decisions: Dict[Any, Any] = PrivateAttr(default_factory=dict)
@@ -1635,7 +1624,6 @@ class UniversalAgent(BaseModel):
                 config=dict(self.memory_config or {}),
                 logger=self.logger,
                 memory_review_store=self.stores.memory_review_store,
-                memory_graph_repository=None,
                 pinned_memory_repository=self.stores.pinned_memory_repository,
                 knowledge_repository=self.stores.knowledge_repository,
                 conversation_store=self.stores.conversation_store,
@@ -1654,7 +1642,6 @@ class UniversalAgent(BaseModel):
             task_manager=self.task_manager,
             conversation_store=self.stores.conversation_store,
             conversation_compactor=self.stores.conversation_compactor,
-            memory_graph_repository=None,
             system_prompt=self.system_prompt,
             context_window_tokens=self.resolved_context_window_tokens(),
             turn_context_window=lambda: turn_context_window(self),
@@ -4713,8 +4700,6 @@ class UniversalAgent(BaseModel):
         diagnostic_dict: Dict[str, Any] = {
             "user_routing_key": self.user_input_queue_name,
             "self_routing_key": self.id,
-            "memory_graph_enabled": self.memory_graph_enabled,
-            "memory_graph_available": self._memory_graph_available,
             "llm_model": self.model_id,
             "model_provider": self.model_provider,
             "reasoning_effort": self.reasoning_effort,
@@ -4727,10 +4712,6 @@ class UniversalAgent(BaseModel):
             "authorization_enabled": authorization_enabled(self.authorization_config),
             **status_metrics,
         }
-        if self.stores.memory_graph_degraded_reason:
-            diagnostic_dict["memory_graph_degraded_reason"] = (
-                self.stores.memory_graph_degraded_reason
-            )
         if self._runtime_repair_anomaly_counts:
             diagnostic_dict["runtime_repair_anomaly_counts"] = dict(
                 sorted(self._runtime_repair_anomaly_counts.items())

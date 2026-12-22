@@ -387,7 +387,6 @@ def _agent(
         # explicitly so a TEAM_INSTANCE_ROOT left by an earlier test in this
         # process cannot move its runtime records.
         "instance_root": str(workspace_dir),
-        "memory_graph_enabled": False,
         "activity_collector_base_url": None,
         "subtask_watchdog_interval_seconds": 3600,
         "model_provider": "openai",

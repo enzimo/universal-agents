@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Protocol
@@ -61,48 +60,17 @@ from storage.person_storage_usage_repository import (
     AGENTS_WORKSPACE,
     CONVERSATION_FILES,
     FOLDER,
-    MEMORY_GRAPH,
     TASKS,
     TEAM_KNOWLEDGE,
     TEAM_WORKSPACE,
     PersonStorageUsageRepository,
     StorageSide,
 )
-from storage.postgres_connection import connect_postgres
 from storage.read_only import read_only_repositories
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
 
 logger = logging.getLogger(__name__)
 
 USAGE_INTERVAL = timedelta(hours=24)
-# Read-only inspection timeout so daily measurement never stalls writers.
-_READ_ONLY_SQLITE_TIMEOUT_SECONDS = 5.0
-# Text/JSON columns of each memory_* table measured for team-owned memory_graph usage.
-_MEMORY_GRAPH_TEXT_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "memory_episodes",
-        (
-            "request_text",
-            "clarification_summary_text",
-            "turn_summary_text",
-            "final_answer_text",
-            "execution_history_text",
-        ),
-    ),
-    (
-        "memory_entities",
-        ("canonical_name", "aliases_json", "summary_text", "embedding", "metadata_json"),
-    ),
-    (
-        "memory_claims",
-        ("predicate", "object_literal", "fact_text", "embedding", "metadata_json"),
-    ),
-    ("memory_claim_links", ("rationale_json",)),
-    ("memory_claim_evidence", ("evidence_text", "span_json")),
-    ("memory_embedding_profiles", ("model_id", "api_base", "metadata_json")),
-    ("memory_graph_vector_records", ("record_kind", "record_id", "subject_id")),
-)
 # The team lead's measuring task, by agent id (one per process).
 _LOOPS: dict[str, asyncio.Task[None]] = {}
 
@@ -200,12 +168,6 @@ def _workspace_folder_bytes(workspaces_dir: Path, folder_name: str) -> int:
         return 0
 
 
-def _is_missing_table_error(exc: Exception) -> bool:
-    if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
-        return True
-    return getattr(exc, "sqlstate", None) == "42P01"
-
-
 def _team_knowledge_bytes(team_id: str, storage_settings: StorageSettings) -> int:
     """Read team knowledge text bytes without initializing tables (C02)."""
 
@@ -217,51 +179,16 @@ def _team_knowledge_bytes(team_id: str, storage_settings: StorageSettings) -> in
         return repo.team_knowledge_text_bytes(team_id=team_id)
 
 
-def _memory_graph_text_bytes(storage_settings: StorageSettings) -> int:
-    """Sum UTF-8 text bytes across existing memory_* tables using a read-only connection (C02)."""
-
-    dialect = POSTGRES if storage_settings.postgres_dsn else SQLITE
-    if storage_settings.postgres_dsn:
-        with read_only_repositories():
-            conn: Any = connect_postgres(storage_settings.postgres_dsn)
-    else:
-        if not storage_settings.sqlite_path:
-            return 0
-        db_file = Path(storage_settings.sqlite_path).expanduser()
-        if not db_file.is_file():
-            return 0
-        with read_only_repositories():
-            conn = connect_sqlite(str(db_file), busy_timeout_ms=int(_READ_ONLY_SQLITE_TIMEOUT_SECONDS * 1000))
-    total = 0
-    try:
-        for table, columns in _MEMORY_GRAPH_TEXT_COLUMNS:
-            expr = " + ".join(dialect.text_bytes(col) for col in columns)
-            try:
-                row = conn.execute(f"SELECT COALESCE(SUM({expr}), 0) FROM {table}").fetchone()
-            except Exception as exc:  # noqa: BLE001 - skip tables that have not been initialized
-                if _is_missing_table_error(exc):
-                    if storage_settings.postgres_dsn:
-                        conn.rollback()
-                    continue
-                raise
-            if row and row[0]:
-                total += int(row[0])
-    finally:
-        conn.close()
-    return total
-
-
 def measure_team_manager_side(
     *,
     team_id: str,
     storage_settings: StorageSettings,
     layout: InstanceLayout,
 ) -> dict[str, int]:
-    """Measure all four team-owned data categories without following symlinks or creating tables."""
+    """Measure all three team-owned data categories without following symlinks or creating tables."""
 
     return {
         TEAM_KNOWLEDGE: _team_knowledge_bytes(team_id, storage_settings),
-        MEMORY_GRAPH: _memory_graph_text_bytes(storage_settings),
         TEAM_WORKSPACE: _workspace_folder_bytes(layout.workspaces_dir, TEAM_DIRNAME),
         AGENTS_WORKSPACE: _workspace_folder_bytes(layout.workspaces_dir, AGENTS_DIRNAME),
     }

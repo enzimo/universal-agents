@@ -26,20 +26,6 @@ def _normalize_backend(raw_backend: Optional[str]) -> str:
     return backend
 
 
-def _bool_setting(value: Any, *, default: bool) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        normalized = value.strip().lower()
-        if normalized in {"1", "true", "yes", "on"}:
-            return True
-        if normalized in {"0", "false", "no", "off"}:
-            return False
-    return bool(value)
-
-
 def _resolve_sqlite_path(
     configured_path: Optional[str],
     *,

@@ -152,7 +152,6 @@ class DefaultContextEngine:
         task_manager: Any,
         conversation_store: Any,
         conversation_compactor: Any,
-        memory_graph_repository: Any = None,
         system_prompt: str = "",
         context_window_tokens: Optional[int] = None,
         turn_context_window: Optional[Callable[[], Optional[int]]] = None,
@@ -182,7 +181,6 @@ class DefaultContextEngine:
         self.task_manager = task_manager
         self.conversation_store = conversation_store
         self.conversation_compactor = conversation_compactor
-        self.memory_graph_repository = memory_graph_repository
         self.system_prompt = system_prompt or ""
         self.context_window_tokens = context_window_tokens
         # The window of the model the turn being assembled uses, when it is not

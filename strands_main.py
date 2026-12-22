@@ -302,20 +302,6 @@ def _resolve_operator_storage_context(args: argparse.Namespace) -> OperatorConte
     storage_backend = agent_runtime_settings.get('storage_backend', STORAGE_DEFAULTS.backend.value)
     storage_sqlite_path = agent_runtime_settings.get('storage_sqlite_path')
     storage_postgres_dsn = agent_runtime_settings.get('storage_postgres_dsn')
-    storage_sqlite_vector = {
-        "enabled": agent_runtime_settings.get(
-            "storage_sqlite_vector_enabled",
-            STORAGE_DEFAULTS.sqlite_vector_enabled.value,
-        ),
-        "provider": agent_runtime_settings.get(
-            "storage_sqlite_vector_provider",
-            STORAGE_DEFAULTS.sqlite_vector_provider.value,
-        ),
-        "require_extension": agent_runtime_settings.get(
-            "storage_sqlite_vector_require_extension",
-            STORAGE_DEFAULTS.sqlite_vector_require_extension.value,
-        ),
-    }
     instance_root = getattr(args, 'instance_root', None) or agent_runtime_settings.get('instance_root')
     task_history_db_path = resolve_task_history_db_path(
         args.task_history_db_path or storage_sqlite_path or agent_runtime_settings['task_history_db_path'],
@@ -324,7 +310,7 @@ def _resolve_operator_storage_context(args: argparse.Namespace) -> OperatorConte
     storage_settings = resolve_storage_settings(
         {
             "backend": storage_backend,
-            STORAGE_BACKEND_SQLITE: {"path": task_history_db_path, "vector": storage_sqlite_vector},
+            STORAGE_BACKEND_SQLITE: {"path": task_history_db_path},
             STORAGE_BACKEND_POSTGRES: {"dsn": storage_postgres_dsn},
         },
         base_dir=instance_root,
@@ -1090,20 +1076,6 @@ def run_with_args(args: argparse.Namespace) -> None:
     storage_backend = agent_runtime_settings.get('storage_backend', STORAGE_DEFAULTS.backend.value)
     storage_sqlite_path = agent_runtime_settings.get('storage_sqlite_path')
     storage_postgres_dsn = agent_runtime_settings.get('storage_postgres_dsn')
-    storage_sqlite_vector = {
-        "enabled": agent_runtime_settings.get(
-            "storage_sqlite_vector_enabled",
-            STORAGE_DEFAULTS.sqlite_vector_enabled.value,
-        ),
-        "provider": agent_runtime_settings.get(
-            "storage_sqlite_vector_provider",
-            STORAGE_DEFAULTS.sqlite_vector_provider.value,
-        ),
-        "require_extension": agent_runtime_settings.get(
-            "storage_sqlite_vector_require_extension",
-            STORAGE_DEFAULTS.sqlite_vector_require_extension.value,
-        ),
-    }
 
     # Get LLM settings from config/env (can be overridden by CLI for the explicitly started agent)
     from ua_kernel.model_request_options import normalize_model_provider
@@ -1153,7 +1125,7 @@ def run_with_args(args: argparse.Namespace) -> None:
     _ = resolve_storage_settings(
         {
             "backend": storage_backend,
-            STORAGE_BACKEND_SQLITE: {"path": task_history_db_path, "vector": storage_sqlite_vector},
+            STORAGE_BACKEND_SQLITE: {"path": task_history_db_path},
             STORAGE_BACKEND_POSTGRES: {"dsn": storage_postgres_dsn},
         },
         base_dir=instance_root,
@@ -1225,7 +1197,6 @@ def run_with_args(args: argparse.Namespace) -> None:
                 'instance_config_path': agent_runtime_settings.get('instance_config_path'),
                 'bootstrap': agent_runtime_settings.get('bootstrap_config'),
                 'result_transformer': agent_result_transformer,
-                'memory_graph_enabled': agent_runtime_settings.get('memory_graph_enabled', False),
                 'max_queued_top_level_tasks': agent_runtime_settings['max_queued_top_level_tasks'],
                 'task_queue_warning_threshold': agent_runtime_settings.get('task_queue_warning_threshold'),
                 'subtask_timeout_seconds': agent_runtime_settings.get('subtask_timeout_seconds'),
@@ -1259,7 +1230,6 @@ def run_with_args(args: argparse.Namespace) -> None:
                 'backend': storage_backend,
                 'sqlite': {
                     'path': task_history_db_path,
-                    'vector': storage_sqlite_vector,
                 },
                 'postgres': {
                     'dsn': storage_postgres_dsn,
@@ -1378,9 +1348,6 @@ def run_with_args(args: argparse.Namespace) -> None:
     agent_config['task_history_db_path'] = task_history_db_path
     agent_config['storage_backend'] = storage_backend
     agent_config['storage_sqlite_path'] = task_history_db_path
-    agent_config['storage_sqlite_vector_enabled'] = storage_sqlite_vector["enabled"]
-    agent_config['storage_sqlite_vector_provider'] = storage_sqlite_vector["provider"]
-    agent_config['storage_sqlite_vector_require_extension'] = storage_sqlite_vector["require_extension"]
     agent_config['storage_postgres_dsn'] = storage_postgres_dsn
     agent_config['instance_config_path'] = agent_runtime_settings.get('instance_config_path')
     agent_config['skills_dir'] = skills_dir
