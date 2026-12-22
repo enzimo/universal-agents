@@ -258,12 +258,16 @@ def hidden_tool_ids(
     """On-request groups not shown to this agent right now, or before anything is loaded (``at_start``).
 
     ``loaded`` is the Strands agent's record (default: the current turn's, ``loaded_tools``).
+    In ``full_definitions`` mode the agent's ``default_tools`` stay shown; in
+    ``index`` / ``index_and_scripts`` mode every held group outside the catalog's
+    ``always_shown`` core stays in the one-line tool index so definitions with
+    broad ``default_tools`` (such as ``TeamArchitect``) do not bloat Call #1.
     """
 
     on_request = set(on_request_groups(agent, catalog))
     if not on_request:
         return set()
-    hidden = on_request - definition_tool_ids(agent, catalog)
+    hidden = on_request if index_enabled(agent) else (on_request - definition_tool_ids(agent, catalog))
     if at_start:
         return hidden
     return hidden - (loaded or loaded_tools(agent)).loaded() - work_preloaded(agent)
@@ -601,6 +605,8 @@ class OnRequestToolHook(HookProvider):
         tool_id = group_of(self.agent, name, catalog)
         if tool_id is None:
             if event.selected_tool is None:
+                if index_enabled(self.agent) and self._select_indexed_mcp_tool(event, name):
+                    return
                 self._no_such_tool(event, name)
             return
         state = self.parts.loaded
@@ -611,6 +617,31 @@ class OnRequestToolHook(HookProvider):
             self._select_index_direct_call(event, tool_id, name)
             return
         self._select_and_load_group(event, catalog, state, tool_id, name)
+
+    def _select_indexed_mcp_tool(self, event: BeforeToolCallEvent, name: str) -> bool:
+        """Select a direct call to an indexed MCP tool without registering the server's schemas."""
+
+        from custom_agents.mcp_server_tools import server_loader
+
+        servers = server_loader(self.agent)
+        found = servers.lookup_tool(name) if servers is not None else None
+        if found is None:
+            return False
+        server_tool_id, tool = found
+        if not offered(self.agent, [tool]):
+            return False
+        event.selected_tool = tool
+        tool_use_id = str(event.tool_use.get("toolUseId") or "") if isinstance(event.tool_use, Mapping) else ""
+        if tool_use_id:
+            self._unshown_calls[tool_use_id] = (name, tool)
+        logger.info(
+            "A direct call to an indexed MCP tool selected it without loading its server schemas. "
+            "event=index_mcp_tool_direct_call agent_id=%s tool_id=%s function=%s",
+            getattr(self.agent, "id", None),
+            server_tool_id,
+            name,
+        )
+        return True
 
     def _select_index_direct_call(self, event: BeforeToolCallEvent, tool_id: str, name: str) -> None:
         """In index setups a direct call by name runs like call_tool: no group load and no cap slot."""
@@ -726,9 +757,12 @@ def unknown_tool_refusal(agent: Any, registry: Any, name: str) -> str | None:
     import difflib
 
     from custom_agents._ports import TOOL_CATALOG_PORT
+    from custom_agents.mcp_server_tools import server_loader
     from custom_agents.runtime_guardrails import TURN_ACTION_TYPES
 
-    known = set(TOOL_CATALOG_PORT.require().trusted_tools()) | (
+    servers = server_loader(agent)
+    mcp_known = set(servers.loaded_tool_map()) if servers is not None else set()
+    known = set(TOOL_CATALOG_PORT.require().trusted_tools()) | mcp_known | (
         registry_names(registry) if registry is not None else set()
     )
     if not name or name in known or name in TURN_ACTION_TYPES:

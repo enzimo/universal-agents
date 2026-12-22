@@ -896,7 +896,7 @@ class AgentDefaultValues:
         onboarding_overridable=False,
     )
     max_tool_result_tokens_per_call: DefaultValue[Optional[int]] = default_value(
-        20000,
+        9000,
         "Maximum estimated tokens allowed in one tool result before offloading it to task-aware artifacts.",
         onboarding_overridable=False,
     )

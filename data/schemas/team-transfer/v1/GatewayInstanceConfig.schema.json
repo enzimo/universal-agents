@@ -451,7 +451,7 @@
               "type": "null"
             }
           ],
-          "default": 20000,
+          "default": 9000,
           "title": "Max Tool Result Tokens Per Call"
         },
         "max_wait_minutes_with_approval": {

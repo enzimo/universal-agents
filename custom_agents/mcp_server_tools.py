@@ -49,7 +49,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -209,13 +209,22 @@ async def load_server_tools(agent: Any, record: Any) -> list[Any]:
 class _LoadedServer:
     connection_id: str
     names: tuple[str, ...]
+    tools: Mapping[str, Any] = field(default_factory=dict)
+    registered: bool = True
 
 
 class MCPServerTools:
-    """The installed MCP servers whose tools one running agent shows (module docstring).
+    """The installed MCP servers whose tools one running agent holds (module docstring).
 
     ``shows`` picks the active records to show; by default the servers set
     with ``want`` (the servers held with authorization on).
+
+    With ``agent.tool_presentation`` set to ``index`` or ``index_and_scripts``,
+    discovered MCP tools are held in memory and listed in the compact one-line
+    tool index (``custom_agents.tool_index``) rather than registered directly
+    into the model's active tool list — keeping Call #1 prompt tokens flat even
+    with many MCP servers connected. Explicit ``use_tools(tool_ids=['mcp:...'])``
+    or ``full_definitions`` mode registers their full schemas into the registry.
     """
 
     def __init__(
@@ -224,6 +233,7 @@ class MCPServerTools:
         *,
         shows: Callable[[Any], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        loaded: Any | None = None,
     ) -> None:
         self.agent = agent
         self.wanted: frozenset[str] = frozenset()
@@ -235,6 +245,8 @@ class MCPServerTools:
         self._failures: dict[str, ServerFailure] = self._shared.by_tool
         self._shown: frozenset[str] = frozenset()  # the servers shown at the last registry read
         self._access_version: int | None = None
+        self._loaded_groups = loaded
+        self._loaded_groups_version: int | None = None
 
     def want(self, tool_ids: Iterable[str]) -> None:
         """The servers the agent holds now (authorization on)."""
@@ -257,6 +269,95 @@ class MCPServerTools:
         failure = self._failures.get(tool_id)
         return failure.describe() if failure is not None else None
 
+    def is_loaded(self, tool_id: str) -> bool:
+        """Whether this server's tools have been discovered and are currently held."""
+
+        return tool_id in self._loaded
+
+    def server_tools(self, tool_id: str) -> dict[str, Any]:
+        """Tool name -> MCP tool object for one loaded server, or empty when not loaded."""
+
+        loaded = self._loaded.get(tool_id)
+        return dict(loaded.tools) if loaded is not None else {}
+
+    def loaded_tool_map(self) -> dict[str, tuple[str, Any]]:
+        """Every discovered MCP tool across loaded servers: ``tool_name -> (server_tool_id, tool)``."""
+
+        out: dict[str, tuple[str, Any]] = {}
+        for tool_id, loaded in sorted(self._loaded.items()):
+            for name, tool in loaded.tools.items():
+                out.setdefault(name, (tool_id, tool))
+        return out
+
+    def indexed_tool_map(self) -> dict[str, tuple[str, Any]]:
+        """Discovered MCP tools held in the index (not currently registered in the tool registry)."""
+
+        out: dict[str, tuple[str, Any]] = {}
+        for tool_id, loaded in sorted(self._loaded.items()):
+            if loaded.registered:
+                continue
+            for name, tool in loaded.tools.items():
+                out.setdefault(name, (tool_id, tool))
+        return out
+
+    def lookup_tool(self, name: str) -> tuple[str, Any] | None:
+        """Find ``(server_tool_id, tool)`` for a discovered MCP tool name, or None."""
+
+        for tool_id, loaded in sorted(self._loaded.items()):
+            tool = loaded.tools.get(name)
+            if tool is not None:
+                return tool_id, tool
+        return None
+
+    def _loaded_groups_state(self) -> Any | None:
+        if self._loaded_groups is not None:
+            return self._loaded_groups
+        from custom_agents.strands_parts import current_parts
+
+        try:
+            parts = current_parts(self.agent)
+        except AttributeError:
+            return None
+        return getattr(parts, "loaded", None)
+
+    def _should_register_in_registry(self, tool_id: str) -> bool:
+        """Whether ``tool_id``'s full MCP schemas should be registered into the active Strands tool registry."""
+
+        from custom_agents.tool_presentation import index_enabled
+
+        if not index_enabled(self.agent):
+            return True
+        state = self._loaded_groups_state()
+        return state is not None and tool_id in state.loaded()
+
+    def _sync_registry_visibility(self, registry: Any) -> None:
+        """Keep each loaded server's registry presence aligned with tool presentation and ``use_tools`` loads."""
+
+        for tool_id, loaded in list(self._loaded.items()):
+            want_registered = self._should_register_in_registry(tool_id)
+            if want_registered and not loaded.registered:
+                names = register_dynamic(self.agent, registry, loaded.tools.values(), tool_id=tool_id)
+                self._loaded[tool_id] = replace(loaded, names=tuple(names), registered=True)
+                logger.info(
+                    "An indexed MCP server's tools were registered into the active tool list. "
+                    "event=mcp_server_tools_added agent_id=%s tool_id=%s connection_id=%s tools=%s",
+                    getattr(self.agent, "id", None),
+                    tool_id,
+                    loaded.connection_id,
+                    ",".join(names),
+                )
+            elif not want_registered and loaded.registered:
+                for name in loaded.names:
+                    registry.dynamic_tools.pop(name, None)
+                self._loaded[tool_id] = replace(loaded, names=tuple(loaded.tools.keys()), registered=False)
+                logger.info(
+                    "An MCP server's full schemas left the active tool list and remain in the tool index. "
+                    "event=mcp_server_tools_unregistered_to_index agent_id=%s tool_id=%s tools=%s",
+                    getattr(self.agent, "id", None),
+                    tool_id,
+                    ",".join(loaded.names),
+                )
+
     async def sync(self, registry: Any, *, changed: bool, access_version: int) -> None:
         """Load the servers to show and unload the rest.
 
@@ -265,10 +366,16 @@ class MCPServerTools:
         is read only then, when access changed, or when a retry is due.
         """
 
+        state = self._loaded_groups_state()
+        loaded_version = getattr(state, "version", 0) if state is not None else 0
         access_changed = access_version != self._access_version
         self._access_version = access_version
+        loaded_groups_changed = loaded_version != self._loaded_groups_version
+        self._loaded_groups_version = loaded_version
         now = self.clock()
         if not (changed or access_changed or self._retry_due(now)):
+            if loaded_groups_changed:
+                self._sync_registry_visibility(registry)
             return
         records = await asyncio.to_thread(self._active_records)
         shown = {tool_id: record for tool_id, record in records.items() if self._shows(record)}
@@ -277,6 +384,7 @@ class MCPServerTools:
         self._shared.access_version = access_version
         self._forget_failures(records, access_changed=failures_access_changed, now=now)
         self._unload_hidden(registry, shown)
+        self._sync_registry_visibility(registry)
         for tool_id, record in sorted(shown.items()):
             failure = self._failures.get(tool_id)
             if tool_id not in self._loaded and (failure is None or failure.due(now)):
@@ -327,16 +435,38 @@ class MCPServerTools:
             await self._failed(tool_id, record, exc)
             return
         self._failures.pop(tool_id, None)
-        names = register_dynamic(self.agent, registry, tools, tool_id=tool_id)
-        self._loaded[tool_id] = _LoadedServer(record.connection_id, tuple(names))
-        logger.info(
-            "An MCP server's tools were added to the agent. event=mcp_server_tools_added "
-            "agent_id=%s tool_id=%s connection_id=%s tools=%s",
-            getattr(self.agent, "id", None),
-            tool_id,
-            record.connection_id,
-            ",".join(names),
-        )
+        tools_by_name: dict[str, Any] = {}
+        for tool in tools:
+            name = getattr(tool, "tool_name", None)
+            if isinstance(name, str) and name and name not in tools_by_name:
+                tools_by_name[name] = tool
+        if self._should_register_in_registry(tool_id):
+            names = register_dynamic(self.agent, registry, tools_by_name.values(), tool_id=tool_id)
+            registered_tools = {name: tools_by_name[name] for name in names if name in tools_by_name}
+            self._loaded[tool_id] = _LoadedServer(
+                record.connection_id, tuple(names), tools=registered_tools, registered=True
+            )
+            logger.info(
+                "An MCP server's tools were added to the agent. event=mcp_server_tools_added "
+                "agent_id=%s tool_id=%s connection_id=%s tools=%s",
+                getattr(self.agent, "id", None),
+                tool_id,
+                record.connection_id,
+                ",".join(names),
+            )
+        else:
+            names = list(tools_by_name.keys())
+            self._loaded[tool_id] = _LoadedServer(
+                record.connection_id, tuple(names), tools=tools_by_name, registered=False
+            )
+            logger.info(
+                "An MCP server's tools were indexed for the agent without registering full schemas. "
+                "event=mcp_server_tools_indexed agent_id=%s tool_id=%s connection_id=%s tools=%s",
+                getattr(self.agent, "id", None),
+                tool_id,
+                record.connection_id,
+                ",".join(names),
+            )
 
     async def _failed(self, tool_id: str, record: Any, exc: Exception) -> None:
         from custom_agents.sdk.strands.mcp import BrokerRefusal
@@ -396,8 +526,9 @@ class MCPServerTools:
 
     def _unload(self, registry: Any, tool_id: str) -> None:
         loaded = self._loaded.pop(tool_id)
-        for name in loaded.names:
-            registry.dynamic_tools.pop(name, None)
+        if loaded.registered:
+            for name in loaded.names:
+                registry.dynamic_tools.pop(name, None)
         logger.info(
             "An MCP server's tools were removed from the agent. event=mcp_server_tools_removed "
             "agent_id=%s tool_id=%s tools=%s",

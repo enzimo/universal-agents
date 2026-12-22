@@ -183,15 +183,57 @@ def group_index_text(
     return "\n".join(_group_lines(catalog, tool_id, available, tools, scripts=scripts))
 
 
-def index_text(catalog: Any, names: Iterable[str], tools: Mapping[str, Any], *, scripts: bool) -> str:
-    """The prompt's index of the functions in ``names`` (tool name -> Strands tool in ``tools``), or empty."""
+def _mcp_index_summary(description: str) -> str:
+    """First sentence of an external MCP tool's description, capped to keep the index compact."""
+
+    sentence = first_sentence(description)
+    if len(sentence) <= MAX_INDEX_SENTENCE_CHARS:
+        return sentence
+    return sentence[: MAX_INDEX_SENTENCE_CHARS - 3].rstrip() + "..."
+
+
+def _mcp_group_lines(catalog: Any, tool_id: str, tools_by_name: Mapping[str, Any]) -> list[str]:
+    tool = catalog.tools.get(tool_id)
+    lines = [f"{tool_id} ({getattr(tool, 'display_name', '') or tool_id})"]
+    for name in sorted(tools_by_name):
+        mcp_tool = tools_by_name[name]
+        label = signature(name, mcp_tool, compact=True)
+        summary = _mcp_index_summary(_description(mcp_tool))
+        lines.append(f"- {label}: {summary}" if summary else f"- {label}")
+    return lines
+
+
+def mcp_group_index_text(catalog: Any, tool_id: str, tools_by_name: Mapping[str, Any]) -> str:
+    """One MCP server's index heading and compact tool lines, or empty when no tool exists."""
+
+    if not tools_by_name:
+        return ""
+    return "\n".join(_mcp_group_lines(catalog, tool_id, tools_by_name))
+
+
+def index_text(
+    catalog: Any,
+    names: Iterable[str],
+    tools: Mapping[str, Any],
+    *,
+    scripts: bool,
+    mcp_tools_by_server: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
+    """The prompt's index of the functions in ``names`` plus indexed MCP server tools, or empty."""
 
     by_group = _by_group(catalog, names, tools)
-    if not by_group:
+    mcp_groups = {
+        tid: dict(server_tools)
+        for tid, server_tools in sorted((mcp_tools_by_server or {}).items())
+        if server_tools
+    }
+    if not by_group and not mcp_groups:
         return ""
     lines = [*INDEX_HEADER, *((INDEX_SCRIPT_NOTE,) if scripts else ())]
     for tool_id in sorted(by_group):
         lines.extend(_group_lines(catalog, tool_id, by_group[tool_id], tools, scripts=scripts))
+    for tool_id, server_tools in mcp_groups.items():
+        lines.extend(_mcp_group_lines(catalog, tool_id, server_tools))
     return "\n".join(lines)
 
 
@@ -329,18 +371,25 @@ class ToolIndexHook(HookProvider):
     def current_text(self) -> str:
         from custom_agents._ports import TOOL_CATALOG_PORT
         from custom_agents.access_runtime import runtime_access
-        from custom_agents.tool_loading import shown_names
+        from custom_agents.tool_loading import offered, shown_names
         from custom_agents.tool_presentation import scripts_enabled
 
         catalog = runtime_access(self.agent).catalog
         callable_now = callable_functions(self.agent, catalog, self.parts)
-        # Shown in full before anything loads: the core, the definition's groups, kept-shown functions.
+        # Shown in full before anything loads: the core, kept-shown functions.
         indexed = callable_now - shown_names(self.agent, catalog, callable_now, at_start=True)
+        mcp_tools_by_server: dict[str, dict[str, Any]] = {}
+        servers = getattr(getattr(self.parts, "sync", None), "servers", None)
+        if servers is not None and callable(getattr(servers, "loaded_tool_map", None)):
+            for mcp_name, (server_tool_id, mcp_tool) in servers.loaded_tool_map().items():
+                if offered(self.agent, [mcp_tool]):
+                    mcp_tools_by_server.setdefault(server_tool_id, {})[mcp_name] = mcp_tool
         return index_text(
             catalog,
             indexed,
             TOOL_CATALOG_PORT.require().trusted_tools(),
             scripts=scripts_enabled(self.agent),
+            mcp_tools_by_server=mcp_tools_by_server,
         )
 
 
@@ -379,6 +428,7 @@ __all__ = [
     "group_index_text",
     "held_functions",
     "index_text",
+    "mcp_group_index_text",
     "script_inputs",
     "script_note",
     "signature",
