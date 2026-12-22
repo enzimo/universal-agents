@@ -94,6 +94,8 @@ from runtime_settings.storage import (
 )
 from runtime_settings.telemetry import ActivityCollectorSettings, OTelSettings
 from runtime_settings.common import (
+    drop_retired_memory_graph_and_sqlite_vector_settings,
+    refuse_retired_memory_graph_and_sqlite_vector_settings,
     refuse_retired_thread_window_settings,
     upgrade_retired_thread_window_and_compaction_settings,
 )
@@ -125,7 +127,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 20
+INSTANCE_CONFIG_SCHEMA_VERSION = 21
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -456,13 +458,6 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "state.storage.backend": "Manager store backend: sqlite or postgres.",
     "state.storage.sqlite": "SQLite settings for manager/task-history/schedule data.",
     "state.storage.sqlite.path": "Manager/task-history/schedule SQLite DB. Relative paths resolve under instance_root; keep it outside workspaces/.",
-    "state.storage.sqlite.vector": "SQLite vector-search settings for memory graph and related retrieval tables.",
-    "state.storage.sqlite.vector.enabled": "Whether SQLite vector indexing is enabled.",
-    "state.storage.sqlite.vector.provider": "SQLite vector provider used by fresh vector-enabled stores.",
-    "state.storage.sqlite.vector.require_extension": "Fail memory graph startup if sqlite-vec cannot load.",
-    "state.storage.sqlite.vector.embedding_dimensions": "Embedding dimension count for vector tables.",
-    "state.storage.sqlite.vector.distance_metric": "Distance metric used for vector search.",
-    "state.storage.sqlite.vector.migration_mode": "How vector schema migrations are applied.",
     "state.storage.postgres": "Postgres settings for manager data; connection strings stay in the environment.",
     "state.storage.postgres.schema_name": "Postgres schema for manager/task-history/schedule tables.",
     "execution_control": "Immutable code, schedule, service, Kubernetes, and SSH execution settings.",
@@ -500,7 +495,6 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "web_services.searxng.timeout_seconds": "Per-request SearXNG HTTP timeout.",
     "web_services.searxng.default_num_results": "Default bounded result count returned inline to an agent.",
     "agent": "Agent runtime defaults and workspace location.",
-    "agent.memory_graph_enabled": "Enable graph-backed memory infrastructure.",
     "agent.memory": "Pinned-memory hydration, review, and notification settings.",
     "agent.memory.plugin_manager": "Memory plugin coordination before conversation-thread budgeting.",
     "agent.memory.plugin_manager.enabled": "Coordinate memory hydration before conversation-thread budgeting.",
@@ -1529,6 +1523,15 @@ def _migrate_instance_config_dict(
         )
         version = 20
 
+    if version == 20:
+        removed_mg_keys = drop_retired_memory_graph_and_sqlite_vector_settings(migrated)
+        migrated["schema_version"] = 21
+        applied_steps.append(
+            "20 -> 21: remove retired legacy memory_graph_enabled and state.storage.sqlite.vector settings"
+            + (f"; removed {', '.join(removed_mg_keys)}" if removed_mg_keys else "")
+        )
+        version = 21
+
     return migrated, tuple(applied_steps)
 
 
@@ -2128,6 +2131,7 @@ class GatewayInstanceConfig(BaseModel):
         refuse_retired_nats_auth_settings(value)
         refuse_retired_legacy_sse_setting(value)
         refuse_retired_thread_window_settings(value)
+        refuse_retired_memory_graph_and_sqlite_vector_settings(value)
         return value
 
     @model_validator(mode="before")

@@ -29,6 +29,7 @@ from typing import Any, Mapping
 import yaml
 from pydantic import ValidationError
 
+from assistant_gateway.onboarding_engine import embedding_is_configured
 from runtime_settings.instance_config import REMOVED_TEAM_MODEL_KEYS_SETTING, GatewayInstanceConfig
 from runtime_settings.appearance import OnboardingAppearanceSettings
 from runtime_settings.common import removed_mcp_server_keys
@@ -88,6 +89,9 @@ _REMOVED_PATHS: tuple[tuple[str, ...], ...] = (
     *(("security_layer", "sealbox", key) for key in REMOVED_SEALBOX_KEYS),
     *(("security_layer", "credential_catalog", key) for key in REMOVED_CREDENTIAL_CATALOG_KEYS),
     ("interactive_apps", "website"),
+    ("agent", "memory_graph_enabled"),
+    ("storage", "sqlite", "vector"),
+    ("state", "storage", "sqlite", "vector"),
     REMOVED_TEAM_MODEL_KEYS_SETTING,
     RETIRED_CONCURRENCY_SETTING,
 )
@@ -204,7 +208,6 @@ FIELDS: tuple[_Field, ...] = (
     _Field("supports_file_input", (("llm", "supports_file_input"),)),
     _Field("model_capabilities", (("llm", "model_capabilities"),), "mapping"),
     _Field("llm_failover", (("llm", "failover"),), "mapping", _FAILOVER_KEEP),
-    _Field("embedding_enabled", (("agent", "memory_graph_enabled"),)),
     _Field("embedding", (("embedding",),), "mapping", _EMBEDDING_KEEP),
     _Field("quiet_enabled", (("delivery", "quiet_hours", "enabled"),)),
     _Field("quiet_start", (("delivery", "quiet_hours", "start_hour_local"),)),
@@ -279,6 +282,8 @@ def read_onboarding_import(filename: str, content: str) -> ImportedSettings:
     consumed: set[SettingPath] = set()
     for field in FIELDS:
         _import_field(raw, field, values=values, skipped=skipped, consumed=consumed)
+    if isinstance(values.get("embedding"), Mapping):
+        values["embedding_enabled"] = embedding_is_configured(values["embedding"].get("api_base"))
     removed = _removed_paths(raw)
     skipped = [
         *(SkippedSetting(path, REASON_REMOVED) for path in removed),

@@ -1235,3 +1235,218 @@ def test_coding_clarity_clearing_and_per_agent_workload_profile_opt_out_roundtri
     }
     assert resolved_coder["context_compaction_workload_profile"] == "chat"
     assert resolved_coder["context_compaction_workload_profile_explicit"] is True
+
+
+def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_and_sqlite_vector(
+    tmp_path: Path,
+) -> None:
+    """Forward-only config v18->v19 and instance_config v20->v21 strip retired keys and refuse them at current versions."""
+    from config_loader import CONFIG_SCHEMA_VERSION, _migrate_config_dict
+    from runtime_settings.instance_config import (
+        INSTANCE_CONFIG_SCHEMA_VERSION,
+        GatewayInstanceConfig,
+        _migrate_instance_config_dict,
+    )
+    from storage.config import resolve_storage_settings
+
+    # 1. config.yaml v18 -> v19 strips top-level, per-agent-type (nested + flat), and storage.sqlite.vector.
+    raw_v18 = {
+        "schema_version": 18,
+        "agent": {"memory_graph_enabled": True, "default_team_id": "team_upg"},
+        "agent_types": {
+            "Researcher": {
+                "memory_graph_enabled": True,
+                "agent": {"memory_graph_enabled": False, "max_tool_calls_per_task": 25},
+            },
+            "Writer": {"memory_graph_enabled": False},
+        },
+        "storage": {
+            "backend": "sqlite",
+            "sqlite": {
+                "path": "dbs/custom.db",
+                "vector": {
+                    "enabled": False,
+                    "provider": "sqlite_vec",
+                    "require_extension": False,
+                },
+            },
+        },
+    }
+    upgraded_cfg, cfg_steps = _migrate_config_dict(raw_v18, source_path=tmp_path / "config.yaml")
+    assert upgraded_cfg["schema_version"] == CONFIG_SCHEMA_VERSION
+    assert any("18 -> 19" in step for step in cfg_steps)
+    assert "memory_graph_enabled" not in upgraded_cfg["agent"]
+    assert upgraded_cfg["agent"]["default_team_id"] == "team_upg"
+    assert "memory_graph_enabled" not in upgraded_cfg["agent_types"]["Researcher"]
+    assert "memory_graph_enabled" not in upgraded_cfg["agent_types"]["Researcher"]["agent"]
+    assert upgraded_cfg["agent_types"]["Researcher"]["agent"]["max_tool_calls_per_task"] == 25
+    assert "memory_graph_enabled" not in upgraded_cfg["agent_types"]["Writer"]
+    assert "vector" not in upgraded_cfg["storage"]["sqlite"]
+    assert upgraded_cfg["storage"]["sqlite"]["path"] == "dbs/custom.db"
+
+    # 2. Current-version config.yaml fails closed on retired keys.
+    for bad_cfg, match in [
+        ({"schema_version": CONFIG_SCHEMA_VERSION, "agent": {"memory_graph_enabled": False}}, "memory_graph_enabled"),
+        (
+            {"schema_version": CONFIG_SCHEMA_VERSION, "agent_types": {"Researcher": {"memory_graph_enabled": True}}},
+            "agent_types.Researcher.memory_graph_enabled",
+        ),
+        (
+            {
+                "schema_version": CONFIG_SCHEMA_VERSION,
+                "agent_types": {"Researcher": {"agent": {"memory_graph_enabled": False}}},
+            },
+            "agent_types.Researcher.agent.memory_graph_enabled",
+        ),
+        (
+            {
+                "schema_version": CONFIG_SCHEMA_VERSION,
+                "storage": {"backend": "sqlite", "sqlite": {"vector": {"enabled": True}}},
+            },
+            "storage.sqlite.vector",
+        ),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            _migrate_config_dict(bad_cfg, source_path=tmp_path / "config.yaml")
+
+    # 3. storage.config.resolve_storage_settings refuses storage.sqlite.vector directly.
+    with pytest.raises(ValueError, match="storage.sqlite.vector"):
+        resolve_storage_settings(
+            {"backend": "sqlite", "sqlite": {"path": "dbs/task_history.db", "vector": {"enabled": False}}}
+        )
+
+    # 4. instance_config.yaml v20 -> v21 strips retired keys and validates cleanly.
+    base_inst = GatewayInstanceConfig.create(
+        instance_name="upg_mg",
+        instance_root=str(tmp_path / "upg_mg"),
+        team_id="team_upg",
+        timezone="UTC",
+    ).model_dump(mode="json")
+    base_inst["schema_version"] = 20
+    base_inst["agent"]["memory_graph_enabled"] = True
+    base_inst["agent_types"] = {
+        "Researcher": {
+            "memory_graph_enabled": True,
+            "agent": {"memory_graph_enabled": False, "max_tool_calls_per_task": 30},
+        },
+    }
+    base_inst["state"]["storage"]["sqlite"]["vector"] = {
+        "enabled": False,
+        "provider": "sqlite_vec",
+        "require_extension": False,
+    }
+    upgraded_inst, inst_steps = _migrate_instance_config_dict(
+        base_inst, source_path=tmp_path / "instance_config.yaml"
+    )
+    assert upgraded_inst["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
+    assert any("20 -> 21" in step for step in inst_steps)
+    assert "memory_graph_enabled" not in upgraded_inst["agent"]
+    assert "vector" not in upgraded_inst["state"]["storage"]["sqlite"]
+    validated = GatewayInstanceConfig.model_validate(upgraded_inst)
+    assert validated.agent_types["Researcher"].agent.max_tool_calls_per_task == 30
+
+    # 5. Current-version GatewayInstanceConfig fails closed on retired keys.
+    for mutator, match in [
+        (lambda d: d["agent"].__setitem__("memory_graph_enabled", False), "memory_graph_enabled"),
+        (
+            lambda d: d["agent_types"].__setitem__("Researcher", {"memory_graph_enabled": True}),
+            "agent_types.Researcher.memory_graph_enabled",
+        ),
+        (
+            lambda d: d["agent_types"].__setitem__("Researcher", {"agent": {"memory_graph_enabled": False}}),
+            "agent_types.Researcher.agent.memory_graph_enabled",
+        ),
+        (
+            lambda d: d["state"]["storage"]["sqlite"].__setitem__("vector", {"enabled": True}),
+            "state.storage.sqlite.vector",
+        ),
+    ]:
+        bad = GatewayInstanceConfig.create(
+            instance_name="bad_mg",
+            instance_root=str(tmp_path / "bad_mg"),
+            team_id="team_bad",
+            timezone="UTC",
+        ).model_dump(mode="json")
+        mutator(bad)
+        with pytest.raises(ValueError, match=match):
+            GatewayInstanceConfig.model_validate(bad)
+
+
+def test_team_transfer_settings_v39_to_v40_strips_direct_and_nested_retired_keys(
+    tmp_path: Path,
+) -> None:
+    """v39 settings export carrying direct and nested ('agent_types',) retired keys imports cleanly into v40."""
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    class ExportedAsV39(SettingsSection):
+        schema_version = 39
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            return SectionExport(
+                records=[
+                    SettingV1(path=("agent", "memory_graph_enabled"), value=True).model_dump(mode="json"),
+                    SettingV1(
+                        path=("state", "storage", "sqlite", "vector", "enabled"), value=False
+                    ).model_dump(mode="json"),
+                    SettingV1(
+                        path=("agent_types",),
+                        value={
+                            "Researcher": {
+                                "memory_graph_enabled": True,
+                                "agent": {
+                                    "memory_graph_enabled": True,
+                                    "max_tool_calls_per_task": 42,
+                                    "context_engine": {
+                                        "thread_window": {
+                                            "recent_full_turns": 4,
+                                            "per_turn_summary_max_tokens": 300,
+                                        }
+                                    },
+                                },
+                            },
+                            "LegacyOnly": {
+                                "agent": {"memory_graph_enabled": True},
+                            },
+                        },
+                    ).model_dump(mode="json"),
+                    SettingV1(path=("heartbeat", "enabled"), value=False).model_dump(mode="json"),
+                ]
+            )
+
+    src_path, _ = _old_instance(tmp_path / "src-v39-mg")
+    target_dir = tmp_path / "dst-v39-mg"
+    plan = _import(
+        _export(tmp_path / "src-v39-mg", src_path, ExportedAsV39()),
+        target_dir,
+        dry_run=False,
+    )
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported = GatewayInstanceConfig.load(target_dir / "instance_config.yaml")
+    assert imported.heartbeat.enabled is False
+    assert "LegacyOnly" not in imported.agent_types
+    assert imported.agent_types["Researcher"].agent.max_tool_calls_per_task == 42
+
+    # Also verify a v39 export whose ('agent_types',) record holds ONLY retired keys drops the record cleanly.
+    class ExportedAsV39OnlyRetiredAgentTypes(SettingsSection):
+        schema_version = 39
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            return SectionExport(
+                records=[
+                    SettingV1(
+                        path=("agent_types",),
+                        value={"Researcher": {"agent": {"memory_graph_enabled": True}}},
+                    ).model_dump(mode="json"),
+                ]
+            )
+
+    src_path2, _ = _old_instance(tmp_path / "src-v39-only")
+    target_dir2 = tmp_path / "dst-v39-only"
+    plan2 = _import(
+        _export(tmp_path / "src-v39-only", src_path2, ExportedAsV39OnlyRetiredAgentTypes()),
+        target_dir2,
+        dry_run=False,
+    )
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported2 = GatewayInstanceConfig.load(target_dir2 / "instance_config.yaml")
+    assert imported2.agent_types == {}

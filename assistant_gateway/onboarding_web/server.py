@@ -33,6 +33,7 @@ from runtime_hosting.aiohttp import AiohttpSite, start_aiohttp_site
 from assistant_gateway.onboarding_account_keys import onboarding_sharing_services
 from assistant_gateway.onboarding_engine import (
     OnboardingWriteOptions,
+    embedding_is_configured,
     load_base_onboarding_template,
     normalize_onboarding_answers,
     write_onboarded_instance,
@@ -991,7 +992,7 @@ class OnboardingWebService:
             "supports_file_input": template.supports_file_input,
             "model_capabilities": template.model_capabilities,
             "llm_failover": template.llm_failover,
-            "embedding_enabled": bool(template.agent.memory_graph_enabled),
+            "embedding_enabled": embedding_is_configured(template.embedding_api_base),
             "embedding": {
                 "provider": template.embedding_provider,
                 "model_id": template.embedding_model_id,

@@ -358,15 +358,9 @@ def test_default_values_reuse_ua_kernel_storage_and_schedule_constants() -> None
     )
     from ua_kernel.storage_backends import (
         DEFAULT_SQLITE_STORAGE_PATH,
-        DEFAULT_SQLITE_VECTOR_ENABLED,
-        DEFAULT_SQLITE_VECTOR_PROVIDER,
-        DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
     )
 
     assert STORAGE_DEFAULTS.task_history_db_path.value == DEFAULT_SQLITE_STORAGE_PATH
-    assert STORAGE_DEFAULTS.sqlite_vector_enabled.value is DEFAULT_SQLITE_VECTOR_ENABLED
-    assert STORAGE_DEFAULTS.sqlite_vector_provider.value == DEFAULT_SQLITE_VECTOR_PROVIDER
-    assert STORAGE_DEFAULTS.sqlite_vector_require_extension.value is DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION
     assert AGENT_DEFAULTS.schedule_workers.value["lease_seconds"] == DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS
     assert AGENT_DEFAULTS.worker_pools.value["default_max_workers_per_type"] == DEFAULT_MAX_WORKERS_PER_TYPE
     assert AGENT_DEFAULTS.worker_pools.value["max_total_workers_per_team"] == DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM

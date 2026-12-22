@@ -18,9 +18,6 @@ from ua_kernel.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
 from ua_kernel.secrets_source import SECRETS_SOURCE_ENV_FILE
 from ua_kernel.storage_backends import (
     DEFAULT_SQLITE_STORAGE_PATH,
-    DEFAULT_SQLITE_VECTOR_ENABLED,
-    DEFAULT_SQLITE_VECTOR_PROVIDER,
-    DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
     STORAGE_BACKEND_SQLITE,
 )
 from ua_kernel.schedule_worker_defaults import (
@@ -561,21 +558,6 @@ class StorageDefaultValues:
         "Instance-root-relative SQLite database path for activity collector events.",
         onboarding_overridable=False,
     )
-    sqlite_vector_enabled: DefaultValue[bool] = default_value(
-        DEFAULT_SQLITE_VECTOR_ENABLED,
-        "Whether SQLite memory-graph storage should load sqlite-vec and maintain a vector index.",
-        onboarding_overridable=False,
-    )
-    sqlite_vector_provider: DefaultValue[str] = default_value(
-        DEFAULT_SQLITE_VECTOR_PROVIDER,
-        "SQLite vector extension provider for memory-graph vector search.",
-        onboarding_overridable=False,
-    )
-    sqlite_vector_require_extension: DefaultValue[bool] = default_value(
-        DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
-        "Whether SQLite memory-graph storage should fail startup if sqlite-vec cannot load.",
-        onboarding_overridable=False,
-    )
 
 
 @dataclass(frozen=True)
@@ -619,11 +601,6 @@ class AgentDefaultValues:
         50,
         "Maximum deduplicated skill descriptions shown in the AgentSkills system-prompt menu; all skills remain activatable.",
         onboarding_overridable=False,
-    )
-    memory_graph_enabled: DefaultValue[bool] = default_value(
-        False,
-        "Whether graph-backed memory infrastructure is enabled.",
-        onboarding_overridable=True,
     )
     memory: DefaultValue[dict[str, Any]] = default_value(
         {
@@ -1127,7 +1104,7 @@ class AgentDefaultValues:
 class EmbeddingDefaultValues:
     provider: DefaultValue[str] = default_value(
         "openai_compatible",
-        "Default embedding provider used when memory graph retrieval is not service-backed.",
+        "Default embedding provider for service-backed embedding requests.",
         onboarding_overridable=True,
     )
     model_id: DefaultValue[Optional[str]] = default_value(

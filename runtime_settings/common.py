@@ -16,6 +16,14 @@ RETIRED_THREAD_WINDOW_KEYS: Final[tuple[str, ...]] = (
 RETIRED_THREAD_WINDOW_SETTINGS: Final[tuple[tuple[str, ...], ...]] = tuple(
     ("agent", "context_engine", "thread_window", key) for key in RETIRED_THREAD_WINDOW_KEYS
 )
+RETIRED_MEMORY_GRAPH_AGENT_KEY: Final[str] = "memory_graph_enabled"
+RETIRED_MEMORY_GRAPH_SETTINGS: Final[tuple[tuple[str, ...], ...]] = (
+    ("agent", RETIRED_MEMORY_GRAPH_AGENT_KEY),
+)
+RETIRED_SQLITE_VECTOR_PATHS: Final[tuple[tuple[str, ...], ...]] = (
+    ("storage", "sqlite", "vector"),
+    ("state", "storage", "sqlite", "vector"),
+)
 _LEGACY_DEFAULT_MAX_TURNS_TO_LOAD: Final[int] = 100
 _LEGACY_DEFAULT_MAX_RECENT_TURNS: Final[int] = 8
 VALID_COMPACTOR_TYPES: Final[frozenset[str]] = frozenset(
@@ -492,3 +500,199 @@ def refuse_retired_thread_window_settings(config: Any) -> None:
                 continue
             nested_agent = override.get("agent") if isinstance(override.get("agent"), dict) else override
             _check_block(nested_agent.get("context_engine"), f"agent_types.{agent_type}")
+
+
+def drop_retired_thread_window_keys(config: dict[str, Any]) -> tuple[str, ...]:
+    """Strip only the retired thread_window keys in place without altering active defaults."""
+
+    removed: list[str] = []
+
+    def _drop_block(context_engine: Any, prefix: str) -> None:
+        if not isinstance(context_engine, dict):
+            return
+        tw = context_engine.get("thread_window")
+        if not isinstance(tw, dict):
+            return
+        for key in RETIRED_THREAD_WINDOW_KEYS:
+            if key in tw:
+                tw.pop(key, None)
+                removed.append(f"{prefix}.context_engine.thread_window.{key}")
+        if not tw:
+            context_engine.pop("thread_window", None)
+
+    agent = config.get("agent")
+    if isinstance(agent, dict):
+        _drop_block(agent.get("context_engine"), "agent")
+        if isinstance(agent.get("context_engine"), dict) and not agent["context_engine"]:
+            agent.pop("context_engine", None)
+    agent_types = config.get("agent_types")
+    if isinstance(agent_types, dict):
+        for agent_type, override in agent_types.items():
+            if not isinstance(override, dict):
+                continue
+            nested = override.get("agent")
+            if isinstance(nested, dict):
+                _drop_block(nested.get("context_engine"), f"agent_types.{agent_type}.agent")
+                if isinstance(nested.get("context_engine"), dict) and not nested["context_engine"]:
+                    nested.pop("context_engine", None)
+                if not nested:
+                    override.pop("agent", None)
+            _drop_block(override.get("context_engine"), f"agent_types.{agent_type}")
+            if isinstance(override.get("context_engine"), dict) and not override["context_engine"]:
+                override.pop("context_engine", None)
+    return tuple(removed)
+
+
+def _drop_sqlite_vector_block(storage: Any, *, prefix: str, removed: list[str]) -> None:
+    if not isinstance(storage, dict):
+        return
+    sqlite_cfg = storage.get("sqlite")
+    if not isinstance(sqlite_cfg, dict) or "vector" not in sqlite_cfg:
+        return
+    cleaned = dict(sqlite_cfg)
+    cleaned.pop("vector", None)
+    storage["sqlite"] = cleaned
+    dotted = f"{prefix}.sqlite.vector"
+    removed.append(dotted)
+    _LOGGER.info(
+        "Removed retired SQLite vector setting after retiring legacy memory graph. "
+        "event=config_retired_setting_removed setting=%s",
+        dotted,
+    )
+
+
+def drop_retired_memory_graph_and_sqlite_vector_settings(
+    config: dict[str, Any],
+) -> tuple[str, ...]:
+    """Drop retired memory_graph_enabled and storage.sqlite.vector settings in place."""
+
+    removed: list[str] = []
+
+    agent = config.get("agent")
+    if isinstance(agent, dict) and RETIRED_MEMORY_GRAPH_AGENT_KEY in agent:
+        cleaned_agent = dict(agent)
+        cleaned_agent.pop(RETIRED_MEMORY_GRAPH_AGENT_KEY, None)
+        config["agent"] = cleaned_agent
+        dotted = f"agent.{RETIRED_MEMORY_GRAPH_AGENT_KEY}"
+        removed.append(dotted)
+        _LOGGER.info(
+            "Removed retired memory-graph setting. event=config_retired_setting_removed setting=%s",
+            dotted,
+        )
+
+    agent_types = config.get("agent_types")
+    if isinstance(agent_types, dict):
+        cleaned_types = dict(agent_types)
+        for agent_type, override in list(cleaned_types.items()):
+            if not isinstance(override, dict):
+                continue
+            cleaned_override = dict(override)
+            if RETIRED_MEMORY_GRAPH_AGENT_KEY in cleaned_override:
+                cleaned_override.pop(RETIRED_MEMORY_GRAPH_AGENT_KEY, None)
+                dotted = f"agent_types.{agent_type}.{RETIRED_MEMORY_GRAPH_AGENT_KEY}"
+                removed.append(dotted)
+                _LOGGER.info(
+                    "Removed retired memory-graph setting. event=config_retired_setting_removed setting=%s",
+                    dotted,
+                )
+            nested_agent = cleaned_override.get("agent")
+            if isinstance(nested_agent, dict) and RETIRED_MEMORY_GRAPH_AGENT_KEY in nested_agent:
+                cleaned_nested = dict(nested_agent)
+                cleaned_nested.pop(RETIRED_MEMORY_GRAPH_AGENT_KEY, None)
+                cleaned_override["agent"] = cleaned_nested
+                dotted = f"agent_types.{agent_type}.agent.{RETIRED_MEMORY_GRAPH_AGENT_KEY}"
+                removed.append(dotted)
+                _LOGGER.info(
+                    "Removed retired memory-graph setting. event=config_retired_setting_removed setting=%s",
+                    dotted,
+                )
+            cleaned_types[agent_type] = cleaned_override
+        config["agent_types"] = cleaned_types
+
+    storage = config.get("storage")
+    if isinstance(storage, dict):
+        cleaned_storage = dict(storage)
+        _drop_sqlite_vector_block(cleaned_storage, prefix="storage", removed=removed)
+        config["storage"] = cleaned_storage
+
+    state = config.get("state")
+    if isinstance(state, dict) and isinstance(state.get("storage"), dict):
+        cleaned_state = dict(state)
+        cleaned_state_storage = dict(state["storage"])
+        _drop_sqlite_vector_block(cleaned_state_storage, prefix="state.storage", removed=removed)
+        cleaned_state["storage"] = cleaned_state_storage
+        config["state"] = cleaned_state
+
+    return tuple(removed)
+
+
+def is_retired_memory_graph_or_sqlite_vector_setting_path(path: tuple[str, ...]) -> bool:
+    """Return True if a dotted setting path names a retired memory-graph or sqlite-vector key."""
+
+    if path in RETIRED_MEMORY_GRAPH_SETTINGS:
+        return True
+    if (
+        len(path) == 3
+        and path[0] == "agent_types"
+        and path[2] == RETIRED_MEMORY_GRAPH_AGENT_KEY
+    ):
+        return True
+    if (
+        len(path) == 4
+        and path[0] == "agent_types"
+        and path[2] == "agent"
+        and path[3] == RETIRED_MEMORY_GRAPH_AGENT_KEY
+    ):
+        return True
+    return any(path[: len(prefix)] == prefix for prefix in RETIRED_SQLITE_VECTOR_PATHS)
+
+
+def refuse_retired_memory_graph_and_sqlite_vector_settings(config: Any) -> None:
+    """Fail closed when current-schema configs still declare retired memory-graph or sqlite-vector keys."""
+
+    if not isinstance(config, dict):
+        return
+
+    agent = config.get("agent")
+    if isinstance(agent, dict) and RETIRED_MEMORY_GRAPH_AGENT_KEY in agent:
+        raise ValueError(
+            f"agent.{RETIRED_MEMORY_GRAPH_AGENT_KEY} has been removed. "
+            "Remove it from the file; the legacy memory graph subsystem has been retired."
+        )
+
+    agent_types = config.get("agent_types")
+    if isinstance(agent_types, dict):
+        for agent_type, override in agent_types.items():
+            if not isinstance(override, dict):
+                continue
+            if RETIRED_MEMORY_GRAPH_AGENT_KEY in override:
+                raise ValueError(
+                    f"agent_types.{agent_type}.{RETIRED_MEMORY_GRAPH_AGENT_KEY} has been removed. "
+                    "Remove it from the file; the legacy memory graph subsystem has been retired."
+                )
+            nested_agent = override.get("agent")
+            if isinstance(nested_agent, dict) and RETIRED_MEMORY_GRAPH_AGENT_KEY in nested_agent:
+                raise ValueError(
+                    f"agent_types.{agent_type}.agent.{RETIRED_MEMORY_GRAPH_AGENT_KEY} has been removed. "
+                    "Remove it from the file; the legacy memory graph subsystem has been retired."
+                )
+
+    storage = config.get("storage")
+    if isinstance(storage, dict):
+        sqlite_cfg = storage.get("sqlite")
+        if isinstance(sqlite_cfg, dict) and "vector" in sqlite_cfg:
+            raise ValueError(
+                "storage.sqlite.vector has been removed. "
+                "Remove it from the file; sqlite-vec vector indexing has been retired."
+            )
+
+    state = config.get("state")
+    if isinstance(state, dict):
+        state_storage = state.get("storage")
+        if isinstance(state_storage, dict):
+            state_sqlite = state_storage.get("sqlite")
+            if isinstance(state_sqlite, dict) and "vector" in state_sqlite:
+                raise ValueError(
+                    "state.storage.sqlite.vector has been removed. "
+                    "Remove it from the file; sqlite-vec vector indexing has been retired."
+                )

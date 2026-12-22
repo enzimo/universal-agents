@@ -325,7 +325,6 @@ class AgentRuntimeDefaultsSettings(BaseModel):
         default=AGENT_DEFAULTS.max_deferred_messages.value, ge=1
     )
     default_request_timezone: str = AGENT_DEFAULTS.default_request_timezone.value
-    memory_graph_enabled: bool = AGENT_DEFAULTS.memory_graph_enabled.value
     memory: MemoryConfig = Field(
         default_factory=lambda: copy.deepcopy(AGENT_DEFAULTS.memory.value),
         description=(
@@ -668,7 +667,6 @@ class AgentRuntimeOverrideSettings(BaseModel):
         return value
 
     max_deferred_messages: Optional[int] = Field(default=None, ge=1)
-    memory_graph_enabled: Optional[bool] = None
     memory: Optional[MemoryConfig] = None
     max_queued_top_level_tasks: Optional[int] = None
     task_queue_warning_threshold: Optional[int] = None

@@ -59,6 +59,8 @@ from runtime_settings.agents import (
 )
 from runtime_settings.timed_waits import refuse_per_type_wait_limits
 from runtime_settings.common import (
+    drop_retired_memory_graph_and_sqlite_vector_settings,
+    refuse_retired_memory_graph_and_sqlite_vector_settings,
     refuse_retired_thread_window_settings,
     upgrade_retired_thread_window_and_compaction_settings,
     validate_conversation_compactor_config,
@@ -98,7 +100,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 18
+CONFIG_SCHEMA_VERSION = 19
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -376,12 +378,22 @@ def _migrate_config_dict(
         )
         version = 18
 
+    if version == 18:
+        removed_mg_keys = drop_retired_memory_graph_and_sqlite_vector_settings(migrated)
+        migrated["schema_version"] = 19
+        applied_steps.append(
+            "18 -> 19: remove retired legacy memory_graph_enabled and storage.sqlite.vector settings"
+            + (f"; removed {', '.join(removed_mg_keys)}" if removed_mg_keys else "")
+        )
+        version = 19
+
     refuse_removed_access_settings(migrated)
     refuse_retired_presence_setting(migrated)
     refuse_retired_concurrency_setting(migrated)
     refuse_retired_nats_auth_settings(migrated)
     refuse_retired_legacy_sse_setting(migrated)
     refuse_retired_thread_window_settings(migrated)
+    refuse_retired_memory_graph_and_sqlite_vector_settings(migrated)
     agent_cfg = _mapping_or_empty(migrated.get("agent"))
     removed_agent_workspace_keys = {
         "skills_dir",
@@ -1606,15 +1618,6 @@ def build_runtime_config_from_instance_config(
             "backend": manager_storage.backend,
             STORAGE_BACKEND_SQLITE: {
                 "path": manager_storage.sqlite_path,
-                "vector": (
-                    {
-                        "enabled": manager_storage.sqlite_vector.enabled,
-                        "provider": manager_storage.sqlite_vector.provider,
-                        "require_extension": manager_storage.sqlite_vector.require_extension,
-                    }
-                    if manager_storage.sqlite_vector is not None
-                    else None
-                ),
             },
             STORAGE_BACKEND_POSTGRES: {"dsn": manager_storage.postgres_dsn},
         },

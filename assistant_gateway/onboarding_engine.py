@@ -84,7 +84,6 @@ from ua_kernel.model_request_options import (
 LOGGER = logging.getLogger(__name__)
 
 AGENT_RUNTIME_TEMPLATE_KEYS = {
-    "memory_graph_enabled",
     "max_queued_top_level_tasks",
     "task_queue_warning_threshold",
     "subtask_timeout_seconds",
@@ -568,7 +567,6 @@ def normalize_onboarding_answers(raw_answers: Mapping[str, Any], template: Any) 
     )
     activity_collector = ActivityCollectorSettings.model_validate(activity_collector_payload)
     startup_agents = _normalize_startup_agents(raw_answers)
-    template_agent = getattr(template, "agent", None)
     model_id = resolve_onboarding_model_id(
         model_provider,
         raw_answers.get("model_id") or raw_answers.get("runtime_model"),
@@ -648,7 +646,7 @@ def normalize_onboarding_answers(raw_answers: Mapping[str, Any], template: Any) 
         "llm_failover": llm_failover,
         "embedding_enabled": _bool_value(
             raw_answers.get("embedding_enabled"),
-            bool(getattr(template_agent, "memory_graph_enabled", False)),
+            embedding_is_configured(template.embedding_api_base),
         ),
         "embedding_provider": str(answer_or_template("embedding_provider", template, "embedding_provider", "") or "").strip(),
         "embedding_model_id": str(answer_or_template("embedding_model_id", template, "embedding_model_id", "") or "").strip(),
@@ -1259,8 +1257,8 @@ def _apply_answers_to_config(config: GatewayInstanceConfig, answers: Mapping[str
             copy.deepcopy(answers["llm_prompt_caching"])
         )
     config.llm.failover = copy.deepcopy(answers.get("llm_failover") or LLM_DEFAULTS.failover.value)
-    config.agent.memory_graph_enabled = bool(answers.get("embedding_enabled", False))
-    if config.agent.memory_graph_enabled:
+    embedding_enabled = bool(answers.get("embedding_enabled", False))
+    if embedding_enabled:
         config.embedding.provider = str(answers.get("embedding_provider") or "").strip() or None
         config.embedding.model_id = str(answers.get("embedding_model_id") or "").strip() or None
         config.embedding.api_base = str(answers.get("embedding_api_base") or "").strip() or None
@@ -1468,6 +1466,12 @@ def _optional_float_value(value: Any, default: float | None = None) -> float | N
 
 def _value_or_default(raw: Any, default: Any) -> Any:
     return default if raw is None else raw
+
+
+def embedding_is_configured(api_base: Any) -> bool:
+    """Return True when an embedding endpoint base URL is explicitly configured."""
+
+    return bool(str(api_base or "").strip())
 
 
 def _bool_value(value: Any, default: bool) -> bool:

@@ -474,11 +474,6 @@
           "title": "Memory",
           "type": "object"
         },
-        "memory_graph_enabled": {
-          "default": false,
-          "title": "Memory Graph Enabled",
-          "type": "boolean"
-        },
         "mid_turn_steering": {
           "additionalProperties": true,
           "title": "Mid Turn Steering",
@@ -817,18 +812,6 @@
           ],
           "default": null,
           "title": "Memory"
-        },
-        "memory_graph_enabled": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Memory Graph Enabled"
         },
         "mid_turn_steering": {
           "anyOf": [
@@ -3107,9 +3090,6 @@
           ],
           "default": "dbs/task_history.db",
           "title": "Path"
-        },
-        "vector": {
-          "$ref": "#/$defs/SqliteVectorStorageSettings"
         }
       },
       "title": "ManagerSqliteStorageSettings",
@@ -4463,27 +4443,6 @@
       "title": "SkillSemanticReviewSettings",
       "type": "object"
     },
-    "SqliteVectorStorageSettings": {
-      "properties": {
-        "enabled": {
-          "default": true,
-          "title": "Enabled",
-          "type": "boolean"
-        },
-        "provider": {
-          "default": "sqlite_vec",
-          "title": "Provider",
-          "type": "string"
-        },
-        "require_extension": {
-          "default": true,
-          "title": "Require Extension",
-          "type": "boolean"
-        }
-      },
-      "title": "SqliteVectorStorageSettings",
-      "type": "object"
-    },
     "StartupAgentSettings": {
       "properties": {
         "count": {
@@ -5147,7 +5106,7 @@
       "$ref": "#/$defs/RowRetentionSettings"
     },
     "schema_version": {
-      "default": 20,
+      "default": 21,
       "title": "Schema Version",
       "type": "integer"
     },

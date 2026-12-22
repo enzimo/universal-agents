@@ -322,7 +322,6 @@ async def test_onboarding_web_service_writes_runtime_files(tmp_path: Path, monke
     assert loaded.llm.failover["demotion"]["demotion_seconds"] == 0
     assert loaded.llm.failover["notify_user"] is False
     assert loaded.llm.failover["fallbacks"] == [{"provider": "openai", "model_id": "gpt-4.1-mini"}]
-    assert loaded.agent.memory_graph_enabled is True
     assert loaded.embedding.provider == "openai_compatible"
     assert loaded.embedding.model_id == "text-embedding-3-small"
     assert loaded.embedding.api_base == "https://embeddings.example.test/v1"
@@ -761,3 +760,96 @@ async def test_sharing_off_makes_everything_private_and_a_fixed_service_is_refus
     assert handover is not None and set(handover.sharing.values()) == {"private"}
     assert refused.status == 400
     assert "not services the team can share or keep private: cli:google" in refused_text
+
+
+@pytest.mark.asyncio
+async def test_onboarding_embedding_toggle_defaults_off_and_preserves_imported_endpoint(
+    tmp_path: Path,
+) -> None:
+    """Default onboarding keeps embedding_enabled off; importing a file with api_base turns it on and preserves embedding settings."""
+    from assistant_gateway.onboarding_engine import OnboardingTemplate, normalize_onboarding_answers
+
+    # 1. Default template has provider/model_id defaults but no api_base -> toggle is off.
+    default_template = OnboardingTemplate(team_id="team_default")
+    default_answers = normalize_onboarding_answers({}, default_template)
+    assert default_answers["embedding_enabled"] is False
+
+    # 2. Template with explicit api_base -> toggle is on.
+    configured_template = OnboardingTemplate(
+        team_id="team_configured",
+        embedding_api_base="https://embeddings.example.test/v1",
+    )
+    configured_answers = normalize_onboarding_answers({}, configured_template)
+    assert configured_answers["embedding_enabled"] is True
+
+    # 3. Bootstrap on a fresh instance reports embedding_enabled=False, and importing a legacy config
+    # with retired memory_graph/sqlite.vector keys plus an embedding api_base reports the retired keys
+    # as removed while keeping the embedding block through completion.
+    instance_root = tmp_path / "instance"
+    service = OnboardingWebService(
+        OnboardingWebSettings(
+            host="127.0.0.1",
+            port=18090,
+            instance_root=str(instance_root),
+            restart_on_complete=False,
+        )
+    )
+    legacy_yaml = """schema_version: 20
+instance_name: old_inst
+instance_root: /srv/old
+gateway:
+  team_id: team_emb
+user:
+  timezone: UTC
+agent:
+  memory_graph_enabled: true
+state:
+  storage:
+    backend: sqlite
+    sqlite:
+      path: dbs/task_history.db
+      vector:
+        enabled: true
+        provider: sqlite_vec
+        require_extension: true
+embedding:
+  provider: openai_compatible
+  model_id: text-embedding-3-small
+  api_base: https://embeddings.example.test/v1
+  dimensions: 1536
+"""
+    async with TestClient(TestServer(service.build_app())) as client:
+        bootstrap = await (await client.get("/api/bootstrap")).json()
+        assert bootstrap["embedding_enabled"] is False
+
+        import_resp = await client.post(
+            "/api/onboarding/import-config",
+            json={"filename": "instance_config.yaml", "content": legacy_yaml},
+        )
+        imported = await import_resp.json()
+        assert import_resp.status == 200
+        skipped = {item["path"]: item["reason"] for item in imported["skipped"]}
+        assert "Removed in this version" in skipped["agent.memory_graph_enabled"]
+        assert "Removed in this version" in skipped["state.storage.sqlite.vector"]
+        settings = imported["settings"]
+        assert settings["embedding_enabled"] is True
+        assert settings["embedding"]["api_base"] == "https://embeddings.example.test/v1"
+
+        complete_resp = await client.post(
+            "/api/onboarding/complete",
+            json=_finalize_answers(
+                team_id=settings["team_id"],
+                embedding_enabled=settings["embedding_enabled"],
+                embedding_provider=settings["embedding"]["provider"],
+                embedding_model_id=settings["embedding"]["model_id"],
+                embedding_api_base=settings["embedding"]["api_base"],
+                embedding_dimensions=settings["embedding"]["dimensions"],
+            ),
+        )
+        assert complete_resp.status == 200
+
+    loaded = GatewayInstanceConfig.load(instance_root / "instance_config.yaml")
+    assert loaded.embedding.provider == "openai_compatible"
+    assert loaded.embedding.model_id == "text-embedding-3-small"
+    assert loaded.embedding.api_base == "https://embeddings.example.test/v1"
+    assert loaded.embedding.dimensions == 1536

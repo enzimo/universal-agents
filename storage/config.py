@@ -8,9 +8,6 @@ from typing import Any, Mapping, Optional
 
 from ua_kernel.storage_backends import (
     DEFAULT_SQLITE_STORAGE_PATH,
-    DEFAULT_SQLITE_VECTOR_ENABLED,
-    DEFAULT_SQLITE_VECTOR_PROVIDER,
-    DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
     DEFAULT_STORAGE_BACKEND,
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
@@ -59,16 +56,8 @@ def _resolve_sqlite_path(
 
 
 @dataclass(frozen=True)
-class SqliteVectorStorageSettings:
-    enabled: bool = DEFAULT_SQLITE_VECTOR_ENABLED
-    provider: str = DEFAULT_SQLITE_VECTOR_PROVIDER
-    require_extension: bool = DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION
-
-
-@dataclass(frozen=True)
 class SqliteStorageSettings:
     path: str
-    vector: SqliteVectorStorageSettings = SqliteVectorStorageSettings()
 
 
 @dataclass(frozen=True)
@@ -85,10 +74,6 @@ class StorageSettings:
     @property
     def sqlite_path(self) -> Optional[str]:
         return self.sqlite.path if self.sqlite else None
-
-    @property
-    def sqlite_vector(self) -> Optional[SqliteVectorStorageSettings]:
-        return self.sqlite.vector if self.sqlite else None
 
     @property
     def postgres_dsn(self) -> Optional[str]:
@@ -110,40 +95,19 @@ def resolve_storage_settings(
 
     sqlite_cfg = dict(storage_cfg.get(STORAGE_BACKEND_SQLITE) or {})
     postgres_cfg = dict(storage_cfg.get(STORAGE_BACKEND_POSTGRES) or {})
-    sqlite_vector_cfg = dict(sqlite_cfg.get("vector") or {})
+    if "vector" in sqlite_cfg:
+        raise ValueError(
+            "storage.sqlite.vector has been removed. Remove it from storage.sqlite; "
+            "sqlite-vec vector indexing has been retired."
+        )
 
     if backend == STORAGE_BACKEND_SQLITE:
-        provider = str(
-            sqlite_vector_cfg.get("provider") or DEFAULT_SQLITE_VECTOR_PROVIDER
-        ).strip()
-        if provider != DEFAULT_SQLITE_VECTOR_PROVIDER:
-            raise ValueError(
-                f"Unsupported storage.sqlite.vector.provider {provider!r}. "
-                f"Expected {DEFAULT_SQLITE_VECTOR_PROVIDER!r}."
-            )
         return StorageSettings(
             backend=backend,
             sqlite=SqliteStorageSettings(
                 path=_resolve_sqlite_path(
                     sqlite_cfg.get("path") or sqlite_fallback_path,
                     base_dir=base_dir,
-                ),
-                vector=SqliteVectorStorageSettings(
-                    enabled=_bool_setting(
-                        sqlite_vector_cfg.get(
-                            "enabled",
-                            DEFAULT_SQLITE_VECTOR_ENABLED,
-                        ),
-                        default=DEFAULT_SQLITE_VECTOR_ENABLED,
-                    ),
-                    provider=provider,
-                    require_extension=_bool_setting(
-                        sqlite_vector_cfg.get(
-                            "require_extension",
-                            DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
-                        ),
-                        default=DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
-                    ),
                 ),
             ),
         )
