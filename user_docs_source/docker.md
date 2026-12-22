@@ -5,8 +5,8 @@
 For a first installation, use the bundled image installer:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/enzimo/universal-agents/v0.10.0/install.sh -o ua-install.sh
-bash ua-install.sh --image ghcr.io/enzimo/universal-agents:0.10.0
+curl -fsSL https://raw.githubusercontent.com/enzimo/universal-agents/v0.11.0/install.sh -o ua-install.sh
+bash ua-install.sh --image ghcr.io/enzimo/universal-agents:0.11.0
 ```
 
 It publishes host port `18090` to container port `18090`, keeps
