@@ -20,16 +20,10 @@ standalone Bitwarden CLI archive. See `/scripts/build_docker_image.sh` for all a
 ./scripts/build_docker_image.sh --bundle --latest --credential-clis sealbox --nats --no-postgres --sqlite --nodejs --no-cache ua-bundle:latest
 ```
 
-Maintained Docker builds default to `STRIP_SOURCE_CODE=true`: after generated
-docs are built, the image compiles app-local Python files to legacy `.pyc`
-bytecode and removes `.py`/`.pyi` files from `/app`. Use
-`./scripts/build_docker_image.sh --keep-source-code ...` or
-`--build-arg STRIP_SOURCE_CODE=false` for a debugging image with Python source
-left in place. The build stops when a program the image starts by file path has
-no compiled file (`required_entrypoints` in `docker/strip_python_sources.sh`).
-Inside such an image, run Python programs as modules from `/app`
-(`python -m assistant_cli ...`, `python -m scripts.<name> ...`), not by file
-name.
+Maintained Docker builds keep Python source files in `/app` and precompile
+standard `__pycache__/*.pyc` bytecode (`python -m compileall -q /app`) during
+the image build so container startups avoid recompiling bytecode at runtime
+while preserving full tracebacks and normal `.py` entrypoints.
 
 ### Quickstart
 

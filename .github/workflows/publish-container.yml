@@ -175,7 +175,6 @@ jobs:
             INSTALL_SQLITE=true
             INSTALL_NODEJS=true
             INSTALL_CREDENTIAL_CLIS=sealbox
-            STRIP_SOURCE_CODE=true
           cache-from: ${{ !inputs.build_only && format('type=registry,ref={0}/{1}:buildcache-{2}', env.REGISTRY, env.IMAGE_NAME, matrix.arch) || '' }}
           cache-to: ${{ !inputs.build_only && format('type=registry,ref={0}/{1}:buildcache-{2},mode=max,ignore-error=true', env.REGISTRY, env.IMAGE_NAME, matrix.arch) || '' }}
           provenance: true

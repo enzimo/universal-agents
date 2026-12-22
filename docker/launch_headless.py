@@ -164,7 +164,6 @@ from ua_kernel.nats_service_config import (
     local_nats_enabled_from_env,
 )
 from docker.settings_environment import SettingsEnvironment, environment_overrides, write_environment_overrides
-from docker.python_entrypoints import resolve_python_entrypoint
 
 try:
     from dotenv import dotenv_values
@@ -1464,7 +1463,7 @@ def build_agent_command(
     command = [
         python_executable or sys.executable,
         "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "strands_main.py")),
+        str(REPO_ROOT / "strands_main.py"),
         "--agent-type",
         agent_type,
         "--team-id",
@@ -1588,7 +1587,7 @@ def build_gateway_command(
     command = [
         python_executable or sys.executable,
         "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+        str(REPO_ROOT / "assistant_cli.py"),
         "run-gateway",
         "--config",
         str(config_path),
@@ -1694,7 +1693,7 @@ def build_adapter_host_command(
     return [
         python_executable or sys.executable,
         "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+        str(REPO_ROOT / "assistant_cli.py"),
         "run-adapter-host",
         "--config",
         str(config_path),
@@ -1709,7 +1708,7 @@ def build_execution_controller_command(
     return [
         python_executable or sys.executable,
         "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+        str(REPO_ROOT / "assistant_cli.py"),
         "run-execution-controller",
         "--config",
         str(config_path),
@@ -1772,7 +1771,7 @@ def build_finish_import_task(
         [
             python_executable or sys.executable,
             "-u",
-            str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+            str(REPO_ROOT / "assistant_cli.py"),
             "team",
             "finish-import",
             "--config",
@@ -1808,7 +1807,7 @@ def build_first_start_tasks(
         config=config,
         config_path=config_path,
         gateway_env=gateway_env,
-        cli_entrypoint=resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"),
+        cli_entrypoint=REPO_ROOT / "assistant_cli.py",
         logger=LOGGER,
     )
     for upgrade_step in default_upgrade_registry().steps_for_phase(UpgradePhase.PRE_TEAM_START):
@@ -1826,7 +1825,7 @@ def build_secure_tool_broker_command(
     return [
         python_executable or sys.executable,
         "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+        str(REPO_ROOT / "assistant_cli.py"),
         "run-secure-tool-broker",
         "--config",
         str(config_path),
@@ -2019,7 +2018,7 @@ class TeamExportRunner:
         command = [
             self._python,
             "-u",
-            str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+            str(REPO_ROOT / "assistant_cli.py"),
             "team",
             "export-requested",
             "--config",
@@ -2981,7 +2980,7 @@ def main() -> int:
             config_path=config_path,
             env_path=env_path,
             inherited_env=inherited_env,
-            cli_entrypoint=resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"),
+            cli_entrypoint=REPO_ROOT / "assistant_cli.py",
             run_child=_run_upgrade_child,
             logger=LOGGER,
         )

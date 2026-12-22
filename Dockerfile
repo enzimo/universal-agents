@@ -65,7 +65,6 @@ ARG INSTALL_NODEJS=false
 ARG NODEJS_VERSION=24.22.3
 ARG NODEJS_SHA256_AMD64=061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2
 ARG NODEJS_SHA256_ARM64=261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8
-ARG STRIP_SOURCE_CODE=true
 ARG YQ_VERSION=v4.54.3
 ARG POSTGRES_MAJOR=18
 ARG POSTGRES_VERSION=18.7-1.pgdg13+2
@@ -316,12 +315,8 @@ RUN test -f /app/ua_definitions/agent_definitions/builtins.yaml \
 
 COPY --from=user-docs-builder /app/user_docs/site /app/user_docs/site
 
-RUN chmod +x /app/docker/entrypoint.sh /app/docker/strip_python_sources.sh /app/runtime_hosting/_ssh_askpass_helper.sh \
-    && case "${STRIP_SOURCE_CODE}" in \
-        true) /app/docker/strip_python_sources.sh /app ;; \
-        false) echo "Keeping Python source files because STRIP_SOURCE_CODE=${STRIP_SOURCE_CODE}" ;; \
-        *) echo "STRIP_SOURCE_CODE must be true or false, got: ${STRIP_SOURCE_CODE}" >&2; exit 2 ;; \
-    esac
+RUN chmod +x /app/docker/entrypoint.sh /app/runtime_hosting/_ssh_askpass_helper.sh \
+    && python -m compileall -q /app
 
 RUN python -c "from time_presentation import format_user_timestamp; assert 'CDT' in format_user_timestamp('2026-08-03T21:21:01+00:00', timezone_name='America/Chicago')"
 

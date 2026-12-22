@@ -34,7 +34,6 @@ from ua_kernel.nats_service_config import (
     local_nats_enabled_from_env,
     local_nats_url,
 )
-from docker.python_entrypoints import resolve_python_entrypoint
 from docker.launch_headless import (
     RuntimeLayoutError,
     build_process_env,
@@ -692,7 +691,7 @@ def build_launch_headless_command(
     command = [
         python_executable or sys.executable,
         "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "docker" / "launch_headless.py")),
+        str(REPO_ROOT / "docker" / "launch_headless.py"),
         "--config",
         str(runtime_config_path),
     ]

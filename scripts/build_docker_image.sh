@@ -14,7 +14,6 @@ Usage:
   scripts/build_docker_image.sh [--platform <platform>] [image-ref]
   scripts/build_docker_image.sh [--credential-clis <list>] [image-ref]
   scripts/build_docker_image.sh [--nodejs|--no-nodejs] [image-ref]
-  scripts/build_docker_image.sh [--strip-source-code|--keep-source-code] [image-ref]
   scripts/build_docker_image.sh --bundle [--nats|--no-nats] [--postgres|--no-postgres] [--sqlite|--no-sqlite] [image-ref]
 
 Build the Docker image from the current repository checkout.
@@ -52,11 +51,6 @@ Options:
                require a Node runtime.
   --no-nodejs
                Omit Node.js and npm from the image. This is the default.
-  --strip-source-code
-               Compile app-local Python sources to .pyc and remove .py/.pyi
-               files after build-time generation. This is the default.
-  --keep-source-code
-               Keep app-local Python source files in the image for debugging.
   --nats / --no-nats
                Include or omit nats-server. Defaults to true for both images.
                Python NATS client packages are always installed from requirements.txt.
@@ -81,7 +75,6 @@ Environment:
                                to Docker. Supported: bw, op, keepassxc, vault,
                                sealbox, all, none.
   INSTALL_NODEJS               Set to true/false to install Node.js and npm.
-  STRIP_SOURCE_CODE            Set to true/false to strip app-local Python source after compiling bytecode.
   POSTGRES_MAJOR               PostgreSQL major package to install when selected. Defaults to Dockerfile pin.
   POSTGRES_VERSION             Exact PostgreSQL package version to install when selected. Defaults to Dockerfile pin.
   PGVECTOR_PACKAGE_VERSION     Exact PGDG pgvector package version to install when selected. Defaults to Dockerfile pin.
@@ -123,7 +116,6 @@ install_credential_clis_explicit="false"
 if [[ "${INSTALL_CREDENTIAL_CLIS+x}" == "x" ]]; then
   install_credential_clis_explicit="true"
 fi
-strip_source_code="${STRIP_SOURCE_CODE:-true}"
 install_nodejs="${INSTALL_NODEJS:-false}"
 postgres_major="${POSTGRES_MAJOR:-}"
 postgres_version="${POSTGRES_VERSION:-}"
@@ -213,14 +205,6 @@ while [[ $# -gt 0 ]]; do
       install_nodejs="false"
       shift
       ;;
-    --strip-source-code)
-      strip_source_code="true"
-      shift
-      ;;
-    --keep-source-code|--no-strip-source-code)
-      strip_source_code="false"
-      shift
-      ;;
     --nats)
       install_nats="true"
       shift
@@ -285,13 +269,6 @@ if [[ -z "${install_sqlite}" ]]; then
     install_sqlite="false"
   fi
 fi
-case "${strip_source_code}" in
-  true|false) ;;
-  *)
-    echo "STRIP_SOURCE_CODE must be true or false, got: ${strip_source_code}" >&2
-    exit 2
-    ;;
-esac
 case "${install_nodejs}" in
   true|false) ;;
   *)
@@ -328,7 +305,6 @@ docker_build_args+=(
   --build-arg "INSTALL_POSTGRES=${install_postgres}"
   --build-arg "INSTALL_SQLITE=${install_sqlite}"
   --build-arg "INSTALL_NODEJS=${install_nodejs}"
-  --build-arg "STRIP_SOURCE_CODE=${strip_source_code}"
   -f "${repo_root}/${dockerfile}"
   -t "${image_ref}"
 )

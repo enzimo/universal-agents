@@ -281,12 +281,11 @@ def log_code_sandbox_status_once(env: Mapping[str, str] | None = None) -> CodeSa
 
 
 def _helper_path() -> Path:
-    here = Path(__file__)
-    for candidate in (here.with_name(f"{_HELPER_NAME}.py"), here.with_name(f"{_HELPER_NAME}.pyc")):
-        if candidate.is_file():
-            return candidate
+    candidate = Path(__file__).with_name(f"{_HELPER_NAME}.py")
+    if candidate.is_file():
+        return candidate
     raise CodeSandboxUnavailable(
-        f"The sandbox launcher {_HELPER_NAME}.py is missing from {here.parent}."
+        f"The sandbox launcher {_HELPER_NAME}.py is missing from {candidate.parent}."
     )
 
 
