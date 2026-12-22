@@ -1201,3 +1201,83 @@ def test_search_past_threads_and_get_conversation_turns_taint_classification_and
     assert "<ambient_live_efforts>" not in neutralize_fence_tags(forged)
     assert "<referenced_thread>" not in neutralize_fence_tags(forged)
     assert strip_recall_loop_fences(forged) == "hi  and"
+
+
+def test_script_and_offloaded_artifact_preserve_clean_vs_tainted_verdicts_for_thread_readers(tmp_path: Path) -> None:
+    """run_tool_script and inspect_tool_result_artifact preserve clean vs tainted verdicts for search_past_threads and get_conversation_turns."""
+    import json
+    from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
+    from custom_agents.turn_provenance import classify_tool_call
+    from custom_tools.tool_result_artifact_tools import _load_manifest, _provenance_fields
+
+    # 1. run_tool_script: explicit tainted=False stays clean; tainted=True or missing fails closed.
+    for tool_name in ("search_past_threads", "get_conversation_turns"):
+        assert classify_tool_call(
+            "run_tool_script",
+            tool_result={"status": "success", "calls": [{"tool": tool_name, "ok": True, "tainted": False}]},
+        ) == (False, [])
+        tainted_script, srcs = classify_tool_call(
+            "run_tool_script",
+            tool_result={
+                "status": "success",
+                "calls": [{"tool": tool_name, "ok": True, "tainted": True, "taint_sources": [f"{tool_name}:conv_x"]}],
+            },
+        )
+        assert tainted_script is True and f"{tool_name}:conv_x" in srcs
+        missing_flag, _ = classify_tool_call(
+            "run_tool_script",
+            tool_result={"status": "success", "calls": [{"tool": tool_name, "ok": True}]},
+        )
+        assert missing_flag is True
+
+    # 2. TaskAwareWorkspaceStorage records clean/tainted manifest provenance; inspect_tool_result_artifact reads it.
+    storage = TaskAwareWorkspaceStorage(artifact_root=tmp_path / "artifacts")
+    identity = {
+        "task_id": "t_art",
+        "conversation_id": "conv_art",
+        "team_id": "team_art",
+        "agent_id": "lead_1",
+        "named_agent_type": "TeamArchitect",
+    }
+    cases = [
+        (
+            "search_past_threads",
+            json.dumps({"returned": 1, "external_content_tainted": False, "tainted_conversation_ids": [], "threads": [{"conversation_id": "c1", "external_content_tainted": False}]}),
+            False,
+        ),
+        (
+            "search_past_threads",
+            json.dumps({"returned": 1, "external_content_tainted": True, "tainted_conversation_ids": ["c2"], "threads": [{"conversation_id": "c2", "external_content_tainted": True}]}),
+            True,
+        ),
+        (
+            "get_conversation_turns",
+            json.dumps({"conversation_id": "c1", "turns": [{"turn_index": 1, "task_status": "completed", "origin_class": "person", "external_content_tainted": False}]}),
+            False,
+        ),
+        (
+            "get_conversation_turns",
+            json.dumps({"conversation_id": "c2", "turns": [{"turn_index": 1, "task_status": "completed", "origin_class": "external_tainted", "external_content_tainted": True}]}),
+            True,
+        ),
+    ]
+    for idx, (tool_name, raw_text, expect_tainted) in enumerate(cases):
+        stored = storage.write_artifact(
+            result={"status": "success", "content": [{"text": raw_text}]},
+            identity=identity,
+            tool_name=tool_name,
+            tool_use_id=f"tu_{idx}",
+            reason="per_call_limit_exceeded",
+            details={},
+        )
+        manifest = _load_manifest(Path(stored["artifact_manifest_path"]))
+        inspect_payload = {"tool_name": manifest["tool_name"], **_provenance_fields(manifest)}
+        got_tainted, _ = classify_tool_call("inspect_tool_result_artifact", tool_result=inspect_payload)
+        assert got_tainted is expect_tainted, (tool_name, idx, inspect_payload)
+
+    # Legacy manifest without provenance_recorded_clean fails closed.
+    legacy_tainted, _ = classify_tool_call(
+        "inspect_tool_result_artifact",
+        tool_result={"tool_name": "get_conversation_turns"},
+    )
+    assert legacy_tainted is True

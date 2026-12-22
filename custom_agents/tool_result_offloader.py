@@ -24,6 +24,7 @@ from custom_agents.token_estimation import (
     count_text_tokens,
     truncate_to_token_budget,
 )
+from custom_agents.turn_provenance import classify_tool_call
 from custom_agents.tool_result_hygiene import (
     DEFAULT_MAX_HYGIENE_PAYLOAD_RATIO,
     DEFAULT_PRESERVE_HEAD_TOKENS,
@@ -169,6 +170,17 @@ class TaskAwareWorkspaceStorage:
         artifact_root.mkdir(parents=True, exist_ok=True)
 
         blocks = self._write_blocks(artifact_root, result)
+        provenance_meta: Dict[str, Any] = {}
+        if (
+            "external_content_tainted" not in details
+            and tool_name in ("search_past_threads", "get_conversation_turns")
+        ):
+            is_tainted, taint_sources = classify_tool_call(tool_name, tool_result=result)
+            provenance_meta = {
+                "external_content_tainted": bool(is_tainted),
+                "provenance_recorded_clean": not bool(is_tainted),
+                "taint_sources": list(taint_sources) if is_tainted else [],
+            }
         manifest = {
             "manifest_version": 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -180,6 +192,7 @@ class TaskAwareWorkspaceStorage:
             "named_agent_type": identity.get("named_agent_type"),
             "tool_name": tool_name,
             "tool_use_id": tool_use_id,
+            **provenance_meta,
             **details,
             "blocks": blocks,
         }

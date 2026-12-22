@@ -31,11 +31,7 @@ from custom_tools.providers.capabilities import TEAM_SKILL_PLANS_PROVIDER
 from custom_tools.providers.change_review import PROVIDER as CHANGE_REVIEW_PROVIDER
 from custom_tools.providers.changes import PROVIDER as CHANGES_PROVIDER
 from custom_tools.providers.communication import PROVIDER as COMMUNICATION_PROVIDER
-from custom_tools.providers.context_memory import (
-    CONVERSATIONS_PROVIDER,
-    OWN_CONTEXT_PROVIDER,
-    search_past_threads,
-)
+from custom_tools.providers.context_memory import CONVERSATIONS_PROVIDER, OWN_CONTEXT_PROVIDER
 from custom_tools.providers.custody import PROVIDER as CUSTODY_PROVIDER
 from custom_tools.providers.memory import PROVIDER as MEMORY_PROVIDER
 from custom_tools.providers.memory_read import PROVIDER as MEMORY_READ_PROVIDER
@@ -88,7 +84,6 @@ LOCAL_CONTEXT_PROVIDER = ToolProvider(
         inspect_user_attachment,
         load_local_media_for_model_context,
         inspect_tool_result_artifact,
-        search_past_threads,
     ),
 )
 

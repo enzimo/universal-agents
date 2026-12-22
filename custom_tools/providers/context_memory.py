@@ -187,7 +187,11 @@ def get_conversation_turns(
             include_memory_review_turns=False,
         )
         turns = [turn for turn in turns if not is_memory_review_turn(turn)]
-        _overlay_running_turn_taint(agent.stores.conversation_store, turns)
+        _overlay_running_turn_taint(
+            agent.stores.conversation_store,
+            turns,
+            conversation_id=conversation_id,
+        )
         return json.dumps(
             {
                 "conversation_id": conversation_id,
@@ -207,18 +211,17 @@ def get_conversation_turns(
 _TERMINAL_TURN_STATUSES_TOOL = frozenset({"completed", "failed", "cancelled"})
 
 
-def _load_durable_taint_map(store: Any, task_ids: list[str]) -> dict[str, Any]:
-    batch_getter = getattr(store, "get_tasks_provenance_taint", None)
-    if not callable(batch_getter) or not task_ids:
-        return {}
-    try:
-        return dict(batch_getter(task_ids) or {})
-    except Exception:
-        return {}
+def _overlay_running_turn_taint(
+    store: Any,
+    turns: list[dict[str, Any]],
+    *,
+    conversation_id: str,
+) -> None:
+    """Propagate live durable or latched taint onto non-terminal turns returned by get_conversation_turns.
 
-
-def _overlay_running_turn_taint(store: Any, turns: list[dict[str, Any]]) -> None:
-    """Propagate live durable or latched taint onto non-terminal turns returned by get_conversation_turns."""
+    Fails closed when the provenance lookup raises: logs a structured warning with
+    conversation and task ids and marks the affected non-terminal turns tainted.
+    """
     running_set = {
         str(turn.get("task_id") or "").strip()
         for turn in turns
@@ -227,19 +230,38 @@ def _overlay_running_turn_taint(store: Any, turns: list[dict[str, Any]]) -> None
     running_set.discard("")
     if not running_set:
         return
-    durable_map = _load_durable_taint_map(store, sorted(running_set))
+    running_ids = sorted(running_set)
+    lookup_failed = False
+    durable_map: dict[str, Any] = {}
+    try:
+        durable_map = dict(store.get_tasks_provenance_taint(running_ids) or {})
+    except Exception as exc:  # noqa: BLE001 - fail closed on any storage failure while logging context
+        lookup_failed = True
+        logger.warning(
+            "Failed to read durable provenance taint for running turns; marking affected turns tainted. "
+            "event=conversation_turns_provenance_lookup_failed conversation_id=%s task_ids=%s error=%s",
+            conversation_id,
+            running_ids,
+            exc,
+        )
     for turn in turns:
         tid = str(turn.get("task_id") or "").strip()
         if tid not in running_set:
             continue
         durable_row = durable_map.get(tid) or {}
         latched = peek_unpersisted_taint([tid])
-        if not bool(durable_row.get("external_content_tainted")) and not latched:
+        if not lookup_failed and not bool(durable_row.get("external_content_tainted")) and not latched:
             continue
         turn["external_content_tainted"] = True
+        extra_sources = ("provenance_lookup_failed",) if lookup_failed else ()
         merged = {
             str(s)
-            for s in (*(turn.get("taint_sources") or ()), *(durable_row.get("taint_sources") or ()), *latched)
+            for s in (
+                *(turn.get("taint_sources") or ()),
+                *(durable_row.get("taint_sources") or ()),
+                *latched,
+                *extra_sources,
+            )
             if str(s or "").strip()
         }
         turn["taint_sources"] = sorted(merged)[:32]
@@ -332,7 +354,7 @@ def search_past_threads(
     safe_limit = max(1, min(int(limit or 8), 20))
     tag_list = [str(tag) for tag in tags] if isinstance(tags, list) else None
     try:
-        raw_cards = store.search_past_threads(
+        search_result = store.search_past_threads(
             owner_canonical_user_id=current_owner,
             team_id=getattr(agent, "team_id", None),
             query=str(query or ""),
@@ -351,6 +373,10 @@ def search_past_threads(
         )
         return json.dumps({"error": "Could not search past threads right now."})
 
+    raw_cards = list(search_result.get("threads") or ())
+    scan_truncated = bool(search_result.get("scan_truncated"))
+    scanned_count = int(search_result.get("scanned_count") or 0)
+
     cards: list[dict[str, Any]] = []
     tainted_ids: list[str] = []
     for item in raw_cards:
@@ -365,6 +391,13 @@ def search_past_threads(
         "tainted_conversation_ids": tainted_ids,
         "threads": cards,
     }
+    if scan_truncated:
+        payload["scan_truncated"] = True
+        payload["scanned_count"] = scanned_count
+        payload["scan_truncated_note"] = (
+            f"Search stopped after scanning the {scanned_count} most recently updated threads; "
+            "narrow by date_from, date_to, or tags to search older threads."
+        )
     if not bool(include_archived):
         payload["archive_filter_applied"] = False
         payload["archive_filter_note"] = (
@@ -1405,6 +1438,7 @@ CONVERSATIONS_PROVIDER = ToolProvider(
         list_conversations,
         get_conversation_summary,
         get_conversation_turns,
+        search_past_threads,
         create_focused_conversation,
         get_conversation_context_slice,
         list_pending_after_action_reports,

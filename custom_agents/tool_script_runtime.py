@@ -57,6 +57,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from custom_agents.turn_provenance import classify_tool_call
+
 logger = logging.getLogger(__name__)
 
 TOOL_SCRIPT_NAME = "run_tool_script"
@@ -546,6 +548,7 @@ async def _answer(session: _Session, message: dict[str, Any]) -> dict[str, Any]:
             "A tool script's call failed. event=tool_script_call_failed agent_id=%s tool=%s", getattr(agent, "id", None), name
         )
         ok, value, notes = False, f"{name} failed: {exc}", []
+    raw_value = value
     run.notes.extend(note for note in notes if note not in run.notes)
     if ok:
         size = len(json.dumps(value, default=str))
@@ -554,7 +557,22 @@ async def _answer(session: _Session, message: dict[str, Any]) -> dict[str, Any]:
                 f"{name}'s result has {size} characters, more than a script takes ({limits.max_result_chars}); "
                 "ask for less (a smaller limit, a narrower query)."
             )
-    run.calls.append({"tool": str(name), "ok": ok, **({} if ok else {"error": value})})
+    is_tainted, taint_sources = classify_tool_call(
+        str(name),
+        tool_input=inputs if isinstance(inputs, dict) else None,
+        tool_result=raw_value,
+        known_mcp_prefixes=tuple(getattr(session.catalog, "mcp_prefixes", ()) or ()),
+    )
+    call_entry: dict[str, Any] = {
+        "tool": str(name),
+        "ok": ok,
+        "tainted": is_tainted,
+    }
+    if is_tainted and taint_sources:
+        call_entry["taint_sources"] = taint_sources
+    if not ok:
+        call_entry["error"] = value
+    run.calls.append(call_entry)
     return {"ok": True, "result": value} if ok else {"ok": False, "error": value}
 
 

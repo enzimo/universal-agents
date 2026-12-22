@@ -17,6 +17,7 @@ from typing import Any, Iterator, Optional, Protocol
 from ua_kernel.conversation_delivery_states import (
     MODEL_VISIBLE_TIMER_DELIVERY_STATES,
 )
+from ua_kernel.redaction import redact_text
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from id_generation import new_id
@@ -281,10 +282,11 @@ _SEARCH_CANDIDATE_MAX_SCAN = 2000
 
 
 def _compact_two_line_synopsis(text: Any, *, max_chars: int = 240) -> str:
-    """Collapse a summary or synopsis to at most two non-empty lines within max_chars."""
+    """Redact credentials first, then collapse to at most two non-empty lines within max_chars."""
+    redacted = redact_text(str(text or ""))
     raw_lines = [
         " ".join(line.split())
-        for line in str(text or "").splitlines()
+        for line in redacted.splitlines()
         if line.strip()
     ]
     if not raw_lines:
@@ -524,7 +526,7 @@ class ConversationRepository(Protocol):
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         limit: int = 8,
-    ) -> list[dict[str, Any]]: ...
+    ) -> dict[str, Any]: ...
 
     def list_recent_threads_for_person(
         self,
@@ -3329,6 +3331,25 @@ class _RelationalConversationRepository:
                 seen.add(normalized)
         return normalized_tags
 
+    @staticmethod
+    def _prioritize_matched_tags(
+        tags: Sequence[str],
+        *,
+        filter_tags: Sequence[str],
+        query_tokens: Sequence[str],
+    ) -> list[str]:
+        """Put tags matching the explicit tag filter or any query token first before capping."""
+        filter_set = set(filter_tags)
+        prioritized: list[str] = []
+        rest: list[str] = []
+        for tag in dict.fromkeys(tags):
+            tag_cf = tag.casefold()
+            if tag in filter_set or any(tok in tag_cf for tok in query_tokens):
+                prioritized.append(tag)
+            else:
+                rest.append(tag)
+        return [*prioritized, *rest][:8]
+
     def search_past_threads(
         self,
         *,
@@ -3339,7 +3360,7 @@ class _RelationalConversationRepository:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         limit: int = 8,
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
         """Search a verified person's conversation threads across titles, tags, synopses, and epochs."""
         owner = str(owner_canonical_user_id or "").strip()
         if not owner:
@@ -3350,13 +3371,14 @@ class _RelationalConversationRepository:
         if from_dt is not None and to_dt is not None and from_dt >= to_dt:
             raise ValueError("date_from must be earlier than date_to.")
 
+        normalized_filter_tags = self._dedupe_tags(tags)
         query_tokens = [tok.casefold() for tok in str(query or "").split() if tok.strip()]
         where_sql, base_params = self._build_thread_search_where(
             owner=owner,
             team_id=team_id,
             norm_from=norm_from,
             norm_to=norm_to,
-            normalized_tags=self._dedupe_tags(tags),
+            normalized_tags=normalized_filter_tags,
         )
         matched_rows: list[dict[str, Any]] = []
         matched_tags_by_cid: dict[str, list[str]] = {}
@@ -3365,10 +3387,12 @@ class _RelationalConversationRepository:
         batch_size = safe_limit if not query_tokens else _SEARCH_CANDIDATE_BATCH_SIZE
         max_scan = safe_limit if not query_tokens else _SEARCH_CANDIDATE_MAX_SCAN
         offset = 0
+        exhausted = False
         b = self._dialect.bind
 
         with self._connect() as conn:
             while len(matched_rows) < safe_limit and offset < max_scan:
+                fetch_limit = min(batch_size, max_scan - offset)
                 rows = conn.execute(
                     f"""
                     SELECT ct.conversation_id, ct.team_id, ct.status, ct.subject_preview,
@@ -3378,9 +3402,10 @@ class _RelationalConversationRepository:
                     ORDER BY ct.updated_at DESC, ct.conversation_id ASC
                     LIMIT {b} OFFSET {b}
                     """,
-                    (*base_params, batch_size, offset),
+                    (*base_params, fetch_limit, offset),
                 ).fetchall()
                 if not rows:
+                    exhausted = True
                     break
                 offset += len(rows)
                 cids = [str(row["conversation_id"]) for row in rows]
@@ -3402,18 +3427,37 @@ class _RelationalConversationRepository:
                     ):
                         continue
                     matched_rows.append(dict(row))
-                    matched_tags_by_cid[cid] = list(dict.fromkeys((*t_tags, *tr_tags)))
+                    matched_tags_by_cid[cid] = self._prioritize_matched_tags(
+                        (*t_tags, *tr_tags),
+                        filter_tags=normalized_filter_tags,
+                        query_tokens=query_tokens,
+                    )
                     matched_epochs[cid] = epoch_summary
                     if len(matched_rows) >= safe_limit:
                         break
-                if len(rows) < batch_size:
+                if len(rows) < fetch_limit:
+                    exhausted = True
                     break
+
+            scan_truncated = False
+            if query_tokens and len(matched_rows) < safe_limit and not exhausted and offset >= max_scan:
+                probe = conn.execute(
+                    f"""
+                    SELECT 1
+                    FROM conversation_threads ct
+                    WHERE {where_sql}
+                    ORDER BY ct.updated_at DESC, ct.conversation_id ASC
+                    LIMIT 1 OFFSET {b}
+                    """,
+                    (*base_params, offset),
+                ).fetchone()
+                scan_truncated = probe is not None
 
             final_cids = [str(item["conversation_id"]) for item in matched_rows]
             artifact_counts = self._batch_artifact_counts_on_conn(conn, final_cids)
             taint_map = self._conversation_taint_map_on_conn(conn, final_cids)
 
-        return [
+        cards = [
             self._build_search_card(
                 item,
                 matched_tags=matched_tags_by_cid.get(str(item["conversation_id"]), []),
@@ -3423,6 +3467,11 @@ class _RelationalConversationRepository:
             )
             for item in matched_rows
         ]
+        return {
+            "threads": cards,
+            "scan_truncated": scan_truncated,
+            "scanned_count": offset,
+        }
 
     @staticmethod
     def _build_search_card(
@@ -3438,7 +3487,7 @@ class _RelationalConversationRepository:
         raw_synopsis = epoch_summary or str(item.get("synopsis_markdown") or "")
         return {
             "conversation_id": cid,
-            "title": str(item.get("subject_preview") or "").strip(),
+            "title": redact_text(str(item.get("subject_preview") or "")).strip(),
             "created_at": item.get("created_at"),
             "updated_at": item.get("updated_at"),
             "date_range": _date_range_label(item.get("created_at"), item.get("updated_at")),
@@ -3577,13 +3626,15 @@ class _RelationalConversationRepository:
         tainted, taint_sources, active_task_ids = taint_map.get(cid, (False, [], []))
         recent_turns: list[dict[str, Any]] = []
         for row in reversed(recent_turn_rows):
-            user_text = str(row["user_request_summary"] or row["problem_text"] or "").strip()
-            assistant_text = str(
-                row["assistant_response_summary"]
-                or row["context_summary_text"]
-                or row["turn_summary_text"]
-                or row["final_answer_text"]
-                or ""
+            user_text = redact_text(str(row["user_request_summary"] or row["problem_text"] or "")).strip()
+            assistant_text = redact_text(
+                str(
+                    row["assistant_response_summary"]
+                    or row["context_summary_text"]
+                    or row["turn_summary_text"]
+                    or row["final_answer_text"]
+                    or ""
+                )
             ).strip()
             recent_turns.append(
                 {
@@ -3599,13 +3650,13 @@ class _RelationalConversationRepository:
             "team_id": thread_row["team_id"],
             "owner_canonical_user_id": thread_row["owner_canonical_user_id"],
             "status": str(thread_row["status"] or ""),
-            "title": str(thread_row["subject_preview"] or "").strip(),
+            "title": redact_text(str(thread_row["subject_preview"] or "")).strip(),
             "created_at": thread_row["created_at"],
             "updated_at": thread_row["updated_at"],
             "date_range": _date_range_label(thread_row["created_at"], thread_row["updated_at"]),
             "top_tags": thread_tags_map.get(cid, [])[:5],
-            "latest_epoch_summary_markdown": epoch_map.get(cid, ""),
-            "synopsis_markdown": str(thread_row["synopsis_markdown"] or ""),
+            "latest_epoch_summary_markdown": redact_text(epoch_map.get(cid, "")),
+            "synopsis_markdown": redact_text(str(thread_row["synopsis_markdown"] or "")),
             "recent_turns": recent_turns,
             "open_task_count": int(open_row["cnt"] or 0) if open_row is not None else 0,
             "artifact_count": artifact_counts.get(cid, 0),

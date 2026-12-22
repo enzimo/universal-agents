@@ -371,7 +371,7 @@ class ConversationStore:
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
         limit: int = 8,
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
         return self._repository.search_past_threads(
             owner_canonical_user_id=owner_canonical_user_id,
             team_id=team_id,

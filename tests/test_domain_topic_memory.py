@@ -218,3 +218,60 @@ def test_search_past_threads_tool_scoping_sanitization_and_archive_note(tmp_path
     monkeypatch.setattr(cm, "_current_private_history_owner", lambda _agent: None)
     denied = json.loads(cm.search_past_threads(query="car"))
     assert denied["error"] == "conversation_history_requires_registered_user"
+
+
+def test_get_conversation_turns_fails_closed_on_provenance_lookup_error(tmp_path: Path, monkeypatch, caplog) -> None:
+    """When durable taint lookup raises on running turns, get_conversation_turns logs and marks them tainted."""
+    import json
+    from types import SimpleNamespace
+    from custom_agents.turn_provenance import classify_tool_call
+    from custom_tools.providers import context_memory as cm
+
+    store = _store(tmp_path)
+    store.append_turn(
+        conversation_id="conversation_cars",
+        task_id="task_running_err",
+        followup_to_task_id=None,
+        owner_agent_id="agent_1",
+        requester_name="Alice",
+        requester_id="user_a",
+        correlation_id="corr_run",
+        problem_text="Check status",
+        task_status="in_progress",
+        owner_canonical_user_id="user_a",
+    )
+
+    def _boom(_ids):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(store, "get_tasks_provenance_taint", _boom)
+    fake_agent = SimpleNamespace(
+        id="agent_1",
+        team_id="team_test",
+        stores=SimpleNamespace(conversation_store=store),
+    )
+    monkeypatch.setattr(cm, "get_agent_ref", lambda: fake_agent)
+    monkeypatch.setattr(cm, "_current_private_history_owner", lambda _agent: "user_a")
+    monkeypatch.setattr(cm, "_conversation_owner_denial", lambda _agent, **_kw: None)
+
+    raw = cm.get_conversation_turns(conversation_id="conversation_cars")
+    data = json.loads(raw)
+    assert data["returned"] == 1
+    assert data["turns"][0]["external_content_tainted"] is True
+    assert "provenance_lookup_failed" in data["turns"][0]["taint_sources"]
+    assert "event=conversation_turns_provenance_lookup_failed" in caplog.text
+    is_tainted, _srcs = classify_tool_call("get_conversation_turns", tool_result=data)
+    assert is_tainted is True
+
+
+def test_search_past_threads_is_team_lead_only_in_tool_catalog() -> None:
+    """search_past_threads lives under fn:conversations (team_lead_runtime only), not worker/system sets."""
+    from access_catalog.catalog import load_catalog
+    from access_catalog.tool_functions import functions_of_tool_sets
+    from ua_kernel.agent_constants import STANDARD_TOOL_SETS_BY_ROLE
+
+    catalog = load_catalog()
+    assert catalog.functions["search_past_threads"].tool_id == "fn:conversations"
+    assert "search_past_threads" in functions_of_tool_sets(catalog, STANDARD_TOOL_SETS_BY_ROLE["team_lead"])
+    assert "search_past_threads" not in functions_of_tool_sets(catalog, STANDARD_TOOL_SETS_BY_ROLE["worker"])
+    assert "search_past_threads" not in functions_of_tool_sets(catalog, STANDARD_TOOL_SETS_BY_ROLE["system"])

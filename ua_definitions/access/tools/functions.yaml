@@ -126,13 +126,12 @@ tools:
   - tool_id: fn:local_context
     provider: local_context
     display_name: Attachments and saved results
-    description: Inspect chat uploads, local media, saved tool results, and past conversation threads.
+    description: Inspect chat uploads, local media, and saved tool results.
     tool_sets: [agent_runtime]
     functions:
       inspect_user_attachment: read
       load_local_media_for_model_context: read
       inspect_tool_result_artifact: read
-      search_past_threads: read
 
   # Pure computation: SymPy math on the expression given, with no files,
   # network or code beyond the checked expression (custom_tools.calculator).
@@ -329,6 +328,7 @@ tools:
       list_conversations: read
       get_conversation_summary: read
       get_conversation_turns: read
+      search_past_threads: read
       create_focused_conversation: write
       get_conversation_context_slice: read
       list_pending_after_action_reports: read

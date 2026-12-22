@@ -638,6 +638,53 @@ def _classify_get_conversation_turns_call(tool_result: Any) -> tuple[bool, list[
     return False, []
 
 
+def _classify_run_tool_script_call(
+    tool_result: Any,
+    *,
+    known_mcp_prefixes: Sequence[str] = (),
+    depth: int = 0,
+) -> tuple[bool, list[str]]:
+    """Classify provenance taint for ``run_tool_script`` using recorded per-call verdicts."""
+    calls = _extract_script_calls(tool_result)
+    if calls is None:
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_SCRIPT_MARKER]
+        return True, ["run_tool_script:unknown"]
+    sources: set[str] = set()
+    for call in calls:
+        if call.get("refused") is True:
+            continue
+        inner_name = str(call.get("tool") or call.get("name") or "").strip()
+        if call.get("tainted") is True:
+            raw_srcs = call.get("taint_sources")
+            cleaned = (
+                [str(src).strip() for src in raw_srcs if str(src or "").strip()]
+                if isinstance(raw_srcs, list)
+                else []
+            )
+            sources.update(cleaned or [f"run_tool_script:{inner_name or 'unknown'}"])
+            continue
+        if inner_name in (
+            _INSPECT_ARTIFACT_TOOL_NAME,
+            _SEARCH_PAST_THREADS_TOOL_NAME,
+            _GET_CONVERSATION_TURNS_TOOL_NAME,
+        ):
+            if call.get("tainted") is False:
+                continue
+            sources.add(f"run_tool_script:{inner_name}")
+            continue
+        inner_ext, inner_sources = classify_tool_call(
+            inner_name,
+            known_mcp_prefixes=known_mcp_prefixes,
+            _depth=depth + 1,
+        )
+        if inner_ext:
+            sources.update(inner_sources)
+    if sources:
+        return True, sorted(sources)
+    return False, []
+
+
 def _classify_worker_response_artifact_call(
     payload: Any,
     tool_result: Any,
@@ -710,26 +757,11 @@ def classify_tool_call(
         )
 
     if name == _RUN_TOOL_SCRIPT_NAME:
-        calls = _extract_script_calls(tool_result)
-        if calls is None:
-            if _is_offloaded_tool_result(tool_result):
-                return True, [_OFFLOADED_SCRIPT_MARKER]
-            return True, ["run_tool_script:unknown"]
-        sources: set[str] = set()
-        for call in calls:
-            if call.get("refused") is True:
-                continue
-            inner_name = str(call.get("tool") or call.get("name") or "").strip()
-            inner_ext, inner_sources = classify_tool_call(
-                inner_name,
-                known_mcp_prefixes=known_mcp_prefixes,
-                _depth=_depth + 1,
-            )
-            if inner_ext:
-                sources.update(inner_sources)
-        if sources:
-            return True, sorted(sources)
-        return False, []
+        return _classify_run_tool_script_call(
+            tool_result,
+            known_mcp_prefixes=known_mcp_prefixes,
+            depth=_depth,
+        )
 
     if name == _INSPECT_WITH_SUBAGENT_NAME:
         return _classify_readonly_subagent_tool_call(
@@ -768,6 +800,14 @@ def classify_tool_call(
             if _is_offloaded_tool_result(tool_result):
                 return True, [_OFFLOADED_INSPECT_MARKER]
             return True, ["inspect_tool_result_artifact:unknown"]
+        if origin_tool in (_SEARCH_PAST_THREADS_TOOL_NAME, _GET_CONVERSATION_TURNS_TOOL_NAME):
+            if (
+                isinstance(payload, Mapping)
+                and payload.get("external_content_tainted") is False
+                and payload.get("provenance_recorded_clean") is True
+            ):
+                return False, []
+            return True, [f"artifact:{origin_tool}"]
         origin_ext, origin_sources = classify_tool_call(
             origin_tool,
             known_mcp_prefixes=known_mcp_prefixes,
