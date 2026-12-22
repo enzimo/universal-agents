@@ -174,6 +174,12 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         at=NOW,
     )
     sched = bind_test_scheduler(monkeypatch, store=schedules, team_id=TEAM, storage_settings=tasks.storage_settings)
+    from tests.test_internal_improvement_runtime import _probe_manager_availability
+
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._probe_live_named_agent_type",
+        _probe_manager_availability,
+    )
 
     schedule, envelope = _dispatched_maintenance_run(schedules, sched.scheduler)
     envelope.msg_content.task_id = MAINTENANCE_TASK

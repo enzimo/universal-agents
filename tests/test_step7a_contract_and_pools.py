@@ -565,7 +565,7 @@ def test_pool_consumer_helpers_and_topology_provisioning(tmp_path: Path) -> None
 
     # InstallationAuthority._initial_pools_by_team collects worker/lead agent types + catalog
     layout = InstanceLayout(tmp_path)
-    dummy_auth = SimpleNamespace(installation="inst-1", key_id="k1", private_key=None)
+    dummy_auth = SimpleNamespace(installation="inst-1", key_id="k1", private_key=None, public_key_text="")
     dummy_host = SimpleNamespace(runtime="authority")
     authority = InstallationAuthority(
         layout,

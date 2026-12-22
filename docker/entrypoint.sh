@@ -22,8 +22,11 @@ INSTANCE_DISCOVERY_NOTE=""
 ENV_FILE_CHECK_SCRIPT="$(dirname "$0")/../env_secrets.py"
 
 check_secret_files() {
-    check_program="$(python_program_path "$ENV_FILE_CHECK_SCRIPT")" || exit 2
-    python "$check_program" check-container-env || exit 2
+    if [ ! -f "$ENV_FILE_CHECK_SCRIPT" ]; then
+        echo "Python entrypoint not found: $ENV_FILE_CHECK_SCRIPT" >&2
+        exit 2
+    fi
+    python "$ENV_FILE_CHECK_SCRIPT" check-container-env || exit 2
 }
 
 has_arg() {
@@ -37,31 +40,13 @@ has_arg() {
     return 1
 }
 
-# The path of a Python program: the source file, or the compiled .pyc left
-# when the image strips Python sources.
-python_program_path() {
-    script_path="$1"
-    if [ -f "$script_path" ]; then
-        printf '%s\n' "$script_path"
-        return 0
-    fi
-
-    case "$script_path" in
-        *.py) compiled_path="${script_path}c" ;;
-        *) compiled_path="${script_path}.pyc" ;;
-    esac
-    if [ -f "$compiled_path" ]; then
-        printf '%s\n' "$compiled_path"
-        return 0
-    fi
-
-    echo "Python entrypoint not found: $script_path or $compiled_path" >&2
-    return 1
-}
-
 exec_python_entrypoint() {
-    program_path="$(python_program_path "$1")" || exit 2
+    program_path="$1"
     shift
+    if [ ! -f "$program_path" ]; then
+        echo "Python entrypoint not found: $program_path" >&2
+        exit 2
+    fi
     exec python "$program_path" "$@"
 }
 

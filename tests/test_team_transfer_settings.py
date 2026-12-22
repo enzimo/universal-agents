@@ -254,27 +254,22 @@ def _environment_secrets(config: Any) -> None:
 def test_a_0_9_instance_exports_no_retired_setting_and_a_reviewed_import_refuses_nothing(
     tmp_path: Path, upgraded_first: bool
 ) -> None:
-    """A 0.9 instance holds transport.presence_max_age_seconds (message contract step 7d removed it)
-    and agent.max_concurrent_top_level_tasks (0.9.4 onboarding wrote it; 0.10 removed it).
+    """0.11.x refuses to auto-migrate or export a 0.9 instance directly; operators must upgrade through v0.10.0 first."""
 
-    Upgraded first: the launcher rewrote the file at its first start. Not upgraded: the export
-    ran after the code was upgraded, before any start; the export reads the file as this
-    version does, through the upgrade steps.
-    """
-
-    from runtime_settings.instance_config import migrate_instance_config_file
+    from runtime_settings.instance_config import (
+        UnsupportedUpgradeVersionError,
+        migrate_instance_config_file,
+    )
     from tests.pinned_memory_support import zero_nine_instance
 
     path = zero_nine_instance(tmp_path, "alpha", "team_a")
-    if upgraded_first:
-        migrate_instance_config_file(path)
-
-    out = _export(tmp_path, path)
-
-    assert [record.dotted for record in _records(out)] == []
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        plan = import_team(reader, tmp_path / "new", dry_run=False, sections=(SettingsSection(),), require_valid=True)
-    assert plan.records == [] and not plan.by_outcome(RecordOutcome.REFUSED)
+    before = path.read_text(encoding="utf-8")
+    with pytest.raises(UnsupportedUpgradeVersionError, match="Run upgrades in order"):
+        if upgraded_first:
+            migrate_instance_config_file(path)
+        else:
+            _export(tmp_path, path)
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_current_settings_round_trip_preserves_010_runtime_choices(tmp_path: Path) -> None:

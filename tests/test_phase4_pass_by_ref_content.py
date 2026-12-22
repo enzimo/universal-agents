@@ -769,7 +769,7 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
     bridge = SimpleNamespace(
         agent_id="lead-1",
         team_id="team-1",
-        _blob_store=blobs,
+        blob_store=blobs,
         send_delegated_task_request=_send_del,
     )
     lead = SimpleNamespace(
@@ -1090,7 +1090,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
             agent_id="lead-1",
             team_id="team-1",
             _thread_record_store=lambda: real_thread_store,
-            _blob_store=blob_store,
+            blob_store=blob_store,
             send_delegated_task_request=_send_del,
         )
         return SimpleNamespace(
@@ -1162,7 +1162,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
             agent_id="lead-1",
             team_id="team-1",
             thread_store=None,
-            _blob_store=_FailingBlobStore(),
+            blob_store=_FailingBlobStore(),
             send_delegated_task_request=_send_del,
         )),
         task_manager=SimpleNamespace(get_task_info=lambda tid: SimpleNamespace(

@@ -312,6 +312,14 @@ sharedState.authForm = document.getElementById("chat-auth-form");
 
 authenticationState.authInput = document.getElementById("chat-auth-token");
 
+authenticationState.upgradeWarning = document.getElementById("chat-auth-upgrade-warning");
+
+authenticationState.upgradeWarningTitle = document.getElementById("chat-auth-upgrade-title");
+
+authenticationState.upgradeWarningSummary = document.getElementById("chat-auth-upgrade-summary");
+
+authenticationState.upgradeWarningSteps = document.getElementById("chat-auth-upgrade-steps");
+
 sharedState.authReveal = document.getElementById("chat-auth-reveal");
 
 authenticationState.authError = document.getElementById("chat-auth-error");

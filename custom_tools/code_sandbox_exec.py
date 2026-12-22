@@ -2,9 +2,8 @@
 
 This file is executed directly as ``python -I -S code_sandbox_exec.py`` in the
 child process, before the agent-authored command replaces it. It must depend
-only on the Python standard library and must never import project modules:
-the runtime launches it with isolated mode, and container images may strip
-project sources down to compiled ``.pyc`` files.
+only on the Python standard library and must never import project modules
+because the runtime launches it with isolated mode.
 
 Landlock is an allowlist. Everything below a granted directory receives the
 granted rights and nothing else is reachable, including secret files outside

@@ -2106,6 +2106,7 @@ _GOLDEN_CASES_WITH_HIDDEN_FORBIDDEN_SCHEMA_FIELDS = frozenset(
         "lead_delegate_task_with_manager_escalation",
         "compat_lead_delegate_task_with_manager_escalation",
         "supplied_schedule_created_at_only",
+        "supplied_task_answer_message_class",
     }
 )
 

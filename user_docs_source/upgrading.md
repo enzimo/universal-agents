@@ -12,8 +12,10 @@ because it may not read what a newer one saved.
 
 - **From 0.9.x or earlier:** upgrade to `0.10.0` first (following the 0.10
   upgrade notes so all one-time 0.9-to-0.10 conversions complete), then
-  upgrade from `0.10.0` to `0.11.x`. Alternatively, move the team to a fresh
-  instance with the [team transfer](team-transfer.md).
+  upgrade from `0.10.0` to `0.11.x`. Starting `0.11.x` directly on a `0.9.x`
+  or earlier data folder stops before modifying any settings or databases and
+  shows an upgrade-order warning on the Web Chat login splash screen.
+  Alternatively, move the team to a fresh instance with the [team transfer](team-transfer.md).
 - **From 0.10.x to 0.11.x — automatic startup upgrades:**
   - **Activity collector agent query token:** on first start after upgrading,
     the launcher ensures `ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN` is set in

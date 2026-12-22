@@ -520,21 +520,21 @@ def test_credential_lifetime_is_excluded_from_team_transfer_export_and_refused_o
 def test_version_14_settings_export_imports_with_credential_lifetime_default(tmp_path: Path) -> None:
     path, _config = new_instance(tmp_path / "src", "alpha", "team_a")
 
-    class Version14(SettingsSection):
-        schema_version = 14
+    class Version30(SettingsSection):
+        schema_version = 30
 
         def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
             return SectionExport(
                 records=[SettingV1(path=("transport", "queues", "warn_at_percent"), value=75).model_dump(mode="json")]
             )
 
-    bundle = tmp_path / "v14.uat"
+    bundle = tmp_path / "v30.uat"
     export_team(
         export_source(path),
         bundle,
         PASSPHRASE,
         owner_person_id="usr_owner",
-        sections=(Version14(),),
+        sections=(Version30(),),
         key_derivation=new_key_derivation(opslimit=1, memlimit=8192),
     )
     dest = tmp_path / "dst"

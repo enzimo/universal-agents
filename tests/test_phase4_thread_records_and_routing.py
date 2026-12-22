@@ -1368,15 +1368,15 @@ def test_allowed_topologies_config_validation_projection_and_operator_only(tmp_p
 
 
 def test_settings_section_v26_upgrades_v25_exports_and_preserves_allowed_topologies() -> None:
-    """C09: SettingsSection registers v25 -> current upgrade so v25 exports import with default allowed_topologies."""
+    """C09: SettingsSection registers v30 (0.10 baseline) -> current upgrade preserving allowed_topologies."""
 
-    assert SettingsSection.schema_version >= 26
-    doc_v25 = SectionDocumentV1(
+    assert SettingsSection.schema_version >= 30
+    doc_v30 = SectionDocumentV1(
         section="settings",
-        schema_version=25,
+        schema_version=30,
         records=[{"path": ["agent", "blob_retention_days"], "value": 14}],
     )
-    upgraded = upgrade_records(doc_v25, SettingsSection.schema_version)
+    upgraded = upgrade_records(doc_v30, SettingsSection.schema_version)
     assert upgraded == [{"path": ["agent", "blob_retention_days"], "value": 14}]
 
 

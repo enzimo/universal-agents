@@ -34,7 +34,6 @@ from ua_kernel.nats_service_config import (
     local_nats_enabled_from_env,
     local_nats_url,
 )
-from docker.python_entrypoints import resolve_python_entrypoint
 from docker.launch_headless import (
     RuntimeLayoutError,
     build_process_env,
@@ -692,7 +691,7 @@ def build_launch_headless_command(
     command = [
         python_executable or sys.executable,
         "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "docker" / "launch_headless.py")),
+        str(REPO_ROOT / "docker" / "launch_headless.py"),
         "--config",
         str(runtime_config_path),
     ]
@@ -831,6 +830,21 @@ def main() -> int:
     config_path = Path(args.config).expanduser().resolve()
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
+
+    # Refuse pre-0.10 instances before starting Postgres/NATS or running any
+    # precheck/migration, and display the upgrade-in-order warning on the login
+    # splash screen without modifying anything on disk.
+    from runtime_settings.instance_config import inspect_instance_config_version
+
+    try:
+        version_status = inspect_instance_config_version(config_path)
+    except (ValueError, FileNotFoundError) as exc:
+        LOGGER.error("Bundle launch refused. %s", exc)
+        return 2
+    if version_status.requires_intermediate_upgrade:
+        from assistant_gateway.upgrade_guard_web import serve_upgrade_required_splash
+
+        return serve_upgrade_required_splash(version_status, env=os.environ, logger=LOGGER)
 
     try:
         precheck_launch_nats_policy(

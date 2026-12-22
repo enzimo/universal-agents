@@ -210,10 +210,33 @@ def _last_sent(agent: Any, content_type: type) -> MessageEnvelope:
 async def _deliver_claims(sender: Any, receiver: Any) -> None:
     """Hand the receiver the claims the sender sent it (``delegated_work_runtime``)."""
 
+    delivered_ids: set[str] = set()
     for route, envelope in _sent(sender):
         if isinstance(envelope.msg_content, DelegatedTaskClaimedV1) and route == receiver.id:
+            delivered_ids.add(envelope.msg_content.task_id)
             await handle_delegated_task_claimed(
                 receiver, claim=envelope.msg_content, msg_header=envelope.msg_header, msg_meta=envelope.msg_meta
+            )
+    # PR #342 skips emitting task.claimed for synthetic manager_escalation turns; in this
+    # non-Protocol-1 legacy test, record the lead as the holder of any admitted escalation.
+    for info in sender.task_manager.task_state.tasks.values():
+        if info.task.task_id in delivered_ids or info.meta.manager_escalation is None:
+            continue
+        if info.task.parent_task_id and info.header.from_agent_id == receiver.id:
+            await handle_delegated_task_claimed(
+                receiver,
+                claim=DelegatedTaskClaimedV1(
+                    claim_id=f"claim_{info.task.task_id}",
+                    team_id=str(sender.team_id),
+                    task_id=info.task.task_id,
+                    parent_task_id=info.task.parent_task_id,
+                    worker_agent_id=sender.id,
+                    worker_agent_name=sender.name,
+                    worker_named_agent_type=sender.named_agent_type,
+                    claimed_at_utc=NOW,
+                ),
+                msg_header=MessageHeader(from_agent_id=sender.id, to_routing_path=receiver.id),
+                msg_meta=MessageMeta(),
             )
 
 

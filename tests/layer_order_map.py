@@ -617,7 +617,6 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "docker.launch_headless": "DPc",
     "docker.message_hosts": "DPc",
     "docker.nats_service": "DP9s",
-    "docker.python_entrypoints": "DP9s",
     "docker.run_bundle": "DPc",
     "docker.settings_environment": "DP9s",
     "installation_authority.process": "DPc",

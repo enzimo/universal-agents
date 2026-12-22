@@ -405,27 +405,13 @@ def test_removed_nats_auth_env_vars_detection_and_refusal(
 def test_schema_upgrade_drops_null_and_refuses_non_empty_retired_nats_auth(
     tmp_path: Path, migrate, old_version: int, current_version: int
 ) -> None:
-    # Empty/null values from 0.9 templates are dropped cleanly on upgrade.
-    upgraded, steps = migrate(
-        {
-            "schema_version": old_version,
-            "transport": {"nats_user": None, "nats_password": "", "max_deliver": 5},
-        },
-        source_path=tmp_path / "settings.yaml",
-    )
-    assert upgraded["schema_version"] == current_version
-    assert upgraded["transport"] == {"max_deliver": 5}
-    assert any("removed" in step and "transport.nats_user" in step for step in steps)
-
-    # Non-empty values are refused with clear operator-mode guidance.
-    with pytest.raises(ValueError, match="removed in 0.10"):
+    # Pre-0.10 schema versions are refused in 0.11.x so operators upgrade through v0.10.0 first.
+    with pytest.raises(ValueError, match="Run upgrades in order"):
         migrate(
-            {"schema_version": old_version, "transport": {"nats_user": "team_agent"}},
-            source_path=tmp_path / "settings.yaml",
-        )
-    with pytest.raises(ValueError, match="removed in 0.10"):
-        migrate(
-            {"schema_version": old_version, "transport": {"nats_password": "secret"}},
+            {
+                "schema_version": old_version,
+                "transport": {"nats_user": None, "nats_password": "", "max_deliver": 5},
+            },
             source_path=tmp_path / "settings.yaml",
         )
 

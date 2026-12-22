@@ -546,7 +546,10 @@ def server_loader(agent: Any) -> MCPServerTools | None:
 
     from custom_agents.strands_parts import current_parts
 
-    parts = current_parts(agent)
+    try:
+        parts = current_parts(agent)
+    except AttributeError:
+        return None
     return getattr(getattr(parts, "sync", None), "servers", None)
 
 

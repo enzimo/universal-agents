@@ -252,16 +252,16 @@ def test_cutoff_waiting_rule_settings_refused_in_per_type_overrides_and_operator
 
 
 def test_settings_section_v28_upgrades_v27_and_schema_exports_cutoff_fields() -> None:
-    assert SettingsSection.schema_version >= 28  # later versions upgrade v27 the same way
-    doc_v27 = SectionDocumentV1(
+    assert SettingsSection.schema_version >= 30  # later versions upgrade v30 (0.10 baseline) the same way
+    doc_v30 = SectionDocumentV1(
         section="settings",
-        schema_version=27,
+        schema_version=30,
         records=[
             {"path": ["agent", "steering_hold_seconds"], "value": 300},
             {"path": ["agent", "unreachable_overdue_seconds"], "value": 43_200},
         ],
     )
-    upgraded = upgrade_records(doc_v27, SettingsSection.schema_version)
+    upgraded = upgrade_records(doc_v30, SettingsSection.schema_version)
     assert upgraded == [
         {"path": ["agent", "steering_hold_seconds"], "value": 300},
         {"path": ["agent", "unreachable_overdue_seconds"], "value": 43_200},

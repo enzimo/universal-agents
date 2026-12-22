@@ -31,10 +31,10 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from tests.protocol1_work_support import CapturedProtocol1Frame
 from tests.application_test_doubles import application_from as GatewayApplicationFacade
+from tests.shared_test_doubles import RecordingBridge as _FakeBridge
 from tests.test_gateway_telegram_app import (
     TelegramInteractiveApp,
     _FakeApp,
-    _FakeBridge,
     _FakeGateway,
     _config,
     _make_update,

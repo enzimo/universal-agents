@@ -782,6 +782,7 @@ def test_universal_agent_adopt_agent_id_preserves_process_scope_and_updates_subs
         model_fields_set=set(),
         protocol1=AgentProtocol1Collaborators(worker_launch=None),
         task_manager=tm,
+        stores=SimpleNamespace(artifact_repository=None),
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(context_engine=ctx),
         logger=None,
@@ -846,6 +847,7 @@ def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_
         model_fields_set=set(),
         protocol1=AgentProtocol1Collaborators(worker_launch=None),
         task_manager=tm,
+        stores=SimpleNamespace(artifact_repository=None),
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(
             context_engine=_DummyContextEngine("agent_old00001"),

@@ -267,6 +267,12 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     sched = bind_test_scheduler(
         monkeypatch, store=manager.stores.schedule_store, team_id=TEAM, storage_settings=tasks.storage_settings
     )
+    from tests.test_internal_improvement_runtime import _probe_manager_availability
+
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._probe_live_named_agent_type",
+        _probe_manager_availability,
+    )
     world = SimpleNamespace(
         tmp_path=tmp_path,
         manager=manager,

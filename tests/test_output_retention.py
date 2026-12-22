@@ -892,6 +892,24 @@ def test_grace_dry_run_and_real_run_report_tracked_artifact_counts_and_keep_in_u
         exp_ids.append(row.artifact_id)
 
     live_folder = _tool_result(layout, "task_live_ref", EXPIRED)
+    with art_repo._write() as conn:
+        has_objectives = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='objectives'"
+            ).fetchone()
+            is not None
+        )
+        if has_objectives:
+            obj_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(objectives)").fetchall()
+            }
+            if "objective_record_id" in obj_cols:
+                conn.execute(
+                    "INSERT OR REPLACE INTO objectives "
+                    "(objective_record_id, objective_id, team_id, owner_agent_id, title, status, horizon, priority, objective_data, created_at, updated_at) "
+                    "VALUES ('lead_1::obj_live', 'obj_live', 'team_ret', 'lead_1', 'Live Obj', 'active', 'short', 'medium', '{}', ?, ?)",
+                    (_iso(EXPIRED), _iso(EXPIRED)),
+                )
     live_row = art_repo.register_artifact(
         team_id="team_ret",
         storage_path=str(live_folder / "manifest.json"),

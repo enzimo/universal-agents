@@ -172,6 +172,48 @@ function completePermanentTokenEnrollment() {
     });
   }
 
+function showUpgradeWarning(warning) {
+    if (!authenticationState.upgradeWarning) {
+      return;
+    }
+    var title = String((warning && warning.title) || "Run upgrades in order before starting this release");
+    var summary = String(
+      (warning && warning.summary) ||
+        "This data folder comes from an older minor version. Upgrade through the previous minor release first before starting this version."
+    );
+    var steps = Array.isArray(warning && warning.steps) ? warning.steps : [];
+    if (authenticationState.upgradeWarningTitle) {
+      authenticationState.upgradeWarningTitle.textContent = title;
+    }
+    if (authenticationState.upgradeWarningSummary) {
+      authenticationState.upgradeWarningSummary.textContent = summary;
+    }
+    if (authenticationState.upgradeWarningSteps) {
+      authenticationState.upgradeWarningSteps.replaceChildren();
+      for (var i = 0; i < steps.length; i += 1) {
+        var stepText = String(steps[i] || "").trim();
+        if (!stepText) continue;
+        var item = document.createElement("li");
+        item.textContent = stepText;
+        authenticationState.upgradeWarningSteps.appendChild(item);
+      }
+      authenticationState.upgradeWarningSteps.hidden = authenticationState.upgradeWarningSteps.childElementCount === 0;
+    }
+    authenticationState.upgradeWarning.hidden = false;
+    if (sharedState.authForm) {
+      sharedState.authForm.hidden = true;
+    }
+  }
+
+function clearUpgradeWarning() {
+    if (authenticationState.upgradeWarning) {
+      authenticationState.upgradeWarning.hidden = true;
+    }
+    if (sharedState.authForm) {
+      sharedState.authForm.hidden = false;
+    }
+  }
+
 function resumeWebChatSession() {
     // Bound the entire restore, including reading the response body. Until
     // this settles the greeting and form deliberately stay hidden.
@@ -190,6 +232,12 @@ function resumeWebChatSession() {
       return operations.parseApiResponse(response, "Unable to restore the Web Chat session.");
     }).then(function (payload) {
       if (lifecycle.signal.aborted) return;
+      if (payload && payload.upgrade_required) {
+        showUpgradeWarning(payload.upgrade_warning || {});
+        operations.showSignIn();
+        return;
+      }
+      clearUpgradeWarning();
       if (payload) {
         applyAuthenticatedSession(payload);
       } else {
@@ -198,6 +246,7 @@ function resumeWebChatSession() {
       }
     }).catch(function (error) {
       if (lifecycle.signal.aborted) return;
+      clearUpgradeWarning();
       console.warn("ua.web_chat: the Web Chat session could not be restored; showing sign-in", error);
       operations.showSignIn();
     }).finally(function () {

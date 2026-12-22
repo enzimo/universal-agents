@@ -1298,10 +1298,9 @@ class CatalogSSHCredentialMaterialProvider:
       ``0600`` named pipe (FIFO) inside the private session directory.
     - ``SSH_ASKPASS`` points to the tracked package wrapper
       ``runtime_hosting/_ssh_askpass_helper.sh`` (which dispatches to sibling
-      ``_ssh_askpass_helper.py`` or compiled ``_ssh_askpass_helper.pyc``), so
-      nothing executable is ever written under the instance directory (``noexec``
-      mounts keep working) and no session-folder path ever appears on any command
-      line.
+      ``_ssh_askpass_helper.py``), so nothing executable is ever written under
+      the instance directory (``noexec`` mounts keep working) and no
+      session-folder path ever appears on any command line.
     - ``ssh-agent`` runs in command mode (``ssh-agent -a ./s <keeper>``) bound to a
       pipe held by the broker so it exits automatically even if the broker dies
       with ``SIGKILL`` on setgid-``_ssh`` hosts where ``PR_SET_PDEATHSIG`` is

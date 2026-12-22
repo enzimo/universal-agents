@@ -9,12 +9,9 @@ case "$0" in
         ;;
 esac
 
-if [ -f "${helper_dir}/_ssh_askpass_helper.py" ]; then
-    target="${helper_dir}/_ssh_askpass_helper.py"
-elif [ -f "${helper_dir}/_ssh_askpass_helper.pyc" ]; then
-    target="${helper_dir}/_ssh_askpass_helper.pyc"
-else
-    echo "SSH askpass helper not found: ${helper_dir}/_ssh_askpass_helper.py or ${helper_dir}/_ssh_askpass_helper.pyc" >&2
+target="${helper_dir}/_ssh_askpass_helper.py"
+if [ ! -f "${target}" ]; then
+    echo "SSH askpass helper not found: ${target}" >&2
     exit 1
 fi
 
