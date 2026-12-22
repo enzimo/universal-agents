@@ -715,7 +715,7 @@ ending in `*` covers every variable that starts with the text before it.
 | `GEMINI_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for Google Gemini; the team lead and agents. |
 | `ANTHROPIC_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for Anthropic (api.anthropic.com); the team lead and agents. |
 | `LITELLM_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for the OpenAI-compatible model endpoint; the team lead and agents. |
-| `EMBEDDING_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for the embedding service used by memory search; the team lead and agents. |
+| `EMBEDDING_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for the optional embedding service; the team lead and agents. |
 
 #### Web Chat and chat channels
 

@@ -1,4 +1,4 @@
-"""Embedding service abstraction for graph ingestion and retrieval."""
+"""Optional embedding service abstraction for local and OpenAI-compatible embedding backends."""
 
 from __future__ import annotations
 

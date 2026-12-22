@@ -1717,9 +1717,9 @@ paused or being deleted keeps that status. Objective changes from the host
 command line were removed, because they wrote the record from another process
 while the team lead ran.
 
-The memory system has the five stores the README lists, which agents recall
-from (conversation history, user memory, team memory, the memory graph and the
-knowledge base), plus task history:
+The memory system has the four stores the README lists, which agents recall
+from (conversation history, user memory, team memory, and the knowledge base),
+plus task history:
 
 - Conversation history stores durable threads and compaction boundaries. Each
   rolling conversation synopsis caps every summary list (`goals`, `decisions`,
@@ -1870,8 +1870,8 @@ knowledge base), plus task history:
     `summary_attempt_job_id` matches the resolving job) are not queued again
     until their text changes; only ended unsuccessful jobs count toward the 3-attempt
     retry cap per exact fact text version. Derived summaries are intentionally
-    omitted from `pinned_memory` team transfers (like the learned memory graph;
-    regenerated on the destination instance), while team transfer `settings`
+    omitted from `pinned_memory` team transfers (regenerated on the destination
+    instance), while team transfer `settings`
     schema version 24 carries `fact_summary_min_chars` and
     `fact_summary_max_chars`.
   Several requests can change the same memory, and a model's change can arrive
@@ -1902,8 +1902,6 @@ knowledge base), plus task history:
     it reads (`BEGIN IMMEDIATE`, or a transaction advisory lock in PostgreSQL),
     so simultaneous creates get different numbers. Removing expired facts on a
     read takes the lock only when there is something to remove.
-- The memory graph stores episodes, entities, claims, evidence, handoffs, and
-  semantic retrieval data.
 - The knowledge base (`knowledge_base/`, `storage/knowledge_repository.py`) stores
   pages agents and people write together: how-tos, decisions, lessons and
   references, in the team space or one person's own space, with every revision,
@@ -4122,13 +4120,16 @@ gateway's database, so the clean-up is an order in the manager's database
 (`storage/history_cleanup_repository.py`), which both processes already open.
 TeamLead's process deletes the manager's records in one transaction (turns,
 summaries and tags, conversation artifacts and their files, memory-review jobs,
-memory-graph rows, finished tasks and the tasks delegated from them) and leaves
+any residual legacy 0.10.x memory-graph and SQLite vector rows, finished tasks
+and the tasks delegated from them) and leaves
 the order for the gateway; a gateway loop in both authorization modes
 (`assistant_gateway/history_cleanup.py`) deletes the chat transcripts and their
 copies, sends the person an Inbox notice with what was deleted and how it was
 approved, and closes the order. Each side logs a `history_cleanup` access
-event. The manager commits the deleted-row counts and pending vector ids with
-the deletion, so a retry only finishes file and vector removal. It never
+event. The manager commits the deleted-row counts (and empties any retired
+SQLite vector tables) with the deletion, so a retry only finishes remaining
+file or saved-Ask-page removal (and, for an order journaled by an earlier
+release with `case_memory_ids`, empties the retired SQLite vector tables). It never
 replays SQL against a conversation that has started afresh and reused turn
 indexes. The gateway similarly journals its original counts and upload paths
 in `gateway_history_cleanups` in the same transaction as record deletion;
@@ -6899,8 +6900,8 @@ is never sent to another.
   (`lookup_handler` answers `team_keys_allowed: false`), and the runtime asks
   the broker before using any environment variable for a person's task,
   because an environment key is the team's too. Embedding lookups carry
-  `purpose: embedding` and keep the team's key: memory search is the team's
-  service.
+  `purpose: embedding` and keep the team's key: the optional embedding service
+  is shared at the team level.
 - **A person's own model.** On `/auth model me` a person may save their own
   model (`PersonModelProfileV1`: any provider and address, tested first,
   with the address form that answered). Every agent's work for them uses it,

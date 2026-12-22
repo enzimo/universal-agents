@@ -1570,9 +1570,6 @@ the instance-owned auth store. `XAI_OAUTH_ACCESS_TOKEN` and its `_FILE` form
 are ephemeral overrides; `XAI_API_KEY` belongs to API-key workflows and is not
 accepted by the OAuth provider.
 
-If graph memory is enabled, startup fails closed when the configured embedding
-profile drifts from the active persisted graph profile.
-
 ### Prompt caching
 
 Provider prompt caching is enabled by default under `llm.prompt_caching` and

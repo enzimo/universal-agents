@@ -210,7 +210,7 @@ class SqliteCompactionResult:
 
 @lru_cache(maxsize=2)
 def _owned_connection_type(connection_type: type) -> type:
-    # Support both stdlib sqlite3 and pysqlite3 without wrapping their extension API.
+    # Subclass the SQLite connection type directly without wrapping its API.
     class OwnedConnection(connection_type):
         """A repository transaction scope also owns the connection lifetime."""
 
@@ -419,7 +419,7 @@ def _execute_with_schema_retry(
     for attempt in range(1, SCHEMA_CHANGED_ATTEMPTS + 1):
         try:
             return execute(sql, parameters)
-        except Exception as exc:  # the stdlib's or pysqlite3's OperationalError
+        except Exception as exc:  # SQLite OperationalError on schema change
             if attempt >= SCHEMA_CHANGED_ATTEMPTS or "database schema has changed" not in str(exc).lower():
                 raise
             (logger or _LOGGER).warning(
@@ -696,8 +696,8 @@ def ensure_sqlite_column(
     """Add a SQLite column an earlier release's table lacks, tolerating a concurrent process that added it first.
 
     Stores on either backend call ``storage.table_columns.ensure_column``,
-    which uses this for SQLite. Catch the connection's own error class:
-    pysqlite3's OperationalError does not inherit from the stdlib driver's.
+    which uses this for SQLite. Catch the connection's own ``OperationalError``
+    class so custom or test SQLite drivers are handled uniformly.
     """
 
     if column_name in sqlite_column_names(conn, table_name):

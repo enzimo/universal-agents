@@ -10,10 +10,7 @@ def add_memory_parsers(subparsers: Any) -> None:
 
     memory = subparsers.add_parser(
         "memory",
-        help=(
-            "Export or import pinned memories (the team's and people's facts) to move them to a new "
-            "instance; the learned memory graph is not included"
-        ),
+        help="Export or import pinned memories (the team's and people's facts) to move them to a new instance",
     )
     commands = memory.add_subparsers(dest="memory_command", required=True)
     export = commands.add_parser(
