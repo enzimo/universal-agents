@@ -665,3 +665,62 @@ def test_tool_index_hook_stays_byte_stable_across_turns_with_real_agent_skills(
     assert string_agent.system_prompt.index("<available_skills>") < string_agent.system_prompt.index(
         "Your other tools:"
     )
+
+
+def test_default_tools_stay_indexed_in_index_modes_and_shown_in_full_definitions() -> None:
+    from custom_agents.tool_loading import shown_names
+
+    held = functions_of_tools(
+        CATALOG,
+        {"fn:communication", "fn:tool_loading", "fn:schedules", "fn:publishing", "code:python", "code:shell"},
+    )
+    index_agent = SimpleNamespace(
+        id="lead-index",
+        named_agent_type="TeamArchitect",
+        default_tools=("fn:schedules", "fn:publishing", "code:python", "code:shell"),
+        tool_filter={"tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS},
+    )
+    full_agent = SimpleNamespace(
+        id="lead-full",
+        named_agent_type="TeamArchitect",
+        default_tools=("fn:schedules", "fn:publishing", "code:python", "code:shell"),
+        tool_filter={"tool_presentation": "full_definitions"},
+    )
+
+    shown_index = shown_names(index_agent, CATALOG, held, at_start=True)
+    shown_full = shown_names(full_agent, CATALOG, held, at_start=True)
+
+    assert "notify_user" in shown_index
+    for deferred in ("create_scheduled_job", "publish_single_page_site", "python_env", "shell"):
+        assert deferred not in shown_index, f"{deferred} should wait in the index under index_and_scripts"
+        assert deferred in shown_full, f"{deferred} stays shown under full_definitions"
+
+
+def test_indexed_mcp_tools_appear_in_prompt_index_with_capped_descriptions() -> None:
+    fake_mcp_tool = SimpleNamespace(
+        tool_name="crawl4ai_md",
+        tool_spec={
+            "name": "crawl4ai_md",
+            "description": "Fetch a web page and return clean markdown. " + ("Extra prose " * 30),
+            "inputSchema": {
+                "json": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": {"type": "string"},
+                        "fit": {"type": "boolean"},
+                    },
+                }
+            },
+        },
+    )
+    rendered = index_text(
+        CATALOG,
+        [],
+        {},
+        scripts=False,
+        mcp_tools_by_server={"mcp:crawl4ai": {"crawl4ai_md": fake_mcp_tool}},
+    )
+    assert "mcp:crawl4ai" in rendered
+    assert "- crawl4ai_md(url, +1 optional): Fetch a web page and return clean markdown." in rendered
+

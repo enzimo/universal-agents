@@ -176,7 +176,7 @@ class Agent:
 
     async def next_model_call(self) -> set[str]:
         await self.hook.before_model_call(SimpleNamespace(agent=SimpleNamespace(tool_registry=self.registry)))
-        return set(self.registry.dynamic_tools)
+        return set(self.registry.dynamic_tools) | set(self.hook.servers.loaded_tool_map())
 
     def status(self) -> str | None:
         return server_status(self.agent, TOOL_ID)
@@ -286,6 +286,7 @@ async def test_a_refusal_waits_for_an_access_change_not_a_timer(storage, tmp_pat
     broker.answer = TOOLS
     link_an_account(storage)
     assert await agent.next_model_call() == {"tickets_search"}
+    assert set(agent.registry.dynamic_tools) == set(), "index mode holds MCP tools in the index, not active schemas"
     assert agent.status() is None
 
 
@@ -413,12 +414,15 @@ async def test_a_hosted_server_whose_port_was_taken_loads_on_the_next_retry_once
             clock.at(1)
             await hook.before_model_call(event)
 
-            assert set(registry.dynamic_tools) == {"tickets_search"}
+            assert set(hook.servers.loaded_tool_map()) == {"tickets_search"}
+            assert set(registry.dynamic_tools) == set()
             assert len(launches) == 2 and TOOL_ID not in hook.servers._failures
             assert "load_status" not in json.loads(await mcp_connections(action="list", tool_context=None))["connections"][0]
             assert hosting.list_public()[0]["start_failure"] is None
             assert AccessRepository(storage).version(TEAM) == access_version
-            result = await registry.dynamic_tools["tickets_search"].mcp_client.call_tool_async("tu", "search", {"q": "x"})
+            found_ticket = hook.servers.lookup_tool("tickets_search")
+            assert found_ticket is not None
+            result = await found_ticket[1].mcp_client.call_tool_async("tu", "search", {"q": "x"})
             assert result["status"] == "success", result
     finally:
         leftover.close()

@@ -237,58 +237,22 @@ def notify_user(
     attachments: Optional[List[Dict[str, Any]]] = None,
     target: str = "auto",
 ) -> Dict[str, Any]:
-    """
-    Send a user-visible notification through the gateway delivery layer.
+    """Send a user-visible notification through the gateway delivery layer.
 
-    Use this when a task came from GitHub, a schedule, automation, or another
-    non-chat source but you need to proactively tell the human something before
-    the final task response. Prefer `workspace_file_link(path)` (and share its returned
-    authenticated download link in text) when the person asks for a link to a
-    file in their workspace or when a file is large (audio, video, archives, or
-    multi-megabyte documents) instead of sending the whole file as a chat
-    attachment. For small inline binary items such as a screenshot or chart,
-    first save the file under the instance workspace or instance root, then
-    pass an attachment object with the local file path. Do not inline bytes or
-    base64 data in this tool call. The gateway owns final channel delivery,
-    quiet hours, and Telegram/Discord/WhatsApp mechanics.
+    Use for proactive updates from schedules, GitHub, or background work before
+    the final response. For large files or requested file links, share
+    ``workspace_file_link(path)`` in text instead of attaching the file. For small
+    inline media (PNG, JPEG, GIF, WebP), save under the workspace first and pass
+    local paths in ``attachments`` (never inline bytes or base64).
 
     Args:
         message: User-visible notification text.
-        urgency: "normal" or "urgent". Urgent messages can bypass quiet hours
-            when the gateway policy allows urgent delivery.
-        reason: Short reason for auditability, e.g. "github_task_progress".
-        attachments: Optional list of local file references. Each item may be
-            {"path": "screenshots/site.png",
-             "filename": "site.png",
-             "content_type": "image/png",
-             "caption": "Screenshot"}. Only path is required. Attachment kind is
-             derived from the file's media type (only PNG, JPEG, GIF, and WebP
-             are kind "image"; non-XML audio/* and video/* are "audio"/"video";
-             other types including SVG and HEIC are "document"). In Web Chat
-             only PNG, JPEG, GIF, and WebP appear inline as images; save charts
-             and screenshots as PNG (or another of those formats), because SVG
-             and other image formats arrive as downloadable files. Leave kind out,
-             or set content_type when the filename suffix is unknown; a kind
-             that disagrees with the resolved content_type is rejected. Relative
-             paths start in
-             this task's folder; files must be in the person's folder or the
-             shared team/ and agents/ folders. The message stores file
-             references, not binary bytes.
-        target: "auto" follows delivery.notification_routing.mode. The default
-            source_thread_or_default mode routes to the active interactive
-            gateway session when the current task has one, otherwise through
-            the configured proactive delivery target. default_target mode
-            always uses the configured proactive delivery target. "default"
-            uses the default chat of the person this task works for: the
-            configured proactive delivery target for the configured user (and
-            for work for no person), otherwise that person's own task or
-            schedule route; with no route to them the notice is refused, never
-            sent to someone else. "current_thread"
-            requires an active task gateway session and is treated as
-            interactive by the gateway. Memory-class notifications from
-            MemReviewAgent or memory-related reasons are always routed through
-            agent.memory.notifications.delivery_target, regardless of this
-            requested target.
+        urgency: ``"normal"`` or ``"urgent"`` (urgent may bypass quiet hours).
+        reason: Short audit reason (e.g. ``"github_task_progress"``).
+        attachments: Optional list of ``{"path": "...", "filename"?, "content_type"?, "caption"?}``
+            referencing files in the person's folder or shared ``team/``/``agents/``.
+        target: ``"auto"`` (default routing), ``"default"`` (person's proactive target),
+            or ``"current_thread"`` (requires active interactive session).
     """
     agent = get_agent_ref()
     if agent is None:

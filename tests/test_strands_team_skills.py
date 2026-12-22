@@ -369,3 +369,31 @@ def test_mcp_dockerfile_copy_layout_imports_skills_mcp(tmp_path) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"skills_mcp import replay failed:\n{proc.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_bundled_skill_progressive_disclosure_lists_and_reads_references_on_demand() -> None:
+    skill = Skill.from_file(RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR, strict=True)
+    plugin = PromptBoundedAgentSkills(skills=[skill], strict=True)
+    agent = _LocalSkillAgent()
+    await plugin.init_agent(agent)  # type: ignore[arg-type]
+
+    context = ToolContext(
+        tool_use={"toolUseId": "skill-prog-1", "name": "skills", "input": {"skill_name": skill.name}},
+        agent=agent,  # type: ignore[arg-type]
+        invocation_state={},
+    )
+    activated = await plugin.skills._tool_func(skill.name, context)  # type: ignore[attr-defined]
+    assert len(activated) < 12_000, "activation must not inline every references/*.md body"
+    assert "Available references" in activated
+    assert "worker-pools.md" in activated
+    assert "# Bundled Reference:" not in activated
+
+    ref_text = await plugin.skills._tool_func(skill.name, context, "worker-pools")  # type: ignore[attr-defined]
+    assert "worker-pools.md" in ref_text
+    assert str(RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR) not in ref_text
+    assert "Bundled reference: complete" in ref_text
+
+    traversal = await plugin.skills._tool_func(skill.name, context, "../SKILL.md")  # type: ignore[attr-defined]
+    assert "Invalid reference name" in traversal
+

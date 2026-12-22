@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from strands import tool
@@ -364,18 +365,19 @@ def _no_access(tool_id: str, refusal: str) -> dict[str, Any]:
     return {"tool_id": tool_id, "status": STATUS_REFUSED, "reason": refusal, NO_ACCESS_KEY: True}
 
 
-def _mcp_server_answer(agent: Any, catalog: Any, tool_id: str) -> dict[str, Any]:
-    """What use_tools and skills say about an MCP server: nothing loads it, so say what is true.
+def _mcp_server_answer(agent: Any, catalog: Any, tool_id: str, *, for_skill: bool = False) -> dict[str, Any]:
+    """What use_tools and skills say about an MCP server.
 
-    An MCP server has no catalog functions and never waits in on_request; the
-    tool-list sync loads its tools before model calls from the agent's access
-    (``custom_agents.mcp_server_tools``). With authorization on the access
-    decision says whether the agent may use it (a missing grant gets the
-    request_access call); with it off the server shows for the agent types
-    its record names. Loads nothing and grants nothing.
+    With ``tool_presentation`` set to ``index`` or ``index_and_scripts``,
+    connected MCP servers stay in the compact one-line tool index rather than
+    registering full schemas on every turn. Skills report indexed MCP servers
+    as ``in_index``; explicit ``use_tools(tool_ids=['mcp:...'])`` loads their
+    full definitions for the current task (still never granting access).
     """
 
     from custom_agents.mcp_server_tools import server_loader, server_status
+    from custom_agents.tool_loading import loaded_tools
+    from custom_agents.tool_presentation import index_enabled
 
     if _authorization_on(agent):
         refusal = _may_load(agent, catalog, tool_id)
@@ -389,6 +391,13 @@ def _mcp_server_answer(agent: Any, catalog: Any, tool_id: str) -> dict[str, Any]
     shown = sorted(mcp_function_names(catalog, tool_id) & names)
     if shown:
         return {"tool_id": tool_id, "status": STATUS_ALREADY_SHOWN, "functions": shown}
+    servers = server_loader(agent)
+    discovered = sorted(servers.server_tools(tool_id)) if servers is not None and callable(getattr(servers, "server_tools", None)) else []
+    if discovered and index_enabled(agent):
+        if for_skill:
+            return {"tool_id": tool_id, "status": STATUS_IN_INDEX, "functions": discovered}
+        loaded_tools(agent).load([tool_id])
+        return {"tool_id": tool_id, "status": STATUS_LOADED, "functions": discovered}
     result: dict[str, Any] = {"tool_id": tool_id, "status": STATUS_LOADS_ON_ITS_OWN, "reason": MCP_LOADS_ON_ITS_OWN}
     if load_status := server_status(agent, tool_id):
         result["load_status"] = load_status
@@ -563,7 +572,14 @@ def _skill_group_results(agent: Any, catalog: Any, tool_ids: list[str]) -> list[
     servers = mcp_tool_ids(catalog, tool_ids)
     reported: dict[str, dict[str, Any]]
     if index_enabled(agent):
+        from custom_agents.mcp_server_tools import server_loader
+
+        loader = server_loader(agent)
         reported = {tool_id: _index_group(agent, catalog, tool_id) for tool_id in tool_ids if tool_id not in servers}
+        for tool_id in tool_ids:
+            if tool_id in servers and loader is not None and callable(getattr(loader, "server_tools", None)):
+                if loader.server_tools(tool_id):
+                    reported[tool_id] = _mcp_server_answer(agent, catalog, tool_id, for_skill=True)
     else:
         reported = {
             tool_id: _no_access(tool_id, refusal)
@@ -687,7 +703,14 @@ WITHHELD_FUNCTION_ERROR = "Not available with this team's tool presentation sett
 
 
 def _described_entry(
-    name: str, tools: Any, catalog: Any, held: set[str], withheld: frozenset[str], *, scripts: bool
+    name: str,
+    tools: Any,
+    catalog: Any,
+    held: set[str],
+    withheld: frozenset[str],
+    *,
+    scripts: bool,
+    mcp_tools: Mapping[str, tuple[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """What describe_tools answers for one name; a withheld function is not described."""
 
@@ -696,13 +719,20 @@ def _described_entry(
     if name in withheld:
         return {"name": name, "error": WITHHELD_FUNCTION_ERROR}
     tool_def = tools.get(name)
-    if tool_def is None:
-        return {"name": name, "error": "No tool function has this name.", "closest": _closest_names(name, set(tools) - withheld)}
-    entry = described(name, tool_def, catalog, scripts=scripts)
-    entry["you_hold_it"] = name in held
-    if not entry["you_hold_it"]:
-        entry["how_to_get"] = "find_tools shows whether you may use it and how to ask for access."
-    return entry
+    if tool_def is not None:
+        entry = described(name, tool_def, catalog, scripts=scripts)
+        entry["you_hold_it"] = name in held
+        if not entry["you_hold_it"]:
+            entry["how_to_get"] = "find_tools shows whether you may use it and how to ask for access."
+        return entry
+    if mcp_tools and name in mcp_tools:
+        server_tool_id, mcp_tool = mcp_tools[name]
+        entry = described(name, mcp_tool, catalog, scripts=scripts)
+        entry["group"] = server_tool_id
+        entry["you_hold_it"] = True
+        return entry
+    known_names = (set(tools) | set(mcp_tools or ())) - withheld
+    return {"name": name, "error": "No tool function has this name.", "closest": _closest_names(name, known_names)}
 
 
 @tool
@@ -717,6 +747,7 @@ def describe_tools(names: list[str]) -> str:
     """
 
     from custom_agents.access_runtime import runtime_access
+    from custom_agents.mcp_server_tools import server_loader
     from custom_agents.strands_parts import current_parts
     from custom_agents.tool_index import held_functions
     from custom_agents.tool_presentation import scripts_enabled
@@ -733,7 +764,16 @@ def describe_tools(names: list[str]) -> str:
         held = held_functions(agent, current_parts(agent))
         withheld = withheld_functions(agent, catalog)
         scripts = scripts_enabled(agent)
-        results = [_described_entry(name, tools, catalog, held, withheld, scripts=scripts) for name in wanted[:MAX_DESCRIBED]]
+        servers = server_loader(agent)
+        mcp_tools = (
+            servers.loaded_tool_map()
+            if servers is not None and callable(getattr(servers, "loaded_tool_map", None))
+            else {}
+        )
+        results = [
+            _described_entry(name, tools, catalog, held, withheld, scripts=scripts, mcp_tools=mcp_tools)
+            for name in wanted[:MAX_DESCRIBED]
+        ]
         payload: dict[str, Any] = {"tools": results}
         if len(wanted) > MAX_DESCRIBED:
             payload["not_described"] = wanted[MAX_DESCRIBED:]

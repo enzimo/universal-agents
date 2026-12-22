@@ -6211,14 +6211,20 @@ authorization on, an agent starts with its role's standard tools and a
 `BeforeModelCallEvent` hook (`custom_agents/tool_sync.py`) adds and removes the
 functions of the catalog tools it holds for the current task's person, so a
 new grant is usable on the next model call without a restart; the defaults
-only tell TeamLead what to give a new type. The same hook loads the tools of
-each MCP server the agent holds (`mcp:<name>`) through the broker as dynamic
-tools and removes them when the access ends (`custom_agents/mcp_server_tools.py`).
+only tell TeamLead what to give a new type. The same hook discovers the tools of each MCP server the agent holds
+(`mcp:<name>`) through the broker (`custom_agents/mcp_server_tools.py`): in
+`full_definitions` mode they register directly as dynamic tools, while in
+`index` / `index_and_scripts` mode they stay indexed in `MCPServerTools` and
+appear as compact one-line entries in `ToolIndexHook` (callable via
+`call_tool`, direct call, or `describe_tools`, and loadable in full on demand
+via `use_tools`) so adding many MCP servers never bloats Call #1 context.
 With authorization off the role's standard tools and the default tools are the
-agent's tools, and a smaller hook loads the MCP servers meant for its type the
-same way. In both modes the catalog's `on_request` groups (`functions.yaml`) are
-left out until the agent loads them for its task with `use_tools`
-(`custom_agents/tool_loading.py`): TeamLead's standard tools alone were 140
+agent's tools, and a smaller hook manages the MCP servers meant for its type
+the same way. In `full_definitions` mode, `default_tools` stay shown and only
+the catalog's `on_request` groups (`functions.yaml`) wait until `use_tools`;
+in `index` / `index_and_scripts` mode, `default_tools` also wait in the
+compact one-line index so broad agent definitions (such as `TeamArchitect`)
+keep only the catalog's `always_shown` core inline. TeamLead's standard tools alone were 140
 functions, OpenAI models refuse more than 128 tools in one request, and the
 definitions cost about 30,000 tokens per call, while a one-line-per-group list
 in the prompt costs under 1,000. A loaded group stays for the active task (so
@@ -6310,7 +6316,14 @@ callable through `call_tool` instead of loading their definitions.
 
 To cut per-call input tokens alongside tool indexing, task-specific guidance
 that only some requests need lives in bundled skills under
-`custom_agents/skill_templates/` attached by `custom_agents/strands_team.py`:
+`custom_agents/skill_templates/` attached by `custom_agents/strands_team.py`.
+`PromptBoundedAgentSkills.skills(skill_name, reference=None)`
+(`custom_agents/sdk/strands/skills.py`) uses progressive disclosure: activating
+a skill returns only its concise `SKILL.md` plus a compact list of any
+`references/*.md` files, and individual references are loaded on demand via
+`skills(skill_name=..., reference='<file>')` without exposing bundled package
+paths (`secure-credential-workflows` and `runtime-operations-workflows` keep
+core rules in `SKILL.md` and detailed procedures in `references/`).
 `STANDARD_RUNTIME_SKILL_DIRS` for all skills-enabled agents (`xurl`, `hf-cli`,
 `secure-credential-workflows`, `runtime-operations-workflows`,
 `shell-execution-workflows`, `convert-documents-to-markdown`, and

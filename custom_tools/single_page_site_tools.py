@@ -1911,81 +1911,29 @@ def publish_single_page_site(
     site_spec_path: str = "",
     update_site_id: str = "",
 ) -> dict[str, Any]:
-    """
-    Publish a structured single-page website.
+    """Publish a structured single-page website.
 
-    Choose site_kind from article, comparison, how_to, app, or report before
-    composing the JSON spec. article is the default for explanations, reports,
-    reference pages, collections, and other content whose sections can be read
-    independently. comparison is for evaluating alternatives. how_to is only
-    for explicitly requested instructions/checklists or genuinely ordered user
-    actions where sequence affects success. app is for interactive pages whose
-    browser-local state, progress, counters, tasks, or habits are part of the
-    experience. report is only for the coder-critic-team work report; any other
-    report is an article.
+    Load the ``publishing-and-user-guides`` skill for full design themes,
+    shared content components, and spec field details. Pass exactly one of
+    ``site_spec_json`` (JSON object for ``article``, ``comparison``, ``how_to``,
+    or ``app``) or ``site_spec_path`` (relative path up to 2 MB, only for
+    ``site_kind="report"`` publishing ``cct.py stats`` output).
 
-    article, comparison, how_to, and app pages default to the runtime theme
-    (congruent with the main interface) and include an embedded chat. They also
-    accept an optional top-level ``design`` object from the shared visual
-    language (``style``, ``accent``, ``cover``, ``type``, ``layout``) and
-    structured shared content components in ``sections`` (items carrying
-    ``component``) or top-level ``components``. Styles: studio, editorial,
-    blueprint, fieldnotes, dossier, atlas, journal, gazette, glass, console,
-    swiss (all support light and dark mode). Accents: indigo, vermilion, teal,
-    cyan, forest, amber, plum, lime, cobalt, graphite, oxblood, green, rose.
-    Covers: facets, aurora, topo, grid, shapes, pixels, none. Type pairings:
-    literary, classic, modern, technical, scholarly, headline, mono. Layouts:
-    essay, reference, wide. Shared content components: callout, infobox, figure,
-    pullquote, stats, cards, steps, timeline, comparison, checklist (pass either
-    ``{"component": "<name>", "data": {...}}`` or inline component fields; no
-    raw HTML, CSS, style attributes, or JavaScript). Omit ``design`` to stay on
-    the default runtime look; when choosing a design, pick one that fits the
-    subject and stays congruent with the overall style. Unknown design names,
-    unknown component names, unknown fields, or unsafe URLs are refused with a
-    plain error and nothing is written.
+    Args:
+        site_spec_json: JSON object spec (``title``, ``summary``, ``sections``,
+            optional ``design``/``components``/kind-specific fields; no raw HTML/JS).
+            Styles: studio, editorial, blueprint, fieldnotes, dossier, atlas,
+            journal, gazette, glass, console, swiss. Components: callout, infobox,
+            figure, pullquote, stats, cards, steps, timeline, comparison, checklist.
+        site_slug: Optional URL slug hint for a new page.
+        site_kind: ``"article"`` (default), ``"comparison"``, ``"how_to"``,
+            ``"app"``, or ``"report"`` (coder-critic-team stats only).
+        site_spec_path: Workspace path to ``stats.json`` when ``site_kind="report"``.
+        update_site_id: Existing ``site_id`` (or ``site_url``) to update in place.
 
-    report publishes the stats.json that `cct.py stats`
-    wrote: pass site_kind="report" and the file's path in site_spec_path, and
-    leave site_spec_json empty. Relative paths start in the person's folder
-    (agents/ for work for no person), for example
-    coder-critic/<run name>/stats.json; the file is read under the same folder
-    rules as your other file reads and may be up to 2 MB. Passing the
-    statistics as text in site_spec_json works only for small statistics.
-    The page uses the work report's own design (inline CSS, no scripts), takes
-    its title from run.title, and has no embedded chat and no runtime theme.
-    Statistics not in the shape cct.py writes are refused (failure_reason
-    invalid_report_stats) and nothing is written. site_spec_path is refused
-    for every other kind.
-
-    Pass exactly one of site_spec_json and site_spec_path. For every kind but
-    report, site_spec_json is a JSON object. All other kinds may use
-    title, summary, sections, and resources. Optional useful elements include:
-    article: highlights, key_points, and callouts; comparison: options with
-    pros/cons/best_for, comparison_rows with criterion and values, and a
-    recommendation; how_to: safety_notes, materials or supplies, tools, plans,
-    steps with warnings/verification, and assumptions; app: stats,
-    progress_trackers with current/target/unit/step, checklist_items or
-    tasks/habits, and action links. These are choices, not requirements: include
-    only elements supported by the content and omit filler. Empty elements are
-    not rendered.
-
-    Optional section headings can be passed with section_headings or top-level
-    fields such as materials_heading. To publish an existing page again in
-    place, keeping its URL, pass the site_id it returned (or its site_url) in
-    the update_site_id parameter, with the new spec. For a report, pass the same site_spec_path
-    again (after `cct.py stats` has rewritten the file) with update_site_id; do
-    not edit the statistics file. In a site_spec_json spec, the keys
-    update_site_id, existing_site_id, regenerate_site_id, update_site_url,
-    existing_site_url, regenerate_site_url, or update_existing=true with
-    site_id or site_url also name the page; a statistics file that carries
-    them is refused. Only pages made for the same person can be updated. The tool
-    writes index.html into sites/<site_id>/ of the person's folder (agents/
-    for work for no person) and returns the browser URL. Editing that file
-    afterwards does not change the page; it stops the page from being served,
-    so publish again to change it. Anyone with the link can open the page, and
-    only the person it was made for can use its chat. Return the exact
-    returned site_url to the user; do not invent or shorten generated-site
-    URLs, and do not wrap bare URLs in Markdown emphasis.
+    Return the exact ``site_url`` to the user without modifying or wrapping it
+    in Markdown emphasis; republish with ``update_site_id`` instead of editing
+    the generated ``index.html`` file directly.
     """
     source = _spec_text(site_spec_json, site_spec_path, site_kind)
     if isinstance(source, dict):

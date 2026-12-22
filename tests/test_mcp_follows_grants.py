@@ -289,12 +289,17 @@ def model_view(agent: Any) -> tuple[ToolRegistry, Any]:
 
 async def next_model_call(hook: Any, registry: ToolRegistry) -> set[str]:
     await hook.before_model_call(SimpleNamespace(agent=SimpleNamespace(tool_registry=registry)))
-    return {name for name in registry.dynamic_tools if name.startswith("tickets_")}
+    loaded = {name for name in hook.servers.loaded_tool_map() if name.startswith("tickets_")}
+    return {name for name in registry.dynamic_tools if name.startswith("tickets_")} | loaded
 
 
-async def call(agent: Any, registry: ToolRegistry, name: str, tool_use_id: str) -> dict[str, Any]:
+async def call(agent: Any, registry: ToolRegistry, name: str, tool_use_id: str, hook: Any = None) -> dict[str, Any]:
     set_agent_ref(agent)
-    tool = registry.dynamic_tools[name]
+    tool = registry.dynamic_tools.get(name)
+    if tool is None and hook is not None:
+        found = hook.servers.lookup_tool(name)
+        tool = found[1] if found is not None else None
+    assert tool is not None, f"MCP tool {name} not found in registry or index"
     return await tool.mcp_client.call_tool_async(tool_use_id, tool.mcp_tool.name, {})
 
 
@@ -403,15 +408,22 @@ async def test_agents_use_every_function_for_whom_it_was_authorized_and_hand_it_
         world.link(LinkOwnerKind.PERSON, OWNER.person_id, "tickets_owner")
         world.link(LinkOwnerKind.TEAM, TEAM, "tickets_team")
         assert await next_model_call(lead_hook, lead_registry) == {"tickets_search", "tickets_purge_index"}
-        search_tool = lead_registry.dynamic_tools["tickets_search"]
+        assert not any(n.startswith("tickets_") for n in lead_registry.dynamic_tools), (
+            "index mode keeps MCP schemas out of the active tool registry"
+        )
+        found_search = lead_hook.servers.lookup_tool("tickets_search")
+        assert found_search is not None
+        search_tool = found_search[1]
         set_agent_ref(world.lead)
+        described = json.loads(tool_loading.describe_tools(names=["tickets_search"]))["tools"][0]
+        assert described["name"] == "tickets_search" and described["group"] == TOOL_ID and described["you_hold_it"] is True
         [found] = json.loads(tool_loading.find_tools(query="tickets_purge_index"))["tools"]
         assert (found["tool_id"], found["your_level"]) == (TOOL_ID, "full"), "found by its function's name"
         assert found["functions"] == ["tickets_purge_index", "tickets_search"]
         assert "load_status" not in found, "its tools are loaded"
 
-        search = await call(world.lead, lead_registry, "tickets_search", "tu-1")
-        purge = await call(world.lead, lead_registry, "tickets_purge_index", "tu-2")
+        search = await call(world.lead, lead_registry, "tickets_search", "tu-1", hook=lead_hook)
+        purge = await call(world.lead, lead_registry, "tickets_purge_index", "tu-2", hook=lead_hook)
         assert (search["status"], purge["status"]) == ("success", "success"), (search, purge)
         assert world.catalogs.current().resolve_mcp(TOOL_ID, "purge_index").level is AccessLevel.FULL, (
             "nobody confirmed its level; the grant on the whole server covers it"
@@ -446,7 +458,7 @@ async def test_agents_use_every_function_for_whom_it_was_authorized_and_hand_it_
             ),
         )
         assert await next_model_call(lead_hook, lead_registry) == {"tickets_search", "tickets_purge_index"}
-        assert (await call(world.lead, lead_registry, "tickets_search", "tu-4"))["status"] == "success"
+        assert (await call(world.lead, lead_registry, "tickets_search", "tu-4", hook=lead_hook))["status"] == "success"
         assert FakeServer.calls[-1] == ("search", f"Bearer {TEAM_TOKEN}"), (
             "the member has no link of their own, so the team's is used; and no rule reserves the server "
             "for the person who proposed it"
@@ -468,7 +480,7 @@ async def test_agents_use_every_function_for_whom_it_was_authorized_and_hand_it_
         assert asked["status"] == "granted", asked
         worker_registry, worker_hook = model_view(world.worker)
         assert await next_model_call(worker_hook, worker_registry) == {"tickets_search", "tickets_purge_index"}
-        assert (await call(world.worker, worker_registry, "tickets_purge_index", "tu-5"))["status"] == "success"
+        assert (await call(world.worker, worker_registry, "tickets_purge_index", "tu-5", hook=worker_hook))["status"] == "success"
 
         # Revoking TeamArchitect's grant ends its hand-down too.
         work_for(world.lead, OWNER, "task-owner-2")
@@ -477,7 +489,9 @@ async def test_agents_use_every_function_for_whom_it_was_authorized_and_hand_it_
         ]
         world.service.revoke(lead_grant.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id))
         assert await next_model_call(lead_hook, lead_registry) == set()
-        worker_tool = worker_registry.dynamic_tools["tickets_search"]
+        found_worker_tool = worker_hook.servers.lookup_tool("tickets_search")
+        assert found_worker_tool is not None
+        worker_tool = found_worker_tool[1]
         set_agent_ref(world.worker)
         assert refusal(await worker_tool.mcp_client.call_tool_async("tu-6", "search", {}))["reason_code"] == (
             "access_denied"

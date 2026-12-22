@@ -133,15 +133,26 @@ class PromptBoundedAgentSkills(AgentSkills if AgentSkills is not None else objec
         lines.append("</available_skills>")
         return "\n".join(lines)
 
-    async def _format_skill_response(self, skill: Any, sandbox: Any) -> str:
-        """Keep runtime-only package paths out of model-visible skill responses."""
+    async def _format_skill_response(
+        self, skill: Any, sandbox: Any, *, reference: Optional[str] = None
+    ) -> str:
+        """Return a skill's instructions or a single requested reference without exposing bundled package paths."""
+
+        if reference is not None and str(reference).strip():
+            return _read_skill_reference(skill, str(reference).strip())
 
         if not _is_bundled_runtime_skill(skill):
-            return await super()._format_skill_response(skill, sandbox)
+            base = await super()._format_skill_response(skill, sandbox)
+            ref_block = _format_available_references_note(skill)
+            return f"{base}\n\n{ref_block}" if ref_block else base
+
         if not skill.instructions:
             return f"Skill '{skill.name}' activated (no instructions available)."
 
-        parts: list[str] = [_complete_bundled_skill_instructions(skill)]
+        parts: list[str] = [str(skill.instructions)]
+        ref_block = _format_available_references_note(skill)
+        if ref_block:
+            parts.append(ref_block)
         metadata_lines: list[str] = []
         if skill.allowed_tools:
             metadata_lines.append(f"Allowed tools: {', '.join(skill.allowed_tools)}")
@@ -149,15 +160,25 @@ class PromptBoundedAgentSkills(AgentSkills if AgentSkills is not None else objec
             metadata_lines.append(f"Compatibility: {skill.compatibility}")
         metadata_lines.append(
             "Bundled instructions: complete. Do not use file or shell tools to reread "
-            "the runtime package path; reactivate this skill by name if the instructions "
-            "are needed again."
+            "the runtime package path; reactivate this skill by name (or pass reference='<file>') "
+            "if more detail is needed."
         )
         parts.append("\n---\n" + "\n".join(metadata_lines))
         return "\n".join(parts)
 
     @tool(context=True)
-    async def skills(self, skill_name: str, tool_context: ToolContext) -> str:
-        """Load a skill's instructions (after checking an installed skill's integrity)."""
+    async def skills(
+        self,
+        skill_name: str,
+        tool_context: ToolContext,
+        reference: Optional[str] = None,
+    ) -> str:
+        """Load a skill's instructions, or one named reference file from that skill's references/ folder.
+
+        Args:
+            skill_name: Name of the skill to load.
+            reference: Optional reference filename (for example 'worker-pools.md') listed by the skill.
+        """
 
         sdk_agent = tool_context.agent
         # Strands intentionally clears its per-agent filesystem cache when
@@ -204,10 +225,13 @@ class PromptBoundedAgentSkills(AgentSkills if AgentSkills is not None else objec
                     }
                 )
 
-        _LOGGER.debug("skill_name=<%s> | skill activated", skill_name)
+        ref_arg = str(reference).strip() if reference is not None else ""
+        _LOGGER.debug("skill_name=<%s> reference=<%s> | skill activated", skill_name, ref_arg or None)
         self._track_activated_skill(sdk_agent, skill_name)
         await _record_objective_work_skill_activation(runtime_agent, skill_name)
-        response = await self._format_skill_response(found, sdk_agent.sandbox)
+        response = await self._format_skill_response(found, sdk_agent.sandbox, reference=ref_arg or None)
+        if ref_arg:
+            return response
         note = await _load_declared_tool_groups(runtime_agent, found)
         return f"{response}\n\n{note}" if note else response
 
@@ -216,22 +240,94 @@ def is_agent_skills_plugin(plugin: Any) -> bool:
     return AgentSkills is not None and isinstance(plugin, AgentSkills)
 
 
-def _complete_bundled_skill_instructions(skill: Any) -> str:
-    """Inline trusted bundled references because package paths stay model-hidden."""
+def _skill_reference_paths(skill: Any) -> list[Path]:
+    """Return sorted markdown reference files inside ``<skill.path>/references``."""
 
-    instructions = str(skill.instructions or "")
-    if skill.path is None:
-        return instructions
+    if getattr(skill, "path", None) is None:
+        return []
     references_dir = Path(skill.path) / "references"
     if not references_dir.is_dir():
-        return instructions
-    sections = [instructions]
-    for reference_path in sorted(references_dir.glob("*.md")):
-        reference_text = reference_path.read_text(encoding="utf-8").strip()
-        if reference_text:
-            title = reference_path.stem.replace("-", " ").title()
-            sections.append(f"---\n\n# Bundled Reference: {title}\n\n{reference_text}")
-    return "\n\n".join(sections)
+        return []
+    return sorted(p for p in references_dir.glob("*.md") if p.is_file())
+
+
+def _reference_summary(reference_path: Path) -> str:
+    """Short heading or title summary for one reference file."""
+
+    try:
+        for line in reference_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                return stripped.lstrip("#").strip()
+            if stripped:
+                return stripped[:100]
+    except OSError:
+        pass
+    return reference_path.stem.replace("-", " ").title()
+
+
+def _format_available_references_note(skill: Any) -> str:
+    """Build a compact on-demand reference directory for a skill without inlining file bodies."""
+
+    ref_paths = _skill_reference_paths(skill)
+    if not ref_paths:
+        return ""
+    lines = [
+        f"Available references (read on demand with skills(skill_name={skill.name!r}, reference='<file>')):"
+    ]
+    for ref_path in ref_paths:
+        lines.append(f"- `{ref_path.name}`: {_reference_summary(ref_path)}")
+    return "\n".join(lines)
+
+
+def _read_skill_reference(skill: Any, reference: str) -> str:
+    """Safely load one reference file from ``<skill.path>/references`` without leaking bundled paths."""
+
+    ref_paths = _skill_reference_paths(skill)
+    available = [p.name for p in ref_paths]
+    if not ref_paths or getattr(skill, "path", None) is None:
+        return f"Skill '{skill.name}' has no reference files."
+
+    references_root = (Path(skill.path) / "references").resolve()
+    cleaned = reference.strip()
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned.startswith("references/"):
+        cleaned = cleaned[len("references/"):]
+    if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        return (
+            f"Invalid reference name {reference!r} for skill '{skill.name}'. "
+            f"Available references: {', '.join(available)}"
+        )
+
+    candidates = [cleaned] if cleaned.endswith(".md") else [cleaned, f"{cleaned}.md"]
+    target: Path | None = None
+    for candidate in candidates:
+        resolved = (references_root / candidate).resolve()
+        if resolved.parent == references_root and resolved.is_file():
+            target = resolved
+            break
+    if target is None:
+        return (
+            f"Reference {reference!r} not found in skill '{skill.name}'. "
+            f"Available references: {', '.join(available)}"
+        )
+
+    body = target.read_text(encoding="utf-8").strip()
+    footer = (
+        "\n\n---\nBundled reference: complete. Do not use file or shell tools to reread the runtime package path."
+        if _is_bundled_runtime_skill(skill)
+        else ""
+    )
+    return f"# {skill.name} — Reference: {target.name}\n\n{body}{footer}"
+
+
+def _complete_bundled_skill_instructions(skill: Any) -> str:
+    """Return the main bundled skill instructions plus a compact index of on-demand references."""
+
+    instructions = str(skill.instructions or "")
+    ref_block = _format_available_references_note(skill)
+    return f"{instructions}\n\n{ref_block}" if ref_block else instructions
 
 
 async def _load_declared_tool_groups(runtime_agent: Any, skill: Any) -> str:

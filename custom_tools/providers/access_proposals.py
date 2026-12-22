@@ -891,78 +891,30 @@ async def propose_access_change(
 ) -> str:
     """Propose several access changes for one review by an administrator; your task waits.
 
-    Use it when a service is not in the tool catalog (find_tools finds nothing,
-    or a call is refused as an unlisted host), when an existing proposal-written
-    web API tool needs new hosts, routes, credential injections, or a team gate
-    credential, when a proposal-written web API or installed CLI tool is no
-    longer needed, or when you need access nobody can hand on. Items:
-    - tools: new web API tools, each {"tool_id": "http:<name>", "display_name",
-      "description", "hosts": [exact host names], "routes": [{"name",
-      "method", "path", "level"}], "uses_credential": true,
-      "credential_injections": [{"placement": "header", "name": "X-API-Key",
-      "field": "api_key", "template": "{value}"}], "gate_injections":
-      [{"placement": "header"|"query", "name": "X-Gate-Secret", "field":
-      "gate_secret", "template": "{value}"}], "setup": {"external_steps":
-      [{"step_id", "title", "instructions", "url" (https), "verify", "who":
-      "person"|"administrator"}], "prerequisites": [tool ids]}}. Without a
-      route, GET needs read, POST/PUT/PATCH write, DELETE full. gate_injections
-      is optional for a team infrastructure gate (such as a Cloudflare rule)
-      sent on every request to the tool's hosts alongside any account
-      credential; it works with or without uses_credential. setup is optional:
-      steps done outside Universal Agents before linking credentials (such as
-      creating a token), in plain words, no secrets; set_up_tools shows them
-      and waits until they are marked done.
-    - tool_changes: full replacement definitions for existing proposal-written
-      web API tools (control/access/tools/proposed-*.yaml), with the same
-      fields as items in `tools`. Built-in tools and operator hand-written
-      files cannot be changed here. Trusted code compares the current file
-      against your replacement, lists every difference on the review card, and
-      names any existing account or gate links that will have to be linked
-      again with /link.
-    - tool_removals: proposal-written web API (`http:*`) or installed CLI
-      (`cli:*`) tools to remove from the catalog, each {"tool_id": "http:<name>"
-      | "cli:<name>"}. Built-in tools, operator hand-written catalog files, and
-      MCP servers (`mcp:*`, managed through `mcp_connections`) cannot be
-      removed here. Trusted code lists the tool and every active grant, active
-      block, and active account or gate link that approval will revoke. For
-      `cli:*` tools, workspace files under `team/tools/<name>/` are not
-      deleted.
-    - clis: command-line tools, each {"tool_id": "cli:<name>", "display_name",
-      "description", "installed_cli": {"binary_path": "team/tools/<name>/<file>",
-      "sha256", "version", "source_url" (https, optional), "archive_member"
-      (optional), "commands": {"repo.list": "read", "issue.create": "write",
-      "repo.delete": "full"}, "blocked_commands": {"path": "why"},
-      "blocked_flags": [...], "allowed_hosts": [...]}, "credential_injections":
-      [{"placement": "env", "name": "TEA_TOKEN", "field": "token"} or
-      {"placement": "file", "name": ".config/tea/token", "field": "token",
-      "template": "{value}"}], "link_owners": ["person"] | ["person", "team"] |
-      ["team"], "setup": {...}}. Put the program in team/tools/<name>/ first
-      (or give its https download) and use its SHA-256; unlisted commands need
-      full. Classify high-risk commands (deleting, trading, paying) as full.
-      The broker runs a checked copy in the sandbox; agents never see the
-      credential.
-    - mcp_servers: pending MCP connections to install, each {"connection_id",
-      "record_digest"} from mcp_connections(action="list") (its action
-      "propose" does this for a new server in one step). Without grant rows for a server,
-      its proposed agent types and you get full access to all its tools
-      (mcp:<name>), and you may hand it on to workers.
-    - grants: {"agent_type", "target": {"kind": "tool"|"operation"|"tool_set"|
-      "folder", "id"}, "level": "read"|"write"|"full", "lifetime":
-      "until_revoked"|"task", "delegation_depth": 0|1, "reason"}. They serve
-      the work of the person your task works for.
-    - blocks: {"agent_type", "target", "reason"} to restrict a worker.
-    - account_links: {"tool_id", "owner": "team"|"person", "purpose" (your
-      reason in plain words), "link_purpose": "account"|"gate"}: after approval
-      the approver chooses the credential in a form, and your task waits until
-      the forms end; the result says which links exist. For link_purpose "gate",
-      owner must be "team".
-    - data_folders: {"name", "path" (absolute host path), "writable"}.
-    - revoke_grant_ids: grants to remove.
-    Say plainly why in `reason`; the card shows trusted code's own summary of
-    each item. With authorization off, get the person's agreement in the
-    conversation and call with confirmed=true (confirmed=false returns the
-    summary to explain, including the diff rows for `tool_changes` and impact
-    rows for `tool_removals`).
+    Use when adding, updating, or removing catalog web APIs/CLIs, installing
+    pending MCP servers, or requesting grants, blocks, account links, or data
+    folders together. Load ``runtime-operations-workflows`` (reference
+    ``access-and-approvals.md``) or ``secure-credential-workflows`` for full
+    workflow guidance.
+
+    Items:
+    - ``tools``: new ``http:<name>`` tools (``tool_id``, ``display_name``, ``description``,
+      ``hosts``, optional ``routes``, ``uses_credential``, ``credential_injections``,
+      ``gate_injections``, ``setup``). Without routes, GET=read, POST/PUT/PATCH=write, DELETE=full.
+    - ``tool_changes``: full replacement definitions for proposal-written ``http:*`` tools.
+    - ``tool_removals``: ``[{"tool_id": "http:<name>" | "cli:<name>"}]`` for proposal-written tools.
+    - ``clis``: ``cli:<name>`` tools with ``installed_cli`` (``binary_path`` under ``team/tools/<name>/``,
+      ``sha256``, ``version``, ``commands`` map, optional ``blocked_commands``/``blocked_flags``/``allowed_hosts``),
+      optional ``credential_injections``, ``link_owners``, ``setup``.
+    - ``mcp_servers``: ``[{"connection_id", "record_digest"}]`` from ``mcp_connections(action="list")``.
+    - ``grants``: ``{"agent_type", "target": {"kind", "id"}, "level", "lifetime", "delegation_depth", "reason"}``.
+    - ``blocks``: ``{"agent_type", "target", "reason"}``.
+    - ``account_links``: ``{"tool_id", "owner": "team"|"person", "purpose", "link_purpose": "account"|"gate"}``.
+    - ``data_folders``: ``{"name", "path", "writable"}``.
+    - ``revoke_grant_ids``: grant ids to revoke.
+
+    With authorization off, call with ``confirmed=false`` to preview, then
+    ``confirmed=true`` after the person agrees.
     """
 
     from custom_agents.access_runtime import AuthorizationOff

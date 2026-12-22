@@ -214,7 +214,7 @@ class GrantToolSync:
         self._key: tuple[Any, ...] | None = None
         self._expires_at: datetime | None = None
         self.functions = _DynamicFunctions(agent, catalog_names)
-        self.servers = MCPServerTools(agent)
+        self.servers = MCPServerTools(agent, loaded=getattr(parts, "loaded", None))
         self.access_version = 0
         # Every catalog function the grants valid now make usable, shown or not
         # (the tool index lists those not shown, custom_agents.tool_index);
@@ -311,6 +311,7 @@ class MCPServerSync:
         self.servers = MCPServerTools(
             agent,
             shows=lambda record: shown_without_authorization(record, agent_type=agent_type, configured_ids=configured),
+            loaded=getattr(parts, "loaded", None),
         )
         self.functions = _DynamicFunctions(agent, catalog_names)
         # With authorization off the agent holds its definition's tools (decision D8); the tool index lists those not shown.

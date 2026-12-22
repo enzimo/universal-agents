@@ -144,29 +144,43 @@ def _catalog_function_tool(agent: Any, name: str) -> Any | None:
     return next((item for item in getattr(agent, "tools", ()) or () if tool_name(item) == name), None)
 
 
+def _resolve_indexed_mcp_tool(agent: Any, registry: Any, name: str) -> tuple[Any | None, bool]:
+    """Resolve an indexed MCP server tool held by ``server_loader(agent)``."""
+
+    from custom_agents.mcp_server_tools import server_loader
+
+    servers = server_loader(agent)
+    found = servers.lookup_tool(name) if servers is not None else None
+    if found is None:
+        return None, False
+    _server_tool_id, tool = found
+    if not offered(agent, [tool]):
+        return None, False
+    return tool, _registry_lookup(registry, name) is not None
+
+
 def _resolve_target_tool(agent: Any, catalog: Any, registry: Any, name: str) -> tuple[Any | None, bool]:
     """Resolve a target in the callable target set: ``(selected_tool, was_in_registry)``.
 
-    Never searches the Strands registry outside ``catalog.functions`` and
-    ``catalog.function_dispatchers`` so non-catalog tools (skills, MCP tools)
-    can never be selected through ``call_tool`` (active turn-decision
-    ``StructuredOutputTool`` calls are handled explicitly before this helper).
+    Resolves catalog functions, catalog dispatchers, and indexed MCP tools held
+    by ``server_loader(agent)`` (active turn-decision ``StructuredOutputTool``
+    calls are handled explicitly before this helper).
     """
 
     if name in catalog.function_dispatchers:
         reg_tool = _registry_lookup(registry, name)
         return reg_tool, reg_tool is not None
-    if name not in catalog.functions:
-        return None, False
-    if name in getattr(catalog, "not_offered", ()) or name in withheld_functions(agent, catalog):
-        return None, False
-    reg_tool = _registry_lookup(registry, name)
-    if reg_tool is not None:
-        return (reg_tool, True) if offered(agent, [reg_tool]) else (None, True)
-    tool = _catalog_function_tool(agent, name)
-    if tool is None or not offered(agent, [tool]):
-        return None, False
-    return tool, False
+    if name in catalog.functions:
+        if name in getattr(catalog, "not_offered", ()) or name in withheld_functions(agent, catalog):
+            return None, False
+        reg_tool = _registry_lookup(registry, name)
+        if reg_tool is not None:
+            return (reg_tool, True) if offered(agent, [reg_tool]) else (None, True)
+        tool = _catalog_function_tool(agent, name)
+        if tool is None or not offered(agent, [tool]):
+            return None, False
+        return tool, False
+    return _resolve_indexed_mcp_tool(agent, registry, name)
 
 
 def _is_active_structured_output_tool(registry: Any, target: str) -> StructuredOutputTool | None:
@@ -297,7 +311,7 @@ class CallToolHook(HookProvider):
 
         selected_tool, was_in_registry = (
             _resolve_target_tool(self.agent, catalog, registry, target)
-            if _is_callable_target(catalog, target)
+            if (_is_callable_target(catalog, target) or self._is_indexed_mcp_target(target))
             else (None, False)
         )
         if selected_tool is None and self._cancel_unresolved(event, catalog, registry, target, tool_use_id):
@@ -379,6 +393,12 @@ class CallToolHook(HookProvider):
         )
         return True
 
+    def _is_indexed_mcp_target(self, target: str) -> bool:
+        from custom_agents.mcp_server_tools import server_loader
+
+        servers = server_loader(self.agent)
+        return servers is not None and servers.lookup_tool(target) is not None
+
     def _handle_group_target(
         self,
         event: BeforeToolCallEvent,
@@ -386,7 +406,7 @@ class CallToolHook(HookProvider):
         target: str,
         tool_use_id: str,
     ) -> str | None:
-        """Handle a catalog tool group id passed as ``name``: unwrap 1-function groups, expand multi-function groups.
+        """Handle a catalog tool group id or MCP server id passed as ``name``: unwrap 1-tool groups, expand multi-tool groups.
 
         Returns the target name to execute (either unchanged ``target`` or the
         single function name of ``target``), or ``None`` when ``event.cancel_tool``
@@ -397,16 +417,48 @@ class CallToolHook(HookProvider):
             return target
         agent_id = getattr(self.agent, "id", None)
         if target.startswith("mcp:"):
+            from custom_agents.mcp_server_tools import server_loader
+            from custom_agents.tool_index import mcp_group_index_text
+
+            servers = server_loader(self.agent)
+            mcp_tools = servers.server_tools(target) if servers is not None else {}
+            offered_mcp = {n: t for n, t in mcp_tools.items() if offered(self.agent, [t])}
+            if len(offered_mcp) == 1:
+                fn_name = next(iter(offered_mcp))
+                logger.info(
+                    "call_tool unwrapped a single-tool MCP server id. "
+                    "event=call_tool_mcp_group_unwrapped agent_id=%s group=%s target=%s tool_use_id=%s",
+                    agent_id,
+                    target,
+                    fn_name,
+                    tool_use_id or None,
+                )
+                return fn_name
+            if len(offered_mcp) > 1:
+                lines = mcp_group_index_text(catalog, target, offered_mcp)
+                logger.info(
+                    "call_tool expanded an MCP server id into its index lines. "
+                    "event=call_tool_mcp_group_expanded agent_id=%s group=%s functions=%d tool_use_id=%s",
+                    agent_id,
+                    target,
+                    len(offered_mcp),
+                    tool_use_id or None,
+                )
+                event.cancel_tool = (
+                    f"{target} is an MCP server, not a tool function name. "
+                    f"Call one of its tools with {CALL_TOOL_NAME}(name='<tool>', inputs={{...}}):\n{lines}"
+                )
+                return None
             from ua_kernel.ports.tool_catalog import MCP_LOADS_ON_ITS_OWN
 
             logger.info(
-                "call_tool refused an MCP server group id. event=call_tool_mcp_refused agent_id=%s target=%s tool_use_id=%s",
+                "call_tool refused an unavailable MCP server group id. event=call_tool_mcp_refused agent_id=%s target=%s tool_use_id=%s",
                 agent_id,
                 target,
                 tool_use_id or None,
             )
             event.cancel_tool = (
-                f"{target} is an MCP server, not a catalog function; call its tools directly. {MCP_LOADS_ON_ITS_OWN}"
+                f"{target} is an MCP server with no loaded tools available right now; check find_tools or mcp_connections. {MCP_LOADS_ON_ITS_OWN}"
             )
             return None
         if target in CALL_TOOL_PLUGIN_TOOLS:
@@ -530,6 +582,8 @@ class CallToolHook(HookProvider):
             return True
 
         if _is_mcp_tool(catalog, registry, target):
+            if self._is_indexed_mcp_target(target):
+                return False
             logger.info(
                 "call_tool refused an MCP server tool. event=call_tool_mcp_refused agent_id=%s target=%s tool_use_id=%s",
                 agent_id,
