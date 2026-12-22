@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -18,7 +17,6 @@ import pytest
 
 from scripts.upgrade_schema_fixture import is_vector_table
 from storage.config import resolve_storage_settings
-from storage.sqlite_vec_support import load_sqlite_vec, serialize_float32
 from tests import upgrade_schemas
 from tests.upgrade_schemas import (
     _Schemas,
@@ -34,13 +32,13 @@ POSTGRES_FIXTURE = previous_minor_postgres_fixture()
 def test_the_previous_minor_versions_tables_load_into_an_empty_database():
     # What it checks is 0.10's; it changes when UPGRADE_FROM moves to 0.11.
     statements = read_schema_statements(FIXTURE)
-    from storage.memory_graph_repository import sqlite3 as driver
 
-    conn = driver.connect(":memory:")
-    load_sqlite_vec(conn)
+    conn = sqlite3.connect(":memory:")
     conn.isolation_level = None
     conn.execute("BEGIN")
     for statement in statements:
+        if is_vector_table(statement):
+            continue
         conn.execute(statement)
     conn.execute("COMMIT")
 
@@ -54,7 +52,7 @@ def test_the_previous_minor_versions_tables_load_into_an_empty_database():
     } <= names
     # 0.10 ledger entries carry changed_fields.
     assert "changed_fields" in {row[1] for row in conn.execute("PRAGMA table_info(change_ledger)")}
-    assert "memory_graph_vectors" in names
+    assert "memory_graph_vector_records" in names
     # Created only by tests that need the Cedar authorizer built.
     assert "tool_setup_runs" in names
     assert "embedding_profile_id" in {row[1] for row in conn.execute("PRAGMA table_info(memory_entities)")}
@@ -210,56 +208,172 @@ def test_capture_lists_the_tests_its_run_skipped(tmp_path):
 
 
 @pytest.mark.own_database
-def test_historical_vector_table_and_stored_embedding_remain_searchable(tmp_path):
-    from storage.memory_graph_repository import SqliteMemoryGraphRepository, sqlite3 as driver
+def test_upgraded_db_with_unloadable_vec0_entry_opens_stores_runs_cleanup_retention_and_growth_checks(
+    tmp_path: Path,
+) -> None:
+    """An upgraded 0.10.x SQLite database retaining an unloadable vec0 sqlite_master entry and all 12 shadow tables works cleanly across current stores, history cleanup, manager retention, and storage-growth inspection."""
+    from datetime import datetime, timezone
+    from assistant_gateway.storage_growth import _sqlite_top_tables_fallback, sqlite_top_tables
+    from storage.conversation_repository import create_conversation_repository
+    from storage.heartbeat_repository import create_heartbeat_repository
+    from storage.history_cleanup_repository import (
+        ConversationSelectionV1,
+        HistoryCleanupPlanV1,
+        HistoryCleanupRepository,
+    )
+    from storage.knowledge_repository import create_knowledge_repository
+    from storage.manager_retention import build_manager_retention_handlers
+    from storage.person_storage_usage_repository import PersonStorageUsageRepository
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+    from storage.retention_rules import RetentionProcess, RetentionSettingGroup, rules_for_owner
+    from storage.retention_runner import run_retention_pass
+    from storage.task_archive_repository import create_task_archive_repository
 
     statements = read_schema_statements(FIXTURE)
-    # vec0 takes the instance's embedding dimension; the fixture keeps the first one a test created.
-    vector_table = next(statement for statement in statements if is_vector_table(statement))
-    dimension = int(re.search(r"float\[(\d+)\]", vector_table).group(1))
-    embedding = [1.0] + [0.0] * (dimension - 1)
-    path = tmp_path / "memory.db"
-    conn = driver.connect(str(path))
-    load_sqlite_vec(conn)
-    with conn:
-        for statement in statements:
-            conn.execute(statement)
-        # Columns and values written by 0.9, before the current repository opens
-        # the file. Searching must reuse the old table and its stored embedding.
-        conn.execute(
-            "INSERT INTO memory_entities "
-            "(entity_id, subject_id, entity_type, canonical_name, normalized_name, embedding, created_at, updated_at) "
-            "VALUES ('entity_old', 'subject_old', 'concept', 'SQLite', 'sqlite', ?, 'old', 'old')",
-            (json.dumps(embedding),),
-        )
-        conn.execute(
-            "INSERT INTO memory_graph_vector_index_state VALUES ('default', 'sqlite_vec', ?, '0.1.9', 'old', 'old')",
-            (dimension,),
-        )
-        conn.execute(
-            "INSERT INTO memory_graph_vector_records VALUES (1, 'entity', 'entity_old', 'subject_old', NULL, ?, 'old')",
-            (dimension,),
-        )
-        conn.execute(
-            "INSERT INTO memory_graph_vectors "
-            "(rowid, record_kind, record_id, subject_id, embedding_profile_id, embedding) "
-            "VALUES (1, 'entity', 'entity_old', 'subject_old', '', ?)",
-            (serialize_float32(embedding),),
-        )
-        before = conn.execute("SELECT sql FROM sqlite_master WHERE name='memory_graph_vectors'").fetchone()[0]
-    conn.close()
+    vector_stmt = next(stmt for stmt in statements if is_vector_table(stmt))
+    path = tmp_path / "upgraded_vec0.db"
+    shadow_tables = (
+        "memory_graph_vectors_rowids",
+        "memory_graph_vectors_chunks",
+        "memory_graph_vectors_vector_chunks00",
+        "memory_graph_vectors_metadatachunks00",
+        "memory_graph_vectors_metadatachunks01",
+        "memory_graph_vectors_metadatachunks02",
+        "memory_graph_vectors_metadatachunks03",
+        "memory_graph_vectors_metadatatext00",
+        "memory_graph_vectors_metadatatext01",
+        "memory_graph_vectors_metadatatext02",
+        "memory_graph_vectors_metadatatext03",
+        "memory_graph_vectors_info",
+    )
+    conn = sqlite3.connect(str(path))
+    try:
+        with conn:
+            for stmt in statements:
+                if is_vector_table(stmt):
+                    continue
+                conn.execute(stmt)
+            for shadow in shadow_tables:
+                conn.execute(f"CREATE TABLE {shadow} (id INTEGER PRIMARY KEY, payload BLOB)")
+                conn.execute(f"INSERT INTO {shadow} (payload) VALUES (?)", (b"legacy_vec_payload",))
+            conn.execute("PRAGMA writable_schema = ON")
+            conn.execute(
+                "INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) "
+                "VALUES ('table', 'memory_graph_vectors', 'memory_graph_vectors', 0, ?)",
+                (vector_stmt,),
+            )
+            conn.execute("PRAGMA writable_schema = OFF")
+            conn.execute(
+                "INSERT INTO memory_graph_vector_index_state VALUES ('default', 'sqlite_vec', 2, '0.1.9', 'old', 'old')"
+            )
+            conn.execute(
+                "INSERT INTO memory_graph_vector_records "
+                "(vec_rowid, record_kind, record_id, subject_id, embedding_profile_id, embedding_dimension, updated_at) "
+                "VALUES (1, 'case_memory', 'case_legacy_010', 'subj_1', '', 2, '2026-01-01T00:00:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO case_memories (case_memory_id, task_id, conversation_id, case_type, created_at) "
+                "VALUES ('case_legacy_010', 'task_old', 'conv_old', 'task', '2026-01-01T00:00:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO task_turn_deltas (delta_id, task_id, conversation_id, source_kind, turn_kind, extracted_at) "
+                "VALUES ('d_old', 'task_old', 'conv_old', 'turn', 'summary', '2026-01-01T00:00:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO task_state_snapshots (snapshot_id, task_id, conversation_id, through_turn_index, created_at) "
+                "VALUES ('s_1', 'task_snap', 'conv_keep', 1, '2026-01-01T00:00:00+00:00'), "
+                "('s_2', 'task_snap', 'conv_keep', 2, '2026-01-02T00:00:00+00:00')"
+            )
+    finally:
+        conn.close()
 
-    repo = SqliteMemoryGraphRepository(str(path))
-    found = repo.search_entities_by_embedding(subject_id="subject_old", query_embedding=embedding)
-    assert [entity.entity_id for entity in found] == ["entity_old"]
-    with repo._connect() as current:
-        load_sqlite_vec(current)
-        assert current.execute("SELECT sql FROM sqlite_master WHERE name='memory_graph_vectors'").fetchone()[0] == before
-        assert current.execute("SELECT COUNT(*) FROM memory_graph_vectors").fetchone()[0] == 1
+    # 1. Open active current stores against the upgraded DB holding an unloadable vec0 entry.
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(path)}}, base_dir=str(tmp_path))
+    create_conversation_repository(settings, logger=logging.getLogger("test.vec0"), artifacts_dir=tmp_path / "art")
+    create_task_archive_repository(settings, logger=logging.getLogger("test.vec0"))
+    create_pinned_memory_repository(settings, logger=logging.getLogger("test.vec0"))
+    create_knowledge_repository(settings)
+    create_heartbeat_repository(settings, logger=logging.getLogger("test.vec0"))
+    PersonStorageUsageRepository(settings)
+    cleanup_repo = HistoryCleanupRepository(settings)
+
+    # 2. Storage-growth table inspection (dbstat and non-dbstat fallback) skips unloadable vec0 cleanly.
+    top_report = sqlite_top_tables(path, limit=10)
+    assert isinstance(top_report.tables, tuple)
+    with sqlite3.connect(str(path)) as check_conn:
+        fallback_report = _sqlite_top_tables_fallback(check_conn, limit=10)
+        assert fallback_report.approximate is True
+        assert all(tbl != "memory_graph_vectors" for tbl, _ in fallback_report.tables)
+
+    # 3. Manager retention prunes legacy task_state_snapshots safely with unloadable vec0 present.
+    handlers = build_manager_retention_handlers(settings)
+    rules = tuple(r for r in rules_for_owner(RetentionProcess.MANAGER) if r.rule_id == "task_state_snapshots_cap")
+    outcome = run_retention_pass(
+        owner=RetentionProcess.MANAGER,
+        rules=rules,
+        handlers=handlers,
+        group_days={
+            RetentionSettingGroup.QUIET_SCHEDULED_RUNS.value: 14,
+            RetentionSettingGroup.AUDIT_AND_ACCESS.value: 90,
+            RetentionSettingGroup.EXECUTION_RECORDS.value: 60,
+        },
+        record_path=tmp_path / "state" / "retention_run_manager.json",
+        dry_run_override=False,
+        now=datetime(2026, 12, 22, tzinfo=timezone.utc),
+    )
+    assert outcome.succeeded is True
+    with sqlite3.connect(str(path)) as check_conn:
+        remaining_snaps = [r[0] for r in check_conn.execute("SELECT snapshot_id FROM task_state_snapshots").fetchall()]
+        assert remaining_snaps == ["s_2"]
+
+    # 4. History cleanup purges case_memories, task_turn_deltas, metadata tables, and all 12 vec0 shadow tables.
+    now_iso = "2026-12-22T00:00:00+00:00"
+    expires_iso = "2026-12-29T00:00:00+00:00"
+    plan = HistoryCleanupPlanV1(
+        order_id="ord_vec0_upgrade",
+        team_id="team_1",
+        person_id="person_1",
+        actor_agent_id="lead_1",
+        actor_agent_type="TeamArchitect",
+        source_task_id="task_cleanup",
+        authority_mode="agreement",
+        what="conversations",
+        created_at=now_iso,
+        expires_at=expires_iso,
+        selected_at=now_iso,
+        conversations=(
+            ConversationSelectionV1(
+                conversation_id="conv_old",
+                whole=True,
+                through_turn_index=1,
+                turns=1,
+                first_at="2026-01-01T00:00:00+00:00",
+                last_at="2026-01-01T00:00:00+00:00",
+                text_chars=10,
+            ),
+        ),
+    )
+    cleanup_repo.save_plan(plan, at=datetime(2026, 12, 22, tzinfo=timezone.utc))
+    assert cleanup_repo.start_deleting(
+        "ord_vec0_upgrade",
+        approval={"mode": "agreement"},
+        artifact_paths=[],
+        at=datetime(2026, 12, 22, tzinfo=timezone.utc),
+    )
+    cleanup_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=["task_old"])
+    with sqlite3.connect(str(path)) as check_conn:
+        assert check_conn.execute("SELECT COUNT(*) FROM case_memories").fetchone()[0] == 0
+        assert check_conn.execute("SELECT COUNT(*) FROM task_turn_deltas").fetchone()[0] == 0
+        assert check_conn.execute("SELECT COUNT(*) FROM memory_graph_vector_records").fetchone()[0] == 0
+        assert check_conn.execute("SELECT COUNT(*) FROM memory_graph_vector_index_state").fetchone()[0] == 0
+        for shadow in shadow_tables:
+            assert check_conn.execute(f"SELECT COUNT(*) FROM {shadow}").fetchone()[0] == 0, shadow
 
 
-def test_configured_alternate_driver_seeds_and_captures_the_real_memory_store(tmp_path, monkeypatch):
-    import storage.memory_graph_repository as memory
+def test_configured_alternate_driver_seeds_and_captures_an_active_store(tmp_path, monkeypatch):
+    from functools import partial
+    import storage.repository_base as repo_base
+    from storage.heartbeat_repository import create_heartbeat_repository
 
     # A separate module has a separate connect attribute, as pysqlite3 does.
     driver = ModuleType("alternate_sqlite")
@@ -267,7 +381,7 @@ def test_configured_alternate_driver_seeds_and_captures_the_real_memory_store(tm
     driver.connect = upgrade_schemas._original_connect
     monkeypatch.setattr(upgrade_schemas, "_DRIVERS", (driver,))
     monkeypatch.setitem(upgrade_schemas._ORIGINAL_CONNECTS, driver, driver.connect)
-    monkeypatch.setattr(memory, "sqlite3", driver)
+    monkeypatch.setattr(repo_base, "connect_sqlite", partial(repo_base.connect_sqlite, sqlite_module=driver))
     fixture = tmp_path / "older.sql"
     fixture.write_text("CREATE TABLE older (value TEXT);\n")
     capture = tmp_path / "capture.sql"
@@ -278,13 +392,15 @@ def test_configured_alternate_driver_seeds_and_captures_the_real_memory_store(tm
     )
     upgrade_schemas.pytest_configure(config)
     try:
-        repo = memory.SqliteMemoryGraphRepository(str(tmp_path / "memory.db"), vector_enabled=False)
+        db_path = tmp_path / "heartbeat.db"
+        settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+        repo = create_heartbeat_repository(settings, logger=logging.getLogger("test.alt_driver"))
         with repo._connect() as conn:
             assert "older" in _tables(conn)
     finally:
         upgrade_schemas.pytest_unconfigure(config)
     plugins[0].pytest_sessionfinish(session=SimpleNamespace(exitstatus=0), exitstatus=0)
-    assert any("CREATE TABLE IF NOT EXISTS memory_entities" in statement for statement in read_schema_statements(capture))
+    assert any("CREATE TABLE IF NOT EXISTS heartbeat_items" in statement for statement in read_schema_statements(capture))
     assert driver.connect is upgrade_schemas._original_connect
 
 
@@ -629,9 +745,10 @@ def test_previous_minor_conversation_store_upgrades_epoch_snapshot_columns_and_w
     statements = read_schema_statements(FIXTURE)
     db_path = tmp_path / "upgraded_conv.db"
     conn = sqlite3.connect(str(db_path))
-    load_sqlite_vec(conn)
     with conn:
         for statement in statements:
+            if is_vector_table(statement):
+                continue
             conn.execute(statement)
         conn.execute(
             """
@@ -731,10 +848,11 @@ def test_previous_minor_departure_and_pinned_memory_stores_add_epoch_columns_wit
     def _seed_09_db(name: str) -> Path:
         db_path = tmp_path / name
         conn = sqlite3.connect(str(db_path))
-        load_sqlite_vec(conn)
         try:
             with conn:
                 for stmt in statements:
+                    if is_vector_table(stmt):
+                        continue
                     conn.execute(stmt)
                 conn.execute(
                     "INSERT INTO conversation_threads "

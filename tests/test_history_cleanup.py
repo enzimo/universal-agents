@@ -454,8 +454,12 @@ def _seed_legacy_case_memories_and_vector_tables(
             "memory_graph_vectors_vector_chunks00",
             "memory_graph_vectors_metadatachunks00",
             "memory_graph_vectors_metadatachunks01",
+            "memory_graph_vectors_metadatachunks02",
+            "memory_graph_vectors_metadatachunks03",
             "memory_graph_vectors_metadatatext00",
             "memory_graph_vectors_metadatatext01",
+            "memory_graph_vectors_metadatatext02",
+            "memory_graph_vectors_metadatatext03",
             "memory_graph_vectors_info",
         ):
             conn.execute(f"CREATE TABLE IF NOT EXISTS {tbl} (id INTEGER PRIMARY KEY, payload BLOB)")
@@ -483,8 +487,12 @@ def _seed_legacy_case_memories_and_vector_tables(
                 "memory_graph_vectors_vector_chunks00",
                 "memory_graph_vectors_metadatachunks00",
                 "memory_graph_vectors_metadatachunks01",
+                "memory_graph_vectors_metadatachunks02",
+                "memory_graph_vectors_metadatachunks03",
                 "memory_graph_vectors_metadatatext00",
                 "memory_graph_vectors_metadatatext01",
+                "memory_graph_vectors_metadatatext02",
+                "memory_graph_vectors_metadatatext03",
                 "memory_graph_vectors_info",
             ):
                 conn.execute(f"INSERT INTO {tbl} (payload) VALUES (?)", (payload,))
@@ -1199,7 +1207,7 @@ def test_f19_age_based_cleanup_deletes_saved_ask_pages_spanning_cutoff_and_keeps
 def test_history_cleanup_purges_legacy_sqlite_vectors_without_sqlite_vec_for_new_and_journaled_orders(
     tmp_path: Path,
 ) -> None:
-    """C01: History cleanup purges legacy SQLite vec0 shadow/metadata rows without sqlite-vec for both fresh orders and unfinished pre-upgrade orders."""
+    """History cleanup purges legacy SQLite vec0 shadow/metadata rows without sqlite-vec for both fresh orders and unfinished pre-upgrade orders."""
     import sqlite3
     from custom_agents import history_cleanup
 
@@ -1239,6 +1247,10 @@ def test_history_cleanup_purges_legacy_sqlite_vectors_without_sqlite_vec_for_new
     assert _sql(agent, "SELECT * FROM memory_graph_vectors_rowids") == []
     assert _sql(agent, "SELECT * FROM memory_graph_vectors_vector_chunks00") == []
     assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatatext01") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatachunks02") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatachunks03") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatatext02") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatatext03") == []
     assert _sql(agent, "SELECT * FROM memory_graph_vectors_info") == []
     with sqlite3.connect(db_path) as conn:
         conn.execute("VACUUM")

@@ -48,7 +48,6 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from storage.sqlite_vec_support import load_sqlite_vec  # noqa: E402
 
 HEADER = """-- Oldest form of every table, index and trigger the {label} releases created (SQLite),
 -- with the columns they added when a store opened, for tests that start from an
@@ -118,9 +117,11 @@ def build(statements: list[str]) -> sqlite3.Connection:
         driver = sqlite3
     conn: sqlite3.Connection = driver.connect(":memory:")
     try:
-        if any(is_vector_table(statement) for statement in statements):
-            load_sqlite_vec(conn)
         for statement in sorted(statements, key=_replay_order):
+            if is_vector_table(statement):
+                # Retired sqlite-vec virtual tables from 0.10.x fixtures cannot be
+                # instantiated without the removed sqlite-vec extension.
+                continue
             try:
                 conn.execute(statement)
             except driver.OperationalError as exc:

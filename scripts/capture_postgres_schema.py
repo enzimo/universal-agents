@@ -85,7 +85,6 @@ _SKIP_STORAGE_MODULES = frozenset(
         "schema_setup",
         "sql_dialect",
         "sqlite_connection",
-        "sqlite_vec_support",
         "table_columns",
     }
 )

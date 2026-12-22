@@ -40,7 +40,6 @@ from storage.gateway_state_repository import create_gateway_state_repository
 from storage.heartbeat_repository import create_heartbeat_repository
 from storage.history_cleanup_repository import HistoryCleanupRepository
 from storage.knowledge_repository import create_knowledge_repository
-from storage.memory_graph_repository import create_memory_graph_repository
 from storage.memory_review_repository import create_memory_review_repository
 from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
@@ -58,7 +57,6 @@ from storage.scheduled_run_problems import ScheduledRunProblems
 from storage.solution_variation_repository import create_solution_variation_repository
 from storage.sqlite_connection import connect_sqlite
 from storage.stuck_work_repository import StuckWorkRepository
-from storage.table_columns import table_column_names
 from storage.task_archive_repository import create_task_archive_repository
 from storage.tool_setup_run_repository import ToolSetupRunRepository
 from storage.worker_handback_repository import WorkerHandbackRepository
@@ -84,7 +82,6 @@ STORES: dict[str, Callable[[StorageSettings, Path], object]] = {
     "heartbeat": lambda settings, _tmp: create_heartbeat_repository(settings),
     "history_cleanup": lambda settings, _tmp: HistoryCleanupRepository(settings),
     "knowledge": lambda settings, _tmp: create_knowledge_repository(settings),
-    "memory_graph": lambda settings, _tmp: create_memory_graph_repository(settings),
     "memory_review": lambda settings, _tmp: create_memory_review_repository(settings),
     "objective": lambda settings, _tmp: create_objective_repository(settings),
     "objective_work": lambda settings, _tmp: create_objective_work_repository(settings),
@@ -236,30 +233,6 @@ def test_processes_opening_a_store_at_once_all_start(store, postgres_settings, t
 
     _make_older(postgres_settings, {})
     assert _open_at_once(store, postgres_settings, tmp_path) == []
-
-
-@pytest.mark.live
-@pytest.mark.postgres
-def test_processes_upgrading_older_memory_graph_tables_at_once_all_start_and_log_each_column_once(
-    postgres_settings, tmp_path, caplog
-):
-    """Indexes were created before the columns were added, and two openers deadlocked on the tables.
-
-    Openers that both found a column missing also both logged adding it.
-    """
-
-    create_memory_graph_repository(postgres_settings)
-    older = {table: ["embedding_profile_id"] for table in ("case_memories", "memory_entities", "memory_claims")}
-    _make_older(postgres_settings, older)
-
-    with caplog.at_level(logging.INFO):
-        assert _open_at_once("memory_graph", postgres_settings, tmp_path) == []
-
-    added = sorted(record.getMessage().rsplit("table=", 1)[1] for record in caplog.records if ADDED in record.getMessage())
-    assert added == [f"{table} column=embedding_profile_id" for table in sorted(older)]
-    with _connect(postgres_settings) as conn:
-        for table in older:
-            assert "embedding_profile_id" in table_column_names(conn, table)
 
 
 def test_f10_ensure_replay_ledger_table_acquires_module_advisory_lock_on_postgres() -> None:

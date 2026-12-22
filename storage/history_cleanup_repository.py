@@ -18,10 +18,12 @@ approved, and leaves the order for the gateway, which deletes its own
 records, sends the person a notice and closes the order
 (``assistant_gateway.history_cleanup``). No message on the wire is needed.
 
-The manager records the deletion result and pending vector ids in the same
-transaction as the deleted rows. A retry resumes its file/vector effects
-without running the SQL deletion again, even when a conversation has since
-started afresh and reused its turn indexes.
+The manager records the deletion result and empties any retired legacy SQLite
+memory-graph vector tables in the same transaction as the deleted rows. A retry
+resumes remaining file or saved-Ask-page effects without running the SQL
+deletion again, even when a conversation has since started afresh and reused
+its turn indexes. An order journaled by an earlier release with pending
+``case_memory_ids`` also empties the retired vector tables when finished.
 
 The manager deletes conversation, archived-task, and memory-review records by
 calling each owning repository's in-transaction command on the same connection,
@@ -724,9 +726,10 @@ class HistoryCleanupRepository(DualBackendStore):
 
         ``task_ids`` are the finished tasks to delete (``task_ids_to_delete``),
         and ``turn_task_ids`` the tasks of the deleted turns and of the tasks
-        delegated from them (memory-graph rows are kept by task). The approved
-        order journals its result and pending vector ids atomically here;
-        repeating the call returns that result without deleting again.
+        delegated from them (legacy memory-graph rows are kept by task). The
+        approved order empties any retired SQLite vector tables and journals
+        its result atomically here; repeating the call returns that result
+        without deleting again.
         """
 
         counts: dict[str, int] = {}

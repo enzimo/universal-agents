@@ -311,8 +311,6 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.manager_control_runtime": "DP9s",
     "custom_agents.mcp_hosting_changes": "DP5",
     "custom_agents.mcp_server_tools": "DP7a",
-    "custom_agents.memory_graph_embedding_profile_runtime": "DP8",
-    "custom_agents.memory_graph_entity_resolution": "DP8",
     "custom_agents.memory_plugins": "DP8",
     "custom_agents.memory_plugins.base": "DP8",
     "custom_agents.memory_plugins.hydration": "DP8",
