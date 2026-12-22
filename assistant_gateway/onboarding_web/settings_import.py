@@ -283,7 +283,10 @@ def read_onboarding_import(filename: str, content: str) -> ImportedSettings:
     for field in FIELDS:
         _import_field(raw, field, values=values, skipped=skipped, consumed=consumed)
     if isinstance(values.get("embedding"), Mapping):
-        values["embedding_enabled"] = embedding_is_configured(values["embedding"].get("api_base"))
+        values["embedding_enabled"] = embedding_is_configured(
+            values["embedding"].get("api_base"),
+            values["embedding"].get("provider"),
+        )
     removed = _removed_paths(raw)
     skipped = [
         *(SkippedSetting(path, REASON_REMOVED) for path in removed),

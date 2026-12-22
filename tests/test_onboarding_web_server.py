@@ -853,3 +853,104 @@ embedding:
     assert loaded.embedding.model_id == "text-embedding-3-small"
     assert loaded.embedding.api_base == "https://embeddings.example.test/v1"
     assert loaded.embedding.dimensions == 1536
+
+
+@pytest.mark.asyncio
+async def test_onboarding_preserves_local_embedding_provider_on_import_and_bootstrap_enables_configured_base(
+    tmp_path: Path,
+) -> None:
+    """Importing embedding.provider=local keeps embeddings on through completion, and /api/bootstrap reflects configured embedding.api_base."""
+    from assistant_gateway.onboarding_engine import OnboardingTemplate, normalize_onboarding_answers
+    from config_loader import CONFIG_SCHEMA_VERSION
+
+    # 1. Local provider without api_base counts as configured.
+    local_template = OnboardingTemplate(
+        team_id="team_local",
+        embedding_provider="local",
+        embedding_api_base=None,
+    )
+    assert normalize_onboarding_answers({}, local_template)["embedding_enabled"] is True
+
+    # 2. /api/bootstrap reports embedding_enabled=True when base_config sets embedding.api_base.
+    base_cfg_path = tmp_path / "base_config.yaml"
+    base_cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": CONFIG_SCHEMA_VERSION,
+                "embedding": {
+                    "provider": "openai_compatible",
+                    "model_id": "text-embedding-3-small",
+                    "api_base": "https://embeddings.example.test/v1",
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    bootstrap_service = OnboardingWebService(
+        OnboardingWebSettings(
+            host="127.0.0.1",
+            port=18090,
+            instance_root=str(tmp_path / "bootstrap_inst"),
+            base_config=str(base_cfg_path),
+            restart_on_complete=False,
+        )
+    )
+    async with TestClient(TestServer(bootstrap_service.build_app())) as client:
+        bootstrap = await (await client.get("/api/bootstrap")).json()
+        assert bootstrap["embedding_enabled"] is True
+        assert bootstrap["embedding"]["api_base"] == "https://embeddings.example.test/v1"
+
+    # 3. Importing a legacy instance_config.yaml with memory_graph_enabled=true and
+    #    embedding={provider: local, api_base: null} keeps embeddings enabled through completion.
+    local_root = tmp_path / "local_inst"
+    local_service = OnboardingWebService(
+        OnboardingWebSettings(
+            host="127.0.0.1",
+            port=18090,
+            instance_root=str(local_root),
+            restart_on_complete=False,
+        )
+    )
+    legacy_local_yaml = """schema_version: 20
+instance_name: old_local
+instance_root: /srv/old_local
+gateway:
+  team_id: team_local
+user:
+  timezone: UTC
+agent:
+  memory_graph_enabled: true
+embedding:
+  provider: local
+  model_id: harrier-oss-v1-0.6b
+  api_base: null
+"""
+    async with TestClient(TestServer(local_service.build_app())) as client:
+        import_resp = await client.post(
+            "/api/onboarding/import-config",
+            json={"filename": "instance_config.yaml", "content": legacy_local_yaml},
+        )
+        imported = await import_resp.json()
+        assert import_resp.status == 200
+        settings = imported["settings"]
+        assert settings["embedding_enabled"] is True
+        assert settings["embedding"]["provider"] == "local"
+        assert settings["embedding"]["api_base"] is None
+
+        complete_resp = await client.post(
+            "/api/onboarding/complete",
+            json=_finalize_answers(
+                team_id=settings["team_id"],
+                embedding_enabled=settings["embedding_enabled"],
+                embedding_provider=settings["embedding"]["provider"],
+                embedding_model_id=settings["embedding"]["model_id"],
+                embedding_api_base=settings["embedding"]["api_base"],
+            ),
+        )
+        assert complete_resp.status == 200
+
+    loaded = GatewayInstanceConfig.load(local_root / "instance_config.yaml")
+    assert loaded.embedding.provider == "local"
+    assert loaded.embedding.model_id == "harrier-oss-v1-0.6b"
+    assert loaded.embedding.api_base is None

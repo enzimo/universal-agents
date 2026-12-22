@@ -992,7 +992,10 @@ class OnboardingWebService:
             "supports_file_input": template.supports_file_input,
             "model_capabilities": template.model_capabilities,
             "llm_failover": template.llm_failover,
-            "embedding_enabled": embedding_is_configured(template.embedding_api_base),
+            "embedding_enabled": embedding_is_configured(
+                template.embedding_api_base,
+                template.embedding_provider,
+            ),
             "embedding": {
                 "provider": template.embedding_provider,
                 "model_id": template.embedding_model_id,

@@ -646,7 +646,10 @@ def normalize_onboarding_answers(raw_answers: Mapping[str, Any], template: Any) 
         "llm_failover": llm_failover,
         "embedding_enabled": _bool_value(
             raw_answers.get("embedding_enabled"),
-            embedding_is_configured(template.embedding_api_base),
+            embedding_is_configured(
+                template.embedding_api_base,
+                template.embedding_provider,
+            ),
         ),
         "embedding_provider": str(answer_or_template("embedding_provider", template, "embedding_provider", "") or "").strip(),
         "embedding_model_id": str(answer_or_template("embedding_model_id", template, "embedding_model_id", "") or "").strip(),
@@ -1468,10 +1471,12 @@ def _value_or_default(raw: Any, default: Any) -> Any:
     return default if raw is None else raw
 
 
-def embedding_is_configured(api_base: Any) -> bool:
-    """Return True when an embedding endpoint base URL is explicitly configured."""
+def embedding_is_configured(api_base: Any, provider: Any = None) -> bool:
+    """Return True when an embedding endpoint or local embedding provider is configured."""
 
-    return bool(str(api_base or "").strip())
+    if bool(str(api_base or "").strip()):
+        return True
+    return str(provider or "").strip().lower() == "local"
 
 
 def _bool_value(value: Any, default: bool) -> bool:

@@ -246,9 +246,9 @@ Key ownership boundaries and guarded exceptions enforced by
     `storage.execution_control_repository`, `storage.gateway_state_repository`,
     `storage.knowledge_repository`,
     `storage.thread_record_sql`, `storage.work_ledger_sql`). Own-table helpers that
-    accept a table parameter (`_put_immutable`, `_rename_or_copy_column`,
-    `import_rows`) must validate the parameter against an allowlist constant before
-    executing SQL and must not reassign the parameter.
+    accept a table parameter (`_put_immutable`, `import_rows`) must validate the
+    parameter against an allowlist constant before executing SQL and must not
+    reassign the parameter.
 
 Shared storage infrastructure under `storage/` eliminates duplicated SQLite/PostgreSQL
 boilerplate while keeping both backends, every `ensure_*_schema` and `ADD COLUMN`
@@ -6123,8 +6123,8 @@ be reported; an already stale snapshot remains visible after a restart. The noti
 stay in the Inbox like all notices (decision D3); only stuck work is also sent
 to a chat, by a separate owner's decision.
 
-Team-owned data (team knowledge pages and revisions, `memory_*` graph tables,
-`workspaces/team`, and `workspaces/agents`, walked without following links via
+Team-owned data (team knowledge pages and revisions, `workspaces/team`, and
+`workspaces/agents`, walked without following links via
 `safe_open.folder_bytes`) follows the same daily split in a sibling
 `team_storage_usage` table (`storage/person_storage_usage_repository.py`): the
 manager measures those team totals once a day alongside per-person usage (and

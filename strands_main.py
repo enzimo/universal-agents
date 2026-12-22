@@ -1394,9 +1394,6 @@ def run_with_args(args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         logger.info('Received interrupt signal, shutting down...')
     except Exception as e:
-        if e.__class__.__name__ == "EmbeddingProfileMismatchError":
-            logger.error(str(e))
-            sys.exit(1)
         logger.exception(f'Error running agent: {e}')
         sys.exit(1)
 

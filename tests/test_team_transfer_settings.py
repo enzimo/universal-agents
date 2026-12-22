@@ -1241,7 +1241,14 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
     tmp_path: Path,
 ) -> None:
     """Forward-only config v18->v19 and instance_config v20->v21 strip retired keys and refuse them at current versions."""
-    from config_loader import CONFIG_SCHEMA_VERSION, _migrate_config_dict
+    import yaml
+
+    from config_loader import (
+        CONFIG_SCHEMA_VERSION,
+        _migrate_config_dict,
+        load_config,
+        resolve_agent_type_settings,
+    )
     from runtime_settings.instance_config import (
         INSTANCE_CONFIG_SCHEMA_VERSION,
         GatewayInstanceConfig,
@@ -1249,7 +1256,8 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
     )
     from storage.config import resolve_storage_settings
 
-    # 1. config.yaml v18 -> v19 strips top-level, per-agent-type (nested + flat), and storage.sqlite.vector.
+    # 1. config.yaml v18 -> v19 strips top-level, per-agent-type (nested + flat + storage.sqlite.vector),
+    #    and storage.sqlite.vector, pruning newly emptied agent_types dicts.
     raw_v18 = {
         "schema_version": 18,
         "agent": {"memory_graph_enabled": True, "default_team_id": "team_upg"},
@@ -1257,8 +1265,22 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
             "Researcher": {
                 "memory_graph_enabled": True,
                 "agent": {"memory_graph_enabled": False, "max_tool_calls_per_task": 25},
+                "storage": {
+                    "backend": "sqlite",
+                    "sqlite": {
+                        "path": "dbs/researcher.db",
+                        "vector": {"enabled": True, "provider": "sqlite_vec"},
+                    },
+                },
             },
             "Writer": {"memory_graph_enabled": False},
+            "VectorOnly": {
+                "storage": {
+                    "sqlite": {
+                        "vector": {"enabled": True, "provider": "sqlite_vec"},
+                    },
+                },
+            },
         },
         "storage": {
             "backend": "sqlite",
@@ -1280,9 +1302,52 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
     assert "memory_graph_enabled" not in upgraded_cfg["agent_types"]["Researcher"]
     assert "memory_graph_enabled" not in upgraded_cfg["agent_types"]["Researcher"]["agent"]
     assert upgraded_cfg["agent_types"]["Researcher"]["agent"]["max_tool_calls_per_task"] == 25
-    assert "memory_graph_enabled" not in upgraded_cfg["agent_types"]["Writer"]
+    assert "vector" not in upgraded_cfg["agent_types"]["Researcher"]["storage"]["sqlite"]
+    assert upgraded_cfg["agent_types"]["Researcher"]["storage"]["sqlite"]["path"] == "dbs/researcher.db"
+    assert "Writer" not in upgraded_cfg["agent_types"]
+    assert "VectorOnly" not in upgraded_cfg["agent_types"]
     assert "vector" not in upgraded_cfg["storage"]["sqlite"]
     assert upgraded_cfg["storage"]["sqlite"]["path"] == "dbs/custom.db"
+
+    # 1b. Upgrading a v18 config.yaml on disk with agent_types.<Type>.storage.sqlite.vector
+    #     and resolving settings for that agent type succeeds without crashing startup.
+    v18_path = tmp_path / "v18_config.yaml"
+    v18_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 18,
+                "agent": {"instance_root": str(tmp_path / "inst_v18")},
+                "agent_types": {
+                    "Researcher": {
+                        "storage": {
+                            "backend": "sqlite",
+                            "sqlite": {
+                                "path": "dbs/researcher.db",
+                                "vector": {
+                                    "enabled": True,
+                                    "provider": "sqlite_vec",
+                                    "require_extension": True,
+                                },
+                            },
+                        },
+                    },
+                    "VectorOnly": {
+                        "storage": {
+                            "sqlite": {"vector": {"enabled": True}},
+                        },
+                    },
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded_v18 = load_config(str(v18_path), search_default_paths=False, ignore_nats_env=True)
+    resolved_researcher = resolve_agent_type_settings(loaded_v18, "Researcher")
+    assert resolved_researcher["storage_backend"] == "sqlite"
+    assert resolved_researcher["storage_sqlite_path"].endswith("dbs/researcher.db")
+    resolved_vector_only = resolve_agent_type_settings(loaded_v18, "VectorOnly")
+    assert resolved_vector_only["storage_backend"] == "sqlite"
 
     # 2. Current-version config.yaml fails closed on retired keys.
     for bad_cfg, match in [
@@ -1297,6 +1362,17 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
                 "agent_types": {"Researcher": {"agent": {"memory_graph_enabled": False}}},
             },
             "agent_types.Researcher.agent.memory_graph_enabled",
+        ),
+        (
+            {
+                "schema_version": CONFIG_SCHEMA_VERSION,
+                "agent_types": {
+                    "Researcher": {
+                        "storage": {"backend": "sqlite", "sqlite": {"vector": {"enabled": True}}},
+                    }
+                },
+            },
+            "agent_types.Researcher.storage.sqlite.vector",
         ),
         (
             {
@@ -1329,6 +1405,9 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
             "memory_graph_enabled": True,
             "agent": {"memory_graph_enabled": False, "max_tool_calls_per_task": 30},
         },
+        "LegacyOnly": {
+            "agent": {"memory_graph_enabled": True},
+        },
     }
     base_inst["state"]["storage"]["sqlite"]["vector"] = {
         "enabled": False,
@@ -1341,9 +1420,11 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
     assert upgraded_inst["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
     assert any("20 -> 21" in step for step in inst_steps)
     assert "memory_graph_enabled" not in upgraded_inst["agent"]
+    assert "LegacyOnly" not in upgraded_inst["agent_types"]
     assert "vector" not in upgraded_inst["state"]["storage"]["sqlite"]
     validated = GatewayInstanceConfig.model_validate(upgraded_inst)
     assert validated.agent_types["Researcher"].agent.max_tool_calls_per_task == 30
+    assert "LegacyOnly" not in validated.agent_types
 
     # 5. Current-version GatewayInstanceConfig fails closed on retired keys.
     for mutator, match in [
@@ -1355,6 +1436,13 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
         (
             lambda d: d["agent_types"].__setitem__("Researcher", {"agent": {"memory_graph_enabled": False}}),
             "agent_types.Researcher.agent.memory_graph_enabled",
+        ),
+        (
+            lambda d: d["agent_types"].__setitem__(
+                "Researcher",
+                {"storage": {"sqlite": {"vector": {"enabled": True}}}},
+            ),
+            "agent_types.Researcher.storage.sqlite.vector",
         ),
         (
             lambda d: d["state"]["storage"]["sqlite"].__setitem__("vector", {"enabled": True}),
@@ -1370,6 +1458,58 @@ def test_config_v18_to_v19_and_instance_config_v20_to_v21_retire_memory_graph_an
         mutator(bad)
         with pytest.raises(ValueError, match=match):
             GatewayInstanceConfig.model_validate(bad)
+
+
+def test_v20_instance_config_with_only_retired_agent_types_migrates_exports_v40_and_imports_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Upgrading a v20 instance_config with agent_types.<Type>.agent.memory_graph_enabled prunes empty shells so v40 export/import succeeds."""
+    import yaml
+
+    from runtime_settings.instance_config import (
+        GatewayInstanceConfig,
+        migrate_instance_config_file,
+    )
+
+    # Case 1: agent_types holds only a legacy memory_graph_enabled override -> pruned completely.
+    src_path, _ = _old_instance(tmp_path / "src-v20-empty-shell")
+    raw = yaml.safe_load(src_path.read_text(encoding="utf-8"))
+    raw["schema_version"] = 20
+    raw["agent_types"] = {"LegacyOnly": {"agent": {"memory_graph_enabled": True}}}
+    src_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+    result = migrate_instance_config_file(src_path, create_backup=False)
+    assert result.migrated_version == 21
+    migrated_raw = yaml.safe_load(src_path.read_text(encoding="utf-8"))
+    assert not migrated_raw.get("agent_types")
+
+    archive = _export(tmp_path / "src-v20-empty-shell", src_path)
+    target = tmp_path / "dst-v20-empty-shell"
+    plan = _import(archive, target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    assert not plan.by_outcome(RecordOutcome.ATTENTION)
+    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported.agent_types == {}
+
+    # Case 2: one legacy-only agent type alongside one customized agent type -> only the customized type carries.
+    src_path2, _ = _old_instance(tmp_path / "src-v20-mixed")
+    raw2 = yaml.safe_load(src_path2.read_text(encoding="utf-8"))
+    raw2["schema_version"] = 20
+    raw2["agent_types"] = {
+        "LegacyOnly": {"agent": {"memory_graph_enabled": True}},
+        "Researcher": {"agent": {"memory_graph_enabled": False, "max_tool_calls_per_task": 33}},
+    }
+    src_path2.write_text(yaml.safe_dump(raw2, sort_keys=False), encoding="utf-8")
+
+    migrate_instance_config_file(src_path2, create_backup=False)
+    archive2 = _export(tmp_path / "src-v20-mixed", src_path2)
+    target2 = tmp_path / "dst-v20-mixed"
+    plan2 = _import(archive2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    assert not plan2.by_outcome(RecordOutcome.ATTENTION)
+    imported2 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert "LegacyOnly" not in imported2.agent_types
+    assert imported2.agent_types["Researcher"].agent.max_tool_calls_per_task == 33
 
 
 def test_team_transfer_settings_v39_to_v40_strips_direct_and_nested_retired_keys(

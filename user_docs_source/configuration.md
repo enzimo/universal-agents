@@ -649,9 +649,9 @@ removing a notice kind — changes take effect immediately without a restart).
 Security-critical notices (`hand_down`, `credential_captured`,
 `credential_expired`, and `account_link_needed`) cannot be muted.
 
-Team-owned data — team knowledge pages and all their revisions, the team memory
-graph (`memory_*` tables), `workspaces/team/`, and `workspaces/agents/`
-(measured without following symbolic links) — is also measured once a day.
+Team-owned data — team knowledge pages and all their revisions,
+`workspaces/team/`, and `workspaces/agents/` (measured without following
+symbolic links) — is also measured once a day.
 Each time the team total passes another multiple of `team_step_gb` (5 GB by
 default, 0 off), administrators receive one silent Inbox notice with the
 category breakdown, and the **Status** page shows the latest breakdown as a
