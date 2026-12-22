@@ -1418,6 +1418,7 @@ def test_build_strands_parts_and_turn_executor_end_to_end_prompt_cache_and_retry
         model_fields_set=set(),
         protocol1=AgentProtocol1Collaborators(worker_launch=None),
         task_manager=tm,
+        stores=SimpleNamespace(artifact_repository=None),
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(
             context_engine=engine,

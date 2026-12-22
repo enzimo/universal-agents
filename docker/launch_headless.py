@@ -2846,6 +2846,19 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
+    # Refuse pre-0.10 instances before running any migration, NATS precheck,
+    # database open, or service startup, and display the upgrade-in-order
+    # warning on the login splash screen without modifying anything on disk.
+    try:
+        version_status = inspect_instance_config_version(config_path)
+    except (ValueError, FileNotFoundError) as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
+    if version_status.requires_intermediate_upgrade:
+        from assistant_gateway.upgrade_guard_web import serve_upgrade_required_splash
+
+        return serve_upgrade_required_splash(version_status, env=os.environ, logger=LOGGER)
+
     # C71 / C77(1): Locate the Rust ua-telemetry binary before upgrading instance_config.yaml,
     # cleaning team.env, preparing databases, or writing manifests so a missing binary refuses
     # cleanly without mutating any instance files on disk.

@@ -3610,6 +3610,39 @@ body.is-theme-customizing {
   gap: 12px;
 }
 
+.chat-auth-upgrade-warning {
+  font-weight: 500;
+}
+
+.chat-auth-upgrade-warning-body {
+  display: grid;
+  gap: 8px;
+}
+
+.chat-auth-upgrade-title {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 760;
+  line-height: 1.3;
+}
+
+.chat-auth-upgrade-summary {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.chat-auth-upgrade-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 6px;
+  font-size: 0.9rem;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
 .chat-enrollment-overlay {
   z-index: 30;
 }

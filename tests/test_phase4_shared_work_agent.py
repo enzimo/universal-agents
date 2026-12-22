@@ -1956,26 +1956,28 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
             "waiting_in_this_request": 0,
         }
 
-    monkeypatch.setattr("custom_agents.shared_work_context.ask_team", _stub_count_rpc)
-    remote_worker = _make_agent(tmp_path / "remote")
-    remote_worker.is_team_lead = False
-    remote_worker.protocol1.work_bridge = SimpleNamespace()
-    _add_real_task(remote_worker.task_manager, task_id="req_alice_1", root_task_id="req_alice_1")
-    r_info = remote_worker.task_manager.get_task_info("req_alice_1")
-    assert r_info is not None
+    with monkeypatch.context() as remote_mp:
+        remote_mp.setattr("custom_agents.shared_work_context.ask_team", _stub_count_rpc)
+        remote_mp.setattr("custom_agents.shared_work_context._read_counts_from_storage", lambda *_a, **_kw: None)
+        remote_worker = _make_agent(tmp_path / "remote")
+        remote_worker.is_team_lead = False
+        remote_worker.protocol1.work_bridge = SimpleNamespace()
+        _add_real_task(remote_worker.task_manager, task_id="req_alice_1", root_task_id="req_alice_1")
+        r_info = remote_worker.task_manager.get_task_info("req_alice_1")
+        assert r_info is not None
 
-    async def _run_remote() -> None:
-        c1 = await refresh_shared_work_count_cache(remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=200.0)
-        assert c1 is not None and c1.other_requests == 2
-        c2 = await refresh_shared_work_count_cache(remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=220.0)
-        assert c2 is not None and c2.other_requests == 2
-        assert len(rpc_calls) == 1
+        async def _run_remote() -> None:
+            c1 = await refresh_shared_work_count_cache(remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=200.0)
+            assert c1 is not None and c1.other_requests == 2
+            c2 = await refresh_shared_work_count_cache(remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=220.0)
+            assert c2 is not None and c2.other_requests == 2
+            assert len(rpc_calls) == 1
 
-    asyncio.run(_run_remote())
-    ctx_remote = build_shared_work_context_for_agent(
-        remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=225.0
-    )
-    assert "2 requests (1 holds claims)" in ctx_remote.text
+        asyncio.run(_run_remote())
+        ctx_remote = build_shared_work_context_for_agent(
+            remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=225.0
+        )
+        assert "2 requests (1 holds claims)" in ctx_remote.text
 
     engine = DefaultContextEngine(
         agent_id="agent_lead_1",
@@ -3276,6 +3278,7 @@ def test_c58_remote_phase_d_chunks_over_eight_writable_folders_and_holds(
         )
 
     monkeypatch.setattr("custom_agents.record_busy_enrichment.ask_team", _stub_remote_check)
+    monkeypatch.setattr("custom_agents.record_busy_enrichment._local_check_reply", lambda *_a, **_kw: None)
 
     # Patch configured_data_folders so file_path_to_resource_key maps data/df1..df9 cleanly.
     monkeypatch.setattr("custom_tools.path_rules.configured_data_folders", lambda _a=None: tuple(data_folders))
@@ -3459,6 +3462,7 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
         }
 
     monkeypatch.setattr("custom_agents.record_busy_enrichment.ask_team", _partial_deny)
+    monkeypatch.setattr("custom_agents.record_busy_enrichment._local_check_reply", lambda *_a, **_kw: None)
     f13_agent = _make_agent(tmp_path / "f13_inst")
     _add_real_task(f13_agent.task_manager, task_id="req_f13", root_task_id="req_f13", person_id="person_alice")
     f13_agent.turn_execution.runtime_loop = bg_loop

@@ -831,6 +831,21 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
+    # Refuse pre-0.10 instances before starting Postgres/NATS or running any
+    # precheck/migration, and display the upgrade-in-order warning on the login
+    # splash screen without modifying anything on disk.
+    from runtime_settings.instance_config import inspect_instance_config_version
+
+    try:
+        version_status = inspect_instance_config_version(config_path)
+    except (ValueError, FileNotFoundError) as exc:
+        LOGGER.error("Bundle launch refused. %s", exc)
+        return 2
+    if version_status.requires_intermediate_upgrade:
+        from assistant_gateway.upgrade_guard_web import serve_upgrade_required_splash
+
+        return serve_upgrade_required_splash(version_status, env=os.environ, logger=LOGGER)
+
     try:
         precheck_launch_nats_policy(
             config_path,

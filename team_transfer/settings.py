@@ -173,7 +173,7 @@ class SettingsSection:
     # 37: agent.knowledge.catalog (enabled, token_budget, max_expanded_pages, max_summary_chars) joined it.
     # 38: agent.inner_loop_context.coding_clarity_clearing (enabled, frontier/small triggers and targets,
     #     small_window_cutoff_tokens, min_batch_reduction_tokens) joined it.
-    schema_version: ClassVar[int] = 38
+    schema_version: ClassVar[int] = 39
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -868,10 +868,12 @@ __all__ = [
 # frontier_target_tokens=32000, small_window_cutoff_tokens=64000, small_trigger_tokens=30000,
 # small_target_tokens=16000, min_batch_reduction_tokens=2000); older exports omit it and take the defaults
 # while explicit choices travel unchanged.
+# V39 lowered agent.max_tool_result_tokens_per_call default from 20000 to 9000; older exports keep any
+# explicit value and inherit the new default when omitted.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """Convert v0.10.0+ settings records (v30..v37) to version 38 by dropping retired keys."""
+    """Convert v0.10.0+ settings records (v30..v38) to version 39 by dropping retired keys."""
 
     retired = {
         *RETIRED_LEGACY_SSE_SETTINGS,
@@ -885,6 +887,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     ]
 
 
-for _source in (30, 31, 32, 33, 34, 35, 36, 37):
+for _source in (30, 31, 32, 33, 34, 35, 36, 37, 38):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

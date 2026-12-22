@@ -58,7 +58,6 @@ from runtime_settings.agents import (
     refuse_per_type_team_steering_settings,
 )
 from runtime_settings.timed_waits import refuse_per_type_wait_limits
-from runtime_settings.worker_pools import move_worker_capacity_settings
 from runtime_settings.common import (
     refuse_retired_thread_window_settings,
     upgrade_retired_thread_window_and_compaction_settings,
@@ -69,21 +68,21 @@ from runtime_settings.mcp import (
     refuse_retired_legacy_sse_setting,
 )
 from runtime_settings.retired_concurrency import (
-    drop_retired_concurrency_setting, refuse_retired_concurrency_setting,
+    refuse_retired_concurrency_setting,
 )
 from runtime_settings.transport import (
-    drop_retired_nats_auth_settings,
-    drop_retired_presence_setting,
     refuse_retired_nats_auth_settings,
     refuse_retired_presence_setting,
-    replicas_step,
-    write_upgraded_replicas,
 )
 from runtime_settings.values import (
     DEFAULT_AUTHORIZATION_CONFIG,
     _mapping_or_empty,
     deep_merge_dicts,
     parse_bool_env_value,
+)
+from runtime_settings.upgrade_policy import (
+    MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION,
+    UnsupportedUpgradeVersionError,
 )
 from runtime_settings.projection import (
     _project_agent,
@@ -325,8 +324,7 @@ def _migrate_config_dict(
     *,
     source_path: Path,
 ) -> tuple[Dict[str, Any], tuple[str, ...]]:
-    """Validate the public configuration baseline and apply future upgrades."""
-    del source_path
+    """Validate the public configuration baseline and apply supported 0.10.x -> 0.11.x upgrades."""
     migrated = dict(data)
     version = _detect_config_version(migrated)
     if version > CONFIG_SCHEMA_VERSION:
@@ -334,132 +332,16 @@ def _migrate_config_dict(
             f"config.yaml schema_version {version} is newer than supported latest "
             f"version {CONFIG_SCHEMA_VERSION}"
         )
+    if version < MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION:
+        raise UnsupportedUpgradeVersionError(
+            config_kind="config.yaml",
+            detected_version=version,
+            min_supported_version=MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION,
+            latest_version=CONFIG_SCHEMA_VERSION,
+            path=source_path,
+        )
 
     applied_steps: list[str] = []
-    if version in (1, 2, 3):
-        # These steps used to merge in settings of the old permission system
-        # (authorization.permission_delegation selectors, emergency_deny,
-        # enforced_targets). Those settings are refused by name now (below), so
-        # the steps only advance the version.
-        applied_steps.extend(
-            f"{step} -> {step + 1}: no change (the settings it added were removed)"
-            for step in range(version, 4)
-        )
-        migrated["schema_version"] = 4
-        version = 4
-
-    if version == 4:
-        # Phase 3 deliberately removes the old per-adapter configuration
-        # shape. Validation below rejects it instead of translating it into
-        # the registry-owned map; configurations already using the normalized
-        # shape only need their schema marker advanced.
-        migrated["schema_version"] = 5
-        applied_steps.append(
-            "4 -> 5: require registry-keyed interactive app configuration"
-        )
-        version = 5
-
-    if version == 5:
-        workspace = _mapping_or_empty(migrated.get("workspace"))
-        if "objective_execution_path" in workspace:
-            raise ValueError(
-                "workspace.objective_execution_path has been removed. Use the ordered "
-                "workspace.objective_execution_paths array instead."
-            )
-        migrated["schema_version"] = 6
-        applied_steps.append(
-            "5 -> 6: require ordered bounded Objective execution policy paths"
-        )
-        version = 6
-
-    if version == 6:
-        if "automation_jobs" in migrated:
-            raise ValueError(
-                "automation_jobs cannot be migrated. Recreate immutable execution artifacts, "
-                "revisions, schedules, and activations under execution_control."
-            )
-        migrated["schema_version"] = 7
-        applied_steps.append(
-            "6 -> 7: require immutable execution-control configuration"
-        )
-        version = 7
-
-    if version == 7:
-        _migrate_to_instance_layout(migrated)
-        migrated["schema_version"] = 8
-        applied_steps.append(
-            "7 -> 8: derive control/, dbs/, state/ and workspaces/ from agent.instance_root"
-        )
-        version = 8
-
-    if version == 8:
-        notes = move_worker_capacity_settings(migrated)
-        migrated["schema_version"] = 9
-        applied_steps.append(
-            "8 -> 9: worker capacity moved to agent.worker_pools"
-            + (f" ({'; '.join(notes)})" if notes else "")
-        )
-        version = 9
-
-    if version == 9:
-        # The MCP folder settings (mcp.registry_dir, mcp.hosting.definitions_dir,
-        # mcp.hosting.state_dir) became fixed places under runtime/. A setting
-        # still holding its default is dropped; a custom one is refused.
-        drop_removed_location_settings(migrated)
-        migrated["schema_version"] = 10
-        applied_steps.append(
-            "9 -> 10: MCP connection and hosting folders derived from agent.instance_root"
-        )
-        version = 10
-
-    if version == 10:
-        # The presence stream was removed (message contract step 7d), and with it
-        # the setting for how long it kept messages (config.example.yaml had it).
-        removed = drop_retired_presence_setting(migrated)
-        migrated["schema_version"] = 11
-        applied_steps.append(
-            "10 -> 11: the presence stream was removed"
-            + ("; transport.presence_max_age_seconds removed" if removed else "")
-        )
-        version = 11
-
-    if version == 11:
-        removed = drop_retired_concurrency_setting(migrated)
-        migrated["schema_version"] = 12
-        applied_steps.append(
-            "11 -> 12: remove the obsolete per-agent concurrency setting"
-            + ("; agent.max_concurrent_top_level_tasks removed" if removed else "")
-        )
-        version = 12
-
-    if version == 12:
-        # A replica count earlier releases read but this one refuses (0, which they read as one
-        # copy, "3", 1.0, true) is written as the whole number they read
-        # (runtime_settings.transport.write_upgraded_replicas).
-        written = write_upgraded_replicas(migrated)
-        migrated["schema_version"] = 13
-        applied_steps.append("12 -> 13: transport.replicas is 1 to 5" + replicas_step(written))
-        version = 13
-
-    if version == 13:
-        from runtime_settings.interactive_apps import drop_retired_ua_attachments_settings
-
-        removed_keys = drop_retired_ua_attachments_settings(migrated)
-        migrated["schema_version"] = 14
-        applied_steps.append(
-            "13 -> 14: remove retired ua_attachments object-store settings replaced by UA1_BLOBS"
-            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
-        )
-        version = 14
-
-    if version == 14:
-        removed_keys = drop_retired_nats_auth_settings(migrated)
-        migrated["schema_version"] = 15
-        applied_steps.append(
-            "14 -> 15: remove retired shared NATS user/password settings (replaced by NATS operator mode)"
-            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
-        )
-        version = 15
 
     if version == 15:
         removed = drop_retired_legacy_sse_setting(migrated)

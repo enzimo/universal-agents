@@ -368,10 +368,10 @@ def test_schedules_section_v10_upgrade_and_v11_kind_defaults_roundtrip(tmp_path:
     assert (carried.target_agent_type, carried.set_by) == ("TeamArchitect", "usr_owner")
     assert new_store.get_kind_default("team_old", "ghost report") is None
 
-    # 3. Export simulating previous release (schedules@10, without kind_default records) and
-    #    import into v11 -> upgrades cleanly without errors!
-    class SchedulesAsV10(SchedulesSection):
-        schema_version = 10
+    # 3. Export simulating previous release (schedules@11, the v0.10.0 baseline, without kind_default records) and
+    #    import into current -> upgrades cleanly without errors!
+    class SchedulesAsV11(SchedulesSection):
+        schema_version = 11
 
         def export(self, source: Any, files: Any) -> Any:
             exported = super().export(source, files)
@@ -382,7 +382,7 @@ def test_schedules_section_v10_upgrade_and_v11_kind_defaults_roundtrip(tmp_path:
                 records=[r for r in exported.records if r.get("kind") != "kind_default"],
             )
 
-    v10_sections = tuple(SchedulesAsV10() if s.name == "schedules" else s for s in sections)
+    v10_sections = tuple(SchedulesAsV11() if s.name == "schedules" else s for s in sections)
     v10_archive = tmp_path / "v10.uatransfer"
     export_team(
         export_source(old_config_path),

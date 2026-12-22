@@ -36,7 +36,9 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_tools.providers._user_scope import _pinned_memory_context_for_agent
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from team_transfer.schedules import SchedulesSection, _upgrade_schedules_to_v8
+from team_transfer.schedules import SchedulesSection
+from team_transfer.sections import SectionDocumentV1, upgrade_records
+from ua_kernel.transfer.container import TransferFileError
 
 FORBIDDEN_CHAT_FIELDS = frozenset({"session_key", "channel_name", "user_id", "chat_id", "thread_id"})
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -296,63 +298,14 @@ def test_agent_packages_never_getattr_removed_chat_fields_from_gateway_context()
     assert "session_key" not in context_memory_source
 
 
-def test_team_transfer_schedules_v8_strips_legacy_chat_fields() -> None:
-    """SchedulesSection v8 conversion strips legacy chat fields and synthesizes missing scheduled_target (C50)."""
+def test_team_transfer_schedules_retires_pre_010_v8_chat_field_migration() -> None:
+    """SchedulesSection retired pre-0.10 v7->v8 migration; v11 is the 0.10 baseline (C50)."""
 
-    assert SchedulesSection.schema_version >= 8
-    legacy_record = {
-        "kind": "schedule",
-        "record_id": "sched_legacy",
-        "schedule": {
-            "remaining_count": None,
-            "owner_vouched": True,
-            "markdown": (
-                "# Legacy Schedule\n\n"
-                "```yaml\n"
-                "schedule_id: sched_legacy\n"
-                "payload_meta:\n"
-                "  conversation_id: conv_legacy\n"
-                "  gateway_context:\n"
-                "    canonical_user_id: usr_alice\n"
-                "    session_key: telegram:alice:old\n"
-                "    channel_name: telegram\n"
-                "    user_id: tg_alice\n"
-                "    chat_id: '101'\n"
-                "    thread_id: '7'\n"
-                "    delivery_mode: cron\n"
-                "```\n"
-            ),
-        },
-    }
-    upgraded_records = _upgrade_schedules_to_v8([legacy_record])
-    assert len(upgraded_records) == 2
-    upgraded, synthesized = upgraded_records
-    md = upgraded["schedule"]["markdown"]
-    for forbidden in ("session_key", "channel_name", "user_id: tg_alice", "chat_id", "thread_id"):
-        assert forbidden not in md
-    assert "delivery_mode: cron" in md
-    assert "canonical_user_id: usr_alice" in md
-    assert synthesized["kind"] == "scheduled_target"
-    assert synthesized["record_id"] == "sched_legacy"
-    assert synthesized["target"] == {
-        "schedule_id": "sched_legacy",
-        "session_key": "telegram:alice:old",
-        "conversation_id": "conv_legacy",
-        "owner_person_id": "usr_alice",
-    }
-
-    # If a scheduled_target already exists for sched_legacy, do not synthesize a duplicate.
-    existing_target = {
-        "kind": "scheduled_target",
-        "record_id": "sched_legacy",
-        "target": {
-            "schedule_id": "sched_legacy",
-            "session_key": "telegram:alice:explicit",
-            "conversation_id": "conv_explicit",
-            "owner_person_id": "usr_alice",
-        },
-    }
-    with_existing = _upgrade_schedules_to_v8([legacy_record, existing_target])
-    targets = [r for r in with_existing if r["kind"] == "scheduled_target"]
-    assert len(targets) == 1
-    assert targets[0]["target"]["session_key"] == "telegram:alice:explicit"
+    assert SchedulesSection.schema_version >= 11
+    legacy_doc = SectionDocumentV1(
+        section="schedules",
+        schema_version=7,
+        records=[],
+    )
+    with pytest.raises(TransferFileError):
+        upgrade_records(legacy_doc, SchedulesSection.schema_version)

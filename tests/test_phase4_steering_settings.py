@@ -181,16 +181,16 @@ def test_team_steering_settings_refused_in_per_type_overrides_and_operator_only(
 
 
 def test_settings_section_v27_upgrades_v26_and_schema_exports_steering_fields() -> None:
-    assert SettingsSection.schema_version >= 27
-    doc_v26 = SectionDocumentV1(
+    assert SettingsSection.schema_version >= 30
+    doc_v30 = SectionDocumentV1(
         section="settings",
-        schema_version=26,
+        schema_version=30,
         records=[
             {"path": ["agent", "allowed_topologies"], "value": ["hub_and_spoke"]},
             {"path": ["agent", "steering_hold_seconds"], "value": 180},
         ],
     )
-    upgraded = upgrade_records(doc_v26, SettingsSection.schema_version)
+    upgraded = upgrade_records(doc_v30, SettingsSection.schema_version)
     assert upgraded == [
         {"path": ["agent", "allowed_topologies"], "value": ["hub_and_spoke"]},
         {"path": ["agent", "steering_hold_seconds"], "value": 180},

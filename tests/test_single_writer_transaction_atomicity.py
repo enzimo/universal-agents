@@ -700,7 +700,12 @@ def test_execution_schedule_and_owner_scope_in_tx_commands_rollback_and_postgres
         owner_agent_id="new",
         data_json="{}",
     )
-    assert pg_scope.statements == [
+    non_ref_checks = [
+        stmt
+        for stmt in pg_scope.statements
+        if "pg_catalog.pg_class" not in stmt[0]
+    ]
+    assert non_ref_checks == [
         ("DELETE FROM objectives WHERE objective_record_id=%s", ("old::obj-1",)),
         (
             "UPDATE objectives SET objective_record_id=%s, owner_agent_id=%s, objective_data=%s WHERE objective_record_id=%s",

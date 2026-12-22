@@ -15,6 +15,14 @@
     <section id="chat-auth" class="chat-sign-in">
       <h1 id="chat-title" class="ua-intro-title chat-greeting-title"></h1>
       <div id="chat-auth-card" class="chat-auth-panel is-intro-hidden" inert>
+        <div id="chat-auth-upgrade-warning" class="warning-callout chat-auth-upgrade-warning" role="alert" tabindex="-1" hidden>
+          <span class="warning-icon" aria-hidden="true">!</span>
+          <div class="chat-auth-upgrade-warning-body">
+            <h2 id="chat-auth-upgrade-title" class="chat-auth-upgrade-title"></h2>
+            <p id="chat-auth-upgrade-summary" class="chat-auth-upgrade-summary"></p>
+            <ol id="chat-auth-upgrade-steps" class="chat-auth-upgrade-steps"></ol>
+          </div>
+        </div>
         <form id="chat-auth-form" class="chat-auth-form">
           <label for="chat-auth-token">Web Chat token or invitation code</label>
           <p id="chat-auth-copy" class="chat-auth-copy">Use your reusable Web Chat token or a one-time invitation code from an administrator.</p>

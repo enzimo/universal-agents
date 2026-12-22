@@ -109,6 +109,7 @@ def _hydrate(
     timezone_name: str | None = "America/New_York",
     current_utc: str = "2026-11-10T12:00:00+00:00",
     config: dict[str, Any] | None = None,
+    unwrap: bool = True,
 ) -> str:
     plugin = CorememHydrationPlugin() if bank == COREMEM_BANK else UsermemHydrationPlugin()
     context = MemoryPluginContext(
@@ -127,7 +128,13 @@ def _hydrate(
     )
     sections = plugin.hydrate(context)
     assert len(sections) == 1
-    return sections[0].text
+    text = sections[0].text
+    open_tag = f'<recalled_memory bank="{bank}" read_only="true">\n'
+    close_tag = "\n</recalled_memory>"
+    assert text.startswith(open_tag) and text.endswith(close_tag)
+    if unwrap:
+        return text[len(open_tag) : -len(close_tag)]
+    return text
 
 
 def _legacy_render(bank: str, rows: list[PinnedMemoryFactRow]) -> str:

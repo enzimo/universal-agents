@@ -208,10 +208,10 @@ def _admission(
 
 def test_all_133_wire_kinds_covered_by_ledger_effect_registry() -> None:
     coverage = verify_ledger_effect_registry_coverage()
-    assert len(coverage) == len(KINDS) == 133
+    assert len(coverage) == len(KINDS) == 157
     none_kinds = [k for k, eff in coverage.items() if eff == LEDGER_EFFECT_NONE]
     active_kinds = [k for k, eff in coverage.items() if eff != LEDGER_EFFECT_NONE]
-    assert len(none_kinds) == 108
+    assert len(none_kinds) == 132
     assert len(active_kinds) == 25
     assert set(LEDGER_EFFECT_HANDLERS.keys()) == {KINDS[k].ledger for k in active_kinds}
 

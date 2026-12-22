@@ -174,6 +174,11 @@ async def test_every_caller_uses_one_heartbeat_threshold(team, silent_for, gone)
 
 def exiting_agent(team, agent_id, *, is_lead):
     """The parts of an agent its exit cleanup touches."""
+    from custom_agents.agent_runtime_state import (
+        AgentStrandsRuntimeState,
+        AgentTurnExecutionState,
+    )
+
     agent = SimpleNamespace(
         id=agent_id,
         team_id="team",
@@ -193,8 +198,20 @@ def exiting_agent(team, agent_id, *, is_lead):
         protocol1=AgentProtocol1Collaborators(),
         worker_pool_state=AgentWorkerPoolState(),
         runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(
+            strands_model=None,
+            strands_generation=0,
+            context_engine=None,
+            context_debug_dump_plugin=None,
+        ),
     )
     agent.get_self_status = lambda is_exiting=False, **_: status(agent_id, exiting=is_exiting, agent_type="TeamArchitect")
+
+    async def _get_self_status_async(*, is_exiting=False, **_kwargs):
+        return agent.get_self_status(is_exiting=is_exiting)
+
+    agent.get_self_status_async = _get_self_status_async
     agent.refresh_self_agent_state = partial(UniversalAgent.refresh_self_agent_state, agent)
     agent._cancel_scheduler_pass = partial(UniversalAgent._cancel_scheduler_pass, agent)
     agent.set_exit_flag = agent.should_exit.set

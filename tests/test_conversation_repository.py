@@ -396,11 +396,15 @@ def test_postgres_conversation_repository_emits_postgres_sql_for_new_operations(
         def __init__(self) -> None:
             self.description = None
             self.rowcount = 1
+            self._last_query = ""
 
         def execute(self, query, params=None) -> None:
-            executed.append((str(query), params))
+            self._last_query = str(query)
+            executed.append((self._last_query, params))
             if "SELECT 1" in query or "COALESCE(MAX(epoch_index)" in query:
                 self.description = [("val",)]
+            elif "SELECT context_epoch_id" in query and "NOT IN" in query:
+                self.description = [("context_epoch_id",)]
             else:
                 self.description = None
 
@@ -410,6 +414,8 @@ def test_postgres_conversation_repository_emits_postgres_sql_for_new_operations(
             return None
 
         def fetchall(self):
+            if "SELECT context_epoch_id" in self._last_query and "NOT IN" in self._last_query:
+                return [("epoch_old_1",)]
             return []
 
     class _RecordingConnection:

@@ -66,7 +66,6 @@ from runtime_settings.appearance import UISettings
 from runtime_settings.common import _normalized_optional_string
 from runtime_settings.memory import validate_agent_type_memory_config
 from runtime_settings.execution import ExecutionControlSettings
-from runtime_settings.worker_pools import move_worker_capacity_settings
 from runtime_settings.governance import (
     AuthorizationSettings,
     RowRetentionSettings,
@@ -74,8 +73,6 @@ from runtime_settings.governance import (
     refuse_removed_access_settings,
 )
 from runtime_settings.interactive_apps import (
-    AdapterHostSettings,
-    INTERACTIVE_APP_EXECUTION_IN_PROCESS,
     InteractiveAppsSettings,
 )
 from runtime_settings.mcp import MCPSettings
@@ -105,20 +102,18 @@ from runtime_settings.mcp import (
     refuse_retired_legacy_sse_setting,
 )
 from runtime_settings.retired_concurrency import (
-    drop_retired_concurrency_setting, refuse_retired_concurrency_setting,
+    refuse_retired_concurrency_setting,
 )
 from runtime_settings.transport import (
-    PARTITION_COUNT_SETTING,
     TransportSettings,
-    drop_retired_nats_auth_settings,
-    drop_retired_presence_setting,
     refuse_retired_nats_auth_settings,
     refuse_retired_presence_setting,
-    replicas_step,
-    store_partition_count,
-    write_upgraded_replicas,
 )
 from runtime_settings.values import whole_number
+from runtime_settings.upgrade_policy import (
+    MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION,
+    UnsupportedUpgradeVersionError,
+)
 from runtime_settings.voice import VoiceSettings
 from runtime_settings.workspace import WorkspaceSettings
 from ua_kernel.chat_commands import ACCOUNTS_MODEL_SUBJECT, ACCOUNTS_PRIVATE, ACCOUNTS_SHARE, accounts_command
@@ -157,6 +152,7 @@ class InstanceConfigVersionStatus:
     directly_compatible_versions: tuple[int, ...]
     needs_migration: bool
     is_directly_compatible: bool
+    requires_intermediate_upgrade: bool = False
 
 
 @dataclass(frozen=True)
@@ -1469,6 +1465,9 @@ def inspect_instance_config_version(path: str | Path) -> InstanceConfigVersionSt
         not in DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS,
         is_directly_compatible=detected_version
         in DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS,
+        requires_intermediate_upgrade=(
+            detected_version < MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION
+        ),
     )
 
 
@@ -1478,8 +1477,8 @@ def _migrate_instance_config_dict(
     source_path: Path,
     log_retired_nats_auth: bool = True,
 ) -> tuple[Dict[str, Any], tuple[str, ...]]:
-    """Validate the public instance-configuration baseline and apply future upgrades."""
-    del source_path
+    """Validate the public instance-configuration baseline and apply supported 0.10.x -> 0.11.x upgrades."""
+    del log_retired_nats_auth
     migrated = dict(data)
     version = _detect_instance_config_version(migrated)
     if version > INSTANCE_CONFIG_SCHEMA_VERSION:
@@ -1487,191 +1486,15 @@ def _migrate_instance_config_dict(
             f"instance_config schema_version {version} is newer than supported latest "
             f"version {INSTANCE_CONFIG_SCHEMA_VERSION}"
         )
+    if version < MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION:
+        raise UnsupportedUpgradeVersionError(
+            config_kind="instance_config.yaml",
+            detected_version=version,
+            min_supported_version=MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION,
+            latest_version=INSTANCE_CONFIG_SCHEMA_VERSION,
+            path=source_path,
+        )
     applied_steps: list[str] = []
-    if version in (1, 2, 3):
-        # These steps used to add settings of the old permission system
-        # (authorization.permission_delegation selectors, emergency_deny,
-        # enforced_targets). Those settings are refused by name now
-        # (refuse_removed_access_settings), so the steps only advance the version.
-        applied_steps.extend(
-            f"{step} -> {step + 1}: no change (the settings it added were removed)"
-            for step in range(version, 4)
-        )
-        migrated["schema_version"] = 4
-        version = 4
-
-    if version == 4:
-        mcp = dict(migrated.get("mcp") or {})
-        static_reconciliation = dict(mcp.get("static_reconciliation") or {})
-        static_reconciliation.setdefault("upgrade_mode", "grandfather_current")
-        mcp["static_reconciliation"] = static_reconciliation
-        migrated["mcp"] = mcp
-        migrated["schema_version"] = 5
-        applied_steps.append(
-            "4 -> 5: register the one-time baseline of existing MCP connections"
-        )
-        version = 5
-
-    if version == 5:
-        interactive_apps = dict(migrated.get("interactive_apps") or {})
-        removed_apps = sorted(
-            set(interactive_apps).intersection(
-                {
-                    "website",
-                    "internal_website",
-                    "discord",
-                    "telegram",
-                    "whatsapp",
-                    "signal",
-                    "photon",
-                }
-            )
-        )
-        if removed_apps:
-            rendered = ", ".join(f"interactive_apps.{name}" for name in removed_apps)
-            raise ValueError(
-                f"{rendered} has been removed. Use "
-                "interactive_apps.plugins.<plugin-id>.settings instead."
-            )
-        migrated["schema_version"] = 6
-        applied_steps.append(
-            "5 -> 6: require registry-keyed interactive app configuration"
-        )
-        version = 6
-
-    if version == 6:
-        interactive_apps = dict(migrated.get("interactive_apps") or {})
-        interactive_apps.setdefault(
-            "adapter_host",
-            AdapterHostSettings().model_dump(mode="json"),
-        )
-        plugins = dict(interactive_apps.get("plugins") or {})
-        for plugin_id, raw_entry in plugins.items():
-            entry = dict(raw_entry or {})
-            entry.setdefault("execution", INTERACTIVE_APP_EXECUTION_IN_PROCESS)
-            entry.setdefault("adapter_instance_id", None)
-            plugins[plugin_id] = entry
-        interactive_apps["plugins"] = plugins
-        migrated["interactive_apps"] = interactive_apps
-        migrated["schema_version"] = 7
-        applied_steps.append(
-            "6 -> 7: add explicit authenticated adapter-host execution settings"
-        )
-        version = 7
-
-    if version == 7:
-        workspace = dict(migrated.get("workspace") or {})
-        if "objective_execution_path" in workspace:
-            raise ValueError(
-                "workspace.objective_execution_path has been removed. Use the ordered "
-                "workspace.objective_execution_paths array instead."
-            )
-        migrated["schema_version"] = 8
-        applied_steps.append(
-            "7 -> 8: require ordered bounded Objective execution policy paths"
-        )
-        version = 8
-
-    if version == 8:
-        if "automation_jobs" in migrated:
-            raise ValueError(
-                "automation_jobs cannot be migrated because mutable runnable paths and raw "
-                "credential environment injection were removed. Recreate the workloads under "
-                "execution_control using immutable artifacts and exact activations."
-            )
-        migrated["schema_version"] = 9
-        applied_steps.append(
-            "8 -> 9: require immutable execution-control artifacts and fenced run attempts"
-        )
-        version = 9
-
-    if version == 9:
-        _migrate_instance_to_layout(migrated)
-        migrated["schema_version"] = 10
-        applied_steps.append(
-            "9 -> 10: derive control/, dbs/, state/ and workspaces/ from instance_root"
-        )
-        version = 10
-
-    if version == 10:
-        notes = move_worker_capacity_settings(migrated)
-        migrated["schema_version"] = 11
-        applied_steps.append(
-            "10 -> 11: worker capacity moved to agent.worker_pools"
-            + (f" ({'; '.join(notes)})" if notes else "")
-        )
-        version = 11
-
-    if version == 11:
-        # The MCP folder settings (mcp.registry_dir, mcp.hosting.definitions_dir,
-        # mcp.hosting.state_dir) became fixed places under runtime/. A setting
-        # still holding its default is dropped; a custom one is refused.
-        drop_removed_location_settings(migrated)
-        migrated["schema_version"] = 12
-        applied_steps.append(
-            "11 -> 12: MCP connection and hosting folders derived from instance_root"
-        )
-        version = 12
-
-    if version == 12:
-        # The presence stream was removed (message contract step 7d), and with it
-        # the setting for how long it kept messages; every 0.9 file holds it.
-        removed = drop_retired_presence_setting(migrated)
-        migrated["schema_version"] = 13
-        applied_steps.append(
-            "12 -> 13: the presence stream was removed"
-            + ("; transport.presence_max_age_seconds removed" if removed else "")
-        )
-        version = 13
-
-    if version == 13:
-        removed = drop_retired_concurrency_setting(migrated)
-        migrated["schema_version"] = 14
-        applied_steps.append(
-            "13 -> 14: remove the obsolete per-agent concurrency setting"
-            + ("; agent.max_concurrent_top_level_tasks removed" if removed else "")
-        )
-        version = 14
-
-    if version == 14:
-        # The protocol 1 partition count is fixed when an installation is created, so it is
-        # written into the file rather than left to the code's default
-        # (runtime_settings.transport.store_partition_count). A replica count earlier releases
-        # read but this one refuses (0, which they read as one copy, "3", 1.0, true) is written
-        # as the whole number they read (runtime_settings.transport.write_upgraded_replicas).
-        stored = store_partition_count(migrated)
-        partitions = migrated["transport"]["queues"]["partitions"] if stored else None
-        replicas = write_upgraded_replicas(migrated)
-        migrated["schema_version"] = 15
-        applied_steps.append(
-            "14 -> 15: store the protocol 1 partition count"
-            + (f"; {'.'.join(PARTITION_COUNT_SETTING)} set to {partitions}" if stored else "")
-            + replicas_step(replicas)
-        )
-        version = 15
-
-    if version == 15:
-        from runtime_settings.interactive_apps import drop_retired_ua_attachments_settings
-
-        removed_keys = drop_retired_ua_attachments_settings(migrated)
-        migrated["schema_version"] = 16
-        applied_steps.append(
-            "15 -> 16: remove retired ua_attachments object-store settings replaced by UA1_BLOBS"
-            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
-        )
-        version = 16
-
-    if version == 16:
-        removed_keys = drop_retired_nats_auth_settings(
-            migrated,
-            log_removed=log_retired_nats_auth,
-        )
-        migrated["schema_version"] = 17
-        applied_steps.append(
-            "16 -> 17: remove retired shared NATS user/password settings (replaced by NATS operator mode)"
-            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
-        )
-        version = 17
 
     if version == 17:
         removed = drop_retired_legacy_sse_setting(migrated)

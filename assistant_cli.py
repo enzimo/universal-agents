@@ -18,18 +18,17 @@ import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional, TextIO
 import webbrowser
 
-from runtime_settings.common import (
-    DEFAULT_TELEGRAM_MANAGER_OFFLINE_POLICY,
-    TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY,
-    TELEGRAM_MANAGER_OFFLINE_POLICY_PAUSE_POLLING,
-)
 from ua_kernel.model_request_options import (
     LITELLM_API_MODES,
     REASONING_SUMMARY_VALUES,
     normalize_litellm_api_mode,
     normalize_reasoning_summary,
 )
-from runtime_settings.security import SECURITY_LAYER_MODES, normalize_security_layer_mode
+
+DEFAULT_TELEGRAM_MANAGER_OFFLINE_POLICY = "pause_telegram_polling"
+TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY = "notify"
+TELEGRAM_MANAGER_OFFLINE_POLICY_PAUSE_POLLING = "pause_telegram_polling"
+SECURITY_LAYER_MODES = ("broker", "openshell")
 
 if TYPE_CHECKING:
     from assistant_gateway.application.gateway_application import (
@@ -167,6 +166,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "migrate_instance_config_file": ("runtime_settings.instance_config", "migrate_instance_config_file"),
     "missing_secrets": ("runtime_settings.instance_secrets", "missing_secrets"),
     "missing_secrets_text": ("runtime_settings.instance_secrets", "missing_secrets_text"),
+    "normalize_security_layer_mode": (
+        "runtime_settings.security",
+        "normalize_security_layer_mode",
+    ),
     "onboarding_report_detail_path": (
         "assistant_gateway.onboarding_reconciliation",
         "onboarding_report_detail_path",
@@ -1698,9 +1701,97 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_team_parsers(subparsers)
 
-    from assistant_gateway.knowledge_export_cli import add_knowledge_parsers
+    def _parse_knowledge_max_size_mb(raw_value: str) -> int:
+        try:
+            parsed = int(raw_value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("--max-size-mb must be a positive integer.") from exc
+        if parsed < 1:
+            raise argparse.ArgumentTypeError("--max-size-mb must be at least 1 MiB.")
+        return parsed
 
-    add_knowledge_parsers(subparsers)
+    knowledge_parser = subparsers.add_parser(
+        "knowledge",
+        help="Export knowledge base pages to open formats (Markdown vault or offline HTML)",
+    )
+    knowledge_commands = knowledge_parser.add_subparsers(dest="knowledge_command", required=True)
+    knowledge_export_cmd = knowledge_commands.add_parser(
+        "export",
+        help="Export knowledge pages offline to an Obsidian/Quiet Markdown vault or static HTML wiki",
+    )
+    knowledge_export_cmd.add_argument(
+        "--config",
+        required=True,
+        help="Path to instance_config.yaml (database location is read from this configuration)",
+    )
+    knowledge_export_cmd.add_argument(
+        "--env",
+        default=None,
+        help="Optional .env file to load before reading instance configuration",
+    )
+    knowledge_export_cmd.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Destination folder (or .zip file path when --zip is set)",
+    )
+    knowledge_export_cmd.add_argument(
+        "--format",
+        choices=("markdown", "html"),
+        default="markdown",
+        help="Export format: Obsidian/Quiet Markdown vault (default) or self-contained offline HTML",
+    )
+    knowledge_export_cmd.add_argument(
+        "--space",
+        choices=("team", "personal", "all"),
+        default="team",
+        help="Knowledge space to export: team (default), personal, or all",
+    )
+    knowledge_export_cmd.add_argument(
+        "--person-id",
+        default="",
+        help="Person ID whose personal pages to export (required for --space personal or all; run '/user list' in chat to find IDs)",
+    )
+    knowledge_export_cmd.add_argument(
+        "--team-id",
+        default=None,
+        help="Optional team ID override (defaults to the configured gateway.team_id)",
+    )
+    knowledge_export_cmd.add_argument(
+        "--include-archived",
+        action="store_true",
+        help="Include archived pages alongside active pages",
+    )
+    knowledge_export_cmd.add_argument(
+        "--no-notes",
+        action="store_true",
+        help="Exclude open notes from exported pages",
+    )
+    knowledge_export_cmd.add_argument(
+        "--include-history",
+        action="store_true",
+        help="Include full page revision history",
+    )
+    knowledge_export_cmd.add_argument(
+        "--max-size-mb",
+        type=_parse_knowledge_max_size_mb,
+        default=None,
+        help="Optional maximum uncompressed export size in MiB (unlimited by default for offline CLI exports)",
+    )
+    knowledge_export_cmd.add_argument(
+        "--zip",
+        action="store_true",
+        help="Write a single .zip archive instead of an output folder",
+    )
+    knowledge_export_cmd.add_argument(
+        "--overwrite",
+        action="store_true",
+        help=(
+            "Replace an existing knowledge export folder (writes exported pages fresh so local edits to them "
+            "are replaced; keeps .obsidian settings, ignores OS metadata files like .DS_Store, and refuses if "
+            "you added other files) or replace an existing ZIP file"
+        ),
+    )
 
     migrate_config = subparsers.add_parser(
         "migrate-config",
@@ -3514,7 +3605,7 @@ def _collect_onboarding_answers(
         default=_value_or_default(args.litellm_api_mode, template.litellm_api_mode),
     )
     litellm_api_mode = normalize_litellm_api_mode(litellm_api_mode)
-    security_layer_mode = normalize_security_layer_mode(
+    security_layer_mode = _lazy("normalize_security_layer_mode")(
         _prompt_text(
             "Security mode (broker, or openshell to also sandbox agent commands)",
             default=_value_or_default(
@@ -5710,7 +5801,7 @@ def _onboard(args: argparse.Namespace) -> None:
     config.llm.litellm_api_mode = normalize_litellm_api_mode(
         answers.get("litellm_api_mode")
     )
-    config.security_layer.mode = normalize_security_layer_mode(
+    config.security_layer.mode = _lazy("normalize_security_layer_mode")(
         answers["security_layer_mode"]
     )
     config.security_layer.broker_internal_base_url = (

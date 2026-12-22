@@ -161,7 +161,10 @@ async def test_a_review_after_a_turn_works_for_the_persons_review_schedule_so_it
     # The chat route comes from the schedule's opaque delivery reference, with the identity.
     assert envelope.msg_meta.gateway_context.delivery_ref == "dr_chat_schedule"
     assert not hasattr(envelope.msg_meta.gateway_context, "chat_id")
-    assert envelope.msg_meta.conversation_id == "conversation_trip"
+    # Post-turn memory review tasks run isolated outside the person's conversation thread;
+    # the source conversation_id travels inside the review job payload only.
+    assert envelope.msg_meta.conversation_id is None
+    assert "conversation_trip" in envelope.msg_content.problem_statement
     assert "event=memory_review_signed_for_schedule" in caplog.text
 
     # R3 + C01(b): Admit the permit-backed MemReviewAgent task snapshot so record_task_request_state

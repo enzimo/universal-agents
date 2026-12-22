@@ -128,7 +128,7 @@ CONSUMER_MYPY_ERROR_BASELINE: dict[str, int] = {
     "custom_agents/runtime_settings_service.py": 17,
     "custom_agents/scheduled_runtime.py": 8,
     "custom_agents/sdk/strands/mcp.py": 2,
-    "custom_agents/sdk/strands/skills.py": 7,
+    "custom_agents/sdk/strands/skills.py": 6,
     "custom_agents/sdk/strands/turn.py": 3,
     "custom_agents/skill_installation.py": 1,
     "custom_agents/strands_agent.py": 83,

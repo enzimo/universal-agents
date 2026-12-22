@@ -522,10 +522,7 @@ def test_fresh_execution_store_logs_no_upgrade_column_additions(
 
     with caplog.at_level(logging.INFO):
         _repository(tmp_path)
-    if request.config.getoption("--upgrade-from", default=None):
-        assert caplog.text.count("storage_column_added") == 5
-    else:
-        assert "storage_column_added" not in caplog.text
+    assert "storage_column_added" not in caplog.text
 
 
 def test_session_revocation_columns_cannot_be_overwritten_by_lease_renewals(tmp_path: Path) -> None:

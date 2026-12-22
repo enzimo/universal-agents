@@ -890,12 +890,34 @@ def test_durable_stale_reconciliation_covers_all_five_kinds_live_guards_team_sco
         conn.execute(
             "INSERT INTO completed_tasks (archive_id, task_id, status) VALUES ('arch5', 'z_other_finished', 'completed')"
         )
-        conn.execute(
-            "INSERT INTO active_task_runtime_records (section, record_id) VALUES ('tasks', 'a_still_active')"
-        )
-        conn.execute(
-            "INSERT INTO delegated_tasks (task_id, status) VALUES ('b_open_delegated', 'running')"
-        )
+        active_cols = {
+            r[1]
+            for r in conn.execute("PRAGMA table_info(active_task_runtime_records)").fetchall()
+        }
+        if "owner_agent_id" in active_cols:
+            conn.execute(
+                "INSERT INTO active_task_runtime_records "
+                "(owner_agent_id, section, record_id, payload_json, payload_digest) "
+                "VALUES ('lead_1', 'tasks', 'a_still_active', '{}', 'digest_1')"
+            )
+        else:
+            conn.execute(
+                "INSERT INTO active_task_runtime_records (section, record_id) VALUES ('tasks', 'a_still_active')"
+            )
+        del_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(delegated_tasks)").fetchall()
+        }
+        if "team_id" in del_cols:
+            conn.execute(
+                "INSERT INTO delegated_tasks "
+                "(team_id, task_id, parent_task_id, root_task_id, requester_agent_id, status, updated_at, payload_json) "
+                "VALUES (?, 'b_open_delegated', 'parent_1', 'root_1', 'lead_1', 'running', ?, '{}')",
+                (TEAM, now_iso),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO delegated_tasks (task_id, status) VALUES ('b_open_delegated', 'running')"
+            )
         conn.execute(
             """
             INSERT INTO conversation_task_links

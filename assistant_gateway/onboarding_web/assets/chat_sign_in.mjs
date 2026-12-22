@@ -103,7 +103,10 @@ export function createSignInGreeting({ browser, stage, heading, card, focusTarge
       stage.classList.add("show-title");
       card.removeAttribute("inert");
       card.classList.remove("is-intro-hidden");
-      focusTarget.focus();
+      var visibleTarget = focusTarget && !focusTarget.hidden && !focusTarget.closest("[hidden]") ? focusTarget : card.querySelector("[role='alert']:not([hidden])");
+      if (visibleTarget && typeof visibleTarget.focus === "function") {
+        visibleTarget.focus();
+      }
       releaseBackground();
       return;
     }

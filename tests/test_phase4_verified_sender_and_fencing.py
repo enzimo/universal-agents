@@ -629,6 +629,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         max_tool_result_tokens_per_call=2000,
         logger=logging.getLogger("test.a3.builder"),
         task_manager=tm,
+        stores=SimpleNamespace(artifact_repository=None),
         instance_root=str(tmp_path / "inst"),
         workspace_dir=str(tmp_path / "inst" / "workspaces"),
         protocol1=AgentProtocol1Collaborators(work_bridge=None),
