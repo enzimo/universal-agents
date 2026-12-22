@@ -541,6 +541,12 @@ class KnowledgeViewSelection(WireModel):
     shortened: bool
 
 
+class ConversationReference(WireModel):
+    "One explicit prior conversation thread referenced by a person's message."
+
+    conversation_id: RecordId
+
+
 class KnowledgeView(WireModel):
     "The knowledge page, revision, section, visible blocks and selection the person was looking at when they asked from /knowledge."
 
@@ -6274,6 +6280,7 @@ class TaskAnswerBody(WireModel):
     decision: Union[Literal['resume', 'partial', 'cancel', 'retry', 'retry_in_5_minutes', 'retry_in_10_minutes'], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
     knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
+    referenced_conversations: Union[Annotated[list[ConversationReference], Field(max_length=5)], MISSING] = Field(default=MISSING)
     passed_on: Union[TaskAnswerBodyPassedOn, MISSING] = Field(default=MISSING)
     peer_edge: Union[PeerEdge, MISSING] = Field(default=MISSING)
 
@@ -6481,6 +6488,7 @@ class TaskRequestBody(WireModel):
     instructions: LongText
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
     knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
+    referenced_conversations: Union[Annotated[list[ConversationReference], Field(max_length=5)], MISSING] = Field(default=MISSING)
     attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     reassignment: Union[TaskRequestBodyReassignment, MISSING] = Field(default=MISSING)
 
@@ -6558,6 +6566,7 @@ class TaskSteerBodyActionGuidance(WireModel):
     attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
     knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
+    referenced_conversations: Union[Annotated[list[ConversationReference], Field(max_length=5)], MISSING] = Field(default=MISSING)
 
 
 class TaskSteerBodyActionRelease(WireModel):
@@ -6857,6 +6866,7 @@ class TasksSteerBody(WireModel):
     attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
     knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
+    referenced_conversations: Union[Annotated[list[ConversationReference], Field(max_length=5)], MISSING] = Field(default=MISSING)
 
 
 class TasksSteerReplyOk(WireModel):

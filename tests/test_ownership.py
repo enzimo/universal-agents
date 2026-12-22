@@ -934,3 +934,135 @@ async def test_request_context_id_matches_inline_and_root_request_blob_with_know
     assert request_context_id(decoded_blob, conversation_id="conv_kv") == request_context_id(
         blob_task, conversation_id="conv_kv"
     )
+
+
+@pytest.mark.asyncio
+async def test_request_and_answer_context_id_vouch_referenced_conversations_and_preserve_empty_digest() -> None:
+    """Protocol 1.7: referenced_conversations is vouched only when non-empty and matches inline vs blob."""
+
+    import hashlib
+    import json
+
+    from access_control import ownership as ownership_mod
+    from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX
+    from assistant_gateway.protocol1_work import build_task_request_body
+    from custom_messages.contracts.conversation_reference_v1 import (
+        ConversationReferenceV1,
+        ConversationReferenceValidationError,
+        decode_referenced_conversations,
+        parse_referenced_conversations,
+    )
+    from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
+    from custom_transport.protocol1.work_blobs import decode_root_request_blob, encode_root_request_text
+
+    # Validation bounds: cap 5, unique conversation_id, non-empty.
+    with pytest.raises(ConversationReferenceValidationError):
+        parse_referenced_conversations([{"conversation_id": f"conv_{i}"} for i in range(6)])
+    with pytest.raises(ConversationReferenceValidationError):
+        parse_referenced_conversations([{"conversation_id": "conv_dup"}, {"conversation_id": "conv_dup"}])
+    with pytest.raises(ConversationReferenceValidationError):
+        parse_referenced_conversations([{"conversation_id": "   "}])
+
+    refs_a = [ConversationReferenceV1(conversation_id="conv_prev_1"), ConversationReferenceV1(conversation_id="conv_prev_2")]
+    refs_b = [ConversationReferenceV1(conversation_id="conv_prev_2"), ConversationReferenceV1(conversation_id="conv_prev_1")]
+
+    from custom_messages.contracts.worker_handback_v1 import HANDBACK_REQUEST_FIELDS
+
+    assert HANDBACK_REQUEST_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
+    assert "referenced_conversations" in HANDBACK_REQUEST_FIELDS
+
+    # Empty referenced_conversations preserves exact pre-1.7 digest.
+    req_base = _request([_file()], task_id="task_ref_1")
+    expected_req_payload = {
+        "kind": "request",
+        "key": req_base.task_id,
+        "files": [ownership_mod._vouched_attachment_fields(a) for a in req_base.attachments],
+        "text": str(req_base.problem_statement or ""),
+        "replied_message": None,
+        "conversation_id": "conv_cur",
+    }
+    expected_req_digest = (
+        f"{MESSAGE_CONTEXT_ID_PREFIX}_"
+        + hashlib.sha256(
+            json.dumps(expected_req_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    )
+    assert request_context_id(req_base, conversation_id="conv_cur") == expected_req_digest
+
+    req_a = req_base.model_copy(update={"referenced_conversations": refs_a})
+    req_b = req_base.model_copy(update={"referenced_conversations": refs_b})
+    assert len(
+        {
+            request_context_id(req_base, conversation_id="conv_cur"),
+            request_context_id(req_a, conversation_id="conv_cur"),
+            request_context_id(req_b, conversation_id="conv_cur"),
+        }
+    ) == 3
+
+    ans_base = _answer("q_ref_1", [_file()])
+    ans_a = ans_base.model_copy(update={"referenced_conversations": refs_a})
+    ans_b = ans_base.model_copy(update={"referenced_conversations": refs_b})
+    assert len({answer_context_id(ans_base), answer_context_id(ans_a), answer_context_id(ans_b)}) == 3
+
+    # Inline and root_request.json blob paths yield identical request_context_id.
+    class _MemBlobs:
+        def __init__(self) -> None:
+            self.items: dict[str, bytes] = {}
+
+        async def put(self, data: bytes, *, media_type: str, owner: BlobOwner, name: str) -> dict[str, object]:
+            digest = sha256_unpadded(data)
+            self.items[digest] = data
+            return {"sha256": digest, "size": len(data), "media_type": media_type, "name": name}
+
+        async def get(self, ref: dict[str, object], *, max_bytes: int) -> bytes:
+            return self.items[str(ref["sha256"])]
+
+    blobs = _MemBlobs()
+    inline_task = Task(
+        task_id="task_ref_inline",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Compare decisions",
+        referenced_conversations=refs_a,
+    )
+    inline_body = build_task_request_body(
+        task_id=inline_task.task_id,
+        instructions=str(inline_task.problem_statement),
+        delivery_ref="dref_ref_1",
+        reply_edge="gw_1",
+        referenced_conversations=refs_a,
+    )
+    decoded_inline = Task(
+        task_id=inline_task.task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=inline_body["instructions"],
+        referenced_conversations=list(decode_referenced_conversations(inline_body.get("referenced_conversations"))),
+    )
+    assert request_context_id(decoded_inline, conversation_id="conv_cur") == request_context_id(
+        inline_task, conversation_id="conv_cur"
+    )
+
+    long_text = "R" * 40_000
+    blob_task = Task(
+        task_id="task_ref_blob",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=long_text,
+        referenced_conversations=refs_a,
+    )
+    encoded_root = await encode_root_request_text(
+        blobs,  # type: ignore[arg-type]
+        owner=BlobOwner(request_id=request_context_id(blob_task, conversation_id="conv_cur"), person_ref="pref_1"),
+        instructions=long_text,
+        referenced_conversations=refs_a,
+    )
+    assert encoded_root.referenced_conversations == () and encoded_root.root_request_blob is not None
+    decoded_payload = await decode_root_request_blob(blobs, encoded_root.root_request_blob)  # type: ignore[arg-type]
+    decoded_blob = Task(
+        task_id=blob_task.task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=decoded_payload.instructions,
+        referenced_conversations=list(decode_referenced_conversations(decoded_payload.referenced_conversations)),
+    )
+    assert decoded_blob.referenced_conversations == refs_a
+    assert request_context_id(decoded_blob, conversation_id="conv_cur") == request_context_id(
+        blob_task, conversation_id="conv_cur"
+    )

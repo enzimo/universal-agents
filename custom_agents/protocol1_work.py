@@ -62,6 +62,10 @@ from custom_messages.contracts.credentials_v1 import (
 from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.conversation_reference_v1 import (
+    ConversationReferenceV1,
+    decode_referenced_conversations,
+)
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeView,
     decode_knowledge_view,
@@ -527,6 +531,43 @@ def _resolve_answer_knowledge_view(
     return decode_knowledge_view(raw_model)
 
 
+def _resolve_request_referenced_conversations(
+    *,
+    origin: str,
+    body_referenced_conversations: Any,
+    referenced_conversations_override: Optional[Sequence[Mapping[str, Any]]],
+) -> list[ConversationReferenceV1]:
+    """Decode ``referenced_conversations`` strictly for ``person_request`` work; refuse on other origins."""
+
+    raw_model = wire_optional(body_referenced_conversations)
+    if origin != "person_request":
+        if raw_model is not None:
+            raise TaskRequestBindingError(
+                "referenced_conversations on task.request is allowed only when work.origin is person_request"
+            )
+        return []
+    if referenced_conversations_override is not None:
+        return list(decode_referenced_conversations(referenced_conversations_override))
+    if raw_model is None:
+        return []
+    return list(decode_referenced_conversations([wire_dump(item) for item in raw_model]))
+
+
+def _resolve_answer_referenced_conversations(
+    *,
+    body_referenced_conversations: Any,
+    sender_is_gateway: bool,
+) -> list[ConversationReferenceV1]:
+    """Decode ``referenced_conversations`` on ``task.answer`` strictly for gateway senders."""
+
+    raw_model = wire_optional(body_referenced_conversations)
+    if raw_model is None:
+        return []
+    if not sender_is_gateway:
+        raise ValueError("referenced_conversations on task.answer is allowed only from a gateway host")
+    return list(decode_referenced_conversations([wire_dump(item) for item in raw_model]))
+
+
 def decode_task_request_envelope(
     verified: VerifiedFrame,
     *,
@@ -536,6 +577,7 @@ def decode_task_request_envelope(
     instructions_override: Optional[str] = None,
     replied_message_override: Optional[Mapping[str, Any]] = None,
     knowledge_view_override: Optional[Mapping[str, Any]] = None,
+    referenced_conversations_override: Optional[Sequence[Mapping[str, Any]]] = None,
     root_request_context_text: Optional[str] = None,
     root_request_blob_ref: Optional[Mapping[str, Any]] = None,
     stored_at: Optional[datetime] = None,
@@ -673,6 +715,11 @@ def decode_task_request_envelope(
         body_knowledge_view=body.knowledge_view,
         knowledge_view_override=knowledge_view_override,
     )
+    decoded_referenced_conversations = _resolve_request_referenced_conversations(
+        origin=origin,
+        body_referenced_conversations=body.referenced_conversations,
+        referenced_conversations_override=referenced_conversations_override,
+    )
     task = Task(
         task_id=task_id,
         parent_task_id=parent_task_id,
@@ -680,6 +727,7 @@ def decode_task_request_envelope(
         problem_statement=instructions,
         replied_message=decode_replied_message(raw_replied),
         knowledge_view=decoded_knowledge_view,
+        referenced_conversations=decoded_referenced_conversations,
         attachments=decoded_attachments,
     )
     raw_schedule_id = getattr(task_context, "schedule_id", None) if task_context is not None else None
@@ -1185,6 +1233,10 @@ def decode_task_answer_envelope(
         body_knowledge_view=body.knowledge_view,
         sender_is_gateway=sender_is_gateway,
     )
+    decoded_referenced_conversations = _resolve_answer_referenced_conversations(
+        body_referenced_conversations=body.referenced_conversations,
+        sender_is_gateway=sender_is_gateway,
+    )
     raw_replied = wire_optional(body.replied_message)
     query = TaskQuery(
         task_query_id=question_id,
@@ -1192,6 +1244,7 @@ def decode_task_answer_envelope(
         message=answer_text,
         replied_message=decode_replied_message(wire_dump(raw_replied) if raw_replied is not None else None),
         knowledge_view=decoded_knowledge_view,
+        referenced_conversations=decoded_referenced_conversations,
         attachments=decoded_attachments,
         parent_task_id=task_id,
         selected_choice_ids=list(selected_choices),
@@ -2973,6 +3026,7 @@ class AgentProtocol1WorkBridge:
         instructions_override: Optional[str] = None
         replied_override: Optional[Mapping[str, Any]] = None
         knowledge_view_override: Optional[Mapping[str, Any]] = None
+        referenced_conversations_override: Optional[Sequence[Mapping[str, Any]]] = None
         root_request_context_text: Optional[str] = None
         root_request_blob_ref: Optional[dict[str, Any]] = None
         origin = str(typed_req.work.origin or "person_request") if isinstance(typed_req, TaskRequestBody) else "person_request"
@@ -3009,6 +3063,7 @@ class AgentProtocol1WorkBridge:
                 instructions_override = decoded_root.instructions
                 replied_override = decoded_root.replied_message
                 knowledge_view_override = decoded_root.knowledge_view
+                referenced_conversations_override = decoded_root.referenced_conversations
             else:
                 # CG-4: On delegations and scheduled/system work, never overwrite the lead's
                 # instructions with work.root_request; surface it as read-only fenced context.
@@ -3022,6 +3077,7 @@ class AgentProtocol1WorkBridge:
                 instructions_override=instructions_override,
                 replied_message_override=replied_override,
                 knowledge_view_override=knowledge_view_override,
+                referenced_conversations_override=referenced_conversations_override,
                 root_request_context_text=root_request_context_text,
                 root_request_blob_ref=root_request_blob_ref,
                 stored_at=delivery.stored_at,
@@ -5443,6 +5499,7 @@ class AgentProtocol1WorkBridge:
         attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
         replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
         knowledge_view: Optional[KnowledgeView | Mapping[str, Any]] = None,
+        referenced_conversations: Sequence[ConversationReferenceV1 | Mapping[str, Any]] = (),
         person_steering_id: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Send a signed ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``work.control.<holder>``.
@@ -5471,6 +5528,7 @@ class AgentProtocol1WorkBridge:
             attachments=encoded_attachments,
             replied_message=replied_message,
             knowledge_view=knowledge_view,
+            referenced_conversations=referenced_conversations,
             person_steering_id=person_steering_id,
         )
         identity = self._identity_provider()

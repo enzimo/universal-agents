@@ -271,6 +271,23 @@
       "title": "AuthorityTokenRecord",
       "type": "object"
     },
+    "ConversationReferenceV1": {
+      "additionalProperties": false,
+      "description": "One explicit conversation thread referenced by a person's message.",
+      "properties": {
+        "conversation_id": {
+          "description": "Identifier of the referenced conversation thread owned by the verified person.",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
+          "title": "Conversation Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversation_id"
+      ],
+      "title": "ConversationReferenceV1",
+      "type": "object"
+    },
     "DispatchedActionNoteV1": {
       "additionalProperties": false,
       "description": "One action an interrupted run had already sent before it was stopped.",
@@ -2266,6 +2283,15 @@
           "description": "Clearly defined problem statement and execution instructions for the agent (required for requests)",
           "title": "Problem Statement"
         },
+        "referenced_conversations": {
+          "description": "Optional explicit conversation thread references attached by the person (custom_messages.contracts.conversation_reference_v1). Re-verified fail-closed at TeamLead before rendering Layer-5 Thread Reference Cards.",
+          "items": {
+            "$ref": "#/$defs/ConversationReferenceV1"
+          },
+          "maxItems": 5,
+          "title": "Referenced Conversations",
+          "type": "array"
+        },
         "replied_message": {
           "anyOf": [
             {
@@ -2799,6 +2825,15 @@
           ],
           "default": null,
           "description": "Recoverable runtime pause trigger, when this query asks the requester how to proceed after a runtime budget limit."
+        },
+        "referenced_conversations": {
+          "description": "Optional explicit conversation thread references attached by the person when answering this clarification query (custom_messages.contracts.conversation_reference_v1).",
+          "items": {
+            "$ref": "#/$defs/ConversationReferenceV1"
+          },
+          "maxItems": 5,
+          "title": "Referenced Conversations",
+          "type": "array"
         },
         "relay_question_label": {
           "anyOf": [

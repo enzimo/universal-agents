@@ -1,5 +1,5 @@
 {
-  "protocol": "1.6",
+  "protocol": "1.7",
   "kind": "task.answer",
   "message_id": "01928f3a-7b2c-7207-8000-000000000207",
   "idempotency_key": "task.answer:s-8yK6MnPz11eFxc03_-eWUqG9MfBXIfPIiiO4BZOq8",
@@ -27,5 +27,5 @@
     "text": "Use the blue logo."
   },
   "body_digest": "Wt12iPLwvvrV_4aGNfmJzVg0OFmUBXGJhO7OsK0UaF0",
-  "signature": "dIqv03vHyv5mB6RWUmFq3Nvv-he1ke0Lpq_R1Fb3VKmXqXW1zKTlpTHj24my5emKBMcaf_QMySrfuNAzFGULBQ"
+  "signature": "YtBVQXSgqKlC6M3ejCyEsP0sWVPc0qL3eOJrNQ8sPkgODhtnl8tAe3zNgXkFs2VHVjDDtZwKlyF_tzCPbDxZAA"
 }

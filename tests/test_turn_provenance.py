@@ -1281,3 +1281,29 @@ def test_script_and_offloaded_artifact_preserve_clean_vs_tainted_verdicts_for_th
         tool_result={"tool_name": "get_conversation_turns"},
     )
     assert legacy_tainted is True
+
+
+def test_c18_failed_thread_history_reads_stay_clean_while_unparseable_success_fails_closed() -> None:
+    """C18: Explicit error results with no returned thread data do not falsely taint; unparseable success still fails closed."""
+    from custom_agents.turn_provenance import classify_tool_call
+
+    for tool_name in ("search_past_threads", "get_conversation_turns"):
+        assert classify_tool_call(
+            tool_name,
+            tool_result={"status": "error", "content": [{"text": "Permission denied: conversation not found"}]},
+        ) == (False, [])
+        assert classify_tool_call(
+            tool_name,
+            tool_result={"error": "conversation_history_requires_registered_user"},
+        ) == (False, [])
+        # Unparseable or offloaded success result still fails closed.
+        tainted_plain, _ = classify_tool_call(
+            tool_name,
+            tool_result={"status": "success", "content": [{"text": "not valid json"}]},
+        )
+        assert tainted_plain is True
+        tainted_offloaded, _ = classify_tool_call(
+            tool_name,
+            tool_result={"status": "error", "offloaded": True, "artifact_manifest_path": "/tmp/m.json"},
+        )
+        assert tainted_offloaded is True

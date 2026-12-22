@@ -1,5 +1,5 @@
 {
-  "protocol": "1.6",
+  "protocol": "1.7",
   "kind": "host.join",
   "message_id": "01928f3a-7b2c-7710-8000-000000000710",
   "idempotency_key": "host.join:COQNSkCqF5_oZpPnSEmscy-okmf0vYhVSBw8UXV3uBs",
@@ -47,7 +47,7 @@
       "fn:web_research",
       "cli:soil-sensor"
     ],
-    "protocol": "1.6",
+    "protocol": "1.7",
     "contract_sha256": "c734d95cdcb5b0081997c039906cf13cf3eeef0e0ef105160fb1138c5f6a2f60",
     "deployment": "operator_managed",
     "software": {
@@ -59,6 +59,6 @@
       "secret": "invsec_0123456789abcdef0123456789"
     }
   },
-  "body_digest": "7sQp5s_9owhsWFRvIeMVHC6cOIHpwGiBlJpjBairhBQ",
-  "signature": "3pv3Eoxg6UQPA4UYzxjSHwQp6I97CiXXBGd41eLB8kDBqVUuAZi0vKYi74wPlV0ee0A6As6u4UWwB0aeXy-UAw"
+  "body_digest": "5SfiJEYuG-EtvbLc0RDev6iVfmlcztOJ6gbaGJRa47Q",
+  "signature": "lMTz53JtzSdaWCwxdN8LXkKnDFrAmUDV96CSxMquRmuRDZbrhw55_KB7oJrATZUGhS8XBNIX-MSdY68akOGVBQ"
 }

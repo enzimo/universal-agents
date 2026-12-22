@@ -1416,6 +1416,19 @@
       ],
       "additionalProperties": false
     },
+    "conversation_reference": {
+      "type": "object",
+      "description": "One explicit prior conversation thread referenced by a person's message.",
+      "properties": {
+        "conversation_id": {
+          "$ref": "#/$defs/record_id"
+        }
+      },
+      "required": [
+        "conversation_id"
+      ],
+      "additionalProperties": false
+    },
     "knowledge_view": {
       "type": "object",
       "description": "The knowledge page, revision, section, visible blocks and selection the person was looking at when they asked from /knowledge.",

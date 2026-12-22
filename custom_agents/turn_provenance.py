@@ -565,15 +565,35 @@ def _classify_readonly_subagent_tool_call(
     return False, []
 
 
+def _is_clean_error_tool_result(
+    tool_result: Any,
+    payload: Optional[Mapping[str, Any]],
+    *,
+    data_key: str,
+) -> bool:
+    """Return True when a thread-reader call ended with an error and returned no thread/turn payload."""
+    if _is_offloaded_tool_result(tool_result):
+        return False
+    if isinstance(payload, Mapping):
+        if data_key in payload:
+            return False
+        if payload.get("error"):
+            return True
+    if isinstance(tool_result, Mapping):
+        if str(tool_result.get("status") or "").strip().lower() == "error":
+            return True
+    return False
+
+
 def _classify_search_past_threads_call(tool_result: Any) -> tuple[bool, list[str]]:
     """Classify provenance taint for ``search_past_threads`` based on returned thread cards."""
     payload = _extract_result_mapping(tool_result)
+    if _is_clean_error_tool_result(tool_result, payload, data_key="threads"):
+        return False, []
     if not isinstance(payload, Mapping):
         if _is_offloaded_tool_result(tool_result):
             return True, [_OFFLOADED_SEARCH_THREADS_MARKER]
         return True, ["search_past_threads:unknown"]
-    if payload.get("error") and "threads" not in payload:
-        return False, []
     sources: set[str] = set()
     if payload.get("external_content_tainted") is True:
         raw_ids = payload.get("tainted_conversation_ids")
@@ -606,12 +626,12 @@ def _classify_search_past_threads_call(tool_result: Any) -> tuple[bool, list[str
 def _classify_get_conversation_turns_call(tool_result: Any) -> tuple[bool, list[str]]:
     """Classify provenance taint for ``get_conversation_turns`` based on returned turn rows."""
     payload = _extract_result_mapping(tool_result)
+    if _is_clean_error_tool_result(tool_result, payload, data_key="turns"):
+        return False, []
     if not isinstance(payload, Mapping):
         if _is_offloaded_tool_result(tool_result):
             return True, [_OFFLOADED_CONV_TURNS_MARKER]
         return True, ["get_conversation_turns:unknown"]
-    if payload.get("error") and "turns" not in payload:
-        return False, []
     turns = payload.get("turns")
     if not isinstance(turns, list):
         if _is_offloaded_tool_result(tool_result):

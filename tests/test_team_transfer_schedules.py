@@ -329,8 +329,9 @@ def test_agent_installed_member_recurring_schedule_carries_chat_target_via_deliv
     assert imported_sched.payload_meta.gateway_context.delivery_ref == expected_new_ref
 
 
-def test_schedules_v11_export_upgrades_and_imports_to_current_v12(tmp_path: Path) -> None:
-    """A schedules v11 (v0.10.0) export written before Task.knowledge_view existed imports unchanged."""
+@pytest.mark.parametrize("source_version", [11, 12])
+def test_schedules_older_exports_upgrade_and_import_to_current_v13(tmp_path: Path, source_version: int) -> None:
+    """Schedules v11 (pre-knowledge_view) and v12 (pre-referenced_conversations) exports upgrade cleanly to v13."""
     from dataclasses import replace as _replace_export
 
     import yaml
@@ -340,8 +341,8 @@ def test_schedules_v11_export_upgrades_and_imports_to_current_v12(tmp_path: Path
     from team_transfer.schedule_records import ScheduleRecordKind
     from team_transfer.schedules import SchedulesSection
 
-    class SchedulesAsV11(SchedulesSection):
-        schema_version = 11
+    class SchedulesAsOlder(SchedulesSection):
+        schema_version = source_version
 
         def export(self, source: Any, files: Any) -> Any:
             exported = super().export(source, files)
@@ -354,7 +355,9 @@ def test_schedules_v11_export_upgrades_and_imports_to_current_v12(tmp_path: Path
                     assert match is not None
                     doc = yaml.safe_load(match.group(1))
                     if isinstance(doc.get("payload"), dict):
-                        doc["payload"].pop("knowledge_view", None)
+                        doc["payload"].pop("referenced_conversations", None)
+                        if source_version <= 11:
+                            doc["payload"].pop("knowledge_view", None)
                     entry["markdown"] = (
                         md[: match.start()]
                         + "```yaml\n"
@@ -367,26 +370,27 @@ def test_schedules_v11_export_upgrades_and_imports_to_current_v12(tmp_path: Path
                     records.append(rec)
             return _replace_export(exported, records=records)
 
-    config_path, _old_store = _old_instance(tmp_path / "old_v11")
-    v11_archive = tmp_path / "v11_schedules.uatransfer"
+    config_path, _old_store = _old_instance(tmp_path / f"old_v{source_version}")
+    archive = tmp_path / f"v{source_version}_schedules.uatransfer"
     export_team(
         export_source(config_path),
-        v11_archive,
+        archive,
         PASSPHRASE,
         owner_person_id="usr_ana",
-        sections=tuple(SchedulesAsV11() if s.name == "schedules" else s for s in SECTIONS),
+        sections=tuple(SchedulesAsOlder() if s.name == "schedules" else s for s in SECTIONS),
         key_derivation=new_key_derivation(**FAST_KEYS),
     )
-    with TransferReader.open(v11_archive, PASSPHRASE) as reader:
-        plan = import_team(reader, tmp_path / "new_v12", dry_run=False, sections=SECTIONS)
+    with TransferReader.open(archive, PASSPHRASE) as reader:
+        plan = import_team(reader, tmp_path / f"new_v13_from_{source_version}", dry_run=False, sections=SECTIONS)
 
     outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
     assert outcomes["schedule/sched_daily"].outcome is RecordOutcome.IMPORT
-    new_config = GatewayInstanceConfig.load(tmp_path / "new_v12" / "instance_config.yaml")
+    new_config = GatewayInstanceConfig.load(tmp_path / f"new_v13_from_{source_version}" / "instance_config.yaml")
     new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
     imported = new_store.get_scheduled_message("sched_daily")
     assert imported is not None
     assert imported.payload.knowledge_view is None
+    assert imported.payload.referenced_conversations == []
 
 
 def test_locked_saved_ask_session_is_not_exported_and_schedule_moves_to_fresh_ask(

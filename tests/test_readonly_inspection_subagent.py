@@ -1308,5 +1308,26 @@ def test_search_past_threads_allowed_in_readonly_subagent_and_propagates_taint()
     assert outer_tainted is True
     assert "readonly_subagent:search_past_threads:conv_b" in outer_srcs
 
+    # C18: failed search_past_threads / get_conversation_turns reads stay clean,
+    # while failed inspect_tool_result_artifact calls remain fail-closed.
+    assert _classify_inner_call_taint(
+        "search_past_threads", tool_input={"query": "x"}, tool_value="Permission denied", ok=False, known_mcp_prefixes=()
+    ) == (False, [])
+    assert _classify_inner_call_taint(
+        "get_conversation_turns",
+        tool_input={"conversation_id": "conv_x"},
+        tool_value="Conversation not found",
+        ok=False,
+        known_mcp_prefixes=(),
+    ) == (False, [])
+    art_tainted, art_srcs = _classify_inner_call_taint(
+        "inspect_tool_result_artifact",
+        tool_input={"manifest_path": "/tmp/m.json"},
+        tool_value="Read failed",
+        ok=False,
+        known_mcp_prefixes=(),
+    )
+    assert art_tainted is True and art_srcs
+
 
 

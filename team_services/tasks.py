@@ -70,6 +70,10 @@ from access_control.schedule_ownership import schedule_owned_by
 from team_services._ports import TASK_ACTIVITY_READER_FACTORY_PORT
 from ua_kernel.ports.team_services import ScheduleStoreLookupHandle, TaskActivityReaderProtocol
 from custom_messages.contracts.access_v2 import AccessRequestStatus
+from custom_messages.contracts.conversation_reference_v1 import (
+    ConversationReferenceValidationError,
+    encode_referenced_conversations,
+)
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeViewValidationError,
     encode_knowledge_view,
@@ -1567,6 +1571,19 @@ class TaskOperations:
                     body.steer_id,
                 )
                 return _message_reply("not_allowed", str(exc))
+        raw_referenced = wire_optional(body.referenced_conversations)
+        if raw_referenced is not None:
+            try:
+                encode_referenced_conversations(raw_referenced)
+            except ConversationReferenceValidationError as exc:
+                self._logger.warning(
+                    "Refusing tasks.steer with invalid referenced_conversations. "
+                    "event=tasks_steer_referenced_conversations_invalid team=%s task_id=%s steer_id=%s",
+                    self._team_id,
+                    body.task_id,
+                    body.steer_id,
+                )
+                return _message_reply("not_allowed", str(exc))
         task_id = str(body.task_id)
         row = self._custody_repository.get(self._team_id, task_id)
         if row is None:
@@ -1621,7 +1638,7 @@ class TaskOperations:
         )
 
     def _steer_refusal(self, error: Exception, body: TasksSteerBody) -> dict[str, Any]:
-        if isinstance(error, KnowledgeViewValidationError):
+        if isinstance(error, (KnowledgeViewValidationError, ConversationReferenceValidationError)):
             return _message_reply("not_allowed", str(error))
         if isinstance(error, PersonSteerRefused):
             if error.code == "request_finished":

@@ -557,10 +557,15 @@ async def _answer(session: _Session, message: dict[str, Any]) -> dict[str, Any]:
                 f"{name}'s result has {size} characters, more than a script takes ({limits.max_result_chars}); "
                 "ask for less (a smaller limit, a narrower query)."
             )
+    classified_result: Any = (
+        raw_value
+        if ok
+        else {"status": "error", "content": [{"text": str(raw_value)}]}
+    )
     is_tainted, taint_sources = classify_tool_call(
         str(name),
         tool_input=inputs if isinstance(inputs, dict) else None,
-        tool_result=raw_value,
+        tool_result=classified_result,
         known_mcp_prefixes=tuple(getattr(session.catalog, "mcp_prefixes", ()) or ()),
     )
     call_entry: dict[str, Any] = {

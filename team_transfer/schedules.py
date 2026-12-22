@@ -1024,7 +1024,10 @@ class SchedulesSection:
     #     ScheduleKindDefaultV1) carrying team-wide schedule_kind -> target_agent_type defaults.
     # 12: Protocol 1.4 adds optional Task.knowledge_view (custom_messages.contracts.knowledge_view_v1)
     #     on ScheduledMessage's payload Task; v11 exports omit it and default to None.
-    schema_version: ClassVar[int] = 12
+    # 13: Protocol 1.7 adds optional Task.referenced_conversations
+    #     (custom_messages.contracts.conversation_reference_v1) on ScheduledMessage's payload Task;
+    #     v11 and v12 exports omit it and default to [].
+    schema_version: ClassVar[int] = 13
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = ScheduleTransferRecordV2
@@ -1074,16 +1077,27 @@ class SchedulesSection:
 __all__ = ["SchedulesSection"]
 
 
-def _upgrade_schedules_v11_to_v12(records: SectionRecords) -> SectionRecords:
-    """Convert version 11 schedule records (v0.10.0) to version 12.
+def _upgrade_schedules_v11_to_v13(records: SectionRecords) -> SectionRecords:
+    """Convert version 11 schedule records (v0.10.0) to version 13.
 
-    V12 added optional ``Task.knowledge_view`` (omitted in v11 exports, defaulting to ``None``).
+    V12 added optional ``Task.knowledge_view`` (defaulting to ``None``) and V13 added
+    optional ``Task.referenced_conversations`` (defaulting to ``[]``).
     """
 
     return list(records)
 
 
-SECTION_UPGRADES[(SchedulesSection.name, 11, SchedulesSection.schema_version)] = _upgrade_schedules_v11_to_v12
+def _upgrade_schedules_v12_to_v13(records: SectionRecords) -> SectionRecords:
+    """Convert version 12 schedule records (v0.11.0) to version 13.
+
+    V13 added optional ``Task.referenced_conversations`` (omitted in v12 exports, defaulting to ``[]``).
+    """
+
+    return list(records)
+
+
+SECTION_UPGRADES[(SchedulesSection.name, 11, SchedulesSection.schema_version)] = _upgrade_schedules_v11_to_v13
+SECTION_UPGRADES[(SchedulesSection.name, 12, SchedulesSection.schema_version)] = _upgrade_schedules_v12_to_v13
 
 # Under a new team id (team_transfer.schedule_team_ids).
 TEAM_ID_RENAMES[SchedulesSection.name] = renamed_schedules

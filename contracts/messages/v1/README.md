@@ -9,7 +9,7 @@ These files describe every message that Universal Agents processes exchange over
 They are the source of truth. The Python code follows them, and a remote host, another
 installation or an outside agent can implement them without reading UA's Python code.
 
-The protocol is released as `1.5` (additive over `1.0`, `1.1`, `1.2`, `1.3`, and `1.4`). Hosts accept peers on protocol `1.x` according to the
+The protocol is released as `1.7` (additive over `1.0`, `1.1`, `1.2`, `1.3`, `1.4`, `1.5`, and `1.6`). Hosts accept peers on protocol `1.x` according to the
 minor-version rules in "Versions" (strict on the same or an older minor, ignoring unknown
 optional fields from a newer minor), refuse pre-release labels (`1.0-pre`) and other majors,
 and treat the contract digest as informational while the label has no `-pre` suffix. While
@@ -2271,6 +2271,7 @@ Five rules govern `knowledge_view`:
 | `1.4` | Optional `knowledge_view` context on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
 | `1.5` | Gateway-only `knowledge.save_ask_conversation` request/reply, optional `ask_conversation` summary on `knowledge.list` page summaries, and optional `saved_ask_pages_deleted` on `people.set_standing.reply`. |
 | `1.6` | Optional `topic_path` on knowledge page summaries, page details, contributions, `knowledge.write`, and `knowledge.publish_contribution`. |
+| `1.7` | Optional `referenced_conversations` (up to 5 unique thread references) on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
 
 Within one protocol label:
 - a sender at the same or an older minor is read strictly: an unknown field is a defect;

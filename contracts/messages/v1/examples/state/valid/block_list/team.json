@@ -1,6 +1,6 @@
 {
   "record": "block_list",
-  "protocol": "1.6",
+  "protocol": "1.7",
   "key": "team_example",
   "writer": {
     "type": "host",
@@ -78,5 +78,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "k1DacNlbe5mt9946mzFOCbV3f1XAW4dtS6yKs303g7Q",
-  "signature": "Y8cfj25DN2pfVKmJeghJTUZRgG9OwpKu1IGM0JFdJalvXJXmMu-BcYnDl8JwrtlHMxfuaDxVbgb0qPzYSoUEBA"
+  "signature": "vW65ZL7xjZWWSi6TXWqynBwZCz3fggBYBW5yRuI4kQQIN8DO6lTbIziSCsiH6dFMTCbODAuPfvl5lTWAcsGpDQ"
 }

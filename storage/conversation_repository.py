@@ -3559,7 +3559,7 @@ class _RelationalConversationRepository:
                 "conversation_id": str(row["conversation_id"]),
                 "team_id": row["team_id"],
                 "status": str(row["status"] or ""),
-                "subject_preview": str(row["subject_preview"] or "").strip(),
+                "subject_preview": redact_text(str(row["subject_preview"] or "")).strip(),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
                 "top_tags": thread_tags_map.get(str(row["conversation_id"]), [])[:3],
