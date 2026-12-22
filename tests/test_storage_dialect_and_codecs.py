@@ -766,3 +766,219 @@ def test_collapsed_task_archive_memory_review_schedule_and_execution_postgres_sq
     PostgresExecutionControlRepository._begin_claim(pg_claim_conn)
     assert sqlite_claim_conn.begin_write_calls == 1
     assert pg_claim_conn.begin_write_calls == 0
+
+
+def test_conversation_search_and_snapshot_postgres_sql_dialect_parity(tmp_path: Path) -> None:
+    """PostgresConversationRepository emits %s placeholders with zero '?' binds for thread search and snapshot queries."""
+    from storage.conversation_repository import PostgresConversationRepository
+
+    pg_repo = object.__new__(PostgresConversationRepository)
+    pg_repo._dialect = POSTGRES
+    pg_repo._logger = logging.getLogger("test.pg_conv")
+    pg_repo._artifacts_dir = tmp_path
+
+    class _ScriptedConvConn:
+        def __init__(self, responses: list[Any]) -> None:
+            self._responses = list(responses)
+            self.statements: list[tuple[str, tuple[Any, ...]]] = []
+
+        def __enter__(self) -> "_ScriptedConvConn":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+            self.statements.append((sql, tuple(params)))
+            payload = self._responses.pop(0) if self._responses else []
+            res = MagicMock()
+            res.fetchall.return_value = payload if isinstance(payload, list) else []
+            res.fetchone.return_value = payload if not isinstance(payload, list) else (payload[0] if payload else None)
+            return res
+
+    search_conn = _ScriptedConvConn([[]])
+    pg_repo._connect = lambda: search_conn  # type: ignore[method-assign]
+    assert (
+        pg_repo.search_past_threads(
+            owner_canonical_user_id="alice",
+            team_id="team-1",
+            query="école 100%_ok",
+            tags=["roadmap"],
+            date_from="2026-01-01",
+            date_to="2026-12-31",
+            limit=5,
+        )
+        == []
+    )
+    assert len(search_conn.statements) == 1
+    sql_text, params = search_conn.statements[0]
+    assert "%s" in sql_text and "?" not in sql_text
+    assert params[0] == "alice"
+
+    recent_conn = _ScriptedConvConn([[]])
+    pg_repo._connect = lambda: recent_conn  # type: ignore[method-assign]
+    assert (
+        pg_repo.list_recent_threads_for_person(
+            owner_canonical_user_id="alice",
+            team_id="team-1",
+            exclude_conversation_id="conv-cur",
+            recent_since_utc="2026-05-01T00:00:00+00:00",
+            limit=6,
+        )
+        == []
+    )
+    assert "%s" in recent_conn.statements[0][0] and "?" not in recent_conn.statements[0][0]
+
+    snap_conn = _ScriptedConvConn([None])
+    pg_repo._connect = lambda: snap_conn  # type: ignore[method-assign]
+    assert pg_repo.get_thread_reference_snapshot("conv-missing") is None
+    assert "%s" in snap_conn.statements[0][0] and "?" not in snap_conn.statements[0][0]
+
+
+def test_conversation_taint_aggregation_handles_legacy_running_and_system_turns(tmp_path: Path) -> None:
+    """Shared taint aggregation fails closed on legacy '' rows, sees running durable taint, keeps clean running turns clean, and catches tainted system turns."""
+    from storage.conversation_repository import SqliteConversationRepository
+
+    repo = SqliteConversationRepository(
+        str(tmp_path / "conv_taint.db"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+
+    def _seed_thread(cid: str, title: str, task_id: str, *, status: str) -> None:
+        repo.ensure_thread(
+            conversation_id=cid,
+            team_id="team_t",
+            owner_canonical_user_id="alice",
+            owner_agent_id="lead_1",
+            owner_agent_name="Lead",
+            requester_name="Alice",
+            requester_id="alice",
+            root_task_id=task_id,
+            subject_preview=title,
+        )
+        repo.append_turn(
+            conversation_id=cid,
+            task_id=task_id,
+            followup_to_task_id=None,
+            owner_agent_id="lead_1",
+            requester_name="Alice",
+            requester_id="alice",
+            correlation_id=f"corr_{task_id}",
+            problem_text=title,
+            task_status=status,
+            owner_canonical_user_id="alice",
+        )
+
+    # 1. Legacy v0.10 terminal row: origin_class='' with external_content_tainted=0 -> MUST fail closed as tainted.
+    _seed_thread("conv_legacy", "Legacy thread", "t_legacy", status="completed")
+    with repo._connect() as conn:
+        conn.execute(
+            "UPDATE conversation_task_links SET origin_class = '', external_content_tainted = 0 WHERE task_id = 't_legacy'"
+        )
+        conn.commit()
+
+    # 2. Running turn with durable taint in task_provenance_taint -> MUST be tainted immediately.
+    _seed_thread("conv_running_tainted", "Running web task", "t_run_tainted", status="in_progress")
+    repo.record_task_provenance_taint(
+        "t_run_tainted",
+        team_id="team_t",
+        tainted=True,
+        taint_sources=["exa_search"],
+    )
+
+    # 3. Running clean turn (no durable taint) -> MUST remain clean.
+    _seed_thread("conv_running_clean", "Running clean task", "t_run_clean", status="accepted")
+
+    # 4. System-origin terminal turn with external_content_tainted=1 -> MUST be tainted.
+    _seed_thread("conv_system_tainted", "Scheduled web digest", "t_sys_tainted", status="in_progress")
+    repo.update_turn_completion(
+        task_id="t_sys_tainted",
+        task_status="completed",
+        final_answer_text="Digest",
+        turn_summary_text="Digest",
+        origin_class="system",
+        external_content_tainted=True,
+        taint_sources=["brave_web_search_artifact"],
+    )
+
+    # 5. Clean completed person turn -> MUST remain clean.
+    _seed_thread("conv_clean", "Clean completed thread", "t_clean", status="in_progress")
+    repo.update_turn_completion(
+        task_id="t_clean",
+        task_status="completed",
+        final_answer_text="Done",
+        turn_summary_text="Done",
+        origin_class="person",
+        external_content_tainted=False,
+        taint_sources=[],
+    )
+
+    by_id = {
+        item["conversation_id"]: item
+        for item in repo.search_past_threads(owner_canonical_user_id="alice", team_id="team_t", limit=10)
+    }
+    assert by_id["conv_legacy"]["external_content_tainted"] is True
+    assert by_id["conv_running_tainted"]["external_content_tainted"] is True
+    assert by_id["conv_running_clean"]["external_content_tainted"] is False
+    assert by_id["conv_system_tainted"]["external_content_tainted"] is True
+    assert by_id["conv_clean"]["external_content_tainted"] is False
+
+    # Same contract holds in get_thread_reference_snapshot.
+    assert repo.get_thread_reference_snapshot("conv_legacy")["external_content_tainted"] is True
+    assert repo.get_thread_reference_snapshot("conv_running_tainted")["external_content_tainted"] is True
+    assert repo.get_thread_reference_snapshot("conv_running_clean")["external_content_tainted"] is False
+    assert repo.get_thread_reference_snapshot("conv_system_tainted")["external_content_tainted"] is True
+    assert repo.get_thread_reference_snapshot("conv_clean")["external_content_tainted"] is False
+
+
+def test_search_past_threads_unicode_casefold_and_literal_wildcards(tmp_path: Path) -> None:
+    """search_past_threads folds Unicode case identically and treats % and _ as literal characters."""
+    from storage.conversation_repository import SqliteConversationRepository
+
+    repo = SqliteConversationRepository(
+        str(tmp_path / "conv_unicode.db"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    repo.ensure_thread(
+        conversation_id="conv_ecole",
+        team_id="team_u",
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="t_u1",
+        subject_preview="Budget de l'école 2026",
+    )
+    repo.ensure_thread(
+        conversation_id="conv_pct",
+        team_id="team_u",
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="t_u2",
+        subject_preview="Growth target 100%_ready",
+    )
+    repo.ensure_thread(
+        conversation_id="conv_other",
+        team_id="team_u",
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="t_u3",
+        subject_preview="Growth target 100Xready",
+    )
+
+    unicode_hits = repo.search_past_threads(
+        owner_canonical_user_id="alice", team_id="team_u", query="ÉCOLE"
+    )
+    assert [h["conversation_id"] for h in unicode_hits] == ["conv_ecole"]
+
+    literal_hits = repo.search_past_threads(
+        owner_canonical_user_id="alice", team_id="team_u", query="100%_"
+    )
+    assert [h["conversation_id"] for h in literal_hits] == ["conv_pct"]

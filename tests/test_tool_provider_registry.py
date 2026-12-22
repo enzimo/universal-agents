@@ -51,7 +51,9 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # list_telemetry_traces, get_telemetry_trace) added 7 tools (204 total).
     # Bounded read-only sub-agent inspection (fn:readonly_inspection: inspect_with_subagent)
     # added 1 tool (205 total).
-    assert len(ALL_PROVIDER_TOOLS) == 205
+    # Person-scoped read-only past-thread search (fn:local_context: search_past_threads)
+    # added 1 tool (206 total).
+    assert len(ALL_PROVIDER_TOOLS) == 206
 
 
 def test_provider_rejects_module_with_multiple_operations():

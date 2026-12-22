@@ -273,6 +273,36 @@ def _exclude_memory_review_turns_sql(table_alias: str = "") -> str:
 """
 
 
+_TERMINAL_TURN_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+_TERMINAL_TURN_STATUSES_SQL = "('completed', 'failed', 'cancelled')"
+_TERMINAL_TAINT_ORIGINS_SQL = "('', 'external_tainted', 'unknown')"
+_SEARCH_CANDIDATE_BATCH_SIZE = 200
+_SEARCH_CANDIDATE_MAX_SCAN = 2000
+
+
+def _compact_two_line_synopsis(text: Any, *, max_chars: int = 240) -> str:
+    """Collapse a summary or synopsis to at most two non-empty lines within max_chars."""
+    raw_lines = [
+        " ".join(line.split())
+        for line in str(text or "").splitlines()
+        if line.strip()
+    ]
+    if not raw_lines:
+        return ""
+    joined = "\n".join(raw_lines[:2])
+    if len(joined) <= max_chars:
+        return joined
+    return joined[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+def _date_range_label(created_at: Any, updated_at: Any) -> str:
+    start = str(created_at or "").strip()[:10]
+    end = str(updated_at or "").strip()[:10]
+    if start and end and start != end:
+        return f"{start}..{end}"
+    return end or start or ""
+
+
 def _memory_review_eligible_turn_sql(table_alias: str = "") -> str:
     prefix = f"{table_alias}." if table_alias else ""
     return (
@@ -483,6 +513,35 @@ class ConversationRepository(Protocol):
         limit: int = 10,
         owner_canonical_user_id: Optional[str] = None,
     ) -> list[dict[str, Any]]: ...
+
+    def search_past_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        query: str = "",
+        tags: Optional[Sequence[str]] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]: ...
+
+    def list_recent_threads_for_person(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        exclude_conversation_id: Optional[str] = None,
+        recent_since_utc: Optional[str] = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]: ...
+
+    def get_thread_reference_snapshot(
+        self,
+        conversation_id: str,
+        *,
+        recent_turns_limit: int = 2,
+    ) -> Optional[dict[str, Any]]: ...
 
     def get_conversation_turns(
         self,
@@ -2985,6 +3044,575 @@ class _RelationalConversationRepository:
                 (conversation_id, int(turn_index), "active"),
             ).fetchall()
         return self._visible_topic_tags(rows)
+
+    def _batch_latest_epoch_summaries_on_conn(
+        self,
+        conn: Any,
+        conversation_ids: Sequence[str],
+    ) -> dict[str, str]:
+        if not conversation_ids:
+            return {}
+        marks = self._dialect.placeholders(len(conversation_ids))
+        rows = conn.execute(
+            f"""
+            SELECT e.conversation_id, e.summary_markdown
+            FROM conversation_context_epochs e
+            JOIN (
+                SELECT conversation_id, MAX(epoch_index) AS max_epoch_index
+                FROM conversation_context_epochs
+                WHERE conversation_id IN ({marks})
+                GROUP BY conversation_id
+            ) latest
+              ON latest.conversation_id = e.conversation_id
+             AND latest.max_epoch_index = e.epoch_index
+            """,
+            tuple(conversation_ids),
+        ).fetchall()
+        return {
+            str(row["conversation_id"]): str(row["summary_markdown"] or "")
+            for row in rows
+        }
+
+    def _batch_active_tags_on_conn(
+        self,
+        conn: Any,
+        conversation_ids: Sequence[str],
+        *,
+        include_turn_tags: bool = False,
+    ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        if not conversation_ids:
+            return {}, {}
+        marks = self._dialect.placeholders(len(conversation_ids))
+        thread_tags: dict[str, list[str]] = {cid: [] for cid in conversation_ids}
+        t_rows = conn.execute(
+            f"""
+            SELECT conversation_id, tag
+            FROM conversation_thread_tags
+            WHERE conversation_id IN ({marks}) AND status = {self._dialect.bind}
+            ORDER BY conversation_id ASC, updated_at DESC, tag ASC
+            """,
+            (*conversation_ids, "active"),
+        ).fetchall()
+        for row in t_rows:
+            cid = str(row["conversation_id"])
+            tag = str(row["tag"] or "").strip()
+            if tag and tag not in thread_tags[cid]:
+                thread_tags[cid].append(tag)
+
+        turn_tags: dict[str, list[str]] = {cid: [] for cid in conversation_ids}
+        if include_turn_tags:
+            tt_rows = conn.execute(
+                f"""
+                SELECT conversation_id, tag
+                FROM conversation_turn_tags
+                WHERE conversation_id IN ({marks}) AND status = {self._dialect.bind}
+                ORDER BY conversation_id ASC, updated_at DESC, tag ASC
+                """,
+                (*conversation_ids, "active"),
+            ).fetchall()
+            for row in tt_rows:
+                cid = str(row["conversation_id"])
+                tag = str(row["tag"] or "").strip()
+                if tag and tag not in turn_tags[cid]:
+                    turn_tags[cid].append(tag)
+        return thread_tags, turn_tags
+
+    def _batch_artifact_counts_on_conn(
+        self,
+        conn: Any,
+        conversation_ids: Sequence[str],
+    ) -> dict[str, int]:
+        if not conversation_ids:
+            return {}
+        marks = self._dialect.placeholders(len(conversation_ids))
+        rows = conn.execute(
+            f"""
+            SELECT conversation_id, COUNT(*) AS cnt
+            FROM conversation_artifacts
+            WHERE conversation_id IN ({marks})
+            GROUP BY conversation_id
+            """,
+            tuple(conversation_ids),
+        ).fetchall()
+        return {str(row["conversation_id"]): int(row["cnt"] or 0) for row in rows}
+
+    @staticmethod
+    def _collect_json_taint_sources(raw_json: Any, target: set[str]) -> None:
+        raw_sources = _json_loads(raw_json, [])
+        if not isinstance(raw_sources, list):
+            return
+        for src in raw_sources:
+            clean_src = str(src or "").strip()
+            if clean_src:
+                target.add(clean_src)
+
+    def _collect_terminal_taint_on_conn(
+        self,
+        conn: Any,
+        conversation_ids: Sequence[str],
+        tainted_map: dict[str, bool],
+        sources_map: dict[str, set[str]],
+    ) -> None:
+        marks = self._dialect.placeholders(len(conversation_ids))
+        terminal_rows = conn.execute(
+            f"""
+            SELECT conversation_id, origin_class, external_content_tainted, taint_sources_json
+            FROM conversation_task_links
+            WHERE conversation_id IN ({marks})
+              AND task_status IN {_TERMINAL_TURN_STATUSES_SQL}
+              AND (
+                  external_content_tainted = 1
+                  OR COALESCE(origin_class, '') IN {_TERMINAL_TAINT_ORIGINS_SQL}
+              )
+{_exclude_memory_review_turns_sql()}
+            """,
+            tuple(conversation_ids),
+        ).fetchall()
+        for row in terminal_rows:
+            cid = str(row["conversation_id"])
+            tainted_map[cid] = True
+            self._collect_json_taint_sources(row["taint_sources_json"], sources_map[cid])
+            if not sources_map[cid]:
+                origin = str(row["origin_class"] or "").strip().lower()
+                sources_map[cid].add(f"origin:{origin or 'unknown'}")
+
+    def _collect_running_taint_on_conn(
+        self,
+        conn: Any,
+        conversation_ids: Sequence[str],
+        tainted_map: dict[str, bool],
+        sources_map: dict[str, set[str]],
+        running_tasks_by_conv: dict[str, list[str]],
+    ) -> None:
+        marks = self._dialect.placeholders(len(conversation_ids))
+        running_rows = conn.execute(
+            f"""
+            SELECT conversation_id, task_id, origin_class, external_content_tainted, taint_sources_json
+            FROM conversation_task_links
+            WHERE conversation_id IN ({marks})
+              AND COALESCE(task_status, '') NOT IN {_TERMINAL_TURN_STATUSES_SQL}
+{_exclude_memory_review_turns_sql()}
+            """,
+            tuple(conversation_ids),
+        ).fetchall()
+        task_to_conv: dict[str, str] = {}
+        for row in running_rows:
+            cid = str(row["conversation_id"])
+            tid = str(row["task_id"] or "").strip()
+            if tid:
+                running_tasks_by_conv[cid].append(tid)
+                task_to_conv[tid] = cid
+            origin = str(row["origin_class"] or "").strip().lower()
+            if bool(row["external_content_tainted"]) or origin in ("external_tainted", "unknown"):
+                tainted_map[cid] = True
+                self._collect_json_taint_sources(row["taint_sources_json"], sources_map[cid])
+
+        if not task_to_conv:
+            return
+        t_ids = list(task_to_conv.keys())
+        t_marks = self._dialect.placeholders(len(t_ids))
+        prov_rows = conn.execute(
+            f"""
+            SELECT root_task_id, external_content_tainted, taint_sources_json
+            FROM task_provenance_taint
+            WHERE root_task_id IN ({t_marks})
+              AND external_content_tainted = 1
+            """,
+            tuple(t_ids),
+        ).fetchall()
+        for row in prov_rows:
+            cid = task_to_conv.get(str(row["root_task_id"]))
+            if not cid:
+                continue
+            tainted_map[cid] = True
+            self._collect_json_taint_sources(row["taint_sources_json"], sources_map[cid])
+
+    def _conversation_taint_map_on_conn(
+        self,
+        conn: Any,
+        conversation_ids: Sequence[str],
+    ) -> dict[str, tuple[bool, list[str], list[str]]]:
+        """Compute conservative per-conversation taint using shared terminal and running-turn rules."""
+        if not conversation_ids:
+            return {}
+        tainted_map: dict[str, bool] = {cid: False for cid in conversation_ids}
+        sources_map: dict[str, set[str]] = {cid: set() for cid in conversation_ids}
+        running_tasks_by_conv: dict[str, list[str]] = {cid: [] for cid in conversation_ids}
+        self._collect_terminal_taint_on_conn(conn, conversation_ids, tainted_map, sources_map)
+        self._collect_running_taint_on_conn(
+            conn, conversation_ids, tainted_map, sources_map, running_tasks_by_conv
+        )
+        return {
+            cid: (tainted_map[cid], sorted(sources_map[cid])[:32], running_tasks_by_conv[cid])
+            for cid in conversation_ids
+        }
+
+    def _build_thread_search_where(
+        self,
+        *,
+        owner: str,
+        team_id: Optional[str],
+        norm_from: Optional[str],
+        norm_to: Optional[str],
+        normalized_tags: Sequence[str],
+    ) -> tuple[str, list[Any]]:
+        b = self._dialect.bind
+        where_clauses = [f"ct.owner_canonical_user_id = {b}"]
+        params: list[Any] = [owner]
+        if team_id:
+            where_clauses.append(f"ct.team_id = {b}")
+            params.append(team_id)
+        if norm_from is not None:
+            where_clauses.append(f"COALESCE(ct.updated_at, ct.created_at, '') >= {b}")
+            params.append(norm_from)
+        if norm_to is not None:
+            where_clauses.append(f"COALESCE(ct.created_at, ct.updated_at, '') < {b}")
+            params.append(norm_to)
+        if normalized_tags:
+            tag_marks = self._dialect.placeholders(len(normalized_tags))
+            where_clauses.append(
+                f"""(
+                    EXISTS (
+                        SELECT 1 FROM conversation_thread_tags tt
+                        WHERE tt.conversation_id = ct.conversation_id
+                          AND tt.status = {b}
+                          AND tt.tag IN ({tag_marks})
+                          AND (tt.canonical_user_id = '' OR tt.canonical_user_id = {b})
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM conversation_turn_tags tnt
+                        WHERE tnt.conversation_id = ct.conversation_id
+                          AND tnt.status = {b}
+                          AND tnt.tag IN ({tag_marks})
+                          AND (tnt.canonical_user_id = '' OR tnt.canonical_user_id = {b})
+                    )
+                )"""
+            )
+            params.extend(["active", *normalized_tags, owner, "active", *normalized_tags, owner])
+        return " AND ".join(where_clauses), params
+
+    @staticmethod
+    def _thread_matches_query_tokens(
+        row: Mapping[str, Any],
+        *,
+        epoch_summary: str,
+        thread_tags: Sequence[str],
+        turn_tags: Sequence[str],
+        query_tokens: Sequence[str],
+    ) -> bool:
+        if not query_tokens:
+            return True
+        haystack = "\n".join(
+            part
+            for part in (
+                str(row["subject_preview"] or ""),
+                str(row["synopsis_markdown"] or ""),
+                epoch_summary,
+                " ".join(thread_tags),
+                " ".join(turn_tags),
+            )
+            if part
+        ).casefold()
+        return all(tok in haystack for tok in query_tokens)
+
+    @staticmethod
+    def _dedupe_tags(tags: Optional[Sequence[str]]) -> list[str]:
+        normalized_tags: list[str] = []
+        seen: set[str] = set()
+        for raw_tag in tags or ():
+            clean_tag = str(raw_tag or "").strip()
+            if not clean_tag:
+                continue
+            normalized = normalize_topic_tag(clean_tag)
+            if normalized not in seen:
+                normalized_tags.append(normalized)
+                seen.add(normalized)
+        return normalized_tags
+
+    def search_past_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        query: str = "",
+        tags: Optional[Sequence[str]] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Search a verified person's conversation threads across titles, tags, synopses, and epochs."""
+        owner = str(owner_canonical_user_id or "").strip()
+        if not owner:
+            raise ValueError("search_past_threads requires owner_canonical_user_id.")
+        safe_limit = max(1, min(int(limit or 8), 20))
+        norm_from, from_dt, _ = _normalize_created_at_filter(date_from, boundary="created_after")
+        norm_to, to_dt, _ = _normalize_created_at_filter(date_to, boundary="created_before")
+        if from_dt is not None and to_dt is not None and from_dt >= to_dt:
+            raise ValueError("date_from must be earlier than date_to.")
+
+        query_tokens = [tok.casefold() for tok in str(query or "").split() if tok.strip()]
+        where_sql, base_params = self._build_thread_search_where(
+            owner=owner,
+            team_id=team_id,
+            norm_from=norm_from,
+            norm_to=norm_to,
+            normalized_tags=self._dedupe_tags(tags),
+        )
+        matched_rows: list[dict[str, Any]] = []
+        matched_tags_by_cid: dict[str, list[str]] = {}
+        matched_epochs: dict[str, str] = {}
+
+        batch_size = safe_limit if not query_tokens else _SEARCH_CANDIDATE_BATCH_SIZE
+        max_scan = safe_limit if not query_tokens else _SEARCH_CANDIDATE_MAX_SCAN
+        offset = 0
+        b = self._dialect.bind
+
+        with self._connect() as conn:
+            while len(matched_rows) < safe_limit and offset < max_scan:
+                rows = conn.execute(
+                    f"""
+                    SELECT ct.conversation_id, ct.team_id, ct.status, ct.subject_preview,
+                           ct.created_at, ct.updated_at, ct.synopsis_markdown
+                    FROM conversation_threads ct
+                    WHERE {where_sql}
+                    ORDER BY ct.updated_at DESC, ct.conversation_id ASC
+                    LIMIT {b} OFFSET {b}
+                    """,
+                    (*base_params, batch_size, offset),
+                ).fetchall()
+                if not rows:
+                    break
+                offset += len(rows)
+                cids = [str(row["conversation_id"]) for row in rows]
+                epoch_map = self._batch_latest_epoch_summaries_on_conn(conn, cids)
+                t_tags_map, turn_tags_map = self._batch_active_tags_on_conn(
+                    conn, cids, include_turn_tags=True
+                )
+                for row in rows:
+                    cid = str(row["conversation_id"])
+                    epoch_summary = epoch_map.get(cid, "")
+                    t_tags = t_tags_map.get(cid, [])
+                    tr_tags = turn_tags_map.get(cid, [])
+                    if not self._thread_matches_query_tokens(
+                        row,
+                        epoch_summary=epoch_summary,
+                        thread_tags=t_tags,
+                        turn_tags=tr_tags,
+                        query_tokens=query_tokens,
+                    ):
+                        continue
+                    matched_rows.append(dict(row))
+                    matched_tags_by_cid[cid] = list(dict.fromkeys((*t_tags, *tr_tags)))
+                    matched_epochs[cid] = epoch_summary
+                    if len(matched_rows) >= safe_limit:
+                        break
+                if len(rows) < batch_size:
+                    break
+
+            final_cids = [str(item["conversation_id"]) for item in matched_rows]
+            artifact_counts = self._batch_artifact_counts_on_conn(conn, final_cids)
+            taint_map = self._conversation_taint_map_on_conn(conn, final_cids)
+
+        return [
+            self._build_search_card(
+                item,
+                matched_tags=matched_tags_by_cid.get(str(item["conversation_id"]), []),
+                epoch_summary=matched_epochs.get(str(item["conversation_id"]), ""),
+                artifact_count=artifact_counts.get(str(item["conversation_id"]), 0),
+                taint_info=taint_map.get(str(item["conversation_id"]), (False, [], [])),
+            )
+            for item in matched_rows
+        ]
+
+    @staticmethod
+    def _build_search_card(
+        item: Mapping[str, Any],
+        *,
+        matched_tags: Sequence[str],
+        epoch_summary: str,
+        artifact_count: int,
+        taint_info: tuple[bool, list[str], list[str]],
+    ) -> dict[str, Any]:
+        cid = str(item["conversation_id"])
+        tainted, taint_sources, active_task_ids = taint_info
+        raw_synopsis = epoch_summary or str(item.get("synopsis_markdown") or "")
+        return {
+            "conversation_id": cid,
+            "title": str(item.get("subject_preview") or "").strip(),
+            "created_at": item.get("created_at"),
+            "updated_at": item.get("updated_at"),
+            "date_range": _date_range_label(item.get("created_at"), item.get("updated_at")),
+            "status": str(item.get("status") or ""),
+            "matched_tags": list(matched_tags)[:8],
+            "synopsis": _compact_two_line_synopsis(raw_synopsis),
+            "artifact_count": artifact_count,
+            "external_content_tainted": bool(tainted),
+            "taint_sources": taint_sources,
+            "active_turn_task_ids": active_task_ids,
+        }
+
+    def list_recent_threads_for_person(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        exclude_conversation_id: Optional[str] = None,
+        recent_since_utc: Optional[str] = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """List top recent/open conversation threads owned by one verified person."""
+        owner = str(owner_canonical_user_id or "").strip()
+        if not owner:
+            raise ValueError("list_recent_threads_for_person requires owner_canonical_user_id.")
+        safe_limit = max(1, min(int(limit or 8), 20))
+        b = self._dialect.bind
+        where_clauses = [f"ct.owner_canonical_user_id = {b}"]
+        params: list[Any] = [owner]
+        if team_id:
+            where_clauses.append(f"ct.team_id = {b}")
+            params.append(team_id)
+        if exclude_conversation_id:
+            where_clauses.append(f"ct.conversation_id <> {b}")
+            params.append(exclude_conversation_id)
+        open_count_sql = (
+            "(SELECT COUNT(*) FROM conversation_task_links tl "
+            f"WHERE tl.conversation_id = ct.conversation_id "
+            f"AND COALESCE(tl.task_status, '') NOT IN {_TERMINAL_TURN_STATUSES_SQL} "
+            f"{_exclude_memory_review_turns_sql('tl')})"
+        )
+        if recent_since_utc:
+            where_clauses.append(
+                f"(COALESCE(ct.updated_at, ct.created_at, '') >= {b} OR {open_count_sql} > 0)"
+            )
+            params.append(recent_since_utc)
+        where_sql = " AND ".join(where_clauses)
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT ct.conversation_id, ct.team_id, ct.status, ct.subject_preview,
+                       ct.created_at, ct.updated_at,
+                       {open_count_sql} AS open_task_count
+                FROM conversation_threads ct
+                WHERE {where_sql}
+                ORDER BY CASE WHEN {open_count_sql} > 0 THEN 0 ELSE 1 END ASC,
+                         ct.updated_at DESC,
+                         ct.conversation_id ASC
+                LIMIT {b}
+                """,
+                (*params, safe_limit),
+            ).fetchall()
+            cids = [str(row["conversation_id"]) for row in rows]
+            thread_tags_map, _ = self._batch_active_tags_on_conn(conn, cids, include_turn_tags=False)
+
+        return [
+            {
+                "conversation_id": str(row["conversation_id"]),
+                "team_id": row["team_id"],
+                "status": str(row["status"] or ""),
+                "subject_preview": str(row["subject_preview"] or "").strip(),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "top_tags": thread_tags_map.get(str(row["conversation_id"]), [])[:3],
+                "open_task_count": int(row["open_task_count"] or 0),
+            }
+            for row in rows
+        ]
+
+    def get_thread_reference_snapshot(
+        self,
+        conversation_id: str,
+        *,
+        recent_turns_limit: int = 2,
+    ) -> Optional[dict[str, Any]]:
+        """Load authoritative metadata, epoch summary, recent turn outcomes, and taint for one thread."""
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return None
+        safe_turns = max(1, min(int(recent_turns_limit or 2), 5))
+        b = self._dialect.bind
+        with self._connect() as conn:
+            thread_row = conn.execute(
+                f"""
+                SELECT conversation_id, team_id, owner_canonical_user_id, status,
+                       subject_preview, created_at, updated_at, synopsis_markdown
+                FROM conversation_threads
+                WHERE conversation_id = {b}
+                """,
+                (cid,),
+            ).fetchone()
+            if thread_row is None:
+                return None
+
+            epoch_map = self._batch_latest_epoch_summaries_on_conn(conn, [cid])
+            thread_tags_map, _ = self._batch_active_tags_on_conn(conn, [cid], include_turn_tags=False)
+            artifact_counts = self._batch_artifact_counts_on_conn(conn, [cid])
+            taint_map = self._conversation_taint_map_on_conn(conn, [cid])
+
+            open_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM conversation_task_links
+                WHERE conversation_id = {b}
+                  AND COALESCE(task_status, '') NOT IN {_TERMINAL_TURN_STATUSES_SQL}
+{_exclude_memory_review_turns_sql()}
+                """,
+                (cid,),
+            ).fetchone()
+            recent_turn_rows = conn.execute(
+                f"""
+                SELECT turn_index, task_id, task_status, problem_text,
+                       user_request_summary, assistant_response_summary,
+                       context_summary_text, turn_summary_text, final_answer_text,
+                       created_at, updated_at
+                FROM conversation_task_links
+                WHERE conversation_id = {b}
+{_exclude_memory_review_turns_sql()}
+                ORDER BY turn_index DESC
+                LIMIT {b}
+                """,
+                (cid, safe_turns),
+            ).fetchall()
+
+        tainted, taint_sources, active_task_ids = taint_map.get(cid, (False, [], []))
+        recent_turns: list[dict[str, Any]] = []
+        for row in reversed(recent_turn_rows):
+            user_text = str(row["user_request_summary"] or row["problem_text"] or "").strip()
+            assistant_text = str(
+                row["assistant_response_summary"]
+                or row["context_summary_text"]
+                or row["turn_summary_text"]
+                or row["final_answer_text"]
+                or ""
+            ).strip()
+            recent_turns.append(
+                {
+                    "turn_index": int(row["turn_index"]),
+                    "task_id": str(row["task_id"] or ""),
+                    "task_status": str(row["task_status"] or ""),
+                    "user_summary": user_text[:200],
+                    "assistant_summary": assistant_text[:240],
+                }
+            )
+        return {
+            "conversation_id": cid,
+            "team_id": thread_row["team_id"],
+            "owner_canonical_user_id": thread_row["owner_canonical_user_id"],
+            "status": str(thread_row["status"] or ""),
+            "title": str(thread_row["subject_preview"] or "").strip(),
+            "created_at": thread_row["created_at"],
+            "updated_at": thread_row["updated_at"],
+            "date_range": _date_range_label(thread_row["created_at"], thread_row["updated_at"]),
+            "top_tags": thread_tags_map.get(cid, [])[:5],
+            "latest_epoch_summary_markdown": epoch_map.get(cid, ""),
+            "synopsis_markdown": str(thread_row["synopsis_markdown"] or ""),
+            "recent_turns": recent_turns,
+            "open_task_count": int(open_row["cnt"] or 0) if open_row is not None else 0,
+            "artifact_count": artifact_counts.get(cid, 0),
+            "external_content_tainted": bool(tainted),
+            "taint_sources": taint_sources,
+            "active_turn_task_ids": active_task_ids,
+        }
 
     @staticmethod
     def _row_to_topic_tag(row: sqlite3.Row) -> dict[str, Any]:

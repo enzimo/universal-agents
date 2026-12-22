@@ -90,6 +90,7 @@ READONLY_SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset(
         "get_conversation_turns",
         "get_conversation_summary",
         "get_conversation_context_slice",
+        "search_past_threads",
         "list_context_epochs",
         "get_context_epoch",
         "read_memory_facts",
@@ -392,12 +393,12 @@ def _classify_inner_call_taint(
     known_mcp_prefixes: Sequence[str],
 ) -> tuple[bool, list[str]]:
     """Classify one non-refused sub-agent tool call consistently with ``run_tool_script``."""
-    if tool_name == "inspect_tool_result_artifact":
+    if tool_name in ("inspect_tool_result_artifact", "search_past_threads", "get_conversation_turns"):
         if not ok:
-            # Conservative fail-closed on failed artifact read whose provenance is unknown.
-            return True, ["readonly_subagent:inspect_tool_result_artifact:error"]
+            # Conservative fail-closed on failed read whose provenance is unknown.
+            return True, [f"readonly_subagent:{tool_name}:error"]
         is_ext, sources = classify_tool_call(
-            "inspect_tool_result_artifact",
+            tool_name,
             tool_input=tool_input,
             tool_result=tool_value,
             known_mcp_prefixes=known_mcp_prefixes,
