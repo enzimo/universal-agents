@@ -76,6 +76,11 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
             "refresh_shared_work_count",
             lambda _meta=None, _tid=None: None,
         ),
+        resolve_ambiguity_route=getattr(
+            subject,
+            "resolve_ambiguity_route",
+            lambda _request=None: None,
+        ),
         emit_telemetry_turn=getattr(subject, "emit_telemetry_turn", lambda _rec: None),
         resolve_telemetry_context=getattr(
             subject,
