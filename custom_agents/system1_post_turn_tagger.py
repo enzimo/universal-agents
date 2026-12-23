@@ -112,8 +112,26 @@ def build_bounded_redacted_excerpt(text: Any, *, max_chars: int = _MAX_EXCERPT_C
 
     safe_max = max(1, int(max_chars))
     raw = str(text or "")
-    # Pre-truncate before running secret regexes so multi-MB inputs stay O(1).
-    pre_cut = raw[: safe_max * 4]
+    pre_cut_limit = safe_max * 4
+    if len(raw) > pre_cut_limit:
+        pre_cut = raw[:pre_cut_limit]
+        # If the cut landed inside a non-whitespace token (such as a long JWT or API key),
+        # drop or redact that unfinished trailing run before running secret regexes so no
+        # unredacted fragment of a split token survives.
+        if pre_cut and not pre_cut[-1].isspace() and not raw[pre_cut_limit].isspace():
+            ws_idx = -1
+            for idx in range(len(pre_cut) - 1, -1, -1):
+                if pre_cut[idx].isspace():
+                    ws_idx = idx
+                    break
+            if ws_idx < 0:
+                pre_cut = "[REDACTED]"
+            else:
+                tail_len = len(pre_cut) - (ws_idx + 1)
+                prefix = pre_cut[: ws_idx + 1]
+                pre_cut = f"{prefix}[REDACTED]" if tail_len >= 24 else prefix.rstrip()
+    else:
+        pre_cut = raw
     cleaned = redact_text(pre_cut).strip()
     if len(cleaned) <= safe_max:
         return cleaned

@@ -35,7 +35,10 @@ from custom_agents.structured_llm_messages import (
     ModelAgentTurnDecision,
     ModelWorkerTurnDecision,
 )
-from custom_agents.subtask_watchdog_runtime import resume_parent_task_if_ready
+from custom_agents.subtask_watchdog_runtime import (
+    prepare_local_task_finalization_before_dispatch,
+    resume_parent_task_if_ready,
+)
 from custom_agents.system1_post_turn_tagger import (
     PostTurnTaggingJob,
     System1PostTurnTagger,
@@ -1013,6 +1016,98 @@ async def test_completed_turn_finalization_via_apply_task_processing_result_and_
         tags_r = {row["tag"]: row for row in store_r.list_turn_tags(conversation_id=cid, turn_index=t_idx)}
         assert tags_r[expected_tag]["source"] == expected_source
 
+    # 3. Normal outbox final answer path via prepare_local_task_finalization_before_dispatch (System 1 ON non-blocking & OFF).
+    gate_norm = asyncio.Event()
+    entered_norm = asyncio.Event()
+    blocking_norm_model = _BlockingFakeSystem1Model(
+        response_text=(
+            '{"tags": ["normal-dispatch-tag"], "matched_active_topic_id": "normal-dispatch-tag", '
+            '"is_ephemeral_chatter": false, "has_decision_or_change": true, '
+            '"has_open_loop": false, "possible_retraction": false}'
+        ),
+        entered=entered_norm,
+        gate=gate_norm,
+    )
+    lead_norm_on, store_norm_on, tm_norm_on, _ = _make_lead_for_finalization(
+        tmp_path=tmp_path,
+        db_name="norm_dispatch_on.db",
+        system1_enabled="on",
+        model_override=blocking_norm_model,
+    )
+    t_norm_on = _seed_conversation_turn(store_norm_on, conversation_id="conv_norm_on", task_id="task_norm_on", owner=ALICE)
+    incoming_norm_on = Task(task_id="task_norm_on", task_type=MessageMetaType.REQUEST, problem_statement="Deploy service")
+    tm_norm_on.add_task(
+        task=incoming_norm_on,
+        header=MessageHeader(from_routing_path="/team/t/user/u", to_routing_path="/team/t/agent/lead"),
+        meta=MessageMeta(
+            msg_correlation_id="corr_norm_on",
+            conversation_id="conv_norm_on",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+        owner_person_id=ALICE,
+    )
+    record_pending_inline_turn_tags(lead_norm_on, "task_norm_on", ["unused-norm-inline"])
+    ok_on = await prepare_local_task_finalization_before_dispatch(
+        lead_norm_on,
+        incoming_task=incoming_norm_on,
+        outgoing_task=Task(
+            task_id="task_norm_on",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="Deploy service",
+            answer="Deployment finished.",
+        ),
+    )
+    assert ok_on is True
+    # Returns immediately BEFORE the blocking System 1 model is released (0ms added answer latency).
+    assert not gate_norm.is_set()
+    assert lead_norm_on.turn_execution.pending_inline_turn_tags == {}
+    await asyncio.wait_for(entered_norm.wait(), timeout=2.0)
+    gate_norm.set()
+    await asyncio.gather(*list(lead_norm_on.turn_execution.system1_post_turn_tagger._tasks))
+    tags_norm_on = {
+        row["tag"]: row for row in store_norm_on.list_turn_tags(conversation_id="conv_norm_on", turn_index=t_norm_on)
+    }
+    assert tags_norm_on["normal-dispatch-tag"]["source"] == "system1_semantic"
+    flags_norm_on = store_norm_on.get_turn_signal_flags(conversation_id="conv_norm_on", turn_index=t_norm_on)
+    assert flags_norm_on is not None and flags_norm_on["signal_flags"]["has_decision_or_change"] is True
+
+    lead_norm_off, store_norm_off, tm_norm_off, _ = _make_lead_for_finalization(
+        tmp_path=tmp_path,
+        db_name="norm_dispatch_off.db",
+        system1_enabled="off",
+    )
+    t_norm_off = _seed_conversation_turn(store_norm_off, conversation_id="conv_norm_off", task_id="task_norm_off", owner=ALICE)
+    incoming_norm_off = Task(task_id="task_norm_off", task_type=MessageMetaType.REQUEST, problem_statement="Deploy service")
+    tm_norm_off.add_task(
+        task=incoming_norm_off,
+        header=MessageHeader(from_routing_path="/team/t/user/u", to_routing_path="/team/t/agent/lead"),
+        meta=MessageMeta(
+            msg_correlation_id="corr_norm_off",
+            conversation_id="conv_norm_off",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+        owner_person_id=ALICE,
+    )
+    record_pending_inline_turn_tags(lead_norm_off, "task_norm_off", ["dispatch-inline-tag"])
+    ok_off = await prepare_local_task_finalization_before_dispatch(
+        lead_norm_off,
+        incoming_task=incoming_norm_off,
+        outgoing_task=Task(
+            task_id="task_norm_off",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="Deploy service",
+            answer="Deployment finished.",
+        ),
+    )
+    assert ok_off is True
+    assert lead_norm_off.turn_execution.pending_inline_turn_tags == {}
+    tags_norm_off = {
+        row["tag"]: row for row in store_norm_off.list_turn_tags(conversation_id="conv_norm_off", turn_index=t_norm_off)
+    }
+    assert tags_norm_off["dispatch-inline-tag"]["source"] == "lead_inline"
+
 
 @pytest.mark.asyncio
 async def test_unknown_origin_turns_taint_all_tags_and_post_queue_refusal_or_timeout_falls_back_to_lead_inline(
@@ -1219,11 +1314,24 @@ async def test_unknown_origin_turns_taint_all_tags_and_post_queue_refusal_or_tim
     tags_to = {row["tag"]: row for row in store_to.list_turn_tags(conversation_id="conv_to", turn_index=t_to)}
     assert tags_to["timeout-fallback"]["source"] == "lead_inline"
 
-    # 4. Bounded pre-redaction excerpts built during storage finalization (never retain huge raw messages).
+    # 4. Bounded pre-redaction excerpts built during storage finalization (never retain huge raw messages or cut-boundary token fragments).
     huge_problem = "Bearer sk-proj-secret01234567890 " + ("x" * 20_000)
     excerpt = build_bounded_redacted_excerpt(huge_problem, max_chars=900)
     assert len(excerpt) <= 900
     assert "sk-proj-secret01234567890" not in excerpt
+
+    # A JWT longer than the 4x pre-cut window must not leak raw payload fragments.
+    long_jwt = "eyJhbGciOiJIUzI1NiJ9." + ("eyJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIn0" * 140) + ".sig1234567890"
+    jwt_excerpt = build_bounded_redacted_excerpt(f"tok {long_jwt}", max_chars=900)
+    assert "eyJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIn0" not in jwt_excerpt
+    assert "[REDACTED]" in jwt_excerpt
+
+    # A ghp_ token straddling the pre-cut boundary must not leak any partial prefix/suffix.
+    straddle_pad = ("a " * 1795)  # 3590 chars; pre_cut_limit for max_chars=900 is 3600
+    straddle_token = "ghp_0123456789abcdef0123456789abcdef0123"
+    straddle_excerpt = build_bounded_redacted_excerpt(f"{straddle_pad}{straddle_token}", max_chars=900)
+    assert "ghp_" not in straddle_excerpt
+    assert "0123456789abcdef" not in straddle_excerpt
     t_big = _seed_conversation_turn(store_to, conversation_id="conv_to", task_id="task_big", owner=ALICE)
     stage1 = _finalize_conversation_turn_storage(
         conversation_store=store_to,
