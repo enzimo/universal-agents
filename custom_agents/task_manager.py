@@ -2125,7 +2125,12 @@ class TaskManager(
         return self.task_state.task_to_taskquery_list.get(parent_task_id, [])
 
     def render_task_query_history_markdown(
-        self, task_id: str, task_query_list: Optional[list] = None, *, latest_only: bool = False
+        self,
+        task_id: str,
+        task_query_list: Optional[list] = None,
+        *,
+        latest_only: bool = False,
+        reference_cards_renderer: Optional[Callable[[Sequence[Any]], str]] = None,
     ) -> str:
         """Clarifications for this task, separate from its general execution history.
 
@@ -2154,6 +2159,11 @@ class TaskManager(
                     subject="clarification answer",
                 )
             )
+            refs = getattr(query, "referenced_conversations", None) or ()
+            if refs and callable(reference_cards_renderer):
+                rendered_refs = reference_cards_renderer(refs)
+                if rendered_refs:
+                    lines.append(rendered_refs)
             lines.extend(f"  {line}" for line in sent_file_lines(getattr(query, "attachments", None) or [], subject="answer"))
         return "\n".join(lines) + "\n"
 
@@ -2895,6 +2905,7 @@ class TaskManager(
         include_system: bool = True,
         include_agent: bool = True,
         include_execution_digest: bool = True,
+        reference_cards_renderer: Optional[Callable[[Sequence[Any]], str]] = None,
     ) -> str:
         """
         Generates a condensed markdown summary of task execution history.
@@ -3022,7 +3033,11 @@ class TaskManager(
         )
         md += "\n"
 
-        md += self.render_task_query_history_markdown(task_id, task_query_list)
+        md += self.render_task_query_history_markdown(
+            task_id,
+            task_query_list,
+            reference_cards_renderer=reference_cards_renderer,
+        )
 
         if subtasks:
             md += "\n## Subtasks\n"

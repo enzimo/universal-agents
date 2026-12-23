@@ -1,0 +1,981 @@
+"""Tests for Layer-5 Thread Reference Cards, TeamLead fail-closed auth, monotonic taint, and secondary paths."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from custom_agents.context_cache_diagnostics import (
+    PrefixDivergenceTracker,
+    _build_prefix_snapshot,
+    digest_messages_memoized,
+)
+from custom_agents.context_engine.base import ContextAssemblyRequest
+from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+from custom_agents.context_engine.thread_references import (
+    build_thread_reference_cards_for_agent,
+    render_referenced_conversations_block_for_agent,
+    resolve_and_render_thread_references,
+)
+from custom_agents.conversation_store import ConversationStore
+from custom_agents.lead_steering_context import _render_session_block
+from custom_agents.task_manager import TaskManager
+from custom_agents.task_steering_runtime import (
+    StrandsInterruptedTurnSession,
+    _build_interrupt_response_blocks,
+    _format_interrupt_responses,
+    _guidance_block,
+)
+from custom_messages.contracts.access_v2 import PersonStanding
+from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.task_v1 import (
+    Task,
+    TaskQuery,
+    TaskSteering,
+    TaskSteeringInterruptRecord,
+)
+from custom_messages.enums import (
+    MessageMetaType,
+    RequesterType,
+    TaskSteeringType,
+)
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.team_steering_sql import SteeringSessionRecord
+
+TEAM = "team_refs"
+LEAD_ID = "lead_refs"
+ALICE = "user_alice"
+BOB = "user_bob"
+
+
+class _FakePeopleStore:
+    def __init__(self, standings: dict[tuple[str, str], PersonStanding], *, synced: bool = True) -> None:
+        self._standings = dict(standings)
+        self._synced = synced
+
+    def team_person(self, team_id: str, person_id: str) -> Any:
+        standing = self._standings.get((team_id, person_id))
+        if standing is None:
+            return None
+        return SimpleNamespace(team_id=team_id, person_id=person_id, standing=standing)
+
+    def people_synced_at(self, team_id: str) -> Any:
+        return datetime(2026, 12, 22, 12, 0, 0, tzinfo=timezone.utc) if self._synced else None
+
+
+def _seed_conv_store(tmp_path: Path) -> tuple[ConversationStore, StorageSettings]:
+    db_path = tmp_path / "refs.db"
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    store = ConversationStore(db_path=str(db_path), artifacts_dir=tmp_path / "artifacts")
+    return store, settings
+
+
+def _seed_thread(
+    store: ConversationStore,
+    *,
+    cid: str,
+    owner: str,
+    title: str,
+    team_id: str = TEAM,
+    tainted: bool = False,
+    summary: str = "Summary of decisions made in this thread.",
+    tag: str | None = None,
+) -> None:
+    store.ensure_thread(
+        conversation_id=cid,
+        team_id=team_id,
+        owner_canonical_user_id=owner,
+        owner_agent_id=LEAD_ID,
+        owner_agent_name="TeamLead",
+        requester_name=owner,
+        requester_id=owner,
+        root_task_id=f"root_{cid}",
+        subject_preview=title,
+    )
+    store.append_turn(
+        conversation_id=cid,
+        task_id=f"task_{cid}_1",
+        followup_to_task_id=None,
+        owner_agent_id=LEAD_ID,
+        requester_name=owner,
+        requester_id=owner,
+        correlation_id=f"corr_{cid}_1",
+        problem_text=f"Question in {cid}",
+        task_status="in_progress",
+        owner_canonical_user_id=owner,
+    )
+    store.update_turn_completion(
+        task_id=f"task_{cid}_1",
+        task_status="completed",
+        final_answer_text=f"Answer in {cid}",
+        turn_summary_text=f"Summary of turn 1 in {cid}",
+        user_request_summary=f"Question in {cid}",
+        assistant_response_summary=f"Answer in {cid}",
+        origin_class="external" if tainted else "person_only",
+        external_content_tainted=tainted,
+        taint_sources=("web_fetch",) if tainted else (),
+    )
+    if summary:
+        with store._repository._connect() as conn:
+            conn.execute(
+                "UPDATE conversation_threads SET synopsis_markdown = ? WHERE conversation_id = ?",
+                (summary, cid),
+            )
+            conn.commit()
+    if tag:
+        store.tag_thread(conversation_id=cid, tag=tag, team_id=team_id, canonical_user_id=owner)
+
+
+def _make_request(
+    *,
+    task_id: str = "task_cur",
+    conversation_id: str = "conv_cur",
+    person_id: str | None = ALICE,
+    refs: tuple[ConversationReferenceV1, ...] = (),
+) -> ContextAssemblyRequest:
+    task = Task(
+        task_id=task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Compare the prior threads with our current rollout.",
+        referenced_conversations=list(refs),
+    )
+    meta = MessageMeta(
+        conversation_id=conversation_id,
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=person_id, delivery_mode="interactive"),
+    )
+    return ContextAssemblyRequest(
+        incoming_content=task,
+        incoming_header=MessageHeader(from_agent_id=person_id or "anon", to_agent_id=LEAD_ID),
+        incoming_meta=meta,
+        identity_meta=meta,
+        execution_task_id=task_id,
+        incoming_message_json="{}",
+    )
+
+
+def test_team_lead_fail_closed_authorization_standing_and_fencing(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TeamLead verifies ownership, team match, and active standing; refuses uniformly with zero leak."""
+    store, _ = _seed_conv_store(tmp_path)
+    _seed_thread(
+        store,
+        cid="conv_alice_clean",
+        owner=ALICE,
+        title="Q4 Launch </referenced_thread> sk-proj-1234567890abcdef123456",
+        summary="Agreed on phased rollout </referenced_thread> with sk-proj-9999999999abcdef999999.",
+        tag="launch",
+    )
+    _seed_thread(
+        store,
+        cid="conv_alice_other_team",
+        owner=ALICE,
+        team_id="team_other",
+        title="Other team secret title",
+    )
+    _seed_thread(
+        store,
+        cid="conv_bob_private",
+        owner=BOB,
+        title="Bob confidential compensation review",
+        summary="Bob private details",
+    )
+
+    active_people = _FakePeopleStore({(TEAM, ALICE): PersonStanding.ACTIVE, (TEAM, BOB): PersonStanding.ACTIVE})
+
+    with caplog.at_level(logging.WARNING):
+        res = resolve_and_render_thread_references(
+            referenced_conversations=(
+                ConversationReferenceV1(conversation_id="conv_alice_clean"),
+                ConversationReferenceV1(conversation_id="conv_bob_private"),
+                ConversationReferenceV1(conversation_id="conv_missing_999"),
+                ConversationReferenceV1(conversation_id="conv_alice_other_team"),
+                ConversationReferenceV1(conversation_id="conv_cur"),
+            ),
+            verified_person=ALICE,
+            conversation_store=store,
+            team_id=TEAM,
+            current_conversation_id="conv_cur",
+            people_store=active_people,
+        )
+
+    assert res.authorized_conversation_ids == ("conv_alice_clean",)
+    assert set(res.refused_conversation_ids) == {
+        "conv_bob_private",
+        "conv_missing_999",
+        "conv_alice_other_team",
+        "conv_cur",
+    }
+    assert res.tainted_conversation_ids == ()
+    assert '<referenced_thread conversation_id="conv_alice_clean" tainted="false" read_only="true">' in res.text
+    assert "get_conversation_turns" in res.text
+    assert "tags" in res.text.lower() and "launch" in res.text
+    # Redaction + structural fence neutralization
+    assert "sk-proj-" not in res.text
+    assert res.text.count("</referenced_thread>") == 1
+    # Zero existence/title leakage of unauthorized or missing threads
+    assert "Bob confidential" not in res.text
+    assert "Other team secret" not in res.text
+    assert "conv_bob_private" not in res.text
+    assert "conv_missing_999" not in res.text
+    assert "event=referenced_conversation_access_refused" in caplog.text
+
+    # Unverified person -> fail closed
+    unverified = resolve_and_render_thread_references(
+        referenced_conversations=(ConversationReferenceV1(conversation_id="conv_alice_clean"),),
+        verified_person=None,
+        conversation_store=store,
+        team_id=TEAM,
+        people_store=active_people,
+    )
+    assert unverified.text == ""
+    assert unverified.authorized_conversation_ids == ()
+    assert unverified.refused_conversation_ids == ("conv_alice_clean",)
+
+    # Mid-flight revocation: Alice disabled or removed -> fail closed with zero leak!
+    for inactive in (PersonStanding.DISABLED, PersonStanding.REMOVED):
+        revoked_people = _FakePeopleStore({(TEAM, ALICE): inactive})
+        revoked = resolve_and_render_thread_references(
+            referenced_conversations=(ConversationReferenceV1(conversation_id="conv_alice_clean"),),
+            verified_person=ALICE,
+            conversation_store=store,
+            team_id=TEAM,
+            people_store=revoked_people,
+        )
+        assert revoked.text == ""
+        assert revoked.authorized_conversation_ids == ()
+        assert revoked.refused_conversation_ids == ("conv_alice_clean",)
+        assert "Q4 Launch" not in revoked.text
+
+
+def test_monotonic_taint_recorded_before_model_invocation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tainted authorized referenced threads record durable taint BEFORE model runs; clean threads stay clean."""
+    import custom_agents.access_runtime as access_runtime_mod
+
+    store, settings = _seed_conv_store(tmp_path)
+    _seed_thread(store, cid="conv_clean", owner=ALICE, title="Clean notes", tainted=False)
+    _seed_thread(store, cid="conv_tainted", owner=ALICE, title="Web scrape notes", tainted=True)
+
+    tm = TaskManager(storage_settings=settings)
+    task_clean = Task(task_id="task_clean", task_type=MessageMetaType.REQUEST, problem_statement="Hi")
+    task_tainted = Task(task_id="task_tainted", task_type=MessageMetaType.REQUEST, problem_statement="Hi")
+    meta = MessageMeta(
+        conversation_id="conv_cur",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="interactive"),
+    )
+    header = MessageHeader(from_agent_id=ALICE, to_agent_id=LEAD_ID)
+    tm.add_task(task_clean, header, meta, owner_person_id=ALICE)
+    tm.add_task(task_tainted, header, meta, owner_person_id=ALICE)
+
+    monkeypatch.setattr(access_runtime_mod, "verified_meta_person_id", lambda _a, _m: ALICE)
+    agent = SimpleNamespace(
+        id=LEAD_ID,
+        is_team_lead=True,
+        team_id=TEAM,
+        stores=SimpleNamespace(
+            conversation_store=store,
+            access_repository=_FakePeopleStore({(TEAM, ALICE): PersonStanding.ACTIVE}),
+        ),
+        task_manager=tm,
+        strands_runtime=None,
+        logger=logging.getLogger("test.taint"),
+    )
+
+    # Clean reference leaves durable taint untouched.
+    clean_card = build_thread_reference_cards_for_agent(
+        agent,
+        _make_request(task_id="task_clean", refs=(ConversationReferenceV1(conversation_id="conv_clean"),)),
+    )
+    assert 'tainted="false"' in clean_card
+    clean_taint = store.get_task_provenance_taint("task_clean")
+    assert clean_taint is None or not clean_taint.get("external_content_tainted")
+
+    # Tainted reference records durable taint BEFORE model runs.
+    tainted_card = build_thread_reference_cards_for_agent(
+        agent,
+        _make_request(task_id="task_tainted", refs=(ConversationReferenceV1(conversation_id="conv_tainted"),)),
+    )
+    assert 'tainted="true"' in tainted_card
+    tainted_rec = store.get_task_provenance_taint("task_tainted")
+    assert tainted_rec is not None
+    assert tainted_rec["external_content_tainted"] is True
+    assert "referenced_thread:conv_tainted" in (tainted_rec.get("taint_sources") or [])
+
+
+def test_layer5_cache_stability_and_progressive_budget_shrinking(tmp_path: Path) -> None:
+    """Layer-5 reference cards never evict Layer-3 history, keep Layers 1-3 byte-identical, and shrink progressively."""
+    store, _ = _seed_conv_store(tmp_path)
+    _seed_thread(store, cid="conv_cur", owner=ALICE, title="Current rollout")
+    for idx in range(1, 7):
+        store.append_turn(
+            conversation_id="conv_cur",
+            task_id=f"t_hist_{idx}",
+            followup_to_task_id=None,
+            owner_agent_id=LEAD_ID,
+            requester_name="Alice",
+            requester_id=ALICE,
+            correlation_id=f"c_hist_{idx}",
+            problem_text=f"Turn {idx} detailed prompt " + ("alpha " * 35),
+            task_status="in_progress",
+            owner_canonical_user_id=ALICE,
+        )
+        store.update_turn_completion(
+            task_id=f"t_hist_{idx}",
+            task_status="completed",
+            final_answer_text=f"Turn {idx} detailed answer " + ("beta " * 35),
+            turn_summary_text=f"Turn {idx} summary",
+        )
+    ref_ids = [f"conv_ref_{i}" for i in range(5)]
+    for i, cid in enumerate(ref_ids):
+        _seed_thread(
+            store,
+            cid=cid,
+            owner=ALICE,
+            title=f"Prior architecture decision #{i}",
+            summary=(f"Long detailed architectural rationale for ref {i}. " * 12),
+            tag=f"arch{i}",
+        )
+
+    def _make_engine(*, window_tokens: int) -> DefaultContextEngine:
+        return DefaultContextEngine(
+            agent_id=LEAD_ID,
+            logger=logging.getLogger("test.l5_cache"),
+            task_manager=SimpleNamespace(
+                get_task_info=lambda _tid: None,
+                render_execution_digest_markdown=lambda *_a, **_kw: "",
+                summarize_task_history_markdown=lambda *_a, **_kw: "",
+                render_earlier_turn_work_markdown=lambda *_a, **_kw: "",
+                render_task_query_history_markdown=lambda *_a, **_kw: "",
+            ),
+            conversation_store=store,
+            conversation_compactor=None,
+            system_prompt="You are TeamLead.",
+            model=SimpleNamespace(count_tokens=lambda messages, **_kw: max(1, len(str(messages)) // 4)),
+            context_window_tokens=window_tokens,
+            reserved_output_tokens=256,
+            is_team_lead=True,
+            team_id=TEAM,
+            adapters=ContextEngineAdapters(
+                build_request_time_context=lambda _m: "Time: 2026-12-22T18:00:00Z",
+                build_request_conversation_context=lambda _m, _t: "",
+                build_team_routing_prompt_context=lambda: "Team: team_refs",
+                verified_person_of=lambda _m: ALICE,
+                build_thread_reference_cards=lambda req, max_tokens: resolve_and_render_thread_references(
+                    referenced_conversations=getattr(req.incoming_content, "referenced_conversations", ()),
+                    verified_person=ALICE,
+                    conversation_store=store,
+                    team_id=TEAM,
+                    current_conversation_id="conv_cur",
+                    max_tokens=max_tokens,
+                ).text,
+            ),
+        )
+
+    # Assemble with 0, 1, and 5 referenced threads near budget -> identical Layer 1-3 history & prefix!
+    engine = _make_engine(window_tokens=4096)
+    asm_0 = engine.assemble(_make_request(task_id="t_now", refs=()))
+    asm_1 = engine.assemble(
+        _make_request(task_id="t_now", refs=(ConversationReferenceV1(conversation_id=ref_ids[0]),))
+    )
+    asm_5 = engine.assemble(
+        _make_request(
+            task_id="t_now",
+            refs=tuple(ConversationReferenceV1(conversation_id=cid) for cid in ref_ids),
+        )
+    )
+
+    assert asm_0.referenced_thread_cards_text == ""
+    assert ref_ids[0] in asm_1.referenced_thread_cards_text
+    assert all(cid in asm_5.referenced_thread_cards_text for cid in ref_ids)
+    assert asm_1.stable_prompt == asm_0.stable_prompt == asm_5.stable_prompt
+    assert asm_1.history_messages == asm_0.history_messages == asm_5.history_messages
+    assert len(asm_0.history_messages) >= 4
+
+    d0, _, _ = digest_messages_memoized(asm_0.history_messages, None)
+    d5, _, _ = digest_messages_memoized(asm_5.history_messages, None)
+    assert d0 == d5
+
+    tracker = PrefixDivergenceTracker()
+    for asm in (asm_0, asm_1, asm_5):
+        snap = _build_prefix_snapshot(
+            provider="anthropic",
+            model_id="test-model",
+            litellm_api_mode=None,
+            reasoning_effort=None,
+            tool_specs=[],
+            system_prompt=[{"text": "You are TeamLead."}, {"text": asm.stable_prompt}],
+            messages=[
+                *asm.history_messages,
+                {"role": "user", "content": [{"text": asm.current_user_block}, {"text": asm.dynamic_prompt}]},
+            ],
+            effective_trailing_blocks=1,
+            invocation_state={},
+        )
+        res = tracker.record_and_compare("lane_l5", snap)
+        if asm is not asm_0:
+            assert res.diverged_at == "none"
+
+    # Tight budget -> progressive shrinking down to compact / 1-line conversation_id notices!
+    tight = resolve_and_render_thread_references(
+        referenced_conversations=tuple(ConversationReferenceV1(conversation_id=cid) for cid in ref_ids),
+        verified_person=ALICE,
+        conversation_store=store,
+        team_id=TEAM,
+        max_tokens=110,
+    )
+    assert (len(tight.text) + 3) // 4 <= 110
+    assert "get_conversation_turns" in tight.text
+    assert "conv_ref_0" in tight.text
+
+
+@pytest.mark.asyncio
+async def test_secondary_paths_render_cards_and_propagate_taint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guidance, interrupt answer/recovery, clarification history, and lead steering context all render verified cards & taint."""
+    import custom_agents.access_runtime as access_runtime_mod
+    import custom_agents.task_steering_runtime as steering_rt
+
+    store, settings = _seed_conv_store(tmp_path)
+    _seed_thread(store, cid="conv_tainted_ref", owner=ALICE, title="Vendor pricing notes", tainted=True)
+    _seed_thread(store, cid="conv_bob_ref", owner=BOB, title="Bob secret notes", tainted=True)
+
+    tm = TaskManager(storage_settings=settings)
+    meta = MessageMeta(
+        conversation_id="conv_cur",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="interactive"),
+    )
+    header = MessageHeader(from_agent_id=ALICE, to_agent_id=LEAD_ID)
+    monkeypatch.setattr(access_runtime_mod, "verified_meta_person_id", lambda _a, _m: ALICE)
+
+    def _make_agent(task_id: str) -> Any:
+        task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Work on rollout")
+        tm.add_task(task, header, meta, owner_person_id=ALICE)
+        return SimpleNamespace(
+            id=LEAD_ID,
+            is_team_lead=True,
+            team_id=TEAM,
+            stores=SimpleNamespace(
+                conversation_store=store,
+                access_repository=_FakePeopleStore({(TEAM, ALICE): PersonStanding.ACTIVE}),
+            ),
+            task_manager=tm,
+            strands_runtime=None,
+            logger=logging.getLogger("test.secondary_refs"),
+        )
+
+    mixed_refs = [
+        ConversationReferenceV1(conversation_id="conv_tainted_ref"),
+        ConversationReferenceV1(conversation_id="conv_bob_ref"),
+    ]
+
+    # 1. Proactive mid-turn guidance (_guidance_block)
+    agent_g = _make_agent("task_guidance")
+    async def _ok_history(*_a, **_kw) -> bool:
+        return True
+    monkeypatch.setattr(steering_rt, "record_guidance_history", _ok_history)
+    steer = TaskSteering(
+        target_task_id="task_guidance",
+        steering_id="steer_1",
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        guidance_text="Use the pricing numbers from that thread.",
+        referenced_conversations=mixed_refs,
+    )
+    guidance_text = await _guidance_block(agent_g, "task_guidance", [steer], frozenset())
+    assert "conv_tainted_ref" in guidance_text and "Vendor pricing notes" in guidance_text
+    assert "Bob secret notes" not in guidance_text
+    g_taint = store.get_task_provenance_taint("task_guidance")
+    assert g_taint is not None and g_taint["external_content_tainted"] is True
+    assert "referenced_thread:conv_tainted_ref" in (g_taint.get("taint_sources") or [])
+
+    # 2. Interrupt answer (live SDK resume blocks + durable recovery formatting)
+    agent_i = _make_agent("task_interrupt")
+    ref_result = render_referenced_conversations_block_for_agent(
+        agent_i, mixed_refs, identity_meta=meta, task_id="task_interrupt"
+    )
+    session = StrandsInterruptedTurnSession(
+        task_id="task_interrupt",
+        strands=SimpleNamespace(),
+        msg_content=tm.get_task_info("task_interrupt").task,
+        msg_header=header,
+        msg_meta=meta,
+        invoke_kwargs={},
+        callback_handler=lambda **_kw: None,
+        full_prompt="",
+        created_at="2026-12-22T18:00:00Z",
+        interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_1", name="ask", reason={})],
+    )
+    ans_steer = TaskSteering(
+        target_task_id="task_interrupt",
+        steering_id="steer_ans_1",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        guidance_text="Go with Option B.",
+        referenced_conversations=mixed_refs,
+    )
+    blocks = _build_interrupt_response_blocks(session, ans_steer, reference_cards_text=ref_result.text)
+    assert "conv_tainted_ref" in blocks[0]["interruptResponse"]["response"]
+    assert "Bob secret notes" not in blocks[0]["interruptResponse"]["response"]
+    recovery_txt = _format_interrupt_responses(ans_steer, reference_cards_text=ref_result.text)
+    assert "conv_tainted_ref" in recovery_txt
+    i_taint = store.get_task_provenance_taint("task_interrupt")
+    assert i_taint is not None and i_taint["external_content_tainted"] is True
+    assert "referenced_thread:conv_tainted_ref" in (i_taint.get("taint_sources") or [])
+
+    # 3. Persisted clarification history (TaskManager.render_task_query_history_markdown)
+    agent_q = _make_agent("task_query_hist")
+    q_ask = TaskQuery(
+        task_query_id="q_1",
+        parent_task_id="task_query_hist",
+        query_type=MessageMetaType.REQUEST,
+        message="Which pricing tier?",
+    )
+    q_ans = TaskQuery(
+        task_query_id="q_1",
+        parent_task_id="task_query_hist",
+        query_type=MessageMetaType.RESPONSE,
+        message="Use the tier from the referenced thread.",
+        referenced_conversations=mixed_refs,
+    )
+    tm.add_task_query("task_query_hist", q_ask)
+    tm.add_task_query("task_query_hist", q_ans)
+    rendered_q = tm.render_task_query_history_markdown(
+        "task_query_hist",
+        reference_cards_renderer=lambda refs: render_referenced_conversations_block_for_agent(
+            agent_q, refs, identity_meta=meta, task_id="task_query_hist"
+        ).text,
+    )
+    assert "conv_tainted_ref" in rendered_q and "Vendor pricing notes" in rendered_q
+    assert "Bob secret notes" not in rendered_q
+    q_taint = store.get_task_provenance_taint("task_query_hist")
+    assert q_taint is not None and q_taint["external_content_tainted"] is True
+    assert "referenced_thread:conv_tainted_ref" in (q_taint.get("taint_sources") or [])
+
+    # 4. Persisted lead steering session (_render_session_block)
+    import json
+
+    agent_s = _make_agent("task_lead_steer")
+    now_dt = datetime(2026, 12, 22, 18, 0, 0, tzinfo=timezone.utc)
+    steer_session = SteeringSessionRecord(
+        team_id=TEAM,
+        person_steering_id="ps_1",
+        root_task_id="task_lead_steer",
+        request_id="req_1",
+        lead_agent_id=LEAD_ID,
+        person_ref=ALICE,
+        text="Follow the vendor pricing thread.",
+        attachments_json=None,
+        replied_message_json=None,
+        state="active",
+        holds_sent=0,
+        direct_forwarded_count=0,
+        account_wait_until=None,
+        hold_until=None,
+        extension_used=False,
+        lead_notified_at=None,
+        lead_message_id=None,
+        decided_at=None,
+        decided_note=None,
+        timed_out_at=None,
+        created_at=now_dt,
+        updated_at=now_dt,
+        referenced_conversations_json=json.dumps([r.model_dump() for r in mixed_refs]),
+    )
+    rendered_s = "\n".join(
+        _render_session_block(
+            steer_session,
+            index=1,
+            agent=agent_s,
+            identity_meta=meta,
+            root_task_id="task_lead_steer",
+        )
+    )
+    assert "conv_tainted_ref" in rendered_s and "Vendor pricing notes" in rendered_s
+    assert "Bob secret notes" not in rendered_s
+    s_taint = store.get_task_provenance_taint("task_lead_steer")
+    assert s_taint is not None and s_taint["external_content_tainted"] is True
+    assert "referenced_thread:conv_tainted_ref" in (s_taint.get("taint_sources") or [])
+
+
+@pytest.mark.asyncio
+async def test_gateway_application_forwards_referenced_conversations_on_request_race_and_answer(
+    tmp_path: Path,
+) -> None:
+    """GatewayInteractiveSubmissionService, ThreadRequestRunning race, GatewayThreadGuidance, and Clarification forward referenced_conversations."""
+    from contextlib import asynccontextmanager
+
+    from access_control.ownership import answer_context_id, request_context_id
+    from assistant_gateway.application.clarification import (
+        GatewayClarificationApplication,
+        GatewayClarificationCore,
+        GatewayClarificationSettings,
+    )
+    from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionRequest,
+        GatewayInteractiveSubmissionService,
+        GatewayInteractiveSubmissionSettings,
+    )
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.pending_questions import GatewayPendingQuestions
+    from assistant_gateway.runtime_ports import UuidGatewayIdGenerator
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_models import GatewayResponse
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.thread_guidance import (
+        GatewayThreadGuidance,
+        GatewayThreadGuidanceSettings,
+    )
+    from assistant_gateway.application.transcript_service import GatewayTranscriptService
+    from assistant_gateway.store import GatewayStateStore
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from ua_kernel.gateway_domain.request_state import ThreadRequestRunning
+    from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
+
+    class _AllowAuthorizer:
+        def check(self, *_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(allowed=True)
+
+        def is_allowed(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+    store = GatewayStateStore(str(tmp_path / "gw.db"))
+    id_gen = UuidGatewayIdGenerator()
+
+    class _Clock:
+        def now_utc(self) -> datetime:
+            return datetime(2026, 12, 22, 18, 0, 0, tzinfo=timezone.utc)
+
+        def now_iso(self) -> str:
+            return "2026-12-22T18:00:00Z"
+
+    class _EventOutput:
+        async def emit(self, _event: Any) -> None:
+            return None
+
+    class _ReqCtx:
+        users_enabled = False
+
+        def admit_interactive_route(self, _route: Any) -> Any:
+            return SimpleNamespace(allowed=True, rejection_code=None, message=None)
+
+        def canonical_user_id(self, route: GatewayRequestRoute) -> str:
+            return route.canonical_user_id or ALICE
+
+        def requester_presentation_for_session(self, session: Any, route: GatewayRequestRoute) -> Any:
+            return SimpleNamespace(
+                canonical_user_id=route.canonical_user_id or session.owner_canonical_user_id,
+                display_name="Alice",
+                timezone="UTC",
+            )
+
+        async def ensure_signer_ready(self) -> None:
+            return None
+
+        def build_gateway_context(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                delivery_ref="dref_1",
+                task_context=SimpleNamespace(
+                    person="pref_alice",
+                    root_task_id=kwargs["root_task_id"],
+                    request_id=kwargs["context_id"],
+                ),
+            )
+
+    class _Manager:
+        manager_id = LEAD_ID
+
+        @asynccontextmanager
+        async def response_channel(self, _cid: str, *, task_id: str | None = None) -> Any:
+            del task_id
+            yield
+
+    class _Responses:
+        async def await_terminal_response(
+            self, *, correlation_id: str, session_key: str, query_handler: Any, response_task_id: str
+        ) -> GatewayResponse:
+            del session_key, query_handler
+            return GatewayResponse(
+                correlation_id=correlation_id,
+                conversation_id="conv_cur",
+                task_id=response_task_id,
+                message_type="response",
+                text="Done",
+                raw_envelope=MessageEnvelope(
+                    msg_content=Task(
+                        task_id=response_task_id,
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Done",
+                    ),
+                    msg_meta=MessageMeta(from_agent_name=LEAD_ID, msg_correlation_id=correlation_id),
+                    msg_header=MessageHeader(from_agent_id=LEAD_ID, to_routing_path="gw"),
+                ),
+            )
+
+    sent_requests: list[Any] = []
+    sent_answers: list[Any] = []
+    steer_calls: list[tuple[str, dict[str, Any]]] = []
+    raise_running_next = {"flag": False}
+
+    class _P1Work:
+        async def send_task_request(self, dispatch: Any) -> None:
+            if raise_running_next["flag"]:
+                raise_running_next["flag"] = False
+                raise ThreadRequestRunning("conv_cur", active_task_id=sent_requests[0].task_id)
+            sent_requests.append(dispatch)
+
+        async def send_task_answer(self, dispatch: Any, **_kwargs: Any) -> None:
+            sent_answers.append(dispatch)
+
+    class _TeamCommands:
+        async def resolve_person_ref(self, _person_id: str, *, kind: str) -> str:
+            del kind
+            return "pref_alice"
+
+        async def request(self, kind: str, body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            steer_calls.append((kind, body))
+            return {"outcome": "ok", "state": "accepted"}
+
+    class _Progress:
+        def is_progress_request(self, text: str, attachments: Any) -> bool:
+            return text.strip() == "?" and not attachments
+
+        async def request(self, _req: Any) -> GatewayResponse:
+            return local_responses.create(text="Still running.")
+
+    class _NoPersonalSetup:
+        async def before_request(self, _person_id: str, *, session: Any) -> None:
+            del session
+            return None
+
+    clock = _Clock()
+    local_responses = GatewayLocalResponseFactory(
+        settings=GatewayLocalResponseSettings(instance_name="inst", response_route="gw"),
+        id_generator=id_gen,
+    )
+    sessions = GatewaySessionService(
+        repository=store.session_repository,
+        id_generator=id_gen,
+        authorizer=_AllowAuthorizer(),
+        team_id=TEAM,
+    )
+    requests = GatewayRequestService(
+        repository=store.request_repository,
+        unit_of_work_factory=store,
+    )
+    transcripts = GatewayTranscriptService(
+        repository=store.transcript_repository,
+        unit_of_work_factory=store,
+        session_repository=store.session_repository,
+        id_generator=id_gen,
+    )
+    req_ctx = _ReqCtx()
+    manager = _Manager()
+    responses = _Responses()
+    p1 = _P1Work()
+    guidance = GatewayThreadGuidance(
+        settings=GatewayThreadGuidanceSettings(),
+        requests=requests,
+        sessions=store.session_repository,
+        manager=manager,
+        request_context=req_ctx,
+        local_responses=local_responses,
+        event_output=_EventOutput(),
+        clock=clock,
+        team_commands=_TeamCommands(),
+        protocol1_work=p1,
+    )
+    submission = GatewayInteractiveSubmissionService(
+        settings=GatewayInteractiveSubmissionSettings(
+            response_route="gw",
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id=ALICE,
+        ),
+        sessions=sessions,
+        session_repository=store.session_repository,
+        requests=requests,
+        transcript=transcripts,
+        manager=manager,
+        request_context=req_ctx,
+        responses=responses,
+        local_responses=local_responses,
+        progress=_Progress(),
+        guidance=guidance,
+        id_generator=id_gen,
+        refresh_delivery_preferences=lambda: None,
+        personal_setup=_NoPersonalSetup(),
+        request_sent=lambda _tid: None,
+        protocol1_work=p1,
+    )
+
+    refs = (ConversationReferenceV1(conversation_id="conv_prior_1"),)
+    web_session = store.session_repository.create_session(
+        session_key="web_chat:refs-1",
+        conversation_id="conv_cur",
+        manager_agent_id=LEAD_ID,
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id=ALICE,
+        chat_id="web-chat",
+        owner_canonical_user_id=ALICE,
+    )
+    route = GatewayRequestRoute(
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id=ALICE,
+        chat_id="web-chat",
+        original_message_id="cid-1",
+        canonical_user_id=ALICE,
+    )
+
+    # 1. New request forwards referenced_conversations and binds request_context_id.
+    res_req = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Compare with prior thread",
+            session_key=web_session.session_key,
+            conversation_id=web_session.conversation_id,
+            route=route,
+            referenced_conversations=refs,
+        )
+    )
+    assert res_req.referenced_conversations_sent is True
+    assert len(sent_requests) == 1
+    assert tuple(sent_requests[0].referenced_conversations) == refs
+    expected_task = Task(
+        task_id=sent_requests[0].task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Compare with prior thread",
+        referenced_conversations=list(refs),
+    )
+    assert sent_requests[0].request_id == request_context_id(expected_task, conversation_id="conv_cur")
+
+    # 2. Running-request guidance forwards referenced_conversations into tasks.steer.
+    res_steer = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Also look at prior thread",
+            session_key=web_session.session_key,
+            conversation_id=web_session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id=ALICE,
+                chat_id="web-chat",
+                original_message_id="cid-2",
+                canonical_user_id=ALICE,
+            ),
+            referenced_conversations=refs,
+        )
+    )
+    assert res_steer.referenced_conversations_sent is True
+    assert len(steer_calls) == 1
+    assert steer_calls[0][0] == "tasks.steer"
+    assert steer_calls[0][1]["referenced_conversations"] == [{"conversation_id": "conv_prior_1"}]
+
+    # 3. ThreadRequestRunning race (initial check sees no running request, concurrent insert raises ThreadRequestRunning,
+    # fallback routes to guidance AND forwards referenced_conversations into tasks.steer!).
+    orig_running_request = requests.running_request
+    race_calls = {"n": 0}
+
+    def _raced_running_request(**kw: Any) -> Any:
+        race_calls["n"] += 1
+        if race_calls["n"] == 1:
+            return None
+        return orig_running_request(**kw)
+
+    requests.running_request = _raced_running_request  # type: ignore[method-assign]
+    try:
+        res_race = await submission.submit(
+            GatewayInteractiveSubmissionRequest(
+                text="Race guidance with ref",
+                session_key=web_session.session_key,
+                conversation_id=web_session.conversation_id,
+                route=GatewayRequestRoute(
+                    channel_name=DELIVERY_CHANNEL_WEBSITE,
+                    user_id=ALICE,
+                    chat_id="web-chat",
+                    original_message_id="cid-3",
+                    canonical_user_id=ALICE,
+                ),
+                referenced_conversations=refs,
+            )
+        )
+    finally:
+        requests.running_request = orig_running_request  # type: ignore[method-assign]
+    assert res_race.referenced_conversations_sent is True
+    assert len(steer_calls) == 2
+    assert steer_calls[1][1]["referenced_conversations"] == [{"conversation_id": "conv_prior_1"}]
+
+    # 4. Clarification answer forwards referenced_conversations and binds answer_context_id.
+    questions = GatewayPendingQuestions(
+        repository=store.request_repository,
+        sessions=store.session_repository,
+        event_output=_EventOutput(),
+        clock=clock,
+        timeout_seconds=None,
+    )
+    store.request_repository.add_pending_query(
+        session_key=web_session.session_key,
+        correlation_id="corr-q-ref-1",
+        task_query_id="q-ref-1",
+        parent_task_id=sent_requests[0].task_id,
+        conversation_id=web_session.conversation_id,
+        query_text="Which thread should I use?",
+        owner_canonical_user_id=ALICE,
+        asking_agent_id=LEAD_ID,
+        asking_agent_role="lead",
+    )
+    stored_q = questions.get("q-ref-1")
+    assert stored_q is not None
+    questions.mark_shown(stored_q)
+    clar_core = GatewayClarificationCore(
+        settings=GatewayClarificationSettings(
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id=ALICE,
+            manager_unavailable_text="Manager unavailable.",
+        ),
+        sessions=sessions,
+        session_repository=store.session_repository,
+        requests=requests,
+        questions=questions,
+        manager=manager,
+        request_context=req_ctx,
+        id_generator=id_gen,
+        protocol1_work=p1,
+    )
+    clar_app = GatewayClarificationApplication(
+        core=clar_core,
+        questions=questions,
+        manager=manager,
+        responses=responses,
+        local_responses=local_responses,
+    )
+    res_ans = await clar_app.reply(
+        session_key=web_session.session_key,
+        task_query_id="q-ref-1",
+        response_text="Use this prior thread",
+        referenced_conversations=refs,
+    )
+    assert res_ans.referenced_conversations_sent is True
+    assert len(sent_answers) == 1
+    assert tuple(sent_answers[0].referenced_conversations) == refs
+    expected_answer = TaskQuery(
+        task_query_id="q-ref-1",
+        query_type=MessageMetaType.RESPONSE,
+        message="Use this prior thread",
+        referenced_conversations=list(refs),
+        parent_task_id=sent_requests[0].task_id,
+    )
+    assert sent_answers[0].request_id == answer_context_id(expected_answer)

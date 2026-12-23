@@ -848,6 +848,18 @@ def get_ledger_task_by_number_on_conn(
     return None if raw is None else _row_to_task(raw)
 
 
+def subtask_target_agent_type(metadata: Optional[Mapping[str, Any]]) -> str:
+    """Return the delegated worker type recorded on a subtask ledger label (``target`` first)."""
+
+    if not isinstance(metadata, Mapping):
+        return ""
+    for key in ("target", "target_agent_type", "agent_type", "named_agent_type"):
+        raw = metadata.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
 @dataclass(frozen=True)
 class PersonSubtaskLedgerRecord:
     """Bounded person-scoped delegated subtask entry joined with its parent task number."""
@@ -3038,6 +3050,7 @@ __all__ = [
     "prune_closed_work_ledger_tasks_on_conn",
     "query_scoped_ledger_events_on_conn",
     "restore_ledger_snapshot_on_conn",
+    "subtask_target_agent_type",
     "transfer_work_ledger_on_conn",
     "update_ledger_label_state_on_conn",
     "upsert_ledger_task_on_conn",

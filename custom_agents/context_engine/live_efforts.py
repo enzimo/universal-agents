@@ -5,7 +5,7 @@ verified person's ongoing efforts across four person-scoped sources:
 1. Delegated Tasks (active + completed/failed within last 24h)
 2. Other Recent Threads (top 5-8 threads with open tasks or activity in last 14d)
 3. Active Objectives & Plans (person-owned or ownerless team work)
-4. Schedules & Anomalies (visible active/anomalous user/team schedules)
+4. Schedules & Anomalies (strictly person-owned schedules, including crashed/overdue anomalies)
 
 Invariants:
 - Emitted strictly on verified-person human-to-TeamLead top-level turns.
@@ -20,6 +20,7 @@ Invariants:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
 import sqlite3
@@ -35,6 +36,7 @@ from custom_agents.verified_sender import (
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
 from storage.objective_repository import ObjectiveView
+from storage.work_ledger_sql import subtask_target_agent_type
 from storage.work_ledger_types import LedgerVisibilityScope
 from ua_kernel.redaction import redact_text
 
@@ -73,6 +75,14 @@ _ATTENTION_STANDIN_STATES = frozenset(
 _HEADER_NOTE = (
     "Awareness index only; call search_past_threads or get_conversation_turns for full details."
 )
+
+
+@dataclass(frozen=True)
+class EffortLine:
+    """One rendered line in a Layer-4 index section, with optional attention priority."""
+
+    text: str
+    priority: bool = False
 
 
 def _utc_now(now: Optional[datetime] = None) -> datetime:
@@ -179,12 +189,12 @@ def _collect_delegated_task_lines(
     now: datetime,
     max_items: int = 6,
     logger: logging.Logger,
-) -> list[str]:
-    """Collect active and last-24h delegated subtasks / root tasks (IDs, states, agent types only)."""
+) -> list[EffortLine]:
+    """Collect active and last-24h delegated subtasks / root tasks (IDs, states, worker types only)."""
     if work_ledger is None:
         return []
     since_24h = (now - timedelta(hours=RECENT_TASKS_WINDOW_HOURS)).isoformat()
-    lines: list[str] = []
+    lines: list[EffortLine] = []
     seen_task_ids: set[str] = set()
     try:
         subtasks = work_ledger.list_subtask_labels_for_person(
@@ -203,22 +213,21 @@ def _collect_delegated_task_lines(
     for item in subtasks:
         lbl = item.label
         meta = lbl.metadata if isinstance(lbl.metadata, Mapping) else {}
-        agent_type = _clean_text(
-            meta.get("target_agent_type") or meta.get("agent_type") or meta.get("named_agent_type"),
-            max_chars=36,
-        )
+        agent_type = _clean_text(subtask_target_agent_type(meta), max_chars=36)
         state = _clean_text(lbl.state, max_chars=24) or "unknown"
         standin_state = _clean_text(meta.get("standin_state"), max_chars=24)
         age = _relative_age(lbl.updated_at, now)
         parts = [f"state={state}"]
+        is_attention = False
         if standin_state and standin_state in _ATTENTION_STANDIN_STATES and standin_state != state:
             parts.append(f"standin={standin_state}")
+            is_attention = True
         if agent_type:
             parts.append(f"type={agent_type}")
         if age:
             parts.append(age)
         sub_id = _clean_text(lbl.record_id, max_chars=48)
-        lines.append(f"- {item.qualified_label} ({sub_id}): {', '.join(parts)}")
+        lines.append(EffortLine(text=f"- {item.qualified_label} ({sub_id}): {', '.join(parts)}", priority=is_attention))
         seen_task_ids.add(item.task_id)
         if len(lines) >= max_items:
             return lines
@@ -249,7 +258,7 @@ def _collect_delegated_task_lines(
         parts = [f"state={state}"]
         if age:
             parts.append(age)
-        lines.append(f"- {task.label} ({tid}): {', '.join(parts)}")
+        lines.append(EffortLine(text=f"- {task.label} ({tid}): {', '.join(parts)}"))
         if len(lines) >= max_items:
             break
     return lines
@@ -264,7 +273,7 @@ def _collect_recent_thread_lines(
     now: datetime,
     max_items: int = 8,
     logger: logging.Logger,
-) -> list[str]:
+) -> list[EffortLine]:
     """Collect top 5-8 other recent/open threads owned by this verified person."""
     if conversation_store is None or not hasattr(conversation_store, "list_recent_threads_for_person"):
         return []
@@ -285,7 +294,7 @@ def _collect_recent_thread_lines(
         )
         return []
 
-    lines: list[str] = []
+    lines: list[EffortLine] = []
     for row in rows[:max_items]:
         cid = _clean_text(row.get("conversation_id"), max_chars=64)
         if not cid:
@@ -304,7 +313,7 @@ def _collect_recent_thread_lines(
             meta_bits.append(f"tags={','.join(tags)}")
         if age:
             meta_bits.append(age)
-        lines.append(f'- {cid} "{title}" ({"; ".join(meta_bits)})')
+        lines.append(EffortLine(text=f'- {cid} "{title}" ({"; ".join(meta_bits)})'))
     return lines
 
 
@@ -317,9 +326,9 @@ def _collect_objective_and_plan_lines(
     max_objectives: int = 5,
     max_plans: int = 5,
     logger: logging.Logger,
-) -> list[str]:
+) -> list[EffortLine]:
     """Collect active Objectives and Plans visible to this verified person via bounded SQL queries."""
-    lines: list[str] = []
+    lines: list[EffortLine] = []
     if objective_repository is not None and hasattr(objective_repository, "list_objectives"):
         try:
             objectives = objective_repository.list_objectives(
@@ -345,7 +354,7 @@ def _collect_objective_and_plan_lines(
                 bits.append(f"priority={priority}")
             if not str(obj.owner_canonical_user_id or "").strip():
                 bits.append("team")
-            lines.append(f'- obj {oid} "{title}" ({", ".join(bits)})')
+            lines.append(EffortLine(text=f'- obj {oid} "{title}" ({", ".join(bits)})'))
 
     if plan_repository is not None and hasattr(plan_repository, "list_active_plans_for_person"):
         try:
@@ -371,22 +380,69 @@ def _collect_objective_and_plan_lines(
                 bits.append(f"thread={_clean_text(plan.root_conversation_id, max_chars=48)}")
             title = _clean_text(plan.objective_title, max_chars=48)
             title_part = f' "{title}"' if title else ""
-            lines.append(f"- plan {pid}{title_part} ({', '.join(bits)})")
+            lines.append(EffortLine(text=f"- plan {pid}{title_part} ({', '.join(bits)})"))
     return lines
 
 
-def _schedule_status_and_anomaly(msg: Any, now: datetime) -> tuple[str, int, bool]:
-    """Return ``(status_label, consecutive_failures, is_anomalous)`` without exposing raw error text."""
+def _query_failed_schedule_ids(
+    scheduled_run_problems: Any,
+    *,
+    team_id: str,
+    schedule_ids: Sequence[str],
+    logger: logging.Logger,
+) -> frozenset[str]:
+    if scheduled_run_problems is None or not schedule_ids:
+        return frozenset()
+    try:
+        if hasattr(scheduled_run_problems, "open_scheduled_run_problem_ids"):
+            return frozenset(
+                scheduled_run_problems.open_scheduled_run_problem_ids(
+                    team_id=team_id,
+                    schedule_ids=schedule_ids,
+                )
+            )
+        if hasattr(scheduled_run_problems, "open_problem_schedule_ids"):
+            return frozenset(
+                scheduled_run_problems.open_problem_schedule_ids(team_id, schedule_ids)
+            )
+    except _STORAGE_ERRORS as exc:
+        logger.warning(
+            "Failed to read scheduled_run_problems for ambient live-efforts index. "
+            "event=ambient_live_efforts_schedule_problems_failed error=%s",
+            exc,
+        )
+    return frozenset()
+
+
+def _schedule_status_and_anomaly(
+    schedule_store: Any,
+    msg: Any,
+    *,
+    now: datetime,
+    has_open_problem: bool,
+    schedule_not_running: Optional[Callable[..., Any]] = None,
+) -> tuple[str, list[str], bool]:
+    """Return ``(status_label, anomaly_flags, is_anomalous)`` without exposing raw error text."""
     ledger = getattr(getattr(msg, "schedule_memory", None), "ledger", None)
     failures = max(0, int(getattr(ledger, "consecutive_failures", 0) or 0))
     paused_until = _parse_utc(getattr(msg, "paused_until", None))
     is_paused = paused_until is not None and paused_until > now
     enabled = bool(getattr(msg, "enabled", True))
+    anomalies: list[str] = []
+    if has_open_problem:
+        anomalies.append("last run failed")
+    if failures > 0:
+        anomalies.append(f"failures={failures}")
+    overdue_info = None
+    if enabled and not is_paused and callable(schedule_not_running) and hasattr(schedule_store, "get_row"):
+        overdue_info = schedule_not_running(schedule_store, msg, now=now)
+    if overdue_info is not None:
+        anomalies.append("overdue")
     if is_paused:
-        return "paused", failures, True
+        return "paused", anomalies, True
     if not enabled:
-        return "disabled", failures, failures > 0
-    return "active", failures, failures > 0
+        return "disabled", anomalies, bool(anomalies)
+    return "active", anomalies, bool(anomalies)
 
 
 def _collect_schedule_lines(
@@ -395,10 +451,12 @@ def _collect_schedule_lines(
     team_id: Optional[str],
     verified_person: str,
     now: datetime,
+    scheduled_run_problems: Any = None,
+    schedule_not_running: Optional[Callable[..., Any]] = None,
     max_items: int = 5,
     logger: logging.Logger,
-) -> list[str]:
-    """Collect visible active/anomalous user or team schedules (comparing owners directly, no log spam)."""
+) -> list[EffortLine]:
+    """Collect active/anomalous schedules strictly owned by ``verified_person``."""
     if schedule_store is None or not team_id or not hasattr(schedule_store, "list_scheduled_messages"):
         return []
     try:
@@ -411,50 +469,119 @@ def _collect_schedule_lines(
         )
         return []
 
-    candidates: list[tuple[int, str, str]] = []
+    person_messages: list[Any] = []
     for msg in messages:
         if getattr(msg, "management_class", None) == ScheduleManagementClass.SYSTEM:
             continue
         owner = owner_canonical_user_id_for_schedule(msg)
-        if owner is not None and owner != verified_person:
+        if owner is None or owner != verified_person:
             continue
-        status, failures, is_anomalous = _schedule_status_and_anomaly(msg, now)
-        if status == "disabled" and not is_anomalous:
-            continue
-        sid = _clean_text(getattr(msg, "schedule_id", ""), max_chars=48)
+        person_messages.append(msg)
+
+    if not person_messages:
+        return []
+
+    person_sids = [
+        str(getattr(msg, "schedule_id", "") or "").strip()
+        for msg in person_messages
+        if str(getattr(msg, "schedule_id", "") or "").strip()
+    ]
+    failed_ids = _query_failed_schedule_ids(
+        scheduled_run_problems,
+        team_id=team_id,
+        schedule_ids=person_sids,
+        logger=logger,
+    )
+
+    candidates: list[tuple[int, str, EffortLine]] = []
+    for msg in person_messages:
+        raw_sid = str(getattr(msg, "schedule_id", "") or "").strip()
+        sid = _clean_text(raw_sid, max_chars=48)
         if not sid:
             continue
+        status, anomalies, is_anomalous = _schedule_status_and_anomaly(
+            schedule_store,
+            msg,
+            now=now,
+            has_open_problem=(raw_sid in failed_ids),
+            schedule_not_running=schedule_not_running,
+        )
+        if status == "disabled" and not is_anomalous:
+            continue
         name = _clean_text(getattr(msg, "schedule_name", ""), max_chars=52) or sid
-        bits = [status]
-        if owner is None:
-            bits.append("team")
-        if failures > 0:
-            bits.append(f"failures={failures}")
+        bits = [status, *anomalies]
         next_fire = _clean_text(getattr(msg, "next_fire_at", ""), max_chars=24)
         if status == "active" and next_fire:
             bits.append(f"next={next_fire}")
         sort_rank = 0 if is_anomalous else 1
         sort_key = str(getattr(msg, "next_fire_at", "") or "9999") + ":" + sid
-        candidates.append((sort_rank, sort_key, f'- {sid} "{name}" ({", ".join(bits)})'))
+        candidates.append(
+            (sort_rank, sort_key, EffortLine(text=f'- {sid} "{name}" ({", ".join(bits)})', priority=is_anomalous))
+        )
 
     candidates.sort(key=lambda item: (item[0], item[1]))
     return [line for _, _, line in candidates[:max_items]]
 
 
-def _render_sections(sections: Sequence[tuple[str, Sequence[str]]]) -> str:
+def _render_sections(
+    sections: Sequence[tuple[str, Sequence[EffortLine], int]],
+) -> str:
     body_blocks: list[str] = []
-    for heading, items in sections:
+    for heading, items, dropped in sections:
         if not items:
             continue
-        body_blocks.append(f"{heading}:\n" + "\n".join(items))
+        suffix = f" (+{dropped} more)" if dropped > 0 else ""
+        body_blocks.append(f"{heading}{suffix}:\n" + "\n".join(item.text for item in items))
     if not body_blocks:
         return ""
     inner = _HEADER_NOTE + "\n" + "\n".join(body_blocks)
     return f'<ambient_live_efforts read_only="true">\n{inner}\n</ambient_live_efforts>'
 
 
+def _pick_trim_candidate(
+    mutable: list[list[Any]],
+) -> Optional[tuple[int, int]]:
+    """Choose ``(section_idx, item_idx)`` to trim next, preserving section coverage and priority lines."""
+    # Phase 1: Among sections with >1 item, trim the last non-priority item from the longest section
+    # (tie-breaking toward later sections).
+    best_idx: Optional[tuple[int, int]] = None
+    best_len = 1
+    for sec_idx, (_title, items, _dropped) in enumerate(mutable):
+        if len(items) <= 1:
+            continue
+        non_prio = [i for i, item in enumerate(items) if not item.priority]
+        if not non_prio:
+            continue
+        if len(items) > best_len or (len(items) == best_len and best_idx is not None):
+            best_len = len(items)
+            best_idx = (sec_idx, non_prio[-1])
+    if best_idx is not None:
+        return best_idx
+
+    # Phase 2: Among sections with >1 item (all priority), trim the last item from the longest section.
+    best_len = 1
+    for sec_idx, (_title, items, _dropped) in enumerate(mutable):
+        if len(items) > best_len or (len(items) == best_len and best_len > 1):
+            best_len = len(items)
+            best_idx = (sec_idx, len(items) - 1)
+    if best_idx is not None:
+        return best_idx
+
+    # Phase 3: Every section has 1 item. Drop non-priority sections from the bottom first.
+    for sec_idx in range(len(mutable) - 1, -1, -1):
+        items = mutable[sec_idx][1]
+        if items and not items[-1].priority:
+            return (sec_idx, len(items) - 1)
+
+    # Phase 4: Only single priority items remain; drop from the bottom.
+    for sec_idx in range(len(mutable) - 1, -1, -1):
+        if mutable[sec_idx][1]:
+            return (sec_idx, len(mutable[sec_idx][1]) - 1)
+    return None
+
+
 def render_ambient_live_efforts_within_budget(
-    sections: Sequence[tuple[str, Sequence[str]]],
+    sections: Sequence[tuple[str, Sequence[EffortLine | str]]],
     *,
     max_tokens: int = DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS,
     estimate_tokens_fn: Callable[[str], int] = _approx_tokens,
@@ -462,23 +589,31 @@ def render_ambient_live_efforts_within_budget(
     """Render non-empty sections inside ``<ambient_live_efforts>`` bounded to ``max_tokens``."""
     if max_tokens < MIN_AMBIENT_LIVE_EFFORTS_HEADROOM_TOKENS:
         return ""
-    mutable = [(title, list(items)) for title, items in sections if items]
+    mutable: list[list[Any]] = []
+    for title, items in sections:
+        normalized = [
+            item if isinstance(item, EffortLine) else EffortLine(text=str(item))
+            for item in items
+            if (item.text if isinstance(item, EffortLine) else str(item))
+        ]
+        if normalized:
+            mutable.append([title, normalized, 0])
     if not mutable:
         return ""
-    rendered = _render_sections(mutable)
+
+    rendered = _render_sections([(t, it, dr) for t, it, dr in mutable])
     while rendered and estimate_tokens_fn(rendered) > max_tokens:
-        trimmed = False
-        # Trim from lowest-priority non-empty section first (Schedules -> Objectives/Plans -> Threads -> Tasks).
-        for idx in range(len(mutable) - 1, -1, -1):
-            if mutable[idx][1]:
-                mutable[idx][1].pop()
-                if not mutable[idx][1]:
-                    mutable.pop(idx)
-                trimmed = True
-                break
-        if not trimmed or not mutable:
+        choice = _pick_trim_candidate(mutable)
+        if choice is None:
             return ""
-        rendered = _render_sections(mutable)
+        sec_idx, item_idx = choice
+        mutable[sec_idx][1].pop(item_idx)
+        mutable[sec_idx][2] += 1
+        if not mutable[sec_idx][1]:
+            mutable.pop(sec_idx)
+        if not mutable:
+            return ""
+        rendered = _render_sections([(t, it, dr) for t, it, dr in mutable])
     return rendered
 
 
@@ -494,6 +629,8 @@ def build_ambient_live_efforts(
     objective_repository: Any = None,
     plan_repository: Any = None,
     schedule_store: Any = None,
+    scheduled_run_problems: Any = None,
+    schedule_not_running: Optional[Callable[..., Any]] = None,
     now: Optional[datetime] = None,
     max_tokens: int = DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS,
     estimate_tokens_fn: Callable[[str], int] = _approx_tokens,
@@ -561,6 +698,8 @@ def build_ambient_live_efforts(
                 team_id=team_id,
                 verified_person=clean_person,
                 now=now_dt,
+                scheduled_run_problems=scheduled_run_problems,
+                schedule_not_running=schedule_not_running,
                 logger=log,
             ),
         ),
@@ -578,6 +717,7 @@ def build_ambient_live_efforts_for_agent(
     *,
     max_tokens: int = DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS,
     now: Optional[datetime] = None,
+    schedule_not_running: Optional[Callable[..., Any]] = None,
 ) -> str:
     """Adapter for ``ContextEngineAdapters.build_ambient_live_efforts``."""
     if not bool(getattr(agent, "is_team_lead", False)):
@@ -609,6 +749,8 @@ def build_ambient_live_efforts_for_agent(
         objective_repository=getattr(task_manager, "objective_repository", None),
         plan_repository=getattr(task_manager, "plan_repository", None),
         schedule_store=getattr(stores, "schedule_store", None),
+        scheduled_run_problems=getattr(task_manager, "runtime_state_store", None),
+        schedule_not_running=schedule_not_running,
         now=now,
         max_tokens=max_tokens,
         estimate_tokens_fn=estimate_fn,
@@ -618,6 +760,7 @@ def build_ambient_live_efforts_for_agent(
 
 __all__ = [
     "DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS",
+    "EffortLine",
     "MIN_AMBIENT_LIVE_EFFORTS_HEADROOM_TOKENS",
     "RECENT_TASKS_WINDOW_HOURS",
     "RECENT_THREADS_WINDOW_DAYS",

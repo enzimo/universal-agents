@@ -56,6 +56,7 @@ from storage.work_ledger_sql import (
     WorkLedgerWaitUpsert,
     format_short_label,
     format_task_label,
+    subtask_target_agent_type as subtask_target_agent_type,
 )
 
 _LOGGER = logging.getLogger(__name__)

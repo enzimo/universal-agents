@@ -682,3 +682,357 @@ def test_default_context_engine_attaches_live_efforts_without_mutating_layers_1_
     )
     assert degraded_asm.ambient_live_efforts_text == ""
     assert "<ambient_live_efforts" not in degraded_asm.dynamic_prompt
+
+
+def test_c22_live_efforts_reads_real_target_key_and_agent_adapter_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C22: subtask worker type is read from metadata['target'] (matching outbox writes) via build_ambient_live_efforts_for_agent."""
+    from custom_agents.context_engine.live_efforts import build_ambient_live_efforts_for_agent
+    from custom_agents.stuck_schedules import not_running as schedule_not_running
+    import custom_agents.access_runtime as access_runtime_mod
+    import custom_agents.label_intent as label_intent_mod
+
+    s = _seed_stores(tmp_path)
+    ledger: WorkLedger = s["ledger"]
+    recent_ts = (NOW - timedelta(minutes=30)).isoformat()
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id="task_real_target",
+                    root_task_id="task_real_target",
+                    person_ref=ALICE,
+                    state="working",
+                    now=recent_ts,
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="task_real_target",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub_real_target",
+                    state="open",
+                    summary="DO NOT SHOW",
+                    metadata={"target": "CodingAgent"},
+                    now=recent_ts,
+                ),
+            ),
+        )
+    )
+    monkeypatch.setattr(access_runtime_mod, "verified_meta_person_id", lambda _agent, _meta: ALICE)
+    monkeypatch.setattr(label_intent_mod, "work_ledger_for_agent", lambda _agent: ledger)
+    fake_agent = SimpleNamespace(
+        is_team_lead=True,
+        id=LEAD_ID,
+        team_id=TEAM,
+        stores=SimpleNamespace(conversation_store=s["conv_store"], schedule_store=s["sched_store"]),
+        task_manager=SimpleNamespace(
+            objective_repository=s["obj_repo"],
+            plan_repository=s["plan_repo"],
+            runtime_state_store=s["runtime_repo"],
+        ),
+        strands_runtime=None,
+        logger=logging.getLogger("test.c22"),
+    )
+    rendered = build_ambient_live_efforts_for_agent(
+        fake_agent,
+        _make_request(),
+        now=NOW,
+        schedule_not_running=schedule_not_running,
+    )
+    assert "sub_real_target" in rendered
+    assert "CodingAgent" in rendered
+    assert "DO NOT SHOW" not in rendered
+
+
+def test_c23_c24_schedule_anomalies_and_strict_person_ownership(tmp_path: Path) -> None:
+    """C23 + C24: crashed (scheduled_run_problems) and overdue unclaimed schedules are flagged without error text; ownerless schedules are excluded."""
+    from custom_agents.stuck_schedules import not_running as schedule_not_running
+    from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
+    from custom_messages.enums import ProgressState
+    from custom_messages.wire.authority_bindings import (
+        AuthorityTokenAudienceRecord,
+        AuthorityTokenBoundToRootTaskRecord,
+        AuthorityTokenIssuerRecord,
+        AuthorityTokenRecord,
+    )
+    from storage.scheduled_run_problems import ScheduledRunProblems
+
+    s = _seed_stores(tmp_path)
+    sched_store: ScheduleStore = s["sched_store"]
+    runtime_repo = s["runtime_repo"]
+
+    # 1. Crashed schedule (unrecovered row in scheduled_run_problems, consecutive_failures=0).
+    crashed_sched = ScheduledMessage(
+        schedule_id="sched_crashed",
+        schedule_name="Nightly invoice sync",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Sync invoices"),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+        claim_team_id=TEAM,
+        claim_named_agent_type="TeamArchitect",
+        interval_ms=3_600_000,
+        next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+    )
+    # 2. Recovered schedule (recovered_json IS NOT NULL -> NOT flagged as failed).
+    recovered_sched = ScheduledMessage(
+        schedule_id="sched_recovered",
+        schedule_name="Hourly heartbeat",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Heartbeat"),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+        claim_team_id=TEAM,
+        claim_named_agent_type="TeamArchitect",
+        interval_ms=3_600_000,
+        next_fire_at=(NOW + timedelta(hours=2)).isoformat(),
+    )
+    # 3. Overdue unclaimed schedule (next_fire_at well past claim TTL, unclaimed).
+    overdue_sched = ScheduledMessage(
+        schedule_id="sched_overdue",
+        schedule_name="Weekly digest",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Send digest"),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+        claim_team_id=TEAM,
+        claim_named_agent_type="TeamArchitect",
+        interval_ms=3_600_000,
+        next_fire_at=(NOW - timedelta(hours=2)).isoformat(),
+    )
+    # 4. C24: Ownerless user schedule (owner=None) must NEVER be shown to Alice (no team-schedule rule).
+    ownerless_sched = ScheduledMessage(
+        schedule_id="sched_ownerless",
+        schedule_name="Orphaned schedule",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Orphan"),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=None, delivery_mode="proactive")),
+        claim_team_id=TEAM,
+        claim_named_agent_type="TeamArchitect",
+        interval_ms=3_600_000,
+        next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+    )
+    for sched, vouched in (
+        (crashed_sched, True),
+        (recovered_sched, True),
+        (overdue_sched, True),
+        (ownerless_sched, False),
+    ):
+        sched_store.add(sched, owner_vouched=vouched)
+
+    # Record unrecovered crash for sched_crashed and crash+recovery for sched_recovered.
+    def _snap(sid: str, tid: str, state: ProgressState) -> TaskSnapshotRecord:
+        return TaskSnapshotRecord(
+            task_id=tid,
+            task=Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="RAW SECRET CRASH INPUT"),
+            header=MessageHeader(from_agent_id="timer", to_agent_id=LEAD_ID),
+            meta=MessageMeta(
+                requester_type=RequesterType.TIMER_REQUESTER,
+                gateway_context=GatewayContext(
+                    canonical_user_id=ALICE,
+                    delivery_mode="proactive",
+                    task_context=AuthorityTokenRecord(
+                        token_id="019b1234-5678-7abc-8def-0123456789ab",
+                        issuer=AuthorityTokenIssuerRecord(
+                            installation="inst_test",
+                            runtime="sched_1",
+                            membership_epoch=1,
+                            key_id="k_sched_1",
+                        ),
+                        audience=AuthorityTokenAudienceRecord(installation="inst_test", team=TEAM),
+                        bound_to=AuthorityTokenBoundToRootTaskRecord(
+                            type="root_task",
+                            id=tid,
+                            request_id=f"schedule_run_{tid}",
+                        ),
+                        schedule_id=sid,
+                        issued_at="2026-12-22T17:00:00.000Z",
+                        expires_at="2026-12-22T19:00:00.000Z",
+                        algorithm="ed25519",
+                        signature="A" * 86,
+                    ),
+                ),
+            ),
+            state=state,
+            owner_person_id=ALICE,
+        )
+
+    with runtime_repo._connect() as conn:
+        ScheduledRunProblems.ensure_schema(conn)
+        ScheduledRunProblems.record_outcome(conn, runtime_repo._dialect, _snap("sched_crashed", "t_fail_1", ProgressState.FAILED), TEAM, LEAD_ID)
+        ScheduledRunProblems.record_outcome(conn, runtime_repo._dialect, _snap("sched_recovered", "t_fail_2", ProgressState.FAILED), TEAM, LEAD_ID)
+        ScheduledRunProblems.record_outcome(conn, runtime_repo._dialect, _snap("sched_recovered", "t_ok_2", ProgressState.COMPLETED), TEAM, LEAD_ID)
+        conn.commit()
+
+    rendered = build_ambient_live_efforts(
+        is_team_lead=True,
+        agent_id=LEAD_ID,
+        team_id=TEAM,
+        verified_person=ALICE,
+        request=_make_request(),
+        schedule_store=sched_store,
+        scheduled_run_problems=runtime_repo,
+        schedule_not_running=schedule_not_running,
+        now=NOW,
+    )
+    assert "sched_crashed" in rendered and "last run failed" in rendered
+    assert "sched_overdue" in rendered and "overdue" in rendered
+    assert "sched_recovered" in rendered
+    # Recovered schedule must NOT be marked "last run failed".
+    recovered_line = next(line for line in rendered.splitlines() if "sched_recovered" in line)
+    assert "last run failed" not in recovered_line
+    # C24: ownerless schedule excluded and no "team" label on schedules.
+    assert "sched_ownerless" not in rendered
+    assert "Orphaned schedule" not in rendered
+    assert "RAW SECRET CRASH INPUT" not in rendered
+
+
+def test_c25_balanced_budget_trimming_preserves_all_sections_and_anomalies(tmp_path: Path) -> None:
+    """C25: under a busy workload, balanced trimming keeps all 4 sections, preserves failing schedules, and annotates (+N more)."""
+    from custom_agents.stuck_schedules import not_running as schedule_not_running
+
+    s = _seed_stores(tmp_path)
+    conv_store: ConversationStore = s["conv_store"]
+    obj_repo = s["obj_repo"]
+    plan_repo = s["plan_repo"]
+    ledger: WorkLedger = s["ledger"]
+    sched_store: ScheduleStore = s["sched_store"]
+    recent_ts = (NOW - timedelta(hours=1)).isoformat()
+
+    # 6 active delegated tasks
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=tuple(
+                WorkLedgerTaskUpsert(
+                    task_id=f"task_busy_{i}",
+                    root_task_id=f"task_busy_{i}",
+                    person_ref=ALICE,
+                    state="working",
+                    now=recent_ts,
+                )
+                for i in range(6)
+            ),
+            label_allocations=tuple(
+                WorkLedgerLabelAllocation(
+                    task_id=f"task_busy_{i}",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id=f"sub_busy_{i}",
+                    state="open",
+                    metadata={"target": "WebResearchAgent"},
+                    now=recent_ts,
+                )
+                for i in range(6)
+            ),
+        )
+    )
+    # 8 recent threads with 3 tags each
+    for i in range(8):
+        cid = f"conv_busy_{i}"
+        conv_store.ensure_thread(
+            conversation_id=cid,
+            team_id=TEAM,
+            owner_canonical_user_id=ALICE,
+            owner_agent_id=LEAD_ID,
+            owner_agent_name="TeamLead",
+            requester_name="Alice",
+            requester_id=ALICE,
+            root_task_id=f"root_busy_{i}",
+            subject_preview=f"Detailed workstream roadmap milestone planning thread number {i}",
+        )
+        for tag_idx in range(3):
+            conv_store.tag_thread(
+                conversation_id=cid,
+                tag=f"tag{i}_{tag_idx}",
+                team_id=TEAM,
+                canonical_user_id=ALICE,
+            )
+    # 5 objectives + 5 plans
+    for i in range(5):
+        obj_repo.insert_objective(
+            ObjectiveRecord(
+                objective_id=f"obj_busy_{i}",
+                owner_agent_id=LEAD_ID,
+                team_id=TEAM,
+                owner_canonical_user_id=ALICE,
+                title=f"Quarterly milestone objective number {i} for product launch",
+                desired_outcome="Shipped",
+                why="Roadmap",
+                status=ObjectiveStatus.ACTIVE,
+                horizon=ObjectiveHorizon.FINITE,
+                priority=ObjectivePriority.HIGH,
+                created_at=recent_ts,
+                updated_at=recent_ts,
+            )
+        )
+        plan_repo.save_plan(
+            PlanRecord(
+                plan_id=f"plan_busy_{i}",
+                owner_agent_id=LEAD_ID,
+                team_id=TEAM,
+                objective_id=f"obj_busy_{i}",
+                objective_title=f"Execution plan for milestone {i}",
+                root_conversation_id=f"conv_busy_{i}",
+                status=PlanStatus.ACTIVE,
+                created_at=recent_ts,
+                updated_at=recent_ts,
+            )
+        )
+    # 1 failing schedule + 3 healthy schedules
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_failing_priority",
+            schedule_name="Critical billing reconciliation",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Reconcile"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+            schedule_memory=ScheduleTaskMemory(ledger=ScheduleMemoryLedger(consecutive_failures=3)),
+        ),
+        owner_vouched=True,
+    )
+    for i in range(3):
+        sched_store.add(
+            ScheduledMessage(
+                schedule_id=f"sched_ok_{i}",
+                schedule_name=f"Routine check {i}",
+                management_class=ScheduleManagementClass.USER,
+                payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Check"),
+                payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+                claim_team_id=TEAM,
+                claim_named_agent_type="TeamArchitect",
+                interval_ms=3_600_000,
+                next_fire_at=(NOW + timedelta(hours=2 + i)).isoformat(),
+            ),
+            owner_vouched=True,
+        )
+
+    rendered = build_ambient_live_efforts(
+        is_team_lead=True,
+        agent_id=LEAD_ID,
+        team_id=TEAM,
+        verified_person=ALICE,
+        request=_make_request(),
+        work_ledger=ledger,
+        conversation_store=conv_store,
+        objective_repository=obj_repo,
+        plan_repository=plan_repo,
+        schedule_store=sched_store,
+        schedule_not_running=schedule_not_running,
+        now=NOW,
+        max_tokens=DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS,
+    )
+    approx_tokens = (len(rendered) + 3) // 4
+    assert approx_tokens <= DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS
+    # All 4 sections survive under balanced trimming!
+    assert "Delegated Tasks" in rendered
+    assert "Other Recent Threads" in rendered
+    assert "Active Objectives & Plans" in rendered
+    assert "Schedules & Anomalies" in rendered
+    # Priority failing schedule survives!
+    assert "sched_failing_priority" in rendered
+    assert "failures=3" in rendered
+    # Trimmed sections announce (+N more)
+    assert "(+" in rendered and "more):" in rendered

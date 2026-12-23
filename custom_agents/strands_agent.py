@@ -222,6 +222,11 @@ from custom_agents.work_ledger_digest import (
 from custom_agents.context_engine.config import merge_context_engine_config
 from custom_agents.context_engine.default import context_engine_kwargs_from_config
 from custom_agents.context_engine.live_efforts import build_ambient_live_efforts_for_agent
+from custom_agents.stuck_schedules import not_running as schedule_not_running
+from custom_agents.context_engine.thread_references import (
+    build_thread_reference_cards_for_agent,
+    render_referenced_conversations_block_for_agent,
+)
 from custom_agents.context_debug_dump import (
     ContextDebugDumpPlugin,
     merge_context_debug_dump_config,
@@ -1682,8 +1687,20 @@ class UniversalAgent(BaseModel):
                 build_changed_records_context=lambda meta: build_changed_records_context_for_agent(self, meta),
                 build_shared_work_context=partial(build_shared_work_context_for_agent, self),
                 build_ambient_live_efforts=lambda req, max_tokens: build_ambient_live_efforts_for_agent(
+                    self,
+                    req,
+                    max_tokens=max_tokens,
+                    schedule_not_running=schedule_not_running,
+                ),
+                build_thread_reference_cards=lambda req, max_tokens: build_thread_reference_cards_for_agent(
                     self, req, max_tokens=max_tokens
                 ),
+                render_referenced_conversations=lambda req, refs: render_referenced_conversations_block_for_agent(
+                    self,
+                    refs,
+                    identity_meta=req.identity_meta,
+                    task_id=req.execution_task_id,
+                ).text,
             ),
         )
 

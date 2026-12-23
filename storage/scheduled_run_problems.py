@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -144,6 +145,44 @@ class ScheduledRunProblems:
             "WHERE scheduled_run_problems.recovered_json IS NOT NULL",
             (team_id, schedule_id, task.task_id, record.model_dump_json()),
         )
+
+    @staticmethod
+    def open_problem_schedule_ids_on_conn(
+        conn: Any,
+        dialect: SqlDialect,
+        *,
+        team_id: str,
+        schedule_ids: Sequence[str],
+    ) -> frozenset[str]:
+        """Return schedule IDs among ``schedule_ids`` that have an unrecovered failure row."""
+        clean_team = str(team_id or "").strip()
+        unique_ids = list(dict.fromkeys(str(sid or "").strip() for sid in schedule_ids if str(sid or "").strip()))
+        if not clean_team or not unique_ids:
+            return frozenset()
+        from storage.sql_dialect import table_exists
+
+        if not table_exists(conn, dialect, "scheduled_run_problems"):
+            return frozenset()
+        p = dialect.bind
+        placeholders = ", ".join(p for _ in unique_ids)
+        rows = conn.execute(
+            f"SELECT schedule_id FROM scheduled_run_problems "
+            f"WHERE team_id={p} AND recovered_json IS NULL AND schedule_id IN ({placeholders})",
+            (clean_team, *unique_ids),
+        ).fetchall()
+        return frozenset(str(r[0]) for r in rows if r and r[0])
+
+    def open_problem_schedule_ids(self, team_id: str, schedule_ids: Sequence[str]) -> frozenset[str]:
+        """Bounded read of unrecovered failed schedule IDs among ``schedule_ids``."""
+        if not team_id or not schedule_ids:
+            return frozenset()
+        with self._connect() as conn:
+            return self.open_problem_schedule_ids_on_conn(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                schedule_ids=schedule_ids,
+            )
 
     def problems(self, team_id: str) -> tuple[ScheduledRunProblemV1, ...]:
         """The team's problems; an unreadable row is logged and deleted so it cannot stop the reports."""

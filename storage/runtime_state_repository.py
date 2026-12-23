@@ -409,6 +409,13 @@ class RuntimeStateRepository(Protocol):
         limit: int = 12,
     ) -> list[PersonSubtaskLedgerRecord]: ...
 
+    def open_scheduled_run_problem_ids(
+        self,
+        *,
+        team_id: str,
+        schedule_ids: Sequence[str],
+    ) -> frozenset[str]: ...
+
     def list_work_ledger_visible_task_ids(
         self,
         *,
@@ -3461,6 +3468,20 @@ class _RelationalRuntimeStateRepository:
                 person_ref=person_ref,
                 completed_since_utc=completed_since_utc,
                 limit=limit,
+            )
+
+    def open_scheduled_run_problem_ids(
+        self,
+        *,
+        team_id: str,
+        schedule_ids: Sequence[str],
+    ) -> frozenset[str]:
+        with self._connect() as conn:
+            return ScheduledRunProblems.open_problem_schedule_ids_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                schedule_ids=schedule_ids,
             )
 
     def list_work_ledger_visible_task_ids(

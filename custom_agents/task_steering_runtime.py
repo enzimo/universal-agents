@@ -636,7 +636,19 @@ async def _take_interrupt_response(
         )
         return None
     steering = answer
-    response_text = _format_interrupt_responses(steering)
+    ref_cards_text = ""
+    if steering.referenced_conversations:
+        from custom_agents.context_engine.thread_references import (
+            render_referenced_conversations_block_for_agent,
+        )
+
+        ref_cards_text = render_referenced_conversations_block_for_agent(
+            agent,
+            steering.referenced_conversations,
+            identity_meta=getattr(task_info, "meta", None),
+            task_id=task_id,
+        ).text
+    response_text = _format_interrupt_responses(steering, reference_cards_text=ref_cards_text)
     # Distinct replies can contain the same paragraphs. Keep the event
     # identity in the note so text deduplication cannot erase a correction.
     recovery_directive = (
@@ -774,7 +786,11 @@ def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering
         )
 
 
-def _format_interrupt_responses(steering: TaskSteering) -> str:
+def _format_interrupt_responses(
+    steering: TaskSteering,
+    *,
+    reference_cards_text: str = "",
+) -> str:
     if steering.guidance_text:
         text = steering.guidance_text.strip()
     else:
@@ -783,11 +799,16 @@ def _format_interrupt_responses(steering: TaskSteering) -> str:
             interrupt_id = item.get("interrupt_id") or item.get("interruptId")
             fragments.append(f"- {interrupt_id}: {item.get('response')}")
         text = "\n".join(fragments) if fragments else "(empty response)"
-    return _interrupt_reply_text(text, steering)
+    return _interrupt_reply_text(text, steering, reference_cards_text=reference_cards_text)
 
 
-def _interrupt_reply_text(text: str, steering: TaskSteering) -> str:
-    """Keep the same background label and file list in SDK resume and durable recovery notes."""
+def _interrupt_reply_text(
+    text: str,
+    steering: TaskSteering,
+    *,
+    reference_cards_text: str = "",
+) -> str:
+    """Keep the same background label, reference cards, and file list in SDK resume and durable recovery notes."""
     parts = [text]
     files = sent_file_lines(steering.attachments, subject="answer")
     if files:
@@ -796,6 +817,8 @@ def _interrupt_reply_text(text: str, steering: TaskSteering) -> str:
         parts.append("\n".join(render_replied_message_lines(steering.replied_message, subject="answer")))
     if steering.knowledge_view is not None:
         parts.append("\n".join(render_knowledge_view_lines(steering.knowledge_view, subject="answer")))
+    if reference_cards_text:
+        parts.append(reference_cards_text)
     return "\n\n".join(parts)
 
 
@@ -804,6 +827,7 @@ def _build_interrupt_response_blocks(
     steering: TaskSteering,
     *,
     shared_work_note: str = "",
+    reference_cards_text: str = "",
 ) -> List[Dict[str, Any]]:
     response_records = list(steering.interrupt_responses or [])
     if not response_records and steering.guidance_text:
@@ -824,7 +848,11 @@ def _build_interrupt_response_blocks(
             interrupt_id = session.interrupts[index].interrupt_id
         response = record.get("response", steering.guidance_text or "")
         if isinstance(response, str):
-            response = _interrupt_reply_text(response, steering)
+            response = _interrupt_reply_text(
+                response,
+                steering,
+                reference_cards_text=(reference_cards_text if index == 0 else ""),
+            )
             if shared_work_note and index == 0:
                 response = f"{response}\n\n{shared_work_note}" if response else shared_work_note
         elif isinstance(response, dict) and shared_work_note and index == 0:
@@ -909,10 +937,23 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
     from custom_agents.shared_work_context import build_shared_work_context_for_agent_async
 
     sw_ctx = await build_shared_work_context_for_agent_async(agent, session.msg_meta, task_id=task_id)
+    ref_cards_text = ""
+    if steering.referenced_conversations:
+        from custom_agents.context_engine.thread_references import (
+            render_referenced_conversations_block_for_agent,
+        )
+
+        ref_cards_text = render_referenced_conversations_block_for_agent(
+            agent,
+            steering.referenced_conversations,
+            identity_meta=session.msg_meta,
+            task_id=task_id,
+        ).text
     response_blocks = _build_interrupt_response_blocks(
         session,
         steering,
         shared_work_note=sw_ctx.text,
+        reference_cards_text=ref_cards_text,
     )
     if not response_blocks:
         session.resuming = False
@@ -1662,6 +1703,8 @@ async def _guidance_block(
     """
 
     lines = []
+    task_info = agent.task_manager.get_task_info(task_id) if task_id else None
+    identity_meta = getattr(task_info, "meta", None) if task_info is not None else None
     for item in guidance:
         if task_id:
             if not await record_guidance_history(agent, task_id, item, applied=True):
@@ -1681,6 +1724,19 @@ async def _guidance_block(
                 subject="guidance",
             )
         )
+        if item.referenced_conversations:
+            from custom_agents.context_engine.thread_references import (
+                render_referenced_conversations_block_for_agent,
+            )
+
+            ref_result = render_referenced_conversations_block_for_agent(
+                agent,
+                item.referenced_conversations,
+                identity_meta=identity_meta,
+                task_id=task_id,
+            )
+            if ref_result.text:
+                lines.append(ref_result.text)
     return "\n".join(lines)
 
 

@@ -1187,3 +1187,19 @@ def test_c06_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> No
         assert "%s" in sql and "?" not in sql
         assert "LIMIT %s" in sql
         assert "alice" in params and 6 in params
+
+    # 3. C23: ScheduledRunProblems.open_problem_schedule_ids_on_conn on POSTGRES
+    from storage.scheduled_run_problems import ScheduledRunProblems
+
+    prob_conn = _ScriptedPgConn([(1,), [("sched_fail_1",)]])
+    failed = ScheduledRunProblems.open_problem_schedule_ids_on_conn(
+        prob_conn,
+        POSTGRES,
+        team_id="team_1",
+        schedule_ids=("sched_fail_1", "sched_ok_2"),
+    )
+    assert failed == frozenset({"sched_fail_1"})
+    prob_sql, prob_params = prob_conn.statements[-1]
+    assert "%s" in prob_sql and "?" not in prob_sql
+    assert "recovered_json IS NULL" in prob_sql
+    assert prob_params == ("team_1", "sched_fail_1", "sched_ok_2")

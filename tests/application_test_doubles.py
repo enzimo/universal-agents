@@ -279,6 +279,7 @@ class CoreApplicationDouble:
         query_handler=None,
         replied_message=None,
         knowledge_view=None,
+        referenced_conversations=None,
     ):
         transcript = getattr(self._candidate, "_transcript_service", None)
         accepted = None
@@ -331,6 +332,8 @@ class CoreApplicationDouble:
         )
         if knowledge_view is not None:
             candidate_kwargs["knowledge_view"] = knowledge_view
+        if referenced_conversations:
+            candidate_kwargs["referenced_conversations"] = referenced_conversations
         response = await self._candidate.send_user_message(
             text,
             **candidate_kwargs,
@@ -349,6 +352,9 @@ class CoreApplicationDouble:
                 transcript_text=getattr(response, "transcript_text", None),
                 transient_action=getattr(response, "transient_action", None),
                 knowledge_view_sent=bool(getattr(response, "knowledge_view_sent", False)),
+                referenced_conversations_sent=bool(
+                    getattr(response, "referenced_conversations_sent", False)
+                ),
             )
         )
         if (
