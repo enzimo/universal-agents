@@ -174,6 +174,61 @@ def transient_action_fields(action: GatewayTransientAction) -> dict[str, Any]:
         fields["frame_url"] = card_view_url(action.url)
     return fields
 
+def read_owner_threads_for_states(
+    application: WebsiteGatewayApplication,
+    owner: str,
+) -> tuple[list[Any], list[tuple[str, str]]]:
+    """Read an owner's listed threads and archived saved-Ask refs (synchronous DB read)."""
+
+    listed = application.sessions.list_web_chat_threads(
+        owner_canonical_user_id=owner,
+    )
+    list_saved_refs = getattr(
+        application.sessions, "list_saved_ask_session_refs", None
+    )
+    saved_ask_refs = (
+        list_saved_refs(
+            owner_canonical_user_id=owner,
+            limit=WEB_CHAT_THREAD_LIST_LIMIT,
+        )
+        if callable(list_saved_refs)
+        else []
+    )
+    return listed, saved_ask_refs
+
+
+async def build_owner_thread_states(
+    application: WebsiteGatewayApplication,
+    *,
+    owner: str,
+    listed: list[Any],
+    saved_ask_refs: list[tuple[str, str]],
+) -> Any:
+    """Schedule coordination refresh for active threads and build live thread states."""
+
+    has_active = any(
+        getattr(thread, "running_task_id", None)
+        or getattr(thread, "has_open_request", False)
+        for thread in listed
+    )
+    schedule_refresh = getattr(
+        application.sessions, "schedule_thread_coordination_refresh", None
+    )
+    if has_active and callable(schedule_refresh):
+        schedule_refresh(owner_canonical_user_id=owner, has_active=True)
+    build_states = getattr(application.sessions, "build_thread_states", None)
+    if callable(build_states):
+        return build_states(
+            owner_canonical_user_id=owner,
+            threads=listed,
+            saved_ask_refs=saved_ask_refs,
+        )
+    return await asyncio.to_thread(
+        application.sessions.web_chat_thread_states,
+        owner_canonical_user_id=owner,
+    )
+
+
 class WebsiteConversationHandlers:
     """Own conversation HTTP behavior with explicit state and bound operations."""
 
@@ -184,6 +239,7 @@ class WebsiteConversationHandlers:
         config: InternalWebsiteAppSettings,
         logger: logging.Logger | None,
         runtime: InteractiveAppRuntimeContext | None,
+        normalize_session_id: bool = False,
     ) -> None:
         self.operations: WebsiteConversationHandlersOperations
         self._logger = logger or LOGGER
@@ -191,6 +247,7 @@ class WebsiteConversationHandlers:
         self.channel_name = DELIVERY_CHANNEL_WEBSITE
         self.runtime = runtime
         self.settings = config
+        self._normalize_session_id = normalize_session_id
 
     def _saved_ask_locked_response(
         self,
@@ -300,7 +357,11 @@ class WebsiteConversationHandlers:
     def _handle_web_chat_messages(self, request: web.Request) -> web.Response:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
-        session_key = str(request.match_info.get("session_key") or "").strip()
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
         before_cursor = str(request.query.get("before") or "").strip() or None
         try:
             limit = int(str(request.query.get("limit") or "50"))
@@ -356,7 +417,11 @@ class WebsiteConversationHandlers:
 
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
-        session_key = str(request.match_info.get("session_key") or "").strip()
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
         if not session_key:
             raise web.HTTPNotFound(text="Thread not found.")
         progress = await self.application.live_progress.get_progress(
@@ -393,22 +458,12 @@ class WebsiteConversationHandlers:
         if isinstance(sync_result, web.Response):
             return sync_result
         owner, web_session, page, actions, listed, saved_ask_refs = sync_result
-        has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
-        schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
-        if has_active and callable(schedule_refresh):
-            schedule_refresh(owner_canonical_user_id=owner, has_active=True)
-        build_states = getattr(self.application.sessions, "build_thread_states", None)
-        if callable(build_states):
-            thread_states = build_states(
-                owner_canonical_user_id=owner,
-                threads=listed,
-                saved_ask_refs=saved_ask_refs,
-            )
-        else:
-            thread_states = await asyncio.to_thread(
-                self.application.sessions.web_chat_thread_states,
-                owner_canonical_user_id=owner,
-            )
+        thread_states = await build_owner_thread_states(
+            self.application,
+            owner=owner,
+            listed=listed,
+            saved_ask_refs=saved_ask_refs,
+        )
         return web.json_response(
             {
                 "status": "ok",
@@ -467,18 +522,7 @@ class WebsiteConversationHandlers:
         )
         # Thread renames, archives, new threads and running tasks write no
         # transcript row, so every read also carries live thread-list state.
-        listed = self.application.sessions.list_web_chat_threads(
-            owner_canonical_user_id=owner,
-        )
-        list_saved_refs = getattr(self.application.sessions, "list_saved_ask_session_refs", None)
-        saved_ask_refs = (
-            list_saved_refs(
-                owner_canonical_user_id=owner,
-                limit=WEB_CHAT_THREAD_LIST_LIMIT,
-            )
-            if callable(list_saved_refs)
-            else []
-        )
+        listed, saved_ask_refs = read_owner_threads_for_states(self.application, owner)
         return owner, web_session, page, actions, listed, saved_ask_refs
 
     def _team_activity(self, web_session: Any) -> dict[str, Any] | None:
@@ -547,7 +591,11 @@ class WebsiteConversationHandlers:
         self, request: web.Request
     ) -> web.Response:
         web_session = self.operations._require_web_chat_session(request)
-        session_key = str(request.match_info.get("session_key") or "").strip()
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
         try:
             archived = self.application.sessions.archive_web_chat_session(
                 session_key=session_key,
@@ -571,7 +619,11 @@ class WebsiteConversationHandlers:
         """Change one thing about a thread: its name, its Run concurrently setting, or its place in the list."""
 
         web_session = self.operations._require_web_chat_session(request)
-        session_key = str(request.match_info.get("session_key") or "").strip()
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
         payload = await self.operations._json_payload(request)
         changes: list[str] = [key for key in ("thread_action", "parallel_thread") if key in payload]
         if "session_alias" in payload or "title" in payload:
@@ -1502,12 +1554,13 @@ class WebsiteConversationHandlers:
         """The send's fields and its uploaded file parts, read but not saved."""
 
         if not request.content_type.startswith("multipart/"):
-            return await self.operations._json_payload(request), []
+            payload = await self.operations._json_payload(request)
+            return self._normalize_chat_payload(payload), []
 
         if not getattr(getattr(self.settings, "attachments", None), "enabled", True):
             raise web.HTTPBadRequest(text="Web Chat attachments are disabled.")
         form = await request.post()
-        payload: dict[str, Any] = {}
+        payload = {}
         uploads: list[Any] = []
         for key, value in form.items():
             if hasattr(value, "file") and hasattr(value, "filename"):
@@ -1523,7 +1576,22 @@ class WebsiteConversationHandlers:
                         ) from exc
             else:
                 payload[str(key)] = str(value)
-        return payload, uploads
+        return self._normalize_chat_payload(payload), uploads
+
+    def _normalize_chat_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Accept ``session_id`` as an alias for ``session_key`` on workspace chat routes."""
+
+        if not self._normalize_session_id or "session_id" not in payload:
+            return payload
+        session_key = str(payload.get("session_key") or "").strip()
+        session_id = str(payload.get("session_id") or "").strip()
+        if session_key and session_id and session_key != session_id:
+            raise web.HTTPBadRequest(
+                text="session_key and session_id must match when both are provided."
+            )
+        if not session_key and session_id:
+            return {**payload, "session_key": session_id}
+        return payload
 
     def _store_web_chat_uploads(
         self,

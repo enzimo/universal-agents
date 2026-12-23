@@ -9,13 +9,24 @@ Design invariants:
 - ``thread.status``, ``inbox.*``, ``objective.updated``, and ``task.updated``
   are snapshot-diffed domains stored in a bounded per-user ring buffer
   (``MAX_STATE_EVENTS_PER_USER``). They reflect latest state rather than every
-  intermediate transition, and on a broker restart (new ``stream_id``) the
-  stream replays missed durable messages first and then emits fresh current
-  domain snapshots under the new ``stream_id``.
+  intermediate transition. Within a single ``stream_id``, ``seq``
+  (``state_seq + transcript_seq``) is strictly monotonic. On a broker restart
+  or idle-eviction (new ``stream_id``), the stream replays missed durable
+  messages first and then emits one single atomic ``event: resync`` frame with
+  its own cursor carrying all current domain snapshots plus ``stale_domains``
+  for any probe that failed during resync.
 - All domain probes run OUTSIDE the per-user lock with individual timeouts so a
   slow or failing backend never blocks replay, heartbeats, or other domains.
-- Two concurrent SSE connections for the same user share one deduplicated
-  per-user poller/refresh task and receive events in identical order.
+  Each domain tracks its own running future so a timed-out probe cannot pile up
+  worker threads in the default executor, and repeated failures apply bounded
+  backoff.
+- Dirty flags are captured and cleared BEFORE probing so a ``notify()`` arriving
+  mid-probe is preserved for the next refresh. Subscribers wake via a monotonic
+  generation counter on an ``asyncio.Condition`` so one tab never clears a
+  wakeup meant for another.
+- ``thread.status`` reuses ``conversation.read_owner_threads_for_states`` and
+  ``conversation.build_owner_thread_states`` so coordination refreshes stay
+  active even when an external workspace client is the only viewer.
 - Objective and task probes run only when the user already has an existing Web
   Chat thread (never fabricating synthetic sessions) and always use
   ``chat_id='web-chat'``.
@@ -28,6 +39,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import logging
@@ -43,9 +55,12 @@ from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.application.transcript_service import TranscriptCursorError
 from assistant_gateway.application.website_application import (
     WEB_CHAT_CHAT_ID,
-    WEB_CHAT_THREAD_LIST_LIMIT,
     WebTaskListRequestV1,
     WebsiteGatewayApplication,
+)
+from assistant_gateway.interactive_apps.website_handlers.conversation import (
+    build_owner_thread_states,
+    read_owner_threads_for_states,
 )
 from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
     WorkspaceAuthSupport,
@@ -62,6 +77,7 @@ MAX_USERS_IN_BROKER = 512
 MAX_STATE_EVENTS_PER_USER = 1000
 MAX_PROBED_TASK_AGENTS = 16
 TRANSCRIPT_PAGE_LIMIT = 100
+MAX_BACKOFF_MULTIPLIER = 4
 
 DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_THREAD_STATUS_INTERVAL_SECONDS = 2.0
@@ -134,7 +150,9 @@ def parse_workspace_cursor(raw_cursor: str) -> WorkspaceCursor:
     if not _STREAM_ID_RE.fullmatch(stream_id):
         raise WorkspaceEventCursorError("Event cursor stream_id is invalid.")
     if not raw_seq.isdigit():
-        raise WorkspaceEventCursorError("Event cursor sequence must be a non-negative integer.")
+        raise WorkspaceEventCursorError(
+            "Event cursor sequence must be a non-negative integer."
+        )
     if not _TRANSCRIPT_CURSOR_RE.fullmatch(transcript_cursor):
         raise WorkspaceEventCursorError("Event cursor transcript segment is invalid.")
     return WorkspaceCursor(
@@ -149,7 +167,9 @@ def _utc_now_iso() -> str:
 
 
 def _stable_digest(value: Any) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -171,6 +191,8 @@ class _ProbeSnapshot:
     inbox_resolved: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     objectives: dict[str, dict[str, Any]] | None = None
     tasks_by_agent: dict[str, dict[str, Any]] | None = None
+    succeeded_domains: set[str] = field(default_factory=set)
+    failed_domains: set[str] = field(default_factory=set)
 
 
 class UserEventStream:
@@ -192,9 +214,12 @@ class UserEventStream:
         self._latest_state_seq: int = 0
         self._initialized: bool = False
         self._subscribers: int = 0
-        self._wakeup = asyncio.Event()
+        self._wakeup_cond = asyncio.Condition()
+        self._wakeup_generation: int = 0
         self._dirty_domains: set[str] = set()
         self._last_probed_at: dict[str, float] = {}
+        self._domain_failures: dict[str, int] = {}
+        self._domain_inflight: dict[str, asyncio.Task[Any]] = {}
         self._last_error_logged_at: dict[str, float] = {}
         self._inflight_refresh: asyncio.Task[None] | None = None
         self._inflight_force_all: bool = False
@@ -206,7 +231,9 @@ class UserEventStream:
         self._inbox_waiting_cards: dict[str, dict[str, Any]] = {}
         self._inbox_counts: dict[str, int] | None = None
         self._objectives: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._objectives_loaded: bool = False
         self._tasks_by_agent: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._stale_domains: set[str] = set()
         self._last_access_at: float = float(clock())
 
     @property
@@ -223,6 +250,10 @@ class UserEventStream:
     def subscribers(self) -> int:
         return self._subscribers
 
+    @property
+    def wakeup_generation(self) -> int:
+        return self._wakeup_generation
+
     def add_subscriber(self) -> None:
         self._subscribers += 1
         self._last_access_at = float(self._clock())
@@ -234,17 +265,39 @@ class UserEventStream:
     def mark_dirty(self, domains: tuple[str, ...] | None = None) -> None:
         targets = domains if domains is not None else ALL_SNAPSHOT_DOMAINS
         self._dirty_domains.update(targets)
-        self._wakeup.set()
+        for domain in targets:
+            self._domain_failures.pop(domain, None)
+        self._bump_wakeup()
 
-    def clear_wakeup(self) -> None:
-        self._wakeup.clear()
-
-    async def wait_for_wakeup(self, timeout: float) -> bool:
+    def _bump_wakeup(self) -> None:
+        self._wakeup_generation += 1
         try:
-            await asyncio.wait_for(self._wakeup.wait(), timeout=max(0.01, timeout))
-            return True
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _notify_all() -> None:
+            async with self._wakeup_cond:
+                self._wakeup_cond.notify_all()
+
+        loop.create_task(_notify_all())
+
+    async def wait_for_generation(self, seen_generation: int, timeout: float) -> tuple[int, bool]:
+        """Wait until ``wakeup_generation`` advances past ``seen_generation`` or ``timeout`` elapses."""
+
+        if self._wakeup_generation != seen_generation:
+            return self._wakeup_generation, True
+        try:
+            async with self._wakeup_cond:
+                await asyncio.wait_for(
+                    self._wakeup_cond.wait_for(
+                        lambda: self._wakeup_generation != seen_generation
+                    ),
+                    timeout=max(0.01, timeout),
+                )
+            return self._wakeup_generation, True
         except TimeoutError:
-            return False
+            return self._wakeup_generation, False
 
     def events_after(self, after_state_seq: int) -> list[WorkspaceStateEvent]:
         """Return retained state events strictly after ``after_state_seq``."""
@@ -261,38 +314,39 @@ class UserEventStream:
             )
         return [ev for ev in self._events if ev.state_seq > after_state_seq]
 
-    def current_snapshot_events(self) -> list[tuple[str, dict[str, Any]]]:
-        """Current domain states emitted on restart resync (latest state per domain)."""
+    def resync_payload(self) -> dict[str, Any]:
+        """Build one atomic full-state resync payload for all snapshot domains."""
 
-        snapshots: list[tuple[str, dict[str, Any]]] = []
-        if self._thread_status_payload is not None:
-            snapshots.append(("thread.status", dict(self._thread_status_payload)))
+        inbox_block: dict[str, Any] | None = None
         if self._inbox_counts is not None:
-            snapshots.append(
-                (
-                    "inbox.state",
-                    {
-                        "counts": dict(self._inbox_counts),
-                        "pending_request_ids": sorted(self._inbox_waiting_cards.keys()),
-                        "requests": [
-                            dict(card)
-                            for _, card in sorted(self._inbox_waiting_cards.items())
-                        ],
-                    },
-                )
-            )
-        for objective_id in sorted(self._objectives.keys()):
-            _, payload = self._objectives[objective_id]
-            snapshots.append(
-                (
-                    "objective.updated",
-                    {"action": "snapshot", "objective": dict(payload)},
-                )
-            )
-        for agent_id in sorted(self._tasks_by_agent.keys()):
-            _, payload = self._tasks_by_agent[agent_id]
-            snapshots.append(("task.updated", dict(payload)))
-        return snapshots
+            inbox_block = {
+                "counts": dict(self._inbox_counts),
+                "pending_request_ids": sorted(self._inbox_waiting_cards.keys()),
+                "requests": [
+                    dict(card)
+                    for _, card in sorted(self._inbox_waiting_cards.items())
+                ],
+            }
+        objectives_list: list[dict[str, Any]] | None = (
+            [dict(self._objectives[obj_id][1]) for obj_id in sorted(self._objectives.keys())]
+            if self._objectives_loaded
+            else None
+        )
+        tasks_map = {
+            agent_id: dict(self._tasks_by_agent[agent_id][1])
+            for agent_id in sorted(self._tasks_by_agent.keys())
+        }
+        return {
+            "thread_status": (
+                dict(self._thread_status_payload)
+                if self._thread_status_payload is not None
+                else None
+            ),
+            "inbox": inbox_block,
+            "objectives": objectives_list,
+            "tasks_by_agent": tasks_map,
+            "stale_domains": sorted(self._stale_domains),
+        }
 
     def _append_locked(self, event_type: str, data: dict[str, Any]) -> WorkspaceStateEvent:
         self._latest_state_seq += 1
@@ -344,6 +398,7 @@ class WorkspaceEventBroker:
         self._clock = clock
         self._logger = logger or LOGGER
         self._streams: OrderedDict[str, UserEventStream] = OrderedDict()
+        self._last_cap_warn_at: float | None = None
 
     def stream_for(self, owner: str) -> UserEventStream:
         """Return or create the per-user ``UserEventStream`` with idle LRU bounding."""
@@ -361,6 +416,19 @@ class WorkspaceEventBroker:
                     evicted = True
                     break
             if not evicted:
+                now = float(self._clock())
+                if (
+                    self._last_cap_warn_at is None
+                    or (now - self._last_cap_warn_at) >= PROBE_ERROR_LOG_INTERVAL_SECONDS
+                ):
+                    self._last_cap_warn_at = now
+                    self._logger.warning(
+                        "Workspace event broker exceeded max_users because all streams "
+                        "have active subscribers. event=workspace_api_broker_cap_exceeded "
+                        "active_streams=%d max_users=%d",
+                        len(self._streams),
+                        self._max_users,
+                    )
                 break
         created = UserEventStream(
             owner,
@@ -428,12 +496,13 @@ class WorkspaceEventBroker:
             due_domains = self._select_due_domains_locked(
                 stream, now=now, force_all=(force_all or is_first)
             )
+            # Capture and clear dirty flags BEFORE probing so any notify() arriving
+            # while probes are running survives into the next refresh (C14).
+            stream._dirty_domains.difference_update(due_domains)
             previous_waiting_ids = set(stream._inbox_waiting.keys())
         if not due_domains:
             return
 
-        # Run every backend probe OUTSIDE the lock with its own timeout so a
-        # slow or unavailable subsystem never blocks replay or other domains.
         snapshot = await self._collect_probes(
             stream,
             due_domains=due_domains,
@@ -454,6 +523,8 @@ class WorkspaceEventBroker:
             if DOMAIN_TASKS not in due_domains:
                 extra_domains.append(DOMAIN_TASKS)
         if extra_domains:
+            async with stream._state_lock:
+                stream._dirty_domains.difference_update(extra_domains)
             extra_snapshot = await self._collect_probes(
                 stream,
                 due_domains=tuple(extra_domains),
@@ -463,7 +534,8 @@ class WorkspaceEventBroker:
                 snapshot.objectives = extra_snapshot.objectives
             if extra_snapshot.tasks_by_agent is not None:
                 snapshot.tasks_by_agent = extra_snapshot.tasks_by_agent
-            due_domains = (*due_domains, *extra_domains)
+            snapshot.succeeded_domains.update(extra_snapshot.succeeded_domains)
+            snapshot.failed_domains.update(extra_snapshot.failed_domains)
 
         completed_at = float(self._clock())
         async with stream._state_lock:
@@ -473,12 +545,20 @@ class WorkspaceEventBroker:
                 snapshot=snapshot,
                 emit_diffs=emit_diffs,
             )
-            for domain in due_domains:
+            for domain in snapshot.succeeded_domains:
                 stream._last_probed_at[domain] = completed_at
-                stream._dirty_domains.discard(domain)
+                stream._domain_failures.pop(domain, None)
+                stream._stale_domains.discard(domain)
+            for domain in snapshot.failed_domains:
+                stream._last_probed_at[domain] = completed_at
+                stream._domain_failures[domain] = min(
+                    MAX_BACKOFF_MULTIPLIER,
+                    stream._domain_failures.get(domain, 0) + 1,
+                )
+                stream._stale_domains.add(domain)
             stream._initialized = True
             if emitted_any:
-                stream._wakeup.set()
+                stream._bump_wakeup()
 
     def _select_due_domains_locked(
         self,
@@ -487,18 +567,55 @@ class WorkspaceEventBroker:
         now: float,
         force_all: bool,
     ) -> tuple[str, ...]:
-        if force_all:
-            return ALL_SNAPSHOT_DOMAINS
         due: list[str] = []
         for domain in ALL_SNAPSHOT_DOMAINS:
-            if domain in stream._dirty_domains:
+            # Skip any domain whose previous probe task is still blocked (C15).
+            running = stream._domain_inflight.get(domain)
+            if running is not None and not running.done():
+                self._log_probe_stalled(stream, domain)
+                continue
+            if force_all or domain in stream._dirty_domains:
                 due.append(domain)
                 continue
             last = stream._last_probed_at.get(domain)
-            interval = self._domain_intervals[domain]
+            failures = stream._domain_failures.get(domain, 0)
+            multiplier = 1 << min(failures, 2) if failures > 0 else 1
+            interval = self._domain_intervals[domain] * multiplier
             if last is None or (now - last) >= interval:
                 due.append(domain)
         return tuple(due)
+
+    async def _run_domain_probe(
+        self,
+        stream: UserEventStream,
+        domain: str,
+        coro_factory: Callable[[], Any],
+    ) -> tuple[bool, Any]:
+        """Run one domain probe tracked in ``stream._domain_inflight`` without canceling running threads."""
+
+        running = stream._domain_inflight.get(domain)
+        if running is not None and not running.done():
+            self._log_probe_stalled(stream, domain)
+            return False, None
+        task: asyncio.Task[Any] = asyncio.create_task(coro_factory())
+        stream._domain_inflight[domain] = task
+        try:
+            result = await asyncio.wait_for(
+                asyncio.shield(task),
+                timeout=self.probe_timeout_seconds,
+            )
+            return True, result
+        except TimeoutError:
+            self._log_probe_failure(stream, domain)
+            return False, None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._log_probe_failure(stream, domain)
+            return False, None
+        finally:
+            if task.done() and stream._domain_inflight.get(domain) is task:
+                stream._domain_inflight.pop(domain, None)
 
     async def _collect_probes(
         self,
@@ -510,40 +627,76 @@ class WorkspaceEventBroker:
         owner = stream.owner
         snapshot = _ProbeSnapshot()
         thread_session_key: str | None = None
+        default_session_failed = False
         if DOMAIN_OBJECTIVES in due_domains or DOMAIN_TASKS in due_domains:
-            try:
-                thread_session_key = await asyncio.wait_for(
-                    asyncio.to_thread(self.auth.default_session_key, owner),
-                    timeout=self.probe_timeout_seconds,
-                )
-            except Exception:
-                self._log_probe_failure(stream, "default_session")
-                thread_session_key = None
+            ok, resolved_key = await self._run_domain_probe(
+                stream,
+                "default_session",
+                lambda: asyncio.to_thread(self.auth.default_session_key, owner),
+            )
+            if ok:
+                thread_session_key = resolved_key
+            else:
+                default_session_failed = True
+                if DOMAIN_OBJECTIVES in due_domains:
+                    snapshot.failed_domains.add(DOMAIN_OBJECTIVES)
+                if DOMAIN_TASKS in due_domains:
+                    snapshot.failed_domains.add(DOMAIN_TASKS)
 
-        probe_coros: list[asyncio.Future[Any] | Any] = []
+        probe_coros: list[Any] = []
         probe_names: list[str] = []
         if DOMAIN_THREAD_STATUS in due_domains:
             probe_names.append(DOMAIN_THREAD_STATUS)
-            probe_coros.append(self._probe_thread_status(stream))
+            probe_coros.append(
+                self._run_domain_probe(
+                    stream,
+                    DOMAIN_THREAD_STATUS,
+                    lambda: self._probe_thread_status(stream),
+                )
+            )
         if DOMAIN_INBOX in due_domains:
             probe_names.append(DOMAIN_INBOX)
-            probe_coros.append(self._probe_inbox(stream, previous_waiting_ids))
-        if DOMAIN_OBJECTIVES in due_domains and thread_session_key is not None:
-            probe_names.append(DOMAIN_OBJECTIVES)
-            probe_coros.append(self._probe_objectives(stream, thread_session_key))
-        if DOMAIN_TASKS in due_domains and thread_session_key is not None:
-            probe_names.append(DOMAIN_TASKS)
-            probe_coros.append(self._probe_tasks(stream, thread_session_key))
+            probe_coros.append(
+                self._run_domain_probe(
+                    stream,
+                    DOMAIN_INBOX,
+                    lambda: self._probe_inbox(stream, previous_waiting_ids),
+                )
+            )
+        if DOMAIN_OBJECTIVES in due_domains and not default_session_failed:
+            if thread_session_key is not None:
+                probe_names.append(DOMAIN_OBJECTIVES)
+                probe_coros.append(
+                    self._run_domain_probe(
+                        stream,
+                        DOMAIN_OBJECTIVES,
+                        functools.partial(self._probe_objectives, stream, thread_session_key),
+                    )
+                )
+            else:
+                # No thread exists yet -> cleanly skipped without fabricating a session (C01).
+                snapshot.succeeded_domains.add(DOMAIN_OBJECTIVES)
+        if DOMAIN_TASKS in due_domains and not default_session_failed:
+            if thread_session_key is not None:
+                probe_names.append(DOMAIN_TASKS)
+                probe_coros.append(
+                    self._run_domain_probe(
+                        stream,
+                        DOMAIN_TASKS,
+                        functools.partial(self._probe_tasks, stream, thread_session_key),
+                    )
+                )
+            else:
+                snapshot.succeeded_domains.add(DOMAIN_TASKS)
 
         if not probe_coros:
             return snapshot
-        results = await asyncio.gather(*probe_coros, return_exceptions=True)
-        for name, result in zip(probe_names, results, strict=True):
-            if isinstance(result, BaseException):
-                if isinstance(result, asyncio.CancelledError):
-                    raise result
-                self._log_probe_failure(stream, name)
+        results = await asyncio.gather(*probe_coros)
+        for name, (ok, result) in zip(probe_names, results, strict=True):
+            if not ok:
+                snapshot.failed_domains.add(name)
                 continue
+            snapshot.succeeded_domains.add(name)
             if name == DOMAIN_THREAD_STATUS:
                 snapshot.thread_status = result
             elif name == DOMAIN_INBOX:
@@ -558,43 +711,19 @@ class WorkspaceEventBroker:
         return snapshot
 
     async def _probe_thread_status(self, stream: UserEventStream) -> dict[str, Any]:
+        """Reuse the shared thread-state helper so coordination refreshes stay active (C16)."""
+
         owner = stream.owner
-
-        def _read_sync() -> dict[str, Any]:
-            listed = self.application.sessions.list_web_chat_threads(
-                owner_canonical_user_id=owner,
-                limit=WEB_CHAT_THREAD_LIST_LIMIT,
-            )
-            list_saved_refs = getattr(
-                self.application.sessions, "list_saved_ask_session_refs", None
-            )
-            saved_refs = (
-                list_saved_refs(
-                    owner_canonical_user_id=owner,
-                    limit=WEB_CHAT_THREAD_LIST_LIMIT,
-                )
-                if callable(list_saved_refs)
-                else []
-            )
-            build_states = getattr(
-                self.application.sessions, "build_thread_states", None
-            )
-            if callable(build_states):
-                states = build_states(
-                    owner_canonical_user_id=owner,
-                    threads=listed,
-                    saved_ask_refs=saved_refs,
-                )
-            else:
-                states = self.application.sessions.web_chat_thread_states(
-                    owner_canonical_user_id=owner
-                )
-            return dict(states.model_dump(mode="json"))
-
-        return await asyncio.wait_for(
-            asyncio.to_thread(_read_sync),
-            timeout=self.probe_timeout_seconds,
+        listed, saved_ask_refs = await asyncio.to_thread(
+            read_owner_threads_for_states, self.application, owner
         )
+        states = await build_owner_thread_states(
+            self.application,
+            owner=owner,
+            listed=listed,
+            saved_ask_refs=saved_ask_refs,
+        )
+        return dict(states.model_dump(mode="json"))
 
     async def _probe_inbox(
         self,
@@ -602,14 +731,11 @@ class WorkspaceEventBroker:
         previous_waiting_ids: set[str],
     ) -> tuple[dict[str, dict[str, Any]], dict[str, int], dict[str, dict[str, Any] | None]]:
         owner = stream.owner
-        inbox_payload, counts_payload = await asyncio.wait_for(
-            asyncio.gather(
-                self.application.access_inbox.inbox(
-                    owner, NoticeQuery(unread_only=True, offset=0, limit=20)
-                ),
-                self.application.access_inbox.counts(owner),
+        inbox_payload, counts_payload = await asyncio.gather(
+            self.application.access_inbox.inbox(
+                owner, NoticeQuery(unread_only=True, offset=0, limit=20)
             ),
-            timeout=self.probe_timeout_seconds,
+            self.application.access_inbox.counts(owner),
         )
         raw_reviews = (
             inbox_payload.get("requests")
@@ -632,10 +758,7 @@ class WorkspaceEventBroker:
         resolved: dict[str, dict[str, Any] | None] = {}
         for req_id in disappeared[:20]:
             try:
-                review = await asyncio.wait_for(
-                    self.application.access_inbox.review(owner, req_id),
-                    timeout=self.probe_timeout_seconds,
-                )
+                review = await self.application.access_inbox.review(owner, req_id)
                 resolved[req_id] = dict(review) if isinstance(review, dict) else None
             except Exception:
                 self._log_probe_failure(stream, "inbox_review")
@@ -655,10 +778,7 @@ class WorkspaceEventBroker:
             chat_id=WEB_CHAT_CHAT_ID,
             canonical_user_id=owner,
         )
-        result = await asyncio.wait_for(
-            self.application.operations.list_web_chat_objectives(context),
-            timeout=self.probe_timeout_seconds,
-        )
+        result = await self.application.operations.list_web_chat_objectives(context)
         dumped = result.model_dump(mode="json")
         objectives: dict[str, dict[str, Any]] = {}
         for item in dumped.get("objectives", ()):
@@ -675,13 +795,10 @@ class WorkspaceEventBroker:
         session_key: str,
     ) -> dict[str, dict[str, Any]]:
         owner = stream.owner
-        team = await asyncio.wait_for(
-            asyncio.to_thread(
-                lambda: self.application.operations.list_web_chat_team_members(
-                    presence_only=True
-                )
-            ),
-            timeout=self.probe_timeout_seconds,
+        team = await asyncio.to_thread(
+            lambda: self.application.operations.list_web_chat_team_members(
+                presence_only=True
+            )
         )
         members = list(team.model_dump(mode="json").get("members", ()))
         agent_ids: list[str] = []
@@ -704,23 +821,17 @@ class WorkspaceEventBroker:
         )
         tasks_by_agent: dict[str, dict[str, Any]] = {}
         for agent_id in agent_ids:
-            try:
-                page = await asyncio.wait_for(
-                    self.application.operations.list_web_chat_tasks(
-                        WebTaskListRequestV1(
-                            context=context,
-                            agent_id=agent_id,
-                            view="active",
-                            offset=0,
-                            limit=20,
-                        )
-                    ),
-                    timeout=self.probe_timeout_seconds,
+            page = await self.application.operations.list_web_chat_tasks(
+                WebTaskListRequestV1(
+                    context=context,
+                    agent_id=agent_id,
+                    view="active",
+                    offset=0,
+                    limit=20,
                 )
-                dumped = page.model_dump(mode="json")
-                tasks_by_agent[agent_id] = {"agent_id": agent_id, **dumped}
-            except Exception:
-                self._log_probe_failure(stream, f"tasks:{agent_id}")
+            )
+            dumped = page.model_dump(mode="json")
+            tasks_by_agent[agent_id] = {"agent_id": agent_id, **dumped}
         return tasks_by_agent
 
     def _apply_snapshot_locked(
@@ -855,6 +966,7 @@ class WorkspaceEventBroker:
                 )
                 emitted = True
         stream._objectives = next_map
+        stream._objectives_loaded = True
         return emitted
 
     @staticmethod
@@ -896,6 +1008,20 @@ class WorkspaceEventBroker:
             stream.owner,
             probe,
             exc_info=True,
+        )
+
+    def _log_probe_stalled(self, stream: UserEventStream, probe: str) -> None:
+        key = f"stalled:{probe}"
+        now = float(self._clock())
+        last = stream._last_error_logged_at.get(key)
+        if last is not None and (now - last) < PROBE_ERROR_LOG_INTERVAL_SECONDS:
+            return
+        stream._last_error_logged_at[key] = now
+        self._logger.warning(
+            "Skipping workspace stream probe while previous probe is still running. "
+            "event=workspace_api_stream_probe_stalled canonical_user_id=%s probe=%s",
+            stream.owner,
+            probe,
         )
 
 
@@ -1053,10 +1179,12 @@ async def stream_workspace_events(
         if not should_continue:
             return response
 
+        seen_generation = stream.wakeup_generation
         last_frame_at = float(broker._clock())
         while request.transport is not None and not request.transport.is_closing():
-            stream.clear_wakeup()
-            woke = await stream.wait_for_wakeup(broker.poll_interval_seconds)
+            seen_generation, woke = await stream.wait_for_generation(
+                seen_generation, broker.poll_interval_seconds
+            )
             if request.transport is None or request.transport.is_closing():
                 break
 
@@ -1181,7 +1309,6 @@ async def _initialize_client_stream(
 
     owner = stream.owner
     if requested_cursor is None:
-        # Fresh stream: establish baseline snapshots without replaying history, then send ready.
         transcript_cursor = await asyncio.to_thread(
             broker.application.transcripts.snapshot_cursor
         )
@@ -1219,19 +1346,15 @@ async def _initialize_client_stream(
         )
         return state_seq, transcript_cursor, transcript_seq, True
 
-    # Resume path: first check whether this is a broker restart (different stream_id).
     is_restart = requested_cursor.stream_id != stream.stream_id
     initial_state_seq = stream.latest_state_seq if is_restart else requested_cursor.state_seq
 
-    # Validate same-stream state_seq range before emitting anything if ahead of stream.
     if not is_restart:
         await broker.refresh_owner(owner, force_all=True, baseline_only=False)
         try:
             async with stream._state_lock:
                 pending_state = stream.events_after(requested_cursor.state_seq)
         except WorkspaceCursorResetRequired as exc:
-            # Still drain any durable transcript messages if possible before resetting?
-            # Cleanly emit cursor_reset_required so client performs a full resync.
             await _emit_cursor_reset(
                 broker=broker,
                 stream=stream,
@@ -1245,7 +1368,6 @@ async def _initialize_client_stream(
         await broker.refresh_owner(owner, force_all=True, baseline_only=True)
         initial_state_seq = stream.latest_state_seq
 
-    # Always drain missed durable transcript messages directly from the DB.
     try:
         transcript_cursor, transcript_seq, _ = await _drain_transcript_messages(
             application=broker.application,
@@ -1268,36 +1390,35 @@ async def _initialize_client_stream(
 
     state_seq = initial_state_seq
     if is_restart:
-        # After a broker restart, durable messages above were resumed without loss;
-        # emit latest domain snapshots directly to this client without mutating the
-        # shared event ring buffer (so already-connected tabs are not spammed).
+        # After a broker restart or idle eviction, durable messages above were
+        # resumed without loss; emit ONE atomic resync frame carrying all current
+        # domain states plus stale_domains under the new stream_id (C13).
         async with stream._state_lock:
-            snapshots = stream.current_snapshot_events()
+            resync_data = stream.resync_payload()
             state_seq = stream.latest_state_seq
-        for event_type, data in snapshots:
-            cursor_str = format_workspace_cursor(
-                stream_id=stream.stream_id,
-                state_seq=state_seq,
-                transcript_cursor=transcript_cursor,
-            )
-            await _write_frame(
-                response,
-                _format_sse_frame(
-                    event_id=cursor_str,
-                    event_type=event_type,
-                    payload={
-                        "cursor": cursor_str,
-                        "seq": state_seq + transcript_seq,
-                        "state_seq": state_seq,
-                        "transcript_seq": transcript_seq,
-                        "stream_id": stream.stream_id,
-                        "type": event_type,
-                        "timestamp": _utc_now_iso(),
-                        "data": data,
-                    },
-                ),
-                timeout=write_timeout,
-            )
+        cursor_str = format_workspace_cursor(
+            stream_id=stream.stream_id,
+            state_seq=state_seq,
+            transcript_cursor=transcript_cursor,
+        )
+        await _write_frame(
+            response,
+            _format_sse_frame(
+                event_id=cursor_str,
+                event_type="resync",
+                payload={
+                    "cursor": cursor_str,
+                    "seq": state_seq + transcript_seq,
+                    "state_seq": state_seq,
+                    "transcript_seq": transcript_seq,
+                    "stream_id": stream.stream_id,
+                    "type": "resync",
+                    "timestamp": _utc_now_iso(),
+                    "data": resync_data,
+                },
+            ),
+            timeout=write_timeout,
+        )
         return state_seq, transcript_cursor, transcript_seq, True
 
     emitted_any = bool(pending_state)

@@ -25,13 +25,15 @@ Workspace bearer sessions are strictly isolated from browser Web Chat sessions
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 import hashlib
 import logging
 import secrets
 import threading
 import time
+from typing import Any
 
 from aiohttp import web
 
@@ -39,9 +41,6 @@ from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.application.website_application import (
     WEB_CHAT_CHAT_ID,
     WebsiteGatewayApplication,
-)
-from assistant_gateway.interactive_apps.website_handlers.off_loop import (
-    take_checked_person,
 )
 from assistant_gateway.interactive_apps.website_support import (
     WebChatSession,
@@ -51,12 +50,16 @@ from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 
 LOGGER = logging.getLogger(__name__)
 
+WORKSPACE_API_PREFIX = "/api/workspace/"
 WORKSPACE_BEARER_PREFIX = "uaws_"
 WORKSPACE_SESSION_TTL_SECONDS = _WEB_CHAT_SESSION_TTL_SECONDS
 MAX_WORKSPACE_SESSIONS = 1024
 MAX_SESSIONS_PER_USER = 16
 DEFAULT_TOKEN_RECHECK_INTERVAL_SECONDS = 60.0
 WORKSPACE_SESSION_PATH = "/api/workspace/session"
+# Dedicated request key holding (token_digest, standing_ok) written only by
+# workspace_standing_middleware after running check_request_standing off the loop.
+WORKSPACE_STANDING_KEY = web.RequestKey("ua_workspace_checked_standing", tuple)
 
 
 class WorkspaceSessionCapacityError(RuntimeError):
@@ -77,6 +80,35 @@ class WorkspaceSession:
 
 def _token_digest(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def take_workspace_standing(request: web.Request, token_digest: str) -> bool | None:
+    """Consume the workspace middleware's standing verdict for ``token_digest``, once."""
+
+    checked = request.get(WORKSPACE_STANDING_KEY)
+    if checked is None or len(checked) != 2 or checked[0] != token_digest:
+        return None
+    del request[WORKSPACE_STANDING_KEY]
+    return bool(checked[1])
+
+
+def workspace_standing_middleware(auth: WorkspaceAuthSupport) -> Any:
+    """Middleware: run workspace user+token standing checks off-loop for /api/workspace/*."""
+
+    @web.middleware
+    async def middleware(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        if request.path.startswith(WORKSPACE_API_PREFIX):
+            raw_token = auth.extract_bearer_token(request)
+            if raw_token and auth.sessions.lookup(raw_token) is not None:
+                digest = _token_digest(raw_token)
+                ok = await asyncio.to_thread(auth.check_request_standing, request)
+                request[WORKSPACE_STANDING_KEY] = (digest, ok)
+        return await handler(request)
+
+    return middleware
 
 
 class WorkspaceSessionStore:
@@ -343,7 +375,7 @@ class WorkspaceAuthSupport:
             raise web.HTTPUnauthorized(
                 text="Workspace bearer session has no issuing token binding."
             )
-        checked_active = take_checked_person(request, session.canonical_user_id)
+        checked_active = take_workspace_standing(request, _token_digest(raw_token))
         if checked_active is False:
             # Middleware already ran standing checks (or a test injected False);
             # ensure any remaining user sessions are cleared without extra DB I/O.
@@ -489,11 +521,15 @@ __all__ = [
     "DEFAULT_TOKEN_RECHECK_INTERVAL_SECONDS",
     "MAX_SESSIONS_PER_USER",
     "MAX_WORKSPACE_SESSIONS",
+    "WORKSPACE_API_PREFIX",
     "WORKSPACE_BEARER_PREFIX",
     "WORKSPACE_SESSION_PATH",
     "WORKSPACE_SESSION_TTL_SECONDS",
+    "WORKSPACE_STANDING_KEY",
     "WorkspaceAuthSupport",
     "WorkspaceSession",
     "WorkspaceSessionCapacityError",
     "WorkspaceSessionStore",
+    "take_workspace_standing",
+    "workspace_standing_middleware",
 ]

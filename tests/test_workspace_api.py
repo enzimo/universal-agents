@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -380,6 +382,10 @@ def test_auth_require_workspace_session_middleware_and_scheduled_recheck(
     from assistant_gateway.interactive_apps.website_handlers.off_loop import (
         CHECKED_PERSON_KEY,
     )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
+        WORKSPACE_STANDING_KEY,
+        _token_digest,
+    )
 
     store, service, website_identity, _clock = _identity_stack(tmp_path)
     _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
@@ -441,8 +447,10 @@ def test_auth_require_workspace_session_middleware_and_scheduled_recheck(
             self.path = path
 
     req1 = _FakeReq(bearer_1)
+    # Browser CHECKED_PERSON_KEY must never be trusted by require_workspace_session (C12).
+    req1[CHECKED_PERSON_KEY] = ("user_alpha", True)
     if checked_active is not None:
-        req1[CHECKED_PERSON_KEY] = ("user_alpha", checked_active)
+        req1[WORKSPACE_STANDING_KEY] = (_token_digest(bearer_1), checked_active)
 
     if checked_active is False:
         with pytest.raises(web.HTTPUnauthorized):
@@ -479,7 +487,7 @@ def test_auth_require_workspace_session_middleware_and_scheduled_recheck(
     assert auth.check_request_standing(_FakeReq(bearer_2)) is True  # type: ignore[arg-type]
     assert db_calls == [f"token:user_alpha:{tok_two.record.token_id}"]
     req2 = _FakeReq(bearer_2)
-    req2[CHECKED_PERSON_KEY] = ("user_alpha", True)
+    req2[WORKSPACE_STANDING_KEY] = (_token_digest(bearer_2), True)
     db_calls.clear()
     assert auth.require_workspace_session(req2).canonical_user_id == "user_alpha"  # type: ignore[arg-type]
     assert db_calls == []
@@ -958,9 +966,11 @@ async def test_stream_sse_resume_last_event_id_after_restart_and_revocation(
         stream2.close()
 
         # Simulate a broker restart (new stream_id) with an offline durable message:
-        # durable thread.message resumes cleanly via ?after= without loss!
+        # durable thread.message resumes cleanly via ?after= without loss, followed by ONE
+        # atomic resync frame carrying all current domains + stale_domains (C13).
         _append_msg("ev_a3", "website:web-chat:alpha", "After Restart Alpha 3")
         broker_holder["broker"] = _new_broker()
+        new_stream_id = broker_holder["broker"].stream_for("user_alpha").stream_id
         stream3 = await client.get(
             "/api/workspace/events/stream",
             headers=headers_a,
@@ -969,17 +979,47 @@ async def test_stream_sse_resume_last_event_id_after_restart_and_revocation(
         ev_id, ev_type, ev_payload = await _read_sse_event(stream3)
         assert ev_type == "thread.message"
         assert ev_payload["data"]["content"] == "After Restart Alpha 3"  # type: ignore[index]
-        assert ev_payload["stream_id"] == broker_holder["broker"].stream_for("user_alpha").stream_id
+        assert ev_payload["stream_id"] == new_stream_id
 
-        # User Beta cannot see Alpha's messages even if passing Alpha's cursor.
+        resync_id, resync_type, resync_payload = await _read_sse_event(stream3)
+        assert resync_type == "resync"
+        assert resync_id == resync_payload["cursor"]
+        assert resync_payload["stream_id"] == new_stream_id
+        assert resync_payload["data"]["stale_domains"] == []  # type: ignore[index]
+        assert len(resync_payload["data"]["objectives"]) == 1  # type: ignore[index]
+        assert "agent_worker" in resync_payload["data"]["tasks_by_agent"]  # type: ignore[index]
+
+        # Reconnecting with the resync frame's ID produces no duplicate resync or message frames.
+        stream3_resume = await client.get(
+            "/api/workspace/events/stream",
+            headers={**headers_a, "Last-Event-ID": str(resync_id)},
+        )
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(_read_sse_event(stream3_resume), timeout=0.15)
+        stream3_resume.close()
+
+        # User Beta cannot see ANY of Alpha's events even when passing Alpha's cursor (C17).
         stream_b = await client.get(
             "/api/workspace/events/stream",
             headers=headers_b,
             params={"after": ready_id},
         )
-        _b_id, b_type, b_payload = await _read_sse_event(stream_b)
-        if b_type == "thread.message":
-            assert b_payload["data"]["content"] == "Private Beta"  # type: ignore[index]
+        beta_frames: list[tuple[str | None, str, dict[str, object]]] = []
+        while True:
+            try:
+                beta_frames.append(
+                    await asyncio.wait_for(_read_sse_event(stream_b), timeout=0.15)
+                )
+            except TimeoutError:
+                break
+        assert any(
+            ft == "thread.message" and fp["data"]["content"] == "Private Beta"  # type: ignore[index]
+            for _, ft, fp in beta_frames
+        )
+        for _, _, fp in beta_frames:
+            assert "Alpha" not in json.dumps(fp)
+            assert "req_10" not in json.dumps(fp)
+            assert "obj_1" not in json.dumps(fp)
         stream_b.close()
 
         # Revoking Alpha's bearer session closes stream3 with event: unauthorized.
@@ -990,4 +1030,145 @@ async def test_stream_sse_resume_last_event_id_after_restart_and_revocation(
             if u_type == "unauthorized":
                 break
         stream3.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_notify_during_probe_blocked_thread_guard_and_coordination_refresh() -> None:
+    """Verify C14 (notify mid-probe preserved), C15 (blocked probe not duplicated), C16 (coordination refresh)."""
+
+    import asyncio
+    import threading
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        DOMAIN_OBJECTIVES,
+        WorkspaceEventBroker,
+    )
+
+    obj_started = asyncio.Event()
+    obj_release = asyncio.Event()
+    obj_calls = 0
+    thread_probe_calls = 0
+    thread_gate = threading.Event()
+    coordination_calls: list[dict[str, object]] = []
+
+    async def blocking_objectives(_ctx: object) -> object:
+        nonlocal obj_calls
+        obj_calls += 1
+        if obj_calls == 1:
+            obj_started.set()
+            await obj_release.wait()
+        return SimpleNamespace(model_dump=lambda **_kw: {"objectives": []})
+
+    def slow_threads(**_kw: object) -> list[object]:
+        nonlocal thread_probe_calls
+        thread_probe_calls += 1
+        if thread_probe_calls == 1:
+            thread_gate.wait(timeout=2.0)
+        return [
+            SimpleNamespace(
+                session_key="website:web-chat:alpha-1",
+                running_task_id="task_active_1",
+                has_open_request=True,
+            )
+        ]
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda _u: SimpleNamespace(roles=("owner",)),
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(
+                0, result={"decidable_requests": 0, "unread_notices": 0}
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=slow_threads,
+            can_access_web_chat_session=lambda **_kw: True,
+            schedule_thread_coordination_refresh=lambda **kw: coordination_calls.append(
+                kw
+            ),
+            build_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev_active",
+                    "busy_session_keys": ["website:web-chat:alpha-1"],
+                    "open_request_session_keys": ["website:web-chat:alpha-1"],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=blocking_objectives,
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_kw: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    # Keep default_session_key fast (non-blocking) for this test so only thread_status blocks.
+    auth.default_session_key = lambda _owner: "website:web-chat:alpha-1"  # type: ignore[method-assign]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        probe_timeout_seconds=0.05,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=60.0,
+        objectives_interval_seconds=60.0,
+        tasks_interval_seconds=60.0,
+    )
+
+    # C15: Run 3 refreshes while thread_status probe thread is blocked -> only ONE probe thread started.
+    obj_release.set()
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+    await broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    await broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    assert thread_probe_calls == 1
+
+    # Release the blocked thread, wait briefly for task completion, then run thread_status probe -> C16 coordination refresh fires!
+    thread_gate.set()
+    stream = broker.stream_for("user_alpha")
+    inflight = stream._domain_inflight.get("thread_status")
+    if inflight is not None:
+        await inflight
+    await broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    assert len(coordination_calls) >= 1
+    assert coordination_calls[0] == {
+        "owner_canonical_user_id": "user_alpha",
+        "has_active": True,
+    }
+
+    # C14: notify(DOMAIN_OBJECTIVES) arriving while objectives probe is in flight is NOT lost.
+    obj_calls = 0
+    obj_started.clear()
+    obj_release.clear()
+    broker.probe_timeout_seconds = 2.0
+    broker.notify("user_alpha", domains=(DOMAIN_OBJECTIVES,))
+    refresh_task = asyncio.create_task(
+        broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    )
+    await asyncio.wait_for(obj_started.wait(), timeout=2.0)
+    # Notify while first probe is mid-flight!
+    broker.notify("user_alpha", domains=(DOMAIN_OBJECTIVES,))
+    obj_release.set()
+    await refresh_task
+    assert obj_calls == 1
+    # Next refresh immediately re-probes objectives without advancing clock!
+    await broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    assert obj_calls == 2
 
