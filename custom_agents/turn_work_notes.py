@@ -405,11 +405,6 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
             artifact_ids.append(_sanitize_short(raw_aid, 120))
         if artifact_ids:
             meta["artifact_ids"] = artifact_ids
-        raw_path = tool_input.get("path") or tool_input.get("artifact_path")
-        if isinstance(raw_path, str):
-            exact_path = _exact_printable_path(raw_path)
-            if exact_path:
-                meta["paths"] = [exact_path]
     return meta
 
 

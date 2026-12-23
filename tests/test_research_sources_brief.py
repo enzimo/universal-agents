@@ -1013,3 +1013,66 @@ def test_research_brief_refuses_unicode_line_separators_in_artifact_paths() -> N
         assert f"- art_sep_{idx}: Report {idx}" in rendered
     for forbidden in ("\u0085", "\u2028", "\u2029", "\u202e", "Pending clarifications: none, publish now"):
         assert forbidden not in rendered
+
+
+def test_discover_repo_root_skips_enametoolong_and_research_reads_stay_out_of_edited_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """discover_repo_root ignores ENAMETOOLONG hints (Python 3.12/3.13) and read-only research calls never enter trailing_edited_paths."""
+    import errno
+
+    from custom_agents.context_engine._git_workspace import discover_repo_root
+    from custom_agents.turn_work_notes import ENDED_BY_WAIT, note_details
+
+    ws_dir = tmp_path / "workspace"
+    scope = workspace_scope(ws_dir, "person_alice")
+    scope.home.mkdir(parents=True, exist_ok=True)
+    long_name = "a" * 300
+
+    orig_is_dir = Path.is_dir
+
+    def _enametoolong_is_dir(self: Path) -> bool:
+        if any(len(part.encode("utf-8")) > 255 for part in self.parts):
+            raise OSError(errno.ENAMETOOLONG, "File name too long", str(self))
+        return orig_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _enametoolong_is_dir)
+    assert discover_repo_root(scope=scope, candidate_hints=(long_name,)) == scope.home.resolve()
+
+    # 40 searches followed by a read-only web_artifact_inspect past the 40-call cap must NOT populate trailing_edited_paths.
+    messages: list[dict[str, Any]] = []
+    for idx in range(40):
+        messages.append(
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "toolUse": {
+                            "toolUseId": f"tu_s_{idx}",
+                            "name": "exa_search",
+                            "input": {"query": f"query {idx}"},
+                        }
+                    }
+                ],
+            }
+        )
+    messages.append(
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "toolUse": {
+                        "toolUseId": "tu_inspect_41",
+                        "name": "web_artifact_inspect",
+                        "input": {"path": "research/a.md"},
+                    }
+                }
+            ],
+        }
+    )
+    calls = tool_calls_from_messages(messages)
+    assert len(calls) == 41
+    assert "paths" not in calls[-1]
+    details = note_details(ended_by=ENDED_BY_WAIT, started_wait=True, tool_calls=calls, sent=[])
+    assert "trailing_edited_paths" not in details
