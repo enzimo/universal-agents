@@ -1654,10 +1654,45 @@ def test_excerpt_scrubs_common_credentials_and_github_reserved_routes_skipped() 
         ('{\\"password\\": \\"escapedHunter2\\"}', "escapedHunter2"),
         ('{\\"Authorization\\": \\"Bearer escapedBearer99\\"}', "escapedBearer99"),
         ("--token=dashFlagSecret99 next", "dashFlagSecret99"),
+        ("authorization=Basic dXNlcjpwYXNzd29yZDEyMw== next", "dXNlcjpwYXNzd29yZDEyMw=="),
+        ("authorization=Bearer shorty next", "shorty"),
+        ('{"Authorization": "Bearer abc,def"}', "abc,def"),
     ):
         red = redact_system1_excerpt_text(raw_case)
         assert must_hide not in red, f"Leaked {must_hide!r} in {red!r}"
         assert "[REDACTED]" in red
+
+    # Numbered, quoted, blank-separated, single-long-line, and cut one-line literal-\n PEM keys
+    # must leak zero key pieces while preserving surrounding ordinary text.
+    key_chunks = [f"MIIEvQIBADANBgkqhkiG{idx:04d}ABCD" for idx in range(40)]
+    pem_variants = [
+        # cat -n / grep -n numbered lines
+        "header\n"
+        + "1: -----BEGIN RSA PRIVATE KEY-----\n"
+        + "\n".join(f"{i + 2}: {chunk}" for i, chunk in enumerate(key_chunks))
+        + f"\n{len(key_chunks) + 2}: -----END RSA PRIVATE KEY-----\nfooter blocker",
+        # '> ' quoted lines
+        "header\n> -----BEGIN PRIVATE KEY-----\n"
+        + "\n".join(f"> {chunk}" for chunk in key_chunks)
+        + "\n> -----END PRIVATE KEY-----\nfooter blocker",
+        # blank-separated lines
+        "header\n-----BEGIN PRIVATE KEY-----\n\n"
+        + "\n\n".join(key_chunks)
+        + "\n\n-----END PRIVATE KEY-----\nfooter blocker",
+        # single very long body line (>1,000 chars)
+        "header\n-----BEGIN PRIVATE KEY-----\n"
+        + "".join(key_chunks)
+        + "\n-----END PRIVATE KEY-----\nfooter blocker",
+        # cut one-line literal-\n key without END marker
+        "header\n-----BEGIN PRIVATE KEY-----\\n"
+        + "\\n".join(key_chunks)
+        + "\nfooter blocker",
+    ]
+    for variant in pem_variants:
+        scrubbed_var = redact_system1_excerpt_text(variant)
+        for chunk in (key_chunks[0], key_chunks[15], key_chunks[-1]):
+            assert chunk not in scrubbed_var, f"Leaked PEM chunk {chunk}"
+        assert "footer blocker" in scrubbed_var
 
     t0 = time.monotonic()
     hyphen_out = redact_system1_excerpt_text("-" * 12_000)
