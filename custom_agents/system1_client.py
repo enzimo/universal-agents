@@ -7,25 +7,26 @@ and oversized worker-response executive compression.
 Invariants:
 - Strictly optional and fail-open: unconfigured, disabled, unavailable, timed-out,
   or malformed System 1 responses return ``None`` and never fail a turn.
-- Always non-reasoning: disables provider reasoning/thinking explicitly and refuses
-  mandatory-reasoning models once with a clear warning instead of timing out every turn.
+- Always non-reasoning: disables provider reasoning/thinking explicitly per model
+  family and refuses mandatory-reasoning models once with a clear warning instead
+  of timing out every turn.
 - Strict ``/auth model me`` isolation: checks ``PERSON_MODEL_BUNDLE_PORT.team_system1_allowed``
-  before every call (including off-path calls using verified ``person_id`` and signed
-  broker key context) and fails open on ``ModelKeyNotAllowedError`` or personal keys
-  so private data never touches a team System 1 model or team API key.
+  off the event loop under the single call deadline (fail-closed on missing store,
+  read errors, missing person identity, or missing signed context) and runs the
+  provider call under the same signed broker context with no-wait lookup so private
+  data never touches a team System 1 model or team API key.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-import contextvars
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import logging
 import re
 import threading
+import time
 from typing import Any, Optional, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -34,6 +35,8 @@ from custom_agents._ports import PERSON_MODEL_BUNDLE_PORT
 from custom_agents.model_keys import (
     ModelKeyNotAllowedError,
     last_call_used_personal_key,
+    task_key_context,
+    with_key_context,
 )
 from custom_agents.prompt_caching import clone_model_without_cache_config
 from custom_agents.strands_model_factory import (
@@ -52,6 +55,7 @@ _ModelT = TypeVar("_ModelT", bound=BaseModel)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL | re.IGNORECASE)
 _CACHE_LOCK = threading.Lock()
 _FALLBACK_WARN_EVERY = 5
+_MAX_CACHED_SYSTEM1_MODELS = 8
 
 
 class _System1ToolAttemptError(RuntimeError):
@@ -77,10 +81,14 @@ def parse_system1_settings(raw: Any) -> System1Settings:
         try:
             return System1Settings.model_validate(dict(raw))
         except ValidationError as exc:
+            fields = [
+                (tuple(err.get("loc", ())), err.get("type"))
+                for err in exc.errors(include_input=False, include_url=False)
+            ]
             logger.warning(
                 "Invalid llm.system1 settings ignored; falling back to defaults. "
-                "event=system1_invalid_settings error=%s",
-                exc,
+                "event=system1_invalid_settings validation_errors=%s",
+                fields,
             )
             return System1Settings()
     return System1Settings()
@@ -186,33 +194,14 @@ def resolve_system1_target(agent: Any) -> Optional[ResolvedSystem1Target]:
     )
 
 
-def is_system1_available(
-    agent: Any,
-    *,
-    person_id: Optional[str] = None,
-    key_context: Optional[Mapping[str, Any]] = None,
-    model_override: Any = None,
-) -> bool:
-    """Return True when System 1 is configured and allowed by /auth model me isolation."""
-
-    if model_override is None and resolve_system1_target(agent) is None:
-        return False
-    target = resolve_system1_target(agent)
-    provider = target.provider if target is not None else None
-    return _team_system1_allowed(
-        agent,
-        person_id=person_id,
-        key_context=key_context,
-        system1_provider=provider,
-    )
-
-
 def _team_system1_allowed(
     agent: Any,
     *,
     person_id: Optional[str],
     key_context: Optional[Mapping[str, Any]],
     system1_provider: Optional[str],
+    allow_ownerless_system_work: bool = False,
+    broker_timeout_seconds: Optional[float] = None,
 ) -> bool:
     try:
         port = PERSON_MODEL_BUNDLE_PORT.require()
@@ -223,25 +212,50 @@ def _team_system1_allowed(
                 key_context=key_context,
                 system1_provider=system1_provider,
                 litellm_api_base=getattr(agent, "litellm_api_base", None),
+                allow_ownerless_system_work=allow_ownerless_system_work,
+                broker_timeout_seconds=broker_timeout_seconds,
             )
         )
     except Exception as exc:  # noqa: BLE001 - isolation check fails closed
         logger.warning(
             "System 1 personal-model isolation check failed; skipping team System 1 fail-closed. "
-            "event=system1_isolation_check_failed agent_id=%s person_id=%s error=%s",
+            "event=system1_isolation_check_failed agent_id=%s person_id=%s error_type=%s",
             getattr(agent, "id", None),
             person_id or "-",
-            exc,
+            type(exc).__name__,
         )
         return False
 
 
-def _cache_key(
+def is_system1_available(
+    agent: Any,
+    *,
+    person_id: Optional[str] = None,
+    key_context: Optional[Mapping[str, Any]] = None,
+    model_override: Any = None,
+    allow_ownerless_system_work: bool = False,
+    broker_timeout_seconds: Optional[float] = None,
+) -> bool:
+    """Return True when System 1 is configured and allowed by /auth model me isolation."""
+
+    target = resolve_system1_target(agent)
+    if model_override is None and target is None:
+        return False
+    provider = target.provider if target is not None else None
+    return _team_system1_allowed(
+        agent,
+        person_id=person_id,
+        key_context=key_context,
+        system1_provider=provider,
+        allow_ownerless_system_work=allow_ownerless_system_work,
+        broker_timeout_seconds=broker_timeout_seconds,
+    )
+
+
+def _route_key(
     agent: Any,
     target: ResolvedSystem1Target,
     *,
-    max_output_tokens: int,
-    timeout_seconds: float,
     instance_root: Optional[str],
 ) -> tuple[Any, ...]:
     strands_runtime = getattr(agent, "strands_runtime", None)
@@ -250,58 +264,46 @@ def _cache_key(
         generation,
         target.provider,
         target.model_id,
-        int(max_output_tokens),
-        round(float(timeout_seconds), 3),
         str(getattr(agent, "litellm_api_base", None) or ""),
         str(getattr(agent, "litellm_api_mode", None) or "chat_completions"),
         str(instance_root or ""),
     )
 
 
-def select_system1_model(
-    agent: Any,
+def _cache_entry_key(
+    route_key: tuple[Any, ...],
     *,
-    person_id: Optional[str] = None,
-    key_context: Optional[Mapping[str, Any]] = None,
-    max_output_tokens: int = 350,
-    timeout_ms: Optional[int] = None,
-    model_override: Any = None,
+    max_output_tokens: int,
+    timeout_seconds: float,
+) -> tuple[Any, ...]:
+    return (*route_key, int(max_output_tokens), round(float(timeout_seconds), 3))
+
+
+def _build_or_get_cached_model(
+    agent: Any,
+    target: ResolvedSystem1Target,
+    *,
+    max_output_tokens: int,
+    timeout_seconds: float,
 ) -> Optional[Any]:
-    """Return a non-reasoning, cache-free team System 1 model, or None if disabled/isolated."""
-
-    target = resolve_system1_target(agent)
-    if model_override is None and target is None:
-        return None
-    if not _team_system1_allowed(
-        agent,
-        person_id=person_id,
-        key_context=key_context,
-        system1_provider=target.provider if target is not None else None,
-    ):
-        return None
-
-    if model_override is not None:
-        return clone_model_without_cache_config(model_override)
-
-    assert target is not None
-    effective_timeout_s = max(0.05, float(timeout_ms or target.timeout_ms) / 1000.0)
     instance_root = infer_instance_root(agent)
-    key = _cache_key(
-        agent,
-        target,
+    rkey = _route_key(agent, target, instance_root=instance_root)
+    ekey = _cache_entry_key(
+        rkey,
         max_output_tokens=max_output_tokens,
-        timeout_seconds=effective_timeout_s,
-        instance_root=instance_root,
+        timeout_seconds=timeout_seconds,
     )
     strands_runtime = getattr(agent, "strands_runtime", None)
     with _CACHE_LOCK:
-        cached = (
+        cache = (
             getattr(strands_runtime, "system1_model_cache", None)
             if strands_runtime is not None
             else None
         )
-        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key and cached[1] is not None:
-            return cached[1]
+        if isinstance(cache, dict):
+            existing = cache.get(ekey)
+            if existing is not None:
+                return existing
 
     try:
         built = build_strands_model(
@@ -312,9 +314,9 @@ def select_system1_model(
                 reasoning_effort=None,
                 reasoning_summary=None,
                 max_output_tokens=max(64, int(max_output_tokens)),
-                request_timeout_seconds=max(0.5, effective_timeout_s),
-                stream_idle_timeout_seconds=max(1.0, effective_timeout_s + 1.0),
-                model_call_timeout_seconds=max(1.0, effective_timeout_s + 1.0),
+                request_timeout_seconds=max(0.5, timeout_seconds),
+                stream_idle_timeout_seconds=max(1.0, timeout_seconds + 1.0),
+                model_call_timeout_seconds=max(1.0, timeout_seconds + 1.0),
                 litellm_api_base=getattr(agent, "litellm_api_base", None),
                 litellm_api_mode=str(getattr(agent, "litellm_api_mode", None) or "chat_completions"),
                 openai_codex=getattr(agent, "openai_codex", None),
@@ -327,18 +329,65 @@ def select_system1_model(
     except Exception as exc:  # noqa: BLE001 - System 1 model build always fails open
         logger.warning(
             "Failed to build System 1 model; falling back to deterministic path. "
-            "event=system1_model_build_failed agent_id=%s provider=%s model_id=%s error=%s",
+            "event=system1_model_build_failed agent_id=%s provider=%s model_id=%s error_type=%s",
             getattr(agent, "id", None),
             target.provider,
             target.model_id,
-            exc,
+            type(exc).__name__,
         )
         return None
 
-    if strands_runtime is not None and hasattr(strands_runtime, "system1_model_cache"):
+    if strands_runtime is not None and isinstance(
+        getattr(strands_runtime, "system1_model_cache", None), dict
+    ):
         with _CACHE_LOCK:
-            strands_runtime.system1_model_cache = (key, cache_free)
+            cache = strands_runtime.system1_model_cache
+            # Drop stale entries whenever generation or route changes.
+            for stale_key in [k for k in cache if k[: len(rkey)] != rkey]:
+                cache.pop(stale_key, None)
+            while len(cache) >= _MAX_CACHED_SYSTEM1_MODELS:
+                cache.pop(next(iter(cache)))
+            cache[ekey] = cache_free
     return cache_free
+
+
+def select_system1_model(
+    agent: Any,
+    *,
+    person_id: Optional[str] = None,
+    key_context: Optional[Mapping[str, Any]] = None,
+    max_output_tokens: int = 350,
+    timeout_ms: Optional[int] = None,
+    model_override: Any = None,
+    allow_ownerless_system_work: bool = False,
+    broker_timeout_seconds: Optional[float] = None,
+) -> Optional[Any]:
+    """Return a non-reasoning, cache-free team System 1 model, or None if disabled/isolated."""
+
+    target = resolve_system1_target(agent)
+    if model_override is None and target is None:
+        return None
+    if not _team_system1_allowed(
+        agent,
+        person_id=person_id,
+        key_context=key_context,
+        system1_provider=target.provider if target is not None else None,
+        allow_ownerless_system_work=allow_ownerless_system_work,
+        broker_timeout_seconds=broker_timeout_seconds,
+    ):
+        return None
+
+    if model_override is not None:
+        return clone_model_without_cache_config(model_override)
+
+    assert target is not None
+    effective_timeout_s = max(0.05, float(timeout_ms or target.timeout_ms) / 1000.0)
+    return _build_or_get_cached_model(
+        agent,
+        target,
+        max_output_tokens=max_output_tokens,
+        timeout_seconds=effective_timeout_s,
+    )
 
 
 def _parse_strict_json(raw_text: str, schema: type[_ModelT]) -> _ModelT:
@@ -393,15 +442,71 @@ async def _collect_stream_text(
     return "".join(text_parts)
 
 
-def _is_permanent_non_reasoning_rejection(exc: BaseException) -> bool:
+def _extract_http_status_code(exc: BaseException) -> Optional[int]:
+    for attr in ("status_code", "status", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
+
+
+def is_permanent_non_reasoning_rejection(exc: BaseException) -> bool:
+    """Detect provider 400 / invalid-parameter refusals when a model cannot disable reasoning."""
+
     text = str(exc or "").lower()
-    return (
-        ("reasoning" in text or "thinking" in text)
-        and any(
-            marker in text
-            for marker in ("unsupported", "invalid_request", "not supported", "cannot be disabled", "does not support")
+    status_code = _extract_http_status_code(exc)
+    is_client_error = status_code == 400 or any(
+        marker in text
+        for marker in (
+            "400",
+            "bad request",
+            "invalid_request",
+            "invalid argument",
+            "unsupported value",
+            "unsupported parameter",
+            "not supported",
+            "is invalid",
         )
     )
+    if not is_client_error:
+        return False
+    reasoning_param_markers = (
+        "reasoning",
+        "thinking",
+        "thinking_budget",
+        "thinking_config",
+        "budget 0",
+        "value: 'none'",
+        'value: "none"',
+        "'none' is not supported",
+        '"none" is not supported',
+        "effort",
+    )
+    return any(marker in text for marker in reasoning_param_markers)
+
+
+def _effective_signed_key_context(
+    *,
+    person_id: Optional[str],
+    key_context: Optional[Mapping[str, Any]],
+) -> Optional[dict[str, Any]]:
+    if key_context and ({"task_context", "schedule_run"} & set(key_context.keys())):
+        ctx = dict(key_context)
+        if person_id:
+            ctx.setdefault("canonical_user_id", str(person_id).strip())
+        return ctx
+    bound = task_key_context()
+    if bound:
+        ctx = dict(bound)
+        if person_id:
+            ctx.setdefault("canonical_user_id", str(person_id).strip())
+        return ctx
+    return None
 
 
 async def invoke_system1_json_async(
@@ -416,45 +521,62 @@ async def invoke_system1_json_async(
     person_id: Optional[str] = None,
     key_context: Optional[Mapping[str, Any]] = None,
     model_override: Any = None,
+    allow_ownerless_system_work: bool = False,
 ) -> Optional[_ModelT]:
-    """Run one bounded non-reasoning cache-free System 1 JSON call; fail open to None."""
+    """Run one bounded non-reasoning cache-free System 1 JSON call; fail open to None.
+
+    The entire operation — isolation check, model build, and model stream — executes
+    off-loop where blocking and under one shared ``asyncio.wait_for`` deadline.
+    """
 
     target = resolve_system1_target(agent)
+    if model_override is None and target is None:
+        return None
     effective_timeout_ms = int(
         timeout_ms
         if timeout_ms is not None
         else (target.timeout_ms if target is not None else 500)
     )
-    model = select_system1_model(
-        agent,
+    timeout_seconds = max(0.05, effective_timeout_ms / 1000.0)
+    effective_key_ctx = _effective_signed_key_context(
         person_id=person_id,
         key_context=key_context,
-        max_output_tokens=max_output_tokens,
-        timeout_ms=effective_timeout_ms,
-        model_override=model_override,
     )
-    if model is None:
-        return None
 
-    timeout_seconds = max(0.05, effective_timeout_ms / 1000.0)
-    try:
-        raw_text = await asyncio.wait_for(
-            _collect_stream_text(
+    async def _run_bounded() -> Optional[_ModelT]:
+        started = time.monotonic()
+        model = await asyncio.to_thread(
+            select_system1_model,
+            agent,
+            person_id=person_id,
+            key_context=effective_key_ctx,
+            max_output_tokens=max_output_tokens,
+            timeout_ms=effective_timeout_ms,
+            model_override=model_override,
+            allow_ownerless_system_work=allow_ownerless_system_work,
+            broker_timeout_seconds=timeout_seconds,
+        )
+        if model is None:
+            return None
+        remaining = max(0.05, timeout_seconds - (time.monotonic() - started))
+        with with_key_context(effective_key_ctx, no_wait_timeout_seconds=remaining):
+            raw_text = await _collect_stream_text(
                 model=model,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-            ),
-            timeout=timeout_seconds,
-        )
-        if last_call_used_personal_key():
-            logger.debug(
-                "Discarding System 1 response because a personal key was resolved during the call. "
-                "event=system1_skipped_personal_key_active agent_id=%s purpose=%s",
-                getattr(agent, "id", None),
-                purpose,
             )
-            return None
-        parsed = _parse_strict_json(raw_text, schema)
+            if last_call_used_personal_key():
+                logger.debug(
+                    "Discarding System 1 response because a personal key was resolved during the call. "
+                    "event=system1_skipped_personal_key_active agent_id=%s purpose=%s",
+                    getattr(agent, "id", None),
+                    purpose,
+                )
+                return None
+        return _parse_strict_json(raw_text, schema)
+
+    try:
+        parsed = await asyncio.wait_for(_run_bounded(), timeout=timeout_seconds)
     except asyncio.CancelledError:
         raise
     except (ModelKeyNotAllowedError, ModelKeyError) as exc:
@@ -477,20 +599,34 @@ async def invoke_system1_json_async(
             effective_timeout_ms,
         )
         return None
-    except (json.JSONDecodeError, ValidationError, ValueError, _System1ToolAttemptError) as exc:
+    except ValidationError as exc:
+        _record_call_outcome(agent, succeeded=False, purpose=purpose)
+        # Never log rejected input values, msg, or ctx (which may quote private turn text).
+        error_summary = [
+            (tuple(err.get("loc", ())), err.get("type"))
+            for err in exc.errors(include_input=False, include_url=False)
+        ]
+        logger.warning(
+            "System 1 returned schema-invalid output; falling back cleanly. "
+            "event=system1_invalid_output agent_id=%s purpose=%s error_type=ValidationError fields=%s",
+            getattr(agent, "id", None),
+            purpose,
+            error_summary,
+        )
+        return None
+    except (json.JSONDecodeError, ValueError, _System1ToolAttemptError) as exc:
         _record_call_outcome(agent, succeeded=False, purpose=purpose)
         logger.warning(
             "System 1 returned invalid or disallowed output; falling back cleanly. "
-            "event=system1_invalid_output agent_id=%s purpose=%s error_type=%s error=%s",
+            "event=system1_invalid_output agent_id=%s purpose=%s error_type=%s",
             getattr(agent, "id", None),
             purpose,
             type(exc).__name__,
-            exc,
         )
         return None
     except Exception as exc:  # noqa: BLE001 - System 1 is strictly non-authoritative and fail-open
         _record_call_outcome(agent, succeeded=False, purpose=purpose)
-        if target is not None and _is_permanent_non_reasoning_rejection(exc):
+        if target is not None and is_permanent_non_reasoning_rejection(exc):
             diag = _diagnostics_bucket(agent)
             with _CACHE_LOCK:
                 routes = diag.setdefault("unsupported_routes", set())
@@ -500,67 +636,32 @@ async def invoke_system1_json_async(
                 agent,
                 f"rejected_non_reasoning:{target.provider}:{target.model_id}",
                 "System 1 provider rejected non-reasoning request parameters; disabling this System 1 route fail-open. "
-                "event=system1_non_reasoning_rejected agent_id=%s provider=%s model_id=%s error=%s",
+                "event=system1_non_reasoning_rejected agent_id=%s provider=%s model_id=%s error_type=%s",
                 getattr(agent, "id", None),
                 target.provider,
                 target.model_id,
-                exc,
+                type(exc).__name__,
             )
             return None
         logger.warning(
             "System 1 call failed; falling back cleanly. "
-            "event=system1_call_failed agent_id=%s purpose=%s error_type=%s error=%s",
+            "event=system1_call_failed agent_id=%s purpose=%s error_type=%s",
             getattr(agent, "id", None),
             purpose,
             type(exc).__name__,
-            exc,
         )
         return None
 
+    if parsed is None:
+        return None
     _record_call_outcome(agent, succeeded=True, purpose=purpose)
     return parsed
-
-
-def invoke_system1_json_sync(
-    agent: Any,
-    *,
-    purpose: str,
-    system_prompt: str,
-    user_prompt: str,
-    schema: type[_ModelT],
-    timeout_ms: Optional[int] = None,
-    max_output_tokens: int = 350,
-    person_id: Optional[str] = None,
-    key_context: Optional[Mapping[str, Any]] = None,
-    model_override: Any = None,
-) -> Optional[_ModelT]:
-    """Run ``invoke_system1_json_async`` from synchronous worker threads safely."""
-
-    coro = invoke_system1_json_async(
-        agent,
-        purpose=purpose,
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        schema=schema,
-        timeout_ms=timeout_ms,
-        max_output_tokens=max_output_tokens,
-        person_id=person_id,
-        key_context=key_context,
-        model_override=model_override,
-    )
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    ctx = contextvars.copy_context()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(ctx.run, asyncio.run, coro).result()
 
 
 __all__ = [
     "ResolvedSystem1Target",
     "invoke_system1_json_async",
-    "invoke_system1_json_sync",
+    "is_permanent_non_reasoning_rejection",
     "is_system1_available",
     "parse_system1_settings",
     "resolve_system1_target",

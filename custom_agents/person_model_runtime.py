@@ -422,16 +422,21 @@ def team_system1_allowed(
     key_context: Optional[Mapping[str, Any]] = None,
     system1_provider: Optional[str] = None,
     litellm_api_base: Optional[str] = None,
+    allow_ownerless_system_work: bool = False,
+    broker_timeout_seconds: Optional[float] = None,
 ) -> bool:
     """Return True only when team System 1 is permitted for this turn and verified person.
 
     Fails closed (returns False) when:
     - an active personal model bundle is bound to the turn;
     - the latest model call in this turn used a personal key;
+    - no verified person is known and ``allow_ownerless_system_work`` is False;
     - for a verified person, PersonSettings cannot be read (missing store, missing team_id,
       or storage error), own_model is configured, or may_use_team_keys is False;
-    - a personal model key applies for this person (cached or resolved through ModelKeys
-      under the task's signed broker context) or the broker refuses team keys.
+    - for a verified person, no signed broker key context is available (preventing uncached
+      personal-key bypasses on off-path calls);
+    - a personal model key applies for this person (cached or resolved via no-wait broker
+      lookup under the signed context) or the broker refuses team keys / is unavailable.
     """
 
     from custom_agents.model_keys import (
@@ -469,7 +474,14 @@ def team_system1_allowed(
             effective_person = person_for_task(agent, work.task_id)
 
     if not effective_person:
-        return True
+        if allow_ownerless_system_work:
+            return True
+        logger.debug(
+            "Skipping team System 1 because no verified person identity is available. "
+            "event=system1_skipped_missing_person_identity agent_id=%s",
+            getattr(agent, "id", None),
+        )
+        return False
 
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
@@ -523,7 +535,7 @@ def team_system1_allowed(
         return False
 
     effective_key_ctx: dict[str, Any] | None = None
-    if key_context:
+    if key_context and ({"task_context", "schedule_run"} & set(key_context.keys())):
         effective_key_ctx = dict(key_context)
         effective_key_ctx.setdefault("canonical_user_id", effective_person)
     else:
@@ -532,63 +544,76 @@ def team_system1_allowed(
             effective_key_ctx = dict(bound_ctx)
             effective_key_ctx.setdefault("canonical_user_id", effective_person)
 
-    if effective_key_ctx is not None:
-        endpoints_to_check = []
-        s1_endpoint = _endpoint_for_provider(
-            system1_provider,
-            litellm_api_base or getattr(agent, "litellm_api_base", None),
+    if effective_key_ctx is None:
+        logger.debug(
+            "Skipping team System 1 because no signed broker key context is available for person. "
+            "event=system1_skipped_missing_signed_context agent_id=%s person_id=%s",
+            getattr(agent, "id", None),
+            effective_person,
         )
-        if s1_endpoint is not None:
-            endpoints_to_check.append((s1_endpoint, True))
-        team_endpoint = _endpoint_for_provider(
-            getattr(agent, "model_provider", None),
-            getattr(agent, "litellm_api_base", None),
-        )
-        if team_endpoint is not None and (
-            s1_endpoint is None or team_endpoint.address != s1_endpoint.address
-        ):
-            endpoints_to_check.append((team_endpoint, False))
+        return False
 
-        for endpoint, is_s1_target in endpoints_to_check:
-            try:
-                resolved = keys.resolve(endpoint, effective_key_ctx)
-            except ModelKeyNotAllowedError:
+    endpoints_to_check = []
+    s1_endpoint = _endpoint_for_provider(
+        system1_provider,
+        litellm_api_base or getattr(agent, "litellm_api_base", None),
+    )
+    if s1_endpoint is not None:
+        endpoints_to_check.append((s1_endpoint, True))
+    team_endpoint = _endpoint_for_provider(
+        getattr(agent, "model_provider", None),
+        getattr(agent, "litellm_api_base", None),
+    )
+    if team_endpoint is not None and (
+        s1_endpoint is None or team_endpoint.address != s1_endpoint.address
+    ):
+        endpoints_to_check.append((team_endpoint, False))
+
+    for endpoint, is_s1_target in endpoints_to_check:
+        try:
+            resolved = keys.resolve(
+                endpoint,
+                effective_key_ctx,
+                no_wait=True,
+                broker_timeout_seconds=broker_timeout_seconds,
+            )
+        except ModelKeyNotAllowedError:
+            logger.debug(
+                "Skipping team System 1 because broker refused team keys for person. "
+                "event=system1_skipped_team_keys_refused agent_id=%s person_id=%s address=%s",
+                getattr(agent, "id", None),
+                effective_person,
+                endpoint.address,
+            )
+            return False
+        except ModelKeyUnavailableError as exc:
+            logger.warning(
+                "Skipping team System 1 because key broker was unavailable during isolation check. "
+                "event=system1_skipped_key_broker_unavailable agent_id=%s person_id=%s error=%s",
+                getattr(agent, "id", None),
+                effective_person,
+                exc,
+            )
+            return False
+        except ModelKeyMissingError:
+            if is_s1_target:
                 logger.debug(
-                    "Skipping team System 1 because broker refused team keys for person. "
-                    "event=system1_skipped_team_keys_refused agent_id=%s person_id=%s address=%s",
+                    "Skipping team System 1 because no key is configured for System 1 endpoint. "
+                    "event=system1_skipped_key_missing agent_id=%s address=%s",
                     getattr(agent, "id", None),
-                    effective_person,
                     endpoint.address,
                 )
                 return False
-            except ModelKeyUnavailableError as exc:
-                logger.warning(
-                    "Skipping team System 1 because key broker was unavailable during isolation check. "
-                    "event=system1_skipped_key_broker_unavailable agent_id=%s person_id=%s error=%s",
-                    getattr(agent, "id", None),
-                    effective_person,
-                    exc,
-                )
-                return False
-            except ModelKeyMissingError:
-                if is_s1_target:
-                    logger.debug(
-                        "Skipping team System 1 because no key is configured for System 1 endpoint. "
-                        "event=system1_skipped_key_missing agent_id=%s address=%s",
-                        getattr(agent, "id", None),
-                        endpoint.address,
-                    )
-                    return False
-                continue
-            if resolved.source is KeySource.PERSONAL:
-                logger.debug(
-                    "Skipping team System 1 because person saved a personal key for endpoint. "
-                    "event=system1_skipped_personal_key_active agent_id=%s person_id=%s address=%s",
-                    getattr(agent, "id", None),
-                    effective_person,
-                    endpoint.address,
-                )
-                return False
+            continue
+        if resolved.source is KeySource.PERSONAL:
+            logger.debug(
+                "Skipping team System 1 because person saved a personal key for endpoint. "
+                "event=system1_skipped_personal_key_active agent_id=%s person_id=%s address=%s",
+                getattr(agent, "id", None),
+                effective_person,
+                endpoint.address,
+            )
+            return False
 
     return True
 

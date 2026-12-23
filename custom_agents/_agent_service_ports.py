@@ -189,6 +189,8 @@ class PersonModelBundlePort(Protocol):
         key_context: Optional[Mapping[str, Any]] = None,
         system1_provider: Optional[str] = None,
         litellm_api_base: Optional[str] = None,
+        allow_ownerless_system_work: bool = False,
+        broker_timeout_seconds: Optional[float] = None,
     ) -> bool: ...
 
 

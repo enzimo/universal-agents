@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Mapping
 
@@ -12,10 +14,14 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from access_control.person_settings import PersonSettings
-from custom_agents import person_model_runtime
+from custom_agents import person_model_runtime, system1_client
 from custom_agents._ports import PERSON_MODEL_BUNDLE_PORT
 from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
-from custom_agents.model_keys import ModelKeyNotAllowedError, ModelKeys
+from custom_agents.model_keys import (
+    ModelKeyNotAllowedError,
+    ModelKeys,
+    bind_model_keys,
+)
 from custom_agents.strands_model_factory import (
     StrandsModelFactoryConfig,
     _build_anthropic_model,
@@ -27,10 +33,12 @@ from custom_agents.strands_model_factory import (
 )
 from custom_agents.system1_client import (
     invoke_system1_json_async,
+    is_permanent_non_reasoning_rejection,
     is_system1_available,
     resolve_system1_target,
     select_system1_model,
 )
+from custom_messages.contracts.model_key_errors import BrokerUnreachable
 from custom_messages.contracts.model_keys_v1 import (
     ConnectionPurposeV1,
     ModelKeyReplyV1,
@@ -101,6 +109,10 @@ class _FakeStreamModel:
         yield {"messageStop": {"stopReason": "end_turn"}}
 
 
+def _signed_ctx(person_id: str) -> dict[str, Any]:
+    return {"canonical_user_id": person_id, "task_context": {"subject_id": person_id}}
+
+
 def _make_agent(
     tmp_path: Path | None = None,
     *,
@@ -143,6 +155,7 @@ def test_system1_settings_validation_env_overrides_and_projection(monkeypatch: p
     assert defaults.model_id is None
     assert defaults.timeout_ms == 500
     assert defaults.worker_compression_timeout_ms == 2500
+    assert not hasattr(system1_client, "invoke_system1_json_sync")
 
     parsed = InstanceLLMSettings.model_validate(
         {
@@ -200,10 +213,17 @@ def test_system1_settings_validation_env_overrides_and_projection(monkeypatch: p
     }
 
 
-def test_forward_only_config_and_team_transfer_upgrades_inherit_system1_defaults(tmp_path: Path) -> None:
+def test_forward_only_config_onboarding_and_team_transfer_upgrades_preserve_system1(tmp_path: Path) -> None:
+    import yaml
+
+    from assistant_gateway.onboarding_engine import (
+        _apply_template_llm,
+        load_base_onboarding_template,
+    )
     from config_loader import CONFIG_SCHEMA_VERSION, _migrate_config_dict
     from runtime_settings.instance_config import (
         INSTANCE_CONFIG_SCHEMA_VERSION,
+        GatewayInstanceConfig,
         _migrate_instance_config_dict,
     )
     from team_transfer.sections import SECTION_UPGRADES
@@ -227,45 +247,114 @@ def test_forward_only_config_and_team_transfer_upgrades_inherit_system1_defaults
     upgraded = upgrade_fn([{"path": ["llm", "provider"], "value": "openai"}])
     assert upgraded == [{"path": ["llm", "provider"], "value": "openai"}]
 
+    # C19: Onboarding carries explicit llm.system1 settings (including enabled='off') from base config.yaml.
+    base_cfg_path = tmp_path / "base_config.yaml"
+    base_cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": CONFIG_SCHEMA_VERSION,
+                "llm": {
+                    "provider": "openai",
+                    "model_id": "gpt-4.1",
+                    "system1": {
+                        "enabled": "off",
+                        "provider": "openai",
+                        "model_id": "gpt-4o-mini",
+                        "timeout_ms": 900,
+                        "worker_compression_timeout_ms": 3100,
+                    },
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    template = load_base_onboarding_template(str(base_cfg_path))
+    assert template.llm_system1 == {
+        "enabled": "off",
+        "provider": "openai",
+        "model_id": "gpt-4o-mini",
+        "timeout_ms": 900,
+        "worker_compression_timeout_ms": 3100,
+    }
+    inst = GatewayInstanceConfig.create(
+        instance_name="onboard-sys1",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_onb",
+        timezone="UTC",
+    )
+    _apply_template_llm(inst, template)
+    assert inst.llm.system1.model_dump(mode="json") == template.llm_system1
 
-def test_provider_non_reasoning_parameters_and_mandatory_reasoning_rejection() -> None:
-    assert is_mandatory_reasoning_model("o3-mini") is True
-    assert is_mandatory_reasoning_model("openai/o1") is True
-    assert is_mandatory_reasoning_model("deepseek-r1-distill") is True
-    assert is_mandatory_reasoning_model("gpt-4o-mini") is False
-    assert is_mandatory_reasoning_model("gpt-5-mini") is False
 
-    # OpenAI Responses GPT-5 explicitly sends reasoning.effort='none'.
-    openai_params = _openai_responses_model_params(
+def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detection() -> None:
+    # C15: mandatory-reasoning models (including first-gen gpt-5 / gpt-5-mini, gemini-2.5-pro, gemini-3-pro/flash).
+    for unsupported in (
+        "o3-mini",
+        "openai/o1",
+        "gpt-5",
+        "gpt-5-mini",
+        "gpt-5-nano",
+        "gemini-2.5-pro",
+        "gemini-3-pro",
+        "gemini-3-flash",
+        "deepseek-r1-distill",
+    ):
+        assert is_mandatory_reasoning_model(unsupported) is True, unsupported
+
+    for supported in (
+        "gpt-4o-mini",
+        "gpt-4.1-mini",
+        "gpt-5.1",
+        "gpt-5.1-mini",
+        "gpt-6",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "claude-haiku-4-5",
+    ):
+        assert is_mandatory_reasoning_model(supported) is False, supported
+
+    # OpenAI Responses GPT-5.1+ explicitly sends reasoning.effort='none'; gpt-4o-mini omits it.
+    openai_51 = _openai_responses_model_params(
         StrandsModelFactoryConfig(
             provider="openai",
-            model_id="gpt-5-mini",
+            model_id="gpt-5.1-mini",
             max_output_tokens=300,
             disable_reasoning=True,
         )
     )
-    assert openai_params["reasoning"] == {"effort": "none"}
+    assert openai_51["reasoning"] == {"effort": "none"}
 
-    # OpenAI Codex GPT-5 explicitly sends reasoning.effort='none'.
+    openai_4o = _openai_responses_model_params(
+        StrandsModelFactoryConfig(
+            provider="openai",
+            model_id="gpt-4o-mini",
+            max_output_tokens=300,
+            disable_reasoning=True,
+        )
+    )
+    assert "reasoning" not in openai_4o
+
+    # OpenAI Codex GPT-5.1+ explicitly sends reasoning.effort='none'.
     codex_params = _openai_codex_model_params(
         StrandsModelFactoryConfig(
             provider="openai-codex",
-            model_id="gpt-5-mini",
+            model_id="gpt-5.1",
             disable_reasoning=True,
         )
     )
     assert codex_params["reasoning"] == {"effort": "none"}
 
-    # LiteLLM chat_completions sends reasoning_effort='none' for GPT-5 / Gemini 2.5+.
-    litellm_gpt5 = _chat_model_params(
+    # LiteLLM chat_completions sends reasoning_effort='none' for GPT-5.1+ / Gemini 2.5 Flash.
+    litellm_gpt51 = _chat_model_params(
         StrandsModelFactoryConfig(
             provider="litellm",
-            model_id="openai/gpt-5-mini",
+            model_id="openai/gpt-5.1-mini",
             disable_reasoning=True,
         ),
         provider="litellm",
     )
-    assert litellm_gpt5["reasoning_effort"] == "none"
+    assert litellm_gpt51["reasoning_effort"] == "none"
 
     litellm_gemini = _chat_model_params(
         StrandsModelFactoryConfig(
@@ -277,7 +366,7 @@ def test_provider_non_reasoning_parameters_and_mandatory_reasoning_rejection() -
     )
     assert litellm_gemini["reasoning_effort"] == "none"
 
-    # Gemini native sets thinking_config.thinking_budget=0 for Gemini 2.5+.
+    # Gemini native sets thinking_config.thinking_budget=0 for Gemini 2.5 Flash / Flash-Lite.
     keys = ModelKeys(None, env_lookup={"GEMINI_API_KEY": "AIzaSyTestKey0000000000000000000000000"}.get)
     gemini_model = _build_gemini_model(
         StrandsModelFactoryConfig(
@@ -292,9 +381,25 @@ def test_provider_non_reasoning_parameters_and_mandatory_reasoning_rejection() -
     )
     assert gemini_model.get_config()["params"]["thinking_config"] == {"thinking_budget": 0}
 
-    # Anthropic native sets thinking.type='disabled' and max_tokens.
+    # C14: Ordinary native Anthropic models do NOT receive max_tokens or thinking overrides!
     anth_keys = ModelKeys(None, env_lookup={"ANTHROPIC_API_KEY": "sk-ant-test-0000000000000000"}.get)
-    anth_model = _build_anthropic_model(
+    ordinary_anth = _build_anthropic_model(
+        StrandsModelFactoryConfig(
+            provider="anthropic",
+            model_id="claude-3-5-haiku-20241022",
+            max_output_tokens=55296,
+            disable_reasoning=False,
+            model_keys=anth_keys,
+        ),
+        "anthropic",
+        "chat_completions",
+        {"context_window_limit": 200000},
+    )
+    assert ordinary_anth.get_config().get("max_tokens") != 55296
+    assert ordinary_anth.get_config().get("params") is None
+
+    # System 1 native Anthropic sets thinking.type='disabled' and bounded max_tokens.
+    sys1_anth = _build_anthropic_model(
         StrandsModelFactoryConfig(
             provider="anthropic",
             model_id="claude-haiku-4-5",
@@ -306,18 +411,34 @@ def test_provider_non_reasoning_parameters_and_mandatory_reasoning_rejection() -
         "chat_completions",
         {"context_window_limit": 200000},
     )
-    assert anth_model.get_config()["params"] == {"thinking": {"type": "disabled"}}
-    assert anth_model.get_config()["max_tokens"] == 320
+    assert sys1_anth.get_config()["params"] == {"thinking": {"type": "disabled"}}
+    assert sys1_anth.get_config()["max_tokens"] == 320
 
-    # Mandatory reasoning model on llm.system1 is disabled fail-open with a warning.
-    agent = _make_agent(
-        system1={"enabled": "on", "provider": "openai", "model_id": "o3-mini"}
-    )
-    assert resolve_system1_target(agent) is None
+    # Mandatory reasoning models on llm.system1 are disabled fail-open at resolve time.
+    for blocked_model in ("o3-mini", "gpt-5-mini", "gemini-2.5-pro", "gemini-3-pro"):
+        agent = _make_agent(
+            system1={"enabled": "on", "provider": "openai", "model_id": blocked_model}
+        )
+        assert resolve_system1_target(agent) is None
+
+    # Realistic provider 400 error strings are recognised as permanent non-reasoning rejections.
+    err_openai = RuntimeError("Error code: 400 - Unsupported value: 'none' is not supported with the 'gpt-5-mini' model.")
+    err_gemini = RuntimeError("400 INVALID_ARGUMENT: Budget 0 is invalid. This model only works in thinking mode.")
+    err_transient = RuntimeError("503 Service Unavailable")
+    assert is_permanent_non_reasoning_rejection(err_openai) is True
+    assert is_permanent_non_reasoning_rejection(err_gemini) is True
+    assert is_permanent_non_reasoning_rejection(err_transient) is False
 
 
 @pytest.mark.asyncio
-async def test_system1_client_fail_open_cache_free_timeout_and_strict_json(tmp_path: Path) -> None:
+async def test_system1_client_fail_open_cache_free_timeout_strict_json_and_log_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    team_keys = ModelKeys(None, env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
+
     # Unconfigured auto/on fails open cleanly.
     unconfigured = _make_agent(tmp_path, system1={"enabled": "auto"})
     assert resolve_system1_target(unconfigured) is None
@@ -328,6 +449,8 @@ async def test_system1_client_fail_open_cache_free_timeout_and_strict_json(tmp_p
             system_prompt="Return JSON",
             user_prompt="hi",
             schema=_SampleDecision,
+            person_id="bob",
+            key_context=_signed_ctx("bob"),
         )
         is None
     )
@@ -350,11 +473,32 @@ async def test_system1_client_fail_open_cache_free_timeout_and_strict_json(tmp_p
         system_prompt="Return JSON",
         user_prompt="continue it",
         schema=_SampleDecision,
+        person_id="bob",
+        key_context=_signed_ctx("bob"),
         model_override=good_model,
     )
     assert result == _SampleDecision(label="resume", score=7)
     assert good_model.calls[0]["cache_config"] is None
     assert good_model.calls[0]["tool_specs"] is None
+
+    # C16: ValidationError never writes rejected private input values to logs.
+    secret_value = "my salary is 90000"
+    bad_val_model = _FakeStreamModel(text=f'{{"label": "ok", "score": "{secret_value}"}}')
+    with caplog.at_level(logging.WARNING, logger="custom_agents.system1_client"):
+        caplog.clear()
+        res = await invoke_system1_json_async(
+            agent,
+            purpose="routing",
+            system_prompt="Return JSON",
+            user_prompt="hi",
+            schema=_SampleDecision,
+            person_id="bob",
+            key_context=_signed_ctx("bob"),
+            model_override=bad_val_model,
+        )
+    assert res is None
+    assert "event=system1_invalid_output" in caplog.text
+    assert secret_value not in caplog.text
 
     # Extra field fails strict extra=forbid schema -> fail-open None.
     extra_model = _FakeStreamModel(text='{"label": "ok", "score": 1, "extra": true}')
@@ -365,6 +509,8 @@ async def test_system1_client_fail_open_cache_free_timeout_and_strict_json(tmp_p
             system_prompt="Return JSON",
             user_prompt="hi",
             schema=_SampleDecision,
+            person_id="bob",
+            key_context=_signed_ctx("bob"),
             model_override=extra_model,
         )
         is None
@@ -379,6 +525,8 @@ async def test_system1_client_fail_open_cache_free_timeout_and_strict_json(tmp_p
             system_prompt="Return JSON",
             user_prompt="hi",
             schema=_SampleDecision,
+            person_id="bob",
+            key_context=_signed_ctx("bob"),
             model_override=tool_model,
         )
         is None
@@ -394,6 +542,8 @@ async def test_system1_client_fail_open_cache_free_timeout_and_strict_json(tmp_p
             user_prompt="hi",
             schema=_SampleDecision,
             timeout_ms=60,
+            person_id="bob",
+            key_context=_signed_ctx("bob"),
             model_override=slow_model,
         )
         is None
@@ -401,43 +551,165 @@ async def test_system1_client_fail_open_cache_free_timeout_and_strict_json(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_system1_broker_unreachable_and_slow_respect_timeout_without_stalling_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify C12: unreachable or slow broker stays near timeout_ms and never freezes the event loop."""
+
+    agent = _make_agent(tmp_path)
+    stub_model = _FakeStreamModel()
+
+    class _UnreachableBroker:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def lookup(
+            self,
+            address: str,
+            context: Mapping[str, Any] | None = None,
+            *,
+            purpose: ConnectionPurposeV1 = ConnectionPurposeV1.CHAT,
+        ) -> ModelKeyReplyV1:
+            del address, context, purpose
+            self.calls += 1
+            raise BrokerUnreachable("connection refused")
+
+        def report(self, _report: Any) -> None:
+            return None
+
+    unreachable_broker = _UnreachableBroker()
+    keys_down = ModelKeys(unreachable_broker, env_lookup={}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: keys_down)
+
+    ticks = 0
+    stop_ticker = asyncio.Event()
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not stop_ticker.is_set():
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    ticker_task = asyncio.create_task(_ticker())
+    try:
+        started = time.monotonic()
+        result = await invoke_system1_json_async(
+            agent,
+            purpose="routing",
+            system_prompt="Return JSON",
+            user_prompt="hi",
+            schema=_SampleDecision,
+            timeout_ms=250,
+            person_id="bob",
+            key_context=_signed_ctx("bob"),
+            model_override=stub_model,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        stop_ticker.set()
+        await ticker_task
+
+    assert result is None
+    assert stub_model.calls == []
+    # Single no-wait attempt (not 1+2+4+8s retries) and well under 1s.
+    assert unreachable_broker.calls == 1
+    assert elapsed < 0.5
+
+    # Slow broker hanging inside blocking lookup is bounded by timeout_ms and does not stall loop ticker.
+    class _SlowBroker:
+        def lookup(
+            self,
+            address: str,
+            context: Mapping[str, Any] | None = None,
+            *,
+            purpose: ConnectionPurposeV1 = ConnectionPurposeV1.CHAT,
+        ) -> ModelKeyReplyV1:
+            del address, context, purpose
+            time.sleep(0.8)
+            raise BrokerUnreachable("slow timeout")
+
+        def report(self, _report: Any) -> None:
+            return None
+
+    keys_slow = ModelKeys(_SlowBroker(), env_lookup={}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: keys_slow)
+
+    slow_ticks = 0
+    stop_slow = asyncio.Event()
+
+    async def _slow_ticker() -> None:
+        nonlocal slow_ticks
+        while not stop_slow.is_set():
+            slow_ticks += 1
+            await asyncio.sleep(0.02)
+
+    ticker_task2 = asyncio.create_task(_slow_ticker())
+    try:
+        started2 = time.monotonic()
+        result2 = await invoke_system1_json_async(
+            agent,
+            purpose="routing",
+            system_prompt="Return JSON",
+            user_prompt="hi",
+            schema=_SampleDecision,
+            timeout_ms=150,
+            person_id="bob",
+            key_context=_signed_ctx("bob"),
+            model_override=stub_model,
+        )
+        elapsed2 = time.monotonic() - started2
+    finally:
+        stop_slow.set()
+        await ticker_task2
+
+    assert result2 is None
+    assert stub_model.calls == []
+    assert elapsed2 < 0.45
+    assert slow_ticks >= 3
+
+
+@pytest.mark.asyncio
 async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify C01: personal model, personal key, refused team keys + env key, store errors, and post-enqueue changes."""
+    """Verify C01 & C13: fail-closed isolation on missing context, missing person, personal keys, and call-time refusal."""
 
     person_model_runtime.forget_cached_profiles()
     agent = _make_agent(tmp_path)
     access = AccessRepository(agent.task_manager.storage_settings)
     person_settings = PersonSettings(access, TEAM)
 
-    # 1. Clean team-key person (bob) is allowed.
+    # 1. Clean team-key person WITH signed context is allowed.
     team_keys = ModelKeys(None, env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
     monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
-    assert is_system1_available(agent, person_id="bob") is True
+    assert is_system1_available(agent, person_id="bob", key_context=_signed_ctx("bob")) is True
 
-    # 2. Person with may_use_team_keys=False and NO own_model, even with OPENAI_API_KEY env override set!
-    person_settings.set_team_keys("carol", False, by="admin")
-    assert person_settings.own_model("carol") is None
+    # 2. C13: Missing person_id with no bound task fails closed unless explicitly ownerless system work.
     stub_model = _FakeStreamModel()
-    assert is_system1_available(agent, person_id="carol") is False
+    assert is_system1_available(agent, person_id=None) is False
     assert (
         await invoke_system1_json_async(
             agent,
             purpose="post_turn",
             system_prompt="Return JSON",
-            user_prompt="private carol data",
+            user_prompt="unverified identity data",
             schema=_SampleDecision,
-            person_id="carol",
+            person_id=None,
             model_override=stub_model,
         )
         is None
     )
     assert stub_model.calls == []
+    assert is_system1_available(agent, person_id=None, allow_ownerless_system_work=True) is True
 
-    # 3. Person allowed team keys, NO own_model, but saved a personal key on the broker for the endpoint!
+    # 3. C13: Person WITH uncached personal key and NO key_context fails closed (never touches team System 1).
     class _PersonalKeyBroker:
+        def __init__(self, *, refuse_second: bool = False) -> None:
+            self.refuse_second = refuse_second
+            self.calls = 0
+
         def lookup(
             self,
             address: str,
@@ -446,13 +718,23 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
             purpose: ConnectionPurposeV1 = ConnectionPurposeV1.CHAT,
         ) -> ModelKeyReplyV1:
             del purpose
-            if (context or {}).get("canonical_user_id") == "dave":
+            self.calls += 1
+            person = (context or {}).get("canonical_user_id")
+            if person == "dave":
                 return ModelKeyReplyV1(
                     address=address,
                     state=StoredKeyState.PRESENT,
                     key="sk-dave-personal-key-0000000000",
                     owner="person",
                     team_keys_allowed=True,
+                )
+            if person == "frank" and self.refuse_second and self.calls >= 2:
+                return ModelKeyReplyV1(
+                    address=address,
+                    state=StoredKeyState.MISSING,
+                    key="",
+                    owner="team",
+                    team_keys_allowed=False,
                 )
             return ModelKeyReplyV1(
                 address=address,
@@ -467,37 +749,80 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
 
     broker_keys = ModelKeys(_PersonalKeyBroker(), env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
     monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: broker_keys)
-    signed_ctx = {"canonical_user_id": "dave", "task_context": {"subject_id": "dave"}}
-    assert is_system1_available(agent, person_id="dave", key_context=signed_ctx) is False
+    # Without key_context: fails closed immediately!
+    assert is_system1_available(agent, person_id="dave", key_context=None) is False
     assert (
         await invoke_system1_json_async(
             agent,
-            purpose="worker_compression",
+            purpose="post_turn",
             system_prompt="Return JSON",
-            user_prompt="private dave worker answer",
+            user_prompt="private dave without ctx",
             schema=_SampleDecision,
             person_id="dave",
-            key_context=signed_ctx,
+            key_context=None,
             model_override=stub_model,
         )
         is None
     )
     assert stub_model.calls == []
 
-    # 4. Settings store missing or raising fails closed (returns False, never calls team System 1).
+    # With key_context: broker returns KeySource.PERSONAL -> fails closed!
+    assert is_system1_available(agent, person_id="dave", key_context=_signed_ctx("dave")) is False
+
+    # 4. C13: Call-time refusal off-path under bind_model_keys (with_key_context forwards signed context to _bound_call).
+    refusing_broker = _PersonalKeyBroker(refuse_second=True)
+    call_time_keys = ModelKeys(refusing_broker, env_lookup={}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: call_time_keys)
+    bound_stub = bind_model_keys(
+        _FakeStreamModel(),
+        well_known_endpoint(EndpointKind.OPENAI),
+        call_time_keys,
+        provider="openai",
+        model_id="gpt-4o-mini",
+    )
+    # Clear cache between pre-check and stream call so _bound_call asks broker again with frank's signed context.
+    orig_select = system1_client.select_system1_model
+
+    def _select_and_clear_cache(*args: Any, **kwargs: Any) -> Any:
+        selected = orig_select(*args, **kwargs)
+        call_time_keys._cache.clear()  # noqa: SLF001 - simulate expiry between pre-check and provider call
+        return selected
+
+    monkeypatch.setattr(system1_client, "select_system1_model", _select_and_clear_cache)
+    res_frank = await invoke_system1_json_async(
+        agent,
+        purpose="post_turn",
+        system_prompt="Return JSON",
+        user_prompt="private frank off-path",
+        schema=_SampleDecision,
+        person_id="frank",
+        key_context=_signed_ctx("frank"),
+        model_override=bound_stub,
+    )
+    assert res_frank is None
+    assert bound_stub.calls == []
+    monkeypatch.setattr(system1_client, "select_system1_model", orig_select)
+
+    # 5. Person with may_use_team_keys=False and NO own_model, even with OPENAI_API_KEY env override set.
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
+    person_settings.set_team_keys("carol", False, by="admin")
+    assert person_settings.own_model("carol") is None
+    assert is_system1_available(agent, person_id="carol", key_context=_signed_ctx("carol")) is False
+
+    # 6. Settings store missing or raising fails closed.
     no_store_agent = _make_agent(tmp_path, with_storage=False)
-    assert is_system1_available(no_store_agent, person_id="bob") is False
+    assert is_system1_available(no_store_agent, person_id="bob", key_context=_signed_ctx("bob")) is False
 
     def _broken_access(_storage: Any) -> Any:
         raise RuntimeError("sqlite busy")
 
     monkeypatch.setattr("custom_agents.person_model_runtime._access_store", _broken_access)
-    assert is_system1_available(agent, person_id="bob") is False
+    assert is_system1_available(agent, person_id="bob", key_context=_signed_ctx("bob")) is False
     monkeypatch.undo()
     monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
 
-    # 5. own_model saved between enqueue and execution blocks execution on re-check.
-    assert is_system1_available(agent, person_id="erin") is True
+    # 7. own_model saved between enqueue and execution blocks execution on re-check.
+    assert is_system1_available(agent, person_id="erin", key_context=_signed_ctx("erin")) is True
     person_settings.set_own_model(
         "erin",
         PersonModelProfileV1(
@@ -510,31 +835,23 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
         ),
         by="erin",
     )
-    assert is_system1_available(agent, person_id="erin") is False
-    assert (
-        await invoke_system1_json_async(
-            agent,
-            purpose="post_turn",
-            system_prompt="Return JSON",
-            user_prompt="private erin turn",
-            schema=_SampleDecision,
-            person_id="erin",
-            model_override=stub_model,
-        )
-        is None
-    )
-    assert stub_model.calls == []
+    assert is_system1_available(agent, person_id="erin", key_context=_signed_ctx("erin")) is False
 
-    # 6. Active personal bundle via PERSON_MODEL_BUNDLE_PORT blocks team System 1 immediately.
+    # 8. Active personal bundle via PERSON_MODEL_BUNDLE_PORT blocks team System 1 immediately.
     fake_personal_port = SimpleNamespace(
         active_bundle=lambda _agent: SimpleNamespace(model=stub_model),
         model_without_cache_config=lambda m: m,
         team_system1_allowed=lambda *_a, **_kw: False,
     )
     with PERSON_MODEL_BUNDLE_PORT.override(fake_personal_port):
-        assert select_system1_model(agent, person_id="bob", model_override=stub_model) is None
+        assert (
+            select_system1_model(
+                agent, person_id="bob", key_context=_signed_ctx("bob"), model_override=stub_model
+            )
+            is None
+        )
 
-    # 7. ModelKeyNotAllowedError during an in-turn call fails open to None without failing the turn.
+    # 9. ModelKeyNotAllowedError during an in-turn call fails open to None.
     not_allowed_model = _FakeStreamModel(
         raise_error=ModelKeyNotAllowedError(well_known_endpoint(EndpointKind.OPENAI))
     )
@@ -546,7 +863,61 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
             user_prompt="hi",
             schema=_SampleDecision,
             person_id="bob",
+            key_context=_signed_ctx("bob"),
             model_override=not_allowed_model,
         )
         is None
     )
+
+
+def test_system1_model_cache_reuses_entries_across_alternating_purposes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify C18: alternating routing/tagging/compression purposes cache per purpose without thrashing."""
+
+    team_keys = ModelKeys(None, env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
+    built_count = 0
+
+    def _fake_build(cfg: Any) -> Any:
+        nonlocal built_count
+        built_count += 1
+        return SimpleNamespace(
+            tag=f"built_{built_count}",
+            config={"model_id": cfg.model_id, "max_output_tokens": cfg.max_output_tokens},
+            get_config=lambda: {"model_id": cfg.model_id},
+        )
+
+    monkeypatch.setattr(system1_client, "build_strands_model", _fake_build)
+    agent = _make_agent(tmp_path)
+    purposes = [(350, 500), (450, 1500), (700, 2500)]
+    seen = []
+    for _round in range(3):
+        for max_tok, timeout_ms in purposes:
+            m = select_system1_model(
+                agent,
+                person_id="bob",
+                key_context=_signed_ctx("bob"),
+                max_output_tokens=max_tok,
+                timeout_ms=timeout_ms,
+            )
+            assert m is not None
+            seen.append(m)
+
+    assert built_count == 3
+    assert seen[0] is seen[3] is seen[6]
+    assert seen[1] is seen[4] is seen[7]
+    assert seen[2] is seen[5] is seen[8]
+
+    # Bumping strands_generation invalidates stale entries cleanly.
+    agent.strands_runtime.strands_generation = 2
+    rebuilt = select_system1_model(
+        agent,
+        person_id="bob",
+        key_context=_signed_ctx("bob"),
+        max_output_tokens=350,
+        timeout_ms=500,
+    )
+    assert rebuilt is not seen[0]
+    assert built_count == 4
