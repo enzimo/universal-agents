@@ -10738,7 +10738,54 @@ direct database connections or widening trust boundaries:
   redact-before-truncation previews, and per-turn taint propagation when any
   matched thread is tainted (keeping the consuming turn clean on empty,
   clean-only, or error outcomes).
+- **Optional System 1 Reflex Tier, Structural/Post-Turn Tagging, and Layer-4 Ambiguity Routing (`custom_agents/system1_client.py`, `custom_agents/structural_turn_tagging.py`, `custom_agents/system1_post_turn_tagger.py`, `custom_agents/context_engine/ambiguity_router.py`, `storage/conversation_repository.py`, `custom_agents/conversation_runtime.py`, `custom_agents/llm_turn_runtime.py`):**
+  - *Fail-open reflex client (`llm.system1`):* Strictly optional non-reasoning
+    model tier (`enabled: auto|on|off`, `provider`, `model_id`,
+    `timeout_ms=500`, `worker_compression_timeout_ms=2500`). Never required at
+    startup or for turn completion, always sets `cache_config=None`, refuses
+    mandatory-reasoning model families (`o1`/`o3`/`o4`, `deepseek-r1`, `qwq`)
+    fail-open, logs fallback-rate warnings, and skips System 1 completely
+    whenever a person uses `/auth model me`, a personal model bundle, or
+    personal-key isolation (`may_use_team_keys=False`) so user data never leaves
+    to a team-configured reflex model.
+  - *Additive `conversation_turn_tags` metadata and zero-LLM structural tagging:*
+    Adds backward-compatible columns `scope_kind` (`'personal'`/`'team'`),
+    `tag_kind` (`'structural'`/`'semantic'`/`'manual'`/`'signal'`),
+    `from_tainted_turn`, and `signal_flags_json` with SQLite and PostgreSQL
+    parity (upgraded in place on store open, preserved across exports/imports,
+    history cleanup, retention, and person departure). On every turn
+    finalization, `structural_turn_tagging` deterministically extracts
+    catalog-backed domain/entity tags (`tool:*`, `domain:*`, `worker:*`,
+    `objective:*`, `plan:*`, `schedule:*`, `kb:*`, `file:*`) plus zero-LLM
+    turn-signal flags persisted on the reserved `__turn_signals__` carrier row
+    (excluded from user-facing tag listings and topic searches), ranking
+    `manual > structural > semantic` and treating `ORIGIN_UNKNOWN` as tainted.
+  - *Off-critical-path async System 1 post-turn tagging and inline fallback:*
+    After durable turn finalization returns without blocking delivery, a
+    bounded per-agent worker (`System1PostTurnTagger`) asynchronously enriches
+    non-chatter turns with System 1 semantic tags and chatter triage (filtering
+    bounded, secret-redacted excerpts before any model call and cancelling
+    cleanly on shutdown). When System 1 is off, skipped for personal-model
+    isolation, or fails/times out, the runtime falls back seamlessly to
+    optional `lead_inline` semantic tags from `AgentTurnDecision.turn_tags`
+    (workers always coerce `turn_tags` to `None`).
+  - *Conditional off-lane Layer-4 ambiguity router:* Before TeamLead invokes
+    the main model on a verified-person top-level turn, `ambiguity_router` runs
+    a fast-bypass check (0 ms for clear standalone requests, pending
+    clarification answers, resumed tasks, commands, or turns where System 1 is
+    unavailable/isolated) and otherwise gathers bounded post-epoch turns,
+    active topic checkpoint (`TopicState.goals` / `TopicDecision.value`), and
+    person-scoped effort labels (`WorkLedger` / `ScheduleStore`) off the task
+    storage lane. Within `llm.system1.timeout_ms` (default 500 ms), it emits an
+    advisory `<ambiguity_router_hint read_only="true">` block solely in Layer 4
+    (keeping Layers 1–3 byte-identical with `diverged_at=none`, degradable via
+    `overflow_recovery.degrade_sections`, and durably propagating monotonic
+    taint only when the rendered hint incorporates tainted context).
 - **Verification:** `tests/test_message_contract.py`,
+  `tests/test_system1_client.py`, `tests/test_conversation_turn_tags_schema.py`,
+  `tests/test_structural_and_post_turn_tagging.py`,
+  `tests/test_ambiguity_router.py`,
+  `tests/test_worker_response_system1_compression.py`,
   `tests/test_ambient_live_efforts.py` (including real `UniversalAgent`
   TeamLead verification), `tests/test_thread_reference_cards.py`,
   `tests/test_tool_presentation_budget.py`, `tests/test_turn_provenance.py`,
@@ -10984,13 +11031,28 @@ direct database connections or widening trust boundaries:
   into `state/tool_results` and registered in `ArtifactRepository` with owner,
   team, task, and durable taint provenance metadata (with objective references
   transferred on `release_task_artifacts` when an active Objective links the
-  parent task via `related_task_ids`); TeamLead
-  receives a compact summary plus the artifact handle readable via
-  `inspect_tool_result_artifact` (including across tasks within the same
-  objective for the verified person). `WorkLedger.result_answer` retains the
-  verbatim answer so `forward_subtask` delivers the full worker output to the
-  person without loss even after artifact retention cleanup, while
-  `inspect_work_ledger` bounds its returned text view.
+  parent task via `related_task_ids`); TeamLead receives a compact summary
+  plus the artifact handle readable via `inspect_tool_result_artifact`
+  (including across tasks within the same objective for the verified person).
+  When `llm.system1` is active and the parent owner is verified (or confirmed
+  ownerless system work with no person named in metadata, never bypassing
+  `/auth model me` or personal-key isolation), `_maybe_offload_subtask_answer`
+  runs off-lane System 1 executive compression
+  (`compress_offloaded_worker_response_async`, bounded by
+  `llm.system1.worker_compression_timeout_ms`, default 2,500 ms) **after** the
+  raw artifact is already saved, and atomically re-checks that the parent task
+  is not terminal before committing the digest. The formatted digest
+  (`summary_mode: "system1_executive_digest"`, structurally fenced with
+  `<worker_response_digest>` and monotonic `tainted="true"` plus parent task
+  taint propagation whenever the worker response was tainted) preserves
+  `Outcome`, `Blockers`, and `Open questions` ahead of `Key findings` and
+  `Files/artifacts`, trims lowest-priority items first within its token budget
+  with explicit `Omitted for length` counts and coverage notes, and falls back
+  seamlessly to the deterministic head+tail preview on timeout, invalid output,
+  disabled System 1, or personal-model isolation. `WorkLedger.result_answer`
+  retains the verbatim answer so `forward_subtask` delivers the full worker
+  output to the person without loss even after artifact retention cleanup,
+  while `inspect_work_ledger` bounds its returned text view.
 - **Coding workload profile (`custom_agents/coding_workload_profile.py`, `custom_agents/context_engine/_git_workspace.py`, `custom_agents/context_engine/coding_brief.py`, `custom_agents/context_engine/default.py`, `custom_agents/filtered_tool_result_context.py`):**
   - *Definition-driven selection:* Coding-specialist detection keys on an agent
     definition declaring `workload_profile: "coding"` (as the built-in
