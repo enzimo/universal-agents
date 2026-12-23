@@ -10558,17 +10558,22 @@ direct database connections or widening trust boundaries:
   - *Layer boundaries:* `human_lead` retains personal `usermem`, frozen
     Layer-2 snapshots, Layer-3 conversation history, Active Working Brief,
     Ambient Live-Efforts Index, Thread Reference Cards, and personal
-    `MemReviewAgent` eligibility. `lead_worker` omits personal `usermem`
-    unless explicitly authorized on the handoff packet (`usermem_authorized`),
-    omits human chat history, ordinary Working Brief, and Ambient Live-Efforts,
-    and renders its immutable `<worker_handoff_packet>` inside Layer 2 so
-    worker prompt prefixes stay byte-stable across inner-loop tool calls and
-    pause/resume cycles. `worker_peer` renders only shared `root_task_id`
+    `MemReviewAgent` eligibility. `lead_worker` always omits personal `usermem`
+    (no message or handoff-packet field can enable it), omits human chat
+    history, ordinary Working Brief, and Ambient Live-Efforts, and renders its
+    immutable `<worker_handoff_packet>` inside Layer 2 so worker prompt
+    prefixes stay byte-stable across inner-loop tool calls and pause/resume
+    cycles. `worker_peer` renders only shared `root_task_id`
     contract/constraints and `<peer_exchange_ledger>` (zero `usermem`,
-    `coremem`, `kb_catalog`, or human history). `system_automation` keeps team
-    policy baseline (`coremem`, `kb_catalog`), omits personal `usermem` and
-    human chat transcripts, and renders structured `<system_run_deltas>`
-    (`custom_agents/context_engine/system_run_deltas.py`).
+    `coremem`, `kb_catalog`, or human history). `system_automation` splits into
+    two cases: internal or ownerless runs keep team policy baseline (`coremem`,
+    `kb_catalog`), omit personal `usermem` and human chat transcripts, and
+    render structured `<system_run_deltas>`
+    (`custom_agents/context_engine/system_run_deltas.py`); person-owned
+    schedules keep personal `usermem`, the schedule's own conversation history,
+    and the Active Working Brief (without `<system_run_deltas>`,
+    `<ambient_live_efforts>`, or `<thread_references>`). Neither
+    `system_automation` case enters personal `MemReviewAgent`.
   - *Prompt-cache one-shot flag:* `ContextAssemblyRequest.one_shot_flag` is
     wired end-to-end through `DefaultContextEngine`,
     `custom_agents/sdk/strands/turn.py` (`is_one_shot`), and
@@ -10637,12 +10642,14 @@ direct database connections or widening trust boundaries:
     `brave_llm_context_artifact`, `capture_web_screenshot`, `searxng`,
     `web_artifact_inspect`) and `crawl4ai_*` MCP tools, sanitizes http(s) URLs
     (rejecting unsafe schemes/control chars, stripping userinfo, and redacting
-    camelCase/delimited/suffix secret query parameters), preserves the newest
+    camelCase/delimited/suffix secret query parameters in both structured URL
+    fields and saved turn-work input previews), preserves the newest
     owner-scoped active `ArtifactRepository` rows labeled by `source_tool_name`
-    with workspace-relative inspectable paths compatible with
-    `web_artifact_inspect`, separates `Current focus` from resolved findings
-    and open unknowns on `ExecutionDigest`, and neutralizes structural fence
-    tags.
+    with tool-matched inspectable paths (`inspect_tool_result_artifact`
+    manifest paths for offloaded results under `state/tool_results`, and
+    `web_artifact_inspect` workspace-relative paths for workspace research
+    artifacts), separates `Current focus` from resolved findings and open
+    unknowns on `ExecutionDigest`, and neutralizes structural fence tags.
 
 ### Protocol 1.7 Explicit Thread References (`referenced_conversations`), Layer-4 Ambient Live-Efforts Index, and `search_past_threads`
 

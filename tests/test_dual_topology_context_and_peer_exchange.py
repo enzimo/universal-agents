@@ -3043,3 +3043,232 @@ async def test_peer_question_deferred_inbox_retains_transient_outage_and_stop(
         label_kind=LABEL_KIND_QUESTION, record_id="pq_stop_1", task_id="sub_b"
     )
     assert lbl2 is not None and lbl2.state == "open"
+
+
+@pytest.mark.asyncio
+async def test_peer_question_default_outbox_uses_15s_backoff_and_survives_one_minute_outage(
+    tmp_path: Path,
+) -> None:
+    """With shipped default turn_action_outbox settings, peer retries use 15s->30s->60s and stay open past 1 minute."""
+
+    from unittest.mock import patch
+
+    from custom_agents.protocol1_delegation import record_trusted_peer_question_retry_attempt
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_messages.enums import ProgressState
+    from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_default_backoff"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    tm = TaskManager(db_path=str(tmp_path / "default_backoff_worker_b.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch(
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
+            return_value=_approx_model(),
+        ),
+    ):
+        # Deliberately pass NO custom turn_action_outbox so shipped AGENT_DEFAULTS (2s outbox) are active.
+        agent = UniversalAgent(
+            id="worker_b",
+            name="worker_b",
+            role="Worker",
+            tools=[],
+            team_id=TEAM,
+            named_agent_type=type_a,
+            is_team_lead=False,
+            task_manager=tm,
+            instance_root=str(tmp_path / "instance_b"),
+        )
+    assert agent.turn_action_outbox["initial_retry_delay_seconds"] == 2.0
+
+    tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+    tm.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_default_backoff",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    tm.add_task(
+        Task(
+            task_id="sub_b",
+            parent_task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Inspect parser branch",
+            worker_handoff_packet=WorkerHandoffPacketV1(
+                root_task_id=root_id,
+                parent_task_id=root_id,
+                intent_version=1,
+                domain_profile="coding",
+                contract_summary="Intent: Fix parser | Assignment: Inspect parser branch",
+            ),
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_default_backoff", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
+    assert tm.get_next_task_to_process() == "sub_b"
+    tm.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+
+    ledger = WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+    ledger.register_task(
+        task_id="sub_b",
+        root_task_id=root_id,
+        intent_version=1,
+        intent_text="Fix parser",
+        durable=True,
+    )
+    bridge, capture = _make_real_peer_bridge(
+        tmp_path,
+        db_name="bridge_default_backoff.db",
+        agent_id="worker_b",
+        identity=fx["w_b"],
+        runtime_state_store=tm.runtime_state_store,
+        team_view_reader=team_view,
+        task_info_lookup=tm.get_task_info,
+    )
+    agent.protocol1.work_bridge = bridge
+    handler = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent.logger,
+            team_custody_repo=None,
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+
+    q = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_default_backoff_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Survive a 1-minute rate limit?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler.handle_task_question(
+        decode_agent_task_question(q, receiver_agent_id="worker_b"),
+        q,
+        _replay("m_default_backoff_1"),
+    ) is ReplayStatus.NEW
+
+    async def _raise_rate_limit(turn: Any) -> None:
+        _ = turn
+        raise RuntimeError("429 Too Many Requests: rate limit")
+
+    agent.turn_executor._invoke_model = _raise_rate_limit  # type: ignore[method-assign]
+
+    async def _dispatch(env: MessageEnvelope) -> None:
+        await _handle_task_query_message(agent, env.msg_content, env.msg_header, env.msg_meta)
+
+    t0 = datetime.now(timezone.utc)
+    await agent.deferred_inbox.drain(dispatch=_dispatch, available=lambda: True)
+    for timer in list(agent.pending_work.timers):
+        timer.cancel()
+    agent.pending_work.timers.clear()
+
+    lbl_1 = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_default_backoff_1", task_id="sub_b"
+    )
+    assert lbl_1 is not None and lbl_1.state == "open"
+    meta_1 = lbl_1.metadata or {}
+    assert meta_1.get("turn_retry_attempts") == 1
+    first_due = datetime.fromisoformat(str(meta_1["next_turn_retry_at"]))
+    delta_first = (first_due - t0).total_seconds()
+    assert 13.0 <= delta_first <= 18.0, f"Expected ~15s initial peer retry wait, got {delta_first:.2f}s"
+
+    # Simulate failures across 1 full minute (t+16s attempt 2 -> +30s; t+47s attempt 3 -> +60s -> due at t+107s).
+    # At t+61s (over one minute of outage), the question is STILL open and retained!
+    attempts_2, retry_2, delay_2 = record_trusted_peer_question_retry_attempt(
+        agent,
+        question_id="pq_default_backoff_1",
+        max_attempts=4,
+        retry_delay_seconds=30.0,
+        error="429",
+        now=t0 + timedelta(seconds=16),
+    )
+    assert (attempts_2, retry_2, delay_2) == (2, True, 30.0)
+
+    attempts_3, retry_3, delay_3 = record_trusted_peer_question_retry_attempt(
+        agent,
+        question_id="pq_default_backoff_1",
+        max_attempts=4,
+        retry_delay_seconds=60.0,
+        error="429",
+        now=t0 + timedelta(seconds=47),
+    )
+    assert (attempts_3, retry_3, delay_3) == (3, True, 60.0)
+
+    # At 61 seconds into the outage, still within backoff window -> not closed, attempt count stays 3.
+    attempts_61, retry_61, rem_61 = record_trusted_peer_question_retry_attempt(
+        agent,
+        question_id="pq_default_backoff_1",
+        max_attempts=4,
+        retry_delay_seconds=60.0,
+        error="429",
+        now=t0 + timedelta(seconds=61),
+    )
+    assert attempts_61 == 3
+    assert retry_61 is True
+    assert rem_61 > 40.0
+    lbl_61 = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_default_backoff_1", task_id="sub_b"
+    )
+    assert lbl_61 is not None and lbl_61.state == "open"
+    assert len(agent.deferred_inbox) == 1
+    assert capture.published == []

@@ -1260,7 +1260,6 @@ async def _handle_task_query_for_parent(
                     mark_trusted_peer_question_closed,
                     record_trusted_peer_question_retry_attempt,
                 )
-                from custom_agents.turn_action_outbox_runtime import _turn_action_retry_delay_seconds
                 from storage.runtime_custody import RuntimeCustodyLost
                 from ua_kernel.provider_errors import (
                     ModelStreamTimeoutError,
@@ -1314,13 +1313,18 @@ async def _handle_task_query_for_parent(
                         if isinstance(prior_meta, dict)
                         else 0
                     )
-                    # Default to a 15s->30s->60s->120s backoff (~3.75 min) so a 1-minute provider
-                    # rate limit does not close a colleague's question prematurely, while still
-                    # honoring an explicit test/operator initial_retry_delay_seconds override.
-                    if isinstance(outbox_cfg, dict) and "initial_retry_delay_seconds" in outbox_cfg:
-                        planned_delay = _turn_action_retry_delay_seconds(self, prior_count + 1)
-                    else:
-                        planned_delay = float(min(120.0, 15.0 * (2 ** max(0, prior_count))))
+                    # Use a dedicated 15s -> 30s -> 60s peer-turn retry schedule (105s total wait
+                    # across 4 attempts before closing on the 4th failure) so a 1-minute provider
+                    # rate limit does not close a colleague's question prematurely; do not inherit
+                    # the short 2s transport outbox retry delay unless explicitly overridden via
+                    # peer_question_retry_delay_seconds.
+                    base_peer_delay = 15.0
+                    if isinstance(outbox_cfg, dict) and "peer_question_retry_delay_seconds" in outbox_cfg:
+                        try:
+                            base_peer_delay = max(0.0, float(outbox_cfg["peer_question_retry_delay_seconds"]))
+                        except (TypeError, ValueError):
+                            base_peer_delay = 15.0
+                    planned_delay = float(min(60.0, base_peer_delay * (2 ** max(0, prior_count))))
                     attempts, should_retry, retry_delay = await asyncio.to_thread(
                         record_trusted_peer_question_retry_attempt,
                         self,

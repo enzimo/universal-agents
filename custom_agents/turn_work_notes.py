@@ -410,6 +410,33 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
     return meta
 
 
+def _sanitize_research_tool_input(value: Any) -> Any:
+    """Recursively sanitize URL strings inside research tool inputs before previewing."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.lower().startswith(("http://", "https://")):
+            return sanitize_research_url(stripped, max_chars=240) or "[REDACTED_URL]"
+        return value
+    if isinstance(value, Mapping):
+        sanitized: dict[Any, Any] = {}
+        for key, item in value.items():
+            if str(key or "").strip().lower() in {"url", "target_url"} and isinstance(item, str):
+                sanitized[key] = sanitize_research_url(item, max_chars=240) or "[REDACTED_URL]"
+            elif str(key or "").strip().lower() == "urls" and isinstance(item, list):
+                sanitized[key] = [
+                    (sanitize_research_url(u, max_chars=240) or "[REDACTED_URL]")
+                    if isinstance(u, str)
+                    else _sanitize_research_tool_input(u)
+                    for u in item
+                ]
+            else:
+                sanitized[key] = _sanitize_research_tool_input(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_research_tool_input(item) for item in value]
+    return value
+
+
 def _tool_call(
     tool_use: Mapping[str, Any],
     excluded: set[str],
@@ -425,9 +452,10 @@ def _tool_call(
         tool_input = tool_use.get("input")
     if not name or name in excluded:
         return None
+    preview_input = _sanitize_research_tool_input(tool_input) if is_research_tool_name(name) else tool_input
     call: dict[str, Any] = {
         "tool": name,
-        "input": _preview(tool_input, MAX_INPUT_PREVIEW_CHARS),
+        "input": _preview(preview_input, MAX_INPUT_PREVIEW_CHARS),
         "status": "no_result",
     }
     call.update(_capture_call_metadata(name, tool_input))

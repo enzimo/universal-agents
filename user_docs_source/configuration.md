@@ -1662,10 +1662,12 @@ conversation history crosses a clarity ceiling:
     Sources Brief (`<research_sources_brief read_only="true">`, up to 280
     tokens within remaining headroom) summarizing sanitized URLs and queries
     from `fn:web_research` and `crawl4ai_*` tools, the newest owner-scoped
-    active research artifacts with workspace-relative inspectable paths,
-    current focus, resolved findings, open unknowns, pending clarifications,
-    and runtime budget pressure while keeping Layers 1–3 byte-identical for
-    prompt caching.
+    active research artifacts with tool-matched inspectable paths
+    (`inspect_tool_result_artifact` manifest paths for offloaded tool results
+    under `state/tool_results` and `web_artifact_inspect` workspace-relative
+    paths for workspace research artifacts), current focus, resolved findings,
+    open unknowns, pending clarifications, and runtime budget pressure while
+    keeping Layers 1–3 byte-identical for prompt caching.
   - **Interaction classes and personal memory review scope:** Runtime context
     assembly separates interaction topology (`human_lead`, `lead_worker`,
     `worker_peer`, `system_automation`) from the domain profile above. Only

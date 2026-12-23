@@ -2604,6 +2604,11 @@ class DefaultContextEngine:
             if hard_limit is not None and estimated_tokens >= int(hard_limit * 0.7):
                 budget_parts.append(f"context {estimated_tokens}/{hard_limit} tok")
             budget_summary = "; ".join(budget_parts) if budget_parts else None
+            tool_results_dir = (
+                InstanceLayout.at(self.instance_root).tool_results_dir
+                if self.instance_root
+                else None
+            )
             state = build_research_sources_state(
                 task=active_task_obj or incoming_task,
                 task_manager=self.task_manager,
@@ -2611,6 +2616,7 @@ class DefaultContextEngine:
                 team_id=self.team_id,
                 verified_person=verified_person,
                 scope=workspace_scope(self.workspace_dir, verified_person),
+                tool_results_dir=tool_results_dir,
                 runtime_budget_summary=budget_summary,
                 logger=self.logger,
             )

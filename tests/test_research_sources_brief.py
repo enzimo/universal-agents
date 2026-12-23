@@ -195,7 +195,18 @@ def test_turn_work_notes_captures_real_exa_crawl4ai_and_brave_metadata(tmp_path:
                         "toolUseId": "tu_c4_md",
                         "name": "crawl4ai_md",
                         "input": {
-                            "url": "https://docs.nats.io/nats-concepts/jetstream/consumers?sessionid=abcDEF123456xyz789",
+                            "url": "https://docs.nats.io/nats-concepts/jetstream/consumers?code=abcDEF123456xyz789&sessionid=abcDEF123456xyz789",
+                        },
+                    }
+                },
+                {
+                    "toolUse": {
+                        "toolUseId": "tu_c4_crawl",
+                        "name": "crawl4ai_crawl",
+                        "input": {
+                            "urls": [
+                                "https://docs.nats.io/nats-concepts/jetstream/streams?sessionid=abcDEF123456xyz789"
+                            ],
                         },
                     }
                 },
@@ -214,6 +225,7 @@ def test_turn_work_notes_captures_real_exa_crawl4ai_and_brave_metadata(tmp_path:
                 {"toolResult": {"toolUseId": "tu_exa_s", "status": "success", "content": [{"text": "{}"}]}},
                 {"toolResult": {"toolUseId": "tu_exa_c", "status": "success", "content": [{"text": "{}"}]}},
                 {"toolResult": {"toolUseId": "tu_c4_md", "status": "success", "content": [{"text": "{}"}]}},
+                {"toolResult": {"toolUseId": "tu_c4_crawl", "status": "success", "content": [{"text": "{}"}]}},
                 {
                     "toolResult": {
                         "toolUseId": "tu_brave",
@@ -232,8 +244,16 @@ def test_turn_work_notes_captures_real_exa_crawl4ai_and_brave_metadata(tmp_path:
             ],
         },
     ]
+    import json as _json
+
     calls = tool_calls_from_messages(messages)
-    assert len(calls) == 4
+    assert len(calls) == 5
+    # No secret query parameter may survive anywhere in the saved tool call record (including input preview).
+    serialized_calls = _json.dumps(calls)
+    assert "abcDEF123456xyz789" not in serialized_calls
+    assert "supersecretvalue123" not in serialized_calls
+    assert "user:pw@" not in serialized_calls
+
     assert calls[0]["tool"] == "exa_search"
     assert "NATS JetStream pull consumers" in calls[0]["query"]
     assert "supersecretvalue123" not in calls[0]["query"]
@@ -242,11 +262,17 @@ def test_turn_work_notes_captures_real_exa_crawl4ai_and_brave_metadata(tmp_path:
     assert calls[1]["urls"] == ["https://docs.nats.io/nats-concepts/jetstream?authToken=REDACTED&lang=en"]
 
     assert calls[2]["tool"] == "crawl4ai_md"
-    assert calls[2]["urls"] == ["https://docs.nats.io/nats-concepts/jetstream/consumers?sessionid=REDACTED"]
+    assert calls[2]["urls"] == [
+        "https://docs.nats.io/nats-concepts/jetstream/consumers?code=REDACTED&sessionid=REDACTED"
+    ]
+    assert calls[3]["tool"] == "crawl4ai_crawl"
+    assert calls[3]["urls"] == [
+        "https://docs.nats.io/nats-concepts/jetstream/streams?sessionid=REDACTED"
+    ]
 
-    assert calls[3]["tool"] == "brave_web_search_artifact"
-    assert calls[3]["artifact_ids"] == ["20261022_brave_01"]
-    assert calls[3]["artifact_paths"] == [str(brave_md)]
+    assert calls[4]["tool"] == "brave_web_search_artifact"
+    assert calls[4]["artifact_ids"] == ["20261022_brave_01"]
+    assert calls[4]["artifact_paths"] == [str(brave_md)]
 
     # Building the brief from those captured calls lists every fetched URL and inspectable workspace-relative path.
     task = Task(
@@ -268,8 +294,8 @@ def test_turn_work_notes_captures_real_exa_crawl4ai_and_brave_metadata(tmp_path:
     state = build_research_sources_state(task=task, scope=scope)
     rendered, _ = render_research_sources_brief(state)
     assert "https://docs.nats.io/nats-concepts/jetstream?authToken=REDACTED&lang=en" in rendered
-    assert "https://docs.nats.io/nats-concepts/jetstream/consumers?sessionid=REDACTED" in rendered
-    assert "research/task_r1/20261022_brave_01/brave_web_search.md" in rendered
+    assert "https://docs.nats.io/nats-concepts/jetstream/consumers?code=REDACTED&sessionid=REDACTED" in rendered
+    assert "web_artifact_inspect: research/task_r1/20261022_brave_01/brave_web_search.md" in rendered
 
 
 def test_research_sources_brief_newest_artifacts_owner_scoping_digest_labels_and_budget(tmp_path: Path) -> None:
@@ -778,3 +804,127 @@ async def test_default_context_engine_attaches_research_brief_in_layer4_preservi
     assert coding_asm.domain_profile == "coding"
     assert coding_asm.research_sources_brief_text == ""
     assert "<research_sources_brief" not in coding_asm.dynamic_prompt
+
+
+def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_path: Path) -> None:
+    """Offloaded tool results saved via real ToolResultArtifactStorage render inspect_tool_result_artifact paths that open cleanly."""
+    import json as _json
+    import re as _re
+
+    from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
+    from custom_tools.runtime_context import _agent_ctx, task_work
+    from custom_tools.tool_result_artifact_tools import inspect_tool_result_artifact
+    from ua_kernel.instance_layout import InstanceLayout
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    ws_dir = tmp_path / "workspace"
+    tm = TaskManager(db_path=str(tmp_path / "tm_real_tool_results.db"))
+    repo = create_artifact_repository(_sqlite_settings(tmp_path, "real_tool_results_artifacts.db"))
+    storage = TaskAwareWorkspaceStorage(
+        artifact_root=layout.tool_results_dir,
+        task_manager=tm,
+        team_id="team_res",
+        agent_id="researcher_1",
+        artifact_repository=repo,
+    )
+
+    handoff = WorkerHandoffPacketV1(
+        root_task_id="root_tr_1",
+        parent_task_id="root_tr_1",
+        intent_version=1,
+        domain_profile="research",
+        contract_summary="Intent: Compare crawl4ai docs",
+    )
+    task = Task(
+        task_id="sub_tr_1",
+        parent_task_id="root_tr_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Compare crawl4ai docs",
+        worker_handoff_packet=handoff,
+    )
+    meta = MessageMeta(
+        conversation_id="worker_conv_tr_1",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        gateway_context=GatewayContext(delivery_mode="interactive"),
+    )
+    header = MessageHeader(from_agent_id="lead_1", to_routing_path="researcher_1")
+    tm.add_task(task, header, meta, owner_person_id="person_alice")
+
+    written_manifests: list[str] = []
+    for idx in range(1, 4):
+        saved = storage.write_artifact(
+            result={"content": [{"text": f"Crawl4AI markdown page {idx} content"}]},
+            identity={
+                "team_id": "team_res",
+                "agent_id": "researcher_1",
+                "named_agent_type": "WebResearchAgent",
+                "task_id": "sub_tr_1",
+                "conversation_id": "worker_conv_tr_1",
+                "owner_canonical_user_id": "person_alice",
+            },
+            tool_name="crawl4ai_md",
+            tool_use_id=f"tu_c4_{idx}",
+            reason="oversized_tool_result",
+            details={"bytes": 4096},
+        )
+        written_manifests.append(str(saved["artifact_manifest_path"]))
+
+    engine = DefaultContextEngine(
+        agent_id="researcher_1",
+        logger=logging.getLogger("test.real_tr_engine"),
+        task_manager=tm,
+        conversation_store=None,
+        conversation_compactor=None,
+        model=_approx_model(),
+        system_prompt="You are WebResearchAgent.",
+        context_window_tokens=16000,
+        reserved_output_tokens=1000,
+        workspace_dir=str(ws_dir),
+        instance_root=str(layout.root),
+        is_team_lead=False,
+        named_agent_type="WebResearchAgent",
+        team_id="team_res",
+        artifact_repository=repo,
+        adapters=_adapters(verified_person="person_alice"),
+    )
+    asm = engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=task,
+            incoming_header=header,
+            incoming_meta=meta,
+            identity_meta=meta,
+            execution_task_id="sub_tr_1",
+            incoming_message_json="{}",
+        )
+    )
+    brief = asm.research_sources_brief_text
+    assert brief.startswith('<research_sources_brief read_only="true">')
+    assert "(manifest.json)" not in brief
+    matches = _re.findall(r"inspect_tool_result_artifact:\s*([^\)]+manifest\.json)", brief)
+    assert len(matches) >= 1
+    shown_manifest = matches[-1].strip()
+    assert shown_manifest in written_manifests
+
+    # Open the exact path shown in the brief using the real inspect_tool_result_artifact tool!
+    fake_agent_for_tool = SimpleNamespace(
+        id="researcher_1",
+        team_id="team_res",
+        is_team_lead=False,
+        instance_root=str(layout.root),
+        workspace_dir=str(ws_dir),
+        task_manager=tm,
+        stores=SimpleNamespace(artifact_repository=repo),
+    )
+    token = _agent_ctx.set(fake_agent_for_tool)
+    try:
+        with task_work("sub_tr_1"):
+            inspected = inspect_tool_result_artifact(manifest_path=shown_manifest, action="manifest")
+    finally:
+        _agent_ctx.reset(token)
+
+    assert isinstance(inspected, dict)
+    assert inspected.get("status") == "success"
+    raw_content = inspected.get("content") or []
+    body = _json.loads(raw_content[0]["text"])
+    assert body["status"] == "success"
+    assert body["manifest_path"] == shown_manifest

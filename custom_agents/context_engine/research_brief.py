@@ -84,6 +84,7 @@ class ResearchArtifactEntry:
     label: str
     kind: str = ""
     path: str = ""
+    inspect_tool: str = ""
 
 
 @dataclass(frozen=True)
@@ -126,22 +127,37 @@ def _safe_artifact_rel_path(
     raw_path: object,
     *,
     scope: Optional[WorkspaceScope] = None,
-) -> str:
+    tool_results_dir: Optional[Path] = None,
+) -> tuple[str, str]:
+    """Return ``(inspect_tool, safe_path)`` for an artifact path without leaking unrelated host paths."""
     cleaned = str(raw_path or "").strip()
     if not cleaned or "\x00" in cleaned:
-        return ""
+        return "", ""
     p = Path(cleaned)
     if p.is_absolute():
+        if tool_results_dir is not None:
+            try:
+                resolved_tr = tool_results_dir.resolve()
+                if is_within_roots(p, (resolved_tr,)):
+                    return (
+                        "inspect_tool_result_artifact",
+                        sanitize_single_line_metadata(str(p.resolve()), fallback="", max_chars=200),
+                    )
+            except OSError:
+                pass
         if scope is not None and is_within_roots(p, scope.roots):
             try:
                 rel = str(p.resolve().relative_to(scope.home.resolve()))
-                return sanitize_single_line_metadata(rel, fallback="", max_chars=140)
+                return (
+                    "web_artifact_inspect",
+                    sanitize_single_line_metadata(rel, fallback="", max_chars=140),
+                )
             except ValueError:
                 pass
-        return sanitize_single_line_metadata(p.name, fallback="", max_chars=80)
+        return "", ""
     if ".." in p.parts:
-        return sanitize_single_line_metadata(p.name, fallback="", max_chars=80)
-    return sanitize_single_line_metadata(cleaned, fallback="", max_chars=140)
+        return "", ""
+    return "", sanitize_single_line_metadata(cleaned, fallback="", max_chars=140)
 
 
 def _extract_urls_and_query_from_call(call: Mapping[str, Any]) -> tuple[list[str], Optional[str]]:
@@ -206,6 +222,7 @@ def _collect_sources_and_call_artifacts(
     task: Any,
     *,
     scope: Optional[WorkspaceScope] = None,
+    tool_results_dir: Optional[Path] = None,
 ) -> tuple[list[ResearchSourceEntry], list[ResearchArtifactEntry]]:
     sources_by_key: dict[tuple[str, str], ResearchSourceEntry] = {}
     artifacts_by_id: dict[str, ResearchArtifactEntry] = {}
@@ -248,9 +265,13 @@ def _collect_sources_and_call_artifacts(
                     query=query,
                 )
             raw_artifact_paths = call.get("artifact_paths") or ()
-            first_rel_path = ""
+            first_tool, first_rel_path = ("", "")
             if isinstance(raw_artifact_paths, list) and raw_artifact_paths:
-                first_rel_path = _safe_artifact_rel_path(raw_artifact_paths[0], scope=scope)
+                first_tool, first_rel_path = _safe_artifact_rel_path(
+                    raw_artifact_paths[0],
+                    scope=scope,
+                    tool_results_dir=tool_results_dir,
+                )
             for raw_aid in call.get("artifact_ids") or ():
                 if isinstance(raw_aid, str) and raw_aid.strip():
                     clean_aid = sanitize_single_line_metadata(raw_aid, fallback="", max_chars=80)
@@ -260,6 +281,7 @@ def _collect_sources_and_call_artifacts(
                             label=tool_name,
                             kind=tool_name,
                             path=first_rel_path,
+                            inspect_tool=first_tool,
                         )
 
     return list(sources_by_key.values()), list(artifacts_by_id.values())
@@ -272,6 +294,7 @@ def _collect_handoff_and_repo_artifacts(
     team_id: Optional[str],
     verified_person: Optional[str],
     scope: Optional[WorkspaceScope],
+    tool_results_dir: Optional[Path],
     existing_artifacts: Sequence[ResearchArtifactEntry],
     logger: logging.Logger,
 ) -> list[ResearchArtifactEntry]:
@@ -291,8 +314,18 @@ def _collect_handoff_and_repo_artifacts(
             fallback="",
             max_chars=40,
         )
-        rel_path = _safe_artifact_rel_path(getattr(handle, "storage_path", ""), scope=scope)
-        by_id[aid] = ResearchArtifactEntry(artifact_id=aid, label=label, kind=kind, path=rel_path)
+        inspect_tool, rel_path = _safe_artifact_rel_path(
+            getattr(handle, "storage_path", ""),
+            scope=scope,
+            tool_results_dir=tool_results_dir,
+        )
+        by_id[aid] = ResearchArtifactEntry(
+            artifact_id=aid,
+            label=label,
+            kind=kind,
+            path=rel_path,
+            inspect_tool=inspect_tool,
+        )
 
     for item in existing_artifacts:
         by_id[item.artifact_id] = item
@@ -348,11 +381,21 @@ def _collect_handoff_and_repo_artifacts(
                 fallback="",
                 max_chars=40,
             )
-            rel_path = _safe_artifact_rel_path(getattr(row, "storage_path", ""), scope=scope)
+            inspect_tool, rel_path = _safe_artifact_rel_path(
+                getattr(row, "storage_path", ""),
+                scope=scope,
+                tool_results_dir=tool_results_dir,
+            )
             label = source_tool or kind or rel_path or aid
             # Refresh order so newest repository rows always sit at the tail of by_id.
             by_id.pop(aid, None)
-            by_id[aid] = ResearchArtifactEntry(artifact_id=aid, label=label, kind=kind, path=rel_path)
+            by_id[aid] = ResearchArtifactEntry(
+                artifact_id=aid,
+                label=label,
+                kind=kind,
+                path=rel_path,
+                inspect_tool=inspect_tool,
+            )
 
     return list(by_id.values())
 
@@ -434,6 +477,7 @@ def build_research_sources_state(
     team_id: Optional[str] = None,
     verified_person: Optional[str] = None,
     scope: Optional[WorkspaceScope] = None,
+    tool_results_dir: Optional[Path] = None,
     runtime_budget_summary: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
 ) -> ResearchSourcesState:
@@ -442,7 +486,11 @@ def build_research_sources_state(
     if task is None:
         return ResearchSourcesState()
 
-    raw_sources, call_artifacts = _collect_sources_and_call_artifacts(task, scope=scope)
+    raw_sources, call_artifacts = _collect_sources_and_call_artifacts(
+        task,
+        scope=scope,
+        tool_results_dir=tool_results_dir,
+    )
     sources_overflow = max(0, len(raw_sources) - MAX_RESEARCH_SOURCES)
     kept_sources = tuple(raw_sources[-MAX_RESEARCH_SOURCES:])
 
@@ -452,6 +500,7 @@ def build_research_sources_state(
         team_id=team_id,
         verified_person=verified_person,
         scope=scope,
+        tool_results_dir=tool_results_dir,
         existing_artifacts=call_artifacts,
         logger=log,
     )
@@ -491,7 +540,12 @@ def _format_source_line(entry: ResearchSourceEntry) -> str:
 def _format_artifact_line(entry: ResearchArtifactEntry) -> str:
     aid = sanitize_single_line_metadata(entry.artifact_id, fallback="artifact", max_chars=64)
     label = _clean_text(entry.label or entry.kind, max_chars=64)
-    path_part = f" ({entry.path})" if entry.path else ""
+    if entry.path and entry.inspect_tool:
+        path_part = f" ({entry.inspect_tool}: {entry.path})"
+    elif entry.path:
+        path_part = f" ({entry.path})"
+    else:
+        path_part = ""
     if label and label != aid:
         return f"- {aid}: {label}{path_part}"
     return f"- {aid}{path_part}"
