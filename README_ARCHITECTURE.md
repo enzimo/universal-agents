@@ -10545,6 +10545,105 @@ direct database connections or widening trust boundaries:
   `tests/test_step8_people_set_standing.py`, `knowledge_ui/tests/*.test.mjs`,
   and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).
 
+### Protocol 1.8 Dual-Topology Context Profiles, Fresh Seeded Worker Handoff Packets, Peer Exchange Ledger, and Research Sources Brief
+
+- **Two-axis context profile resolution and personal memory-review gating (`custom_agents/context_engine/context_profile.py`, `custom_agents/coding_workload_profile.py`, `custom_agents/conversation_compaction/watermark_policy.py`, `custom_agents/agent_catalog.py`, `runtime_settings/`, `custom_agents/memory_review_runtime.py`, `custom_agents/memory_plugins/maintenance.py`):**
+  - *Orthogonal axes:* `DefaultContextEngine` resolves every turn along two
+    independent axes: `InteractionClass` (`human_lead`, `lead_worker`,
+    `worker_peer`, `system_automation`) derived strictly from verified
+    agent/task/message metadata, and `DomainProfile` (`chat`, `coding`,
+    `research`, `objective`, `operations`) resolved with full forward-only
+    compatibility for existing `workload_profile` settings and optional
+    `domain_profile` / `CONTEXT_DOMAIN_PROFILE` aliases.
+  - *Layer boundaries:* `human_lead` retains personal `usermem`, frozen
+    Layer-2 snapshots, Layer-3 conversation history, Active Working Brief,
+    Ambient Live-Efforts Index, Thread Reference Cards, and personal
+    `MemReviewAgent` eligibility. `lead_worker` omits personal `usermem`
+    unless explicitly authorized on the handoff packet (`usermem_authorized`),
+    omits human chat history, ordinary Working Brief, and Ambient Live-Efforts,
+    and renders its immutable `<worker_handoff_packet>` inside Layer 2 so
+    worker prompt prefixes stay byte-stable across inner-loop tool calls and
+    pause/resume cycles. `worker_peer` renders only shared `root_task_id`
+    contract/constraints and `<peer_exchange_ledger>` (zero `usermem`,
+    `coremem`, `kb_catalog`, or human history). `system_automation` keeps team
+    policy baseline (`coremem`, `kb_catalog`), omits personal `usermem` and
+    human chat transcripts, and renders structured `<system_run_deltas>`
+    (`custom_agents/context_engine/system_run_deltas.py`).
+  - *Prompt-cache one-shot flag:* `ContextAssemblyRequest.one_shot_flag` is
+    wired end-to-end through `DefaultContextEngine`,
+    `custom_agents/sdk/strands/turn.py` (`is_one_shot`), and
+    `custom_agents/context_cache_diagnostics.py` so single-call
+    `system_automation` runs pass `cache_config=None` when invoked with
+    `one_shot_flag=True`, while multi-call scheduled runs keep 5-minute
+    prompt caching.
+  - *Personal memory-review boundary:* `is_eligible_for_personal_memory_review`
+    permits personal `MemReviewAgent` enqueueing strictly for `human_lead`
+    turns; all `lead_worker`, `worker_peer`, `system_automation`, and isolated
+    `worker_conv_*` threads are skipped without consuming stale-conversation
+    review quota.
+- **Fresh isolated worker threads and additive Protocol `1.8` `WorkerHandoffPacketV1` (`custom_messages/contracts/worker_handoff_v1.py`, `custom_agents/context_engine/worker_handoff.py`, `custom_agents/delegation_runtime.py`, `custom_agents/protocol1_delegation.py`, `custom_agents/protocol1_work.py`, `custom_agents/task_message_runtime.py`, `custom_agents/worker_handback_runtime.py`, `custom_agents/turn_provenance.py`, `contracts/messages/v1/`, `team_transfer/schedules.py`):**
+  - *Fresh per-task worker threads:* Every delegated `lead_worker` task
+    receives a deterministic isolated thread ID
+    `worker_conv_<sha256(task_id)[:24]>` at subtask creation, wire decode,
+    worker admission, and handback redispatch so workers never inherit stale
+    multi-task human chat transcripts or sibling worker threads, while retries
+    and restarts of the same delegated task remain bound to its thread.
+  - *Authoritative deterministic assembly & wire contract:*
+    `assemble_worker_handoff_packet` builds a bounded frozen
+    `WorkerHandoffPacketV1` (`schema_version=1`, ~300–900 tokens) from
+    authoritative parent `WorkLedger` state (excluding colleague peer-question
+    answers from `resolved_clarifications`), ownership-verified
+    `ObjectiveRepository`/`PlanRepository` records, owner-scoped active
+    `ArtifactRepository` handles, pure-Python `_git_workspace` anchors, and
+    monotonic `inherited_taint` (failing closed on storage errors). Protocol
+    `1.8` carries `worker_handoff_packet` as an optional field on
+    `task.request` (forbidden on `work.origin == "person_request"`),
+    `decode_task_request_envelope` enforces `root_task_id`/`parent_task_id`
+    lineage equality, `HANDBACK_REQUEST_FIELDS` preserves it across worker
+    handback/redispatch, `team_transfer/schedules.py` bumps to schema v14 with
+    forward-only upgrades, and worker admission + `resolve_turn_provenance`
+    durably and monotonically OR `inherited_taint` before any model turn runs.
+- **Minimal `worker_peer` exchange ledger and Protocol `1.3` receive/reply path (`custom_agents/context_engine/peer_exchange_ledger.py`, `custom_agents/protocol1_routing.py`, `custom_agents/protocol1_work.py`, `custom_agents/protocol1_work_bridge/setup_escalation.py`, `custom_agents/turn_action_outbox_runtime.py`, `custom_agents/sdk/strands/turn.py`):**
+  - *Receive, reply, and Layer-2/Layer-3 verification:* Verified Protocol 1.3
+    sideways peer `task.question` and `task.answer` frames populate a
+    runtime-only `MessageMeta.peer_edge` (excluded from JSON serialization and
+    restored from durable `WorkLedger` metadata across restarts), resolve the
+    agent's own open/active thread record for `peer_edge.root_task_id` through
+    shared `resolve_open_peer_root_thread_record` on both Layer-3 inbound
+    admission and Layer-2 outbound publish, keep one durable question label
+    under the responder's own local task ID without writing ledger rows for
+    the asker's task, and record bounded Q->A pairs in `PeerExchangeLedger`
+    keyed strictly by `root_task_id` (cleared when the last open task for that
+    root closes on the agent, while `team_services.peer_exchanges.PeerExchangeRecorder`
+    keeps emitting metadata-only `colleague_exchange` ledger facts).
+  - *Local task isolation:* Peer-question turns and outbox retries never modify
+    the responder's own local task state, queue order, intent, or resume
+    directives (skipping pause queries, tool-call limit pauses, and
+    `requeue_task_after_failover` on peer-answer turns; retaining transient
+    provider outages and `AgentStopping`/`RuntimeCustodyLost` in
+    `DeferredMessageInbox` with backoff respecting `next_turn_retry_at` so
+    early wakes do not burn attempts; and closing permanent or exhausted
+    failures cleanly). Outbound peer-question initiation from a worker via a
+    new worker tool is a follow-up outside this change.
+- **Pure-Python Layer-4 Research Sources Brief (`custom_agents/context_engine/research_brief.py`, `custom_agents/turn_work_notes.py`, `custom_agents/context_engine/default.py`):**
+  - For `domain_profile=research` turns (`WebResearchAgent`, definitions
+    declaring `workload_profile: research`, or handoff packets selecting
+    `research`), `DefaultContextEngine._attach_layer4_research_brief` attaches
+    a bounded `<research_sources_brief read_only="true">` block (up to 280
+    tokens within remaining Layer-4 headroom below `hard_limit -
+    warning_headroom`) without modifying Layers 1–3 (`diverged_at=none`).
+  - Tracks real `fn:web_research` catalog tools (`exa_search`,
+    `exa_get_contents`, `brave_web_search_artifact`,
+    `brave_llm_context_artifact`, `capture_web_screenshot`, `searxng`,
+    `web_artifact_inspect`) and `crawl4ai_*` MCP tools, sanitizes http(s) URLs
+    (rejecting unsafe schemes/control chars, stripping userinfo, and redacting
+    camelCase/delimited/suffix secret query parameters), preserves the newest
+    owner-scoped active `ArtifactRepository` rows labeled by `source_tool_name`
+    with workspace-relative inspectable paths compatible with
+    `web_artifact_inspect`, separates `Current focus` from resolved findings
+    and open unknowns on `ExecutionDigest`, and neutralizes structural fence
+    tags.
+
 ### Protocol 1.7 Explicit Thread References (`referenced_conversations`), Layer-4 Ambient Live-Efforts Index, and `search_past_threads`
 
 - **Additive Protocol `1.7` wire contract (`contracts/messages/v1/`, `custom_messages/contracts/conversation_reference_v1.py`, `storage/team_steering_sql.py`, `team_transfer/schedules.py`):**
@@ -10772,7 +10871,7 @@ direct database connections or widening trust boundaries:
   `watermark_policy.py` replaces 1-turn sliding compaction with batch compaction
   triggered when active conversation history crosses a clarity ceiling (24K–32K
   tokens for smaller/local models, 40K–48K tokens for frontier models, adjusted
-  by `workload_profile`: `chat`, `objective`, or `coding`). The default
+  by `workload_profile`: `chat`, `objective`, `coding`, `research`, or `operations`). The default
   compactor (`llm_summarizing`) produces structured topic-keyed checkpoints
   (`topic_states_json` via `custom_agents/context_engine/topic_state.py`) and
   falls back automatically to a conservative deterministic heuristic merger
