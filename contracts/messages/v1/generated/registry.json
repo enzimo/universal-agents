@@ -6349,6 +6349,15 @@
         {
           "by": "conversation_id",
           "unique": "/body/referenced_conversations"
+        },
+        {
+          "forbids": "/body/worker_handoff_packet",
+          "when": [
+            {
+              "at": "/body/work/origin",
+              "is": "person_request"
+            }
+          ]
         }
       ],
       "class": "durable",
@@ -7342,7 +7351,7 @@
   },
   "max_frame_bytes": 262144,
   "max_nesting_depth": 64,
-  "protocol": "1.7",
+  "protocol": "1.8",
   "renew_key_proof_domain": "universal-agents/host-renew-key-proof/v1",
   "retry_outcomes": [
     "not_started",

@@ -1,5 +1,5 @@
 {
-  "protocol": "1.7",
+  "protocol": "1.8",
   "kind": "host_invites.create",
   "message_id": "01928f3a-7b2c-7737-8000-000000000737",
   "idempotency_key": "host_invites.create:UbIX-1digtP5iU9eXrVHYsrv6DuvGftmfuFVirykTmI",
@@ -47,5 +47,5 @@
     "note": "Remote sensor host onboarding"
   },
   "body_digest": "TrIHGLv0T6cfFxhw7ujc6fMynzLrI4_l_SLxCl2DfwA",
-  "signature": "o0f3bWGsAVNBt43M43UfAwAZBctc85JU1F_chYidGpwgTAjd_lLyFjN5g89c5BDYMQ_DbSvp6RIqNZw04ZT0BQ"
+  "signature": "MdlkWJtg7UztQgoROjnVd0IfKI-2Zh6Ol3MhcKEyS4WfvWYgN4Zu-ykoOX5OlRO59KLGARfdzlLMko-nkt56AA"
 }

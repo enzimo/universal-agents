@@ -1,6 +1,6 @@
 {
   "record": "certificate",
-  "protocol": "1.7",
+  "protocol": "1.8",
   "key": "host.install_example.authority-1.1",
   "writer": {
     "type": "authority",
@@ -30,7 +30,7 @@
     "agent_types": [],
     "session_limit": 0,
     "connection_class": "connected",
-    "protocol": "1.7",
+    "protocol": "1.8",
     "deployment": "local",
     "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
     "software": {
@@ -41,6 +41,6 @@
     "expires_at": "2026-11-21T00:00:00.000Z"
   },
   "algorithm": "ed25519",
-  "body_digest": "WgQRco9HOn7u6XpGF34A4pb5aN_fnv6d4bz2yzhKFPk",
-  "signature": "Hn8A6XfKgPFIsfuaxM2av1plSE1OPNKDCsiuO787Tqrx-v5_wnzLf_nQryVt5fdqSIFZuk-ZWQufKfYKYnn1DQ"
+  "body_digest": "7bV8l6u7hpsgIWwOaEUC_9q8TCRtIho7FPi61iYW5cQ",
+  "signature": "c7KS6aXRDpda0lFRfYXO9jMCxwK9eerMIRYjKSAUbqL5puJffptVTL1agzWmFjTWfsQMEsjK19dPMlnDcfNsCQ"
 }

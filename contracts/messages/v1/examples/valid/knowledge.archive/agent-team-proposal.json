@@ -1,5 +1,5 @@
 {
-  "protocol": "1.7",
+  "protocol": "1.8",
   "kind": "knowledge.archive",
   "message_id": "01928f3a-7b2c-7000-8000-00000000a002",
   "idempotency_key": "knowledge.archive:21WbqJCWdNnaJPhMeru3C6swWGXUJseuX8P7XmxcGrM",
@@ -54,5 +54,5 @@
     "reason": "The release guide replaces this page."
   },
   "body_digest": "g3FRCvC9VTgBJFNsAfx9rl_JAjOeDS-mnLYVJcdKngA",
-  "signature": "07l08KzosOWQqf8G6-yK-lrz7_Rj4asR7UPJFF1ZJZkPGOZ8dB6ROJ5bkCYCYJTIY1d62_Im5-io_jGyqHWhCw"
+  "signature": "NP0YDu-5b5s6ekd-L_lDwMVHIQWOg1JWByAabOTOfShbBX6D4ZbVPbuJW2pAJAEl_KPtAZcYn9iLP3RBIImDAQ"
 }

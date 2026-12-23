@@ -1957,7 +1957,8 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
     assert policy_for_context_profile(deferred_profile).disable_cache_for_run is False
 
     # TeamLead handling a worker's question or manager_escalation keeps the parent task's class
-    # (human_lead for person request, system_automation for scheduled parent) while skipping MemReviewAgent.
+    # when parent_interaction_class is supplied, and fails closed to system_automation without
+    # personal layers (with a warning) when omitted.
     worker_q_to_lead = TaskQuery(
         task_query_id="q_w_1",
         query_type=MessageMetaType.REQUEST,
@@ -1975,6 +1976,7 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         verified_person=ALICE,
         incoming_content=worker_q_to_lead,
         incoming_meta=worker_q_meta,
+        parent_interaction_class=InteractionClass.HUMAN_LEAD,
     )
     assert lead_q_person.interaction_class is InteractionClass.HUMAN_LEAD
     assert policy_for_context_profile(lead_q_person).include_usermem is True
@@ -1985,6 +1987,23 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         incoming_meta=worker_q_meta,
     )[0] is False
 
+    # Omitting parent_interaction_class on an agent-originated lead turn fails closed to
+    # system_automation with no personal layers and emits a warning.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        lead_q_missing_parent = resolve_context_profile(
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            verified_person=ALICE,
+            incoming_content=worker_q_to_lead,
+            incoming_meta=worker_q_meta,
+        )
+    assert lead_q_missing_parent.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+    assert lead_q_missing_parent.person_owned_schedule is False
+    assert policy_for_context_profile(lead_q_missing_parent).include_usermem is False
+    assert policy_for_context_profile(lead_q_missing_parent).include_conversation_history is False
+    assert any("event=lead_agent_turn_missing_parent_class" in r.getMessage() for r in caplog.records)
+
     lead_q_sched = resolve_context_profile(
         is_team_lead=True,
         named_agent_type="TeamArchitect",
@@ -1994,6 +2013,20 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         parent_interaction_class=InteractionClass.SYSTEM_AUTOMATION,
     )
     assert lead_q_sched.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+    assert lead_q_sched.person_owned_schedule is True
+    assert policy_for_context_profile(lead_q_sched).include_usermem is True
+
+    lead_q_ownerless = resolve_context_profile(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        verified_person=None,
+        incoming_content=worker_q_to_lead,
+        incoming_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        parent_interaction_class=InteractionClass.SYSTEM_AUTOMATION,
+    )
+    assert lead_q_ownerless.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+    assert lead_q_ownerless.person_owned_schedule is False
+    assert policy_for_context_profile(lead_q_ownerless).include_usermem is False
 
     esc_meta = MessageMeta(
         conversation_id="conv_human_1",
@@ -2012,9 +2045,23 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
             verified_person=ALICE,
             incoming_content=esc_task,
             incoming_meta=esc_meta,
+            parent_interaction_class=InteractionClass.HUMAN_LEAD,
         ).interaction_class
         is InteractionClass.HUMAN_LEAD
     )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        esc_missing = resolve_context_profile(
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            verified_person=ALICE,
+            incoming_content=esc_task,
+            incoming_meta=esc_meta,
+        )
+    assert esc_missing.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+    assert esc_missing.person_owned_schedule is False
+    assert policy_for_context_profile(esc_missing).include_usermem is False
+    assert any("event=lead_agent_turn_missing_parent_class" in r.getMessage() for r in caplog.records)
     assert (
         resolve_context_profile(
             is_team_lead=True,
@@ -2032,6 +2079,34 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         incoming_content=esc_task,
         incoming_meta=esc_meta,
     )[0] is False
+
+    # A lead receiving a delegated Task REQUEST with origin='delegation' resolves to lead_worker.
+    delegated_to_lead = Task(
+        task_id="sub_cross_team_1",
+        parent_task_id="root_other_team",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Handle delegated cross-team subtask",
+    )
+    assert (
+        resolve_context_profile(
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            verified_person=ALICE,
+            incoming_content=delegated_to_lead,
+            incoming_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+            protocol1_origin="delegation",
+        ).interaction_class
+        is InteractionClass.LEAD_WORKER
+    )
+
+    # Shared context-profile constants stay identical across ua_kernel, storage SQL, and context_profile.
+    from custom_agents.context_engine import context_profile as cp_mod
+    from storage import conversation_repository as conv_repo_mod
+    from ua_kernel import context_profile_constants as consts_mod
+
+    assert cp_mod.TEAM_LEAD_AGENT_TYPE == consts_mod.TEAM_LEAD_AGENT_TYPE == conv_repo_mod.TEAM_LEAD_AGENT_TYPE
+    assert cp_mod.WORKER_CONVERSATION_PREFIX == consts_mod.WORKER_CONVERSATION_PREFIX == conv_repo_mod.WORKER_CONVERSATION_PREFIX
+    assert set(cp_mod._SYSTEM_DELIVERY_MODES) == set(consts_mod.SYSTEM_AUTOMATION_DELIVERY_MODES) == set(conv_repo_mod.SYSTEM_AUTOMATION_DELIVERY_MODES)
 
     # Task RESPONSE with parent_task_id does not trigger the delegated REQUEST parent rule on TeamLead.
     sub_resp = Task(task_id="sub_1", parent_task_id="t_lead", task_type=MessageMetaType.RESPONSE, answer="Done")

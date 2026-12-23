@@ -1,5 +1,5 @@
 {
-  "protocol": "1.7",
+  "protocol": "1.8",
   "kind": "host.renew",
   "message_id": "01928f3a-7b2c-7704-8000-000000000704",
   "idempotency_key": "host.renew:ixLWl6a3kuFxKLcCNJACyby16aoYdwtBp3xOy4X3JcM",
@@ -36,5 +36,5 @@
     ]
   },
   "body_digest": "BhRb8-qNgUSFGN8Oanh9PZTbFGY2MN3gtfLBvJqwwis",
-  "signature": "35xY7sei38rqGxvwcggwucM71x_K39eLrLQ54eCRJdNTvJFLE8RaWhImkm3LTv8tWiRVoBmVq5OUY4Ooeb2aCg"
+  "signature": "AshLs30xStphctWRhk-aHspslE3cq3iAlNkhKbHl_xvusPPbxmahWInX9B5eLfTwseZ9E6pVTCgscGlYsxozCA"
 }

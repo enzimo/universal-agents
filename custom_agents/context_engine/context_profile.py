@@ -41,9 +41,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 import hashlib
+import logging
 from typing import Any, Mapping, Optional
 
 from custom_messages.enums import MessageMetaType, RequesterType
+from ua_kernel.context_profile_constants import (
+    SYSTEM_AUTOMATION_DELIVERY_MODES as _SHARED_SYSTEM_DELIVERY_MODES,
+    TEAM_LEAD_AGENT_TYPE as _SHARED_TEAM_LEAD_AGENT_TYPE,
+    WORKER_CONVERSATION_PREFIX as _SHARED_WORKER_CONVERSATION_PREFIX,
+)
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class InteractionClass(StrEnum):
@@ -65,7 +73,7 @@ class DomainProfile(StrEnum):
     OPERATIONS = "operations"
 
 
-TEAM_LEAD_AGENT_TYPE = "TeamArchitect"
+TEAM_LEAD_AGENT_TYPE: str = _SHARED_TEAM_LEAD_AGENT_TYPE
 CODE_WRITING_AGENT_TYPE = "CodeWritingAgent"
 WEB_RESEARCH_AGENT_TYPE = "WebResearchAgent"
 MEM_REVIEW_AGENT_TYPE = "MemReviewAgent"
@@ -91,7 +99,7 @@ DEFAULT_DOMAIN_BY_AGENT_TYPE: Mapping[str, str] = {
 VALID_INTERACTION_CLASSES: frozenset[str] = frozenset(item.value for item in InteractionClass)
 VALID_DOMAIN_PROFILES: frozenset[str] = frozenset(item.value for item in DomainProfile)
 
-WORKER_CONVERSATION_PREFIX = "worker_conv_"
+WORKER_CONVERSATION_PREFIX: str = _SHARED_WORKER_CONVERSATION_PREFIX
 
 _SYSTEM_REQUESTER_VALUES: frozenset[str] = frozenset(
     {
@@ -107,18 +115,7 @@ _AGENT_REQUESTER_VALUES: frozenset[str] = frozenset(
         "agent",
     }
 )
-_SYSTEM_DELIVERY_MODES: frozenset[str] = frozenset(
-    {
-        "cron",
-        "heartbeat",
-        "memory_review",
-        "internal_improvement",
-        "knowledge_curation",
-        "proactive",
-        "scheduled",
-        "system",
-    }
-)
+_SYSTEM_DELIVERY_MODES: frozenset[str] = frozenset(_SHARED_SYSTEM_DELIVERY_MODES)
 _SYSTEM_ORIGINS: frozenset[str] = frozenset({"schedule_run", "system_work"})
 
 
@@ -339,10 +336,43 @@ def resolve_interaction_class(
     )
 
     if effective_lead:
-        # TeamLead handling a worker question or manager_escalation keeps the class of its
-        # parent task (human_lead for a person request, system_automation for a scheduled/system
-        # run) so the lead retains person context/preferences while answering the worker.
-        if parent_interaction_class is InteractionClass.SYSTEM_AUTOMATION or is_system_turn:
+        if (
+            clean_origin == "delegation"
+            and _is_task_request_with_parent(
+                parent_task_id=parent_task_id, incoming_content=incoming_content
+            )
+            and not has_manager_escalation
+        ):
+            return InteractionClass.LEAD_WORKER
+        if is_system_turn or parent_interaction_class is InteractionClass.SYSTEM_AUTOMATION:
+            return InteractionClass.SYSTEM_AUTOMATION
+        # TeamLead handling a worker question or manager_escalation must derive its class from
+        # the stored parent task. If the caller omitted parent_interaction_class, fail closed
+        # to system_automation (no personal layers) and log a warning instead of assuming human_lead.
+        is_agent_originated = bool(
+            has_manager_escalation
+            or req_value in _AGENT_REQUESTER_VALUES
+            or (
+                incoming_content is not None
+                and getattr(incoming_content, "message_class", None) == "TaskQuery"
+                and getattr(incoming_content, "query_type", None) == MessageMetaType.REQUEST
+            )
+        )
+        if is_agent_originated:
+            if parent_interaction_class is not None:
+                return parent_interaction_class
+            tid = (
+                getattr(incoming_content, "task_id", None)
+                or getattr(incoming_content, "parent_task_id", None)
+                or parent_task_id
+                or "-"
+            )
+            _LOGGER.warning(
+                "Lead turn from an agent requester or manager_escalation omitted parent_interaction_class; "
+                "failing closed to system_automation without personal layers. "
+                "event=lead_agent_turn_missing_parent_class task_id=%s",
+                tid,
+            )
             return InteractionClass.SYSTEM_AUTOMATION
         return InteractionClass.HUMAN_LEAD
 
@@ -471,14 +501,32 @@ def resolve_context_profile(
         and is_one_shot_system_run(one_shot_flag=one_shot_flag)
     )
     # Decide person-owned schedule context strictly from verified ownership (independent of
-    # caching or recurrence): internal maintenance agents and ownerless runs use strict
-    # system_automation (run deltas, no usermem), while person-owned schedules keep their
-    # dedicated schedule thread history and usermem while skipping MemReviewAgent.
+    # caching or recurrence): internal maintenance agents, ownerless runs, and fail-closed
+    # lead agent-originated turns missing parent_interaction_class use strict system_automation
+    # (run deltas, no usermem), while person-owned schedules keep their dedicated schedule
+    # thread history and usermem while skipping MemReviewAgent.
+    missing_lead_parent_class = bool(
+        _effective_is_team_lead(is_team_lead=is_team_lead, named_agent_type=clean_type)
+        and parent_interaction_class is None
+        and (
+            (incoming_meta is not None and getattr(incoming_meta, "manager_escalation", None) is not None)
+            or _normalize_requester_value(
+                getattr(incoming_meta, "requester_type", None) if incoming_meta is not None else None
+            )
+            in _AGENT_REQUESTER_VALUES
+            or (
+                incoming_content is not None
+                and getattr(incoming_content, "message_class", None) == "TaskQuery"
+                and getattr(incoming_content, "query_type", None) == MessageMetaType.REQUEST
+            )
+        )
+    )
     is_internal_or_ownerless = (
         is_memory_review_task
         or clean_access_role == "system"
         or clean_type in SYSTEM_MAINTENANCE_AGENT_TYPES
         or clean_origin == "system_work"
+        or missing_lead_parent_class
         or not str(verified_person or "").strip()
     )
     person_owned_schedule = bool(

@@ -1,6 +1,6 @@
 {
   "record": "host",
-  "protocol": "1.7",
+  "protocol": "1.8",
   "key": "lead-host-1",
   "writer": {
     "type": "host",
@@ -17,11 +17,11 @@
     "certificate": {
       "certificate_id": "cert_lead_host_1",
       "membership_epoch": 3,
-      "sha256": "AfploXoNLfjA40_FDWCQmrRjGeMYCpf2nTbdKMJ3hi0"
+      "sha256": "FolqRW_0Q2zuvLiGWrvaIbub2xf5AFBMnJlUzK0NviE"
     },
     "session_limit": 4,
     "sessions_active": 1,
-    "protocol": "1.7",
+    "protocol": "1.8",
     "contract_sha256": "c734d95cdcb5b0081997c039906cf13cf3eeef0e0ef105160fb1138c5f6a2f60",
     "state": "accepting",
     "health": "healthy",
@@ -49,6 +49,6 @@
     }
   },
   "algorithm": "ed25519",
-  "body_digest": "xCVZtvrN7H3BZINyTzL9bNfA2Vc0cu156_TOtMTcHlo",
-  "signature": "2qFAwk0Tc2hsAvCPD51OYBNaDYmUiov5axFqraNckXRVEsDh78o3M8h-LdI6ZrKuKnfOjsb9ZqCibV7huu0jAw"
+  "body_digest": "UhkP3PnuDitxOr9pKeKXj_KAGq5nh9f1-zULPBzQssA",
+  "signature": "8Pbnr15hLmlEcTC4NDVQ533nCqDJhqnQp0UW2hB925nUzhGb5YEaLu5Ku3z9x0DiwcBax2R7vvpSMLneTVnfDQ"
 }

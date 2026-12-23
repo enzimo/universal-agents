@@ -17,6 +17,11 @@ from typing import Any, Iterator, Optional, Protocol
 from ua_kernel.conversation_delivery_states import (
     MODEL_VISIBLE_TIMER_DELIVERY_STATES,
 )
+from ua_kernel.context_profile_constants import (
+    SYSTEM_AUTOMATION_DELIVERY_MODES,
+    TEAM_LEAD_AGENT_TYPE,
+    WORKER_CONVERSATION_PREFIX,
+)
 from ua_kernel.redaction import redact_text
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
@@ -2586,6 +2591,8 @@ class _RelationalConversationRepository:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit or 50), 500))
+        excluded_modes_sql = ", ".join(f"'{mode}'" for mode in SYSTEM_AUTOMATION_DELIVERY_MODES)
+        worker_prefix_len = len(WORKER_CONVERSATION_PREFIX)
         query = f"""
             SELECT
                 ct.conversation_id,
@@ -2601,10 +2608,10 @@ class _RelationalConversationRepository:
             JOIN conversation_task_links tl ON tl.conversation_id = ct.conversation_id
             WHERE tl.task_status = 'completed'
               AND tl.memory_review_status = {self._dialect.bind}
-              AND SUBSTR(ct.conversation_id, 1, 12) <> 'worker_conv_'
-              AND (ct.owner_named_agent_type IS NULL OR ct.owner_named_agent_type = '' OR ct.owner_named_agent_type = 'TeamArchitect')
-              AND (tl.owner_named_agent_type IS NULL OR tl.owner_named_agent_type = '' OR tl.owner_named_agent_type = 'TeamArchitect')
-              AND COALESCE(tl.delivery_mode, '') NOT IN ('cron', 'heartbeat', 'memory_review', 'internal_improvement', 'knowledge_curation', 'proactive', 'scheduled', 'system')
+              AND SUBSTR(ct.conversation_id, 1, {worker_prefix_len}) <> '{WORKER_CONVERSATION_PREFIX}'
+              AND (ct.owner_named_agent_type IS NULL OR ct.owner_named_agent_type = '' OR ct.owner_named_agent_type = '{TEAM_LEAD_AGENT_TYPE}')
+              AND (tl.owner_named_agent_type IS NULL OR tl.owner_named_agent_type = '' OR tl.owner_named_agent_type = '{TEAM_LEAD_AGENT_TYPE}')
+              AND COALESCE(tl.delivery_mode, '') NOT IN ({excluded_modes_sql})
 {_memory_review_eligible_turn_sql("tl")}
         """
         params: list[Any] = [

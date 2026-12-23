@@ -23,6 +23,13 @@ from custom_messages.contracts.task_v1 import Task
 
 HANDBACK_NOT_STARTED = "not_started"
 HANDBACK_INTERRUPTED = "interrupted"
+# Delegation-only request fields preserved across worker handbacks and redispatches
+# while remaining excluded from top-level gateway admission (access_control.ownership._ALLOWED_REQUEST_FIELDS).
+HANDBACK_DELEGATION_ONLY_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "worker_handoff_packet",
+    }
+)
 # Request fields preserved when reconstructing a handed-back Task.
 HANDBACK_REQUEST_FIELDS: Final[frozenset[str]] = frozenset(
     {
@@ -35,6 +42,7 @@ HANDBACK_REQUEST_FIELDS: Final[frozenset[str]] = frozenset(
         "replied_message",
         "knowledge_view",
         "referenced_conversations",
+        *HANDBACK_DELEGATION_ONLY_FIELDS,
     }
 )
 # Why a worker winds down and hands work back (``WorkerLeaseLossEvidenceV1.cause``).
@@ -56,6 +64,7 @@ MAX_HANDBACK_TEXT = 500
 
 __all__ = [
     "DispatchedActionNoteV1",
+    "HANDBACK_DELEGATION_ONLY_FIELDS",
     "HANDBACK_INTERRUPTED",
     "HANDBACK_NOT_STARTED",
     "HANDBACK_REQUEST_FIELDS",

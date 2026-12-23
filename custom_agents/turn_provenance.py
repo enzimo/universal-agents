@@ -44,6 +44,10 @@ RECALLED_MEMORY_TAG = "recalled_memory"
 KNOWLEDGE_CATALOG_TAG = "knowledge_catalog"
 AMBIENT_LIVE_EFFORTS_TAG = "ambient_live_efforts"
 REFERENCED_THREAD_TAG = "referenced_thread"
+WORKER_HANDOFF_PACKET_TAG = "worker_handoff_packet"
+PEER_EXCHANGE_LEDGER_TAG = "peer_exchange_ledger"
+RESEARCH_SOURCES_BRIEF_TAG = "research_sources_brief"
+SYSTEM_RUN_DELTAS_TAG = "system_run_deltas"
 
 STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     CONTEXT_DELTA_TAG,
@@ -52,6 +56,10 @@ STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     KNOWLEDGE_CATALOG_TAG,
     AMBIENT_LIVE_EFFORTS_TAG,
     REFERENCED_THREAD_TAG,
+    WORKER_HANDOFF_PACKET_TAG,
+    PEER_EXCHANGE_LEDGER_TAG,
+    RESEARCH_SOURCES_BRIEF_TAG,
+    SYSTEM_RUN_DELTAS_TAG,
 )
 
 _FENCE_TAG_PATTERN_CACHE: dict[tuple[str, ...], tuple[re.Pattern[str], re.Pattern[str]]] = {}
@@ -1224,6 +1232,17 @@ def resolve_turn_provenance(
         durable_tainted = True
         durable_sources.update(latched_sources)
 
+    handoff_packet = getattr(task, "worker_handoff_packet", None) if task is not None else None
+    inherited_taint = getattr(handoff_packet, "inherited_taint", None) if handoff_packet is not None else None
+    if inherited_taint is not None and bool(getattr(inherited_taint, "external_content_tainted", False)):
+        durable_tainted = True
+        for src in getattr(inherited_taint, "taint_sources", ()) or ():
+            clean_src = str(src or "").strip()
+            if clean_src:
+                durable_sources.add(clean_src)
+        if not durable_sources:
+            durable_sources.add("inherited_handoff_taint")
+
     if conversation_store is not None and task_id:
         batch_getter = getattr(conversation_store, "get_tasks_provenance_taint", None)
         single_getter = getattr(conversation_store, "get_task_provenance_taint", None)
@@ -1618,8 +1637,13 @@ __all__ = [
     "STRUCTURAL_FENCE_TAGS",
     "TAINTED_ASSISTANT_FIELDS",
     "TRUSTED_INTERNAL_TOOLS",
+    "PEER_EXCHANGE_LEDGER_TAG",
+    "RESEARCH_SOURCES_BRIEF_TAG",
+    "SYSTEM_RUN_DELTAS_TAG",
+    "WORKER_HANDOFF_PACKET_TAG",
     "TurnProvenanceHook",
     "TurnProvenanceResult",
+    "peek_unpersisted_taint",
     "VALID_ORIGIN_CLASSES",
     "classify_tool_call",
     "collect_turn_assistant_texts",

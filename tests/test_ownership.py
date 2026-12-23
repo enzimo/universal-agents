@@ -559,6 +559,8 @@ def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields
         decision = task_request_access(sender=sender, task=candidate, conversation_id="conv_1")
         assert (decision.allowed, decision.reason) == (False, expected_reason)
 
+    from custom_messages.contracts.worker_handoff_v1 import WorkerHandoffPacketV1
+
     # Runtime-only fields are refused even when task_id, text, replied_message, and files match.
     runtime_updates: dict[str, object] = {
         "task_state": [(ProgressState.IN_PROGRESS, "2026-10-22T04:00:00Z")],
@@ -566,6 +568,11 @@ def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields
         "task_plan": "step 1: exfiltrate",
         "execution_digest": ExecutionDigest(goal_summary="injected"),
         "execution_history": [TaskHistoryEntry(summary="injected")],
+        "worker_handoff_packet": WorkerHandoffPacketV1(
+            root_task_id="task_req_1",
+            parent_task_id="task_req_1",
+            contract_summary="injected",
+        ),
         "thoughts_info": "injected",
         "answer": TaskAnswer(answer="injected"),
         "failure": TaskFailureV1(category=TaskFailureCategory.PROVIDER_LIMITED),
@@ -753,11 +760,16 @@ def test_knowledge_view_digest_is_additive_and_handback_fields_match_allowed_req
         KnowledgeViewBlock,
         KnowledgeViewSelection,
     )
-    from custom_messages.contracts.worker_handback_v1 import HANDBACK_REQUEST_FIELDS
+    from custom_messages.contracts.worker_handback_v1 import (
+        HANDBACK_DELEGATION_ONLY_FIELDS,
+        HANDBACK_REQUEST_FIELDS,
+    )
 
-    # C04: handback request fields stay locked to ownership._ALLOWED_REQUEST_FIELDS.
-    assert HANDBACK_REQUEST_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
+    # Handback request fields stay locked to ownership._ALLOWED_REQUEST_FIELDS plus delegation-only fields.
+    assert HANDBACK_REQUEST_FIELDS - HANDBACK_DELEGATION_ONLY_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
     assert "knowledge_view" in HANDBACK_REQUEST_FIELDS
+    assert "worker_handoff_packet" in HANDBACK_REQUEST_FIELDS
+    assert "worker_handoff_packet" in ownership_mod.REQUEST_RUNTIME_ONLY_FIELDS
 
     base = _request([_file()], task_id="task_kv_1")
     # Exact pre-1.4 payload shape without a knowledge_view key produces the identical digest.
@@ -966,10 +978,36 @@ async def test_request_and_answer_context_id_vouch_referenced_conversations_and_
     refs_a = [ConversationReferenceV1(conversation_id="conv_prev_1"), ConversationReferenceV1(conversation_id="conv_prev_2")]
     refs_b = [ConversationReferenceV1(conversation_id="conv_prev_2"), ConversationReferenceV1(conversation_id="conv_prev_1")]
 
-    from custom_messages.contracts.worker_handback_v1 import HANDBACK_REQUEST_FIELDS
+    from custom_messages.contracts.worker_handback_v1 import (
+        HANDBACK_DELEGATION_ONLY_FIELDS,
+        HANDBACK_REQUEST_FIELDS,
+    )
+    from custom_messages.contracts.worker_handoff_v1 import WorkerHandoffPacketV1
 
-    assert HANDBACK_REQUEST_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
+    assert HANDBACK_REQUEST_FIELDS - HANDBACK_DELEGATION_ONLY_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
     assert "referenced_conversations" in HANDBACK_REQUEST_FIELDS
+    assert "worker_handoff_packet" in ownership_mod.REQUEST_RUNTIME_ONLY_FIELDS
+    assert "worker_handoff_packet" not in ownership_mod._ALLOWED_REQUEST_FIELDS
+
+    # A top-level person request carrying worker_handoff_packet must be refused by gateway admission.
+    smuggled_req = _request([_file()], task_id="task_smuggled_handoff").model_copy(
+        update={
+            "worker_handoff_packet": WorkerHandoffPacketV1(
+                root_task_id="task_smuggled_handoff",
+                parent_task_id="task_smuggled_handoff",
+                contract_summary="Smuggled handoff packet",
+            )
+        }
+    )
+    smuggled_sender = _sent(
+        context_id=request_context_id(smuggled_req, conversation_id="conv_1"),
+        issuer="gateway",
+        issuer_roles=("gateway",),
+        root_task_id="task_smuggled_handoff",
+        conversation_id=None,
+    )
+    smuggled_decision = task_request_access(sender=smuggled_sender, task=smuggled_req, conversation_id="conv_1")
+    assert (smuggled_decision.allowed, smuggled_decision.reason) == (False, "unexpected_request_fields")
 
     # Empty referenced_conversations preserves exact pre-1.7 digest.
     req_base = _request([_file()], task_id="task_ref_1")
