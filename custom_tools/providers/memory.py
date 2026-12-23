@@ -1201,6 +1201,7 @@ def _tag_turn(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any
             canonical_user_id=person,
             source="agent_tool",
             created_by_agent_id=getattr(agent, "id", None),
+            tag_kind="manual",
         )
         for tag in normalize_topic_tags(inputs["tags"])
     ]

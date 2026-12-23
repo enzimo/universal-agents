@@ -26,7 +26,23 @@ from ua_kernel.redaction import redact_text
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from id_generation import new_id
-from topic_tags import TOPIC_TAG_MAX, normalize_topic_tag, normalize_topic_tags
+from topic_tags import (
+    SCOPE_KIND_PERSONAL,
+    TAG_KIND_PRECEDENCE,
+    TAG_KIND_SEMANTIC,
+    TOPIC_TAG_MAX,
+    TURN_SIGNAL_CARRIER_STATUS,
+    TURN_SIGNAL_CARRIER_TAG,
+    TopicTagInputError,
+    VALID_SCOPE_KINDS,
+    VALID_TAG_KINDS,
+    is_noisy_structural_tag,
+    is_structural_tag,
+    normalize_search_filter_tag,
+    normalize_tag_for_kind,
+    normalize_topic_tag,
+    normalize_topic_tags,
+)
 from storage.delegated_task_repository import OPEN_DELEGATED_STATUSES
 from storage.operation_outcomes import (
     CommandOutcome, StoredOutcome, ensure_outcome_table, stored_outcome, save_refusal, purge_expired,
@@ -784,9 +800,44 @@ class ConversationRepository(Protocol):
         canonical_user_id: Optional[str] = None,
         source: str = "manual",
         created_by_agent_id: Optional[str] = None,
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+        tag_kind: str = TAG_KIND_SEMANTIC,
+        from_tainted_turn: bool = False,
+        signal_flags: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]: ...
 
     def list_turn_tags(self, *, conversation_id: str, turn_index: int) -> list[dict[str, Any]]: ...
+
+    def persist_turn_tags_if_turn_alive(
+        self,
+        *,
+        conversation_id: str,
+        turn_index: int,
+        tags: Sequence[str] = (),
+        team_id: Optional[str] = None,
+        canonical_user_id: Optional[str] = None,
+        expected_owner_canonical_user_id: Optional[str] = None,
+        source: str = "system1_semantic",
+        created_by_agent_id: Optional[str] = None,
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+        tag_kind: str = TAG_KIND_SEMANTIC,
+        from_tainted_turn: bool = False,
+        signal_flags: Optional[Mapping[str, Any]] = None,
+        max_tags: int = 10,
+    ) -> dict[str, Any]: ...
+
+    def get_turn_signal_flags(
+        self, *, conversation_id: str, turn_index: int
+    ) -> Optional[dict[str, Any]]: ...
+
+    def list_recent_person_turn_tags(
+        self,
+        *,
+        team_id: Optional[str] = None,
+        canonical_user_id: str,
+        limit: int = 20,
+        include_tainted: bool = False,
+    ) -> list[dict[str, Any]]: ...
 
     def get_memory_review_window(
         self,
@@ -1173,11 +1224,43 @@ class _RelationalConversationRepository:
                     source TEXT NOT NULL DEFAULT 'manual',
                     status TEXT NOT NULL DEFAULT 'active',
                     created_by_agent_id TEXT,
+                    scope_kind TEXT NOT NULL DEFAULT 'personal',
+                    tag_kind TEXT NOT NULL DEFAULT 'semantic',
+                    from_tainted_turn INTEGER NOT NULL DEFAULT 0,
+                    signal_flags_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (conversation_id, turn_index, tag)
                 )
                 """
+            )
+            ensure_column(
+                conn,
+                "conversation_turn_tags",
+                "scope_kind",
+                "TEXT NOT NULL DEFAULT 'personal'",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "conversation_turn_tags",
+                "tag_kind",
+                "TEXT NOT NULL DEFAULT 'semantic'",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "conversation_turn_tags",
+                "from_tainted_turn",
+                "INTEGER NOT NULL DEFAULT 0",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "conversation_turn_tags",
+                "signal_flags_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+                logger=self._logger,
             )
             conn.execute(
                 """
@@ -2988,6 +3071,128 @@ class _RelationalConversationRepository:
             item["matched_tags"].append(row["tag"])
         return list(grouped.values())[:safe_limit]
 
+    @staticmethod
+    def _validate_scope_and_kind(scope_kind: str, tag_kind: str) -> tuple[str, str]:
+        clean_scope = str(scope_kind or SCOPE_KIND_PERSONAL).strip().lower()
+        if clean_scope not in VALID_SCOPE_KINDS:
+            raise ValueError(f"Unsupported scope_kind: {clean_scope!r}")
+        clean_kind = str(tag_kind or TAG_KIND_SEMANTIC).strip().lower()
+        if clean_kind not in VALID_TAG_KINDS:
+            raise ValueError(f"Unsupported tag_kind: {clean_kind!r}")
+        return clean_scope, clean_kind
+
+    @staticmethod
+    def _encode_signal_flags(
+        existing_json: Optional[str],
+        incoming: Optional[Mapping[str, Any]],
+    ) -> str:
+        merged: dict[str, Any] = {}
+        if existing_json:
+            parsed = _json_loads(existing_json, {})
+            if isinstance(parsed, dict):
+                merged.update(parsed)
+        if incoming is not None:
+            for key, value in incoming.items():
+                merged[str(key)] = value
+        return json.dumps(merged, ensure_ascii=True, sort_keys=True)
+
+    def _upsert_turn_tag_on_conn(
+        self,
+        conn: Any,
+        *,
+        conversation_id: str,
+        turn_index: int,
+        normalized_tag: str,
+        team_id: Optional[str],
+        canonical_user_id: Optional[str],
+        source: str,
+        status: str,
+        created_by_agent_id: Optional[str],
+        scope_kind: str,
+        tag_kind: str,
+        from_tainted_turn: bool,
+        signal_flags: Optional[Mapping[str, Any]],
+        now_ts: str,
+    ) -> None:
+        b = self._dialect.bind
+        existing = conn.execute(
+            f"""
+            SELECT conversation_id, turn_index, tag, source, scope_kind, tag_kind,
+                   from_tainted_turn, signal_flags_json
+            FROM conversation_turn_tags
+            WHERE conversation_id = {b} AND turn_index = {b} AND tag = {b}
+            """,
+            (conversation_id, int(turn_index), normalized_tag),
+        ).fetchone()
+        clean_user = str(canonical_user_id or "").strip()
+        if existing is None:
+            flags_json = self._encode_signal_flags(None, signal_flags)
+            conn.execute(
+                f"""
+                INSERT INTO conversation_turn_tags (
+                    conversation_id, turn_index, tag, team_id, canonical_user_id, source,
+                    status, created_by_agent_id, scope_kind, tag_kind, from_tainted_turn,
+                    signal_flags_json, created_at, updated_at
+                ) VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b})
+                """,
+                (
+                    conversation_id,
+                    int(turn_index),
+                    normalized_tag,
+                    team_id,
+                    clean_user,
+                    source or "manual",
+                    status,
+                    created_by_agent_id,
+                    scope_kind,
+                    tag_kind,
+                    1 if from_tainted_turn else 0,
+                    flags_json,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+            return
+
+        # Enforce precedence (manual > structural > semantic) and monotonic taint.
+        existing_kind = str(existing["tag_kind"] or TAG_KIND_SEMANTIC).strip().lower()
+        existing_rank = TAG_KIND_PRECEDENCE.get(existing_kind, 1)
+        incoming_rank = TAG_KIND_PRECEDENCE.get(tag_kind, 1)
+        if existing_rank > incoming_rank:
+            effective_kind = existing_kind
+            effective_source = str(existing["source"] or source or "manual")
+            effective_scope = str(existing["scope_kind"] or scope_kind)
+        else:
+            effective_kind = tag_kind
+            effective_source = source or "manual"
+            effective_scope = scope_kind
+        effective_tainted = 1 if (bool(existing["from_tainted_turn"]) or bool(from_tainted_turn)) else 0
+        flags_json = self._encode_signal_flags(existing["signal_flags_json"], signal_flags)
+        conn.execute(
+            f"""
+            UPDATE conversation_turn_tags
+            SET team_id = {b}, canonical_user_id = {b}, source = {b}, status = {b},
+                created_by_agent_id = {b}, scope_kind = {b}, tag_kind = {b},
+                from_tainted_turn = {b}, signal_flags_json = {b}, updated_at = {b}
+            WHERE conversation_id = {b} AND turn_index = {b} AND tag = {b}
+            """,
+            (
+                team_id,
+                clean_user,
+                effective_source,
+                status,
+                created_by_agent_id,
+                effective_scope,
+                effective_kind,
+                effective_tainted,
+                flags_json,
+                now_ts,
+                conversation_id,
+                int(turn_index),
+                normalized_tag,
+            ),
+        )
+
     def tag_turn(
         self,
         *,
@@ -2998,69 +3203,211 @@ class _RelationalConversationRepository:
         canonical_user_id: Optional[str] = None,
         source: str = "manual",
         created_by_agent_id: Optional[str] = None,
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+        tag_kind: str = TAG_KIND_SEMANTIC,
+        from_tainted_turn: bool = False,
+        signal_flags: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
-        normalized_tag = normalize_topic_tag(tag)
+        clean_scope, clean_kind = self._validate_scope_and_kind(scope_kind, tag_kind)
+        normalized_tag = normalize_tag_for_kind(tag, tag_kind=clean_kind)
         now_ts = utc_now_iso()
         with self._connect() as conn:
-            existing = conn.execute(
-                f"""
-                SELECT conversation_id, turn_index, tag
-                FROM conversation_turn_tags
-                WHERE conversation_id = {self._dialect.bind} AND turn_index = {self._dialect.bind} AND tag = {self._dialect.bind}
-                """,
-                (conversation_id, int(turn_index), normalized_tag),
-            ).fetchone()
-            if existing is None:
-                conn.execute(
-                    f"""
-                    INSERT INTO conversation_turn_tags (
-                        conversation_id, turn_index, tag, team_id, canonical_user_id, source,
-                        status, created_by_agent_id, created_at, updated_at
-                    ) VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
-                    """,
-                    (
-                        conversation_id,
-                        int(turn_index),
-                        normalized_tag,
-                        team_id,
-                        str(canonical_user_id or "").strip(),
-                        source or "manual",
-                        "active",
-                        created_by_agent_id,
-                        now_ts,
-                        now_ts,
-                    ),
-                )
-            else:
-                conn.execute(
-                    f"""
-                    UPDATE conversation_turn_tags
-                    SET team_id = {self._dialect.bind}, canonical_user_id = {self._dialect.bind}, source = {self._dialect.bind}, status = {self._dialect.bind},
-                        created_by_agent_id = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                    WHERE conversation_id = {self._dialect.bind} AND turn_index = {self._dialect.bind} AND tag = {self._dialect.bind}
-                    """,
-                    (
-                        team_id,
-                        str(canonical_user_id or "").strip(),
-                        source or "manual",
-                        "active",
-                        created_by_agent_id,
-                        now_ts,
-                        conversation_id,
-                        int(turn_index),
-                        normalized_tag,
-                    ),
-                )
+            self._upsert_turn_tag_on_conn(
+                conn,
+                conversation_id=conversation_id,
+                turn_index=int(turn_index),
+                normalized_tag=normalized_tag,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                source=source or "manual",
+                status="active",
+                created_by_agent_id=created_by_agent_id,
+                scope_kind=clean_scope,
+                tag_kind=clean_kind,
+                from_tainted_turn=bool(from_tainted_turn),
+                signal_flags=signal_flags,
+                now_ts=now_ts,
+            )
             conn.commit()
         tags = self.list_turn_tags(conversation_id=conversation_id, turn_index=int(turn_index))
         return next(item for item in tags if item["tag"] == normalized_tag)
+
+    def persist_turn_tags_if_turn_alive(
+        self,
+        *,
+        conversation_id: str,
+        turn_index: int,
+        tags: Sequence[str] = (),
+        team_id: Optional[str] = None,
+        canonical_user_id: Optional[str] = None,
+        expected_owner_canonical_user_id: Optional[str] = None,
+        source: str = "system1_semantic",
+        created_by_agent_id: Optional[str] = None,
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+        tag_kind: str = TAG_KIND_SEMANTIC,
+        from_tainted_turn: bool = False,
+        signal_flags: Optional[Mapping[str, Any]] = None,
+        max_tags: int = 10,
+    ) -> dict[str, Any]:
+        """Atomically persist tags and turn-level signal flags only while the turn still exists with the same owner.
+
+        Follows the canonical lock order (``conversation_task_links`` -> ``conversation_turn_tags``)
+        so concurrent history clean-up or person departure cannot race and leave orphaned rows.
+        """
+
+        clean_scope, clean_kind = self._validate_scope_and_kind(scope_kind, tag_kind)
+        safe_limit = max(1, min(int(max_tags or 10), 20))
+        normalized_tags: list[str] = []
+        seen: set[str] = set()
+        for raw_tag in tags:
+            if len(normalized_tags) >= safe_limit:
+                break
+            try:
+                norm = normalize_tag_for_kind(str(raw_tag or ""), tag_kind=clean_kind)
+            except TopicTagInputError:
+                self._logger.debug(
+                    "Skipped invalid, overlong, or secret-matching turn tag candidate. "
+                    "event=turn_tag_candidate_skipped conversation_id=%s turn_index=%s tag_kind=%s",
+                    conversation_id,
+                    int(turn_index),
+                    clean_kind,
+                )
+                continue
+            if norm not in seen:
+                seen.add(norm)
+                normalized_tags.append(norm)
+
+        if not normalized_tags and signal_flags is None:
+            return {"persisted": False, "tags": [], "signals_persisted": False}
+
+        now_ts = utc_now_iso()
+        b = self._dialect.bind
+        lock_clause = self._dialect.for_update
+        with self._connect() as conn:
+            turn_row = conn.execute(
+                f"""
+                SELECT owner_canonical_user_id
+                FROM conversation_task_links
+                WHERE conversation_id = {b} AND turn_index = {b}
+                {lock_clause}
+                """,
+                (conversation_id, int(turn_index)),
+            ).fetchone()
+            if turn_row is None:
+                self._logger.info(
+                    "Dropped late turn tag write because conversation turn no longer exists. "
+                    "event=turn_tag_write_dropped_missing_or_moved_turn conversation_id=%s turn_index=%s reason=missing_turn",
+                    conversation_id,
+                    int(turn_index),
+                )
+                return {"persisted": False, "tags": [], "signals_persisted": False}
+
+            current_owner = str(turn_row["owner_canonical_user_id"] or "").strip()
+            if expected_owner_canonical_user_id is not None:
+                expected_owner = str(expected_owner_canonical_user_id or "").strip()
+                if current_owner != expected_owner:
+                    self._logger.info(
+                        "Dropped late turn tag write because turn owner changed. "
+                        "event=turn_tag_write_dropped_missing_or_moved_turn conversation_id=%s turn_index=%s reason=owner_mismatch",
+                        conversation_id,
+                        int(turn_index),
+                    )
+                    return {"persisted": False, "tags": [], "signals_persisted": False}
+
+            for norm in normalized_tags:
+                self._upsert_turn_tag_on_conn(
+                    conn,
+                    conversation_id=conversation_id,
+                    turn_index=int(turn_index),
+                    normalized_tag=norm,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                    source=source,
+                    status="active",
+                    created_by_agent_id=created_by_agent_id,
+                    scope_kind=clean_scope,
+                    tag_kind=clean_kind,
+                    from_tainted_turn=bool(from_tainted_turn),
+                    signal_flags=signal_flags,
+                    now_ts=now_ts,
+                )
+
+            signals_persisted = False
+            if signal_flags is not None:
+                self._upsert_turn_tag_on_conn(
+                    conn,
+                    conversation_id=conversation_id,
+                    turn_index=int(turn_index),
+                    normalized_tag=TURN_SIGNAL_CARRIER_TAG,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                    source=source,
+                    status=TURN_SIGNAL_CARRIER_STATUS,
+                    created_by_agent_id=created_by_agent_id,
+                    scope_kind=clean_scope,
+                    tag_kind=TAG_KIND_SEMANTIC,
+                    from_tainted_turn=bool(from_tainted_turn),
+                    signal_flags=signal_flags,
+                    now_ts=now_ts,
+                )
+                signals_persisted = True
+
+            conn.commit()
+        return {
+            "persisted": True,
+            "tags": normalized_tags,
+            "signals_persisted": signals_persisted,
+        }
+
+    def get_turn_signal_flags(
+        self, *, conversation_id: str, turn_index: int
+    ) -> Optional[dict[str, Any]]:
+        """Read the canonical turn-level triage flags stored on the reserved carrier row."""
+
+        b = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT conversation_id, turn_index, team_id, canonical_user_id, source, status,
+                       scope_kind, tag_kind, from_tainted_turn, signal_flags_json,
+                       created_at, updated_at
+                FROM conversation_turn_tags
+                WHERE conversation_id = {b}
+                  AND turn_index = {b}
+                  AND tag = {b}
+                  AND status = {b}
+                """,
+                (
+                    conversation_id,
+                    int(turn_index),
+                    TURN_SIGNAL_CARRIER_TAG,
+                    TURN_SIGNAL_CARRIER_STATUS,
+                ),
+            ).fetchone()
+        if row is None:
+            return None
+        parsed_flags = _json_loads(row["signal_flags_json"], {})
+        return {
+            "conversation_id": row["conversation_id"],
+            "turn_index": int(row["turn_index"]),
+            "team_id": row["team_id"],
+            "canonical_user_id": row["canonical_user_id"],
+            "source": row["source"],
+            "scope_kind": row["scope_kind"],
+            "from_tainted_turn": bool(row["from_tainted_turn"]),
+            "signal_flags": parsed_flags if isinstance(parsed_flags, dict) else {},
+            "signal_flags_json": row["signal_flags_json"] or "{}",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
 
     def list_turn_tags(self, *, conversation_id: str, turn_index: int) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT conversation_id, turn_index, tag, team_id, canonical_user_id, source, status,
-                       created_by_agent_id, created_at, updated_at
+                       created_by_agent_id, scope_kind, tag_kind, from_tainted_turn,
+                       signal_flags_json, created_at, updated_at
                 FROM conversation_turn_tags
                 WHERE conversation_id = {self._dialect.bind} AND turn_index = {self._dialect.bind} AND status = {self._dialect.bind}
                 ORDER BY tag ASC
@@ -3068,6 +3415,67 @@ class _RelationalConversationRepository:
                 (conversation_id, int(turn_index), "active"),
             ).fetchall()
         return self._visible_topic_tags(rows)
+
+    def list_recent_person_turn_tags(
+        self,
+        *,
+        team_id: Optional[str] = None,
+        canonical_user_id: str,
+        limit: int = 20,
+        include_tainted: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return a person's recent personal turn tags with taint metadata (excluding tainted by default)."""
+
+        owner = str(canonical_user_id or "").strip()
+        if not owner:
+            return []
+        safe_limit = max(1, min(int(limit or 20), 100))
+        b = self._dialect.bind
+        where_parts = [
+            f"tnt.status = {b}",
+            f"tnt.scope_kind = {b}",
+            f"ct.owner_canonical_user_id = {b}",
+            f"(tnt.canonical_user_id = '' OR tnt.canonical_user_id = {b})",
+            f"LENGTH(tnt.tag) <= {TOPIC_TAG_MAX}",
+        ]
+        params: list[Any] = ["active", SCOPE_KIND_PERSONAL, owner, owner]
+        if team_id:
+            where_parts.append(f"(tnt.team_id = {b} OR ct.team_id = {b})")
+            params.extend([team_id, team_id])
+        if not include_tainted:
+            where_parts.append("tnt.from_tainted_turn = 0")
+        where_sql = " AND ".join(where_parts)
+        query = f"""
+            SELECT tnt.tag,
+                   MAX(tnt.from_tainted_turn) AS from_tainted_turn,
+                   COUNT(*) AS use_count,
+                   MAX(tnt.updated_at) AS updated_at
+            FROM conversation_turn_tags tnt
+            JOIN conversation_threads ct ON ct.conversation_id = tnt.conversation_id
+            WHERE {where_sql}
+            GROUP BY tnt.tag
+            ORDER BY updated_at DESC, use_count DESC, tnt.tag ASC
+            LIMIT {b}
+        """
+        params.append(safe_limit * 2)
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            tag = str(row["tag"] or "").strip()
+            if not tag or is_noisy_structural_tag(tag):
+                continue
+            results.append(
+                {
+                    "tag": tag,
+                    "from_tainted_turn": bool(row["from_tainted_turn"]),
+                    "use_count": int(row["use_count"] or 0),
+                    "updated_at": row["updated_at"],
+                }
+            )
+            if len(results) >= safe_limit:
+                break
+        return results
 
     def _batch_latest_epoch_summaries_on_conn(
         self,
@@ -3518,6 +3926,21 @@ class _RelationalConversationRepository:
     ) -> bool:
         if not query_tokens:
             return True
+        searchable_semantic_tags: list[str] = []
+        exact_structural_values: set[str] = set()
+        for tag in turn_tags:
+            clean = str(tag or "").strip()
+            if not clean or is_noisy_structural_tag(clean):
+                continue
+            if is_structural_tag(clean):
+                cf = clean.casefold()
+                exact_structural_values.add(cf)
+                _, value_part = cf.split(":", 1)
+                if value_part:
+                    exact_structural_values.add(value_part)
+            else:
+                searchable_semantic_tags.append(clean)
+
         haystack = "\n".join(
             part
             for part in (
@@ -3525,11 +3948,14 @@ class _RelationalConversationRepository:
                 str(row["synopsis_markdown"] or ""),
                 epoch_summary,
                 " ".join(thread_tags),
-                " ".join(turn_tags),
+                " ".join(searchable_semantic_tags),
             )
             if part
         ).casefold()
-        return all(tok in haystack for tok in query_tokens)
+        return all(
+            (tok in haystack) or (tok in exact_structural_values)
+            for tok in query_tokens
+        )
 
     @staticmethod
     def _dedupe_tags(tags: Optional[Sequence[str]]) -> list[str]:
@@ -3539,7 +3965,7 @@ class _RelationalConversationRepository:
             clean_tag = str(raw_tag or "").strip()
             if not clean_tag:
                 continue
-            normalized = normalize_topic_tag(clean_tag)
+            normalized = normalize_search_filter_tag(clean_tag)
             if normalized not in seen:
                 normalized_tags.append(normalized)
                 seen.add(normalized)
@@ -3552,13 +3978,23 @@ class _RelationalConversationRepository:
         filter_tags: Sequence[str],
         query_tokens: Sequence[str],
     ) -> list[str]:
-        """Put tags matching the explicit tag filter or any query token first before capping."""
+        """Put tags matching the explicit tag filter or any query token first before capping.
+
+        Excludes high-frequency ``tool:`` and ``worker:`` structural tags unless explicitly filtered.
+        """
         filter_set = set(filter_tags)
         prioritized: list[str] = []
         rest: list[str] = []
         for tag in dict.fromkeys(tags):
+            if is_noisy_structural_tag(tag) and tag not in filter_set:
+                continue
             tag_cf = tag.casefold()
-            if tag in filter_set or any(tok in tag_cf for tok in query_tokens):
+            if tag in filter_set or (
+                not is_structural_tag(tag) and any(tok in tag_cf for tok in query_tokens)
+            ) or (
+                is_structural_tag(tag)
+                and any(tok in (tag_cf, tag_cf.split(":", 1)[1]) for tok in query_tokens)
+            ):
                 prioritized.append(tag)
             else:
                 rest.append(tag)
@@ -3888,6 +4324,11 @@ class _RelationalConversationRepository:
         payload = dict(row)
         if "turn_index" in payload and payload["turn_index"] is not None:
             payload["turn_index"] = int(payload["turn_index"])
+        if "from_tainted_turn" in payload:
+            payload["from_tainted_turn"] = bool(payload["from_tainted_turn"])
+        if "signal_flags_json" in payload:
+            parsed = _json_loads(payload["signal_flags_json"], {})
+            payload["signal_flags"] = parsed if isinstance(parsed, dict) else {}
         return payload
 
     def offload_large_text(
