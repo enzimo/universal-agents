@@ -864,8 +864,8 @@ def _replay(msg_id: str, kind: str = "task.question") -> ReplayAdmission:
         kind=kind,
         frame_digest=f"digest_{msg_id}",
         idempotency_key=f"idem_{msg_id}",
-        admitted_at_utc=format_timestamp(NOW),
-        keep_until_utc=format_timestamp(NOW + timedelta(hours=1)),
+        admitted_at_utc=NOW,
+        keep_until_utc=NOW + timedelta(hours=1),
     )
 
 
@@ -2426,3 +2426,597 @@ async def test_peer_question_reply_failures_isolate_waiting_worker_task(
     )
     assert q3_lbl is not None and q3_lbl.state == "closed"
     assert any("event=peer_question_reply_failed_closed" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_peer_question_turn_limits_and_failover_keep_waiting_task_untouched(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Overload, tool-call limit, and post-tool failover on a peer question never pause or requeue a WAITING task."""
+
+    from unittest.mock import patch
+
+    from access_catalog.tool_call_limits import ToolCallLimitExceeded
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_messages.enums import ProgressState
+    from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_limit_1"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    async def _setup_waiting_case(name: str, *, max_auto_attempts: int = 2) -> tuple[Any, TaskManager, WorkLedger, Any, _CaptureJS, Any]:
+        sub_dir = tmp_path / name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        tm = TaskManager(db_path=str(sub_dir / "worker_b.db"))
+        with (
+            patch("custom_agents.strands_agent.Agent"),
+            patch(
+                "custom_agents.strands_agent.UniversalAgent.configure_model",
+                return_value=_approx_model(),
+            ),
+        ):
+            agent = UniversalAgent(
+                id="worker_b",
+                name="worker_b",
+                role="Worker",
+                tools=[],
+                team_id=TEAM,
+                named_agent_type=type_a,
+                is_team_lead=False,
+                task_manager=tm,
+                instance_root=str(sub_dir / "instance_b"),
+                turn_action_outbox={
+                    "max_auto_attempts": max_auto_attempts,
+                    "initial_retry_delay_seconds": 60.0,
+                    "max_retry_delay_seconds": 60.0,
+                    "retry_jitter_ratio": 0.0,
+                },
+            )
+        tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+        tm.runtime_state_store.save_task_runtime(
+            owner_agent_id="worker_b",
+            owner_agent_name="worker_b",
+            team_id=TEAM,
+            owner_named_agent_type=type_a,
+            runtime_state_json=json.dumps({"schema_version": 3}),
+            expect_existing=False,
+            thread_changes=ThreadRecordChanges(
+                upsert_records=(
+                    TaskThreadRecordRow(
+                        team_id=TEAM,
+                        owner_agent_id="worker_b",
+                        task_id="sub_b",
+                        requester_target="agent",
+                        requester_id="lead_1",
+                        requester_role="lead",
+                        person_ref=None,
+                        delivery_ref=None,
+                        delivery_edge=None,
+                        root_task_id=root_id,
+                        parent_task_id=root_id,
+                        origin="delegation",
+                        authority_token_id=None,
+                        authority_bound_type=None,
+                        authority_bound_id=None,
+                        authority_schedule_id=None,
+                        topology="same_type_peers",
+                        intent_version=1,
+                        conversation_id="conv_peer_limit",
+                        status="open",
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    ),
+                )
+            ),
+        )
+        tm.add_task(
+            Task(
+                task_id="sub_b",
+                parent_task_id=root_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Inspect parser branch",
+                worker_handoff_packet=WorkerHandoffPacketV1(
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    intent_version=1,
+                    domain_profile="coding",
+                    contract_summary="Intent: Fix parser | Assignment: Inspect parser branch",
+                ),
+            ),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+            MessageMeta(conversation_id="conv_peer_limit", requester_type=RequesterType.AGENT_REQUESTER),
+            owner_person_id="person_alice",
+        )
+        assert tm.get_next_task_to_process() == "sub_b"
+        tm.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+        ledger = WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+        ledger.register_task(
+            task_id="sub_b",
+            root_task_id=root_id,
+            intent_version=1,
+            intent_text="Fix parser",
+            durable=True,
+        )
+        bridge, capture = _make_real_peer_bridge(
+            sub_dir,
+            db_name="bridge_b.db",
+            agent_id="worker_b",
+            identity=fx["w_b"],
+            runtime_state_store=tm.runtime_state_store,
+            team_view_reader=team_view,
+            task_info_lookup=tm.get_task_info,
+        )
+        agent.protocol1.work_bridge = bridge
+        handler = AgentBridgeSetupAndEscalationHandler(
+            SimpleNamespace(
+                agent=agent,
+                team_id=TEAM,
+                agent_id="worker_b",
+                is_lead=False,
+                logger=agent.logger,
+                team_custody_repo=None,
+                replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+                person_resolver=lambda _r: None,
+                bridge=bridge,
+                resolve_team_lead_id=lambda: "lead_1",
+            ),
+            custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+            on_admitted=lambda: None,
+        )
+        return agent, tm, ledger, bridge, capture, handler
+
+    def _assert_waiting_and_no_lead_message(tm: TaskManager, capture: _CaptureJS) -> None:
+        info = tm.get_task_info("sub_b")
+        assert info is not None
+        assert info.state == ProgressState.WAITING
+        assert tm.get_next_task_to_process() is None
+        assert tm.task_state.runtime_resume_directives.get("sub_b") is None
+        assert capture.published == []
+
+    def _cancel_timers(agent_obj: Any) -> None:
+        for timer in list(agent_obj.pending_work.timers):
+            timer.cancel()
+        agent_obj.pending_work.timers.clear()
+
+    # 1. 429 overload during peer question never pauses sub_b or messages lead_1.
+    agent_ov, tm_ov, ledger_ov, _bridge_ov, capture_ov, handler_ov = await _setup_waiting_case(
+        "overload", max_auto_attempts=2
+    )
+    q_ov = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_overload_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Overload check?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler_ov.handle_task_question(
+        decode_agent_task_question(q_ov, receiver_agent_id="worker_b"),
+        q_ov,
+        _replay("m_ov_1"),
+    ) is ReplayStatus.NEW
+    assert len(agent_ov.deferred_inbox) == 1
+
+    async def _raise_429(turn: Any) -> None:
+        _ = turn
+        raise RuntimeError("429 Too Many Requests: provider overloaded")
+
+    agent_ov.turn_executor._invoke_model = _raise_429  # type: ignore[method-assign]
+    async def _dispatch_ov(env: MessageEnvelope) -> None:
+        await _handle_task_query_message(agent_ov, env.msg_content, env.msg_header, env.msg_meta)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        # Attempt 1: retained in real deferred inbox, sub_b stays WAITING, nothing sent to lead_1.
+        await agent_ov.deferred_inbox.drain(dispatch=_dispatch_ov, available=lambda: True)
+        _cancel_timers(agent_ov)
+        assert len(agent_ov.deferred_inbox) == 1
+        _assert_waiting_and_no_lead_message(tm_ov, capture_ov)
+        ov_lbl = ledger_ov.get_label_by_record_id(
+            label_kind=LABEL_KIND_QUESTION, record_id="pq_overload_1", task_id="sub_b"
+        )
+        assert ov_lbl is not None and ov_lbl.state == "open"
+
+        # Attempt 2 (exhausted): closes label with warning, removes from inbox, sub_b still WAITING.
+        await agent_ov.deferred_inbox.drain(dispatch=_dispatch_ov, available=lambda: True)
+        _cancel_timers(agent_ov)
+        assert len(agent_ov.deferred_inbox) == 0
+        _assert_waiting_and_no_lead_message(tm_ov, capture_ov)
+        ov_lbl_closed = ledger_ov.get_label_by_record_id(
+            label_kind=LABEL_KIND_QUESTION, record_id="pq_overload_1", task_id="sub_b"
+        )
+        assert ov_lbl_closed is not None and ov_lbl_closed.state == "closed"
+        assert any("event=peer_question_turn_failed_closed" in rec.message for rec in caplog.records)
+
+    # 2. ToolCallLimitExceeded during peer question closes label without pausing sub_b or messaging lead_1.
+    agent_tc, tm_tc, ledger_tc, _bridge_tc, capture_tc, handler_tc = await _setup_waiting_case("tool_limit")
+    q_tc = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_tool_limit_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Tool limit check?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler_tc.handle_task_question(
+        decode_agent_task_question(q_tc, receiver_agent_id="worker_b"),
+        q_tc,
+        _replay("m_tc_1"),
+    ) is ReplayStatus.NEW
+
+    async def _raise_tool_limit(turn: Any) -> None:
+        _ = turn
+        raise ToolCallLimitExceeded(
+            max_tool_calls=5,
+            observed_tool_calls=6,
+            tool_sequence=["shell"],
+            last_attempted_tool="shell",
+        )
+
+    agent_tc.turn_executor._invoke_model = _raise_tool_limit  # type: ignore[method-assign]
+    async def _dispatch_tc(env: MessageEnvelope) -> None:
+        await _handle_task_query_message(agent_tc, env.msg_content, env.msg_header, env.msg_meta)
+
+    await agent_tc.deferred_inbox.drain(dispatch=_dispatch_tc, available=lambda: True)
+    _cancel_timers(agent_tc)
+    assert len(agent_tc.deferred_inbox) == 0
+    _assert_waiting_and_no_lead_message(tm_tc, capture_tc)
+    tc_lbl = ledger_tc.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_tool_limit_1", task_id="sub_b"
+    )
+    assert tc_lbl is not None and tc_lbl.state == "closed"
+
+    # 3. Provider failover after tool use (retry_inline=False) never requeues sub_b or sets a resume directive.
+    agent_fo, tm_fo, _ledger_fo, _bridge_fo, capture_fo, _handler_fo = await _setup_waiting_case("failover")
+    fake_outcome = SimpleNamespace(
+        retry_inline=False,
+        from_candidate=SimpleNamespace(key="primary", provider="openai", model_id="m1"),
+        to_candidate=SimpleNamespace(key="fallback", provider="anthropic", model_id="m2"),
+        selection_reason="provider_overload",
+        reason="provider_overload",
+        notice="Switched to fallback model",
+    )
+    from dataclasses import replace as dc_replace
+
+    agent_fo.turn_executor.effects = dc_replace(
+        agent_fo.turn_executor.effects,
+        handle_provider_failure=AsyncMock(return_value=fake_outcome),
+    )
+    peer_query = TaskQuery(
+        task_query_id="pq_failover_1",
+        query_type=MessageMetaType.REQUEST,
+        parent_task_id="sub_a",
+        message="Failover check?",
+    )
+    peer_meta = MessageMeta(
+        requester_type=RequesterType.AGENT_REQUESTER,
+        peer_edge={
+            "root_task_id": root_id,
+            "topology": "same_type_peers",
+            "sender_agent_type": type_a,
+            "target_agent_type": type_a,
+            "answering_peer_question": True,
+        },
+    )
+    retried_inline = await agent_fo.turn_executor._recover_after_provider_failure(
+        error=RuntimeError("429 overloaded after tool use"),
+        task_id="sub_b",
+        tool_calls_started=True,
+        msg_content=peer_query,
+        msg_header=MessageHeader(from_agent_id="worker_a", to_routing_path="worker_b"),
+        msg_meta=peer_meta,
+        tool_call_limit_handler=None,
+        turn_state=None,
+    )
+    assert retried_inline is False
+    _assert_waiting_and_no_lead_message(tm_fo, capture_fo)
+
+
+@pytest.mark.asyncio
+async def test_peer_question_deferred_inbox_retains_transient_outage_and_stop(
+    tmp_path: Path,
+) -> None:
+    """Real deferred inbox retains a peer question across a transient model outage or stop and publishes once healthy."""
+
+    from unittest.mock import MagicMock, patch
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_messages.enums import ProgressState
+    from storage.work_ledger_sql import LABEL_KIND_QUESTION
+    from strands.agent.agent_result import AgentResult
+    from ua_kernel.task_errors import AgentStopping
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_inbox_1"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    async def _build_agent(case_name: str) -> tuple[Any, TaskManager, WorkLedger, _CaptureJS, Any]:
+        sub_dir = tmp_path / case_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        tm = TaskManager(db_path=str(sub_dir / "worker_b.db"))
+        with (
+            patch("custom_agents.strands_agent.Agent"),
+            patch(
+                "custom_agents.strands_agent.UniversalAgent.configure_model",
+                return_value=_approx_model(),
+            ),
+        ):
+            agent = UniversalAgent(
+                id="worker_b",
+                name="worker_b",
+                role="Worker",
+                tools=[],
+                team_id=TEAM,
+                named_agent_type=type_a,
+                is_team_lead=False,
+                task_manager=tm,
+                instance_root=str(sub_dir / "instance_b"),
+                turn_action_outbox={
+                    "max_auto_attempts": 3,
+                    "initial_retry_delay_seconds": 60.0,
+                    "max_retry_delay_seconds": 60.0,
+                    "retry_jitter_ratio": 0.0,
+                },
+            )
+        tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+        tm.runtime_state_store.save_task_runtime(
+            owner_agent_id="worker_b",
+            owner_agent_name="worker_b",
+            team_id=TEAM,
+            owner_named_agent_type=type_a,
+            runtime_state_json=json.dumps({"schema_version": 3}),
+            expect_existing=False,
+            thread_changes=ThreadRecordChanges(
+                upsert_records=(
+                    TaskThreadRecordRow(
+                        team_id=TEAM,
+                        owner_agent_id="worker_b",
+                        task_id="sub_b",
+                        requester_target="agent",
+                        requester_id="lead_1",
+                        requester_role="lead",
+                        person_ref=None,
+                        delivery_ref=None,
+                        delivery_edge=None,
+                        root_task_id=root_id,
+                        parent_task_id=root_id,
+                        origin="delegation",
+                        authority_token_id=None,
+                        authority_bound_type=None,
+                        authority_bound_id=None,
+                        authority_schedule_id=None,
+                        topology="same_type_peers",
+                        intent_version=1,
+                        conversation_id="conv_peer_inbox",
+                        status="open",
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    ),
+                )
+            ),
+        )
+        tm.add_task(
+            Task(
+                task_id="sub_b",
+                parent_task_id=root_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Inspect parser branch",
+                worker_handoff_packet=WorkerHandoffPacketV1(
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    intent_version=1,
+                    domain_profile="coding",
+                    contract_summary="Intent: Fix parser | Assignment: Inspect parser branch",
+                ),
+            ),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+            MessageMeta(conversation_id="conv_peer_inbox", requester_type=RequesterType.AGENT_REQUESTER),
+            owner_person_id="person_alice",
+        )
+        assert tm.get_next_task_to_process() == "sub_b"
+        tm.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+        ledger = WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+        ledger.register_task(
+            task_id="sub_b",
+            root_task_id=root_id,
+            intent_version=1,
+            intent_text="Fix parser",
+            durable=True,
+        )
+        bridge, capture = _make_real_peer_bridge(
+            sub_dir,
+            db_name="bridge_b.db",
+            agent_id="worker_b",
+            identity=fx["w_b"],
+            runtime_state_store=tm.runtime_state_store,
+            team_view_reader=team_view,
+            task_info_lookup=tm.get_task_info,
+        )
+        agent.protocol1.work_bridge = bridge
+        handler = AgentBridgeSetupAndEscalationHandler(
+            SimpleNamespace(
+                agent=agent,
+                team_id=TEAM,
+                agent_id="worker_b",
+                is_lead=False,
+                logger=agent.logger,
+                team_custody_repo=None,
+                replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+                person_resolver=lambda _r: None,
+                bridge=bridge,
+                resolve_team_lead_id=lambda: "lead_1",
+            ),
+            custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+            on_admitted=lambda: None,
+        )
+        return agent, tm, ledger, capture, handler
+
+    # 1. One transient connection outage followed by a healthy model publishes the peer answer.
+    agent1, tm1, ledger1, capture1, handler1 = await _build_agent("outage_then_ok")
+    q1 = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_outage_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Which parser?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler1.handle_task_question(
+        decode_agent_task_question(q1, receiver_agent_id="worker_b"),
+        q1,
+        _replay("m_outage_1"),
+    ) is ReplayStatus.NEW
+    assert len(agent1.deferred_inbox) == 1
+
+    calls = 0
+
+    async def _outage_then_answer(turn: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("connection reset by peer")
+        turn.result = AgentResult(
+            stop_reason="end_turn",
+            message={"role": "assistant", "content": [{"text": "Use parser_v14.py"}]},
+            metrics=MagicMock(),
+            state={},
+            structured_output=ModelWorkerTurnDecision.model_validate(
+                {
+                    "summary_for_history": "Answered colleague after transient outage",
+                    "actions": [
+                        {
+                            "action_type": "task_query",
+                            "task_query": {"query_type": "response", "message": "Use parser_v14.py"},
+                        }
+                    ],
+                }
+            ),
+        )
+
+    agent1.turn_executor._invoke_model = _outage_then_answer  # type: ignore[method-assign]
+    async def _dispatch1(env: MessageEnvelope) -> None:
+        await _handle_task_query_message(agent1, env.msg_content, env.msg_header, env.msg_meta)
+
+    # Pass 1: connection error retains message in real deferred inbox, label stays open.
+    await agent1.deferred_inbox.drain(dispatch=_dispatch1, available=lambda: True)
+    for timer in list(agent1.pending_work.timers):
+        timer.cancel()
+    agent1.pending_work.timers.clear()
+    assert calls == 1
+    assert len(agent1.deferred_inbox) == 1
+    assert capture1.published == []
+    assert tm1.get_task_info("sub_b").state == ProgressState.WAITING
+    lbl1 = ledger1.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_outage_1", task_id="sub_b"
+    )
+    assert lbl1 is not None and lbl1.state == "open"
+
+    # Pass 2: model succeeds, publishes real task.answer, drains inbox, marks label answered.
+    await agent1.deferred_inbox.drain(dispatch=_dispatch1, available=lambda: True)
+    assert calls == 2
+    assert len(agent1.deferred_inbox) == 0
+    assert len(capture1.published) == 1
+    raw_ans = json.loads(capture1.published[0][1].decode("utf-8"))
+    assert raw_ans["kind"] == "task.answer"
+    assert raw_ans["body"]["question_id"] == "pq_outage_1"
+    assert raw_ans["body"]["text"] == "Use parser_v14.py"
+    assert tm1.get_task_info("sub_b").state == ProgressState.WAITING
+    lbl1_after = ledger1.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_outage_1", task_id="sub_b"
+    )
+    assert lbl1_after is not None and lbl1_after.state == "answered"
+
+    # 2. AgentStopping leaves the peer question stored in the real deferred inbox and label open.
+    agent2, tm2, ledger2, capture2, handler2 = await _build_agent("agent_stopping")
+    q2 = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_stop_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Still open on stop?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler2.handle_task_question(
+        decode_agent_task_question(q2, receiver_agent_id="worker_b"),
+        q2,
+        _replay("m_stop_1"),
+    ) is ReplayStatus.NEW
+    assert len(agent2.deferred_inbox) == 1
+
+    async def _raise_stopping(turn: Any) -> None:
+        _ = turn
+        raise AgentStopping("worker shutting down")
+
+    agent2.turn_executor._invoke_model = _raise_stopping  # type: ignore[method-assign]
+    async def _dispatch2(env: MessageEnvelope) -> None:
+        await _handle_task_query_message(agent2, env.msg_content, env.msg_header, env.msg_meta)
+
+    await agent2.deferred_inbox.drain(dispatch=_dispatch2, available=lambda: True)
+    assert len(agent2.deferred_inbox) == 1
+    assert capture2.published == []
+    assert tm2.get_task_info("sub_b").state == ProgressState.WAITING
+    lbl2 = ledger2.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_stop_1", task_id="sub_b"
+    )
+    assert lbl2 is not None and lbl2.state == "open"

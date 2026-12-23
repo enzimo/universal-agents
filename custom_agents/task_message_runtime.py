@@ -1253,12 +1253,97 @@ async def _handle_task_query_for_parent(
                     effective_local_id,
                 )
                 return
-            except Exception as exc:  # noqa: BLE001 - isolate peer-reply failure from worker's own task
-                from custom_agents.protocol1_delegation import mark_trusted_peer_question_closed
+            except Exception as exc:  # noqa: BLE001 - classify peer-turn failure without altering local task
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+                from custom_agents.protocol1_delegation import (
+                    mark_trusted_peer_question_closed,
+                    record_trusted_peer_question_retry_attempt,
+                )
+                from custom_agents.turn_action_outbox_runtime import _turn_action_retry_delay_seconds
+                from storage.runtime_custody import RuntimeCustodyLost
+                from ua_kernel.provider_errors import (
+                    ModelStreamTimeoutError,
+                    ProviderConnectivityError,
+                    ProviderTimeoutError,
+                    classify_provider_error,
+                )
+                from ua_kernel.task_errors import AgentStopping
+                from ua_kernel.turn_errors import TurnActionRefused
+
+                if isinstance(exc, (AgentStopping, RuntimeCustodyLost)):
+                    raise
+
+                classified = classify_provider_error(exc)
+                is_transient_provider_error = (
+                    not isinstance(exc, TurnActionRefused)
+                    and (
+                        isinstance(
+                            exc,
+                            (
+                                ProviderConnectivityError,
+                                ProviderTimeoutError,
+                                ModelStreamTimeoutError,
+                                ConnectionError,
+                                TimeoutError,
+                            ),
+                        )
+                        or classified.connectivity
+                        or classified.overload
+                        or classified.timeout
+                    )
+                )
+                if is_transient_provider_error:
+                    outbox_cfg = getattr(self, "turn_action_outbox", None)
+                    raw_max_attempts = (
+                        outbox_cfg.get("max_auto_attempts", 3)
+                        if isinstance(outbox_cfg, dict)
+                        else 3
+                    )
+                    try:
+                        max_peer_attempts = max(1, int(raw_max_attempts))
+                    except (TypeError, ValueError):
+                        max_peer_attempts = 3
+                    attempts, should_retry = await asyncio.to_thread(
+                        record_trusted_peer_question_retry_attempt,
+                        self,
+                        question_id=task_query_msg.task_query_id,
+                        max_attempts=max_peer_attempts,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    if should_retry:
+                        retry_delay = (
+                            _turn_action_retry_delay_seconds(self, attempts)
+                            if isinstance(outbox_cfg, dict)
+                            else float(min(30, 2 ** attempts))
+                        )
+                        self.logger.warning(
+                            "Peer question turn failed transiently; retaining in deferred inbox for retry. "
+                            "event=peer_question_turn_retry_retained agent_id=%s question_id=%s "
+                            "local_task_id=%s attempt=%s max_attempts=%s delay_seconds=%.2f "
+                            "error_type=%s error=%s",
+                            self.id,
+                            task_query_msg.task_query_id,
+                            effective_local_id,
+                            attempts,
+                            max_peer_attempts,
+                            retry_delay,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        try:
+                            PENDING_WORK_RUNTIME_PORT.require().wake_pending_work_after(
+                                self, retry_delay
+                            )
+                        except Exception as wake_exc:  # noqa: BLE001
+                            self.logger.debug(
+                                "Skipped scheduling deferred wake for peer question retry: %s",
+                                wake_exc,
+                            )
+                        raise
 
                 self.logger.warning(
-                    "Peer question turn failed; closing peer question without modifying local task. "
-                    "event=peer_question_turn_failed agent_id=%s question_id=%s local_task_id=%s "
+                    "Peer question turn failed permanently; closing peer question without modifying local task. "
+                    "event=peer_question_turn_failed_closed agent_id=%s question_id=%s local_task_id=%s "
                     "error_type=%s error=%s",
                     self.id,
                     task_query_msg.task_query_id,

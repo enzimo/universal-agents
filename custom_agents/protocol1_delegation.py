@@ -1622,6 +1622,86 @@ def mark_trusted_peer_question_answered(
     return True
 
 
+def record_trusted_peer_question_retry_attempt(
+    agent: Any,
+    *,
+    question_id: str,
+    max_attempts: int = 3,
+    error: str = "",
+) -> tuple[int, bool]:
+    """Increment durable retry attempts for a transient peer-question turn failure.
+
+    Returns ``(attempt_count, should_retry)`` where ``should_retry`` is True while
+    ``attempt_count < max_attempts``.
+    """
+
+    clean_qid = str(question_id or "").strip()
+    limit = max(1, int(max_attempts))
+    if not clean_qid:
+        return (1, 1 < limit)
+    stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
+    prior_attempts = 0
+    if isinstance(stored, Mapping):
+        try:
+            prior_attempts = max(0, int(stored.get("turn_retry_attempts") or 0))
+        except (TypeError, ValueError):
+            prior_attempts = 0
+    attempts = prior_attempts + 1
+    patch = {
+        "turn_retry_attempts": attempts,
+        "last_turn_retry_error": str(error or "")[:200],
+        "last_turn_retry_at": datetime.now(timezone.utc).isoformat(),
+    }
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        if isinstance(existing_cached, dict):
+            existing_cached.update(patch)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    label_task_id = (
+        str(
+            (stored or {}).get("label_task_id")
+            or (stored or {}).get("local_task_id")
+            or (stored or {}).get("root_task_id")
+            or ""
+        ).strip()
+        or None
+    )
+    if (
+        team_id
+        and agent_id
+        and label_task_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            ledger.update_label_state(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+                task_id=label_task_id,
+                state="open",
+                metadata_patch=patch,
+                durable=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to persist peer-question retry attempt count. "
+                "event=peer_question_retry_count_persist_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return (attempts, attempts < limit)
+
+
 def mark_trusted_peer_question_closed(
     agent: Any,
     *,
@@ -2397,6 +2477,7 @@ __all__ = [
     "mark_trusted_peer_question_answered",
     "mark_trusted_peer_question_closed",
     "persist_trusted_peer_question_metadata",
+    "record_trusted_peer_question_retry_attempt",
     "sanitize_wire_peer_edge",
     "sanitize_wire_tool_id",
     "validate_custody_window_for_connection_class",

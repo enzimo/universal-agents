@@ -123,7 +123,7 @@ from custom_messages.contracts.envelope_v1 import (
     MessageEnvelope,
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.enums import ObjectiveWorkSessionStatus
 from custom_messages.enums import (
@@ -803,6 +803,21 @@ def _model_failover_notification_id(
     )
 
 
+def _is_peer_question_answer_turn(
+    msg_content: ContentType,
+    msg_meta: MessageMeta,
+) -> bool:
+    """Whether this turn is answering a verified colleague peer question rather than running local task work."""
+
+    raw_peer_edge = getattr(msg_meta, "peer_edge", None)
+    return bool(
+        isinstance(msg_content, TaskQuery)
+        and msg_content.query_type == MessageMetaType.REQUEST
+        and isinstance(raw_peer_edge, dict)
+        and bool(raw_peer_edge.get("answering_peer_question"))
+    )
+
+
 @dataclass
 class _TurnState:
     """Invocation-local state; retained across provider recovery and SDK replacement."""
@@ -810,6 +825,7 @@ class _TurnState:
     msg_content: ContentType
     msg_header: MessageHeader
     msg_meta: MessageMeta
+    is_peer_answer_turn: bool = field(init=False)
     prompt_content: ContentType = field(init=False)
     prompt_meta: MessageMeta = field(init=False)
     active_task_id: str | None = field(init=False)
@@ -2316,13 +2332,19 @@ class LLMTurnExecutor:
             turn_state.failover_to_model = failover_to
             turn_state.failover_reason = failover_reason
 
-        await self._notify_user_of_model_failover(
-            outcome=outcome,
-            task_id=task_id,
-            msg_content=msg_content,
-            msg_header=msg_header,
-            msg_meta=msg_meta,
+        is_peer_answer = (
+            bool(turn_state.is_peer_answer_turn)
+            if turn_state is not None
+            else _is_peer_question_answer_turn(msg_content, msg_meta)
         )
+        if not is_peer_answer:
+            await self._notify_user_of_model_failover(
+                outcome=outcome,
+                task_id=task_id,
+                msg_content=msg_content,
+                msg_header=msg_header,
+                msg_meta=msg_meta,
+            )
         if outcome.retry_inline:
             self.effects.reset_llm_conversation()
             self.effects.refresh_skills_plugins()
@@ -2332,6 +2354,10 @@ class LLMTurnExecutor:
                     self.model(), "cancel", None
                 )
             return True
+
+        if is_peer_answer:
+            # Never requeue or alter the worker's own local task for a colleague's peer question.
+            return False
 
         if await self.effects.requeue_task_after_failover(
             task_id=task_id, outcome=outcome, error=error
@@ -2498,6 +2524,8 @@ class LLMTurnExecutor:
                 error=e,
                 invocation_state=self._post_invocation_state(turn),
             )
+            if turn.is_peer_answer_turn:
+                raise
             await self.effects.record_tool_call_limit_exceeded(
                 msg_content=turn.msg_content, limit_error=e
             )
@@ -2601,6 +2629,8 @@ class LLMTurnExecutor:
                     type(e).__name__,
                 )
                 raise connectivity_error from e
+            if turn.is_peer_answer_turn:
+                raise
             trigger = RecoverablePauseTrigger.PROVIDER_OVERLOADED
             task_info = (
                 await self.tasks.runtime.run(
@@ -2688,6 +2718,9 @@ class LLMTurnExecutor:
 
     async def _prepare_turn(self, turn: _TurnState) -> ContentType | None:
         self.effects.refresh_runtime_llm_selection()
+        turn.is_peer_answer_turn = _is_peer_question_answer_turn(
+            turn.msg_content, turn.msg_meta
+        )
         isolated_recovery_task = (
             isinstance(turn.msg_content, Task)
             and turn.msg_content.task_type == MessageMetaType.REQUEST
@@ -2768,6 +2801,8 @@ class LLMTurnExecutor:
                 request=turn.context_request, original_content=turn.msg_content
             )
         except ContextBudgetExceededError as e:
+            if turn.is_peer_answer_turn:
+                raise
             trigger = RecoverablePauseTrigger.CONTEXT_BUDGET_EXCEEDED
             task_info = (
                 await self.tasks.runtime.run(
