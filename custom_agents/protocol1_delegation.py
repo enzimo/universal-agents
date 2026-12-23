@@ -1439,6 +1439,17 @@ def sanitize_wire_peer_edge(
 _TRUSTED_PEER_QUESTION_CACHE_LOCK = threading.Lock()
 _TRUSTED_PEER_QUESTION_CACHE: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
 _MAX_TRUSTED_PEER_QUESTION_CACHE = 512
+_PRESERVED_PEER_QUESTION_STATE_KEYS = (
+    "state",
+    "turn_retry_attempts",
+    "last_turn_retry_error",
+    "last_turn_retry_at",
+    "next_turn_retry_at",
+    "answer_text",
+    "answered_at",
+    "closed_reason",
+    "closed_at",
+)
 
 
 def _trusted_peer_cache_key(agent: Any, question_id: str) -> tuple[str, str, str]:
@@ -1493,7 +1504,13 @@ def persist_trusted_peer_question_metadata(
     if clean_qid:
         cache_key = _trusted_peer_cache_key(agent, clean_qid)
         with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
-            _TRUSTED_PEER_QUESTION_CACHE[cache_key] = dict(record)
+            existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+            merged_cached = dict(record)
+            if isinstance(existing_cached, Mapping):
+                for key in _PRESERVED_PEER_QUESTION_STATE_KEYS:
+                    if key in existing_cached:
+                        merged_cached[key] = existing_cached[key]
+            _TRUSTED_PEER_QUESTION_CACHE[cache_key] = merged_cached
             _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
             while len(_TRUSTED_PEER_QUESTION_CACHE) > _MAX_TRUSTED_PEER_QUESTION_CACHE:
                 _TRUSTED_PEER_QUESTION_CACHE.popitem(last=False)
@@ -1824,6 +1841,8 @@ def load_trusted_peer_question_metadata(
             )
             meta = dict(row.metadata or {}) if row is not None else {}
             if meta.get("trusted_peer_question") is True and isinstance(meta.get("peer_edge"), Mapping):
+                if row is not None and getattr(row, "state", None):
+                    meta["state"] = str(row.state)
                 with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
                     _TRUSTED_PEER_QUESTION_CACHE[cache_key] = dict(meta)
                     _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
@@ -1839,6 +1858,36 @@ def load_trusted_peer_question_metadata(
                 exc,
             )
     return None
+
+
+def peer_question_retry_remaining_seconds(
+    agent: Any,
+    *,
+    question_id: str,
+    now: Optional[datetime] = None,
+) -> float:
+    """Return remaining seconds until a peer question's ``next_turn_retry_at`` deadline, or 0.0 if due."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid:
+        return 0.0
+    stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
+    if not isinstance(stored, Mapping):
+        return 0.0
+    state = str(stored.get("state") or "open").strip().lower()
+    if state in {"answered", "closed"}:
+        return 0.0
+    raw_next = str(stored.get("next_turn_retry_at") or "").strip()
+    if not raw_next:
+        return 0.0
+    current_now = now or datetime.now(timezone.utc)
+    try:
+        due_at = datetime.fromisoformat(raw_next.replace("Z", "+00:00"))
+        if due_at.tzinfo is None:
+            due_at = due_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (due_at - current_now).total_seconds())
+    except ValueError:
+        return 0.0
 
 
 def _decode_choices_from_purpose(purpose: Mapping[str, Any]) -> list[TaskQueryChoiceOption]:

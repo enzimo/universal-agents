@@ -10575,24 +10575,25 @@ direct database connections or widening trust boundaries:
     `<ambient_live_efforts>`, or `<thread_references>`). Neither
     `system_automation` case enters personal `MemReviewAgent`.
   - *Prompt-cache one-shot flag:* `ContextAssemblyRequest.one_shot_flag` is
-    wired end-to-end through `DefaultContextEngine`,
+    supported through `DefaultContextEngine`,
     `custom_agents/sdk/strands/turn.py` (`is_one_shot`), and
-    `custom_agents/context_cache_diagnostics.py` so single-call
-    `system_automation` runs pass `cache_config=None` when invoked with
-    `one_shot_flag=True`, while multi-call scheduled runs keep 5-minute
-    prompt caching.
+    `custom_agents/context_cache_diagnostics.py` and is available for
+    single-call `system_automation` runs (`one_shot_flag=True` passes
+    `cache_config=None`; no production caller sets `one_shot_flag=True` yet,
+    and multi-call scheduled runs keep 5-minute prompt caching).
   - *Personal memory-review boundary:* `is_eligible_for_personal_memory_review`
     permits personal `MemReviewAgent` enqueueing strictly for `human_lead`
     turns; all `lead_worker`, `worker_peer`, `system_automation`, and isolated
     `worker_conv_*` threads are skipped without consuming stale-conversation
     review quota.
 - **Fresh isolated worker threads and additive Protocol `1.8` `WorkerHandoffPacketV1` (`custom_messages/contracts/worker_handoff_v1.py`, `custom_agents/context_engine/worker_handoff.py`, `custom_agents/delegation_runtime.py`, `custom_agents/protocol1_delegation.py`, `custom_agents/protocol1_work.py`, `custom_agents/task_message_runtime.py`, `custom_agents/worker_handback_runtime.py`, `custom_agents/turn_provenance.py`, `contracts/messages/v1/`, `team_transfer/schedules.py`):**
-  - *Fresh per-task worker threads:* Every delegated `lead_worker` task
-    receives a deterministic isolated thread ID
-    `worker_conv_<sha256(task_id)[:24]>` at subtask creation, wire decode,
-    worker admission, and handback redispatch so workers never inherit stale
-    multi-task human chat transcripts or sibling worker threads, while retries
-    and restarts of the same delegated task remain bound to its thread.
+  - *Fresh per-task worker threads:* Each delegated `lead_worker` task derives
+    a deterministic isolated thread ID `worker_conv_<sha256(task_id)[:24]>` at
+    context assembly (`DefaultContextEngine`), keeping worker prompts,
+    Layer-2 snapshots, and context epochs isolated from human chat transcripts
+    and sibling worker threads across retries and restarts while wire frames
+    and custody records preserve the person's `conversation_id` for audit and
+    person-facing review flows.
   - *Authoritative deterministic assembly & wire contract:*
     `assemble_worker_handoff_packet` builds a bounded frozen
     `WorkerHandoffPacketV1` (`schema_version=1`, ~300–900 tokens) from
@@ -10629,7 +10630,9 @@ direct database connections or widening trust boundaries:
     `DeferredMessageInbox` with backoff respecting `next_turn_retry_at` so
     early wakes do not burn attempts; and closing permanent or exhausted
     failures cleanly). Outbound peer-question initiation from a worker via a
-    new worker tool is a follow-up outside this change.
+    new worker tool is a follow-up outside this change; notifying the asking
+    peer on permanent responder-turn failure belongs to that outbound
+    peer-question sender follow-up.
 - **Pure-Python Layer-4 Research Sources Brief (`custom_agents/context_engine/research_brief.py`, `custom_agents/turn_work_notes.py`, `custom_agents/context_engine/default.py`):**
   - For `domain_profile=research` turns (`WebResearchAgent`, definitions
     declaring `workload_profile: research`, or handoff packets selecting

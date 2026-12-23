@@ -995,10 +995,17 @@ async def _stop_subtasks(
 def _dispatched_action_notes(
     task_manager: Any, task_id: str
 ) -> tuple[DispatchedActionNoteV1, ...]:
+    batches = task_manager.execution_state.turn_action_batches
     records = [
         record
         for record in task_manager.execution_state.turn_action_outbox.values()
-        if record.source_task_id == task_id and record.status in _SENT_ACTION_STATUSES
+        if record.source_task_id == task_id
+        and record.status in _SENT_ACTION_STATUSES
+        and not getattr(batches.get(record.batch_id), "peer_reply", False)
+        and not (
+            isinstance(record.payload_json, Mapping)
+            and "peer_question_context" in record.payload_json
+        )
     ]
     records.sort(key=lambda record: (record.batch_id, record.action_index))
     return tuple(

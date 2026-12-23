@@ -90,21 +90,32 @@ def _clean_text(value: Any, *, max_chars: int = 240) -> str:
     return sanitize_single_line_metadata(neutralized, fallback="", max_chars=max_chars)
 
 
+_MAX_RELATIVE_PATH_CHARS = 240
+
+
 def _safe_relative_path(raw_path: Optional[str], *, scope: Optional[WorkspaceScope]) -> Optional[str]:
     cleaned = str(raw_path or "").strip()
     if not cleaned or "\x00" in cleaned or "\\" in cleaned:
         return None
     p = Path(cleaned)
     if p.is_absolute():
-        if scope is None or not is_within_roots(p, scope.roots):
+        if scope is None:
             return None
         try:
-            return str(p.resolve().relative_to(scope.home.resolve()))
+            if not is_within_roots(p, scope.roots):
+                return None
+            candidate = str(p.resolve().relative_to(scope.home.resolve()))
         except ValueError:
-            return p.name
-    if ".." in p.parts:
+            candidate = p.name
+        except OSError:
+            return None
+    else:
+        if ".." in p.parts:
+            return None
+        candidate = cleaned
+    if not candidate or len(candidate) > _MAX_RELATIVE_PATH_CHARS:
         return None
-    return cleaned[:240]
+    return candidate
 
 
 def _is_permit_binding(value: str) -> bool:
@@ -816,7 +827,13 @@ def _collect_artifact_handles(
         if handle is not None:
             _merge_artifact_handle(ordered, handle)
 
-    # 2. Authoritative ArtifactRepository rows (newest first across lookup task IDs).
+    # 2. WorkLedger A<n> labels (already sorted newest-first) rank ahead of repository rows so
+    # explicit ledger attachments are never crowded out by bulk stored artifacts.
+    for handle in ledger_artifacts:
+        _merge_artifact_handle(ordered, handle)
+
+    # 3. Authoritative ArtifactRepository rows (newest first across lookup task IDs), excluding
+    # cross-agent offloaded tool_result manifests that workers cannot open under tool ownership rules.
     clean_team = str(team_id or "").strip()
     clean_person = str(verified_person or "").strip() or None
     if artifact_repository is not None and clean_team:
@@ -852,6 +869,9 @@ def _collect_artifact_handles(
                 reverse=True,
             )
             for tid, row in repo_rows:
+                row_kind = str(getattr(row, "artifact_kind", "") or "").strip().lower()
+                if row_kind == "tool_result":
+                    continue
                 row_owner = str(getattr(row, "owner_canonical_user_id", "") or "").strip() or None
                 if row_owner is not None and row_owner != clean_person:
                     continue
@@ -876,10 +896,6 @@ def _collect_artifact_handles(
                         summary=_clean_text(meta_map.get("summary") or meta_map.get("title"), max_chars=160) or None,
                     ),
                 )
-
-    # 3. WorkLedger A<n> labels (already sorted newest-first); also merges into existing IDs.
-    for handle in ledger_artifacts:
-        _merge_artifact_handle(ordered, handle)
 
     # 4. Parent and prior handoff packet handles fill any remaining slots (or merge missing metadata).
     for fallback_packet in (parent_handoff_packet, prior_handoff_packet):

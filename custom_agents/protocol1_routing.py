@@ -1084,6 +1084,7 @@ async def enforce_inbound_topology_on_agent(
         "lead" if str(receiver_role or "").strip().lower() in {"lead", "team_lead"} else "worker"
     )
     custody_requester_matches = False
+    custody_row: Any = None
     if team_custody_repo is not None and team_id and resolved_task_id:
         need_upward_custody = (
             (_is_upward_requester_kind(kind) or kind == "task.question")
@@ -1162,6 +1163,32 @@ async def enforce_inbound_topology_on_agent(
                     else None
                 ),
             )
+            if (
+                validation_error is None
+                and kind == "task.question"
+                and team_custody_repo is not None
+                and team_id
+            ):
+                if not resolved_task_id:
+                    validation_error = "Sideways peer task.question is missing asking task_id."
+                else:
+                    if custody_row is None:
+                        custody_row = await asyncio.to_thread(
+                            team_custody_repo.get, team_id, resolved_task_id
+                        )
+                    c_state = str(getattr(custody_row, "state", "") or "").strip().lower()
+                    c_holder = str(getattr(custody_row, "holder_agent_id", "") or "").strip()
+                    c_root = str(getattr(custody_row, "root_task_id", "") or "").strip()
+                    if (
+                        custody_row is None
+                        or c_state != "claimed"
+                        or c_holder != sender_agent_id
+                        or c_root != effective_record.root_task_id
+                    ):
+                        validation_error = (
+                            "Sender is not the current claimed custody holder for task_id under "
+                            "peer_edge.root_task_id; refusing sideways peer task.question."
+                        )
     elif (
         edge == DOWN
         and kind == "task.request"

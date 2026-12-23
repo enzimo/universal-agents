@@ -2615,3 +2615,153 @@ async def test_all_four_worker_mediation_answer_paths_persist_answer_text_on_que
     assert "Export format? -> Parquet" in pkt.resolved_clarifications
 
 
+def test_handoff_packet_excludes_tool_result_rows_and_ranks_work_ledger_attachments_first(
+    tmp_path: Path,
+) -> None:
+    """Offloaded cross-agent tool_result repository rows are excluded and WorkLedger attachments rank first."""
+
+    from storage.work_ledger_sql import LABEL_KIND_ATTACHMENT
+
+    runtime_store = RuntimeStateStore(db_path=str(tmp_path / "rt_artifacts_rank.db"))
+    ledger = WorkLedger(repository=runtime_store, team_id=TEAM, owner_agent_id=LEAD_ID)
+    ledger.register_task(
+        task_id="root_art_rank",
+        root_task_id="root_art_rank",
+        intent_version=1,
+        intent_text="Review contract terms",
+        durable=True,
+    )
+    ledger.allocate_label(
+        task_id="root_art_rank",
+        label_kind=LABEL_KIND_ATTACHMENT,
+        record_id="art_contract_pdf",
+        state="active",
+        summary="contract.pdf",
+        metadata={
+            "label": "attachment",
+            "storage_path": "docs/contract.pdf",
+            "media_type": "application/pdf",
+        },
+        durable=True,
+    )
+
+    artifact_repo = create_artifact_repository(_storage(tmp_path, "artifacts_rank.db"))
+    tool_result_ids: set[str] = set()
+    for idx in range(24):
+        tr_row = artifact_repo.register_artifact(
+            team_id=TEAM,
+            owner_agent_id=LEAD_ID,
+            owner_canonical_user_id="person_alice",
+            artifact_kind="tool_result",
+            source_task_id="root_art_rank",
+            storage_path=str(tmp_path / "state" / "tool_results" / f"run_{idx:02d}" / "manifest.json"),
+            media_type="application/json",
+            size_bytes=2048,
+            sha256="a" * 64,
+            metadata={"summary": f"Offloaded lead tool result {idx:02d}"},
+        )
+        tool_result_ids.add(tr_row.artifact_id)
+    report_row = artifact_repo.register_artifact(
+        team_id=TEAM,
+        owner_agent_id=LEAD_ID,
+        owner_canonical_user_id="person_alice",
+        artifact_kind="report",
+        source_task_id="root_art_rank",
+        storage_path="reports/summary.md",
+        media_type="text/markdown",
+        size_bytes=512,
+        sha256="b" * 64,
+        metadata={"summary": "Shared summary report"},
+    )
+
+    pkt = assemble_worker_handoff_packet(
+        root_task_id="root_art_rank",
+        parent_task_id="root_art_rank",
+        instructions="Analyze the attached contract",
+        team_id=TEAM,
+        verified_person="person_alice",
+        work_ledger=ledger,
+        artifact_repository=artifact_repo,
+    )
+    ids = [h.artifact_id for h in pkt.artifact_handles]
+    assert ids[0] == "art_contract_pdf"
+    assert report_row.artifact_id in ids
+    assert not any(aid in tool_result_ids for aid in ids)
+
+
+def test_safe_relative_path_handles_overlength_workspace_paths_and_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_safe_relative_path returns None on >240-char paths or OSError instead of slicing or raising."""
+
+    from custom_agents.context_engine.worker_handoff import _safe_relative_path
+    from ua_kernel.instance_layout import WorkspaceScope
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    scope = WorkspaceScope(
+        workspaces_dir=tmp_path,
+        person_id="person_alice",
+        home=ws,
+        roots=(ws,),
+    )
+    deep_parts = ["segment_" + ("x" * 30) for _ in range(9)]
+    deep_abs = ws.joinpath(*deep_parts, "file.txt")
+    assert len(str(deep_abs.relative_to(ws))) > 240
+    assert _safe_relative_path(str(deep_abs), scope=scope) is None
+
+    long_rel = "/".join(deep_parts) + "/file.txt"
+    assert len(long_rel) > 240
+    assert _safe_relative_path(long_rel, scope=scope) is None
+
+    # OSError during Path.resolve must return None without aborting packet assembly.
+    normal_file = ws / "docs" / "note.md"
+    normal_file.parent.mkdir(parents=True, exist_ok=True)
+    normal_file.write_text("ok", encoding="utf-8")
+
+    def _raise_oserror(self: Path, strict: bool = False) -> Path:
+        raise OSError("path resolution failed")
+
+    monkeypatch.setattr(Path, "resolve", _raise_oserror)
+    assert _safe_relative_path(str(normal_file), scope=scope) is None
+
+    # Assembling a packet with an overlong workspace attachment path succeeds with storage_path=None.
+    monkeypatch.undo()
+    att = SimpleNamespace(
+        attachment_id="att_long_path",
+        filename="file.txt",
+        storage_path=str(deep_abs),
+        content_type="text/plain",
+        kind="attachment",
+    )
+    pkt = assemble_worker_handoff_packet(
+        root_task_id="root_long_path",
+        parent_task_id="root_long_path",
+        instructions="Handle attachment",
+        subtask_attachments=(att,),
+        workspace_scope=scope,
+    )
+    assert len(pkt.artifact_handles) == 1
+    assert pkt.artifact_handles[0].artifact_id == "att_long_path"
+    assert pkt.artifact_handles[0].storage_path is None
+
+
+def test_decode_task_request_envelope_refuses_packet_parent_task_id_mismatch() -> None:
+    """decode_task_request_envelope rejects packets whose parent_task_id disagrees with wire parent_task_id."""
+
+    mismatch_frame = deepcopy(mc_fixtures.example_frame("task.request", "delegation"))
+    mismatch_work = mismatch_frame["body"]["work"]
+    mismatch_pkt = WorkerHandoffPacketV1(
+        root_task_id=mismatch_work["root_task_id"],
+        parent_task_id="wrong_parent_id_99",
+        domain_profile="coding",
+        contract_summary="Bad parent lineage",
+    )
+    mismatch_frame["body"]["worker_handoff_packet"] = encode_worker_handoff_packet(mismatch_pkt)
+    verified_mismatch = mc_fixtures.verify(mc_fixtures.resign(mismatch_frame), mismatch_frame)
+    with pytest.raises(TaskRequestBindingError, match="parent_task_id"):
+        decode_task_request_envelope(verified_mismatch, receiver_agent_id="worker_1")
+
+
+

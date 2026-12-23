@@ -87,6 +87,12 @@ class PendingWorkRuntimePort(Protocol):
         delay_seconds: float,
     ) -> asyncio.TimerHandle | None: ...
 
+    def schedule_peer_retry_wake(
+        self,
+        agent: AgentPendingWorkHost,
+        delay_seconds: float,
+    ) -> asyncio.TimerHandle | None: ...
+
 
 class TaskHumanBlockersPort(Protocol):
     """Port implemented by ``custom_agents.task_human_interaction_blockers`` (DP4)."""

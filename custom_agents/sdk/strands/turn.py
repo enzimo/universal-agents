@@ -2403,6 +2403,10 @@ class LLMTurnExecutor:
         if completed_session is not None:
             return completed_session
         turn = _TurnState(msg_content, msg_header, msg_meta)
+        current_work = TURN_CONTEXT_PORT.require().current_task_work() if TURN_CONTEXT_PORT.is_bound() else None
+        prior_peer_answer_flag = bool(current_work.peer_answer_turn) if current_work is not None else False
+        if current_work is not None and turn.is_peer_answer_turn:
+            current_work.peer_answer_turn = True
         # C30: Keep the steering turn-active window open across context assembly,
         # model invocation, AND _complete_turn decision commit so a hold arriving
         # mid-preparation or mid-commit never reports 'idle between turns'.
@@ -2429,6 +2433,8 @@ class LLMTurnExecutor:
             finally:
                 self.effects.clear_active_execution_context()
         finally:
+            if current_work is not None:
+                current_work.peer_answer_turn = prior_peer_answer_flag
             self.effects.mark_steering_turn_ended(turn.active_task_id or steering_task_id)
 
     async def _release_turn_start_state(self, turn: _TurnState) -> None:
@@ -2902,57 +2908,63 @@ class LLMTurnExecutor:
             callbacks.append(existing_callback)
         tool_call_limit = self.effects.resolved_max_tool_calls_per_task()
         turn.tool_call_limit_handler = None
-        runtime_resume_directive = await self.tasks.runtime.run(
-            self.tasks.read_runtime_resume_directive, turn.active_task_id
-        )
-        partial_tool_call_limit = await self.tasks.runtime.run(
-            self.tasks.read_partial_tool_call_limit, turn.active_task_id
-        )
-        turn.start_notes = TurnStartNotes.read(
-            turn.active_task_id, runtime_resume_directive, partial_tool_call_limit
-        )
-        turn.partial_finalization_requested = partial_tool_call_limit is not None
-        if partial_tool_call_limit is not None:
-            tool_call_limit = partial_tool_call_limit
         turn.runtime_instruction_parts = []
-        if turn.work_session is not None:
-            tool_call_limit = await _apply_objective_work_invocation_limits(
-                coordinator=turn.work_coordinator,
-                runtime=self.tasks.runtime,
-                session=turn.work_session,
-                invoke_kwargs=turn.invoke_kwargs,
-                runtime_instruction_parts=turn.runtime_instruction_parts,
-                explicit_tool_call_limit=partial_tool_call_limit,
+        if turn.is_peer_answer_turn:
+            # Peer-question answer turns must never read, consume, or inject local-task
+            # resume directives, partial tool-call limits, or steering/intent state.
+            turn.start_notes = None
+            turn.partial_finalization_requested = False
+        else:
+            runtime_resume_directive = await self.tasks.runtime.run(
+                self.tasks.read_runtime_resume_directive, turn.active_task_id
             )
-        if runtime_resume_directive:
-            turn.runtime_instruction_parts.append(runtime_resume_directive)
-        queued_guidance = await self.effects.consume_pending_proactive_guidance_message(
-            turn.active_task_id
-        )
-        if queued_guidance:
-            turn.runtime_instruction_parts.append(
-                f"Runtime mid-turn requester steering was received before this task turn resumed. Treat this requester input as authoritative and update the task objective accordingly:\n{queued_guidance}"
+            partial_tool_call_limit = await self.tasks.runtime.run(
+                self.tasks.read_partial_tool_call_limit, turn.active_task_id
             )
-        if self.effects.is_steering_hold_timed_out_locally(turn.active_task_id):
-            from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
+            turn.start_notes = TurnStartNotes.read(
+                turn.active_task_id, runtime_resume_directive, partial_tool_call_limit
+            )
+            turn.partial_finalization_requested = partial_tool_call_limit is not None
+            if partial_tool_call_limit is not None:
+                tool_call_limit = partial_tool_call_limit
+            if turn.work_session is not None:
+                tool_call_limit = await _apply_objective_work_invocation_limits(
+                    coordinator=turn.work_coordinator,
+                    runtime=self.tasks.runtime,
+                    session=turn.work_session,
+                    invoke_kwargs=turn.invoke_kwargs,
+                    runtime_instruction_parts=turn.runtime_instruction_parts,
+                    explicit_tool_call_limit=partial_tool_call_limit,
+                )
+            if runtime_resume_directive:
+                turn.runtime_instruction_parts.append(runtime_resume_directive)
+            queued_guidance = await self.effects.consume_pending_proactive_guidance_message(
+                turn.active_task_id
+            )
+            if queued_guidance:
+                turn.runtime_instruction_parts.append(
+                    f"Runtime mid-turn requester steering was received before this task turn resumed. Treat this requester input as authoritative and update the task objective accordingly:\n{queued_guidance}"
+                )
+            if self.effects.is_steering_hold_timed_out_locally(turn.active_task_id):
+                from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
 
-            turn.runtime_instruction_parts.append(
-                f"Runtime steering hold notice: {HOLD_ENDED_WITHOUT_WORD_NOTE}"
+                turn.runtime_instruction_parts.append(
+                    f"Runtime steering hold notice: {HOLD_ENDED_WITHOUT_WORD_NOTE}"
+                )
+            lead_steering_context = await self.effects.build_lead_steering_context(
+                turn.active_task_id
             )
-        lead_steering_context = await self.effects.build_lead_steering_context(
-            turn.active_task_id
-        )
-        if lead_steering_context:
-            turn.runtime_instruction_parts.append(lead_steering_context)
-        worker_intent_context = await self.effects.build_worker_intent_context(
-            turn.active_task_id
-        )
-        if worker_intent_context:
-            turn.runtime_instruction_parts.append(worker_intent_context)
-        if turn.partial_finalization_requested:
-            turn.runtime_instruction_parts.append(
-                "Runtime partial-result instruction: the requester asked for the best partial result(s) now. Use existing evidence and task history; avoid broad new research or exploratory tool use. Return the clearest useful partial answer you can."
+            if lead_steering_context:
+                turn.runtime_instruction_parts.append(lead_steering_context)
+            worker_intent_context = await self.effects.build_worker_intent_context(
+                turn.active_task_id
             )
+            if worker_intent_context:
+                turn.runtime_instruction_parts.append(worker_intent_context)
+            if turn.partial_finalization_requested:
+                turn.runtime_instruction_parts.append(
+                    "Runtime partial-result instruction: the requester asked for the best partial result(s) now. Use existing evidence and task history; avoid broad new research or exploratory tool use. Return the clearest useful partial answer you can."
+                )
         if turn.runtime_instruction_parts:
             turn.assembly = self._append_provider_prompt_suffix(
                 turn.assembly,
@@ -3531,6 +3543,8 @@ class LLMTurnExecutor:
         its decision and calls the model again with a fresh conversation.
         """
 
+        if turn.is_peer_answer_turn:
+            return False
         late_guidance = await self.effects.consume_pending_proactive_guidance_message(
             turn.active_task_id
         )
@@ -4071,7 +4085,7 @@ class LLMTurnExecutor:
                 incoming_header=turn.msg_header,
                 incoming_meta=turn.msg_meta,
                 structured_output_details=outcome.structured_output_details,
-                start_notes=turn.start_notes,
+                start_notes=None if turn.is_peer_answer_turn else turn.start_notes,
             )
         except TurnActionRecoveryScheduled:
             await self.record_unsent_answer_work(

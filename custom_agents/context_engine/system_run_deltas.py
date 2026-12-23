@@ -56,6 +56,22 @@ def _format_run_delta_line(turn: Mapping[str, Any]) -> Optional[str]:
     return f"- [{' | '.join(prefix_parts)}] {detail}"
 
 
+_HUMAN_ORIGIN_CLASSES = frozenset({"person_request", "human_lead"})
+
+
+def _is_person_owned_or_human_turn(turn: Mapping[str, Any]) -> bool:
+    if str(turn.get("owner_canonical_user_id") or "").strip():
+        return True
+    raw_req = turn.get("requester_type")
+    req_val = str(getattr(raw_req, "value", raw_req) or "").strip().lower()
+    if req_val == "user_req":
+        return True
+    origin_val = str(turn.get("origin_class") or "").strip().lower()
+    if origin_val in _HUMAN_ORIGIN_CLASSES:
+        return True
+    return False
+
+
 def build_system_run_deltas(
     conversation_store: Any,
     conversation_id: Optional[str],
@@ -74,6 +90,22 @@ def build_system_run_deltas(
     budget = max(48, int(max_tokens or DEFAULT_SYSTEM_RUN_DELTAS_MAX_TOKENS))
     estimator = estimate_tokens_fn or estimate_tokens
     excluded = str(exclude_task_id or "").strip()
+
+    # Never pull run deltas from a person-owned conversation thread.
+    get_thread = getattr(conversation_store, "get_thread", None)
+    if callable(get_thread):
+        try:
+            thread = get_thread(clean_conv)
+        except Exception as exc:  # noqa: BLE001 - optional Layer-4 deltas must never abort assembly
+            _LOGGER.warning(
+                "Failed to read thread ownership for system_run_deltas; omitting deltas. "
+                "event=system_run_deltas_thread_check_failed conversation_id=%s error=%s",
+                clean_conv,
+                exc,
+            )
+            return ""
+        if isinstance(thread, Mapping) and str(thread.get("owner_canonical_user_id") or "").strip():
+            return ""
 
     rows: list[Mapping[str, Any]] = []
     getter = getattr(conversation_store, "get_recent_turns", None)
@@ -100,7 +132,8 @@ def build_system_run_deltas(
     filtered = [
         row
         for row in rows
-        if not excluded or str(row.get("task_id") or "").strip() != excluded
+        if (not excluded or str(row.get("task_id") or "").strip() != excluded)
+        and not _is_person_owned_or_human_turn(row)
     ]
     if not filtered:
         return ""

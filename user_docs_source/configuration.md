@@ -1638,10 +1638,12 @@ conversation history crosses a clarity ceiling:
     `domain_profile`) automatically select their profile when the team-wide
     setting stays at its default `"chat"`: `CodeWritingAgent` -> `"coding"`,
     `WebResearchAgent` -> `"research"`, and `InternalImprovementAgent`,
-    `MemReviewAgent`, and `KnowledgeCuratorAgent` -> `"operations"`. Delegated
-    workers without an explicit or definition profile inherit their handoff
-    packet's `domain_profile`, and unoverridden `"chat"` turns bound to an
-    Objective select `"objective"`. Explicit overrides take precedence in this
+    `MemReviewAgent`, and `KnowledgeCuratorAgent` -> `"operations"`. Conversation
+    compactors use the agent's startup-resolved `workload_profile`, while
+    per-turn context assembly (`DefaultContextEngine`) dynamically selects
+    `"objective"` for unoverridden `"chat"` turns bound to an Objective and
+    inherits a handoff packet's `domain_profile` for delegated workers without
+    an explicit or definition profile. Explicit overrides take precedence in this
     order: (1) per-agent
     `agent_types.<Type>.agent.conversation_compactor.options.workload_profile`
     (for example setting `"chat"` under `agent_types.CodeWritingAgent` to opt

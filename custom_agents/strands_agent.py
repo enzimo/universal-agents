@@ -1008,6 +1008,10 @@ class UniversalAgent(BaseModel):
         default=CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
         description="Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
     )
+    context_compaction_workload_profile_explicit: bool = Field(
+        default=False,
+        description="Whether context_compaction_workload_profile was explicitly configured rather than defaulted.",
+    )
     agent_definition_workload_profile: Optional[str] = Field(
         default=None,
         description="Optional workload profile declared on the agent's catalog definition.",
@@ -1346,7 +1350,12 @@ class UniversalAgent(BaseModel):
                 shared_storage_settings,
                 logger=self.logger,
             )
-        if "context_compaction_workload_profile" not in self.model_fields_set:
+        explicit_workload_profile_override = (
+            bool(self.context_compaction_workload_profile_explicit)
+            if "context_compaction_workload_profile_explicit" in self.model_fields_set
+            else ("context_compaction_workload_profile" in self.model_fields_set)
+        )
+        if not explicit_workload_profile_override:
             from custom_agents.coding_workload_profile import resolve_effective_workload_profile
 
             self.context_compaction_workload_profile = resolve_effective_workload_profile(
@@ -1673,7 +1682,9 @@ class UniversalAgent(BaseModel):
             team_id=self.team_id,
             workload_profile=self.context_compaction_workload_profile,
             explicit_workload_profile_override=(
-                "context_compaction_workload_profile" in self.model_fields_set
+                bool(self.context_compaction_workload_profile_explicit)
+                if "context_compaction_workload_profile_explicit" in self.model_fields_set
+                else ("context_compaction_workload_profile" in self.model_fields_set)
             ),
             agent_definition_workload_profile=self.agent_definition_workload_profile,
             access_role=getattr(self, "access_role", None),

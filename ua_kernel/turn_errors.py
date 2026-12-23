@@ -43,7 +43,16 @@ class TurnActionRecoveryScheduled(RuntimeError):
     """Raised when runtime action execution has been durably paused for recovery."""
 
 
+class PeerQuestionRetryDeferred(RuntimeError):
+    """Raised when a peer-question turn is waiting for its backoff retry deadline."""
+
+    def __init__(self, delay_seconds: float, message: str = "Peer question retry deferred") -> None:
+        super().__init__(message)
+        self.delay_seconds = max(0.0, float(delay_seconds))
+
+
 __all__ = [
+    "PeerQuestionRetryDeferred",
     "TurnActionRecoveryScheduled",
     "TurnActionRefused",
     "TurnEnded",

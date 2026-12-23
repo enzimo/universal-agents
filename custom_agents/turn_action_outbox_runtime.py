@@ -2813,7 +2813,8 @@ async def _execute_turn_decision_outbox(
         plan_id=await self.task_manager.operations_runtime.run(
             self.task_manager.plan_coordinator.get_task_plan_id, source_task_id
         ),
-        release_notes=start_notes,
+        release_notes=None if peer_question_context is not None else start_notes,
+        peer_reply=peer_question_context is not None,
     )
     if batch is None:
         raise RuntimeError("Failed to create durable runtime action batch.")

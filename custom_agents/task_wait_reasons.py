@@ -268,6 +268,8 @@ class SavedWork:
 
         latest: dict[str, tuple[datetime, str]] = {}
         for batch in snapshot.turn_action_batches.values():
+            if batch.peer_reply:
+                continue
             batch_moment = parse_utc(batch.created_at) or _UNDATED
             known = latest.get(batch.source_task_id)
             # Ties keep the batch saved later (the snapshot keeps insertion order).

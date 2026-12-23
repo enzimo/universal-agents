@@ -214,6 +214,7 @@ class TurnActionBatchRecord(SnapshotRecord):
     plan_step_id: Optional[str] = None
     current_action_index: int = 0
     inline_recovery_attempt_count: int = 0
+    peer_reply: bool = False
     created_at: str = ""
     updated_at: str = ""
 

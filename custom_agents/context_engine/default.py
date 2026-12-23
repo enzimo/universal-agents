@@ -348,10 +348,20 @@ class DefaultContextEngine:
             return None
 
         candidate_ids: list[str] = []
+        token_root_ids: list[Optional[str]] = []
+        for token_meta in (request.identity_meta, meta):
+            gw = getattr(token_meta, "gateway_context", None) if token_meta is not None else None
+            tok = getattr(gw, "task_context", None) if gw is not None else None
+            bound = getattr(tok, "bound_to", None) if tok is not None else None
+            bound_type = str(getattr(bound, "type", "") or "").strip()
+            bound_id = str(getattr(bound, "id", "") or "").strip()
+            if bound_type == "root_task" and bound_id and not bound_id.startswith(("schedule_permit:", "owner_permit:")):
+                token_root_ids.append(bound_id)
         for raw_id in (
             getattr(esc, "source_task_id", None) if esc is not None else None,
             getattr(content, "parent_task_id", None),
             request.execution_task_id,
+            *token_root_ids,
         ):
             clean = str(raw_id or "").strip()
             if clean and clean not in candidate_ids:
@@ -862,10 +872,33 @@ class DefaultContextEngine:
             if incoming_task is not None
             else ""
         )
-        verified_sender_line = self._resolve_verified_sender_line(request)
+        conv_ctx_meta = request.incoming_meta
+        if (
+            conv_ctx_meta is not None
+            and (
+                profile.interaction_class is InteractionClass.LEAD_WORKER
+                or is_worker_peer_turn
+                or (
+                    profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+                    and not profile.person_owned_schedule
+                )
+            )
+        ):
+            conv_ctx_meta = conv_ctx_meta.model_copy(
+                update={
+                    "conversation_id": conversation_id,
+                    "followup_to_task_id": None,
+                },
+                deep=False,
+            )
+        verified_sender_line = self._resolve_verified_sender_line(
+            request,
+            meta_override=conv_ctx_meta,
+        )
         incoming_message_context = self._render_incoming_message_context(
             request,
             verified_sender_line=verified_sender_line,
+            meta_override=conv_ctx_meta,
         )
         current_user_block = ""
         if incoming_task is not None:
@@ -881,7 +914,7 @@ class DefaultContextEngine:
                 )
             current_request_context = render_current_request_context(
                 incoming_task,
-                request.incoming_meta,
+                conv_ctx_meta,
                 continuing=bool(earlier_turn_work),
                 verified_sender_line=verified_sender_line,
                 omit_request_body=bool(current_user_block),
@@ -892,7 +925,7 @@ class DefaultContextEngine:
             ""
             if (is_focused or is_worker_peer_turn)
             else self.adapters.build_request_conversation_context(
-                request.incoming_meta,
+                conv_ctx_meta,
                 getattr(request.incoming_content, "problem_statement", None),
             )
         )
@@ -1132,6 +1165,7 @@ class DefaultContextEngine:
         if (
             policy.include_system_run_deltas
             and not is_memory_review_task
+            and not verified_person
             and raw_conversation_id
             and "system_run_deltas" not in degraded_sections
         ):
@@ -1848,12 +1882,19 @@ class DefaultContextEngine:
             return [], []
         stable_sections: list[ContextSection] = []
         turn_sections: list[ContextSection] = []
-        for memory_section in self.memory_plugin_manager.hydrate(request):
+        if callable(getattr(self.memory_plugin_manager, "build_context", None)):
+            hydrated_sections = self.memory_plugin_manager.hydrate(
+                request,
+                allow_personal_memory=allow_usermem,
+            )
+        else:
+            hydrated_sections = self.memory_plugin_manager.hydrate(request)
+        for memory_section in hydrated_sections:
             if skip_pinned_banks and memory_section.plugin_id in {COREMEM_BANK, USERMEM_BANK}:
                 continue
             if not allow_coremem and memory_section.plugin_id == COREMEM_BANK:
                 continue
-            if not allow_usermem and memory_section.plugin_id == USERMEM_BANK:
+            if not allow_usermem and memory_section.plugin_id in {USERMEM_BANK, "domain_topic_recall"}:
                 continue
             if skip_knowledge_recall and memory_section.plugin_id == "knowledge_recall":
                 continue
@@ -2188,11 +2229,17 @@ class DefaultContextEngine:
             volatility=volatility,
         )
 
-    def _resolve_verified_sender_line(self, request: ContextAssemblyRequest) -> str:
+    def _resolve_verified_sender_line(
+        self,
+        request: ContextAssemblyRequest,
+        *,
+        meta_override: Optional[MessageMeta] = None,
+    ) -> str:
+        effective_meta = meta_override if meta_override is not None else request.incoming_meta
         custom_line = self.adapters.build_verified_sender_line(
             request.incoming_content,
             request.incoming_header,
-            request.incoming_meta,
+            effective_meta,
             request.execution_task_id,
         )
         if custom_line:
@@ -2202,7 +2249,7 @@ class DefaultContextEngine:
             resolve_verified_sender(
                 content=request.incoming_content,
                 header=request.incoming_header,
-                meta=request.incoming_meta,
+                meta=effective_meta,
                 receiver_agent_id=self.agent_id,
                 receiver_is_lead=self.is_team_lead,
                 verified_person_id=verified_person_id,
@@ -2215,6 +2262,7 @@ class DefaultContextEngine:
         request: ContextAssemblyRequest,
         *,
         verified_sender_line: Optional[str] = None,
+        meta_override: Optional[MessageMeta] = None,
     ) -> str:
         resolved_line = (
             verified_sender_line
@@ -2261,7 +2309,7 @@ class DefaultContextEngine:
         return render_incoming_message_summary(
             content=request.incoming_content,
             header=request.incoming_header,
-            meta=request.incoming_meta,
+            meta=meta_override if meta_override is not None else request.incoming_meta,
             verified_sender_line=resolved_line,
             work_ledger=ledger,
             root_task_id=root_tid,

@@ -2445,4 +2445,192 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
     )[0] is False
 
 
+def test_universal_agent_forwards_explicit_workload_profile_flag_to_context_engine(
+    tmp_path: Path,
+) -> None:
+    """Real UniversalAgent instances forward explicit override state so objective leads and handoff packets resolve dynamically."""
+
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from config_loader import Config, resolve_agent_type_settings
+    from custom_agents.context_engine.base import ContextAssemblyRequest
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.strands_team import _resolve_agent_workload_profile
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.contracts.worker_handoff_v1 import WorkerHandoffPacketV1
+    from custom_messages.enums import MessageMetaType, RequesterType
+
+    def _approx_model() -> object:
+        return SimpleNamespace(count_tokens=lambda messages=None, **_kw: max(1, len(str(messages or "")) // 4))
+
+    default_cfg = Config({})
+    lead_settings = resolve_agent_type_settings(default_cfg, "TeamArchitect")
+    assert _resolve_agent_workload_profile(lead_settings) == "chat"
+    assert lead_settings["context_compaction_workload_profile_explicit"] is False
+
+    tm_lead = TaskManager(db_path=str(tmp_path / "lead_profile.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=_approx_model()),
+    ):
+        lead_agent = UniversalAgent(
+            id="lead_real_1",
+            name="TeamArchitect",
+            role="Lead",
+            tools=[],
+            system_prompt="Lead system prompt",
+            team_id="team_alpha",
+            named_agent_type="TeamArchitect",
+            is_team_lead=True,
+            context_compaction_workload_profile=_resolve_agent_workload_profile(lead_settings),
+            context_compaction_workload_profile_explicit=bool(
+                lead_settings.get("context_compaction_workload_profile_explicit", False)
+            ),
+            task_manager=tm_lead,
+            instance_root=str(tmp_path / "inst_lead"),
+        )
+    obj_task = Task(
+        task_id="root_obj_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Advance Q4 migration objective",
+    )
+    obj_meta = MessageMeta(
+        conversation_id="conv_obj_1",
+        requester_type=RequesterType.USER_REQUESTER,
+        objective_id="obj_q4_migration",
+    )
+    lead_asm = lead_agent.strands_runtime.context_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=obj_task,
+            incoming_header=MessageHeader(from_agent_id="gw_1", to_routing_path="lead_real_1"),
+            incoming_meta=obj_meta,
+            identity_meta=obj_meta,
+            execution_task_id="root_obj_1",
+            incoming_message_json="{}",
+        )
+    )
+    assert lead_asm.domain_profile == "objective"
+
+    # Delegated generalist worker constructed from default config inherits coding and research handoff packets.
+    worker_settings = resolve_agent_type_settings(default_cfg, "GeneralistWorker")
+    assert _resolve_agent_workload_profile(worker_settings) == "chat"
+    assert worker_settings["context_compaction_workload_profile_explicit"] is False
+
+    tm_worker = TaskManager(db_path=str(tmp_path / "worker_profile.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=_approx_model()),
+    ):
+        worker_agent = UniversalAgent(
+            id="worker_real_1",
+            name="GeneralistWorker",
+            role="Worker",
+            tools=[],
+            system_prompt="Worker system prompt",
+            team_id="team_alpha",
+            named_agent_type="GeneralistWorker",
+            is_team_lead=False,
+            context_compaction_workload_profile=_resolve_agent_workload_profile(worker_settings),
+            context_compaction_workload_profile_explicit=bool(
+                worker_settings.get("context_compaction_workload_profile_explicit", False)
+            ),
+            task_manager=tm_worker,
+            instance_root=str(tmp_path / "inst_worker"),
+        )
+
+    for expected_domain in ("coding", "research"):
+        pkt = WorkerHandoffPacketV1(
+            root_task_id="root_del_1",
+            parent_task_id="root_del_1",
+            intent_version=1,
+            domain_profile=expected_domain,
+            contract_summary=f"Intent: Execute {expected_domain} task",
+        )
+        sub_task = Task(
+            task_id=f"sub_{expected_domain}_1",
+            parent_task_id="root_del_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=f"Run {expected_domain} work",
+            worker_handoff_packet=pkt,
+        )
+        sub_meta = MessageMeta(
+            conversation_id="conv_human_1",
+            requester_type=RequesterType.AGENT_REQUESTER,
+        )
+        worker_asm = worker_agent.strands_runtime.context_engine.assemble(
+            ContextAssemblyRequest(
+                incoming_content=sub_task,
+                incoming_header=MessageHeader(from_agent_id="lead_real_1", to_routing_path="worker_real_1"),
+                incoming_meta=sub_meta,
+                identity_meta=sub_meta,
+                execution_task_id=sub_task.task_id,
+                incoming_message_json="{}",
+            )
+        )
+        assert worker_asm.domain_profile == expected_domain
+
+    # Explicit operator override to "chat" takes precedence over packet domain_profile.
+    explicit_cfg = Config(
+        {
+            "agent_types": {
+                "GeneralistWorker": {
+                    "agent": {"conversation_compactor": {"options": {"workload_profile": "chat"}}}
+                }
+            }
+        }
+    )
+    explicit_settings = resolve_agent_type_settings(explicit_cfg, "GeneralistWorker")
+    assert explicit_settings["context_compaction_workload_profile_explicit"] is True
+
+    tm_exp = TaskManager(db_path=str(tmp_path / "worker_explicit.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=_approx_model()),
+    ):
+        explicit_agent = UniversalAgent(
+            id="worker_explicit_1",
+            name="GeneralistWorker",
+            role="Worker",
+            tools=[],
+            system_prompt="Worker system prompt",
+            team_id="team_alpha",
+            named_agent_type="GeneralistWorker",
+            is_team_lead=False,
+            context_compaction_workload_profile=_resolve_agent_workload_profile(explicit_settings),
+            context_compaction_workload_profile_explicit=bool(
+                explicit_settings.get("context_compaction_workload_profile_explicit", False)
+            ),
+            task_manager=tm_exp,
+            instance_root=str(tmp_path / "inst_exp"),
+        )
+    coding_pkt = WorkerHandoffPacketV1(
+        root_task_id="root_del_2",
+        parent_task_id="root_del_2",
+        intent_version=1,
+        domain_profile="coding",
+        contract_summary="Intent: Edit files",
+    )
+    exp_asm = explicit_agent.strands_runtime.context_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=Task(
+                task_id="sub_exp_1",
+                parent_task_id="root_del_2",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Edit files",
+                worker_handoff_packet=coding_pkt,
+            ),
+            incoming_header=MessageHeader(from_agent_id="lead_real_1", to_routing_path="worker_explicit_1"),
+            incoming_meta=MessageMeta(conversation_id="conv_h", requester_type=RequesterType.AGENT_REQUESTER),
+            identity_meta=MessageMeta(conversation_id="conv_h", requester_type=RequesterType.AGENT_REQUESTER),
+            execution_task_id="sub_exp_1",
+            incoming_message_json="{}",
+        )
+    )
+    assert exp_asm.domain_profile == "chat"
+
+
+
 

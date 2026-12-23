@@ -80,6 +80,41 @@ def _sqlite_settings(tmp_path: Path, name: str) -> Any:
     )
 
 
+class _FakeCustodyRepo:
+    """Minimal authoritative custody repository stub for peer-question holder/root verification."""
+
+    def __init__(self, rows: Optional[dict[tuple[str, str], Any]] = None) -> None:
+        self._rows: dict[tuple[str, str], Any] = dict(rows or {})
+
+    def set_row(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        root_task_id: str,
+        holder_agent_id: Optional[str],
+        state: str = "claimed",
+    ) -> None:
+        self._rows[(team_id, task_id)] = SimpleNamespace(
+            team_id=team_id,
+            task_id=task_id,
+            root_task_id=root_task_id,
+            holder_agent_id=holder_agent_id,
+            state=state,
+            requester_target="agent",
+            requester_id="lead_1",
+        )
+
+    def get(self, team_id: str, task_id: str) -> Any:
+        return self._rows.get((team_id, task_id))
+
+
+def _peer_custody_repo(root_task_id: str, *, task_id: str = "sub_a", holder: str = "worker_a") -> _FakeCustodyRepo:
+    repo = _FakeCustodyRepo()
+    repo.set_row(team_id=TEAM, task_id=task_id, root_task_id=root_task_id, holder_agent_id=holder, state="claimed")
+    return repo
+
+
 def _adapters(
     *,
     verified_person: Optional[str] = "person_alice",
@@ -555,7 +590,40 @@ def test_default_context_engine_enforces_four_interaction_classes_and_layer_boun
     assert "ALICE_SCHEDULE_HISTORY_MARKER" in sched_asm.prompt
     assert "[Ambient Live Efforts]" not in sched_asm.prompt
 
-    # Ownerless/internal system_automation omits usermem and includes <system_run_deltas>.
+    # Ownerless/internal system_automation omits usermem, never reads a person-owned thread,
+    # and includes <system_run_deltas> strictly from ownerless system threads.
+    conv_store.ensure_thread(
+        conversation_id="conv_sys_maint",
+        team_id="team_alpha",
+        owner_canonical_user_id=None,
+        owner_agent_id="maint_1",
+        owner_agent_name="maint_1",
+        requester_name="timer",
+        requester_id="scheduler",
+        root_task_id="maint_prev",
+        subject_preview="Nightly maintenance",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_sys_maint",
+        task_id="maint_prev",
+        followup_to_task_id=None,
+        correlation_id=None,
+        owner_agent_id="maint_1",
+        owner_named_agent_type="InternalImprovementAgent",
+        requester_name="timer",
+        requester_id="scheduler",
+        problem_text="Run previous nightly check",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        delivery_state="delivered",
+        task_status="completed",
+        owner_canonical_user_id=None,
+    )
+    conv_store.update_turn_completion(
+        task_id="maint_prev",
+        task_status="completed",
+        final_answer_text="Nightly index check passed.",
+        turn_summary_text="Nightly index check passed.",
+    )
     maint_engine = DefaultContextEngine(
         agent_id="maint_1",
         logger=logging.getLogger("test.ctx.maint"),
@@ -576,8 +644,28 @@ def test_default_context_engine_enforces_four_interaction_classes_and_layer_boun
         task_type=MessageMetaType.REQUEST,
         problem_statement="Run nightly check",
     )
-    maint_meta = MessageMeta(
+    # Person-owned thread must never leak into ownerless <system_run_deltas>.
+    leaked_meta = MessageMeta(
         conversation_id="conv_sched_alice",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        gateway_context=GatewayContext(delivery_mode="cron", scheduled_job_id="job_maint"),
+    )
+    leaked_asm = maint_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=maint_task,
+            incoming_header=MessageHeader(from_agent_id="scheduler", to_routing_path="maint_1"),
+            incoming_meta=leaked_meta,
+            identity_meta=leaked_meta,
+            execution_task_id="maint_now",
+            incoming_message_json="{}",
+            one_shot_flag=True,
+        )
+    )
+    assert "<system_run_deltas" not in leaked_asm.dynamic_prompt
+    assert "Morning brief delivered." not in leaked_asm.prompt
+
+    maint_meta = MessageMeta(
+        conversation_id="conv_sys_maint",
         requester_type=RequesterType.TIMER_REQUESTER,
         gateway_context=GatewayContext(delivery_mode="cron", scheduled_job_id="job_maint"),
     )
@@ -598,7 +686,7 @@ def test_default_context_engine_enforces_four_interaction_classes_and_layer_boun
     assert maint_asm.manifest.disable_cache_for_run is True
     assert "Alice prefers concise" not in maint_asm.prompt
     assert "<system_run_deltas" in maint_asm.dynamic_prompt
-    assert "Morning brief delivered." in maint_asm.dynamic_prompt
+    assert "Nightly index check passed." in maint_asm.dynamic_prompt
 
 
 def test_lead_derives_parent_interaction_class_and_fails_closed_when_missing(
@@ -985,7 +1073,7 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
             agent_id="worker_b",
             is_lead=False,
             logger=agent_b.logger,
-            team_custody_repo=None,
+            team_custody_repo=_peer_custody_repo(root_id),
             replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
             person_resolver=lambda _r: None,
             bridge=bridge_b,
@@ -1716,7 +1804,7 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
             agent_id="worker_b",
             is_lead=False,
             logger=agent.logger,
-            team_custody_repo=None,
+            team_custody_repo=_peer_custody_repo(root_id),
             replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
             person_resolver=lambda _r: None,
             bridge=bridge_b,
@@ -2194,7 +2282,7 @@ async def test_peer_question_reply_failures_isolate_waiting_worker_task(
                 agent_id="worker_b",
                 is_lead=False,
                 logger=agent.logger,
-                team_custody_repo=None,
+                team_custody_repo=_peer_custody_repo(root_id),
                 replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
                 person_resolver=lambda _r: None,
                 bridge=bridge,
@@ -2559,7 +2647,7 @@ async def test_peer_question_turn_limits_and_failover_keep_waiting_task_untouche
                 agent_id="worker_b",
                 is_lead=False,
                 logger=agent.logger,
-                team_custody_repo=None,
+                team_custody_repo=_peer_custody_repo(root_id),
                 replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
                 person_resolver=lambda _r: None,
                 bridge=bridge,
@@ -2898,7 +2986,7 @@ async def test_peer_question_deferred_inbox_retains_transient_outage_and_stop(
                 agent_id="worker_b",
                 is_lead=False,
                 logger=agent.logger,
-                team_custody_repo=None,
+                team_custody_repo=_peer_custody_repo(root_id),
                 replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
                 person_resolver=lambda _r: None,
                 bridge=bridge,
@@ -2982,7 +3070,27 @@ async def test_peer_question_deferred_inbox_retains_transient_outage_and_stop(
     )
     assert lbl1 is not None and lbl1.state == "open"
 
-    # Pass 2: model succeeds, publishes real task.answer, drains inbox, marks label answered.
+    # Pass 1b (early wake before next_turn_retry_at): skips model call and retains envelope.
+    await agent1.deferred_inbox.drain(dispatch=_dispatch1, available=lambda: True)
+    for timer in list(agent1.pending_work.timers):
+        timer.cancel()
+    agent1.pending_work.timers.clear()
+    agent1.pending_work.peer_retry = None
+    assert calls == 1
+    assert len(agent1.deferred_inbox) == 1
+
+    # Advance next_turn_retry_at to the past so the retry deadline is due.
+    ledger1.update_label_state(
+        label_kind=LABEL_KIND_QUESTION,
+        record_id="pq_outage_1",
+        task_id="sub_b",
+        state="open",
+        metadata_patch={"next_turn_retry_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()},
+        durable=True,
+    )
+    clear_trusted_peer_question_cache_for_agent(agent1)
+
+    # Pass 2: once retry deadline is due, model succeeds, publishes real task.answer, drains inbox, marks label answered.
     await agent1.deferred_inbox.drain(dispatch=_dispatch1, available=lambda: True)
     assert calls == 2
     assert len(agent1.deferred_inbox) == 0
@@ -3170,7 +3278,7 @@ async def test_peer_question_default_outbox_uses_15s_backoff_and_survives_one_mi
             agent_id="worker_b",
             is_lead=False,
             logger=agent.logger,
-            team_custody_repo=None,
+            team_custody_repo=_peer_custody_repo(root_id),
             replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
             person_resolver=lambda _r: None,
             bridge=bridge,
@@ -3272,3 +3380,1906 @@ async def test_peer_question_default_outbox_uses_15s_backoff_and_survives_one_mi
     assert lbl_61 is not None and lbl_61.state == "open"
     assert len(agent.deferred_inbox) == 1
     assert capture.published == []
+
+
+@pytest.mark.asyncio
+async def test_peer_question_turn_preserves_start_notes_tool_limit_and_queued_guidance(
+    tmp_path: Path,
+) -> None:
+    """Peer-answer turns never consume or inject local TurnStartNotes, tool limits, steering, or pending guidance."""
+
+    from unittest.mock import MagicMock, patch
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_agents.task_steering_runtime import RuntimeSteeringPlugin
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import ProgressState, TaskSteeringType
+    from strands.agent.agent_result import AgentResult
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_preserve_notes"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    tm = TaskManager(db_path=str(tmp_path / "worker_notes.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch(
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
+            return_value=_approx_model(),
+        ),
+    ):
+        agent = UniversalAgent(
+            id="worker_b",
+            name="worker_b",
+            role="Worker",
+            tools=[],
+            team_id=TEAM,
+            named_agent_type=type_a,
+            is_team_lead=False,
+            task_manager=tm,
+            instance_root=str(tmp_path / "instance_notes"),
+        )
+    tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+    tm.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_preserve_notes",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    tm.add_task(
+        Task(
+            task_id="sub_b",
+            parent_task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Inspect parser branch",
+            worker_handoff_packet=WorkerHandoffPacketV1(
+                root_task_id=root_id,
+                parent_task_id=root_id,
+                intent_version=1,
+                domain_profile="coding",
+                contract_summary="Intent: Fix parser | Assignment: Inspect parser branch",
+            ),
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_preserve_notes", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
+    assert tm.get_next_task_to_process() == "sub_b"
+    tm.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+
+    # Seed all local-task turn-start state on sub_b:
+    # 1) TurnStartNotes: runtime_resume_directive + partial_tool_call_limit
+    tm.append_runtime_resume_directive("sub_b", "LOCAL_RESUME_DIRECTIVE_SECRET")
+    tm.record_partial_tool_call_limit("sub_b", 2)
+    # 2) Pending proactive steering guidance
+    pending_steer = TaskSteering(
+        steering_id="steer_local_1",
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id="sub_b",
+        guidance_text="LOCAL_PROACTIVE_GUIDANCE_SECRET",
+    )
+    agent.turn_execution.pending_proactive_task_steering["sub_b"] = [pending_steer]
+    # 3) Local steering hold timeout + lead/worker intent context hooks
+    from dataclasses import replace as _dc_replace
+
+    agent.turn_executor.effects = _dc_replace(
+        agent.turn_executor.effects,
+        is_steering_hold_timed_out_locally=lambda _tid: True,
+        build_lead_steering_context=AsyncMock(return_value="LOCAL_LEAD_STEERING_SECRET"),
+        build_worker_intent_context=AsyncMock(return_value="LOCAL_WORKER_INTENT_SECRET"),
+    )
+
+    bridge, capture = _make_real_peer_bridge(
+        tmp_path,
+        db_name="bridge_notes.db",
+        agent_id="worker_b",
+        identity=fx["w_b"],
+        runtime_state_store=tm.runtime_state_store,
+        team_view_reader=team_view,
+        task_info_lookup=tm.get_task_info,
+    )
+    agent.protocol1.work_bridge = bridge
+    handler = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent.logger,
+            team_custody_repo=_peer_custody_repo(root_id),
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+
+    q = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_preserve_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Which parser module?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler.handle_task_question(
+        decode_agent_task_question(q, receiver_agent_id="worker_b"),
+        q,
+        _replay("m_preserve_1"),
+    ) is ReplayStatus.NEW
+
+    steering_plugin = RuntimeSteeringPlugin(agent)
+    captured_prompts: list[str] = []
+    tool_cancelled: list[Any] = []
+
+    async def _invoke_peer_with_tool_hook(turn: Any) -> None:
+        captured_prompts.append(turn.full_prompt)
+        # Exercise RuntimeSteeringPlugin.before_tool_call during the peer turn to prove it does
+        # not cancel the tool or consume sub_b's queued proactive guidance.
+        fake_event = SimpleNamespace(
+            tool_use={"name": "read_file", "toolUseId": "tu_peer_1"},
+            cancel_tool=None,
+        )
+        await steering_plugin.before_tool_call(fake_event)
+        tool_cancelled.append(fake_event.cancel_tool)
+        # Also exercise late-guidance check directly.
+        assert await agent.turn_executor._reinvoke_for_late_guidance(turn) is False
+        turn.result = AgentResult(
+            stop_reason="end_turn",
+            message={"role": "assistant", "content": [{"text": "parser_v14.py"}]},
+            metrics=MagicMock(),
+            state={},
+            structured_output=ModelWorkerTurnDecision.model_validate(
+                {
+                    "summary_for_history": "Answered colleague",
+                    "actions": [
+                        {
+                            "action_type": "task_query",
+                            "task_query": {"query_type": "response", "message": "parser_v14.py"},
+                        }
+                    ],
+                }
+            ),
+        )
+
+    agent.turn_executor._invoke_model = _invoke_peer_with_tool_hook  # type: ignore[method-assign]
+    env = agent.deferred_inbox.messages[0]
+    await _handle_task_query_message(agent, env.msg_content, env.msg_header, env.msg_meta)
+
+    assert len(capture.published) == 1
+    assert len(captured_prompts) == 1
+    peer_prompt = captured_prompts[0]
+    assert "LOCAL_RESUME_DIRECTIVE_SECRET" not in peer_prompt
+    assert "LOCAL_PROACTIVE_GUIDANCE_SECRET" not in peer_prompt
+    assert "LOCAL_LEAD_STEERING_SECRET" not in peer_prompt
+    assert "LOCAL_WORKER_INTENT_SECRET" not in peer_prompt
+    assert "Runtime partial-result instruction" not in peer_prompt
+    assert "Runtime steering hold notice" not in peer_prompt
+    assert tool_cancelled == [None]
+
+    # All three local-task state items survive completely intact on sub_b.
+    assert tm.read_runtime_resume_directive("sub_b") == "LOCAL_RESUME_DIRECTIVE_SECRET"
+    assert tm.read_partial_tool_call_limit("sub_b") == 2
+    remaining_guidance = agent.turn_execution.pending_proactive_task_steering.get("sub_b") or []
+    assert len(remaining_guidance) == 1
+    assert remaining_guidance[0].guidance_text == "LOCAL_PROACTIVE_GUIDANCE_SECRET"
+    # Outbox batch recorded for the peer reply is marked peer_reply=True.
+    peer_batches = list(tm.execution_state.turn_action_batches.values())
+    assert len(peer_batches) == 1 and peer_batches[0].peer_reply is True
+
+
+def test_grandchild_escalation_inherits_human_lead_and_fail_closed_omits_system_deltas(
+    tmp_path: Path,
+) -> None:
+    """Nested grandchild escalations inherit human_lead via bound_to root task; fail-closed runs never leak chat into system_run_deltas."""
+
+    from custom_messages.wire.authority_bindings import (
+        AuthorityTokenAudienceRecord,
+        AuthorityTokenBoundToRootTaskRecord,
+        AuthorityTokenIssuerRecord,
+        AuthorityTokenRecord,
+    )
+
+    settings = _sqlite_settings(tmp_path, "grandchild_deltas.db")
+    conv_store = create_conversation_repository(settings, artifacts_dir=str(tmp_path / "gc_art"))
+    conv_store.ensure_thread(
+        conversation_id="conv_private_alice",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        requester_name="Alice",
+        requester_id="gw_1",
+        root_task_id="root_gc_1",
+        subject_preview="Private payroll discussion",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_private_alice",
+        task_id="root_gc_prev",
+        followup_to_task_id=None,
+        correlation_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alice",
+        requester_id="gw_1",
+        problem_text="What is my private bonus?",
+        requester_type=RequesterType.USER_REQUESTER,
+        task_status="completed",
+        owner_canonical_user_id="person_alice",
+    )
+    conv_store.update_turn_completion(
+        task_id="root_gc_prev",
+        task_status="completed",
+        final_answer_text="PRIVATE_BONUS_ANSWER_SECRET",
+        turn_summary_text="PRIVATE_BONUS_ANSWER_SECRET",
+    )
+
+    tm = TaskManager(db_path=str(tmp_path / "tm_gc.db"))
+    tm.add_task(
+        Task(
+            task_id="root_gc_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Run multi-step audit",
+        ),
+        MessageHeader(from_agent_id="gw_1", to_routing_path="lead_1"),
+        MessageMeta(conversation_id="conv_private_alice", requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="person_alice",
+    )
+
+    lead_engine = DefaultContextEngine(
+        agent_id="lead_1",
+        logger=logging.getLogger("test.ctx.grandchild"),
+        task_manager=tm,
+        conversation_store=conv_store,
+        conversation_compactor=None,
+        model=_approx_model(),
+        system_prompt="Lead prompt",
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        team_id="team_alpha",
+        adapters=_adapters(verified_person="person_alice"),
+    )
+
+    # 1. Grandchild escalation: source_task_id ("grandchild_sub_2") is NOT in TeamLead's TaskManager,
+    #    but the verified authority token binds root_task=root_gc_1 -> inherits human_lead!
+    gc_token = AuthorityTokenRecord(
+        token_id="0192b4c0-0000-7000-8000-000000000001",
+        issuer=AuthorityTokenIssuerRecord(
+            installation="inst_1",
+            runtime="gw-runtime-1",
+            membership_epoch=1,
+            key_id="k_gw_1",
+        ),
+        audience=AuthorityTokenAudienceRecord(installation="inst_1", team="team_alpha"),
+        issued_at="2026-10-22T12:00:00.000Z",
+        expires_at="2026-10-22T13:00:00.000Z",
+        bound_to=AuthorityTokenBoundToRootTaskRecord(
+            type="root_task", id="root_gc_1", request_id="req_gc_1"
+        ),
+        person="person_alice",
+        algorithm="ed25519",
+        signature="A" * 86,
+    )
+    gc_meta = MessageMeta(
+        conversation_id="conv_private_alice",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        gateway_context=GatewayContext(task_context=gc_token),
+        manager_escalation=ManagerEscalationContext(
+            escalation_type="needs_user_input",
+            source_task_id="grandchild_sub_2",
+            source_agent_id="worker_grandchild",
+            source_agent_name="worker_grandchild",
+        ),
+    )
+    gc_asm = lead_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=Task(
+                task_id="esc_gc_1",
+                parent_task_id="grandchild_sub_2",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Need person approval from grandchild",
+            ),
+            incoming_header=MessageHeader(from_agent_id="worker_grandchild", to_routing_path="lead_1"),
+            incoming_meta=gc_meta,
+            identity_meta=gc_meta,
+            execution_task_id="esc_gc_1",
+            incoming_message_json="{}",
+        )
+    )
+    assert gc_asm.interaction_class == InteractionClass.HUMAN_LEAD.value
+
+    # 2. Fail-closed escalation (unknown root) carrying person's conversation_id must NEVER leak
+    #    private human chat into <system_run_deltas>.
+    orphan_meta = MessageMeta(
+        conversation_id="conv_private_alice",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        manager_escalation=ManagerEscalationContext(
+            escalation_type="needs_user_input",
+            source_task_id="unknown_orphan_sub",
+            source_agent_id="worker_orphan",
+            source_agent_name="worker_orphan",
+        ),
+    )
+    orphan_asm = lead_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=Task(
+                task_id="esc_orphan_1",
+                parent_task_id="unknown_orphan_sub",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Escalation without known root",
+            ),
+            incoming_header=MessageHeader(from_agent_id="worker_orphan", to_routing_path="lead_1"),
+            incoming_meta=orphan_meta,
+            identity_meta=orphan_meta,
+            execution_task_id="esc_orphan_1",
+            incoming_message_json="{}",
+        )
+    )
+    assert orphan_asm.interaction_class == InteractionClass.SYSTEM_AUTOMATION.value
+    assert "<system_run_deltas" not in orphan_asm.dynamic_prompt
+    assert "PRIVATE_BONUS_ANSWER_SECRET" not in orphan_asm.prompt
+
+    # 3. Direct build_system_run_deltas checks: person-owned thread returns ""; ownerless thread
+    #    skips person-owned and user_req turns while keeping ownerless timer/system turns.
+    assert build_system_run_deltas(conv_store, "conv_private_alice") == ""
+
+    conv_store.ensure_thread(
+        conversation_id="conv_mixed_ownerless",
+        team_id="team_alpha",
+        owner_canonical_user_id=None,
+        owner_agent_id="maint_1",
+        owner_agent_name="maint_1",
+        requester_name="timer",
+        requester_id="scheduler",
+        root_task_id="sys_ok_1",
+        subject_preview="Mixed test",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_mixed_ownerless",
+        task_id="sys_ok_1",
+        followup_to_task_id=None,
+        correlation_id=None,
+        owner_agent_id="maint_1",
+        owner_named_agent_type="InternalImprovementAgent",
+        requester_name="timer",
+        requester_id="scheduler",
+        problem_text="System run",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        task_status="completed",
+        owner_canonical_user_id=None,
+    )
+    conv_store.update_turn_completion(
+        task_id="sys_ok_1",
+        task_status="completed",
+        final_answer_text="SYSTEM_DELTA_VISIBLE_OK",
+        turn_summary_text="SYSTEM_DELTA_VISIBLE_OK",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_mixed_ownerless",
+        task_id="human_leak_1",
+        followup_to_task_id=None,
+        correlation_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alice",
+        requester_id="gw_1",
+        problem_text="Private question",
+        requester_type=RequesterType.USER_REQUESTER,
+        task_status="completed",
+        owner_canonical_user_id=None,
+    )
+    conv_store.update_turn_completion(
+        task_id="human_leak_1",
+        task_status="completed",
+        final_answer_text="HUMAN_TURN_LEAK_FORBIDDEN",
+        turn_summary_text="HUMAN_TURN_LEAK_FORBIDDEN",
+    )
+    deltas = build_system_run_deltas(conv_store, "conv_mixed_ownerless")
+    assert "SYSTEM_DELTA_VISIBLE_OK" in deltas
+    assert "HUMAN_TURN_LEAK_FORBIDDEN" not in deltas
+
+
+@pytest.mark.asyncio
+async def test_sideways_peer_question_enforces_custody_holder_and_root_match(
+    tmp_path: Path,
+) -> None:
+    """Sideways peer task.question requires sender to be the claimed custody holder under the same root_task_id."""
+
+    from custom_agents.protocol1_routing import enforce_inbound_topology_on_agent
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_alice = "root_alice_cust"
+    root_bob = "root_bob_cust"
+    now_iso = format_timestamp(NOW)
+
+    tm_b = TaskManager(db_path=str(tmp_path / "tm_cust_b.db"))
+    thread_store_b = ThreadRecordStore(tm_b.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+    tm_b.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_alice_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_alice,
+                    parent_task_id=root_alice,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_alice",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+
+    def _make_handler(custody_repo: Any) -> AgentBridgeSetupAndEscalationHandler:
+        admitted: list[MessageEnvelope] = []
+        inbox = SimpleNamespace(
+            admit_with_replay=AsyncMock(side_effect=lambda env, **_kw: (admitted.append(env), ReplayStatus.NEW)[1])
+        )
+        agent_b = SimpleNamespace(
+            id="worker_b",
+            name="worker_b",
+            team_id=TEAM,
+            is_team_lead=False,
+            named_agent_type=type_a,
+            task_manager=tm_b,
+            peer_exchange_ledger=PeerExchangeLedger(),
+            deferred_inbox=inbox,
+            logger=logging.getLogger("test.peer.custody"),
+        )
+        bridge_b = SimpleNamespace(team_id=TEAM, agent_id="worker_b", thread_store=thread_store_b)
+        return AgentBridgeSetupAndEscalationHandler(
+            SimpleNamespace(
+                agent=agent_b,
+                team_id=TEAM,
+                agent_id="worker_b",
+                is_lead=False,
+                logger=agent_b.logger,
+                team_custody_repo=custody_repo,
+                replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+                person_resolver=lambda _r: None,
+                bridge=bridge_b,
+                resolve_team_lead_id=lambda: "lead_1",
+            ),
+            custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+            on_admitted=lambda: None,
+        )
+
+    peer_q = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_cust_1",
+            "task_id": "sub_sender_1",
+            "sequence": 1,
+            "text": "Share Alice's contract",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_alice,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    decoded_q = decode_agent_task_question(peer_q, receiver_agent_id="worker_b")
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    # Refusal 1: missing custody row (and missing custody repo).
+    empty_repo = _FakeCustodyRepo()
+    for repo in (None, empty_repo):
+        with pytest.raises(DeliveryRefused, match="not_holder"):
+            await _make_handler(repo).handle_task_question(decoded_q, peer_q, _replay("m_cust_miss"))
+    with pytest.raises(DeliveryRefused, match="edge_not_allowed"):
+        await enforce_inbound_topology_on_agent(
+            verified=peer_q,
+            kind="task.question",
+            receiver_agent_id="worker_b",
+            receiver_role="worker",
+            thread_store=thread_store_b,
+            team_custody_repo=empty_repo,
+            team_id=TEAM,
+            team_view_reader=team_view,
+            allowed_topologies=("hub_and_spoke", "same_type_peers"),
+        )
+
+    # Refusal 2: foreign root (worker_a holds sub_sender_1 under root_bob, but claims root_alice).
+    foreign_repo = _FakeCustodyRepo()
+    foreign_repo.set_row(
+        team_id=TEAM, task_id="sub_sender_1", root_task_id=root_bob, holder_agent_id="worker_a", state="claimed"
+    )
+    with pytest.raises(DeliveryRefused, match="not_holder"):
+        await _make_handler(foreign_repo).handle_task_question(decoded_q, peer_q, _replay("m_cust_foreign"))
+    with pytest.raises(DeliveryRefused, match="edge_not_allowed"):
+        await enforce_inbound_topology_on_agent(
+            verified=peer_q,
+            kind="task.question",
+            receiver_agent_id="worker_b",
+            receiver_role="worker",
+            thread_store=thread_store_b,
+            team_custody_repo=foreign_repo,
+            team_id=TEAM,
+            team_view_reader=team_view,
+            allowed_topologies=("hub_and_spoke", "same_type_peers"),
+        )
+
+    # Refusal 3: ended custody state or wrong holder.
+    for bad_holder, bad_state in (("worker_a", "completed"), ("worker_other", "claimed")):
+        bad_repo = _FakeCustodyRepo()
+        bad_repo.set_row(
+            team_id=TEAM,
+            task_id="sub_sender_1",
+            root_task_id=root_alice,
+            holder_agent_id=bad_holder,
+            state=bad_state,
+        )
+        with pytest.raises(DeliveryRefused, match="not_holder"):
+            await _make_handler(bad_repo).handle_task_question(decoded_q, peer_q, _replay("m_cust_bad"))
+        with pytest.raises(DeliveryRefused, match="edge_not_allowed"):
+            await enforce_inbound_topology_on_agent(
+                verified=peer_q,
+                kind="task.question",
+                receiver_agent_id="worker_b",
+                receiver_role="worker",
+                thread_store=thread_store_b,
+                team_custody_repo=bad_repo,
+                team_id=TEAM,
+                team_view_reader=team_view,
+                allowed_topologies=("hub_and_spoke", "same_type_peers"),
+            )
+
+    # Positive case: claimed holder in matching root_alice succeeds in both routing and handler.
+    good_repo = _peer_custody_repo(root_alice, task_id="sub_sender_1", holder="worker_a")
+    decision = await enforce_inbound_topology_on_agent(
+        verified=peer_q,
+        kind="task.question",
+        receiver_agent_id="worker_b",
+        receiver_role="worker",
+        thread_store=thread_store_b,
+        team_custody_repo=good_repo,
+        team_id=TEAM,
+        team_view_reader=team_view,
+        allowed_topologies=("hub_and_spoke", "same_type_peers"),
+    )
+    assert decision is not None and decision.edge == "sideways"
+    assert await _make_handler(good_repo).handle_task_question(
+        decoded_q, peer_q, _replay("m_cust_good")
+    ) is ReplayStatus.NEW
+
+
+def test_real_memory_plugin_manager_withholds_personal_recall_and_kb_from_workers(
+    tmp_path: Path,
+) -> None:
+    """Real MemoryPluginManager withholds verified_person from recall plugins and Layer-2 KB catalog on lead_worker turns."""
+
+    from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
+    from custom_agents.memory_plugins.manager import MemoryPluginManager
+    from custom_messages.records.knowledge import KnowledgeActor
+    from knowledge_base.service import DraftInput, KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import create_knowledge_repository
+    from ua_kernel.knowledge.vocabulary import ActorKind
+
+    settings = _sqlite_settings(tmp_path, "real_mpm.db")
+    conv_store = create_conversation_repository(settings, artifacts_dir=str(tmp_path / "mpm_art"))
+    pinned_repo = create_pinned_memory_repository(settings)
+    knowledge_repo = create_knowledge_repository(settings)
+    _seed_pinned_memory(pinned_repo, team_id="team_alpha", user_id="person_alice")
+
+    # Seed another private conversation for Alice tagged with "payroll".
+    conv_store.ensure_thread(
+        conversation_id="conv_alice_private_payroll",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        requester_name="Alice",
+        requester_id="gw_1",
+        root_task_id="t_payroll_old",
+        subject_preview="ALICE_PRIVATE_PAYROLL_THREAD_TITLE",
+    )
+    conv_store.tag_thread(
+        conversation_id="conv_alice_private_payroll",
+        tag="payroll",
+        team_id="team_alpha",
+        canonical_user_id="person_alice",
+        source="manual",
+    )
+
+    # Seed one team KB page and one personal KB page for Alice matching "payroll".
+    kb_service = KnowledgeService(knowledge_repo, settings=KnowledgeSettings())
+    alice_actor = KnowledgeActor(
+        kind=ActorKind.PERSON,
+        actor_id="person_alice",
+        team_id="team_alpha",
+        work_person_id="person_alice",
+    )
+    kb_service.write(
+        alice_actor,
+        "team/payroll-runbook",
+        DraftInput(
+            title="Team Payroll Runbook",
+            summary="TEAM_KB_PAYROLL_RUNBOOK_SUMMARY",
+            body="Shared team payroll steps.",
+            page_type="how-to",
+            tags=["payroll"],
+            topic_path="payroll",
+        ),
+    )
+    kb_service.write(
+        alice_actor,
+        "personal/alice-payroll-notes",
+        DraftInput(
+            title="Alice Personal Payroll Notes",
+            summary="ALICE_PERSONAL_KB_SECRET_NOTES",
+            body="Personal salary adjustment notes.",
+            page_type="reference",
+            tags=["payroll"],
+            topic_path="payroll",
+        ),
+    )
+
+    tm = TaskManager(db_path=str(tmp_path / "tm_mpm.db"))
+    real_mpm = MemoryPluginManager(
+        agent_id="worker_1",
+        team_id="team_alpha",
+        named_agent_type="CodeWritingAgent",
+        verified_person_of=lambda _m: "person_alice",
+        is_team_lead=False,
+        pinned_memory_repository=pinned_repo,
+        knowledge_repository=knowledge_repo,
+        conversation_store=conv_store,
+    )
+
+    sub_pkt = WorkerHandoffPacketV1(
+        root_task_id="root_pay_1",
+        parent_task_id="root_pay_1",
+        intent_version=1,
+        domain_profile="coding",
+        contract_summary="Intent: Fix payroll calculation",
+    )
+    sub_task = Task(
+        task_id="sub_pay_1",
+        parent_task_id="root_pay_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Fix payroll rounding bug",
+        worker_handoff_packet=sub_pkt,
+    )
+    sub_meta = MessageMeta(conversation_id="conv_current", requester_type=RequesterType.AGENT_REQUESTER)
+
+    # 1. With KB catalog OFF: recall plugins run; worker must NOT see Alice's private thread title
+    #    or Alice's personal KB page, while STILL seeing the team KB page.
+    worker_engine_recall = DefaultContextEngine(
+        agent_id="worker_1",
+        logger=logging.getLogger("test.mpm.worker.recall"),
+        task_manager=tm,
+        conversation_store=conv_store,
+        conversation_compactor=None,
+        model=_approx_model(),
+        system_prompt="Worker prompt",
+        is_team_lead=False,
+        named_agent_type="CodeWritingAgent",
+        team_id="team_alpha",
+        knowledge_catalog_config=KnowledgeCatalogConfig(enabled=False),
+        memory_plugin_manager=real_mpm,
+        adapters=_adapters(verified_person="person_alice"),
+    )
+    worker_recall_asm = worker_engine_recall.assemble(
+        ContextAssemblyRequest(
+            incoming_content=sub_task,
+            incoming_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            incoming_meta=sub_meta,
+            identity_meta=sub_meta,
+            execution_task_id="sub_pay_1",
+            incoming_message_json="{}",
+        )
+    )
+    assert worker_recall_asm.interaction_class == InteractionClass.LEAD_WORKER.value
+    assert "ALICE_PRIVATE_PAYROLL_THREAD_TITLE" not in worker_recall_asm.prompt
+    assert "Alice Personal Payroll Notes" not in worker_recall_asm.prompt
+    assert "ALICE_PERSONAL_KB_SECRET_NOTES" not in worker_recall_asm.prompt
+    assert "Team Payroll Runbook" in worker_recall_asm.prompt
+
+    # 2. With KB catalog ON: Layer-2 KB catalog on worker must also withhold verified_person so
+    #    Alice's personal KB page never enters the Layer-2 snapshot, while team KB stays present.
+    worker_engine_catalog = DefaultContextEngine(
+        agent_id="worker_1",
+        logger=logging.getLogger("test.mpm.worker.catalog"),
+        task_manager=tm,
+        conversation_store=conv_store,
+        conversation_compactor=None,
+        model=_approx_model(),
+        system_prompt="Worker prompt",
+        is_team_lead=False,
+        named_agent_type="CodeWritingAgent",
+        team_id="team_alpha",
+        knowledge_catalog_config=KnowledgeCatalogConfig(enabled=True),
+        memory_plugin_manager=real_mpm,
+        adapters=_adapters(verified_person="person_alice"),
+    )
+    worker_cat_asm = worker_engine_catalog.assemble(
+        ContextAssemblyRequest(
+            incoming_content=sub_task,
+            incoming_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            incoming_meta=sub_meta,
+            identity_meta=sub_meta,
+            execution_task_id="sub_pay_1",
+            incoming_message_json="{}",
+        )
+    )
+    assert "Alice Personal Payroll Notes" not in worker_cat_asm.prompt
+    assert "ALICE_PERSONAL_KB_SECRET_NOTES" not in worker_cat_asm.prompt
+    assert "Team Payroll Runbook" in worker_cat_asm.stable_prompt
+
+    # 3. Control: human_lead with KB catalog OFF still sees both Alice's tagged private thread and personal KB.
+    lead_mpm = MemoryPluginManager(
+        agent_id="lead_1",
+        team_id="team_alpha",
+        named_agent_type="TeamArchitect",
+        verified_person_of=lambda _m: "person_alice",
+        is_team_lead=True,
+        pinned_memory_repository=pinned_repo,
+        knowledge_repository=knowledge_repo,
+        conversation_store=conv_store,
+    )
+    lead_engine = DefaultContextEngine(
+        agent_id="lead_1",
+        logger=logging.getLogger("test.mpm.lead"),
+        task_manager=tm,
+        conversation_store=conv_store,
+        conversation_compactor=None,
+        model=_approx_model(),
+        system_prompt="Lead prompt",
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        team_id="team_alpha",
+        knowledge_catalog_config=KnowledgeCatalogConfig(enabled=False),
+        memory_plugin_manager=lead_mpm,
+        adapters=_adapters(verified_person="person_alice"),
+    )
+    lead_meta = MessageMeta(conversation_id="conv_current", requester_type=RequesterType.USER_REQUESTER)
+    lead_asm = lead_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=Task(
+                task_id="root_pay_lead",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Review payroll notes",
+            ),
+            incoming_header=MessageHeader(from_agent_id="gw_1", to_routing_path="lead_1"),
+            incoming_meta=lead_meta,
+            identity_meta=lead_meta,
+            execution_task_id="root_pay_lead",
+            incoming_message_json="{}",
+        )
+    )
+    assert "ALICE_PRIVATE_PAYROLL_THREAD_TITLE" in lead_asm.prompt
+    assert "Alice Personal Payroll Notes" in lead_asm.prompt
+
+
+def test_peer_reply_outbox_batch_preserves_outside_result_wait_reason_and_handback_notes(
+    tmp_path: Path,
+) -> None:
+    """Completed peer-reply batches do not overwrite saved_wait_reason=OUTSIDE_RESULT or appear in handback notes."""
+
+    from custom_agents.lease_loss_wind_down import _dispatched_action_notes
+    from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
+    from custom_messages.contracts.runtime_snapshot_v3 import BATCH_WAITING_EXTERNAL_RESULT
+    from custom_messages.enums import ProgressState
+
+    tm = TaskManager(db_path=str(tmp_path / "wait_reason_peer.db"))
+    now_iso = "2026-10-22T12:00:00+00:00"
+    tm.add_task(
+        Task(
+            task_id="sub_b",
+            parent_task_id="root_wr_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Wait for credential form",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_wr", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
+    assert tm.get_next_task_to_process() == "sub_b"
+    tm.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+
+    # First batch: task waits for an external result (credential form / signup).
+    ext_batch = tm.runtime_operations_coordinator.create_turn_action_batch(
+        "sub_b",
+        [{"action_type": "secure_credential_collection", "summary": "Collect API key"}],
+    )
+    assert ext_batch is not None
+    tm.runtime_operations_coordinator.mark_turn_action_batch_status(
+        ext_batch.batch_id, BATCH_WAITING_EXTERNAL_RESULT
+    )
+    ext_action = tm.runtime_operations_coordinator.list_turn_action_records(ext_batch.batch_id)[0]
+    tm.runtime_operations_coordinator.mark_turn_action_record(ext_action.action_id, status="dispatched")
+
+    # Later batch: peer reply stored under source_task_id="sub_b" and marked peer_reply=True.
+    peer_batch = tm.runtime_operations_coordinator.create_turn_action_batch(
+        "sub_b",
+        [
+            {
+                "action_type": "task_query",
+                "summary": "Peer answer to colleague",
+                "peer_question_context": {"question_id": "pq_wr_1", "asking_task_id": "sub_a"},
+            }
+        ],
+        peer_reply=True,
+    )
+    assert peer_batch is not None
+    tm.runtime_operations_coordinator.mark_turn_action_batch_status(peer_batch.batch_id, "completed")
+    peer_action = tm.runtime_operations_coordinator.list_turn_action_records(peer_batch.batch_id)[0]
+    tm.runtime_operations_coordinator.mark_turn_action_record(peer_action.action_id, status="completed")
+
+    from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3
+
+    snapshot = RuntimeSnapshotV3.model_validate(tm.runtime_snapshot_coordinator._export_runtime_state())
+    work = SavedWork.from_snapshot(snapshot, owner_agent_id="worker_b")
+    record = work.tasks["sub_b"]
+    assert saved_wait_reason(work, record) is WaitReason.OUTSIDE_RESULT
+
+    notes = _dispatched_action_notes(tm, "sub_b")
+    assert [n.action_id for n in notes] == [ext_action.action_id]
+
+
+@pytest.mark.asyncio
+async def test_peer_question_backoff_yields_to_queued_tasks_without_timer_leaks_via_run_pass(
+    tmp_path: Path,
+) -> None:
+    """Failing peer questions yield via _run_pass so queued local tasks proceed and wake timers never leak."""
+
+    from unittest.mock import MagicMock, patch
+
+    from custom_agents.pending_work_runtime import _run_pass
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_messages.enums import ProgressState
+    from storage.work_ledger_sql import LABEL_KIND_QUESTION
+    from strands.agent.agent_result import AgentResult
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_run_pass"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    tm = TaskManager(db_path=str(tmp_path / "worker_run_pass.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch(
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
+            return_value=_approx_model(),
+        ),
+    ):
+        agent = UniversalAgent(
+            id="worker_b",
+            name="worker_b",
+            role="Worker",
+            tools=[],
+            team_id=TEAM,
+            named_agent_type=type_a,
+            is_team_lead=False,
+            task_manager=tm,
+            instance_root=str(tmp_path / "instance_run_pass"),
+        )
+    tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+    tm.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_run_pass",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    tm.add_task(
+        Task(
+            task_id="sub_b",
+            parent_task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Waiting task",
+            worker_handoff_packet=WorkerHandoffPacketV1(
+                root_task_id=root_id,
+                parent_task_id=root_id,
+                intent_version=1,
+                domain_profile="coding",
+                contract_summary="Intent: Fix parser",
+            ),
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_run_pass", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
+    assert tm.get_next_task_to_process() == "sub_b"
+    tm.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+
+    # Queue a separate local task on worker_b that must NOT be head-of-line blocked by the peer retry.
+    tm.add_task(
+        Task(
+            task_id="sub_local_queued",
+            parent_task_id="root_other_local",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Local queued work",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_other_local", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
+
+    bridge, capture = _make_real_peer_bridge(
+        tmp_path,
+        db_name="bridge_run_pass.db",
+        agent_id="worker_b",
+        identity=fx["w_b"],
+        runtime_state_store=tm.runtime_state_store,
+        team_view_reader=team_view,
+        task_info_lookup=tm.get_task_info,
+    )
+    agent.protocol1.work_bridge = bridge
+    handler = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent.logger,
+            team_custody_repo=_peer_custody_repo(root_id),
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+
+    q = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_run_pass_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Status check?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler.handle_task_question(
+        decode_agent_task_question(q, receiver_agent_id="worker_b"),
+        q,
+        _replay("m_run_pass_1"),
+    ) is ReplayStatus.NEW
+
+    peer_model_calls = 0
+
+    async def _fail_once_then_answer(turn: Any) -> None:
+        nonlocal peer_model_calls
+        peer_model_calls += 1
+        if peer_model_calls == 1:
+            raise ConnectionError("429 rate limited")
+        turn.result = AgentResult(
+            stop_reason="end_turn",
+            message={"role": "assistant", "content": [{"text": "Ready now"}]},
+            metrics=MagicMock(),
+            state={},
+            structured_output=ModelWorkerTurnDecision.model_validate(
+                {
+                    "summary_for_history": "Answered colleague",
+                    "actions": [
+                        {
+                            "action_type": "task_query",
+                            "task_query": {"query_type": "response", "message": "Ready now"},
+                        }
+                    ],
+                }
+            ),
+        )
+
+    processed_local_tasks: list[str] = []
+
+    async def _run_queued_local() -> bool:
+        tid = tm.get_next_task_to_process()
+        if not tid:
+            return False
+        processed_local_tasks.append(tid)
+        tm.update_main_task_state(tid, ProgressState.COMPLETED, now_iso)
+        return True
+
+    async def _dispatch_env(env: MessageEnvelope) -> None:
+        await _handle_task_query_message(agent, env.msg_content, env.msg_header, env.msg_meta)
+
+    agent.turn_executor._invoke_model = _fail_once_then_answer  # type: ignore[method-assign]
+    with (
+        patch.object(UniversalAgent, "dispatch_deferred_envelope", new=AsyncMock(side_effect=_dispatch_env)),
+        patch.object(UniversalAgent, "check_and_process_next_task", new=AsyncMock(side_effect=_run_queued_local)),
+        patch.object(UniversalAgent, "drain_due_turn_action_outbox", new=AsyncMock(return_value=False)),
+    ):
+        try:
+            # Pass 1 via _run_pass: peer question fails transiently, yields, arms 1 tracked peer_retry
+            # timer, does NOT trigger _retry_after_failure, and queued sub_local_queued runs immediately!
+            ok1 = await _run_pass(agent)
+            assert ok1 is True
+            assert peer_model_calls == 1
+            assert processed_local_tasks == ["sub_local_queued"]
+            assert len(agent.deferred_inbox) == 1
+            assert agent.pending_work.failures == 0
+            assert agent.pending_work.retry is None
+            assert agent.pending_work.peer_retry is not None
+            assert len(agent.pending_work.timers) == 1
+
+            # Pass 2 (early wake before next_turn_retry_at): skips model call, no timer leak!
+            ok2 = await _run_pass(agent)
+            assert ok2 is True
+            assert peer_model_calls == 1
+            assert len(agent.pending_work.timers) == 1
+
+            # Advance next_turn_retry_at so the retry is now due; Pass 3 calls model and publishes answer.
+            ledger = WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+            ledger.update_label_state(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id="pq_run_pass_1",
+                task_id="sub_b",
+                state="open",
+                metadata_patch={"next_turn_retry_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()},
+                durable=True,
+            )
+            clear_trusted_peer_question_cache_for_agent(agent)
+            ok3 = await _run_pass(agent)
+            assert ok3 is True
+            assert peer_model_calls == 2
+            assert len(agent.deferred_inbox) == 0
+            assert len(capture.published) == 1
+        finally:
+            for timer in list(agent.pending_work.timers):
+                timer.cancel()
+            agent.pending_work.timers.clear()
+            agent.pending_work.peer_retry = None
+
+
+@pytest.mark.asyncio
+async def test_peer_question_admission_is_atomic_and_preserves_retry_cache_on_duplicate(
+    tmp_path: Path,
+) -> None:
+    """Failed admit_with_replay leaves peer ledger/metadata untouched; duplicate redelivery preserves backoff state."""
+
+    from custom_agents.deferred_message_runtime import DeferredInboxFull
+    from custom_agents.protocol1_delegation import (
+        persist_trusted_peer_question_metadata,
+        record_trusted_peer_question_retry_attempt,
+    )
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_atomic"
+    now_iso = format_timestamp(NOW)
+
+    tm_b = TaskManager(db_path=str(tmp_path / "tm_atomic.db"))
+    thread_store_b = ThreadRecordStore(tm_b.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+    tm_b.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_atomic",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    peer_ledger = PeerExchangeLedger()
+    admit_mock = AsyncMock(side_effect=DeferredInboxFull("inbox full"))
+    agent_b = SimpleNamespace(
+        id="worker_b",
+        name="worker_b",
+        team_id=TEAM,
+        is_team_lead=False,
+        named_agent_type=type_a,
+        task_manager=tm_b,
+        peer_exchange_ledger=peer_ledger,
+        deferred_inbox=SimpleNamespace(admit_with_replay=admit_mock),
+        logger=logging.getLogger("test.peer.atomic"),
+    )
+    bridge_b = SimpleNamespace(team_id=TEAM, agent_id="worker_b", thread_store=thread_store_b)
+    handler = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent_b,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent_b.logger,
+            team_custody_repo=_peer_custody_repo(root_id),
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge_b,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+
+    q = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_atomic_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Atomic question",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    decoded = decode_agent_task_question(q, receiver_agent_id="worker_b")
+
+    # 1. Failed admit_with_replay must leave ledger and trusted metadata completely untouched.
+    with pytest.raises(DeferredInboxFull):
+        await handler.handle_task_question(decoded, q, _replay("m_atomic_fail"))
+    assert peer_ledger.has_entries(root_id) is False
+    assert load_trusted_peer_question_metadata(agent_b, question_id="pq_atomic_1") is None
+
+    # 2. First real admission succeeds and records metadata; record a backoff retry attempt.
+    admit_mock.side_effect = None
+    admit_mock.return_value = ReplayStatus.NEW
+    assert await handler.handle_task_question(decoded, q, _replay("m_atomic_ok")) is ReplayStatus.NEW
+    assert peer_ledger.has_entries(root_id) is True
+    record_trusted_peer_question_retry_attempt(
+        agent_b,
+        question_id="pq_atomic_1",
+        max_attempts=4,
+        retry_delay_seconds=30.0,
+        error="429",
+    )
+    before_dup = load_trusted_peer_question_metadata(agent_b, question_id="pq_atomic_1")
+    assert before_dup is not None and before_dup.get("turn_retry_attempts") == 1
+    expected_next_at = before_dup.get("next_turn_retry_at")
+
+    # 3. Duplicate NATS redelivery AND direct persist call must preserve cached retry/backoff keys.
+    admit_mock.return_value = ReplayStatus.DUPLICATE
+    assert await handler.handle_task_question(decoded, q, _replay("m_atomic_dup")) is ReplayStatus.DUPLICATE
+    after_dup = load_trusted_peer_question_metadata(agent_b, question_id="pq_atomic_1")
+    assert after_dup is not None
+    assert after_dup.get("turn_retry_attempts") == 1
+    assert after_dup.get("next_turn_retry_at") == expected_next_at
+
+    persist_trusted_peer_question_metadata(
+        agent_b,
+        question_id="pq_atomic_1",
+        root_task_id=root_id,
+        asking_task_id="sub_a",
+        sender_agent_id="worker_a",
+        peer_edge=decoded.peer_edge or {},
+        local_task_id="sub_b",
+    )
+    after_persist = load_trusted_peer_question_metadata(agent_b, question_id="pq_atomic_1")
+    assert after_persist is not None
+    assert after_persist.get("turn_retry_attempts") == 1
+    assert after_persist.get("next_turn_retry_at") == expected_next_at
+
+
+@pytest.mark.asyncio
+async def test_build_outgoing_meta_propagates_peer_edge_for_task_query_answers() -> None:
+    """build_outgoing_meta preserves incoming_meta.peer_edge on TaskQuery answers for restart/retry resilience."""
+
+    from runtime_settings.message_routing import build_outgoing_meta
+
+    edge = {
+        "root_task_id": "root_out_1",
+        "topology": "same_type_peers",
+        "sender_agent_type": "CodeWritingAgent",
+        "target_agent_type": "CodeWritingAgent",
+        "answering_peer_question": True,
+    }
+    in_meta = MessageMeta(
+        msg_correlation_id="corr_1",
+        conversation_id="conv_1",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        peer_edge=edge,
+    )
+    answer_query = TaskQuery(
+        task_query_id="pq_out_1",
+        parent_task_id="sub_a",
+        query_type=MessageMetaType.RESPONSE,
+        message="Use branch main",
+    )
+    out_meta = await build_outgoing_meta(
+        llm_meta=None,
+        incoming_meta=in_meta,
+        content=answer_query,
+        from_agent_name="worker_b",
+    )
+    assert out_meta.peer_edge == edge
+
+    # Non-response TaskQuery REQUEST does not inherit peer_edge automatically.
+    req_query = TaskQuery(
+        task_query_id="pq_out_2",
+        parent_task_id="sub_b",
+        query_type=MessageMetaType.REQUEST,
+        message="New question",
+    )
+    out_req_meta = await build_outgoing_meta(
+        llm_meta=None,
+        incoming_meta=in_meta,
+        content=req_query,
+        from_agent_name="worker_b",
+    )
+    assert out_req_meta.peer_edge is None
+
+
+def test_worker_prompt_renders_isolated_worker_conversation_id_not_human_thread(
+    tmp_path: Path,
+) -> None:
+    """Delegated worker prompts print effective worker_conv_ id (never conv_human); ownerless system omits conv_human."""
+
+    from custom_agents.request_prompt_context import build_request_conversation_context
+
+    tm = TaskManager(db_path=str(tmp_path / "tm_conv_id.db"))
+    real_conv_adapters = ContextEngineAdapters(
+        build_request_time_context=lambda _m: "Current time: 2026-10-22T12:00:00Z",
+        build_request_conversation_context=lambda m, t: build_request_conversation_context(m, request_text=t),
+        build_team_routing_prompt_context=lambda: "",
+        verified_person_of=lambda _m: "person_alice",
+    )
+    worker_engine = DefaultContextEngine(
+        agent_id="worker_1",
+        logger=logging.getLogger("test.ctx.worker_conv"),
+        task_manager=tm,
+        conversation_store=None,
+        conversation_compactor=None,
+        model=_approx_model(),
+        system_prompt="Worker prompt",
+        is_team_lead=False,
+        named_agent_type="CodeWritingAgent",
+        team_id="team_alpha",
+        adapters=real_conv_adapters,
+    )
+    sub_task = Task(
+        task_id="sub_conv_1",
+        parent_task_id="root_conv_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Inspect files",
+        worker_handoff_packet=WorkerHandoffPacketV1(
+            root_task_id="root_conv_1",
+            parent_task_id="root_conv_1",
+            intent_version=1,
+            domain_profile="coding",
+            contract_summary="Intent: Inspect files",
+        ),
+    )
+    sub_meta = MessageMeta(conversation_id="conv_human_secret", requester_type=RequesterType.AGENT_REQUESTER)
+    asm = worker_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=sub_task,
+            incoming_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            incoming_meta=sub_meta,
+            identity_meta=sub_meta,
+            execution_task_id="sub_conv_1",
+            incoming_message_json="{}",
+        )
+    )
+    expected_worker_conv = make_worker_conversation_id("sub_conv_1")
+    assert asm.effective_conversation_id == expected_worker_conv
+    assert f"Current conversation_id: {expected_worker_conv}" in asm.prompt
+    assert "conv_human_secret" not in asm.prompt
+
+
+@pytest.mark.asyncio
+async def test_peer_question_replay_skips_answered_closed_and_existing_reply_batch(
+    tmp_path: Path,
+) -> None:
+    """Replaying a peer question that is already answered, closed, or owns a reply outbox batch makes zero model calls."""
+
+    from unittest.mock import patch
+
+    from custom_agents.protocol1_delegation import (
+        mark_trusted_peer_question_answered,
+        mark_trusted_peer_question_closed,
+    )
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_messages.enums import ProgressState
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_replay_skip"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    tm = TaskManager(db_path=str(tmp_path / "worker_replay_skip.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch(
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
+            return_value=_approx_model(),
+        ),
+    ):
+        agent = UniversalAgent(
+            id="worker_b",
+            name="worker_b",
+            role="Worker",
+            tools=[],
+            team_id=TEAM,
+            named_agent_type=type_a,
+            is_team_lead=False,
+            task_manager=tm,
+            instance_root=str(tmp_path / "instance_replay_skip"),
+        )
+    tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+    tm.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_replay_skip",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    tm.add_task(
+        Task(
+            task_id="sub_b",
+            parent_task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Local task",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_replay_skip", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
+    assert tm.get_next_task_to_process() == "sub_b"
+    tm.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+    bridge, capture = _make_real_peer_bridge(
+        tmp_path,
+        db_name="bridge_replay_skip.db",
+        agent_id="worker_b",
+        identity=fx["w_b"],
+        runtime_state_store=tm.runtime_state_store,
+        team_view_reader=team_view,
+        task_info_lookup=tm.get_task_info,
+    )
+    agent.protocol1.work_bridge = bridge
+    handler = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent.logger,
+            team_custody_repo=_peer_custody_repo(root_id),
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+
+    model_calls = 0
+
+    async def _fail_if_called(turn: Any) -> None:
+        nonlocal model_calls
+        model_calls += 1
+        raise AssertionError("Model must not be called for settled or in-flight peer question replay")
+
+    agent.turn_executor._invoke_model = _fail_if_called  # type: ignore[method-assign]
+
+    for idx, mode in enumerate(("answered", "closed", "pending_batch"), start=1):
+        qid = f"pq_replay_{mode}"
+        q = _sign_and_verify_frame(
+            fx,
+            identity=fx["w_a"],
+            agent="worker_a",
+            kind="task.question",
+            target_agent="worker_b",
+            body={
+                "question_id": qid,
+                "task_id": "sub_a",
+                "sequence": idx,
+                "text": f"Question {mode}",
+                "can_answer": "peer",
+                "purpose": {"type": "input", "allow_free_text": True},
+                "peer_edge": {
+                    "root_task_id": root_id,
+                    "topology": "same_type_peers",
+                    "sender_agent_type": type_a,
+                    "target_agent_type": type_a,
+                },
+            },
+        )
+        assert await handler.handle_task_question(
+            decode_agent_task_question(q, receiver_agent_id="worker_b"),
+            q,
+            _replay(f"m_replay_{mode}"),
+        ) is ReplayStatus.NEW
+        env = agent.deferred_inbox.messages[-1]
+        if mode == "answered":
+            mark_trusted_peer_question_answered(agent, question_id=qid, answer_text="Already sent")
+            # Clear in-memory cache to verify durable WorkLedger state reload across restarts.
+            clear_trusted_peer_question_cache_for_agent(agent)
+        elif mode == "closed":
+            mark_trusted_peer_question_closed(agent, question_id=qid, reason="permanent_error")
+            clear_trusted_peer_question_cache_for_agent(agent)
+        else:
+            tm.runtime_operations_coordinator.create_turn_action_batch(
+                "sub_b",
+                [
+                    {
+                        "action_type": "task_query",
+                        "peer_question_context": {"question_id": qid, "asking_task_id": "sub_a"},
+                    }
+                ],
+                peer_reply=True,
+            )
+        await _handle_task_query_message(agent, env.msg_content, env.msg_header, env.msg_meta)
+
+    assert model_calls == 0
+    assert capture.published == []
+
+
+@pytest.mark.asyncio
+async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_ledger_and_custody_close(
+    tmp_path: Path,
+) -> None:
+    """Direct regression tests for peer failover notice suppression, context budget re-raise, closed-asker answer refusal, outbound ledger skip, and custody-close ledger discard."""
+
+    from unittest.mock import patch
+
+    from custom_agents.context_engine.base import ContextBudgetExceededError
+    from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_messages.enums import ProgressState
+    from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_guards"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    tm = TaskManager(db_path=str(tmp_path / "worker_guards.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch(
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
+            return_value=_approx_model(),
+        ),
+    ):
+        agent = UniversalAgent(
+            id="worker_b",
+            name="worker_b",
+            role="Worker",
+            tools=[],
+            team_id=TEAM,
+            named_agent_type=type_a,
+            is_team_lead=False,
+            task_manager=tm,
+            instance_root=str(tmp_path / "instance_guards"),
+        )
+    tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+    tm.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b1",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_guards",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b2",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_guards",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    for tid in ("sub_b1", "sub_b2"):
+        tm.add_task(
+            Task(
+                task_id=tid,
+                parent_task_id=root_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=f"Task {tid}",
+                worker_handoff_packet=WorkerHandoffPacketV1(
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    intent_version=1,
+                    domain_profile="coding",
+                    contract_summary="Intent: Guard checks",
+                ),
+            ),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+            MessageMeta(conversation_id="conv_guards", requester_type=RequesterType.AGENT_REQUESTER),
+            owner_person_id="person_alice",
+        )
+
+    peer_q = TaskQuery(
+        task_query_id="pq_guard_1",
+        parent_task_id="sub_a",
+        query_type=MessageMetaType.REQUEST,
+        message="Check guard",
+    )
+    peer_hdr = MessageHeader(from_agent_id="worker_a", to_routing_path="worker_b")
+    peer_meta = MessageMeta(
+        conversation_id="conv_guards",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        peer_edge={
+            "root_task_id": root_id,
+            "topology": "same_type_peers",
+            "sender_agent_type": type_a,
+            "target_agent_type": type_a,
+            "answering_peer_question": True,
+        },
+    )
+
+    # Guard A: Inline failover on a peer-answer turn suppresses _notify_user_of_model_failover.
+    from dataclasses import replace as _dc_replace
+
+    notify_mock = AsyncMock()
+    pause_query_mock = AsyncMock()
+    agent.turn_executor._notify_user_of_model_failover = notify_mock  # type: ignore[method-assign]
+    agent.turn_executor.effects = _dc_replace(
+        agent.turn_executor.effects,
+        handle_provider_failure=AsyncMock(
+            return_value=SimpleNamespace(
+                retry_inline=True,
+                from_candidate=SimpleNamespace(key="primary"),
+                to_candidate=SimpleNamespace(key="fallback"),
+                selection_reason="rate_limit",
+            )
+        ),
+        send_runtime_pause_query=pause_query_mock,
+    )
+    retried = await agent.turn_executor._recover_after_provider_failure(
+        error=RuntimeError("429"),
+        task_id="sub_b1",
+        tool_calls_started=False,
+        msg_content=peer_q,
+        msg_header=peer_hdr,
+        msg_meta=peer_meta,
+        tool_call_limit_handler=None,
+    )
+    assert retried is True
+    notify_mock.assert_not_awaited()
+
+    # Guard B: ContextBudgetExceededError during a peer-answer turn re-raises without sending a pause query.
+    agent.turn_executor._assemble_context_with_recovery = AsyncMock(  # type: ignore[method-assign]
+        side_effect=ContextBudgetExceededError(
+            "budget exceeded",
+            estimated_tokens=50000,
+            hard_limit_tokens=40000,
+            max_context_tokens=40000,
+            reserved_output_tokens=2000,
+            source_lengths={"prompt": 50000},
+        )
+    )
+    from custom_agents._ports import TURN_CONTEXT_PORT
+
+    with TURN_CONTEXT_PORT.require().task_work("sub_a"), pytest.raises(ContextBudgetExceededError):
+        await agent.process_llm_interaction(
+            msg_content=peer_q,
+            msg_header=peer_hdr,
+            msg_meta=peer_meta,
+        )
+    pause_query_mock.assert_not_awaited()
+
+    # Guard C: Peer task.answer refused when the asking task has already closed (terminal state).
+    tm.add_task_query(
+        "sub_b1",
+        TaskQuery(
+            task_query_id="pq_closed_asker",
+            parent_task_id="sub_b1",
+            query_type=MessageMetaType.REQUEST,
+            message="Question before close",
+        ),
+    )
+    tm.update_main_task_state("sub_b1", ProgressState.COMPLETED, now_iso)
+    bridge, capture = _make_real_peer_bridge(
+        tmp_path,
+        db_name="bridge_guards.db",
+        agent_id="worker_b",
+        identity=fx["w_b"],
+        runtime_state_store=tm.runtime_state_store,
+        team_view_reader=team_view,
+        task_info_lookup=tm.get_task_info,
+    )
+    handler = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent.logger,
+            team_custody_repo=_peer_custody_repo(root_id),
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+    late_ans = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.answer",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_closed_asker",
+            "task_id": "sub_b1",
+            "text": "Too late",
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    decoded_late = decode_task_answer_envelope(late_ans, receiver_agent_id="worker_b")
+    with pytest.raises(DeliveryRefused, match="not_holder"):
+        handler.validate_task_answer(late_ans, decoded_late)
+
+    # Guard D: send_task_answer with peer_edge skips outbound WorkLedger write for the asker's task_id.
+    outbound_ledger_spy = AsyncMock()
+    bridge._apply_outbound_registry_ledger_effect = outbound_ledger_spy  # type: ignore[method-assign]
+    await bridge.send_task_answer(
+        recipient_agent_id="worker_a",
+        question_id="pq_skip_ledger",
+        task_id="sub_a_foreign",
+        text="Peer answer",
+        peer_edge={
+            "root_task_id": root_id,
+            "topology": "same_type_peers",
+            "sender_agent_type": type_a,
+            "target_agent_type": type_a,
+        },
+    )
+    outbound_ledger_spy.assert_not_awaited()
+    ledger = WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+    assert ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_skip_ledger", task_id="sub_a_foreign"
+    ) is None
+
+    # Guard E: Custody-close ledger discard clears peer_exchange_ledger when last local task for root closes,
+    #          and preserves entries while a sibling task for the same root stays open.
+    agent.peer_exchange_ledger.record_question(
+        root_task_id=root_id,
+        question_id="pq_cust_close_1",
+        sender_agent_id="worker_a",
+        sender_agent_type=type_a,
+        target_agent_id="worker_b",
+        target_agent_type=type_a,
+        question_text="Keep until last local task closes",
+        purpose="input",
+        topology="same_type_peers",
+    )
+    custody_coord = Protocol1CustodyCoordinator(
+        agent_id="worker_b",
+        task_manager=tm,
+        on_timeout_handback=AsyncMock(),
+    )
+    # Closing sub_b1 while sub_b2 is still open under root_id keeps ledger entries.
+    custody_coord.record_task_closed("sub_b1")
+    assert agent.peer_exchange_ledger.has_entries(root_id) is True
+    # Closing sub_b2 (the last open local task under root_id) discards the root's peer ledger.
+    tm.update_main_task_state("sub_b2", ProgressState.COMPLETED, now_iso)
+    custody_coord.record_task_closed("sub_b2")
+    assert agent.peer_exchange_ledger.has_entries(root_id) is False
+

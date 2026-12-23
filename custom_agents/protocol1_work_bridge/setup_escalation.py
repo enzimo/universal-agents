@@ -740,6 +740,40 @@ class AgentBridgeSetupAndEscalationHandler:
                     decoded.question_id,
                 )
                 raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            if team_custody_repo is None or not decoded.task_id:
+                agent_logger.warning(
+                    "Refused peer task.question without authoritative custody repository or asking task_id. "
+                    "event=agent_peer_question_custody_unavailable agent_id=%s task_id=%s root_task_id=%s question_id=%s",
+                    agent_id,
+                    decoded.task_id or "-",
+                    claimed_root,
+                    decoded.question_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            sender_custody = await asyncio.to_thread(team_custody_repo.get, team_id, decoded.task_id)
+            sender_custody_state = str(getattr(sender_custody, "state", "") or "").strip().lower()
+            sender_custody_holder = str(getattr(sender_custody, "holder_agent_id", "") or "").strip()
+            sender_custody_root = str(getattr(sender_custody, "root_task_id", "") or "").strip()
+            if (
+                sender_custody is None
+                or sender_custody_state != "claimed"
+                or sender_custody_holder != decoded.sender_agent_id
+                or sender_custody_root != claimed_root
+            ):
+                agent_logger.warning(
+                    "Refused peer task.question because sender custody row does not match claimed holder and root_task_id. "
+                    "event=agent_peer_question_custody_mismatch agent_id=%s task_id=%s sender=%s "
+                    "claimed_root=%s custody_state=%s custody_holder=%s custody_root=%s question_id=%s",
+                    agent_id,
+                    decoded.task_id,
+                    decoded.sender_agent_id,
+                    claimed_root,
+                    sender_custody_state or "missing",
+                    sender_custody_holder or "-",
+                    sender_custody_root or "-",
+                    decoded.question_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
             verified_target_type = str(getattr(agent, "named_agent_type", "") or "").strip() or None
             err = validate_peer_exchange(
                 kind="task.question",
@@ -765,39 +799,44 @@ class AgentBridgeSetupAndEscalationHandler:
                     err or "missing_task_query_envelope",
                 )
                 raise DeliveryRefused("not_holder", task_id=decoded.task_id)
-            peer_ledger = getattr(agent, "peer_exchange_ledger", None)
-            if peer_ledger is not None:
-                peer_ledger.record_question(
-                    root_task_id=claimed_root,
-                    question_id=decoded.question_id,
-                    sender_agent_id=decoded.sender_agent_id,
-                    sender_agent_type=str(decoded.peer_edge.get("sender_agent_type") or decoded.sender_agent_type or ""),
-                    target_agent_id=agent_id,
-                    target_agent_type=str(decoded.peer_edge.get("target_agent_type") or verified_target_type or ""),
-                    question_text=decoded.text,
-                    purpose=decoded.purpose_type,
-                    topology=active_topology,
-                    finding_refs=decoded.peer_edge.get("finding_refs") or (),
-                )
-            await asyncio.to_thread(
-                persist_trusted_peer_question_metadata,
-                agent,
-                question_id=decoded.question_id,
-                root_task_id=claimed_root,
-                asking_task_id=decoded.task_id,
-                sender_agent_id=decoded.sender_agent_id,
-                peer_edge=decoded.peer_edge,
-                purpose_type=decoded.purpose_type,
-                question_text=decoded.text,
-                local_task_id=local_task_id,
-            )
-            # Peer questions keep one durable label under this worker's own local_task_id
-            # (never writing ledger rows or owed_question waits under the asker's task id).
+            # Admit durably before mutating peer_exchange_ledger or trusted peer metadata so
+            # DeferredInboxFull / RuntimeCustodyLost leave no orphaned ledger entries and
+            # duplicate redeliveries never overwrite active retry or answer state.
             peer_status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
                 decoded.task_query_envelope,
                 replay_admission=replay_admission,
             )
             if peer_status is ReplayStatus.NEW:
+                peer_ledger = getattr(agent, "peer_exchange_ledger", None)
+                if peer_ledger is not None:
+                    peer_ledger.record_question(
+                        root_task_id=claimed_root,
+                        question_id=decoded.question_id,
+                        sender_agent_id=decoded.sender_agent_id,
+                        sender_agent_type=str(
+                            decoded.peer_edge.get("sender_agent_type") or decoded.sender_agent_type or ""
+                        ),
+                        target_agent_id=agent_id,
+                        target_agent_type=str(
+                            decoded.peer_edge.get("target_agent_type") or verified_target_type or ""
+                        ),
+                        question_text=decoded.text,
+                        purpose=decoded.purpose_type,
+                        topology=active_topology,
+                        finding_refs=decoded.peer_edge.get("finding_refs") or (),
+                    )
+                await asyncio.to_thread(
+                    persist_trusted_peer_question_metadata,
+                    agent,
+                    question_id=decoded.question_id,
+                    root_task_id=claimed_root,
+                    asking_task_id=decoded.task_id,
+                    sender_agent_id=decoded.sender_agent_id,
+                    peer_edge=decoded.peer_edge,
+                    purpose_type=decoded.purpose_type,
+                    question_text=decoded.text,
+                    local_task_id=local_task_id,
+                )
                 self._on_admitted()
             return peer_status
 
