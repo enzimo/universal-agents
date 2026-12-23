@@ -1241,6 +1241,7 @@ function memoryHarness() {
     "rehydrateThreadTail",
     "enforceThreadMemoryBudget",
     "touchAndEvictHydratedThreads",
+    "stripThreadReferenceFromFailedDeliveries",
     "switchActiveThread",
     "parseApiResponse",
     "historyRequestIsCurrent",
@@ -2243,6 +2244,7 @@ test("opening an archived chat link shows it read-only outside the sidebar and e
     "clearSessionLinkFromLocation",
     "exitArchivedPreviewThread",
     "openRequestedSessionLink",
+    "stripThreadReferenceFromFailedDeliveries",
     "switchActiveThread",
     "parseApiResponse",
     "hydrateThread",
@@ -2320,6 +2322,7 @@ test("switchActiveThread keeps a referenced read-only thread chip intact and pru
     "activeThread",
     "isArchivedReadOnlyThread",
     "isReadOnlyThread",
+    "stripThreadReferenceFromFailedDeliveries",
     "switchActiveThread",
   ]);
 

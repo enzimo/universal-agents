@@ -1987,11 +1987,7 @@ function setThreadReferenceStatus(message) {
     shellState.threadReferenceStatus.hidden = !text;
   }
 
-function removeThreadReference(conversationId) {
-    if (!shellState.threadReferenceState) return;
-    shellState.threadReferenceState.remove(conversationId);
-    // Keep failed deliveries on every thread in sync so Retry never re-sends a
-    // reference removed while viewing another conversation.
+function stripThreadReferenceFromFailedDeliveries(conversationId) {
     (sharedState.threads || []).forEach(function (thread) {
       if (!thread || !thread.pendingDeliveries) return;
       thread.pendingDeliveries.forEach(function (delivery) {
@@ -2003,6 +1999,14 @@ function removeThreadReference(conversationId) {
         }
       });
     });
+  }
+
+function removeThreadReference(conversationId) {
+    if (!shellState.threadReferenceState) return;
+    shellState.threadReferenceState.remove(conversationId);
+    // Keep failed deliveries on every thread in sync so Retry never re-sends a
+    // reference removed while viewing another conversation.
+    stripThreadReferenceFromFailedDeliveries(conversationId);
     setThreadReferenceStatus("");
     renderPendingThreadReferences();
     if (shellState.threadPickerOpen) {
@@ -2541,6 +2545,7 @@ function switchActiveThread(nextThread) {
     if (shellState.threadReferenceState) {
       if (!isReadOnlyThread(nextThread) && nextThread.conversationId) {
         if (shellState.threadReferenceState.pruneSelf(nextThread.conversationId)) {
+          stripThreadReferenceFromFailedDeliveries(nextThread.conversationId);
           setThreadReferenceStatus("Removed reference to the active conversation.");
         }
       }

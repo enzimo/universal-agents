@@ -23,5 +23,6 @@ def test_web_chat_thread_references_in_chromium(tmp_path: Path) -> None:
         "drag_drop_chip_with_title_and_date",
         "keyboard_picker_scroll_into_view_and_select",
         "failed_send_remove_chip_and_retry_sends_remaining",
+        "failed_send_auto_prune_on_open_updates_retry",
         "readonly_roundtrip_preserves_chips",
     ]

@@ -128,9 +128,10 @@ async function run(baseUrl) {
     let attempt = 0;
     await page.route("**/api/web-chat/chat", async (route) => {
       const req = route.request();
-      postedBodies.push(JSON.parse(req.postData()));
+      const body = JSON.parse(req.postData());
+      postedBodies.push(body);
       attempt += 1;
-      if (attempt === 1) {
+      if (attempt === 1 || attempt === 3) {
         await route.fulfill({
           status: 403,
           contentType: "application/json",
@@ -142,20 +143,20 @@ async function run(baseUrl) {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          session_key: postedBodies[0].session_key,
-          conversation_id: postedBodies[0].conversation_id,
+          session_key: body.session_key,
+          conversation_id: body.conversation_id,
           referenced_conversations_sent: true,
           messages: [
             {
-              message_id: "m_user_1",
-              client_request_id: postedBodies[0].client_request_id,
-              session_sequence: 99,
+              message_id: `m_user_${attempt}`,
+              client_request_id: body.client_request_id,
+              session_sequence: 90 + attempt * 2,
               role: "user",
-              content: postedBodies[0].message,
+              content: body.message,
             },
             {
-              message_id: "m_asst_1",
-              session_sequence: 100,
+              message_id: `m_asst_${attempt}`,
+              session_sequence: 91 + attempt * 2,
               role: "assistant",
               content: "Compared.",
             },
@@ -195,6 +196,36 @@ async function run(baseUrl) {
     const statusAfterRetry = await page.locator("#thread-reference-status").textContent();
     assert.equal((statusAfterRetry || "").trim(), "", "failure status must clear when Retry runs");
     checked.push("failed_send_remove_chip_and_retry_sends_remaining");
+
+    // 3b. Failed 403 send with two writable references -> opening the FIRST referenced writable
+    //     chat auto-prunes its chip -> returning and pressing Retry sends ONLY the second ref.
+    await page.evaluate((cids) => {
+      const form = document.querySelector("#message-form");
+      cids.forEach((cid) => {
+        const target = document.querySelector(`.thread-row[data-conversation-id="${cid}"]`);
+        const dt = new DataTransfer();
+        target.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        form.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      });
+    }, [draggedInfo.cid, otherWritableCid]);
+    await input.focus();
+    await input.fill("Compare after auto-prune");
+    await page.locator('#message-form button[type="submit"]').click();
+    await page.waitForSelector(".message-delivery-status.is-error button");
+    await page.waitForTimeout(150);
+    assert.deepEqual(postedBodies[2].referenced_conversation_ids, [draggedInfo.cid, otherWritableCid]);
+
+    // Open the first referenced writable chat (auto-prunes draggedInfo.cid), then return and Retry.
+    await page.locator(`.thread-row[data-conversation-id="${draggedInfo.cid}"] .thread-button`).click();
+    await page.waitForTimeout(150);
+    assert.match((await page.locator("#thread-reference-status").textContent()) || "", /Removed reference to the active conversation\./);
+    await page.locator(`.thread-row[data-conversation-id="${draggedInfo.activeCid}"] .thread-button`).click();
+    await page.waitForTimeout(150);
+    await page.locator(".message-delivery-status.is-error button").first().click();
+    await page.waitForTimeout(250);
+    assert.equal(postedBodies.length, 4);
+    assert.deepEqual(postedBodies[3].referenced_conversation_ids, [otherWritableCid]);
+    checked.push("failed_send_auto_prune_on_open_updates_retry");
 
     // 4. Read-only saved-Ask round trips (both a DIFFERENT saved-Ask thread and the
     //    REFERENCED saved-Ask thread itself) hide chips while read-only and preserve

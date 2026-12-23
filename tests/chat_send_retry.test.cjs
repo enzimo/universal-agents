@@ -14,6 +14,7 @@ const { createThreadReferenceState } = require("../assistant_gateway/onboarding_
 function harness({ active = null } = {}) {
   const original = { id: "original", sessionKey: "original", conversationId: "conv_original", messages: [], title: "Earlier request", pendingDeliveries: new Map() };
   const destination = { id: "destination", sessionKey: "destination", conversationId: "conversation", messages: [], title: "New Chat", pendingDeliveries: new Map() };
+  const refAThread = { id: "ref_a", sessionKey: "ref_a", conversationId: "conv_ref_a", messages: [], title: "Ref A", pendingDeliveries: new Map() };
   let activeSelection = active === "destination" ? destination : original;
   const requests = [], renders = [], refStatuses = [];
   let refRenders = 0;
@@ -22,7 +23,7 @@ function harness({ active = null } = {}) {
   const threadReferenceState = createThreadReferenceState();
   const sandbox = {
     NEW_CHAT_TITLE: "New Chat", Date,
-    sharedState: { authSessionActive: true, authSessionGeneration: 1, threads: [original, destination] },
+    sharedState: { authSessionActive: true, authSessionGeneration: 1, activeThreadId: activeSelection.id, archivedPreviewThread: null, threads: [original, destination, refAThread] },
     shellState: {
       operationalIds: { newId: () => `request_${++nextId}` },
       deliveryTracker: { watch() {}, acknowledge() {} },
@@ -31,9 +32,17 @@ function harness({ active = null } = {}) {
       threadPickerOpen: false,
     },
     window: { UAChatDelivery: globalThis.UAChatDelivery, URL: { revokeObjectURL() {} } },
-    activeThread: () => activeSelection,
-    activeConversationIdForReferences: () => activeSelection.conversationId || "",
-    isReadingThread: thread => thread === activeSelection,
+    activeThread: () => sandbox.sharedState.threads.find(t => t.id === sandbox.sharedState.activeThreadId) || activeSelection,
+    activeConversationIdForReferences: () => {
+      const cur = sandbox.activeThread();
+      return cur && cur.conversationId ? cur.conversationId : "";
+    },
+    isReadOnlyThread: thread => Boolean(thread && (thread.savedKnowledgePage || thread.archivedReadOnly)),
+    clearSessionLinkFromLocation() {},
+    enforceThreadMemoryBudget() {},
+    touchAndEvictHydratedThreads() {},
+    closeThreadReferencePicker() {},
+    isReadingThread: thread => thread === sandbox.activeThread(),
     normalizeThreadTitle: text => text,
     setThreadUnread() {}, clearSystemError() {}, saveThreads() {}, renderThreads() {},
     setThreadReferenceStatus(msg) { refStatuses.push(String(msg || "")); },
@@ -57,7 +66,15 @@ function harness({ active = null } = {}) {
     } },
   };
   vm.createContext(sandbox);
-  for (const name of ["normalizeMessageList", "mergeTranscriptMessages", "releaseMessageAttachmentPreviews", "clearThreadOptimisticDeliveries", "removeThreadReference"]) {
+  for (const name of [
+    "normalizeMessageList",
+    "mergeTranscriptMessages",
+    "releaseMessageAttachmentPreviews",
+    "clearThreadOptimisticDeliveries",
+    "stripThreadReferenceFromFailedDeliveries",
+    "removeThreadReference",
+    "switchActiveThread",
+  ]) {
     const start = source.indexOf(`function ${name}(`);
     const end = source.indexOf("\nfunction ", start + 1);
     vm.runInContext(source.slice(start, end), sandbox);
@@ -73,8 +90,11 @@ function harness({ active = null } = {}) {
   return {
     sandbox, requests, failures, renders, refStatuses,
     refRenders: () => refRenders, threadReferenceState,
-    original, destination, settle, succeed,
-    setActive(thread) { activeSelection = thread; },
+    original, destination, refAThread, settle, succeed,
+    setActive(thread) {
+      activeSelection = thread;
+      sandbox.sharedState.activeThreadId = thread.id;
+    },
   };
 }
 
@@ -232,6 +252,36 @@ test("failed send with two references restores chips, removing one chip updates 
   assert.equal(h.failures().length, 0);
 });
 
+test("opening a referenced writable chat auto-prunes its chip and also removes it from Retry on the failed thread", async () => {
+  const h = harness({ active: "destination" });
+  const refA = { conversationId: "conv_ref_a", title: "Ref A" };
+  const refB = { conversationId: "conv_ref_b", title: "Ref B" };
+  h.sandbox.sendMessage("Compare both", { thread: h.destination, threadReferences: [refA, refB] });
+  h.requests[0].resolve({
+    ok: false,
+    status: 403,
+    json: async () => ({ error: "You do not have permission to reference one or more selected conversations." }),
+  });
+  await h.settle();
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_a", "conv_ref_b"]);
+
+  // Opening the referenced writable chat prunes conv_ref_a automatically with a notice.
+  h.sandbox.switchActiveThread(h.refAThread);
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_b"]);
+  assert.equal(h.refStatuses.at(-1), "Removed reference to the active conversation.");
+
+  // Return to destination and press Retry -> sends ONLY conv_ref_b.
+  h.sandbox.switchActiveThread(h.destination);
+  h.failures()[0].retry();
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual(h.requests[1].threadReferences.map(r => r.conversationId), ["conv_ref_b"]);
+  assert.deepEqual(h.threadReferenceState.ids(), []);
+
+  h.succeed(h.requests[1]);
+  await h.settle();
+  assert.equal(h.failures().length, 0);
+});
+
 test("removing a chip while another thread is active still removes it from Retry on the failed thread", async () => {
   const h = harness({ active: "destination" });
   const refA = { conversationId: "conv_ref_a", title: "Ref A" };
@@ -251,6 +301,36 @@ test("removing a chip while another thread is active still removes it from Retry
   assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_b"]);
 
   h.setActive(h.destination);
+  h.failures()[0].retry();
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual(h.requests[1].threadReferences.map(r => r.conversationId), ["conv_ref_b"]);
+  assert.deepEqual(h.threadReferenceState.ids(), []);
+
+  h.succeed(h.requests[1]);
+  await h.settle();
+  assert.equal(h.failures().length, 0);
+});
+
+test("opening a referenced writable chat auto-prunes its chip and also removes it from Retry on the failed thread", async () => {
+  const h = harness({ active: "destination" });
+  const refA = { conversationId: "conv_ref_a", title: "Ref A" };
+  const refB = { conversationId: "conv_ref_b", title: "Ref B" };
+  h.sandbox.sendMessage("Compare both", { thread: h.destination, threadReferences: [refA, refB] });
+  h.requests[0].resolve({
+    ok: false,
+    status: 403,
+    json: async () => ({ error: "You do not have permission to reference one or more selected conversations." }),
+  });
+  await h.settle();
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_a", "conv_ref_b"]);
+
+  // Opening the referenced writable chat prunes conv_ref_a automatically with a notice.
+  h.sandbox.switchActiveThread(h.refAThread);
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_b"]);
+  assert.equal(h.refStatuses.at(-1), "Removed reference to the active conversation.");
+
+  // Return to destination and press Retry -> sends ONLY conv_ref_b.
+  h.sandbox.switchActiveThread(h.destination);
   h.failures()[0].retry();
   assert.equal(h.requests.length, 2);
   assert.deepEqual(h.requests[1].threadReferences.map(r => r.conversationId), ["conv_ref_b"]);

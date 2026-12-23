@@ -10618,9 +10618,10 @@ direct database connections or widening trust boundaries:
   TeamLead-only `fn:conversations` read tool (also permitted inside
   `inspect_with_subagent` via `READONLY_SUBAGENT_ALLOWED_TOOLS`) with SQLite
   and PostgreSQL parity, bounded candidate scan, person/team ownership
-  filtering, `query`, `tag`, `created_after`, `created_before`, and `limit`
-  filters (with `include_archived=False` not yet applied at the repository
-  layer; the tool reports `archive_filter_applied: false` with a note),
+  filtering, `query`, `tags`, `date_from`, `date_to`, `include_archived`, and
+  `limit` filters (with `include_archived=False` not yet applied at the
+  repository layer; the tool reports `archive_filter_applied: false` with a
+  note),
   redact-before-truncation previews, and per-turn taint propagation when any
   matched thread is tainted (keeping the consuming turn clean on empty,
   clean-only, or error outcomes).
