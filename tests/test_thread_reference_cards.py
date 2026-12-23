@@ -879,6 +879,80 @@ def test_c28_c29_c30_c31_answer_history_stability_taint_fencing_and_notices(
     assert "reason=standing_lookup_failed" in caplog.text
 
 
+def test_c33_merged_request_and_answer_references_prioritize_answer_and_notice_overflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C33: when request + latest answer together exceed 5 unique threads, answer refs come first and overflow is logged and noticed."""
+    import custom_agents.access_runtime as access_runtime_mod
+
+    store, settings = _seed_conv_store(tmp_path)
+    _seed_active_person(settings, person_id=ALICE, standing=PersonStanding.ACTIVE)
+
+    req_ids = [f"conv_req_{i}" for i in range(5)]
+    ans_ids = [f"conv_ans_{i}" for i in range(5)]
+    for cid in (*req_ids, *ans_ids):
+        _seed_thread(store, cid=cid, owner=ALICE, title=f"Title for {cid}")
+
+    tm = TaskManager(storage_settings=settings)
+    meta = MessageMeta(
+        conversation_id="conv_cur",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="interactive"),
+    )
+    header = MessageHeader(from_agent_id=ALICE, to_agent_id=LEAD_ID)
+    req_refs = [ConversationReferenceV1(conversation_id=cid) for cid in req_ids]
+    ans_refs = [ConversationReferenceV1(conversation_id=cid) for cid in ans_ids]
+    task = Task(
+        task_id="task_c33",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Compare all ten threads",
+        referenced_conversations=req_refs,
+    )
+    tm.add_task(task, header, meta, owner_person_id=ALICE)
+    tm.add_task_query(
+        "task_c33",
+        TaskQuery(
+            task_query_id="q_c33",
+            parent_task_id="task_c33",
+            query_type=MessageMetaType.RESPONSE,
+            message="Actually prioritize these five threads.",
+            referenced_conversations=ans_refs,
+        ),
+    )
+
+    monkeypatch.setattr(access_runtime_mod, "verified_meta_person_id", lambda _a, _m: ALICE)
+    agent = SimpleNamespace(
+        id=LEAD_ID,
+        is_team_lead=True,
+        team_id=TEAM,
+        stores=SimpleNamespace(conversation_store=store),
+        task_manager=tm,
+        strands_runtime=None,
+        logger=logging.getLogger("test.c33"),
+    )
+    assembly_req = ContextAssemblyRequest(
+        incoming_content=task,
+        incoming_header=header,
+        incoming_meta=meta,
+        identity_meta=meta,
+        execution_task_id="task_c33",
+        incoming_message_json="{}",
+    )
+    with caplog.at_level(logging.WARNING):
+        rendered = build_thread_reference_cards_for_agent(agent, assembly_req, max_tokens=2000)
+
+    # All 5 newest (answer) references appear!
+    for cid in ans_ids:
+        assert cid in rendered
+    # Earlier request references beyond the 5-card limit are omitted with explicit count notice and warning log.
+    for cid in req_ids:
+        assert cid not in rendered
+    assert "5 earlier referenced threads were omitted" in rendered
+    assert "event=thread_reference_cards_merged_cap_exceeded" in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_gateway_application_forwards_referenced_conversations_on_request_race_and_answer(
     tmp_path: Path,

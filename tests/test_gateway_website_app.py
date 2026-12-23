@@ -3458,6 +3458,54 @@ async def test_web_chat_referenced_conversation_ids_refusals_block_uploads_and_d
 
 
 @pytest.mark.asyncio
+async def test_web_chat_module_assets_allowlist_covers_every_relative_import_from_chat_js(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every relative JS/MJS module imported transitively from chat.js is listed in WEB_CHAT_MODULE_ASSETS and served HTTP 200."""
+    from assistant_gateway.interactive_apps.website_support import (
+        ONBOARDING_ASSET_ROOT,
+        WEB_CHAT_MODULE_ASSETS,
+    )
+
+    import_re = re.compile(r"""(?:from|import)\s+["']\./([^"']+\.(?:mjs|js))["']""")
+    discovered: set[str] = set()
+    queue: list[str] = ["chat.js"]
+    visited: set[str] = set()
+
+    while queue:
+        current = queue.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        path = ONBOARDING_ASSET_ROOT / current
+        assert path.exists(), f"Missing Web Chat asset referenced by import graph: {current}"
+        content = path.read_text(encoding="utf-8")
+        for match in import_re.finditer(content):
+            imported = match.group(1)
+            discovered.add(imported)
+            if imported not in visited:
+                queue.append(imported)
+
+    assert "chat_thread_references.mjs" in discovered
+    missing_from_allowlist = sorted(discovered - set(WEB_CHAT_MODULE_ASSETS))
+    assert not missing_from_allowlist, (
+        f"Web Chat module(s) imported by chat.js missing from WEB_CHAT_MODULE_ASSETS: {missing_from_allowlist}"
+    )
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    gateway = _FakeGateway()
+    gateway.delivery_repository = gateway.state_store.delivery_repository
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+    async with TestClient(TestServer(app.build_app())) as client:
+        resp = await client.get("/chat_thread_references.mjs")
+        assert resp.status == 200
+        body = await resp.text()
+        assert "createThreadReferenceState" in body
+
+
+@pytest.mark.asyncio
 async def test_web_chat_ask_fixture_enforces_real_knowledge_service_permissions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

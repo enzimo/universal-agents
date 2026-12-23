@@ -126,6 +126,13 @@ def format_worker_cannot_open_notice(count: int) -> str:
     return f"Note: The person attached {n} referenced {noun} that this agent cannot open directly."
 
 
+def format_merged_cap_notice(omitted_count: int) -> str:
+    """Neutral notice when request and latest-answer references together exceed the 5-card per-turn limit."""
+    n = max(1, int(omitted_count))
+    noun = "thread was" if n == 1 else "threads were"
+    return f"Note: {n} earlier referenced {noun} omitted (maximum {MAX_REFERENCED_CONVERSATIONS} shown per turn)."
+
+
 def _resolve_people_store_for_agent(agent: Any) -> Any:
     """Resolve the team's PeopleStore via ``task_context_runtime.people_directory``; errors propagate fail-closed."""
     from custom_agents.task_context_runtime import people_directory
@@ -616,6 +623,25 @@ def latest_answer_referenced_conversations(task_manager: Any, task_id: Optional[
     return ()
 
 
+def _deduplicate_refs_unbounded(
+    raw_refs: Sequence[ConversationReferenceV1 | Mapping[str, Any]],
+) -> tuple[ConversationReferenceV1, ...]:
+    """Deduplicate references preserving order without truncating at MAX_REFERENCED_CONVERSATIONS."""
+    deduped: list[ConversationReferenceV1] = []
+    seen: set[str] = set()
+    for item in raw_refs:
+        raw_cid = (
+            item.conversation_id
+            if isinstance(item, ConversationReferenceV1)
+            else (item.get("conversation_id") if isinstance(item, Mapping) else None)
+        )
+        cid = str(raw_cid or "").strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            deduped.append(ConversationReferenceV1(conversation_id=cid))
+    return tuple(deduped)
+
+
 def build_thread_reference_cards_for_agent(
     agent: Any,
     request: ContextAssemblyRequest,
@@ -625,31 +651,61 @@ def build_thread_reference_cards_for_agent(
 ) -> str:
     """Adapter for ``ContextEngineAdapters.build_thread_reference_cards`` (Layer 5).
 
-    Collects and deduplicates referenced conversations from both ``request.incoming_content``
-    and the latest clarification answer on ``task_id`` so Layer-5 cards render once under a
-    single budget without evicting Layer-3 history.
+    Prioritizes references from the latest clarification answer ahead of earlier
+    request references, deduplicates before applying the 5-card limit, and emits
+    a neutral overflow notice plus warning log when more than 5 unique threads
+    are attached across request + latest answer.
     """
     incoming = request.incoming_content
     task_id = request.execution_task_id or (
         incoming.task_id if isinstance(incoming, Task) else getattr(incoming, "parent_task_id", None)
     )
     combined: list[Any] = []
-    if isinstance(incoming, (Task, TaskQuery)):
-        combined.extend(getattr(incoming, "referenced_conversations", None) or ())
+    # Latest answer references take precedence over earlier request references.
     combined.extend(
         latest_answer_referenced_conversations(getattr(agent, "task_manager", None), task_id)
     )
+    if isinstance(incoming, (Task, TaskQuery)):
+        combined.extend(getattr(incoming, "referenced_conversations", None) or ())
     if extra_referenced_conversations:
         combined.extend(extra_referenced_conversations)
     if not combined:
         return ""
+
+    unique_refs = _deduplicate_refs_unbounded(combined)
+    if not unique_refs:
+        return ""
+    omitted_count = max(0, len(unique_refs) - MAX_REFERENCED_CONVERSATIONS)
+    selected_refs = unique_refs[:MAX_REFERENCED_CONVERSATIONS]
+    overflow_notice = ""
+    effective_budget = max_tokens
+    if omitted_count > 0:
+        log = getattr(agent, "logger", _LOGGER)
+        log.warning(
+            "Merged request and latest-answer referenced conversations exceeded per-turn limit; "
+            "keeping newest %d and omitting %d earlier thread(s). "
+            "event=thread_reference_cards_merged_cap_exceeded task_id=%s kept=%d omitted=%d",
+            len(selected_refs),
+            omitted_count,
+            task_id or "-",
+            len(selected_refs),
+            omitted_count,
+        )
+        overflow_notice = format_merged_cap_notice(omitted_count)
+        if effective_budget > 0:
+            engine = getattr(getattr(agent, "strands_runtime", None), "context_engine", None)
+            estimate_fn = getattr(engine, "estimate_tokens", _approx_tokens)
+            effective_budget = max(1, effective_budget - estimate_fn(overflow_notice) - 2)
+
     result = render_referenced_conversations_block_for_agent(
         agent,
-        combined,
+        selected_refs,
         identity_meta=request.identity_meta,
         task_id=task_id,
-        max_tokens=max_tokens,
+        max_tokens=effective_budget,
     )
+    if overflow_notice:
+        return f"{result.text}\n\n{overflow_notice}" if result.text else overflow_notice
     return result.text
 
 
@@ -659,6 +715,7 @@ __all__ = [
     "ThreadReferenceCardsResult",
     "build_thread_reference_cards_for_agent",
     "format_budget_omitted_notice",
+    "format_merged_cap_notice",
     "format_refusal_notice",
     "format_worker_cannot_open_notice",
     "latest_answer_referenced_conversations",

@@ -49,6 +49,19 @@ import { createTeamActivity } from "./team_activity.mjs";
 import { createSettingsClient } from "./settings_support.mjs";
 import { createChatSubmission } from "./chat_submission.mjs";
 import {
+  THREAD_REF_DRAG_MIME,
+  buildChatRequestPayload,
+  createThreadReferenceState,
+  filterPickerThreads,
+  findAtThreadTrigger,
+  isThreadDragEvent,
+  parseThreadDragPayload,
+  removeAtThreadTrigger,
+  renderThreadPicker,
+  renderThreadReferenceChips,
+  serializeThreadDragPayload,
+} from "./chat_thread_references.mjs";
+import {
   BROKER_CARD_CLOSED,
   BROKER_CARD_DECLINED,
   BROKER_CARD_EXPIRED,
@@ -512,6 +525,16 @@ shellState.threadTitleTooltipOwner = null;
 shellState.pendingAttachments = [];
 
 shellState.pendingAttachmentSeq = 0;
+
+shellState.threadReferenceState = createThreadReferenceState();
+shellState.threadReferencesContainer = document.getElementById("message-thread-references");
+shellState.threadReferencePicker = document.getElementById("thread-reference-picker");
+shellState.threadReferenceButton = document.getElementById("message-reference-button");
+shellState.threadReferenceStatus = document.getElementById("thread-reference-status");
+shellState.threadPickerOpen = false;
+shellState.threadPickerTrigger = null;
+shellState.threadPickerCandidates = [];
+shellState.threadPickerActiveIndex = 0;
 
 sharedState.clientId = "";
 
@@ -1404,6 +1427,13 @@ function renderSavedThreadState() {
     if (readOnly && shellState.pendingAttachments && shellState.pendingAttachments.length) {
       clearPendingAttachments();
     }
+    if (readOnly && shellState.threadReferenceState && shellState.threadReferenceState.count()) {
+      clearPendingThreadReferences();
+    }
+    if (readOnly && shellState.threadPickerOpen) {
+      closeThreadReferencePicker();
+    }
+    renderPendingThreadReferences();
     if (formHeldFocus) {
       focusMessageBox();
     }
@@ -1886,6 +1916,7 @@ function clearPendingAttachments() {
     });
     shellState.pendingAttachments = [];
     renderPendingAttachments();
+    clearPendingThreadReferences();
   }
 
 function detachPendingAttachmentsForSend() {
@@ -1945,27 +1976,151 @@ function renderPendingAttachments() {
     });
   }
 
-function buildChatRequestBody(content, thread, attachments, clientRequestId) {
-    if (!attachments.length) {
-      return {
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: content,
-          session_key: thread.sessionKey,
-          conversation_id: thread.conversationId,
-          client_request_id: clientRequestId,
-        }),
-      };
-    }
-    var formData = new window.FormData();
-    formData.append("message", content);
-    formData.append("session_key", thread.sessionKey);
-    formData.append("conversation_id", thread.conversationId);
-    formData.append("client_request_id", clientRequestId);
-    attachments.forEach(function (item) {
-      formData.append("attachments[]", item.file, item.filename);
+function activeConversationIdForReferences() {
+    var current = activeThread();
+    return current && current.conversationId ? String(current.conversationId) : "";
+  }
+
+function setThreadReferenceStatus(message) {
+    if (!shellState.threadReferenceStatus) return;
+    var text = String(message || "").trim();
+    shellState.threadReferenceStatus.textContent = text;
+    shellState.threadReferenceStatus.hidden = !text;
+  }
+
+function renderPendingThreadReferences() {
+    if (!shellState.threadReferencesContainer) return;
+    var readOnly = isReadOnlyThread(activeThread());
+    renderThreadReferenceChips({
+      document: document,
+      container: shellState.threadReferencesContainer,
+      items: shellState.threadReferenceState.items(),
+      disabled: readOnly,
+      onRemove: function (conversationId) {
+        shellState.threadReferenceState.remove(conversationId);
+        setThreadReferenceStatus("");
+        renderPendingThreadReferences();
+        if (shellState.threadPickerOpen) {
+          refreshThreadReferencePicker();
+        }
+      },
     });
-    return { headers: {}, body: formData };
+  }
+
+function clearPendingThreadReferences() {
+    if (!shellState.threadReferenceState) return;
+    shellState.threadReferenceState.clear();
+    setThreadReferenceStatus("");
+    closeThreadReferencePicker();
+    renderPendingThreadReferences();
+  }
+
+function addThreadReference(ref) {
+    var result = shellState.threadReferenceState.add(ref, {
+      activeConversationId: activeConversationIdForReferences(),
+    });
+    setThreadReferenceStatus(result.added ? "" : result.message);
+    renderPendingThreadReferences();
+    return result;
+  }
+
+function closeThreadReferencePicker() {
+    shellState.threadPickerOpen = false;
+    shellState.threadPickerTrigger = null;
+    shellState.threadPickerCandidates = [];
+    shellState.threadPickerActiveIndex = 0;
+    if (shellState.threadReferencePicker) {
+      shellState.threadReferencePicker.hidden = true;
+      shellState.threadReferencePicker.replaceChildren();
+    }
+    if (shellState.threadReferenceButton) {
+      shellState.threadReferenceButton.setAttribute("aria-expanded", "false");
+    }
+    if (sharedState.messageInput) {
+      sharedState.messageInput.removeAttribute("aria-activedescendant");
+      sharedState.messageInput.setAttribute("aria-expanded", "false");
+    }
+  }
+
+function updateThreadPickerActiveDescendant() {
+    if (!sharedState.messageInput) return;
+    if (shellState.threadPickerOpen && shellState.threadPickerCandidates.length) {
+      sharedState.messageInput.setAttribute(
+        "aria-activedescendant",
+        "thread-ref-option-" + shellState.threadPickerActiveIndex
+      );
+    } else {
+      sharedState.messageInput.removeAttribute("aria-activedescendant");
+    }
+  }
+
+function selectThreadReferenceFromPicker(candidate) {
+    if (!candidate) return;
+    var trigger = shellState.threadPickerTrigger;
+    var result = addThreadReference(candidate);
+    if (result.added && trigger && sharedState.messageInput) {
+      var updated = removeAtThreadTrigger(sharedState.messageInput.value, trigger);
+      sharedState.messageInput.value = updated.text;
+      if (typeof sharedState.messageInput.setSelectionRange === "function") {
+        sharedState.messageInput.setSelectionRange(updated.cursorPos, updated.cursorPos);
+      }
+    }
+    closeThreadReferencePicker();
+    focusMessageBox();
+  }
+
+function refreshThreadReferencePicker(options) {
+    options = options || {};
+    if (!shellState.threadReferencePicker || isReadOnlyThread(activeThread())) {
+      closeThreadReferencePicker();
+      return;
+    }
+    var query = typeof options.query === "string"
+      ? options.query
+      : (shellState.threadPickerTrigger ? shellState.threadPickerTrigger.query : "");
+    var candidates = filterPickerThreads(sharedState.threads, {
+      query: query,
+      activeConversationId: activeConversationIdForReferences(),
+      attachedIds: shellState.threadReferenceState.ids(),
+      limit: 8,
+    });
+    shellState.threadPickerCandidates = candidates;
+    if (shellState.threadPickerActiveIndex >= candidates.length) {
+      shellState.threadPickerActiveIndex = 0;
+    }
+    shellState.threadPickerOpen = true;
+    shellState.threadReferencePicker.hidden = false;
+    if (shellState.threadReferenceButton) {
+      shellState.threadReferenceButton.setAttribute("aria-expanded", "true");
+    }
+    if (sharedState.messageInput) {
+      sharedState.messageInput.setAttribute("aria-expanded", "true");
+    }
+    renderThreadPicker({
+      document: document,
+      listbox: shellState.threadReferencePicker,
+      candidates: candidates,
+      activeIndex: shellState.threadPickerActiveIndex,
+      onSelect: selectThreadReferenceFromPicker,
+    });
+    updateThreadPickerActiveDescendant();
+  }
+
+function buildChatRequestBody(content, thread, attachments, clientRequestId, threadReferences) {
+    var referencedIds = Array.isArray(threadReferences)
+      ? threadReferences.map(function (item) {
+          return typeof item === "string" ? item : (item && item.conversationId);
+        }).filter(Boolean)
+      : [];
+    return buildChatRequestPayload({
+      content: content,
+      sessionKey: thread.sessionKey,
+      conversationId: thread.conversationId,
+      clientRequestId: clientRequestId,
+      attachments: attachments,
+      referencedConversationIds: referencedIds,
+      FormDataCtor: window.FormData,
+    });
   }
 
 function normalizeThreadTitle(value) {
@@ -2352,6 +2507,13 @@ function switchActiveThread(nextThread) {
       clearSessionLinkFromLocation();
     }
     sharedState.activeThreadId = nextThread.id;
+    if (shellState.threadReferenceState && nextThread.conversationId) {
+      shellState.threadReferenceState.pruneSelf(nextThread.conversationId);
+      renderPendingThreadReferences();
+    }
+    if (shellState.threadPickerOpen) {
+      closeThreadReferencePicker();
+    }
     // Trim outgoing thread before it enters the 3-thread LRU so scrolled-up
     // histories stay bounded in RAM too (C02).
     if (previous && previous !== nextThread && previous.historyLoaded) {
@@ -2543,9 +2705,30 @@ function threadRow(thread, options) {
       + (thread.hasUnreadReply && thread.unreadReplyLevel === "attention" ? " has-attention" : "")
       + (thread.listState === LIST_STATE.WOKE ? " is-woke" : "");
     row.dataset.sessionKey = thread.sessionKey;
+    if (thread.conversationId) {
+      row.dataset.conversationId = thread.conversationId;
+    }
     if (renaming) {
       appendRenameControls(row, thread);
       return row;
+    }
+    if (thread.conversationId) {
+      row.draggable = true;
+      lifecycle.listen(row, "dragstart", function (event) {
+        if (!event.dataTransfer) return;
+        var payload = serializeThreadDragPayload(thread);
+        if (!payload) return;
+        event.dataTransfer.effectAllowed = "copy";
+        event.dataTransfer.setData(THREAD_REF_DRAG_MIME, payload);
+        event.dataTransfer.setData("text/plain", fullThreadTitle(thread));
+        row.classList.add("is-dragging");
+      });
+      lifecycle.listen(row, "dragend", function () {
+        row.classList.remove("is-dragging");
+        if (sharedState.messageForm) {
+          sharedState.messageForm.classList.remove("is-thread-drag-over");
+        }
+      });
     }
     var button = document.createElement("button");
     button.type = "button";
@@ -4229,6 +4412,7 @@ function runCommand(command, options) {
 function sendMessage(content, options) {
     options = options || {};
     var attachments = Array.isArray(options.attachments) ? options.attachments : [];
+    var threadReferences = Array.isArray(options.threadReferences) ? options.threadReferences : [];
     if (content.charAt(0) === "/" && !attachments.length && !options.routedCommand) {
       runCommand(content, options);
       return;
@@ -4263,7 +4447,14 @@ function sendMessage(content, options) {
     thread.pendingDeliveries.set(clientRequestId, delivery);
     delivery.retry = function () {
       if (current() && thread.pendingDeliveries.get(clientRequestId) === delivery) {
-        sendMessage(content, { ...options, thread: thread, delivery: delivery });
+        threadReferences.forEach(function (item) {
+          var cid = typeof item === "string" ? item : (item && item.conversationId);
+          if (cid && shellState.threadReferenceState) {
+            shellState.threadReferenceState.remove(cid);
+          }
+        });
+        renderPendingThreadReferences();
+        sendMessage(content, { ...options, thread: thread, delivery: delivery, threadReferences: threadReferences });
       }
     };
     // The first ordinary message names the thread, as the server will;
@@ -4302,7 +4493,8 @@ function sendMessage(content, options) {
       content,
       thread,
       attachments,
-      clientRequestId
+      clientRequestId,
+      threadReferences
     );
     var requestPromise = requestClient.fetch("/api/web-chat/chat", {
       method: "POST",
@@ -4411,6 +4603,13 @@ function sendMessage(content, options) {
       if (thread.pendingDeliveries.get(clientRequestId) === delivery) {
         delivery.error = error.message || "Message failed.";
         delivery.nonRetryable = Boolean(error && error.nonRetryable);
+        if (threadReferences.length && shellState.threadReferenceState && activeThread() === thread) {
+          shellState.threadReferenceState.restore(threadReferences, {
+            activeConversationId: activeConversationIdForReferences(),
+          });
+          setThreadReferenceStatus("Message failed; referenced conversations were kept in your composer.");
+          renderPendingThreadReferences();
+        }
       }
       thread.updatedAt = Date.now();
       saveThreads();
@@ -4652,6 +4851,7 @@ shellState.chatSubmission = createChatSubmission({
   readDraft: () => ({
     content: sharedState.messageInput.value.trim(),
     hasAttachments: shellState.pendingAttachments.length > 0,
+    threadReferenceCount: shellState.threadReferenceState.count(),
     parallel: Boolean(shellState.newThreadParallel),
   }),
   context: () => ({
@@ -4663,7 +4863,19 @@ shellState.chatSubmission = createChatSubmission({
   setParallel: (thread, value) => saveParallelSetting(thread, value).then(() => { shellState.newThreadParallel = true; }),
   takeDraft: () => {
     sharedState.messageInput.value = "";
+    closeThreadReferencePicker();
     return detachPendingAttachmentsForSend();
+  },
+  takeThreadReferences: () => {
+    var refs = shellState.threadReferenceState.takeForSend();
+    setThreadReferenceStatus("");
+    renderPendingThreadReferences();
+    return refs;
+  },
+  onReferencesPreserved: (count, kind) => {
+    var noun = count === 1 ? "Thread reference was" : "Thread references were";
+    var target = kind === "command" ? "slash commands" : "progress checks (?)";
+    setThreadReferenceStatus(noun + " kept in your composer and not sent with " + target + ".");
   },
   send: sendMessage,
   preparing: (pending) => {
@@ -4736,10 +4948,81 @@ lifecycle.listen(document, "visibilitychange", function () {
   });
 
 lifecycle.listen(sharedState.messageInput, "keydown", function (event) {
+    if (shellState.threadPickerOpen) {
+      var count = shellState.threadPickerCandidates.length;
+      if (event.key === "ArrowDown" && count) {
+        event.preventDefault();
+        shellState.threadPickerActiveIndex = (shellState.threadPickerActiveIndex + 1) % count;
+        refreshThreadReferencePicker();
+        return;
+      }
+      if (event.key === "ArrowUp" && count) {
+        event.preventDefault();
+        shellState.threadPickerActiveIndex = (shellState.threadPickerActiveIndex - 1 + count) % count;
+        refreshThreadReferencePicker();
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && !event[sendModifier] && !event.isComposing && count) {
+        event.preventDefault();
+        selectThreadReferenceFromPicker(shellState.threadPickerCandidates[shellState.threadPickerActiveIndex]);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeThreadReferencePicker();
+        return;
+      }
+    }
     if (event.key === "Enter" && event[sendModifier] && !event.isComposing && !event.repeat) {
       event.preventDefault();
       sharedState.messageForm.requestSubmit();
     }
+  });
+
+lifecycle.listen(sharedState.messageInput, "input", function () {
+    if (isReadOnlyThread(activeThread())) {
+      closeThreadReferencePicker();
+      return;
+    }
+    var trigger = findAtThreadTrigger(
+      sharedState.messageInput.value,
+      sharedState.messageInput.selectionStart
+    );
+    if (trigger) {
+      shellState.threadPickerTrigger = trigger;
+      shellState.threadPickerActiveIndex = 0;
+      refreshThreadReferencePicker({ query: trigger.query });
+    } else if (shellState.threadPickerTrigger) {
+      closeThreadReferencePicker();
+    }
+  });
+
+if (shellState.threadReferenceButton) {
+    lifecycle.listen(shellState.threadReferenceButton, "click", function () {
+      if (isReadOnlyThread(activeThread())) return;
+      if (shellState.threadPickerOpen && !shellState.threadPickerTrigger) {
+        closeThreadReferencePicker();
+        focusMessageBox();
+        return;
+      }
+      shellState.threadPickerTrigger = null;
+      shellState.threadPickerActiveIndex = 0;
+      refreshThreadReferencePicker({ query: "" });
+      focusMessageBox();
+    });
+  }
+
+lifecycle.listen(document, "click", function (event) {
+    if (!shellState.threadPickerOpen) return;
+    var target = event.target;
+    if (
+      shellState.threadReferencePicker && shellState.threadReferencePicker.contains(target)
+      || shellState.threadReferenceButton && shellState.threadReferenceButton.contains(target)
+      || sharedState.messageInput && sharedState.messageInput.contains(target)
+    ) {
+      return;
+    }
+    closeThreadReferencePicker();
   });
 
 if (sharedState.attachButton && sharedState.attachmentInput) {
@@ -4778,20 +5061,41 @@ lifecycle.listen(sharedState.messageForm, "dragover", function (event) {
     if (isReadOnlyThread(activeThread())) {
       return;
     }
+    if (event.dataTransfer && isThreadDragEvent(event.dataTransfer)) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      sharedState.messageForm.classList.add("is-thread-drag-over");
+      return;
+    }
     if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
       event.preventDefault();
       sharedState.messageForm.classList.add("is-drag-over");
     }
   });
 
-lifecycle.listen(sharedState.messageForm, "dragleave", function () {
+lifecycle.listen(sharedState.messageForm, "dragleave", function (event) {
+    if (event.relatedTarget && sharedState.messageForm.contains(event.relatedTarget)) {
+      return;
+    }
     sharedState.messageForm.classList.remove("is-drag-over");
+    sharedState.messageForm.classList.remove("is-thread-drag-over");
   });
 
 lifecycle.listen(sharedState.messageForm, "drop", function (event) {
     if (isReadOnlyThread(activeThread())) {
       event.preventDefault();
       sharedState.messageForm.classList.remove("is-drag-over");
+      sharedState.messageForm.classList.remove("is-thread-drag-over");
+      return;
+    }
+    if (event.dataTransfer && isThreadDragEvent(event.dataTransfer)) {
+      event.preventDefault();
+      sharedState.messageForm.classList.remove("is-thread-drag-over");
+      var droppedRef = parseThreadDragPayload(event.dataTransfer);
+      if (droppedRef) {
+        addThreadReference(droppedRef);
+        focusMessageBox();
+      }
       return;
     }
     if (!event.dataTransfer || !event.dataTransfer.files || !event.dataTransfer.files.length) {
