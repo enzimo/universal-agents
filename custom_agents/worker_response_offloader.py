@@ -105,19 +105,18 @@ class WorkerResponseExecutiveDigest(BaseModel):
     blockers: list[str] = Field(default_factory=list, max_length=6)
     open_questions: list[str] = Field(default_factory=list, max_length=6)
     _validator_omitted_counts: dict[str, int] = PrivateAttr(default_factory=dict)
-    _validator_shortened_count: int = PrivateAttr(default=0)
+    _validator_shortened_flags: dict[str, tuple[bool, ...]] = PrivateAttr(default_factory=dict)
     _validator_outcome_shortened: bool = PrivateAttr(default=False)
 
     @model_validator(mode="wrap")
     @classmethod
     def _track_validator_list_omissions(cls, value: Any, handler: Any) -> "WorkerResponseExecutiveDigest":
         omitted: dict[str, int] = {}
-        shortened_count = 0
+        shortened_flags: dict[str, tuple[bool, ...]] = {}
         outcome_shortened = False
         if isinstance(value, Mapping):
             raw_outcome = value.get("outcome")
             if isinstance(raw_outcome, str) and len(raw_outcome.strip()) > 600:
-                shortened_count += 1
                 outcome_shortened = True
             limits = {
                 "key_findings": 6,
@@ -131,14 +130,14 @@ class WorkerResponseExecutiveDigest(BaseModel):
                     valid_items = [item.strip() for item in raw_list if isinstance(item, str) and item.strip()]
                     if len(valid_items) > limit:
                         omitted[field_name] = len(valid_items) - limit
-                    for kept in valid_items[:limit]:
-                        if len(kept) > 220:
-                            shortened_count += 1
+                    kept_flags = tuple(len(kept) > 220 for kept in valid_items[:limit])
+                    if any(kept_flags):
+                        shortened_flags[field_name] = kept_flags
         instance: WorkerResponseExecutiveDigest = handler(value)
         if omitted:
             instance._validator_omitted_counts = omitted
-        if shortened_count:
-            instance._validator_shortened_count = shortened_count
+        if shortened_flags:
+            instance._validator_shortened_flags = shortened_flags
         if outcome_shortened:
             instance._validator_outcome_shortened = True
         return instance
@@ -1052,11 +1051,22 @@ def format_executive_digest(
     def _clean(val: str) -> str:
         return neutralize_fence_tags(redact_text(str(val or "").strip()))
 
+    shortened_flags_map = dict(getattr(digest, "_validator_shortened_flags", None) or {})
+
+    def _clean_items(field_name: str, raw_items: list[str]) -> list[tuple[str, bool]]:
+        flags = shortened_flags_map.get(field_name) or ()
+        out: list[tuple[str, bool]] = []
+        for idx, item in enumerate(raw_items):
+            cleaned = _clean(item)
+            if cleaned:
+                out.append((cleaned, bool(flags[idx]) if idx < len(flags) else False))
+        return out
+
     outcome_text = _clean(digest.outcome)
-    blockers = [c for c in (_clean(item) for item in digest.blockers) if c]
-    open_questions = [c for c in (_clean(item) for item in digest.open_questions) if c]
-    findings = [c for c in (_clean(item) for item in digest.key_findings) if c]
-    files = [c for c in (_clean(item) for item in digest.files_or_artifacts) if c]
+    blockers = _clean_items("blockers", digest.blockers)
+    open_questions = _clean_items("open_questions", digest.open_questions)
+    findings = _clean_items("key_findings", digest.key_findings)
+    files = _clean_items("files_or_artifacts", digest.files_or_artifacts)
 
     validator_omitted = dict(getattr(digest, "_validator_omitted_counts", None) or {})
     dropped = {
@@ -1065,8 +1075,7 @@ def format_executive_digest(
         "key_findings": int(validator_omitted.get("key_findings", 0)),
         "files_or_artifacts": int(validator_omitted.get("files_or_artifacts", 0)),
     }
-    shortened_items = int(getattr(digest, "_validator_shortened_count", 0) or 0)
-    outcome_already_shortened = bool(getattr(digest, "_validator_outcome_shortened", False))
+    outcome_shortened = bool(getattr(digest, "_validator_outcome_shortened", False))
     model_had_blockers = bool(blockers) or dropped["blockers"] > 0
     model_had_open_questions = bool(open_questions) or dropped["open_questions"] > 0
 
@@ -1081,6 +1090,14 @@ def format_executive_digest(
 
     def _estimate(text: str) -> int:
         return _count_tokens(model, text)
+
+    def _shown_shortened_count() -> int:
+        return (1 if outcome_shortened else 0) + sum(
+            1
+            for bucket in (blockers, open_questions, findings, files)
+            for _text, was_short in bucket
+            if was_short
+        )
 
     def _coverage_line() -> str:
         parts: list[str] = []
@@ -1111,8 +1128,9 @@ def format_executive_digest(
             omitted_bits.append(_pluralize(dropped["key_findings"], "finding", "findings"))
         if dropped["files_or_artifacts"] > 0:
             omitted_bits.append(_pluralize(dropped["files_or_artifacts"], "file/artifact", "files/artifacts"))
-        if shortened_items > 0:
-            omitted_bits.append(_pluralize(shortened_items, "item shortened", "items shortened"))
+        shortened_shown = _shown_shortened_count()
+        if shortened_shown > 0:
+            omitted_bits.append(_pluralize(shortened_shown, "item shortened", "items shortened"))
         if omitted_bits:
             parts.append(f"Omitted for length: {', '.join(omitted_bits)}—inspect the full artifact.")
         return " ".join(parts)
@@ -1123,15 +1141,15 @@ def format_executive_digest(
         lines: list[str] = [f"Outcome: {cur_outcome}"]
         if blockers:
             lines.append("Blockers:")
-            lines.extend(f"- {item}" for item in blockers)
+            lines.extend(f"- {item}" for item, _was_short in blockers)
         if open_questions:
             lines.append("Open questions:")
-            lines.extend(f"- {item}" for item in open_questions)
+            lines.extend(f"- {item}" for item, _was_short in open_questions)
         if findings:
             lines.append("Key findings:")
-            lines.extend(f"- {item}" for item in findings)
+            lines.extend(f"- {item}" for item, _was_short in findings)
         if files:
-            lines.append(f"Files/artifacts: {', '.join(files)}")
+            lines.append(f"Files/artifacts: {', '.join(item for item, _was_short in files)}")
         lines.append(_coverage_line())
         return f"{open_tag}\n" + "\n".join(lines) + f"\n{close_tag}"
 
@@ -1154,8 +1172,7 @@ def format_executive_digest(
             return rendered
 
     # Final safety clamp if Outcome + coverage line alone still exceeds budget.
-    if not outcome_already_shortened:
-        shortened_items += 1
+    outcome_shortened = True
     cov_line = _coverage_line()
     overhead = _estimate(f"{open_tag}\nOutcome: …\n{cov_line}\n{close_tag}") + 4
     outcome_budget = max(12, budget - overhead)

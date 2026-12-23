@@ -709,3 +709,31 @@ def test_shortened_blocker_and_clamped_outcome_mark_ellipsis_and_report_count() 
     assert "1 item shortened" in clamped
     assert "inspect the full artifact" in clamped
 
+    # Dropped >220-char items must NOT also be counted as shortened (count only shown shortened items).
+    heavy_digest = WorkerResponseExecutiveDigest.model_validate_json(
+        json.dumps(
+            {
+                "outcome": "Audit finished.",
+                "blockers": [f"Blocker {i}: " + ("detail " * 40) for i in range(6)],
+                "open_questions": [f"Question {i}: " + ("detail " * 40) for i in range(6)],
+                "key_findings": [f"Finding {i}: " + ("detail " * 40) for i in range(6)],
+                "files_or_artifacts": [f"path/file_{i}_" + ("x" * 220) for i in range(8)],
+            }
+        )
+    )
+    heavy_rendered = format_executive_digest(
+        heavy_digest,
+        input_chars_read=10_000,
+        original_chars=20_000,
+        truncated=True,
+        tainted=False,
+        max_tokens=400,
+    )
+    assert estimate_tokens(heavy_rendered) <= 400
+    shown_bullets = [line for line in heavy_rendered.splitlines() if line.startswith("- ")]
+    assert len(shown_bullets) >= 1
+    expected_short_label = (
+        "1 item shortened" if len(shown_bullets) == 1 else f"{len(shown_bullets)} items shortened"
+    )
+    assert expected_short_label in heavy_rendered
+    assert "26 items shortened" not in heavy_rendered

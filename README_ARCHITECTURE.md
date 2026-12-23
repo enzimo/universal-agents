@@ -10761,11 +10761,11 @@ direct database connections or widening trust boundaries:
     receive deterministic structural tags (`scope_kind='task'`) on terminal
     delegated task outcomes only (linked onto the parent conversation turn);
     and `worker_peer` and `system_automation` turns skip personal tagging
-    completely. Zero-LLM turn-signal flags persist on the reserved
+    completely. Turn-signal flags from System 1 triage persist on the reserved
     `__turn_signals__` carrier row (`tag_kind='semantic'`,
-    `status='signal_meta'`, excluded from user-facing tag listings and topic
-    searches), ranking `manual > structural > semantic` and treating
-    `ORIGIN_UNKNOWN` as tainted.
+    `status='signal_meta'`, absent when System 1 does not run, and excluded
+    from user-facing tag listings and topic searches), ranking
+    `manual > structural > semantic` and treating `ORIGIN_UNKNOWN` as tainted.
   - *Off-critical-path async System 1 post-turn tagging and inline fallback:*
     After durable `human_lead` turn finalization returns without blocking
     delivery, a bounded per-agent worker (`System1PostTurnTagger`)
