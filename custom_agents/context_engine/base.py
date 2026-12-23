@@ -113,6 +113,7 @@ class ContextAssemblyRequest:
     provider_prompt_suffix: str = ""
     one_shot_flag: bool = False
     parent_interaction_class: Optional[str] = None
+    ambiguity_route_result: Any = None
 
 
 @dataclass

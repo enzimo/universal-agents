@@ -391,6 +391,14 @@ async def _noop_refresh_shared_work_count(_meta: Any, _task_id: Optional[str] = 
     return None
 
 
+class ResolveAmbiguityRouteOperation(Protocol):
+    async def __call__(self, request: Any) -> Any: ...
+
+
+async def _noop_resolve_ambiguity_route(_request: Any) -> Any:
+    return None
+
+
 def _noop_telemetry_emit(_record: Dict[str, Any]) -> None:
     return None
 
@@ -462,6 +470,9 @@ class TurnRuntimeEffects:
     )
     refresh_shared_work_count: Callable[[Any, Optional[str]], Awaitable[Any]] = (
         _noop_refresh_shared_work_count
+    )
+    resolve_ambiguity_route: ResolveAmbiguityRouteOperation = (
+        _noop_resolve_ambiguity_route
     )
     emit_telemetry_turn: Callable[[Dict[str, Any]], None] = _noop_telemetry_emit
     resolve_telemetry_context: Callable[..., Any] = _noop_telemetry_context

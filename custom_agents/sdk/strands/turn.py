@@ -2802,6 +2802,15 @@ class LLMTurnExecutor:
                 turn.turn_decision_tool_name
             ),
         )
+        # Conditional pre-turn System 1 ambiguity router runs ONCE off the storage lane
+        # before context assembly so overflow recovery reuses the verified route without re-calling.
+        ambiguity_route = await self.effects.resolve_ambiguity_route(
+            turn.context_request
+        )
+        if ambiguity_route is not None:
+            turn.context_request = replace(
+                turn.context_request, ambiguity_route_result=ambiguity_route
+            )
         try:
             turn.assembly = await self._assemble_context_with_recovery(
                 request=turn.context_request, original_content=turn.msg_content

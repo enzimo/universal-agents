@@ -222,6 +222,7 @@ from custom_agents.work_ledger_digest import (
 )
 from custom_agents.context_engine.config import merge_context_engine_config
 from custom_agents.context_engine.default import context_engine_kwargs_from_config
+from custom_agents.context_engine.ambiguity_router import resolve_ambiguity_route_for_agent
 from custom_agents.context_engine.live_efforts import build_ambient_live_efforts_for_agent
 from custom_agents.stuck_schedules import not_running as schedule_not_running
 from custom_agents.context_engine.thread_references import (
@@ -5342,6 +5343,7 @@ class UniversalAgent(BaseModel):
                     build_lead_steering_context=self._build_lead_steering_context,
                     build_worker_intent_context=self._build_worker_intent_context,
                     refresh_shared_work_count=partial(refresh_shared_work_count_cache, self),
+                    resolve_ambiguity_route=partial(resolve_ambiguity_route_for_agent, self),
                 ),
             )
         return self._llm_turn_executor

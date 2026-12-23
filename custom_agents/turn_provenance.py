@@ -48,6 +48,7 @@ WORKER_HANDOFF_PACKET_TAG = "worker_handoff_packet"
 PEER_EXCHANGE_LEDGER_TAG = "peer_exchange_ledger"
 RESEARCH_SOURCES_BRIEF_TAG = "research_sources_brief"
 SYSTEM_RUN_DELTAS_TAG = "system_run_deltas"
+AMBIGUITY_ROUTER_HINT_TAG = "ambiguity_router_hint"
 
 STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     CONTEXT_DELTA_TAG,
@@ -60,6 +61,7 @@ STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     PEER_EXCHANGE_LEDGER_TAG,
     RESEARCH_SOURCES_BRIEF_TAG,
     SYSTEM_RUN_DELTAS_TAG,
+    AMBIGUITY_ROUTER_HINT_TAG,
 )
 
 _FENCE_TAG_PATTERN_CACHE: dict[tuple[str, ...], tuple[re.Pattern[str], re.Pattern[str]]] = {}
@@ -1622,6 +1624,7 @@ def has_unbacked_tainted_overlap(
 
 __all__ = [
     "AMBIENT_LIVE_EFFORTS_TAG",
+    "AMBIGUITY_ROUTER_HINT_TAG",
     "CONTEXT_DELTA_TAG",
     "KB_DELTA_TAG",
     "KNOWLEDGE_CATALOG_TAG",
