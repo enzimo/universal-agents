@@ -222,6 +222,7 @@ class UserEventStream:
         self._wakeup_generation: int = 0
         self._notify_tasks: set[asyncio.Task[None]] = set()
         self._dirty_domains: set[str] = set()
+        self._dirty_generation: int = 0
         self._last_probed_at: dict[str, float] = {}
         self._domain_failures: dict[str, int] = {}
         self._domain_inflight: dict[str, asyncio.Task[Any]] = {}
@@ -270,6 +271,7 @@ class UserEventStream:
     def mark_dirty(self, domains: tuple[str, ...] | None = None) -> None:
         targets = domains if domains is not None else ALL_SNAPSHOT_DOMAINS
         self._dirty_domains.update(targets)
+        self._dirty_generation += 1
         for domain in targets:
             self._domain_failures.pop(domain, None)
         self._bump_wakeup()
@@ -414,12 +416,12 @@ class WorkspaceEventBroker:
         return self._closing
 
     async def close(self, _app: web.Application | None = None) -> None:
-        """Stop all open SSE streams and cancel/drain tracked background tasks on shutdown (F7)."""
+        """Stop all open SSE streams and cancel/drain tracked background tasks on shutdown (F7/C27)."""
 
         self._closing = True
+        streams = list(self._streams.values())
         pending: list[asyncio.Task[Any]] = []
-        for stream in list(self._streams.values()):
-            stream._bump_wakeup()
+        for stream in streams:
             if stream._inflight_refresh is not None and not stream._inflight_refresh.done():
                 pending.append(stream._inflight_refresh)
             for probe_task in list(stream._domain_inflight.values()):
@@ -432,6 +434,12 @@ class WorkspaceEventBroker:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        # Wake every waiting stream directly AFTER cancelling tracked tasks so the
+        # wake-up itself is never cancelled before wait_for_generation observes it (C27).
+        for stream in streams:
+            stream._wakeup_generation += 1
+            async with stream._wakeup_cond:
+                stream._wakeup_cond.notify_all()
 
     def _capture_loop(self) -> None:
         try:
@@ -506,6 +514,16 @@ class WorkspaceEventBroker:
                 return
         self._notify_on_loop(owner, domains)
 
+    @staticmethod
+    def _has_runnable_dirty_domains(stream: UserEventStream) -> bool:
+        """Return True only when at least one dirty domain is not blocked in _domain_inflight (C26)."""
+
+        for domain in stream._dirty_domains:
+            running = stream._domain_inflight.get(domain)
+            if running is None or running.done():
+                return True
+        return False
+
     async def refresh_owner(
         self,
         owner: str,
@@ -513,26 +531,41 @@ class WorkspaceEventBroker:
         force_all: bool = False,
         baseline_only: bool = False,
     ) -> UserEventStream:
-        """Run one deduplicated domain refresh for ``owner`` with probes outside the lock (F9)."""
+        """Run one deduplicated domain refresh for ``owner`` with probes outside the lock (F9/C26/C27)."""
 
         stream = self.stream_for(owner)
+        repeats = 0
         while not self._closing:
             inflight = stream._inflight_refresh
             if inflight is not None and not inflight.done():
                 inflight_was_full = stream._inflight_force_all
+                seen_dirty_gen = stream._dirty_generation
                 try:
                     await asyncio.shield(inflight)
                 except asyncio.CancelledError:
-                    if self._closing:
+                    current = asyncio.current_task()
+                    if self._closing and (current is None or current.cancelling() == 0):
                         return stream
                     raise
                 if self._closing:
                     return stream
-                if not force_all or inflight_was_full:
-                    if baseline_only or not stream._dirty_domains:
+                if force_all and not inflight_was_full:
+                    if repeats >= 2:
                         return stream
+                    repeats += 1
+                    continue
+                if (
+                    not baseline_only
+                    and repeats < 2
+                    and stream._dirty_generation != seen_dirty_gen
+                    and self._has_runnable_dirty_domains(stream)
+                ):
                     force_all = False
-                continue
+                    repeats += 1
+                    continue
+                return stream
+
+            seen_dirty_gen = stream._dirty_generation
             task = asyncio.create_task(
                 self._run_refresh(
                     stream,
@@ -564,12 +597,20 @@ class WorkspaceEventBroker:
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
-                if self._closing:
+                current = asyncio.current_task()
+                if self._closing and (current is None or current.cancelling() == 0):
                     return stream
                 raise
-            if self._closing or baseline_only or not stream._dirty_domains:
+            if (
+                self._closing
+                or baseline_only
+                or repeats >= 2
+                or stream._dirty_generation == seen_dirty_gen
+                or not self._has_runnable_dirty_domains(stream)
+            ):
                 return stream
             force_all = False
+            repeats += 1
         return stream
 
     async def _run_refresh(

@@ -318,6 +318,11 @@ def test_auth_support_bearer_only_and_owner_verified_route_context() -> None:
                 and kwargs.get("owner_canonical_user_id") == "user_alpha"
                 and kwargs.get("allow_missing") is False
             ),
+            get_session_details=lambda key: (
+                SimpleNamespace(channel_name="website", chat_id=WEB_CHAT_CHAT_ID)
+                if key == "website:web-chat:alpha-1"
+                else None
+            ),
         ),
     )
     auth = WorkspaceAuthSupport(
@@ -612,6 +617,9 @@ async def test_stream_broker_shared_poller_probe_isolation_and_no_session_writes
         sessions=SimpleNamespace(
             list_web_chat_threads=list_threads,
             can_access_web_chat_session=lambda **_kw: False,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
             web_chat_thread_states=lambda **_kw: SimpleNamespace(
                 model_dump=lambda **_k: {
                     "threads_revision": "rev1",
@@ -787,6 +795,9 @@ async def test_stream_sse_resume_last_event_id_after_restart_and_revocation(
             can_access_web_chat_session=lambda **kw: (
                 kw.get("session_key")
                 == f"website:web-chat:{'alpha' if kw['owner_canonical_user_id'] == 'user_alpha' else 'beta'}"
+            ),
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
             ),
             web_chat_thread_states=lambda **kw: SimpleNamespace(
                 model_dump=lambda **_k: {
@@ -1095,6 +1106,9 @@ async def test_stream_notify_during_probe_blocked_thread_guard_and_coordination_
         sessions=SimpleNamespace(
             list_web_chat_threads=slow_threads,
             can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
             schedule_thread_coordination_refresh=lambda **kw: coordination_calls.append(
                 kw
             ),
@@ -2775,10 +2789,14 @@ async def test_objectives_operational_control_readonly_preserves_sqlite_sessions
         canonical_user_id="user_alpha",
     )
 
-    # 1. list_objectives on an older pinned thread AND an archived saved Ask thread.
-    objs_older = await ops.list_objectives(session_key=older_key, route=route)
+    # 1. list_objectives(for_web=True) on an older pinned thread AND an archived saved Ask thread.
+    objs_older = await ops.list_objectives(
+        session_key=older_key, route=route, for_web=True
+    )
     assert [o.objective_id for o in objs_older] == ["obj_1"]
-    objs_saved = await ops.list_objectives(session_key=saved_ask_key, route=route)
+    objs_saved = await ops.list_objectives(
+        session_key=saved_ask_key, route=route, for_web=True
+    )
     assert [o.objective_id for o in objs_saved] == ["obj_1"]
 
     # 2. control_objective(for_web=True) on both older thread and archived saved Ask thread.
@@ -2865,6 +2883,9 @@ async def test_stream_stale_reconnect_preserves_live_subscriber_diffs_and_valida
                 SimpleNamespace(session_key="website:web-chat:alpha")
             ],
             can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
             web_chat_thread_states=lambda **_kw: SimpleNamespace(
                 model_dump=lambda **_k: {
                     "threads_revision": "rev1",
@@ -3212,6 +3233,9 @@ async def test_stream_tasks_concurrent_per_agent_isolation_departure_and_last_th
                 else []
             ),
             can_access_web_chat_session=lambda **_kw: bool(state["has_thread"]),
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
             web_chat_thread_states=lambda **_kw: SimpleNamespace(
                 model_dump=lambda **_k: {
                     "threads_revision": "rev1",
@@ -3420,6 +3444,9 @@ async def test_stream_objective_subgoal_and_task_blocker_emit_updates() -> None:
                 SimpleNamespace(session_key="website:web-chat:alpha-1")
             ],
             can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
             web_chat_thread_states=lambda **_kw: SimpleNamespace(
                 model_dump=lambda **_k: {
                     "threads_revision": "rev1",
@@ -3701,3 +3728,169 @@ async def test_auth_and_stream_non_ascii_token_and_unicode_or_oversized_cursor_s
             body = await res.json()
             assert body["status"] == "error"
             assert body["code"] == "bad_request"
+
+
+@pytest.mark.asyncio
+async def test_stream_refresh_owner_no_spin_on_stuck_dirty_domain() -> None:
+    """C26: refresh_owner does not busy-spin when a dirty domain's probe is stuck in _domain_inflight."""
+
+    import threading
+    import time
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        DOMAIN_THREAD_STATUS,
+        WorkspaceEventBroker,
+    )
+
+    gate = threading.Event()
+    run_refresh_calls = 0
+
+    def blocked_threads(**_kw: object) -> list[object]:
+        gate.wait(timeout=5.0)
+        return [SimpleNamespace(session_key="website:web-chat:alpha-1")]
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda _u: SimpleNamespace(roles=("owner",)),
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(
+                0, result={"decidable_requests": 0, "unread_notices": 0}
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=blocked_threads,
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+                0, result=SimpleNamespace(model_dump=lambda **_k: {"objectives": []})
+            ),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    auth.default_session_key = lambda _owner: "website:web-chat:alpha-1"  # type: ignore[method-assign]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        probe_timeout_seconds=0.05,
+        thread_status_interval_seconds=60.0,
+        inbox_interval_seconds=60.0,
+        objectives_interval_seconds=60.0,
+        tasks_interval_seconds=60.0,
+    )
+
+    orig_run_refresh = broker._run_refresh
+
+    async def _counting_run_refresh(*args: object, **kwargs: object) -> None:
+        nonlocal run_refresh_calls
+        run_refresh_calls += 1
+        await orig_run_refresh(*args, **kwargs)  # type: ignore[arg-type]
+
+    broker._run_refresh = _counting_run_refresh  # type: ignore[method-assign]
+
+    try:
+        # 1. Start baseline refresh so thread_status times out at 0.05s and stays stuck in _domain_inflight.
+        await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+        stream = broker.stream_for("user_alpha")
+        assert DOMAIN_THREAD_STATUS in stream._domain_inflight
+        assert not stream._domain_inflight[DOMAIN_THREAD_STATUS].done()
+
+        # 2. Mark the stuck domain dirty and call refresh_owner -> must return promptly with <= 2 _run_refresh calls (no busy spin!).
+        run_refresh_calls = 0
+        broker.notify("user_alpha", domains=(DOMAIN_THREAD_STATUS,))
+        started = time.monotonic()
+        await asyncio.wait_for(
+            broker.refresh_owner("user_alpha", force_all=False, baseline_only=False),
+            timeout=1.0,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.2
+        assert run_refresh_calls <= 2
+    finally:
+        gate.set()
+        await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_broker_close_wakes_waiters_and_preserves_caller_cancellation() -> None:
+    """C27: broker.close() wakes wait_for_generation directly (woke=True < 0.2s) and refresh_owner re-raises direct caller cancellation."""
+
+    import time
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(),
+        sessions=SimpleNamespace(),
+        operations=SimpleNamespace(),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(application=fake_app, auth=auth)  # type: ignore[arg-type]
+    stream = broker.stream_for("user_alpha")
+    initial_gen = stream.wakeup_generation
+
+    # 1. Direct close() wakes a long waiter with woke=True promptly (without cancelling its own wake-up).
+    waiter = asyncio.create_task(stream.wait_for_generation(initial_gen, 5.0))
+    await asyncio.sleep(0.02)
+    t0 = time.monotonic()
+    await broker.close()
+    new_gen, woke = await asyncio.wait_for(waiter, timeout=1.0)
+    elapsed = time.monotonic() - t0
+    assert woke is True
+    assert new_gen > initial_gen
+    assert elapsed < 0.2
+
+    # 2. If a caller awaiting refresh_owner is directly cancelled even after _closing is set,
+    # CancelledError MUST propagate (not be swallowed by _closing).
+    broker2 = WorkspaceEventBroker(application=fake_app, auth=auth)  # type: ignore[arg-type]
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def _hang(_s: object, *, force_all: bool, baseline_only: bool) -> None:
+        _ = (force_all, baseline_only)
+        started.set()
+        await never.wait()
+
+    broker2._run_refresh = _hang  # type: ignore[method-assign]
+    caller = asyncio.create_task(broker2.refresh_owner("user_alpha", force_all=True))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    broker2._closing = True
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    await broker2.close()

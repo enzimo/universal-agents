@@ -453,17 +453,13 @@ class WorkspaceAuthSupport:
             allow_missing=False,
         ):
             return False
-        get_details = getattr(self.application.sessions, "get_session_details", None)
-        if callable(get_details):
-            details = get_details(session_key)
-            if details is None:
-                return False
-            if (
-                details.channel_name != self.channel_name
-                or details.chat_id != WEB_CHAT_CHAT_ID
-            ):
-                return False
-        return True
+        details = self.application.sessions.get_session_details(session_key)
+        if details is None:
+            return False
+        return (
+            details.channel_name == self.channel_name
+            and details.chat_id == WEB_CHAT_CHAT_ID
+        )
 
     def default_session_key(self, owner: str) -> str | None:
         """Return the owner's most recent existing Web Chat thread without creating one."""

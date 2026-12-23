@@ -218,6 +218,7 @@ class GatewayStopControl(Protocol):
         session_key: str | None = None,
         conversation_id: str | None = None,
         route: GatewayRequestRoute = GatewayRequestRoute(),
+        for_web: bool = False,
     ) -> list[GatewayObjectiveView]:
         """List Objectives owned by the authenticated caller."""
 
@@ -653,6 +654,7 @@ class GatewayOperationalControlApplication:
         session_key: str | None = None,
         conversation_id: str | None = None,
         route: GatewayRequestRoute = GatewayRequestRoute(),
+        for_web: bool = False,
     ) -> list[GatewayObjectiveView]:
         """List Objectives owned by the authenticated caller through ``svc.team.objectives.list``."""
 
@@ -661,7 +663,7 @@ class GatewayOperationalControlApplication:
             session_key=session_key,
             conversation_id=conversation_id,
             route=route,
-            read_only=bool(session_key),
+            read_only=bool(for_web and session_key),
         )
         self._authorize_private(
             person=person,

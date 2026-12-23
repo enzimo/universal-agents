@@ -2248,6 +2248,7 @@ class WebsiteOperationsApplication:
         objectives = await self._operational_controls.list_objectives(
             session_key=context.session_key,
             route=self._route(context),
+            for_web=True,
         )
         return WebObjectiveListV1(
             objectives=tuple(
