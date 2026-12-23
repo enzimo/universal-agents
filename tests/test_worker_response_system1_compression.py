@@ -276,8 +276,56 @@ def test_deterministic_input_selection_coverage_notice_and_taint_fence_safety() 
     assert formatted.startswith(f'<{WORKER_RESPONSE_DIGEST_TAG} read_only="true" untrusted_external_content="true">')
     assert formatted.endswith(f"</{WORKER_RESPONSE_DIGEST_TAG}>")
     assert "&lt;/worker_response_digest&gt;" in formatted
-    assert "empty blockers/open questions mean none were found in the portion read" in formatted
+    assert "Empty blockers mean none were found in the portion read" in formatted
     assert WORKER_RESPONSE_DIGEST_TAG not in strip_recall_loop_fences(formatted)
+
+    # Over-long digest (>400 tokens) keeps blockers & open questions ahead of findings/files,
+    # counts validator-trimmed and formatter-dropped items, never claims 'none were found', and stays <= 400 tokens!
+    from custom_agents.token_estimation import estimate_tokens
+
+    long_digest = WorkerResponseExecutiveDigest.model_validate(
+        {
+            "outcome": "Staging rollout completed with a critical migration risk on table_190.",
+            "key_findings": [
+                f"Finding {idx}: " + ("detailed verification metrics and staging audit evidence " * 3)
+                for idx in range(1, 8)  # 7 items -> 1 trimmed by validator + more dropped by formatter
+            ],
+            "files_or_artifacts": [
+                "reports/staging_diff.json",
+                "reports/table_190_locks.log",
+                "reports/consumer_lag.csv",
+            ],
+            "blockers": ["table_190 backfill loses writes; do not cut over"],
+            "open_questions": ["Should we pause backfill before the 02:00 UTC window?"],
+        }
+    )
+    bounded = format_executive_digest(
+        long_digest,
+        input_chars_read=sliced.input_chars_read,
+        original_chars=sliced.original_chars,
+        truncated=True,
+        tainted=False,
+        max_tokens=400,
+    )
+    assert estimate_tokens(bounded) <= 400
+    assert "table_190 backfill loses writes; do not cut over" in bounded
+    assert "Should we pause backfill before the 02:00 UTC window?" in bounded
+    assert "Omitted for length:" in bounded
+    assert "findings" in bounded
+    assert "none were found" not in bounded
+
+    # Even when full text was read (truncated=False), an over-long digest still states what was omitted for length!
+    bounded_full = format_executive_digest(
+        long_digest,
+        input_chars_read=5000,
+        original_chars=5000,
+        truncated=False,
+        tainted=False,
+        max_tokens=400,
+    )
+    assert estimate_tokens(bounded_full) <= 400
+    assert "table_190 backfill loses writes; do not cut over" in bounded_full
+    assert "Omitted for length:" in bounded_full
 
 
 @pytest.mark.asyncio
@@ -552,8 +600,38 @@ async def test_compression_seamless_fallback_on_timeout_invalid_json_disabled_an
     assert res_off == offloaded.replacement_answer_text
     assert off_model.calls == []
 
-    # 5. Ownerless system work with System 1 enabled compresses cleanly without a person key_context.
+    # 5. Unverified person (owner_person_id=None, parent_meta names Alice) -> 0 System 1 calls, head+tail preview!
     lead.system1["enabled"] = "on"
+    unverified_model = _FakeCompressionModel(response_text='{"outcome": "must not run for unverified person"}')
+    res_unverified = await compress_offloaded_worker_response_async(
+        lead,
+        offloaded=offloaded,
+        raw_answer=raw_report,
+        subtask_id="s_fb",
+        owner_person_id=None,
+        parent_meta=parent_meta,
+        parent_found=True,
+        model_override=unverified_model,
+    )
+    assert res_unverified == offloaded.replacement_answer_text
+    assert unverified_model.calls == []
+
+    # 6. Missing parent task (parent_found=False, owner_person_id=None) -> 0 System 1 calls, head+tail preview!
+    missing_parent_model = _FakeCompressionModel(response_text='{"outcome": "must not run when parent missing"}')
+    res_missing = await compress_offloaded_worker_response_async(
+        lead,
+        offloaded=offloaded,
+        raw_answer=raw_report,
+        subtask_id="s_fb",
+        owner_person_id=None,
+        parent_meta=None,
+        parent_found=False,
+        model_override=missing_parent_model,
+    )
+    assert res_missing == offloaded.replacement_answer_text
+    assert missing_parent_model.calls == []
+
+    # 7. Genuine ownerless system work (parent_found=True, owner_person_id=None, meta names no person) compresses cleanly.
     ok_sys_model = _FakeCompressionModel(response_text='{"outcome": "System job audit complete."}')
     res_sys = await compress_offloaded_worker_response_async(
         lead,
@@ -561,7 +639,11 @@ async def test_compression_seamless_fallback_on_timeout_invalid_json_disabled_an
         raw_answer=raw_report,
         subtask_id="s_fb",
         owner_person_id=None,
-        parent_meta=None,
+        parent_meta=MessageMeta(
+            msg_correlation_id="corr_sys",
+            requester_type=RequesterType.TIMER_REQUESTER,
+        ),
+        parent_found=True,
         model_override=ok_sys_model,
     )
     parsed_sys = json.loads(res_sys)

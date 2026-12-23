@@ -3030,6 +3030,7 @@ async def _maybe_offload_subtask_answer(
             subtask_id=subtask_id,
             owner_person_id=getattr(parent_info, "owner_person_id", None) if parent_info is not None else None,
             parent_meta=parent_meta,
+            parent_found=(parent_info is not None),
             is_team_lead=is_lead,
             model=active_model,
             logger_=self.logger,

@@ -34,7 +34,7 @@ import re
 from typing import Any, Mapping, Optional, Union
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from custom_agents.system1_client import (
     invoke_system1_json_async,
@@ -47,6 +47,7 @@ from custom_agents.turn_provenance import (
     neutralize_fence_tags,
     peek_unpersisted_taint,
 )
+from custom_messages.enums import RequesterType
 from storage.artifact_repository import (
     ArtifactConflictError,
     ArtifactRepository,
@@ -95,6 +96,29 @@ class WorkerResponseExecutiveDigest(BaseModel):
     files_or_artifacts: list[str] = Field(default_factory=list, max_length=8)
     blockers: list[str] = Field(default_factory=list, max_length=6)
     open_questions: list[str] = Field(default_factory=list, max_length=6)
+    _validator_omitted_counts: dict[str, int] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _track_validator_list_omissions(cls, value: Any, handler: Any) -> "WorkerResponseExecutiveDigest":
+        omitted: dict[str, int] = {}
+        if isinstance(value, Mapping):
+            limits = {
+                "key_findings": 6,
+                "files_or_artifacts": 8,
+                "blockers": 6,
+                "open_questions": 6,
+            }
+            for field_name, limit in limits.items():
+                raw_list = value.get(field_name)
+                if isinstance(raw_list, list):
+                    valid_count = sum(1 for item in raw_list if isinstance(item, str) and item.strip())
+                    if valid_count > limit:
+                        omitted[field_name] = valid_count - limit
+        instance: WorkerResponseExecutiveDigest = handler(value)
+        if omitted:
+            instance._validator_omitted_counts = omitted
+        return instance
 
     @field_validator("outcome", mode="before")
     @classmethod
@@ -986,6 +1010,10 @@ def select_worker_response_compression_input(
     )
 
 
+def _pluralize(count: int, singular: str, plural: str) -> str:
+    return f"{count} {singular if count == 1 else plural}"
+
+
 def format_executive_digest(
     digest: WorkerResponseExecutiveDigest,
     *,
@@ -996,44 +1024,26 @@ def format_executive_digest(
     max_tokens: int = DEFAULT_WORKER_COMPRESSION_MAX_OUTPUT_TOKENS,
     model: Any = None,
 ) -> str:
-    """Format a bounded (~400 token), fence-safe executive digest with explicit coverage disclosure."""
+    """Format a bounded (~400 token), fence-safe executive digest preserving blockers and open questions first."""
 
     def _clean(val: str) -> str:
         return neutralize_fence_tags(redact_text(str(val or "").strip()))
 
-    lines: list[str] = [f"Outcome: {_clean(digest.outcome)}"]
-    if digest.key_findings:
-        lines.append("Key findings:")
-        for item in digest.key_findings:
-            cleaned = _clean(item)
-            if cleaned:
-                lines.append(f"- {cleaned}")
-    if digest.files_or_artifacts:
-        files_joined = ", ".join(c for c in (_clean(f) for f in digest.files_or_artifacts) if c)
-        if files_joined:
-            lines.append(f"Files/artifacts: {files_joined}")
-    if digest.blockers:
-        lines.append("Blockers:")
-        for item in digest.blockers:
-            cleaned = _clean(item)
-            if cleaned:
-                lines.append(f"- {cleaned}")
-    if digest.open_questions:
-        lines.append("Open questions:")
-        for item in digest.open_questions:
-            cleaned = _clean(item)
-            if cleaned:
-                lines.append(f"- {cleaned}")
+    outcome_text = _clean(digest.outcome)
+    blockers = [c for c in (_clean(item) for item in digest.blockers) if c]
+    open_questions = [c for c in (_clean(item) for item in digest.open_questions) if c]
+    findings = [c for c in (_clean(item) for item in digest.key_findings) if c]
+    files = [c for c in (_clean(item) for item in digest.files_or_artifacts) if c]
 
-    if truncated:
-        coverage_line = (
-            f"Coverage: read {input_chars_read:,} of {original_chars:,} chars "
-            "(opening, middle headings, closing); empty blockers/open questions mean none "
-            "were found in the portion read—inspect the full artifact before concluding none exist."
-        )
-    else:
-        coverage_line = f"Coverage: read full {original_chars:,} chars."
-    lines.append(coverage_line)
+    validator_omitted = dict(getattr(digest, "_validator_omitted_counts", None) or {})
+    dropped = {
+        "blockers": int(validator_omitted.get("blockers", 0)),
+        "open_questions": int(validator_omitted.get("open_questions", 0)),
+        "key_findings": int(validator_omitted.get("key_findings", 0)),
+        "files_or_artifacts": int(validator_omitted.get("files_or_artifacts", 0)),
+    }
+    model_had_blockers = bool(blockers) or dropped["blockers"] > 0
+    model_had_open_questions = bool(open_questions) or dropped["open_questions"] > 0
 
     tag = WORKER_RESPONSE_DIGEST_TAG
     open_tag = (
@@ -1047,17 +1057,109 @@ def format_executive_digest(
     def _estimate(text: str) -> int:
         return _count_tokens(model, text)
 
-    body = "\n".join(lines)
-    wrapped = f"{open_tag}\n{body}\n{close_tag}"
-    if _estimate(wrapped) <= budget:
-        return wrapped
+    def _coverage_line() -> str:
+        parts: list[str] = []
+        if truncated:
+            parts.append(
+                f"Coverage: read {input_chars_read:,} of {original_chars:,} chars "
+                "(opening, middle headings, closing)."
+            )
+            empty_cats: list[str] = []
+            if not model_had_blockers:
+                empty_cats.append("blockers")
+            if not model_had_open_questions:
+                empty_cats.append("open questions")
+            if empty_cats:
+                label = "/".join(empty_cats)
+                parts.append(
+                    f"Empty {label} mean none were found in the portion read—inspect the full artifact before concluding none exist."
+                )
+        else:
+            parts.append(f"Coverage: read full {original_chars:,} chars.")
 
-    # Preserve outcome + coverage line and truncate middle details cleanly to fit budget.
-    overhead = _estimate(f"{open_tag}\n\n{coverage_line}\n{close_tag}") + 4
-    inner_budget = max(32, budget - overhead)
-    inner_body = "\n".join(lines[:-1])
-    clipped_inner = truncate_to_token_budget(inner_body, max_tokens=inner_budget, estimate=_estimate).rstrip()
-    return f"{open_tag}\n{clipped_inner}\n{coverage_line}\n{close_tag}"
+        omitted_bits: list[str] = []
+        if dropped["blockers"] > 0:
+            omitted_bits.append(_pluralize(dropped["blockers"], "blocker", "blockers"))
+        if dropped["open_questions"] > 0:
+            omitted_bits.append(_pluralize(dropped["open_questions"], "open question", "open questions"))
+        if dropped["key_findings"] > 0:
+            omitted_bits.append(_pluralize(dropped["key_findings"], "finding", "findings"))
+        if dropped["files_or_artifacts"] > 0:
+            omitted_bits.append(_pluralize(dropped["files_or_artifacts"], "file/artifact", "files/artifacts"))
+        if omitted_bits:
+            parts.append(f"Omitted for length: {', '.join(omitted_bits)}—inspect the full artifact.")
+        return " ".join(parts)
+
+    def _render(cur_outcome: str) -> str:
+        # Priority order keeps blockers and open questions right after outcome so
+        # length trimming drops files and trailing findings first.
+        lines: list[str] = [f"Outcome: {cur_outcome}"]
+        if blockers:
+            lines.append("Blockers:")
+            lines.extend(f"- {item}" for item in blockers)
+        if open_questions:
+            lines.append("Open questions:")
+            lines.extend(f"- {item}" for item in open_questions)
+        if findings:
+            lines.append("Key findings:")
+            lines.extend(f"- {item}" for item in findings)
+        if files:
+            lines.append(f"Files/artifacts: {', '.join(files)}")
+        lines.append(_coverage_line())
+        return f"{open_tag}\n" + "\n".join(lines) + f"\n{close_tag}"
+
+    rendered = _render(outcome_text)
+    if _estimate(rendered) <= budget:
+        return rendered
+
+    # Drop whole items in lowest-priority order: files -> last findings -> open questions -> blockers.
+    for bucket_name, items in (
+        ("files_or_artifacts", files),
+        ("key_findings", findings),
+        ("open_questions", open_questions),
+        ("blockers", blockers),
+    ):
+        while items and _estimate(rendered) > budget:
+            items.pop()
+            dropped[bucket_name] += 1
+            rendered = _render(outcome_text)
+        if _estimate(rendered) <= budget:
+            return rendered
+
+    # Final safety clamp if Outcome + coverage line alone still exceeds budget.
+    cov_line = _coverage_line()
+    overhead = _estimate(f"{open_tag}\nOutcome: \n{cov_line}\n{close_tag}") + 4
+    outcome_budget = max(16, budget - overhead)
+    clipped_outcome = truncate_to_token_budget(outcome_text, max_tokens=outcome_budget, estimate=_estimate).rstrip()
+    return _render(clipped_outcome)
+
+
+def _meta_names_any_person(meta: Any) -> bool:
+    """Return True if ``meta`` names or implies any person (even when unverified)."""
+
+    if meta is None:
+        return False
+    req_raw = getattr(meta, "requester_type", None)
+    if req_raw == RequesterType.USER_REQUESTER:
+        return True
+    if str(getattr(req_raw, "value", req_raw) or "").strip().lower() == RequesterType.USER_REQUESTER.value:
+        return True
+    for attr in ("from_user_id", "owner_canonical_user_id", "person_id", "canonical_user_id"):
+        if str(getattr(meta, attr, None) or "").strip():
+            return True
+    gw = getattr(meta, "gateway_context", None)
+    if gw is not None:
+        for attr in ("canonical_user_id", "user_id", "sender_id", "requester_id", "person_id"):
+            if str(getattr(gw, attr, None) or "").strip():
+                return True
+    task_ctx = getattr(meta, "task_context", None)
+    if isinstance(task_ctx, Mapping):
+        if str(task_ctx.get("subject_id") or task_ctx.get("person_id") or "").strip():
+            return True
+    elif task_ctx is not None:
+        if str(getattr(task_ctx, "subject_id", None) or getattr(task_ctx, "person_id", None) or "").strip():
+            return True
+    return False
 
 
 def build_executive_digest_replacement_text(
@@ -1123,6 +1225,7 @@ async def compress_offloaded_worker_response_async(
     subtask_id: str,
     owner_person_id: Optional[str] = None,
     parent_meta: Any = None,
+    parent_found: bool = True,
     is_team_lead: bool = True,
     model: Any = None,
     model_override: Any = None,
@@ -1141,12 +1244,25 @@ async def compress_offloaded_worker_response_async(
 
     clean_owner = str(owner_person_id or "").strip() or None
     key_context: Optional[Mapping[str, Any]] = None
+    allow_ownerless = False
     if clean_owner is not None:
         from custom_agents.person_model_runtime import broker_key_context_from_meta
 
         key_context = broker_key_context_from_meta(parent_meta, person_id=clean_owner)
         if key_context is None:
             return offloaded.replacement_answer_text
+    else:
+        # Only genuine ownerless system work may skip per-person /auth model me checks:
+        # the parent task must exist, its verified owner must be None, and its meta must name no person.
+        if not parent_found or _meta_names_any_person(parent_meta):
+            log.info(
+                "Skipped System 1 worker-response compression because owner could not be verified as ownerless system work. "
+                "event=worker_response_system1_skipped_unverified_owner subtask_id=%s parent_found=%s",
+                subtask_id,
+                parent_found,
+            )
+            return offloaded.replacement_answer_text
+        allow_ownerless = True
 
     input_slice = select_worker_response_compression_input(
         raw_answer,
@@ -1173,7 +1289,7 @@ async def compress_offloaded_worker_response_async(
         max_output_tokens=550,
         person_id=clean_owner,
         key_context=key_context,
-        allow_ownerless_system_work=(clean_owner is None),
+        allow_ownerless_system_work=allow_ownerless,
         model_override=model_override,
     )
     if digest is None:
