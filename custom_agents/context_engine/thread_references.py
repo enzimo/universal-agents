@@ -637,15 +637,24 @@ def latest_answer_referenced_conversations(task_manager: Any, task_id: Optional[
     return ()
 
 
+_RECOVERY_REFERENCE_EVENTS = frozenset(
+    {
+        "task_steering_interrupt_response_recovery_refs",
+        "task_steering_interrupt_response_recovery",
+    }
+)
+
+
 def latest_recovery_interrupt_referenced_conversations(
     task_manager: Any,
     task_id: Optional[str],
 ) -> tuple[Any, ...]:
-    """Return referenced conversations saved on an active interrupt-response recovery directive.
+    """Return referenced conversations saved on active interrupt-response recovery directives.
 
-    Only returns references whose recovery event matches the task's currently active
-    ``runtime_resume_directive``, so they are re-authorized and rendered in Layer 5 on
-    restart without ever embedding untrusted card text inside authoritative steering prose.
+    Collects references (newest first) from every recovery history entry whose steering
+    key still appears in the task's active ``runtime_resume_directive``, so they are
+    re-authorized and rendered in Layer 5 on restart without embedding untrusted card
+    text inside authoritative steering prose.
     """
     if not task_id or task_manager is None:
         return ()
@@ -663,11 +672,12 @@ def latest_recovery_interrupt_referenced_conversations(
         task_info = get_task_info(task_id) if callable(get_task_info) else None
         entries = getattr(task_info, "history", None) or ()
     collected: list[Any] = []
+    seen_keys: set[str] = set()
     for entry in reversed(entries):
         details = getattr(entry, "details", None)
         if not isinstance(details, Mapping):
             continue
-        if details.get("event") != "task_steering_interrupt_response_recovery":
+        if details.get("event") not in _RECOVERY_REFERENCE_EVENTS:
             continue
         raw_refs = details.get("referenced_conversations")
         if not raw_refs:
@@ -675,8 +685,11 @@ def latest_recovery_interrupt_referenced_conversations(
         dedupe_key = str(details.get("dedupe_key") or details.get("steering_id") or "").strip()
         if dedupe_key and dedupe_key not in directive:
             continue
+        if dedupe_key and dedupe_key in seen_keys:
+            continue
+        if dedupe_key:
+            seen_keys.add(dedupe_key)
         collected.extend(raw_refs)
-        break
     return tuple(collected)
 
 

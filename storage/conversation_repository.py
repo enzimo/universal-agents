@@ -3240,6 +3240,12 @@ class _RelationalConversationRepository:
             tainted_map[cid] = True
             self._collect_json_taint_sources(row["taint_sources_json"], sources_map[cid])
 
+    @staticmethod
+    def _as_str_list(raw: Any) -> list[str]:
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return [s for s in (str(item or "").strip() for item in raw) if s]
+
     def _collect_zero_turn_and_source_taint_on_conn(
         self,
         conn: Any,
@@ -3247,7 +3253,7 @@ class _RelationalConversationRepository:
         tainted_map: dict[str, bool],
         sources_map: dict[str, set[str]],
         *,
-        _visited: frozenset[str] = frozenset(),
+        _ancestors: frozenset[str] = frozenset(),
         _depth: int = 0,
     ) -> None:
         """Propagate taint from focused-conversation source threads and fail closed on unverified zero-turn summaries."""
@@ -3268,7 +3274,8 @@ class _RelationalConversationRepository:
         ).fetchall()
         has_turns = {str(r["conversation_id"]): int(r["cnt"] or 0) > 0 for r in turn_count_rows}
 
-        # Inspect thread synopsis/compaction_state and latest epoch summary/manifest for clean threads.
+        # Inspect thread synopsis/compaction_state and ALL epochs' summary/manifest for clean threads
+        # so focused-conversation taint and source links survive later compactions monotonically.
         thread_rows = conn.execute(
             f"""
             SELECT conversation_id, synopsis_markdown, compaction_state_json
@@ -3288,102 +3295,143 @@ class _RelationalConversationRepository:
             """,
             tuple(clean_cids),
         ).fetchall()
-        latest_epoch: dict[str, Any] = {}
+        epochs_by_cid: dict[str, list[Any]] = {cid: [] for cid in clean_cids}
         for erow in epoch_rows:
             ecid = str(erow["conversation_id"])
-            if ecid not in latest_epoch:
-                latest_epoch[ecid] = erow
+            if ecid in epochs_by_cid:
+                epochs_by_cid[ecid].append(erow)
 
-        source_follow: dict[str, str] = {}
+        source_edges: dict[str, list[str]] = {}
         for cid in clean_cids:
             trow = thread_meta.get(cid)
-            erow = latest_epoch.get(cid)
+            cid_epochs = epochs_by_cid.get(cid, [])
             comp_state = _json_loads(trow["compaction_state_json"], {}) if trow is not None else {}
-            manifest = _json_loads(erow["rehydration_manifest_json"], {}) if erow is not None else {}
             if not isinstance(comp_state, dict):
                 comp_state = {}
-            if not isinstance(manifest, dict):
-                manifest = {}
 
-            # Explicit persisted taint flag on focused/seeded thread metadata.
-            if bool(manifest.get("external_content_tainted")) or bool(comp_state.get("external_content_tainted")):
+            manifests: list[dict[str, Any]] = []
+            for erow in cid_epochs:
+                parsed_manifest = _json_loads(erow["rehydration_manifest_json"], {})
+                if isinstance(parsed_manifest, dict):
+                    manifests.append(parsed_manifest)
+
+            # Check explicit persisted taint flag across compaction_state and EVERY epoch manifest.
+            explicit_tainted = bool(comp_state.get("external_content_tainted")) or any(
+                bool(m.get("external_content_tainted")) for m in manifests
+            )
+            if explicit_tainted:
                 tainted_map[cid] = True
-                for raw_src in (manifest.get("taint_sources") or ()) + (comp_state.get("taint_sources") or ()):
-                    clean_src = str(raw_src or "").strip()
-                    if clean_src:
-                        sources_map[cid].add(clean_src)
+                for raw_src in self._as_str_list(comp_state.get("taint_sources")):
+                    sources_map[cid].add(raw_src)
+                for m in manifests:
+                    for raw_src in self._as_str_list(m.get("taint_sources")):
+                        sources_map[cid].add(raw_src)
                 if not sources_map[cid]:
                     sources_map[cid].add("focused_source_tainted")
                 continue
 
-            src_cid = str(
-                manifest.get("source_conversation_id")
-                or comp_state.get("source_conversation_id")
-                or ""
-            ).strip()
-            if src_cid:
-                source_follow[cid] = src_cid
+            # Collect all source_conversation_id links across compaction_state and every epoch.
+            linked_sources: list[str] = []
+            for candidate in (comp_state, *manifests):
+                src_cid = str(candidate.get("source_conversation_id") or "").strip()
+                if src_cid and src_cid not in linked_sources:
+                    linked_sources.append(src_cid)
+            if linked_sources:
+                source_edges[cid] = linked_sources
                 continue
 
             # Fail closed on zero-turn threads carrying summary/synopsis text with no verifiable source.
             if not has_turns.get(cid, False):
                 has_summary = bool(
                     (trow is not None and str(trow["synopsis_markdown"] or "").strip())
-                    or (erow is not None and str(erow["summary_markdown"] or "").strip())
+                    or any(str(erow["summary_markdown"] or "").strip() for erow in cid_epochs)
                 )
                 if has_summary:
                     tainted_map[cid] = True
                     sources_map[cid].add("zero_turn_summary_unverified")
 
-        if not source_follow:
+        if not source_edges:
             return
 
-        next_visited = _visited | frozenset(conversation_ids)
-        unique_sources = sorted({src for src in source_follow.values() if src not in next_visited})
         if _depth >= 8:
-            for cid, src_cid in source_follow.items():
+            for cid, linked_sources in source_edges.items():
                 tainted_map[cid] = True
-                sources_map[cid].add(f"source_thread_depth_exceeded:{src_cid}")
+                sources_map[cid].add(f"source_thread_depth_exceeded:{linked_sources[0]}")
             return
 
-        existing_sources: set[str] = set()
-        if unique_sources:
-            src_marks = self._dialect.placeholders(len(unique_sources))
+        # Resolve external sources (not in the current batch) in one batched query, while
+        # resolving in-batch sibling sources directly without mistaking siblings for cycles.
+        batch_set = set(conversation_ids)
+        external_sources = sorted(
+            {
+                src
+                for srcs in source_edges.values()
+                for src in srcs
+                if src not in batch_set and src not in _ancestors
+            }
+        )
+        existing_external: set[str] = set()
+        if external_sources:
+            src_marks = self._dialect.placeholders(len(external_sources))
             existing_rows = conn.execute(
                 f"SELECT conversation_id FROM conversation_threads WHERE conversation_id IN ({src_marks})",
-                tuple(unique_sources),
+                tuple(external_sources),
             ).fetchall()
-            existing_sources = {str(r["conversation_id"]) for r in existing_rows}
+            existing_external = {str(r["conversation_id"]) for r in existing_rows}
 
-        src_taint_map = (
-            self._conversation_taint_map_on_conn(
+        external_taint_map: dict[str, tuple[bool, list[str], list[str]]] = {}
+        if existing_external:
+            next_ancestors = _ancestors | frozenset(source_edges.keys())
+            external_taint_map = self._conversation_taint_map_on_conn(
                 conn,
-                list(existing_sources),
-                _visited=next_visited,
+                sorted(existing_external),
+                _ancestors=next_ancestors,
                 _depth=_depth + 1,
             )
-            if existing_sources
-            else {}
-        )
-        for cid, src_cid in source_follow.items():
-            if src_cid in next_visited or src_cid not in existing_sources:
-                # Cycle or missing/deleted source thread -> fail closed.
-                tainted_map[cid] = True
-                sources_map[cid].add(f"source_thread_unverified:{src_cid}")
-                continue
-            src_tainted, src_sources, _src_running = src_taint_map.get(src_cid, (True, [], []))
-            if src_tainted:
-                tainted_map[cid] = True
-                sources_map[cid].add(f"source_thread:{src_cid}")
-                for src_item in src_sources:
-                    sources_map[cid].add(src_item)
+
+        resolved_in_batch: dict[str, tuple[bool, set[str]]] = {}
+
+        def _resolve_node(node: str, path: frozenset[str]) -> tuple[bool, set[str]]:
+            if node in path or node in _ancestors:
+                return True, {f"source_thread_unverified:{node}"}
+            if node in resolved_in_batch:
+                return resolved_in_batch[node]
+            if node in batch_set:
+                if tainted_map.get(node, False):
+                    return True, set(sources_map[node])
+                linked = source_edges.get(node)
+                if not linked:
+                    resolved_in_batch[node] = (False, set())
+                    return False, set()
+                node_tainted = False
+                node_sources: set[str] = set()
+                next_path = path | {node}
+                for src in linked:
+                    src_tainted, src_srcs = _resolve_node(src, next_path)
+                    if src_tainted:
+                        node_tainted = True
+                        node_sources.add(f"source_thread:{src}")
+                        node_sources.update(src_srcs)
+                if node_tainted:
+                    tainted_map[node] = True
+                    sources_map[node].update(node_sources)
+                resolved_in_batch[node] = (node_tainted, node_sources)
+                return node_tainted, node_sources
+            # External node
+            if node not in existing_external:
+                return True, {f"source_thread_unverified:{node}"}
+            ext_tainted, ext_sources, _ = external_taint_map.get(node, (True, [], []))
+            return bool(ext_tainted), set(ext_sources)
+
+        for cid in source_edges:
+            _resolve_node(cid, frozenset())
 
     def _conversation_taint_map_on_conn(
         self,
         conn: Any,
         conversation_ids: Sequence[str],
         *,
-        _visited: frozenset[str] = frozenset(),
+        _ancestors: frozenset[str] = frozenset(),
         _depth: int = 0,
     ) -> dict[str, tuple[bool, list[str], list[str]]]:
         """Compute conservative per-conversation taint using shared terminal and running-turn rules."""
@@ -3401,7 +3449,7 @@ class _RelationalConversationRepository:
             conversation_ids,
             tainted_map,
             sources_map,
-            _visited=_visited,
+            _ancestors=_ancestors,
             _depth=_depth,
         )
         return {

@@ -637,8 +637,9 @@ async def _take_interrupt_response(
         return None
     steering = answer
     # Never persist untrusted referenced-thread card text inside the authoritative
-    # steering recovery directive. Save only neutral reference metadata in the recovery
-    # history entry so restart recovery re-checks access and renders cards in Layer 5.
+    # steering recovery directive. Save only neutral reference metadata before the
+    # recovery directive / task enqueue so restart recovery re-checks access and
+    # renders cards in Layer 5 without marking the answer taken prematurely.
     response_text = _format_interrupt_responses(steering)
     serialized_refs = [r.model_dump() for r in (steering.referenced_conversations or ())]
     if serialized_refs:
@@ -647,7 +648,7 @@ async def _take_interrupt_response(
         response_text = (
             f"{response_text}\n\n"
             f"Note: The requester attached {count} referenced {noun} "
-            "(verified and rendered separately outside steering instructions)."
+            "(shown separately if access is confirmed)."
         )
     # Distinct replies can contain the same paragraphs. Keep the event
     # identity in the note so text deduplication cannot erase a correction.
@@ -657,6 +658,12 @@ async def _take_interrupt_response(
         "Continue the original task using this requester input as authoritative steering:\n"
         f"{response_text}"
     )
+    recovery_refs_details: dict[str, Any] = {
+        "event": "task_steering_interrupt_response_recovery_refs",
+        "steering_id": steering.steering_id,
+        "dedupe_key": dedupe_key,
+        "referenced_conversations": serialized_refs,
+    }
     recovery_history_details: dict[str, Any] = {
         "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
         "steering_id": steering.steering_id,
@@ -668,6 +675,17 @@ async def _take_interrupt_response(
     session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is not None:
         if restart_allowed:
+            # Persist neutral reference metadata BEFORE saving the recovery directive
+            # so a crash before live resume never runs the directive without its refs.
+            if serialized_refs:
+                await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.append_history_entry,
+                    task_id,
+                    "Mid-turn interrupt response reference metadata recorded for recovery.",
+                    entry_type=TaskHistoryType.TASK_EVENT,
+                    importance=TaskHistoryImportance.NORMAL,
+                    details=recovery_refs_details,
+                )
             # CON-3: Durably persist the received interrupt answer BEFORE returning
             # ANSWER_TAKEN_LIVE (and before JetStream ACK) so a crash before
             # resume_interrupted_task_turn executes recovers the answer on restart.
@@ -716,6 +734,18 @@ async def _take_interrupt_response(
         _structured_answers(steering),
         answered_interrupt_ids=answered_ids,
     )
+    # Persist neutral reference metadata BEFORE appending the resume directive and
+    # enqueueing the task, using a non-answer-taken event so redelivery still completes
+    # recovery on crash while startup never runs the directive without its references.
+    if serialized_refs:
+        await agent.task_manager.operations_runtime.run(
+            agent.task_manager.append_history_entry,
+            task_id,
+            "Mid-turn interrupt response reference metadata recorded for restart-safe recovery.",
+            entry_type=TaskHistoryType.TASK_EVENT,
+            importance=TaskHistoryImportance.NORMAL,
+            details=recovery_refs_details,
+        )
     await agent.task_manager.operations_runtime.run(
         agent.task_manager.append_runtime_resume_directive, task_id, recovery_directive
     )

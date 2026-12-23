@@ -674,8 +674,9 @@ def create_focused_conversation(
 
         from storage.conversation_repository import thread_subject_preview
 
-        # Propagate external_content_tainted from the source thread or selected turns
-        # so focused conversations seeded from tainted material never appear clean.
+        # Propagate external_content_tainted from the source thread, selected turns,
+        # or the current task writing the summary (durable or unpersisted in-memory taint)
+        # so focused conversations seeded from tainted context never appear clean.
         source_tainted = False
         source_taint_sources: list[str] = []
         get_snap = getattr(agent.stores.conversation_store, "get_thread_reference_snapshot", None)
@@ -698,6 +699,40 @@ def create_focused_conversation(
                     clean_src = str(raw_src or "").strip()
                     if clean_src and clean_src not in source_taint_sources:
                         source_taint_sources.append(clean_src)
+
+        creator_task_ids: list[str] = []
+        for candidate_tid in (
+            current_task_id,
+            getattr(current_task_info, "root_task_id", None) if current_task_info is not None else None,
+        ):
+            clean_tid = str(candidate_tid or "").strip()
+            if clean_tid and clean_tid not in creator_task_ids:
+                creator_task_ids.append(clean_tid)
+        if creator_task_ids:
+            from custom_agents.turn_provenance import peek_unpersisted_taint
+
+            get_taint = getattr(agent.stores.conversation_store, "get_task_provenance_taint", None)
+            for tid in creator_task_ids:
+                if callable(get_taint):
+                    durable_taint = get_taint(tid)
+                    if isinstance(durable_taint, dict) and durable_taint.get("external_content_tainted"):
+                        source_tainted = True
+                        marker = f"focused_creator_task:{tid}"
+                        if marker not in source_taint_sources:
+                            source_taint_sources.append(marker)
+                        for raw_src in (durable_taint.get("taint_sources") or ()):
+                            clean_src = str(raw_src or "").strip()
+                            if clean_src and clean_src not in source_taint_sources:
+                                source_taint_sources.append(clean_src)
+            unpersisted_creator = peek_unpersisted_taint(creator_task_ids)
+            if unpersisted_creator:
+                source_tainted = True
+                marker = f"focused_creator_task:{creator_task_ids[0]}"
+                if marker not in source_taint_sources:
+                    source_taint_sources.append(marker)
+                for raw_src in sorted(unpersisted_creator):
+                    if raw_src and raw_src not in source_taint_sources:
+                        source_taint_sources.append(raw_src)
 
         new_conversation_id = _new_conversation_id()
         seed_task_id = new_id("focus_conv_seed")

@@ -1259,12 +1259,12 @@ def test_search_past_threads_deduplicates_across_offset_batches_and_filters_team
         tmp_path / "search_dedupe.db",
         artifacts_dir=tmp_path / "artifacts",
     )
-    for idx, (cid, team) in enumerate(
+    for idx, (cid, team, updated_at) in enumerate(
         (
-            ("conv_t1_a", "team_alpha"),
-            ("conv_t1_b", "team_alpha"),
-            ("conv_t1_c", "team_alpha"),
-            ("conv_t2_a", "team_beta"),
+            ("conv_t1_a", "team_alpha", "2026-12-20T00:00:00Z"),
+            ("conv_t1_b", "team_alpha", "2026-12-21T00:00:00Z"),
+            ("conv_t1_c", "team_alpha", "2026-12-22T00:00:00Z"),
+            ("conv_t2_a", "team_beta", "2026-12-23T00:00:00Z"),
         ),
         start=1,
     ):
@@ -1279,6 +1279,12 @@ def test_search_past_threads_deduplicates_across_offset_batches_and_filters_team
             root_task_id=f"root_{idx}",
             subject_preview=f"Quarterly roadmap review {cid}",
         )
+        with repo._connect() as conn:
+            conn.execute(
+                "UPDATE conversation_threads SET updated_at = ? WHERE conversation_id = ?",
+                (updated_at, cid),
+            )
+            conn.commit()
 
     # Team filter returns only team_alpha threads for alice.
     alpha_only = repo.search_past_threads(
@@ -1289,10 +1295,12 @@ def test_search_past_threads_deduplicates_across_offset_batches_and_filters_team
     )
     assert {t["conversation_id"] for t in alpha_only["threads"]} == {"conv_t1_a", "conv_t1_b", "conv_t1_c"}
 
-    # Force batch_size=2 and simulate concurrent update shifting conv_t1_b into both OFFSET pages.
+    # Force batch_size=2 and simulate concurrent update bumping the OLDEST row (conv_t1_a)
+    # to the top between page 1 and page 2 so conv_t1_b shifts from OFFSET 1 into OFFSET 2.
     monkeypatch.setattr(conv_repo_mod, "_SEARCH_CANDIDATE_BATCH_SIZE", 2)
     orig_connect = repo._connect
     batch_num = {"n": 0}
+    page2_raw_cids: list[str] = []
 
     class _ShiftingConn:
         def __init__(self, inner):
@@ -1302,10 +1310,18 @@ def test_search_past_threads_deduplicates_across_offset_batches_and_filters_team
             if "OFFSET" in sql:
                 batch_num["n"] += 1
                 if batch_num["n"] == 2:
-                    # Simulate conv_t1_a getting bumped to older updated_at so a prior row reappears at OFFSET 2.
                     self._inner.execute(
-                        "UPDATE conversation_threads SET updated_at = '2099-01-01T00:00:00Z' WHERE conversation_id = 'conv_t1_c'"
+                        "UPDATE conversation_threads SET updated_at = '2099-01-01T00:00:00Z' WHERE conversation_id = 'conv_t1_a'"
                     )
+                    cur = self._inner.execute(sql, params)
+                    rows = cur.fetchall()
+                    page2_raw_cids.extend(str(r["conversation_id"]) for r in rows)
+
+                    class _ReplayCur:
+                        def fetchall(self):
+                            return rows
+
+                    return _ReplayCur()
             return self._inner.execute(sql, params)
 
         def __enter__(self):
@@ -1322,5 +1338,7 @@ def test_search_past_threads_deduplicates_across_offset_batches_and_filters_team
         query="roadmap",
         limit=10,
     )
+    assert "conv_t1_b" in page2_raw_cids  # confirms conv_t1_b genuinely reappeared on page 2
     returned_ids = [t["conversation_id"] for t in deduped["threads"]]
+    assert returned_ids == ["conv_t1_c", "conv_t1_b"]
     assert len(returned_ids) == len(set(returned_ids))

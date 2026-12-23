@@ -1349,8 +1349,8 @@ def test_real_universal_agent_team_lead_assembles_live_efforts_and_reference_car
     # 4. Overdue unclaimed schedule is flagged through the real UniversalAgent schedule_not_running wiring.
     sched_store.add(
         ScheduledMessage(
-            schedule_id="sched_real_overdue",
-            schedule_name="Overdue compliance report",
+            schedule_id="sched_real_compliance",
+            schedule_name="Compliance audit report",
             management_class=ScheduleManagementClass.USER,
             payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Run report"),
             payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
@@ -1362,8 +1362,11 @@ def test_real_universal_agent_team_lead_assembles_live_efforts_and_reference_car
         owner_vouched=True,
     )
     asm_overdue = agent.strands_runtime.context_engine.assemble(req_no_refs)
-    assert "sched_real_overdue" in asm_overdue.ambient_live_efforts_text
-    assert "overdue" in asm_overdue.ambient_live_efforts_text
+    compliance_line = next(
+        (line for line in asm_overdue.ambient_live_efforts_text.splitlines() if "sched_real_compliance" in line),
+        "",
+    )
+    assert "(active, overdue" in compliance_line
 
 
 def test_corrupt_schedule_row_and_unexpected_layer4_error_never_crash_turn(
