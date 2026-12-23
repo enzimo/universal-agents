@@ -1546,86 +1546,6 @@ def cache_trusted_peer_question_metadata(
             _TRUSTED_PEER_QUESTION_CACHE.popitem(last=False)
 
 
-def persist_trusted_peer_question_metadata(
-    agent: Any,
-    *,
-    question_id: str,
-    root_task_id: str,
-    asking_task_id: str,
-    sender_agent_id: str,
-    peer_edge: Mapping[str, Any],
-    purpose_type: str = "input",
-    question_text: str = "",
-    local_task_id: Optional[str] = None,
-) -> dict[str, Any]:
-    """Durably persist verified inbound peer-question metadata without writing fake root intent."""
-
-    record, _changes = build_trusted_peer_question_metadata_and_ledger_changes(
-        question_id=question_id,
-        root_task_id=root_task_id,
-        asking_task_id=asking_task_id,
-        sender_agent_id=sender_agent_id,
-        peer_edge=peer_edge,
-        purpose_type=purpose_type,
-        question_text=question_text,
-        local_task_id=local_task_id,
-    )
-    clean_qid = str(record["question_id"])
-    label_task_id = str(record["label_task_id"] or "")
-    cache_trusted_peer_question_metadata(agent, record)
-
-    task_manager = getattr(agent, "task_manager", None)
-    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
-    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
-    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
-    if (
-        clean_qid
-        and label_task_id
-        and team_id
-        and agent_id
-        and runtime_store is not None
-        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
-    ):
-        try:
-            from custom_agents.work_ledger import WorkLedger
-            from storage.work_ledger_sql import LABEL_KIND_QUESTION
-
-            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
-            existing = ledger.get_label_by_record_id(
-                label_kind=LABEL_KIND_QUESTION,
-                record_id=clean_qid,
-                task_id=label_task_id,
-            )
-            if existing is None:
-                ledger.allocate_label(
-                    task_id=label_task_id,
-                    label_kind=LABEL_KIND_QUESTION,
-                    record_id=clean_qid,
-                    state="open",
-                    summary=record["question_text"] or f"Peer question {clean_qid}",
-                    metadata=record,
-                    durable=True,
-                )
-            else:
-                ledger.update_label_state(
-                    label_kind=LABEL_KIND_QUESTION,
-                    record_id=clean_qid,
-                    task_id=label_task_id,
-                    state=existing.state,
-                    metadata_patch=record,
-                    durable=True,
-                )
-        except Exception as exc:  # noqa: BLE001 - best-effort durable backup alongside in-memory map
-            _LOGGER.warning(
-                "Failed to persist durable peer-question metadata to WorkLedger; retaining in-memory record. "
-                "event=peer_question_metadata_persist_failed agent_id=%s question_id=%s error=%s",
-                agent_id,
-                clean_qid,
-                exc,
-            )
-    return record
-
-
 def mark_trusted_peer_question_answered(
     agent: Any,
     *,
@@ -2587,6 +2507,8 @@ __all__ = [
     "build_task_handback_body",
     "build_task_progress_body",
     "build_worker_result_report_body",
+    "build_trusted_peer_question_metadata_and_ledger_changes",
+    "cache_trusted_peer_question_metadata",
     "clear_trusted_peer_question_cache_for_agent",
     "decode_agent_task_question",
     "decode_custody_confirmed",
@@ -2602,7 +2524,7 @@ __all__ = [
     "load_trusted_peer_question_metadata",
     "mark_trusted_peer_question_answered",
     "mark_trusted_peer_question_closed",
-    "persist_trusted_peer_question_metadata",
+    "peer_question_retry_remaining_seconds",
     "record_trusted_peer_question_retry_attempt",
     "sanitize_wire_peer_edge",
     "sanitize_wire_tool_id",

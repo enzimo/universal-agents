@@ -11,7 +11,8 @@ from custom_agents.protocol1_custody_runtime import verify_report_or_question_ho
 from custom_agents.protocol1_delegation import (
     DecodedAgentTaskQuestion,
     DecodedQuestionClosed,
-    persist_trusted_peer_question_metadata,
+    build_trusted_peer_question_metadata_and_ledger_changes,
+    cache_trusted_peer_question_metadata,
 )
 from custom_agents.protocol1_work_bridge.context import AgentBridgeHostContext
 from custom_agents.protocol1_work_bridge.helpers import (
@@ -800,16 +801,9 @@ class AgentBridgeSetupAndEscalationHandler:
                 )
                 raise DeliveryRefused("not_holder", task_id=decoded.task_id)
             # Commit the deferred inbox row, replay entry, and durable WorkLedger peer-question
-            # metadata in a single DB transaction (when admit_with_replay supports work_ledger_changes)
-            # so a crash immediately after admission can never lose peer_edge across restart, failed
-            # admission leaves zero orphaned state, and duplicates never overwrite retry state.
-            import inspect
-
-            from custom_agents.protocol1_delegation import (
-                build_trusted_peer_question_metadata_and_ledger_changes,
-                cache_trusted_peer_question_metadata,
-            )
-
+            # metadata in a single DB transaction so a crash immediately after admission can never
+            # lose peer_edge across restart, failed admission leaves zero orphaned state, and
+            # duplicate redeliveries never overwrite retry/answer state.
             peer_meta_record, peer_wl_changes = build_trusted_peer_question_metadata_and_ledger_changes(
                 question_id=decoded.question_id,
                 root_task_id=claimed_root,
@@ -820,23 +814,11 @@ class AgentBridgeSetupAndEscalationHandler:
                 question_text=decoded.text,
                 local_task_id=local_task_id,
             )
-            admit_fn = agent.deferred_inbox.admit_with_replay
-            try:
-                admit_params = inspect.signature(admit_fn).parameters
-                atomic_inbox = "work_ledger_changes" in admit_params
-            except (TypeError, ValueError):
-                atomic_inbox = False
-            if atomic_inbox:
-                peer_status: ReplayStatus = await admit_fn(
-                    decoded.task_query_envelope,
-                    replay_admission=replay_admission,
-                    work_ledger_changes=peer_wl_changes,
-                )
-            else:
-                peer_status = await admit_fn(
-                    decoded.task_query_envelope,
-                    replay_admission=replay_admission,
-                )
+            peer_status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+                decoded.task_query_envelope,
+                replay_admission=replay_admission,
+                work_ledger_changes=peer_wl_changes,
+            )
             if peer_status is ReplayStatus.NEW:
                 peer_ledger = getattr(agent, "peer_exchange_ledger", None)
                 if peer_ledger is not None:
@@ -856,21 +838,7 @@ class AgentBridgeSetupAndEscalationHandler:
                         topology=active_topology,
                         finding_refs=decoded.peer_edge.get("finding_refs") or (),
                     )
-                if atomic_inbox:
-                    cache_trusted_peer_question_metadata(agent, peer_meta_record)
-                else:
-                    await asyncio.to_thread(
-                        persist_trusted_peer_question_metadata,
-                        agent,
-                        question_id=decoded.question_id,
-                        root_task_id=claimed_root,
-                        asking_task_id=decoded.task_id,
-                        sender_agent_id=decoded.sender_agent_id,
-                        peer_edge=decoded.peer_edge,
-                        purpose_type=decoded.purpose_type,
-                        question_text=decoded.text,
-                        local_task_id=local_task_id,
-                    )
+                cache_trusted_peer_question_metadata(agent, peer_meta_record)
                 self._on_admitted()
             return peer_status
 

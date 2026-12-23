@@ -1037,14 +1037,23 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
     admitted_b: list[MessageEnvelope] = []
 
     class _FakeDeferredInbox:
-        def __init__(self, sink: list[MessageEnvelope]) -> None:
+        def __init__(self, sink: list[MessageEnvelope], *, ledger: Optional[WorkLedger] = None) -> None:
             self._sink = sink
+            self._ledger = ledger
 
-        async def admit_with_replay(self, envelope: MessageEnvelope, *, replay_admission: ReplayAdmission) -> ReplayStatus:
+        async def admit_with_replay(
+            self,
+            envelope: MessageEnvelope,
+            *,
+            replay_admission: ReplayAdmission,
+            work_ledger_changes: Optional[Any] = None,
+        ) -> ReplayStatus:
             # Simulate durable JSON round-trip (which strips exclude=True peer_edge!).
             dumped = envelope.model_dump(mode="json")
             assert "peer_edge" not in (dumped.get("msg_meta") or {})
             restored = MessageEnvelope.model_validate(dumped)
+            if work_ledger_changes is not None and self._ledger is not None:
+                self._ledger.apply_changes(work_ledger_changes, durable=True)
             self._sink.append(restored)
             return ReplayStatus.NEW
 
@@ -1056,7 +1065,10 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
         named_agent_type=type_a,
         task_manager=tm_b,
         peer_exchange_ledger=peer_ledger_b,
-        deferred_inbox=_FakeDeferredInbox(admitted_b),
+        deferred_inbox=_FakeDeferredInbox(
+            admitted_b,
+            ledger=WorkLedger(repository=tm_b.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b"),
+        ),
         stores=SimpleNamespace(schedule_store=None, conversation_store=None),
         logger=logging.getLogger("test.peer.worker_b"),
     )
@@ -1789,10 +1801,15 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
     admitted: list[MessageEnvelope] = []
 
     async def _round_trip_admit(
-        envelope: MessageEnvelope, *, replay_admission: ReplayAdmission
+        envelope: MessageEnvelope,
+        *,
+        replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[Any] = None,
     ) -> ReplayStatus:
         dumped = envelope.model_dump(mode="json")
         assert "peer_edge" not in (dumped.get("msg_meta") or {})
+        if work_ledger_changes is not None:
+            ledger.apply_changes(work_ledger_changes, durable=True)
         admitted.append(MessageEnvelope.model_validate(dumped))
         return ReplayStatus.NEW
 
@@ -2269,8 +2286,13 @@ async def test_peer_question_reply_failures_isolate_waiting_worker_task(
         admitted: list[MessageEnvelope] = []
 
         async def _round_trip_admit(
-            envelope: MessageEnvelope, *, replay_admission: ReplayAdmission
+            envelope: MessageEnvelope,
+            *,
+            replay_admission: ReplayAdmission,
+            work_ledger_changes: Optional[Any] = None,
         ) -> ReplayStatus:
+            if work_ledger_changes is not None:
+                ledger.apply_changes(work_ledger_changes, durable=True)
             admitted.append(MessageEnvelope.model_validate(envelope.model_dump(mode="json")))
             return ReplayStatus.NEW
 
@@ -4614,7 +4636,8 @@ async def test_peer_question_admission_is_atomic_and_preserves_retry_cache_on_du
 
     from custom_agents.deferred_message_runtime import DeferredInboxFull
     from custom_agents.protocol1_delegation import (
-        persist_trusted_peer_question_metadata,
+        build_trusted_peer_question_metadata_and_ledger_changes,
+        cache_trusted_peer_question_metadata,
         record_trusted_peer_question_retry_attempt,
     )
 
@@ -4745,8 +4768,7 @@ async def test_peer_question_admission_is_atomic_and_preserves_retry_cache_on_du
     assert after_dup.get("turn_retry_attempts") == 1
     assert after_dup.get("next_turn_retry_at") == expected_next_at
 
-    persist_trusted_peer_question_metadata(
-        agent_b,
+    rec_dup, _wl_dup = build_trusted_peer_question_metadata_and_ledger_changes(
         question_id="pq_atomic_1",
         root_task_id=root_id,
         asking_task_id="sub_a",
@@ -4754,6 +4776,7 @@ async def test_peer_question_admission_is_atomic_and_preserves_retry_cache_on_du
         peer_edge=decoded.peer_edge or {},
         local_task_id="sub_b",
     )
+    cache_trusted_peer_question_metadata(agent_b, rec_dup)
     after_persist = load_trusted_peer_question_metadata(agent_b, question_id="pq_atomic_1")
     assert after_persist is not None
     assert after_persist.get("turn_retry_attempts") == 1
@@ -5057,7 +5080,10 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
 
     from custom_agents.context_engine.base import ContextBudgetExceededError
     from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
-    from custom_agents.protocol1_delegation import persist_trusted_peer_question_metadata
+    from custom_agents.protocol1_delegation import (
+        build_trusted_peer_question_metadata_and_ledger_changes,
+        cache_trusted_peer_question_metadata,
+    )
     from custom_agents.strands_agent import UniversalAgent
     from custom_messages.enums import ProgressState
     from storage.work_ledger_sql import LABEL_KIND_QUESTION
@@ -5229,8 +5255,7 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
         agent.turn_executor.effects,
         send_paused_subtask_response=pause_subtask_mock,
     )
-    persist_trusted_peer_question_metadata(
-        agent,
+    guard_meta_rec, guard_wl_changes = build_trusted_peer_question_metadata_and_ledger_changes(
         question_id="pq_guard_1",
         root_task_id=root_id,
         asking_task_id="sub_a",
@@ -5238,6 +5263,11 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
         peer_edge=peer_meta.peer_edge or {},
         local_task_id="sub_b2",
     )
+    if guard_wl_changes is not None:
+        WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b").apply_changes(
+            guard_wl_changes, durable=True
+        )
+    cache_trusted_peer_question_metadata(agent, guard_meta_rec)
     agent.turn_executor._assemble_context_with_recovery = AsyncMock(  # type: ignore[method-assign]
         side_effect=ContextBudgetExceededError(
             "budget exceeded",
