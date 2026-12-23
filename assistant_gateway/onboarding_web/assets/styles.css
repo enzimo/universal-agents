@@ -9078,6 +9078,12 @@ body.is-theme-customizing {
   font-weight: 600;
 }
 
+.thread-ref-chip-date {
+  flex-shrink: 0;
+  font-size: 0.74rem;
+  opacity: 0.75;
+}
+
 .thread-ref-chip-remove {
   border: none;
   background: transparent;
@@ -9135,6 +9141,18 @@ body.is-theme-customizing {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 600;
+}
+
+.thread-reference-option-meta {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thread-reference-option-date {
+  font-size: 0.75rem;
+  opacity: 0.72;
 }
 
 .thread-reference-option-badge {

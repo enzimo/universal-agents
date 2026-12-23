@@ -10545,6 +10545,91 @@ direct database connections or widening trust boundaries:
   `tests/test_step8_people_set_standing.py`, `knowledge_ui/tests/*.test.mjs`,
   and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).
 
+### Protocol 1.7 Explicit Thread References (`referenced_conversations`), Layer-4 Ambient Live-Efforts Index, and `search_past_threads`
+
+- **Additive Protocol `1.7` wire contract (`contracts/messages/v1/`, `custom_messages/contracts/conversation_reference_v1.py`, `storage/team_steering_sql.py`, `team_transfer/schedules.py`):**
+  Adds optional `referenced_conversations` (array of 1–5 deduplicated
+  `{"conversation_id": "<record_id>"}` items) to `task.request`, `task.answer`,
+  `tasks.steer`, and `task.steer` (with corresponding `work_blobs` offload and
+  restore support, `referenced_conversations_json` persistence on
+  `team_services_steering_sessions`, and `team_transfer/schedules.py` schema
+  v13 forward-upgrade steps). Ownership vouching (`access_control/ownership.py`)
+  binds `referenced_conversations` into `request_context_id` and
+  `answer_context_id` so references cannot be tampered with in flight.
+- **Dual fail-closed authorization and Web Chat UI (`assistant_gateway/interactive_apps/website_handlers/conversation.py`, `assistant_gateway/application/website_services.py`, `assistant_gateway/onboarding_web/assets/chat_thread_references.mjs`, `custom_agents/context_engine/thread_references.py`):**
+  - *Web Chat composer:* Sidebar thread rows across all sections (Needs you,
+    Pinned, Recent, Snoozed, Dismissed, Archived/saved Ask) are draggable onto
+    the composer using MIME `application/x-ua-thread-ref` (distinct from OS
+    file drops); keyboard and touch users can open the accessible `@thread`
+    listbox picker (typing `@` or pressing the `@` composer button, with
+    `ArrowUp`/`ArrowDown` scroll-into-view, `Enter`/`Tab`, and `Escape`).
+    Attached Thread Reference Chips show title + relative age/short date, cap
+    at 5 deduplicated entries excluding the active conversation, survive
+    read-only thread visits (hidden rather than cleared), preserve across slash
+    commands and `?` with a plain notice, and synchronize removals with failed
+    deliveries so **Retry** never re-sends a removed reference.
+  - *Gateway edge gate:* Validates bounds, deduplication, and self-reference
+    (HTTP 400) plus active standing (`is_web_chat_user_active`) and
+    `private_access(..., RESOURCE_CONVERSATION, PRIVATE_READ)` (uniform HTTP
+    403 with `event=referenced_conversation_access_refused` and identical body
+    for foreign, missing, and inactive-standing references) BEFORE saving any
+    uploads or dispatching work. Forwards verified references on new requests,
+    running-request guidance (including `ThreadRequestRunning` races), and
+    waiting-question answers, while ignoring them on slash commands and `?`.
+  - *TeamLead independent verification & Layer-5 Thread Reference Cards:*
+    TeamLead independently verifies active person standing via
+    `task_context_runtime.people_directory(agent)` (failing closed on missing
+    directory or storage errors) and conversation ownership + team match via
+    `private_access(..., RESOURCE_CONVERSATION, PRIVATE_READ)`. Authorized
+    cards render in Layer 5 (`DefaultContextEngine._attach_layer5_thread_references`)
+    **after** Layer-3 history projection within remaining headroom (progressive
+    shrinking across detail levels 2 -> 1 -> 0 -> compact ID notice -> fixed
+    budget-omitted notice, keeping Layers 1–3 byte-identical and
+    `diverged_at=none`). When both a request and its latest clarification
+    answer carry references, answer references take precedence and any overflow
+    beyond 5 emits a neutral count notice and `event=thread_reference_cards_merged_cap_exceeded`.
+    Task history records only concise conversation IDs so repeated answers
+    never evict Layer-3 history; steering sessions deduplicate already-rendered
+    cards via `consumed_turn_guidance_view_sessions`. Refusals and worker
+    deliveries emit neutral count-only notices (zero IDs, titles, or reasons).
+  - *Monotonic taint & structural fencing:* Summary and recent-turn sections
+    render inside `render_fenced_message_content` at every detail level with
+    forged closing-tag neutralization and secret redaction; tainted cards carry
+    an explicit untrusted-historical-data warning line and durably OR taint
+    (`referenced_thread:<conversation_id>`) via `record_durable_task_taint`
+    **before** the model is invoked.
+- **Layer-4 Ambient Live-Efforts Index (`custom_agents/context_engine/live_efforts.py`, `custom_agents/runtime_state_store.py`, `storage/plan_repository.py`, `storage/work_ledger_sql.py`, `storage/scheduled_run_problems.py`):**
+  Emitted strictly on verified-person human-to-TeamLead top-level turns
+  (omitted on worker, scheduled/system, unverified, focused, memory-review, or
+  empty turns) as a compact (~250–450 tokens), structurally fenced
+  `<ambient_live_efforts read_only="true">` index attached after Layer-3
+  history projection without mutating Layers 1–3. Pulls bounded, person-scoped
+  SQL views across four sources: active/recent (24h) delegated subtasks
+  (`subtask_target_agent_type` reading `target` first, no raw worker outputs),
+  other recent or open-task threads (14d), active Objectives & Plans visible to
+  the person, and strictly person-owned user schedules (flagging unrecovered
+  crashes from `ScheduledRunProblems` as `last run failed` without error text,
+  consecutive failures, and overdue unclaimed schedules via
+  `stuck_schedules.not_running` with batched row lookup and fail-soft storage
+  guards). Balanced budget trimming trims from the longest section while
+  preserving anomalous schedules until last and annotating trimmed headings
+  with `(+N more)`.
+- **Read-only person-scoped `search_past_threads` tool (`custom_tools/providers/conversations.py`, `storage/conversation_repository.py`, `custom_agents/turn_provenance.py`):**
+  TeamLead-only `fn:conversations` read tool (also permitted inside
+  `inspect_with_subagent` via `READONLY_SUBAGENT_ALLOWED_TOOLS`) with SQLite
+  and PostgreSQL parity, bounded candidate scan, person/team ownership
+  filtering, tag/date/status filters, redact-before-truncation previews, and
+  per-turn taint propagation when any matched thread is tainted (keeping the
+  consuming turn clean on empty, clean-only, or error outcomes).
+- **Verification:** `tests/test_message_contract.py`,
+  `tests/test_ambient_live_efforts.py` (including real `UniversalAgent`
+  TeamLead verification), `tests/test_thread_reference_cards.py`,
+  `tests/test_tool_presentation_budget.py`, `tests/test_turn_provenance.py`,
+  `tests/test_storage_dialect_and_codecs.py`, `tests/test_gateway_website_app.py`,
+  `tests/chat_thread_references.test.mjs`, `tests/chat_submission.test.mjs`,
+  `tests/chat_send_retry.test.cjs`, `tests/web_chat_thread_sync.test.cjs`, and
+  `tests/test_web_chat_thread_references_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+
 ### Volatility-Tiered Context Assembly and Cache-Stable Memory Hydration
 
 - **Volatility-ordered prompt assembly (`custom_agents/context_engine/default.py`, `custom_agents/sdk/strands/turn.py`):**

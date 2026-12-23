@@ -5,15 +5,36 @@
 
 export const MAX_THREAD_REFERENCES = 5;
 export const THREAD_REF_DRAG_MIME = "application/x-ua-thread-ref";
+export const DEFAULT_COMPOSER_PLACEHOLDER =
+  "Type your message here... (drag a chat or type @ to reference a thread)";
+
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function cleanString(value) {
   return String(value || "").replace(/\s+/g, " ").trim();
 }
 
-export function isSlashOrProgressMessage(content, hasAttachments = false) {
-  if (hasAttachments) return false;
-  const trimmed = String(content || "").trim();
-  return trimmed.startsWith("/") || trimmed === "?";
+function normalizeActivityTimestamp(value) {
+  if (value == null || value === "") return 0;
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : 0;
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export function formatThreadReferenceDate(timestamp, now = Date.now()) {
+  const ts = normalizeActivityTimestamp(timestamp);
+  if (!ts) return "";
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const deltaSeconds = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (deltaSeconds < 60) return "now";
+  if (deltaSeconds < 3600) return `${Math.floor(deltaSeconds / 60)}m`;
+  if (deltaSeconds < 86400) return `${Math.floor(deltaSeconds / 3600)}h`;
+  const date = new Date(ts);
+  const nowDate = new Date(nowMs);
+  const monthDay = `${SHORT_MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}`;
+  return date.getUTCFullYear() === nowDate.getUTCFullYear()
+    ? monthDay
+    : `${monthDay}, ${date.getUTCFullYear()}`;
 }
 
 export function serializeThreadDragPayload(thread) {
@@ -24,6 +45,7 @@ export function serializeThreadDragPayload(thread) {
     conversationId,
     sessionKey: cleanString(thread.sessionKey || thread.session_key),
     title: cleanString(thread.titleFull || thread.title) || "Chat",
+    lastActivityAt: normalizeActivityTimestamp(thread.lastActivityAt || thread.updatedAt),
   });
 }
 
@@ -54,6 +76,7 @@ export function parseThreadDragPayload(dataTransfer) {
       conversationId,
       sessionKey: cleanString(parsed.sessionKey || parsed.session_key),
       title: cleanString(parsed.title) || "Chat",
+      lastActivityAt: normalizeActivityTimestamp(parsed.lastActivityAt || parsed.updatedAt),
     };
   } catch {
     return null;
@@ -102,6 +125,7 @@ export function createThreadReferenceState({ maxReferences = MAX_THREAD_REFERENC
       conversationId,
       sessionKey: cleanString(ref.sessionKey || ref.session_key),
       title: cleanString(ref.titleFull || ref.title) || "Chat",
+      lastActivityAt: normalizeActivityTimestamp(ref.lastActivityAt || ref.activityAt || ref.updatedAt),
     });
     return { added: true, reason: "", message: "", items: snapshot() };
   }
@@ -144,6 +168,7 @@ export function createThreadReferenceState({ maxReferences = MAX_THREAD_REFERENC
         conversationId: cid,
         sessionKey: cleanString(item.sessionKey || item.session_key),
         title: cleanString(item.titleFull || item.title) || "Chat",
+        lastActivityAt: normalizeActivityTimestamp(item.lastActivityAt || item.activityAt || item.updatedAt),
       });
     };
     refs.forEach(appendIfValid);
@@ -189,12 +214,14 @@ export function filterPickerThreads(
     else if (thread.listState === "dismissed") sectionBadge = "Dismissed";
     else if (thread.needsYou) sectionBadge = "Needs you";
     else if (thread.pinned) sectionBadge = "Pinned";
+    const lastActivityAt = normalizeActivityTimestamp(thread.lastActivityAt || thread.updatedAt);
     candidates.push({
       conversationId: cid,
       sessionKey: cleanString(thread.sessionKey || thread.session_key),
       title,
       sectionBadge,
-      activityAt: Number(thread.lastActivityAt || thread.updatedAt || 0),
+      lastActivityAt,
+      activityAt: lastActivityAt,
     });
   }
   candidates.sort((left, right) => right.activityAt - left.activityAt);
@@ -279,11 +306,19 @@ export function buildChatRequestPayload({
   return { headers: {}, body: formData };
 }
 
-export function renderThreadReferenceChips({ document, container, items, onRemove, disabled = false }) {
+export function renderThreadReferenceChips({
+  document,
+  container,
+  items,
+  onRemove,
+  disabled = false,
+  hidden = false,
+  now = Date.now(),
+}) {
   if (!container) return;
   const list = Array.isArray(items) ? items : [];
   container.replaceChildren();
-  container.hidden = list.length === 0;
+  container.hidden = Boolean(hidden) || list.length === 0;
   list.forEach((item) => {
     const chip = document.createElement("div");
     chip.className = "thread-ref-chip";
@@ -300,22 +335,40 @@ export function renderThreadReferenceChips({ document, container, items, onRemov
     label.textContent = item.title || "Chat";
     label.title = item.title || item.conversationId;
 
+    const dateLabel = formatThreadReferenceDate(item.lastActivityAt || item.activityAt, now);
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
     removeBtn.className = "thread-ref-chip-remove";
     removeBtn.disabled = Boolean(disabled);
-    removeBtn.setAttribute("aria-label", `Remove referenced conversation ${item.title || item.conversationId}`);
+    const removeTarget = dateLabel
+      ? `${item.title || item.conversationId} (${dateLabel})`
+      : (item.title || item.conversationId);
+    removeBtn.setAttribute("aria-label", `Remove referenced conversation ${removeTarget}`);
     removeBtn.textContent = "×";
     removeBtn.addEventListener("click", () => {
       if (typeof onRemove === "function") onRemove(item.conversationId);
     });
 
-    chip.append(icon, label, removeBtn);
+    if (dateLabel) {
+      const dateSpan = document.createElement("span");
+      dateSpan.className = "thread-ref-chip-date";
+      dateSpan.textContent = dateLabel;
+      chip.append(icon, label, dateSpan, removeBtn);
+    } else {
+      chip.append(icon, label, removeBtn);
+    }
     container.appendChild(chip);
   });
 }
 
-export function renderThreadPicker({ document, listbox, candidates, activeIndex = 0, onSelect }) {
+export function renderThreadPicker({
+  document,
+  listbox,
+  candidates,
+  activeIndex = 0,
+  onSelect,
+  now = Date.now(),
+}) {
   if (!listbox) return;
   const list = Array.isArray(candidates) ? candidates : [];
   listbox.replaceChildren();
@@ -343,11 +396,23 @@ export function renderThreadPicker({ document, listbox, candidates, activeIndex 
     titleSpan.textContent = item.title || "Chat";
     option.appendChild(titleSpan);
 
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "thread-reference-option-meta";
+    const dateLabel = formatThreadReferenceDate(item.lastActivityAt || item.activityAt, now);
+    if (dateLabel) {
+      const dateSpan = document.createElement("span");
+      dateSpan.className = "thread-reference-option-date";
+      dateSpan.textContent = dateLabel;
+      metaSpan.appendChild(dateSpan);
+    }
     if (item.sectionBadge) {
       const badge = document.createElement("span");
       badge.className = "thread-reference-option-badge";
       badge.textContent = item.sectionBadge;
-      option.appendChild(badge);
+      metaSpan.appendChild(badge);
+    }
+    if (metaSpan.children.length) {
+      option.appendChild(metaSpan);
     }
 
     option.addEventListener("mousedown", (event) => {

@@ -49,6 +49,7 @@ import { createTeamActivity } from "./team_activity.mjs";
 import { createSettingsClient } from "./settings_support.mjs";
 import { createChatSubmission } from "./chat_submission.mjs";
 import {
+  DEFAULT_COMPOSER_PLACEHOLDER,
   THREAD_REF_DRAG_MIME,
   buildChatRequestPayload,
   createThreadReferenceState,
@@ -201,7 +202,7 @@ const appearance = createAppearance({
   },
 });
 const diagnostics = createDiagnostics({ diagnosticsState, sharedState, lifecycle, requestClient, operations: { activeThread: (...args) => activeThread(...args) } });
-const authentication = createAuthentication({ authenticationState, sharedState, lifecycle, requestClient, operations: { activeThread: (...args) => activeThread(...args), clearOptimisticDeliveries: (...args) => clearOptimisticDeliveries(...args), clearPendingAttachments: (...args) => clearPendingAttachments(...args), clearThreadListOverlays: () => clearThreadListOverlays(), configurePrincipalState: (...args) => configurePrincipalState(...args), fetchSessions: (...args) => fetchSessions(...args), loadObjectives: (...args) => runtime_views.loadObjectives(...args), parseApiResponse: (...args) => parseApiResponse(...args), refreshContextDumpStatus: (...args) => diagnostics.refreshContextDumpStatus(...args), renderMessages: (...args) => renderMessages(...args), renderSettingsAppearance: (...args) => appearance.renderSettingsAppearance(...args), renderThreads: (...args) => renderThreads(...args), setAssistantName: (name) => setAssistantName(sharedState, document, name), showSignIn: () => signInGreeting.show(), stopSignIn: () => signInGreeting.stop(), startLiveEvents: () => { liveEvents.start(); activityMesh.start(); sharedState.settingsControls.startInboxCount(); liveProgress.sync(); }, stopLiveEvents: () => { liveEvents.stop(); liveProgress.stop(); attention.clear(); activityMesh.stop(); teamActivity.clear(); brokerCards.closeAll(); }, setObjectivesStatus: (...args) => runtime_views.setObjectivesStatus(...args) } });
+const authentication = createAuthentication({ authenticationState, sharedState, lifecycle, requestClient, operations: { activeThread: (...args) => activeThread(...args), clearOptimisticDeliveries: (...args) => clearOptimisticDeliveries(...args), clearPendingAttachments: (...args) => { clearPendingAttachments(...args); clearPendingThreadReferences(); }, clearThreadListOverlays: () => clearThreadListOverlays(), configurePrincipalState: (...args) => configurePrincipalState(...args), fetchSessions: (...args) => fetchSessions(...args), loadObjectives: (...args) => runtime_views.loadObjectives(...args), parseApiResponse: (...args) => parseApiResponse(...args), refreshContextDumpStatus: (...args) => diagnostics.refreshContextDumpStatus(...args), renderMessages: (...args) => renderMessages(...args), renderSettingsAppearance: (...args) => appearance.renderSettingsAppearance(...args), renderThreads: (...args) => renderThreads(...args), setAssistantName: (name) => setAssistantName(sharedState, document, name), showSignIn: () => signInGreeting.show(), stopSignIn: () => signInGreeting.stop(), startLiveEvents: () => { liveEvents.start(); activityMesh.start(); sharedState.settingsControls.startInboxCount(); liveProgress.sync(); }, stopLiveEvents: () => { liveEvents.stop(); liveProgress.stop(); attention.clear(); activityMesh.stop(); teamActivity.clear(); brokerCards.closeAll(); }, setObjectivesStatus: (...args) => runtime_views.setObjectivesStatus(...args) } });
 const runtime_views = createRuntimeViews({ runtime_viewsState, sharedState, lifecycle, requestClient, operations: { ensureRuntimeControlsSession: (...args) => authentication.ensureRuntimeControlsSession(...args), formatShortLocalTimestamp: (...args) => formatShortLocalTimestamp(...args), parseApiResponse: (...args) => parseApiResponse(...args), timestampElement: (...args) => timestampElement(...args), uiElement: (...args) => uiElement(...args) } });
 // The team's live status, carried by every live page and shown by the
 // activity mesh, Settings → Team and the Tasks view (team_activity.mjs).
@@ -1422,18 +1423,17 @@ function renderSavedThreadState() {
     if (sharedState.messageInput) {
       sharedState.messageInput.placeholder = saved
         ? "This saved Ask conversation is read-only."
-        : (archivedOnly ? "This archived chat is read-only." : "Type your message here...");
+        : (archivedOnly ? "This archived chat is read-only." : DEFAULT_COMPOSER_PLACEHOLDER);
     }
     if (readOnly && shellState.pendingAttachments && shellState.pendingAttachments.length) {
       clearPendingAttachments();
     }
-    if (readOnly && shellState.threadReferenceState && shellState.threadReferenceState.count()) {
-      clearPendingThreadReferences();
-    }
-    if (readOnly && shellState.threadPickerOpen) {
+    if (readOnly && shellState.threadPickerOpen && typeof closeThreadReferencePicker === "function") {
       closeThreadReferencePicker();
     }
-    renderPendingThreadReferences();
+    if (typeof renderPendingThreadReferences === "function") {
+      renderPendingThreadReferences();
+    }
     if (formHeldFocus) {
       focusMessageBox();
     }
@@ -1916,7 +1916,6 @@ function clearPendingAttachments() {
     });
     shellState.pendingAttachments = [];
     renderPendingAttachments();
-    clearPendingThreadReferences();
   }
 
 function detachPendingAttachmentsForSend() {
@@ -1988,22 +1987,38 @@ function setThreadReferenceStatus(message) {
     shellState.threadReferenceStatus.hidden = !text;
   }
 
+function removeThreadReference(conversationId) {
+    if (!shellState.threadReferenceState) return;
+    shellState.threadReferenceState.remove(conversationId);
+    // Keep any failed delivery on the active thread in sync so Retry never re-sends a removed reference.
+    var current = activeThread();
+    if (current && current.pendingDeliveries) {
+      current.pendingDeliveries.forEach(function (delivery) {
+        if (delivery && delivery.error && Array.isArray(delivery.threadReferences)) {
+          delivery.threadReferences = delivery.threadReferences.filter(function (ref) {
+            var cid = typeof ref === "string" ? ref : (ref && ref.conversationId);
+            return cid !== conversationId;
+          });
+        }
+      });
+    }
+    setThreadReferenceStatus("");
+    renderPendingThreadReferences();
+    if (shellState.threadPickerOpen) {
+      refreshThreadReferencePicker();
+    }
+  }
+
 function renderPendingThreadReferences() {
-    if (!shellState.threadReferencesContainer) return;
+    if (!shellState.threadReferencesContainer || !shellState.threadReferenceState) return;
     var readOnly = isReadOnlyThread(activeThread());
     renderThreadReferenceChips({
       document: document,
       container: shellState.threadReferencesContainer,
       items: shellState.threadReferenceState.items(),
       disabled: readOnly,
-      onRemove: function (conversationId) {
-        shellState.threadReferenceState.remove(conversationId);
-        setThreadReferenceStatus("");
-        renderPendingThreadReferences();
-        if (shellState.threadPickerOpen) {
-          refreshThreadReferencePicker();
-        }
-      },
+      hidden: readOnly,
+      onRemove: removeThreadReference,
     });
   }
 
@@ -2045,13 +2060,28 @@ function closeThreadReferencePicker() {
 function updateThreadPickerActiveDescendant() {
     if (!sharedState.messageInput) return;
     if (shellState.threadPickerOpen && shellState.threadPickerCandidates.length) {
-      sharedState.messageInput.setAttribute(
-        "aria-activedescendant",
-        "thread-ref-option-" + shellState.threadPickerActiveIndex
-      );
+      var activeId = "thread-ref-option-" + shellState.threadPickerActiveIndex;
+      sharedState.messageInput.setAttribute("aria-activedescendant", activeId);
+      if (shellState.threadReferencePicker) {
+        var activeEl = shellState.threadReferencePicker.querySelector("#" + activeId);
+        if (activeEl && typeof activeEl.scrollIntoView === "function") {
+          activeEl.scrollIntoView({ block: "nearest" });
+        }
+      }
     } else {
       sharedState.messageInput.removeAttribute("aria-activedescendant");
     }
+  }
+
+function updateThreadPickerHighlight() {
+    if (!shellState.threadReferencePicker || !shellState.threadPickerOpen) return;
+    var options = shellState.threadReferencePicker.querySelectorAll(".thread-reference-option");
+    options.forEach(function (opt, idx) {
+      var active = idx === shellState.threadPickerActiveIndex;
+      opt.classList.toggle("is-active", active);
+      opt.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    updateThreadPickerActiveDescendant();
   }
 
 function selectThreadReferenceFromPicker(candidate) {
@@ -4443,18 +4473,25 @@ function sendMessage(content, options) {
     if (delivery.inFlight) return;
     delivery.inFlight = true;
     delivery.error = "";
+    delivery.threadReferences = threadReferences.slice();
     var clientRequestId = delivery.clientRequestId;
     thread.pendingDeliveries.set(clientRequestId, delivery);
     delivery.retry = function () {
       if (current() && thread.pendingDeliveries.get(clientRequestId) === delivery) {
-        threadReferences.forEach(function (item) {
+        var retryRefs = Array.isArray(delivery.threadReferences) ? delivery.threadReferences.slice() : [];
+        retryRefs.forEach(function (item) {
           var cid = typeof item === "string" ? item : (item && item.conversationId);
           if (cid && shellState.threadReferenceState) {
             shellState.threadReferenceState.remove(cid);
           }
         });
-        renderPendingThreadReferences();
-        sendMessage(content, { ...options, thread: thread, delivery: delivery, threadReferences: threadReferences });
+        if (typeof setThreadReferenceStatus === "function") {
+          setThreadReferenceStatus("");
+        }
+        if (typeof renderPendingThreadReferences === "function") {
+          renderPendingThreadReferences();
+        }
+        sendMessage(content, { ...options, thread: thread, delivery: delivery, threadReferences: retryRefs });
       }
     };
     // The first ordinary message names the thread, as the server will;
@@ -4605,10 +4642,16 @@ function sendMessage(content, options) {
         delivery.nonRetryable = Boolean(error && error.nonRetryable);
         if (threadReferences.length && shellState.threadReferenceState && activeThread() === thread) {
           shellState.threadReferenceState.restore(threadReferences, {
-            activeConversationId: activeConversationIdForReferences(),
+            activeConversationId: typeof activeConversationIdForReferences === "function"
+              ? activeConversationIdForReferences()
+              : "",
           });
-          setThreadReferenceStatus("Message failed; referenced conversations were kept in your composer.");
-          renderPendingThreadReferences();
+          if (typeof setThreadReferenceStatus === "function") {
+            setThreadReferenceStatus("Message failed; referenced conversations were kept in your composer.");
+          }
+          if (typeof renderPendingThreadReferences === "function") {
+            renderPendingThreadReferences();
+          }
         }
       }
       thread.updatedAt = Date.now();
@@ -4953,13 +4996,13 @@ lifecycle.listen(sharedState.messageInput, "keydown", function (event) {
       if (event.key === "ArrowDown" && count) {
         event.preventDefault();
         shellState.threadPickerActiveIndex = (shellState.threadPickerActiveIndex + 1) % count;
-        refreshThreadReferencePicker();
+        updateThreadPickerHighlight();
         return;
       }
       if (event.key === "ArrowUp" && count) {
         event.preventDefault();
         shellState.threadPickerActiveIndex = (shellState.threadPickerActiveIndex - 1 + count) % count;
-        refreshThreadReferencePicker();
+        updateThreadPickerHighlight();
         return;
       }
       if ((event.key === "Enter" || event.key === "Tab") && !event[sendModifier] && !event.isComposing && count) {

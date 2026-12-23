@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  DEFAULT_COMPOSER_PLACEHOLDER,
   MAX_THREAD_REFERENCES,
   THREAD_REF_DRAG_MIME,
   buildChatRequestPayload,
   createThreadReferenceState,
   filterPickerThreads,
   findAtThreadTrigger,
-  isSlashOrProgressMessage,
+  formatThreadReferenceDate,
   isThreadDragEvent,
   parseThreadDragPayload,
   removeAtThreadTrigger,
@@ -61,11 +62,13 @@ const fakeDoc = {
   createElement: makeFakeElement,
 };
 
-test("drag payload serializes, parses, and stays distinct from OS file drags", () => {
+test("drag payload serializes, parses (including lastActivityAt), and stays distinct from OS file drags", () => {
+  const ts = Date.UTC(2026, 11, 20, 12, 0, 0);
   const payload = serializeThreadDragPayload({
     conversationId: "conv_q4_launch",
     sessionKey: "web_chat:s1",
     titleFull: "Q4 Launch Plan",
+    lastActivityAt: ts,
   });
   assert.ok(payload.includes("conv_q4_launch"));
 
@@ -80,6 +83,7 @@ test("drag payload serializes, parses, and stays distinct from OS file drags", (
     conversationId: "conv_q4_launch",
     sessionKey: "web_chat:s1",
     title: "Q4 Launch Plan",
+    lastActivityAt: ts,
   });
 
   const fileTransfer = {
@@ -249,28 +253,53 @@ test("buildChatRequestPayload wires referenced_conversation_ids for both JSON an
   assert.deepEqual(JSON.parse(refField[1]), ["conv_a"]);
 });
 
-test("isSlashOrProgressMessage identifies slash commands and '?' without attachments", () => {
-  assert.equal(isSlashOrProgressMessage("/help", false), true);
-  assert.equal(isSlashOrProgressMessage(" ? ", false), true);
-  assert.equal(isSlashOrProgressMessage("?", true), false);
-  assert.equal(isSlashOrProgressMessage("Compare with that thread", false), false);
+test("formatThreadReferenceDate distinguishes same-title threads by relative age or short date", () => {
+  const now = Date.UTC(2026, 11, 22, 18, 0, 0);
+  assert.equal(formatThreadReferenceDate(now - 2 * 3600 * 1000, now), "2h");
+  assert.equal(formatThreadReferenceDate(Date.UTC(2026, 11, 15, 10, 0, 0), now), "Dec 15");
+  assert.equal(formatThreadReferenceDate(Date.UTC(2025, 10, 4, 10, 0, 0), now), "Nov 4, 2025");
+  assert.equal(formatThreadReferenceDate(0, now), "");
+  assert.match(DEFAULT_COMPOSER_PLACEHOLDER, /@/);
 });
 
-test("renderThreadReferenceChips and renderThreadPicker produce accessible markup and callbacks", () => {
+test("renderThreadReferenceChips and renderThreadPicker show title + date (distinguishing same-title threads), support hidden mode, and wire accessible labels", () => {
+  const now = Date.UTC(2026, 11, 22, 18, 0, 0);
   const chipContainer = makeFakeElement("div");
   const removed = [];
+  const sameTitleItems = [
+    { conversationId: "conv_wk_1", title: "Weekly Report", lastActivityAt: now - 3 * 3600 * 1000 },
+    { conversationId: "conv_wk_2", title: "Weekly Report", lastActivityAt: Date.UTC(2026, 11, 10, 9, 0, 0) },
+  ];
   renderThreadReferenceChips({
     document: fakeDoc,
     container: chipContainer,
-    items: [{ conversationId: "conv_1", title: "Release Plan" }],
+    items: sameTitleItems,
     onRemove: (cid) => removed.push(cid),
+    now,
   });
   assert.equal(chipContainer.hidden, false);
-  assert.equal(chipContainer.children.length, 1);
-  const removeBtn = chipContainer.children[0].children[2];
-  assert.match(removeBtn.getAttribute("aria-label"), /Release Plan/);
-  removeBtn.click();
-  assert.deepEqual(removed, ["conv_1"]);
+  assert.equal(chipContainer.children.length, 2);
+  const chip1Date = chipContainer.children[0].children[2];
+  const chip1Remove = chipContainer.children[0].children[3];
+  const chip2Date = chipContainer.children[1].children[2];
+  const chip2Remove = chipContainer.children[1].children[3];
+  assert.equal(chip1Date.textContent, "3h");
+  assert.equal(chip2Date.textContent, "Dec 10");
+  assert.match(chip1Remove.getAttribute("aria-label"), /Weekly Report \(3h\)/);
+  assert.match(chip2Remove.getAttribute("aria-label"), /Weekly Report \(Dec 10\)/);
+  chip1Remove.click();
+  assert.deepEqual(removed, ["conv_wk_1"]);
+
+  // Read-only hide keeps container hidden even when items exist
+  renderThreadReferenceChips({
+    document: fakeDoc,
+    container: chipContainer,
+    items: sameTitleItems,
+    hidden: true,
+    disabled: true,
+    now,
+  });
+  assert.equal(chipContainer.hidden, true);
 
   const listbox = makeFakeElement("div");
   const selected = [];
@@ -278,16 +307,20 @@ test("renderThreadReferenceChips and renderThreadPicker produce accessible marku
     document: fakeDoc,
     listbox,
     candidates: [
-      { conversationId: "conv_1", title: "Release Plan", sectionBadge: "Pinned" },
-      { conversationId: "conv_2", title: "Budget", sectionBadge: "Archived" },
+      { conversationId: "conv_wk_1", title: "Weekly Report", lastActivityAt: now - 3 * 3600 * 1000, sectionBadge: "Pinned" },
+      { conversationId: "conv_wk_2", title: "Weekly Report", lastActivityAt: Date.UTC(2026, 11, 10, 9, 0, 0), sectionBadge: "Archived" },
     ],
     activeIndex: 1,
     onSelect: (item) => selected.push(item.conversationId),
+    now,
   });
   assert.equal(listbox.children.length, 2);
   assert.equal(listbox.children[0].getAttribute("aria-selected"), "false");
   assert.equal(listbox.children[1].getAttribute("aria-selected"), "true");
   assert.equal(listbox.children[1].id, "thread-ref-option-1");
+  // Both picker rows display their distinct date labels inside meta container
+  assert.equal(listbox.children[0].children[1].children[0].textContent, "3h");
+  assert.equal(listbox.children[1].children[1].children[0].textContent, "Dec 10");
   listbox.children[1].click();
-  assert.deepEqual(selected, ["conv_2"]);
+  assert.deepEqual(selected, ["conv_wk_2"]);
 });
