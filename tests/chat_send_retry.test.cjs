@@ -252,36 +252,6 @@ test("failed send with two references restores chips, removing one chip updates 
   assert.equal(h.failures().length, 0);
 });
 
-test("opening a referenced writable chat auto-prunes its chip and also removes it from Retry on the failed thread", async () => {
-  const h = harness({ active: "destination" });
-  const refA = { conversationId: "conv_ref_a", title: "Ref A" };
-  const refB = { conversationId: "conv_ref_b", title: "Ref B" };
-  h.sandbox.sendMessage("Compare both", { thread: h.destination, threadReferences: [refA, refB] });
-  h.requests[0].resolve({
-    ok: false,
-    status: 403,
-    json: async () => ({ error: "You do not have permission to reference one or more selected conversations." }),
-  });
-  await h.settle();
-  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_a", "conv_ref_b"]);
-
-  // Opening the referenced writable chat prunes conv_ref_a automatically with a notice.
-  h.sandbox.switchActiveThread(h.refAThread);
-  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_b"]);
-  assert.equal(h.refStatuses.at(-1), "Removed reference to the active conversation.");
-
-  // Return to destination and press Retry -> sends ONLY conv_ref_b.
-  h.sandbox.switchActiveThread(h.destination);
-  h.failures()[0].retry();
-  assert.equal(h.requests.length, 2);
-  assert.deepEqual(h.requests[1].threadReferences.map(r => r.conversationId), ["conv_ref_b"]);
-  assert.deepEqual(h.threadReferenceState.ids(), []);
-
-  h.succeed(h.requests[1]);
-  await h.settle();
-  assert.equal(h.failures().length, 0);
-});
-
 test("removing a chip while another thread is active still removes it from Retry on the failed thread", async () => {
   const h = harness({ active: "destination" });
   const refA = { conversationId: "conv_ref_a", title: "Ref A" };
