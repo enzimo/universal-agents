@@ -333,6 +333,21 @@ class ModelKeys:
         with self._lock:
             return tuple(resolved.value for resolved in self._held.values() if resolved.value)
 
+    def has_personal_key_for(self, person_id: str) -> bool:
+        """Return True if this process has resolved a personal key for ``person_id``."""
+
+        clean_person = str(person_id or "").strip()
+        if not clean_person:
+            return False
+        with self._lock:
+            for (_address, cached_person), resolved in self._held.items():
+                if cached_person == clean_person and resolved.source is KeySource.PERSONAL:
+                    return True
+            for (_address, cached_person), entry in self._cache.items():
+                if cached_person == clean_person and entry.resolved.source is KeySource.PERSONAL:
+                    return True
+        return False
+
     # -- Sources ----------------------------------------------------------------------
 
     def _environment_value(self, endpoint: ModelEndpoint) -> tuple[str, str] | None:

@@ -258,6 +258,25 @@ class _PersonModelBundleAdapter:
 
         return clone_model_without_cache_config(model)
 
+    def team_system1_allowed(
+        self,
+        agent: Any,
+        person_id: Optional[str] = None,
+        *,
+        key_context: Optional[Mapping[str, Any]] = None,
+        system1_provider: Optional[str] = None,
+        litellm_api_base: Optional[str] = None,
+    ) -> bool:
+        from custom_agents.person_model_runtime import team_system1_allowed
+
+        return team_system1_allowed(
+            agent,
+            person_id=person_id,
+            key_context=key_context,
+            system1_provider=system1_provider,
+            litellm_api_base=litellm_api_base,
+        )
+
 
 class _TurnLoopDispatchAdapter:
     def run_on_turn_loop(

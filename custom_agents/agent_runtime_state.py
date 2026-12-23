@@ -162,6 +162,9 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
     # Cached team upkeep model for bounded read-only sub-agent inspection; keyed on
     # generation and model/endpoint configuration so rebuilds invalidate it cleanly.
     readonly_subagent_upkeep_model_cache: tuple[tuple[Any, ...], Any] | None = None
+    # Cached non-reasoning team System 1 model and fallback telemetry counters.
+    system1_model_cache: tuple[tuple[Any, ...], Any] | None = None
+    system1_diagnostics: dict[str, Any] = field(default_factory=dict)
     # A person's own model for the current turn (custom_agents.person_model_runtime).
     person_models: PersonModelState | None = None
     context_engine: ContextEngine | None = None

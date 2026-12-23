@@ -265,6 +265,19 @@ def _apply_env_overrides(
         config["llm"]["compaction_model_provider"] = env_value
     if env_value := os.getenv("LLM_COMPACTION_MODEL_ID"):
         config["llm"]["compaction_model_id"] = env_value
+    system1 = dict(config["llm"].get("system1") or {})
+    if env_value := os.getenv("LLM_SYSTEM1_ENABLED"):
+        system1["enabled"] = env_value
+    if env_value := os.getenv("LLM_SYSTEM1_PROVIDER"):
+        system1["provider"] = env_value
+    if env_value := os.getenv("LLM_SYSTEM1_MODEL_ID"):
+        system1["model_id"] = env_value
+    if env_value := os.getenv("LLM_SYSTEM1_TIMEOUT_MS"):
+        system1["timeout_ms"] = int(env_value)
+    if env_value := os.getenv("LLM_SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS"):
+        system1["worker_compression_timeout_ms"] = int(env_value)
+    if system1:
+        config["llm"]["system1"] = system1
     openai_codex = dict(config["llm"].get("openai_codex") or {})
     if env_value := os.getenv("OPENAI_CODEX_BASE_URL"):
         openai_codex["base_url"] = env_value

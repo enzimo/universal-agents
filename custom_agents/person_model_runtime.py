@@ -55,10 +55,11 @@ import dataclasses
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Iterator, TypeVar
+from typing import TYPE_CHECKING, Any, Iterator, Optional, TypeVar
 
 from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
 
@@ -366,6 +367,232 @@ def active_bundle(agent: Any) -> PersonModelBundle | None:
     return bundle
 
 
+def broker_key_context_from_meta(meta: Any, *, person_id: str | None = None) -> dict[str, Any] | None:
+    """Build a trusted broker key-lookup context from signed task/schedule metadata."""
+
+    gateway_context = getattr(meta, "gateway_context", None)
+    if gateway_context is None:
+        return None
+    signed = getattr(gateway_context, "task_context", None)
+    run = getattr(gateway_context, "schedule_run", None)
+    if signed is None and run is None:
+        return None
+    context: dict[str, Any] = {}
+    clean_person = str(person_id or getattr(gateway_context, "canonical_user_id", None) or "").strip()
+    if clean_person:
+        context["canonical_user_id"] = clean_person
+    if signed is not None:
+        context["task_context"] = (
+            signed.model_dump(mode="json") if hasattr(signed, "model_dump") else signed
+        )
+    if run is not None:
+        context["schedule_run"] = (
+            run.model_dump(mode="json") if hasattr(run, "model_dump") else run
+        )
+    return context
+
+
+def _endpoint_for_provider(provider: str | None, litellm_api_base: str | None) -> Any | None:
+    """Resolve the model endpoint for a provider/base pair when one exists."""
+
+    from model_providers.endpoints import openai_compatible_endpoint, well_known_endpoint
+    from ua_kernel.model_request_options import normalize_model_provider
+
+    clean_provider = normalize_model_provider(provider) if str(provider or "").strip() else ""
+    if clean_provider == "openai":
+        return well_known_endpoint(EndpointKind.OPENAI)
+    if clean_provider == "anthropic":
+        return well_known_endpoint(EndpointKind.ANTHROPIC)
+    if clean_provider == "gemini":
+        return well_known_endpoint(EndpointKind.GEMINI)
+    if clean_provider == "xai":
+        return well_known_endpoint(EndpointKind.XAI)
+    if clean_provider == "litellm" and str(litellm_api_base or "").strip():
+        try:
+            return openai_compatible_endpoint(str(litellm_api_base).strip())
+        except Exception as exc:  # noqa: BLE001 - invalid base URL falls through safely
+            logger.debug("Could not resolve litellm endpoint for isolation check: %s", exc)
+    return None
+
+
+def team_system1_allowed(
+    agent: Any,
+    person_id: Optional[str] = None,
+    *,
+    key_context: Optional[Mapping[str, Any]] = None,
+    system1_provider: Optional[str] = None,
+    litellm_api_base: Optional[str] = None,
+) -> bool:
+    """Return True only when team System 1 is permitted for this turn and verified person.
+
+    Fails closed (returns False) when:
+    - an active personal model bundle is bound to the turn;
+    - the latest model call in this turn used a personal key;
+    - for a verified person, PersonSettings cannot be read (missing store, missing team_id,
+      or storage error), own_model is configured, or may_use_team_keys is False;
+    - a personal model key applies for this person (cached or resolved through ModelKeys
+      under the task's signed broker context) or the broker refuses team keys.
+    """
+
+    from custom_agents.model_keys import (
+        ModelKeyMissingError,
+        ModelKeyNotAllowedError,
+        ModelKeyUnavailableError,
+        last_call_used_personal_key,
+        process_model_keys,
+        task_key_context,
+    )
+    from custom_messages.contracts.model_keys_v1 import KeySource
+
+    if active_bundle(agent) is not None:
+        logger.debug(
+            "Skipping team System 1 because a personal model bundle is active. "
+            "event=system1_skipped_personal_model_isolation agent_id=%s",
+            getattr(agent, "id", None),
+        )
+        return False
+
+    if last_call_used_personal_key():
+        logger.debug(
+            "Skipping team System 1 because the active turn used a personal model key. "
+            "event=system1_skipped_personal_key_active agent_id=%s",
+            getattr(agent, "id", None),
+        )
+        return False
+
+    effective_person = str(person_id or "").strip() or None
+    if effective_person is None:
+        from custom_agents._ports import TURN_CONTEXT_PORT
+
+        work = TURN_CONTEXT_PORT.require().current_task_work()
+        if work is not None and not work.handling_finished:
+            effective_person = person_for_task(agent, work.task_id)
+
+    if not effective_person:
+        return True
+
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+    if storage is None or not team_id:
+        logger.warning(
+            "Cannot verify person model settings for System 1 isolation; failing closed. "
+            "event=system1_person_settings_unavailable agent_id=%s person_id=%s reason=missing_store_or_team",
+            getattr(agent, "id", None),
+            effective_person,
+        )
+        return False
+
+    try:
+        saved = PersonSettings(_access_store(storage), team_id).settings(effective_person)
+    except Exception as exc:  # noqa: BLE001 - fail closed on any settings read error
+        logger.warning(
+            "Failed to read person model settings for System 1 isolation; failing closed. "
+            "event=system1_person_settings_unavailable agent_id=%s person_id=%s error=%s",
+            getattr(agent, "id", None),
+            effective_person,
+            exc,
+        )
+        return False
+
+    if saved is not None:
+        if saved.own_model is not None:
+            logger.debug(
+                "Skipping team System 1 because person saved an own_model profile. "
+                "event=system1_skipped_personal_model_isolation agent_id=%s person_id=%s",
+                getattr(agent, "id", None),
+                effective_person,
+            )
+            return False
+        if not saved.may_use_team_keys:
+            logger.debug(
+                "Skipping team System 1 because person may not use team model keys. "
+                "event=system1_skipped_team_keys_refused agent_id=%s person_id=%s",
+                getattr(agent, "id", None),
+                effective_person,
+            )
+            return False
+
+    keys = process_model_keys()
+    if keys.has_personal_key_for(effective_person):
+        logger.debug(
+            "Skipping team System 1 because person has a personal key in use. "
+            "event=system1_skipped_personal_key_active agent_id=%s person_id=%s",
+            getattr(agent, "id", None),
+            effective_person,
+        )
+        return False
+
+    effective_key_ctx: dict[str, Any] | None = None
+    if key_context:
+        effective_key_ctx = dict(key_context)
+        effective_key_ctx.setdefault("canonical_user_id", effective_person)
+    else:
+        bound_ctx = task_key_context()
+        if bound_ctx:
+            effective_key_ctx = dict(bound_ctx)
+            effective_key_ctx.setdefault("canonical_user_id", effective_person)
+
+    if effective_key_ctx is not None:
+        endpoints_to_check = []
+        s1_endpoint = _endpoint_for_provider(
+            system1_provider,
+            litellm_api_base or getattr(agent, "litellm_api_base", None),
+        )
+        if s1_endpoint is not None:
+            endpoints_to_check.append((s1_endpoint, True))
+        team_endpoint = _endpoint_for_provider(
+            getattr(agent, "model_provider", None),
+            getattr(agent, "litellm_api_base", None),
+        )
+        if team_endpoint is not None and (
+            s1_endpoint is None or team_endpoint.address != s1_endpoint.address
+        ):
+            endpoints_to_check.append((team_endpoint, False))
+
+        for endpoint, is_s1_target in endpoints_to_check:
+            try:
+                resolved = keys.resolve(endpoint, effective_key_ctx)
+            except ModelKeyNotAllowedError:
+                logger.debug(
+                    "Skipping team System 1 because broker refused team keys for person. "
+                    "event=system1_skipped_team_keys_refused agent_id=%s person_id=%s address=%s",
+                    getattr(agent, "id", None),
+                    effective_person,
+                    endpoint.address,
+                )
+                return False
+            except ModelKeyUnavailableError as exc:
+                logger.warning(
+                    "Skipping team System 1 because key broker was unavailable during isolation check. "
+                    "event=system1_skipped_key_broker_unavailable agent_id=%s person_id=%s error=%s",
+                    getattr(agent, "id", None),
+                    effective_person,
+                    exc,
+                )
+                return False
+            except ModelKeyMissingError:
+                if is_s1_target:
+                    logger.debug(
+                        "Skipping team System 1 because no key is configured for System 1 endpoint. "
+                        "event=system1_skipped_key_missing agent_id=%s address=%s",
+                        getattr(agent, "id", None),
+                        endpoint.address,
+                    )
+                    return False
+                continue
+            if resolved.source is KeySource.PERSONAL:
+                logger.debug(
+                    "Skipping team System 1 because person saved a personal key for endpoint. "
+                    "event=system1_skipped_personal_key_active agent_id=%s person_id=%s address=%s",
+                    getattr(agent, "id", None),
+                    effective_person,
+                    endpoint.address,
+                )
+                return False
+
+    return True
+
+
 def person_model_active(agent: Any) -> bool:
     """Whether the turn bound in this context runs on a person's own model (failover then stays out)."""
 
@@ -512,6 +739,7 @@ __all__ = [
     "summaries_with_person_model",
     "active_bundle",
     "apply_model",
+    "broker_key_context_from_meta",
     "bundle_for_person",
     "factory_provider",
     "forget_cached_profiles",
@@ -523,6 +751,7 @@ __all__ = [
     "restore_team_model",
     "select_turn_model",
     "summary_model_for",
+    "team_system1_allowed",
     "turn_context_window",
     "turn_settings_with_person_model",
 ]

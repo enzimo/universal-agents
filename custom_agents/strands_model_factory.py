@@ -59,6 +59,10 @@ _GROK_REASONING_EFFORT_MODEL_PREFIXES = (
 _OPENAI_REASONING_MODEL_PATTERN = re.compile(
     r"^(?:gpt-(?:[5-9]|[1-9]\d+)(?:$|[-.])|o[1-9](?:$|[-.]))"
 )
+_MANDATORY_REASONING_MODEL_PATTERN = re.compile(
+    r"^(?:o[1-9](?:$|[-.])|deepseek-r1(?:$|[-.])|qwq(?:$|[-.])|grok-3-mini(?:$|[-.]))"
+)
+_GEMINI_THINKING_MODEL_PATTERN = re.compile(r"^gemini-(?:2\.5|3(?:\.\d+)?)(?:$|[-.])")
 _OPENAI_TEMPERATURE_SUPPORTED_MODEL_PREFIXES = ("gpt-5-image",)
 _OPENAI_TEMPERATURE_FILTER_PROVIDERS = {"openai", "litellm"}
 
@@ -87,6 +91,8 @@ class StrandsModelFactoryConfig:
     # Where model keys come from (custom_agents.model_keys); None is this
     # process's own lookup. Tests pass their own.
     model_keys: Optional[ModelKeys] = None
+    # Explicitly turn off provider reasoning/thinking (used by non-reasoning System 1 calls).
+    disable_reasoning: bool = False
 
 
 def build_strands_model(config: StrandsModelFactoryConfig) -> Any:
@@ -182,6 +188,8 @@ def _build_gemini_model(
     from strands.models.gemini import GeminiModel
 
     model_params = _chat_model_params(config, provider=provider)
+    if config.disable_reasoning and is_gemini_thinking_model(config.model_id):
+        model_params["thinking_config"] = {"thinking_budget": 0}
     endpoint = well_known_endpoint(EndpointKind.GEMINI)
     # Strands builds a genai.Client from these on every call, so the key is the call's own.
     model = GeminiModel(
@@ -228,7 +236,16 @@ def _build_anthropic_model(
                 raise RuntimeError("An Anthropic call ran without its key; model calls go through bind_model_keys.")
             return {"X-Api-Key": resolved.sendable}
 
-    model = AnthropicModel(model_id=config.model_id, use_native_token_count=False, **model_metadata)
+    anthropic_kwargs: dict[str, Any] = {
+        "model_id": config.model_id,
+        "use_native_token_count": False,
+        **model_metadata,
+    }
+    if config.max_output_tokens is not None and int(config.max_output_tokens) > 0:
+        anthropic_kwargs["max_tokens"] = int(config.max_output_tokens)
+    if config.disable_reasoning:
+        anthropic_kwargs["params"] = {"thinking": {"type": "disabled"}}
+    model = AnthropicModel(**anthropic_kwargs)
     client_args: dict[str, Any] = {"api_key": NO_KEY_PLACEHOLDER, "base_url": endpoint.address}
     timeout = _positive_request_timeout(config)
     if timeout is not None:
@@ -497,7 +514,13 @@ def _chat_model_params(config: StrandsModelFactoryConfig, *, provider: str) -> d
             else "max_tokens"
         )
         params[token_parameter] = int(config.max_output_tokens)
-    if config.reasoning_effort:
+    if config.disable_reasoning:
+        if provider == "litellm" and (
+            (is_openai_reasoning_model(config.model_id) and not is_mandatory_reasoning_model(config.model_id))
+            or is_gemini_thinking_model(config.model_id)
+        ):
+            params["reasoning_effort"] = "none"
+    elif config.reasoning_effort:
         params["reasoning_effort"] = str(config.reasoning_effort)
     return params
 
@@ -532,11 +555,17 @@ def _openai_codex_model_params(config: StrandsModelFactoryConfig) -> dict[str, A
     if config.max_output_tokens is not None and int(config.max_output_tokens) > 0:
         unsupported_params.append("max_output_tokens")
     reasoning: dict[str, str] = {}
-    if config.reasoning_effort:
-        reasoning["effort"] = str(config.reasoning_effort)
-    reasoning_summary = normalize_reasoning_summary(config.reasoning_summary)
-    if reasoning_summary:
-        reasoning["summary"] = reasoning_summary
+    if config.disable_reasoning:
+        if is_openai_reasoning_model(config.model_id) and not is_mandatory_reasoning_model(
+            config.model_id
+        ):
+            reasoning["effort"] = "none"
+    else:
+        if config.reasoning_effort:
+            reasoning["effort"] = str(config.reasoning_effort)
+        reasoning_summary = normalize_reasoning_summary(config.reasoning_summary)
+        if reasoning_summary:
+            reasoning["summary"] = reasoning_summary
     if reasoning:
         params["reasoning"] = reasoning
     if unsupported_params:
@@ -557,11 +586,17 @@ def _openai_responses_model_params(config: StrandsModelFactoryConfig) -> dict[st
     if config.max_output_tokens is not None and int(config.max_output_tokens) > 0:
         params["max_output_tokens"] = int(config.max_output_tokens)
     reasoning: dict[str, str] = {}
-    if config.reasoning_effort:
-        reasoning["effort"] = str(config.reasoning_effort)
-    reasoning_summary = normalize_reasoning_summary(config.reasoning_summary)
-    if reasoning_summary:
-        reasoning["summary"] = reasoning_summary
+    if config.disable_reasoning:
+        if is_openai_reasoning_model(config.model_id) and not is_mandatory_reasoning_model(
+            config.model_id
+        ):
+            reasoning["effort"] = "none"
+    else:
+        if config.reasoning_effort:
+            reasoning["effort"] = str(config.reasoning_effort)
+        reasoning_summary = normalize_reasoning_summary(config.reasoning_summary)
+        if reasoning_summary:
+            reasoning["summary"] = reasoning_summary
     if reasoning:
         params["reasoning"] = reasoning
     return params
@@ -597,6 +632,18 @@ def is_openai_reasoning_model(model_id: str) -> bool:
     return _OPENAI_REASONING_MODEL_PATTERN.match(normalized) is not None
 
 
+def is_mandatory_reasoning_model(model_id: str) -> bool:
+    """Return whether a model id identifies an always-reasoning model that cannot disable reasoning."""
+    normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    return _MANDATORY_REASONING_MODEL_PATTERN.match(normalized) is not None
+
+
+def is_gemini_thinking_model(model_id: str) -> bool:
+    """Return whether a model id identifies a Gemini 2.5+/3+ model supporting thinking_config."""
+    normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    return _GEMINI_THINKING_MODEL_PATTERN.match(normalized) is not None
+
+
 def _xai_oauth_model_params(config: StrandsModelFactoryConfig) -> dict[str, Any]:
     """Return request parameters supported by xAI's Responses endpoint."""
     params: dict[str, Any] = {}
@@ -604,7 +651,7 @@ def _xai_oauth_model_params(config: StrandsModelFactoryConfig) -> dict[str, Any]
         params["temperature"] = config.temperature
     if config.max_output_tokens is not None and int(config.max_output_tokens) > 0:
         params["max_output_tokens"] = int(config.max_output_tokens)
-    if config.reasoning_effort:
+    if not config.disable_reasoning and config.reasoning_effort:
         model_id = str(config.model_id or "").strip().lower()
         if model_id.startswith(_GROK_REASONING_EFFORT_MODEL_PREFIXES):
             requested_effort = str(config.reasoning_effort).strip().lower()

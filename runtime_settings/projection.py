@@ -16,7 +16,7 @@ from default_values import (
     TRANSPORT_DEFAULTS,
 )
 from runtime_settings.governance import RowRetentionSettings, ToolPolicySettings
-from runtime_settings.models import PromptCachingSettings
+from runtime_settings.models import PromptCachingSettings, System1Settings
 from runtime_settings.telemetry import (
     DEBUG_PREVIEW_MAX_CHARS_MAX,
     DEBUG_PREVIEW_MAX_CHARS_MIN,
@@ -144,6 +144,12 @@ def _project_model(
             deep_merge_dicts(
                 copy.deepcopy(LLM_DEFAULTS.prompt_caching.value),
                 dict(llm_cfg.get("prompt_caching", {}) or {}),
+            )
+        ).model_dump(mode="json"),
+        "system1": System1Settings.model_validate(
+            deep_merge_dicts(
+                copy.deepcopy(LLM_DEFAULTS.system1.value),
+                dict(llm_cfg.get("system1", {}) or {}),
             )
         ).model_dump(mode="json"),
         "openai_codex": deep_merge_dicts(

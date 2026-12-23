@@ -181,6 +181,16 @@ class PersonModelBundlePort(Protocol):
 
     def model_without_cache_config(self, model: Any) -> Any: ...
 
+    def team_system1_allowed(
+        self,
+        agent: Any,
+        person_id: Optional[str] = None,
+        *,
+        key_context: Optional[Mapping[str, Any]] = None,
+        system1_provider: Optional[str] = None,
+        litellm_api_base: Optional[str] = None,
+    ) -> bool: ...
+
 
 class TurnLoopDispatchPort(Protocol):
     """Port implemented by ``custom_agents.turn_registry`` (DP2t) for turn-loop dispatch and liveness."""

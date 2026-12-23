@@ -2617,6 +2617,9 @@
           "default": null,
           "title": "Supports Image Input"
         },
+        "system1": {
+          "$ref": "#/$defs/System1Settings"
+        },
         "temperature": {
           "anyOf": [
             {
@@ -4546,6 +4549,56 @@
       "title": "StorageWarningSettings",
       "type": "object"
     },
+    "System1Settings": {
+      "properties": {
+        "enabled": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "title": "Enabled",
+          "type": "string"
+        },
+        "model_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model Id"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider"
+        },
+        "timeout_ms": {
+          "default": 500,
+          "title": "Timeout Ms",
+          "type": "integer"
+        },
+        "worker_compression_timeout_ms": {
+          "default": 2500,
+          "title": "Worker Compression Timeout Ms",
+          "type": "integer"
+        }
+      },
+      "title": "System1Settings",
+      "type": "object"
+    },
     "ToolPolicySettings": {
       "description": "Tool settings that are not access (access is given with grants).",
       "properties": {
@@ -5106,7 +5159,7 @@
       "$ref": "#/$defs/RowRetentionSettings"
     },
     "schema_version": {
-      "default": 21,
+      "default": 22,
       "title": "Schema Version",
       "type": "integer"
     },

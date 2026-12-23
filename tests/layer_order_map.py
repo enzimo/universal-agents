@@ -457,6 +457,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.stuck_tasks": "DP4",
     "custom_agents.stuck_work": "DP4",
     "custom_agents.subtask_watchdog_runtime": "DP4",
+    "custom_agents.system1_client": "DP2t",
     "custom_agents.system_schedule_changes": "DP5",
     "custom_agents.task_admission_runtime": "DP3",
     "custom_agents.task_authority": "DP5",

@@ -101,7 +101,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 19
+CONFIG_SCHEMA_VERSION = 20
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -387,6 +387,13 @@ def _migrate_config_dict(
             + (f"; removed {', '.join(removed_mg_keys)}" if removed_mg_keys else "")
         )
         version = 19
+
+    if version == 19:
+        migrated["schema_version"] = 20
+        applied_steps.append(
+            "19 -> 20: optional llm.system1 reflex tier settings joined llm.system1 (existing files inherit defaults)"
+        )
+        version = 20
 
     refuse_removed_access_settings(migrated)
     refuse_retired_presence_setting(migrated)

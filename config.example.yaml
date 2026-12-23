@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 19                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 20                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -203,6 +203,18 @@ llm:
     strategy: "auto"                            # Strands cache-point strategy: "auto" or "anthropic".
     ttl: "auto"                                 # Cache lifetime (applies to Anthropic, Bedrock, and LiteLLM Claude routes; OpenAI/xAI use cache routing keys only): "auto" (1h for interactive team-lead turns, 5m for workers and scheduled runs), "5m", or "1h".
     upkeep_reasoning_effort: "low"              # Cap reasoning effort on background maintenance calls (compaction, turn summaries, memory review): "low", "medium", or "off" for no cap.
+
+  # Optional non-reasoning System 1 reflex tier.
+  # Strictly optional, fail-open, cache-free, and isolated from /auth model me
+  # personal-model turns. Use fast non-reasoning models (for example gpt-4o-mini,
+  # gpt-4.1-mini, claude-haiku-4-5, or gemini-2.5-flash-lite); mandatory-reasoning
+  # models (o1/o3/o4, deepseek-r1, qwq) are disabled fail-open.
+  system1:
+    enabled: "auto"                             # "auto" (active only when configured), "on", or "off".
+    provider: null                              # Optional provider for System 1 calls (e.g. "openai", "anthropic", "gemini", "litellm").
+    model_id: null                              # Optional fast non-reasoning model id for System 1 calls.
+    timeout_ms: 500                             # Hard timeout (ms) for pre-turn Layer-4 ambiguity routing (50..30000).
+    worker_compression_timeout_ms: 2500         # Hard timeout (ms) for oversized worker-response executive compression (100..60000).
 
   # Runtime-owned model-provider failover policy.
   # Strands first performs bounded same-provider retry. If the provider remains

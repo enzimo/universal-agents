@@ -814,6 +814,10 @@ class UniversalAgent(BaseModel):
         default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.prompt_caching.value),
         description=LLM_DEFAULTS.prompt_caching.description,
     )
+    system1: Dict[str, Any] = Field(
+        default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.system1.value),
+        description=LLM_DEFAULTS.system1.description,
+    )
     timed_wait_limits: TimedWaitLimits = Field(
         default_factory=TimedWaitLimits,
         description=(
