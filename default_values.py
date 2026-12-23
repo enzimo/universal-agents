@@ -1472,6 +1472,11 @@ class InteractiveAppDefaultValues:
             onboarding_overridable=False,
         )
     )
+    internal_website_workspace_api_enabled: DefaultValue[bool] = default_value(
+        False,
+        "Whether the internal website exposes the bearer-authenticated /api/workspace/* API for an external workspace server.",
+        onboarding_overridable=False,
+    )
     group_policy: DefaultValue[str] = default_value(
         "mention",
         "Default group-chat policy for Telegram and Discord adapters.",

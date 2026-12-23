@@ -1,0 +1,436 @@
+"""Scoped bearer session store and authorization helpers for /api/workspace/*.
+
+Workspace bearer sessions are strictly isolated from browser Web Chat sessions
+(``WebsiteAccessHandlers._web_chat_sessions``):
+
+- Tokens are stored keyed only by SHA-256 digest so raw bearer secrets never sit
+  in dictionary keys, tracebacks, or logs.
+- Each user is capped independently (``MAX_SESSIONS_PER_USER``); hitting a
+  user's cap evicts only that user's oldest session, and hitting the global cap
+  (``MAX_WORKSPACE_SESSIONS``) refuses new issuance with 503 instead of evicting
+  other users.
+- Underlying UA Web Chat token revocation is rechecked via a read-only lookup
+  on ``GET /api/workspace/session`` and at a bounded interval on regular calls
+  and SSE ticks, revoking every workspace session bound to that token.
+- Route contexts always use ``chat_id=WEB_CHAT_CHAT_ID`` ('web-chat') over an
+  existing owner-verified Web Chat thread and never fabricate synthetic session
+  keys.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+import hashlib
+import logging
+import secrets
+import threading
+import time
+
+from aiohttp import web
+
+from assistant_gateway.application.route_context import GatewayRouteContextV1
+from assistant_gateway.application.website_application import (
+    WEB_CHAT_CHAT_ID,
+    WebsiteGatewayApplication,
+)
+from assistant_gateway.interactive_apps.website_handlers.off_loop import (
+    take_checked_person,
+)
+from assistant_gateway.interactive_apps.website_support import (
+    WebChatSession,
+    _WEB_CHAT_SESSION_TTL_SECONDS,
+)
+from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
+
+LOGGER = logging.getLogger(__name__)
+
+WORKSPACE_BEARER_PREFIX = "uaws_"
+WORKSPACE_SESSION_TTL_SECONDS = _WEB_CHAT_SESSION_TTL_SECONDS
+MAX_WORKSPACE_SESSIONS = 1024
+MAX_SESSIONS_PER_USER = 16
+DEFAULT_TOKEN_RECHECK_INTERVAL_SECONDS = 60.0
+
+
+class WorkspaceSessionCapacityError(RuntimeError):
+    """Raised when the global workspace session store has reached capacity."""
+
+
+@dataclass(frozen=True)
+class WorkspaceSession:
+    """In-memory bearer session issued for an authenticated UA Web Chat user."""
+
+    canonical_user_id: str
+    display_name: str | None
+    expires_at: float
+    created_at: float
+    source_token_id: str | None = None
+    last_token_check_at: float = 0.0
+
+
+def _token_digest(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+class WorkspaceSessionStore:
+    """Thread-safe, bounded, SHA-256-keyed store for external workspace bearer tokens."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: int = WORKSPACE_SESSION_TTL_SECONDS,
+        max_sessions: int = MAX_WORKSPACE_SESSIONS,
+        max_sessions_per_user: int = MAX_SESSIONS_PER_USER,
+        clock: Callable[[], float] = time.time,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self._ttl_seconds = max(1, int(ttl_seconds))
+        self._max_sessions = max(1, int(max_sessions))
+        self._max_sessions_per_user = max(1, int(max_sessions_per_user))
+        self._clock = clock
+        self._logger = logger or LOGGER
+        self._lock = threading.Lock()
+        self._sessions: dict[str, WorkspaceSession] = {}
+
+    def issue(
+        self,
+        *,
+        canonical_user_id: str,
+        display_name: str | None,
+        source_token_id: str | None = None,
+    ) -> tuple[str, WorkspaceSession]:
+        """Issue a new bearer token, enforcing per-user and global session caps."""
+
+        now = float(self._clock())
+        raw_token = f"{WORKSPACE_BEARER_PREFIX}{secrets.token_urlsafe(32)}"
+        digest = _token_digest(raw_token)
+        session = WorkspaceSession(
+            canonical_user_id=canonical_user_id,
+            display_name=display_name,
+            expires_at=float(int(now) + self._ttl_seconds),
+            created_at=now,
+            source_token_id=source_token_id,
+            last_token_check_at=now,
+        )
+        with self._lock:
+            self._prune_locked(now)
+            user_digests = [
+                (item.created_at, key)
+                for key, item in self._sessions.items()
+                if item.canonical_user_id == canonical_user_id
+            ]
+            if len(user_digests) >= self._max_sessions_per_user:
+                user_digests.sort()
+                evict_count = len(user_digests) - self._max_sessions_per_user + 1
+                for _, old_digest in user_digests[:evict_count]:
+                    self._sessions.pop(old_digest, None)
+            if len(self._sessions) >= self._max_sessions:
+                self._logger.warning(
+                    "Workspace session capacity reached; refusing new session without "
+                    "evicting other users. event=workspace_api_session_capacity_exceeded "
+                    "canonical_user_id=%s active_sessions=%d max_sessions=%d",
+                    canonical_user_id,
+                    len(self._sessions),
+                    self._max_sessions,
+                )
+                raise WorkspaceSessionCapacityError(
+                    "Workspace session capacity reached. Retry after closing an unused session."
+                )
+            self._sessions[digest] = session
+        return raw_token, session
+
+    def lookup(self, raw_token: str) -> WorkspaceSession | None:
+        """Return the active WorkspaceSession for ``raw_token``, or None if missing/expired."""
+
+        if not raw_token:
+            return None
+        digest = _token_digest(raw_token)
+        now = float(self._clock())
+        with self._lock:
+            session = self._sessions.get(digest)
+            if session is None:
+                return None
+            if session.expires_at <= now:
+                self._sessions.pop(digest, None)
+                return None
+            return session
+
+    def touch_token_check(self, raw_token: str, *, checked_at: float | None = None) -> None:
+        """Record when the underlying UA Web Chat token was last verified active."""
+
+        if not raw_token:
+            return
+        digest = _token_digest(raw_token)
+        now = float(self._clock() if checked_at is None else checked_at)
+        with self._lock:
+            session = self._sessions.get(digest)
+            if session is not None:
+                self._sessions[digest] = replace(session, last_token_check_at=now)
+
+    def revoke(self, raw_token: str) -> WorkspaceSession | None:
+        """Revoke one bearer session and return it if present."""
+
+        if not raw_token:
+            return None
+        digest = _token_digest(raw_token)
+        with self._lock:
+            return self._sessions.pop(digest, None)
+
+    def revoke_source_token(
+        self, canonical_user_id: str, source_token_id: str
+    ) -> int:
+        """Revoke every workspace session issued from a revoked UA Web Chat token."""
+
+        if not canonical_user_id or not source_token_id:
+            return 0
+        with self._lock:
+            stale = [
+                digest
+                for digest, session in self._sessions.items()
+                if session.canonical_user_id == canonical_user_id
+                and session.source_token_id == source_token_id
+            ]
+            for digest in stale:
+                self._sessions.pop(digest, None)
+            return len(stale)
+
+    def revoke_user(self, canonical_user_id: str) -> int:
+        """Revoke every workspace session belonging to a disabled or removed user."""
+
+        if not canonical_user_id:
+            return 0
+        with self._lock:
+            stale = [
+                digest
+                for digest, session in self._sessions.items()
+                if session.canonical_user_id == canonical_user_id
+            ]
+            for digest in stale:
+                self._sessions.pop(digest, None)
+            return len(stale)
+
+    def prune(self) -> int:
+        """Drop expired sessions and return how many were removed."""
+
+        now = float(self._clock())
+        with self._lock:
+            return self._prune_locked(now)
+
+    def count(self) -> int:
+        """Return the number of currently stored sessions (for diagnostics/tests)."""
+
+        with self._lock:
+            return len(self._sessions)
+
+    def _prune_locked(self, now: float) -> int:
+        expired = [
+            digest
+            for digest, session in self._sessions.items()
+            if session.expires_at <= now
+        ]
+        for digest in expired:
+            self._sessions.pop(digest, None)
+        return len(expired)
+
+
+class WorkspaceAuthSupport:
+    """Authenticate and scope /api/workspace/* requests over isolated bearer sessions."""
+
+    def __init__(
+        self,
+        *,
+        application: WebsiteGatewayApplication,
+        sessions: WorkspaceSessionStore | None = None,
+        token_recheck_interval_seconds: float = DEFAULT_TOKEN_RECHECK_INTERVAL_SECONDS,
+        on_session_revoked: Callable[[str], None] | None = None,
+        clock: Callable[[], float] = time.time,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.application = application
+        self.sessions = sessions or WorkspaceSessionStore(clock=clock, logger=logger)
+        self._token_recheck_interval_seconds = max(
+            0.0, float(token_recheck_interval_seconds)
+        )
+        self._on_session_revoked = on_session_revoked
+        self._clock = clock
+        self._logger = logger or LOGGER
+        self.channel_name = DELIVERY_CHANNEL_WEBSITE
+
+    @staticmethod
+    def extract_bearer_token(request: web.Request) -> str:
+        """Extract only an Authorization: Bearer token; ignore cookies and browser headers."""
+
+        auth_header = str(request.headers.get("Authorization") or "").strip()
+        if not auth_header.lower().startswith("bearer "):
+            return ""
+        return auth_header[7:].strip()
+
+    def session_person(self, request: web.Request) -> str | None:
+        """In-memory person lookup for check_signed_in_person middleware (no DB I/O)."""
+
+        token = self.extract_bearer_token(request)
+        if not token:
+            return None
+        session = self.sessions.lookup(token)
+        if session is None:
+            return None
+        return session.canonical_user_id
+
+    def require_workspace_session(
+        self,
+        request: web.Request,
+        *,
+        allow_enrollment_pending: bool = False,
+        force_token_recheck: bool = False,
+    ) -> WebChatSession:
+        """Validate bearer session, active user status, and underlying token standing."""
+
+        _ = allow_enrollment_pending
+        raw_token = self.extract_bearer_token(request)
+        session = self.sessions.lookup(raw_token)
+        if session is None:
+            raise web.HTTPUnauthorized(
+                text="Workspace bearer session is missing, invalid, or expired."
+            )
+        checked_active = take_checked_person(request, session.canonical_user_id)
+        if checked_active is False:
+            self._invalidate_user(session.canonical_user_id)
+            raise web.HTTPUnauthorized(
+                text="Workspace user is disabled or no longer has team access."
+            )
+        now = float(self._clock())
+        needs_token_check = force_token_recheck or (
+            session.source_token_id is not None
+            and (now - session.last_token_check_at)
+            >= self._token_recheck_interval_seconds
+        )
+        if needs_token_check:
+            if not self.application.identity.is_workspace_token_active(
+                session.canonical_user_id,
+                session.source_token_id,
+            ):
+                if session.source_token_id:
+                    self._invalidate_source_token(
+                        session.canonical_user_id, session.source_token_id
+                    )
+                else:
+                    self._invalidate_user(session.canonical_user_id)
+                raise web.HTTPUnauthorized(
+                    text="Workspace user or issuing Web Chat token is no longer active."
+                )
+            self.sessions.touch_token_check(raw_token, checked_at=now)
+        elif checked_active is None:
+            if not self.application.identity.is_web_chat_user_active(
+                session.canonical_user_id
+            ):
+                self._invalidate_user(session.canonical_user_id)
+                raise web.HTTPUnauthorized(
+                    text="Workspace user is disabled or no longer has team access."
+                )
+        return WebChatSession(
+            expires_at=session.expires_at,
+            auth_kind="user",
+            permission_csrf_token="",
+            canonical_user_id=session.canonical_user_id,
+            display_name=session.display_name,
+            credential_kind="user_token",
+            enrollment_required=False,
+            enrollment_label="",
+        )
+
+    def resolve_roles(self, canonical_user_id: str) -> tuple[str, ...]:
+        """Look up the user's current active team roles on every call (never cached)."""
+
+        access_inbox = getattr(self.application, "access_inbox", None)
+        person_lookup = getattr(access_inbox, "person", None)
+        if callable(person_lookup):
+            person = person_lookup(canonical_user_id)
+            if person is None:
+                return ()
+            return tuple(str(role) for role in getattr(person, "roles", ()))
+        return ()
+
+    def default_session_key(self, owner: str) -> str | None:
+        """Return the owner's most recent existing Web Chat thread without creating one."""
+
+        threads = self.application.sessions.list_web_chat_threads(
+            owner_canonical_user_id=owner,
+            limit=1,
+            include_last_message=False,
+        )
+        for thread in threads:
+            candidate = str(getattr(thread, "session_key", "") or "").strip()
+            if candidate and self.application.sessions.can_access_web_chat_session(
+                session_key=candidate,
+                owner_canonical_user_id=owner,
+                allow_missing=False,
+            ):
+                return candidate
+        return None
+
+    def permission_api_context(
+        self,
+        request: web.Request,
+        web_session: WebChatSession,
+        *,
+        session_key: str,
+    ) -> GatewayRouteContextV1:
+        """Build an owner-checked route context over an existing Web Chat thread."""
+
+        _ = request
+        owner = str(web_session.canonical_user_id or "").strip()
+        if not owner:
+            raise web.HTTPForbidden(
+                text="Sign in with a registered user account to use this endpoint."
+            )
+        normalized_key = str(session_key or "").strip()
+        if not normalized_key or not self.application.sessions.can_access_web_chat_session(
+            session_key=normalized_key,
+            owner_canonical_user_id=owner,
+            allow_missing=False,
+        ):
+            raise web.HTTPNotFound(text="Thread not found.")
+        return GatewayRouteContextV1(
+            session_key=normalized_key,
+            channel_name=self.channel_name,
+            user_id=owner,
+            chat_id=WEB_CHAT_CHAT_ID,
+            canonical_user_id=owner,
+        )
+
+    def _invalidate_source_token(
+        self, canonical_user_id: str, source_token_id: str
+    ) -> None:
+        revoked = self.sessions.revoke_source_token(canonical_user_id, source_token_id)
+        self._logger.info(
+            "Revoked workspace sessions after issuing token became inactive. "
+            "event=workspace_api_source_token_revoked canonical_user_id=%s revoked_count=%d",
+            canonical_user_id,
+            revoked,
+        )
+        if self._on_session_revoked is not None:
+            self._on_session_revoked(canonical_user_id)
+
+    def _invalidate_user(self, canonical_user_id: str) -> None:
+        revoked = self.sessions.revoke_user(canonical_user_id)
+        self._logger.info(
+            "Revoked workspace sessions after user became inactive. "
+            "event=workspace_api_user_revoked canonical_user_id=%s revoked_count=%d",
+            canonical_user_id,
+            revoked,
+        )
+        if self._on_session_revoked is not None:
+            self._on_session_revoked(canonical_user_id)
+
+
+__all__ = [
+    "DEFAULT_TOKEN_RECHECK_INTERVAL_SECONDS",
+    "MAX_SESSIONS_PER_USER",
+    "MAX_WORKSPACE_SESSIONS",
+    "WORKSPACE_BEARER_PREFIX",
+    "WORKSPACE_SESSION_TTL_SECONDS",
+    "WorkspaceAuthSupport",
+    "WorkspaceSession",
+    "WorkspaceSessionCapacityError",
+    "WorkspaceSessionStore",
+]

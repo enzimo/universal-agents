@@ -309,6 +309,57 @@ class WebsiteIdentityApplication:
             credential_kind="bootstrap_token",
         )
 
+    def authenticate_workspace_token(
+        self,
+        raw_token: str,
+    ) -> GatewayWebChatIdentity | None:
+        """Resolve a registered user's Web Chat token or detect a bootstrap token without burning invites."""
+
+        resolver_with_id = getattr(self._identity, "resolve_web_token_with_id", None)
+        if callable(resolver_with_id):
+            resolved_pair = resolver_with_id(raw_token)
+            if resolved_pair is not None:
+                resolved_user, token_id = resolved_pair
+                return GatewayWebChatIdentity(
+                    auth_kind="user",
+                    canonical_user_id=resolved_user.user.canonical_user_id,
+                    display_name=resolved_user.user.display_name,
+                    credential_kind="user_token",
+                    source_token_id=token_id,
+                )
+        else:
+            resolved_user = self._identity.resolve_web_token(raw_token)
+            if resolved_user is not None:
+                return GatewayWebChatIdentity(
+                    auth_kind="user",
+                    canonical_user_id=resolved_user.user.canonical_user_id,
+                    display_name=resolved_user.user.display_name,
+                    credential_kind="user_token",
+                )
+        expected = str(self._bootstrap_tokens.read() or "").strip()
+        if not expected or not hmac.compare_digest(str(raw_token or ""), expected):
+            return None
+        return GatewayWebChatIdentity(
+            auth_kind="bootstrap",
+            canonical_user_id=self._settings.bootstrap_canonical_user_id,
+            display_name=self._settings.bootstrap_display_name,
+            credential_kind="bootstrap_token",
+        )
+
+    def is_workspace_token_active(
+        self,
+        canonical_user_id: str,
+        source_token_id: str | None = None,
+    ) -> bool:
+        if not self._identity.is_web_chat_user_active(canonical_user_id):
+            return False
+        if not source_token_id:
+            return True
+        token_checker = getattr(self._identity, "is_web_user_token_active", None)
+        if callable(token_checker):
+            return bool(token_checker(canonical_user_id, source_token_id))
+        return True
+
     def issue_web_user_enrollment_token(
         self,
         *,

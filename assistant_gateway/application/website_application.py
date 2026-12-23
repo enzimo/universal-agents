@@ -1011,6 +1011,7 @@ class GatewayWebChatIdentity:
     credential_kind: str = "bootstrap_token"
     enrollment_required: bool = False
     enrollment_label: str = ""
+    source_token_id: str | None = None
 
 
 class IssuedWebEnrollmentTokenV1(WebsiteContractV1):
@@ -1126,6 +1127,19 @@ class WebIdentityApplication(Protocol):
         raw_token: str,
     ) -> GatewayWebChatIdentity | None:
         """Authenticate a configured bootstrap token or persisted user token."""
+
+    def authenticate_workspace_token(
+        self,
+        raw_token: str,
+    ) -> GatewayWebChatIdentity | None:
+        """Authenticate a persisted user token or identify a bootstrap token without consuming invites."""
+
+    def is_workspace_token_active(
+        self,
+        canonical_user_id: str,
+        source_token_id: str | None = None,
+    ) -> bool:
+        """Read-only check that the user and optional issuing Web Chat token remain active."""
 
     def issue_web_user_enrollment_token(
         self,

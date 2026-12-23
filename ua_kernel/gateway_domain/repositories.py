@@ -782,6 +782,13 @@ class IdentityRepository(Protocol):
         now_utc: str | None = None,
     ) -> GatewayUserWebTokenRecord | None: ...
 
+    def list_web_user_tokens(
+        self,
+        canonical_user_id: str,
+        *,
+        status: str | None = None,
+    ) -> list[GatewayUserWebTokenRecord]: ...
+
     def activate_web_user_token(
         self,
         *,
