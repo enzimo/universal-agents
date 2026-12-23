@@ -668,6 +668,8 @@ def create_focused_conversation(
         ]
         synopsis["summary_markdown"] = summary_markdown
 
+        from storage.conversation_repository import thread_subject_preview
+
         new_conversation_id = _new_conversation_id()
         seed_task_id = new_id("focus_conv_seed")
         thread = agent.stores.conversation_store.ensure_thread(
@@ -681,7 +683,7 @@ def create_focused_conversation(
             ),
             requester_id=None,
             root_task_id=seed_task_id,
-            subject_preview=resolved_title[:160],
+            subject_preview=thread_subject_preview(resolved_title),
         )
         epoch = agent.stores.conversation_store.commit_context_epoch(
             conversation_id=new_conversation_id,

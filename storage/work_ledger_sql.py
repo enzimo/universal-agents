@@ -848,6 +848,19 @@ def get_ledger_task_by_number_on_conn(
     return None if raw is None else _row_to_task(raw)
 
 
+@dataclass(frozen=True)
+class PersonSubtaskLedgerRecord:
+    """Bounded person-scoped delegated subtask entry joined with its parent task number."""
+
+    task_number: int
+    task_id: str
+    label: WorkLedgerLabelRow
+
+    @property
+    def qualified_label(self) -> str:
+        return f"{format_task_label(self.task_number)}.{self.label.label}"
+
+
 def list_ledger_tasks_on_conn(
     conn: Any,
     dialect: SqlDialect,
@@ -868,6 +881,110 @@ def list_ledger_tasks_on_conn(
         (team_id, owner_agent_id),
     ).fetchall()
     return [_row_to_task(r) for r in rows]
+
+
+def list_ledger_tasks_for_person_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    person_ref: str,
+    completed_since_utc: Optional[str] = None,
+    limit: int = 12,
+) -> list[WorkLedgerTaskRow]:
+    """Return active or recently updated WorkLedger tasks for one verified person, bounded in SQL."""
+
+    clean_person = str(person_ref or "").strip()
+    if not clean_person:
+        return []
+    safe_limit = max(1, min(int(limit or 12), 50))
+    b = dialect.bind
+    if completed_since_utc:
+        activity_sql = f"(state IN {_TASK_OPEN_STATES_SQL} OR updated_at >= {b})"
+        params: tuple[Any, ...] = (team_id, owner_agent_id, clean_person, completed_since_utc, safe_limit)
+    else:
+        activity_sql = f"state IN {_TASK_OPEN_STATES_SQL}"
+        params = (team_id, owner_agent_id, clean_person, safe_limit)
+    rows = conn.execute(
+        f"""
+        SELECT {_TASK_COLS}
+        FROM agent_work_ledger_tasks
+        WHERE team_id = {b}
+          AND owner_agent_id = {b}
+          AND person_ref = {b}
+          AND {activity_sql}
+        ORDER BY CASE WHEN state IN {_TASK_OPEN_STATES_SQL} THEN 0 ELSE 1 END ASC,
+                 updated_at DESC,
+                 task_number DESC
+        LIMIT {b}
+        """,
+        params,
+    ).fetchall()
+    return [_row_to_task(r) for r in rows]
+
+
+def list_ledger_subtask_labels_for_person_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    person_ref: str,
+    completed_since_utc: Optional[str] = None,
+    limit: int = 12,
+) -> list[PersonSubtaskLedgerRecord]:
+    """Return active or recently updated delegated subtask labels for one verified person, bounded in SQL."""
+
+    clean_person = str(person_ref or "").strip()
+    if not clean_person:
+        return []
+    safe_limit = max(1, min(int(limit or 12), 50))
+    b = dialect.bind
+    if completed_since_utc:
+        activity_sql = f"(l.state IN {_LABEL_OPEN_STATES_SQL} OR l.updated_at >= {b})"
+        params: tuple[Any, ...] = (
+            team_id,
+            owner_agent_id,
+            LABEL_KIND_SUBTASK,
+            clean_person,
+            completed_since_utc,
+            safe_limit,
+        )
+    else:
+        activity_sql = f"l.state IN {_LABEL_OPEN_STATES_SQL}"
+        params = (team_id, owner_agent_id, LABEL_KIND_SUBTASK, clean_person, safe_limit)
+    rows = conn.execute(
+        f"""
+        SELECT t.task_number,
+               l.team_id, l.owner_agent_id, l.task_id, l.label_kind, l.label_number,
+               l.record_id, l.idempotency_key, l.state, l.summary, l.metadata_json,
+               l.created_at, l.updated_at, l.last_event_seq
+        FROM agent_work_ledger_labels l
+        INNER JOIN agent_work_ledger_tasks t
+          ON t.team_id = l.team_id
+         AND t.owner_agent_id = l.owner_agent_id
+         AND t.task_id = l.task_id
+        WHERE l.team_id = {b}
+          AND l.owner_agent_id = {b}
+          AND l.label_kind = {b}
+          AND t.person_ref = {b}
+          AND {activity_sql}
+        ORDER BY CASE WHEN l.state IN {_LABEL_OPEN_STATES_SQL} THEN 0 ELSE 1 END ASC,
+                 l.updated_at DESC,
+                 l.label_number DESC
+        LIMIT {b}
+        """,
+        params,
+    ).fetchall()
+    return [
+        PersonSubtaskLedgerRecord(
+            task_number=int(r[0]),
+            task_id=str(r[3]),
+            label=_row_to_label(r[1:]),
+        )
+        for r in rows
+    ]
 
 
 def list_visible_ledger_task_ids_on_conn(

@@ -75,6 +75,17 @@ MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20
 _UNSET: Any = object()
 
 
+def thread_subject_preview(text: Optional[str], *, max_chars: int = 160) -> Optional[str]:
+    """Redact secrets before cutting a thread's subject preview to ``max_chars``."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return None
+    redacted = redact_text(cleaned).strip()
+    if not redacted:
+        return None
+    return redacted[: max(1, int(max_chars))] or None
+
+
 def _strip_inactive_artifact_paths(value: Any, inactive_paths: set[str]) -> Any:
     """Remove references to inactive/purged artifact paths from structured epoch payloads."""
     if not inactive_paths or value is None:
@@ -5443,7 +5454,7 @@ def prune_conversation_turns_for_cleanup_in_tx(
         "summarized_through_turn_index = 0, compaction_state_json = NULL, last_compacted_at = NULL, "
         f"subject_preview = {p}, root_task_id = {p} WHERE conversation_id = {p}",
         (
-            str(remaining["problem_text"]).strip()[:160] or None,
+            thread_subject_preview(str(remaining["problem_text"])),
             str(remaining["task_id"]),
             conversation_id,
         ),

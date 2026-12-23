@@ -16,7 +16,7 @@ from id_generation import (
     operational_id,
 )
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
-from ua_kernel.redaction import redact_text
+from storage.conversation_repository import thread_subject_preview
 from custom_messages.system_schedules import (
     internal_delivery_modes,
     internal_schedule_name_prefixes,
@@ -140,7 +140,7 @@ def ensure_dedicated_schedule_conversation(
         requester_name=getattr(source_meta, "from_agent_name", None) if source_meta is not None else getattr(meta, "from_agent_name", None),
         requester_id=getattr(source_header, "from_agent_id", None) if source_header is not None else None,
         root_task_id=seed_task_id,
-        subject_preview=redact_text(title)[:160],
+        subject_preview=thread_subject_preview(title),
     )
     seed_turn = conversation_store.append_turn(
         conversation_id=target_conversation_id,

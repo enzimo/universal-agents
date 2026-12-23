@@ -1108,3 +1108,82 @@ def test_search_past_threads_redacts_before_truncation_prioritizes_tags_and_repo
     assert capped["threads"] == []
     assert capped["scan_truncated"] is True
     assert capped["scanned_count"] == 3
+
+
+def test_c06_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> None:
+    """C06: PostgreSQL SQL for person-scoped active plans and work-ledger tasks uses %s binds and SQL LIMIT."""
+    from contextlib import contextmanager
+    from storage.plan_repository import PostgresPlanRepository
+    from storage.work_ledger_sql import (
+        list_ledger_subtask_labels_for_person_on_conn,
+        list_ledger_tasks_for_person_on_conn,
+    )
+
+    # 1. PostgresPlanRepository.list_active_plans_for_person
+    plan_conn = _ScriptedPgConn(
+        [
+            (1,),  # table_exists(objectives)
+            (1,),  # table_exists(conversation_threads)
+            [
+                (
+                    "plan_1",
+                    "lead_1",
+                    "Lead",
+                    "team_1",
+                    "TeamArchitect",
+                    "root_1",
+                    "conv_1",
+                    "obj_1",
+                    "Ship release",
+                    "executing",
+                    "2026-12-20T00:00:00Z",
+                    "2026-12-22T00:00:00Z",
+                )
+            ],
+        ]
+    )
+    pg_plan_repo = object.__new__(PostgresPlanRepository)
+
+    @contextmanager
+    def _connect_plan():
+        yield plan_conn
+
+    pg_plan_repo._connect = _connect_plan  # type: ignore[method-assign]
+    plans = pg_plan_repo.list_active_plans_for_person(limit=5, owner_agent_id="lead_1", person_id="alice")
+    assert len(plans) == 1 and plans[0].plan_id == "plan_1"
+    plan_sql, plan_params = plan_conn.statements[-1]
+    assert "%s" in plan_sql and "?" not in plan_sql
+    assert "LIMIT %s" in plan_sql
+    assert "objectives" in plan_sql and "conversation_threads" in plan_sql
+    assert plan_params == ("lead_1", "alice", 5)
+
+    # 2. list_ledger_tasks_for_person_on_conn & list_ledger_subtask_labels_for_person_on_conn on POSTGRES
+    ledger_conn = _ScriptedPgConn([[], []])
+    assert (
+        list_ledger_tasks_for_person_on_conn(
+            ledger_conn,
+            POSTGRES,
+            team_id="team_1",
+            owner_agent_id="lead_1",
+            person_ref="alice",
+            completed_since_utc="2026-12-21T00:00:00Z",
+            limit=6,
+        )
+        == []
+    )
+    assert (
+        list_ledger_subtask_labels_for_person_on_conn(
+            ledger_conn,
+            POSTGRES,
+            team_id="team_1",
+            owner_agent_id="lead_1",
+            person_ref="alice",
+            completed_since_utc="2026-12-21T00:00:00Z",
+            limit=6,
+        )
+        == []
+    )
+    for sql, params in ledger_conn.statements:
+        assert "%s" in sql and "?" not in sql
+        assert "LIMIT %s" in sql
+        assert "alice" in params and 6 in params

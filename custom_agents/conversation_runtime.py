@@ -79,7 +79,6 @@ from custom_messages.contracts.routing_v1 import (
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task
-from ua_kernel.redaction import redact_text
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
@@ -87,7 +86,7 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
-from storage.conversation_repository import is_memory_review_turn
+from storage.conversation_repository import is_memory_review_turn, thread_subject_preview
 
 logger = logging.getLogger(__name__)
 
@@ -240,7 +239,7 @@ def ensure_task_conversation_context(
     normalized_meta = msg_meta.model_copy(deep=True) if msg_meta else MessageMeta()
     requester_name = getattr(normalized_meta, "from_agent_name", None)
     requester_id = getattr(msg_header, "from_agent_id", None)
-    subject_preview = redact_text((task_request.problem_statement or "").strip())[:160] or None
+    subject_preview = thread_subject_preview(task_request.problem_statement)
     gateway_context = getattr(normalized_meta, "gateway_context", None)
     owner_canonical_user_id = str(owner_person_id or "").strip() or None
 

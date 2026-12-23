@@ -329,3 +329,116 @@ def test_c17_subject_preview_redacts_before_truncation_and_on_recent_thread_read
     legacy_row = next(r for r in recent if r["conversation_id"] == "conv_c17_legacy")
     assert "sk-proj-" not in legacy_row["subject_preview"]
     assert "[REDACTED]" in legacy_row["subject_preview"]
+
+
+def test_c20_partial_cleanup_and_focused_conversation_redact_before_160_cut(tmp_path: Path, monkeypatch) -> None:
+    """C20: Partial cleanup rewrite and create_focused_conversation redact secrets crossing char 160 before cutting."""
+    import json
+    from types import SimpleNamespace
+    from custom_messages.contracts.routing_v1 import MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_tools.providers import context_memory as cm
+    from storage.conversation_repository import prune_conversation_turns_for_cleanup_in_tx
+    from storage.sql_dialect import SQLITE
+
+    store = _store(tmp_path)
+    secret = "sk-proj-1234567890abcdef1234567890abcdef1234567890"
+    boundary_text = ("B" * 145) + " " + secret + " extra details"
+    assert len(boundary_text[:160]) == 160
+
+    # 1. Partial history clean-up rewrites subject_preview from the first remaining turn.
+    store.ensure_thread(
+        conversation_id="conv_c20_prune",
+        team_id="team_test",
+        owner_canonical_user_id="user_a",
+        owner_agent_id="agent_1",
+        owner_agent_name="TeamLead",
+        requester_name="Alice",
+        requester_id="user_a",
+        root_task_id="task_c20_t1",
+        subject_preview="Safe initial title",
+    )
+    store.append_turn(
+        conversation_id="conv_c20_prune",
+        task_id="task_c20_t1",
+        followup_to_task_id=None,
+        owner_agent_id="agent_1",
+        requester_name="Alice",
+        requester_id="user_a",
+        correlation_id="c_t1",
+        problem_text="Safe initial request",
+        task_status="completed",
+        owner_canonical_user_id="user_a",
+    )
+    store.append_turn(
+        conversation_id="conv_c20_prune",
+        task_id="task_c20_t2",
+        followup_to_task_id="task_c20_t1",
+        owner_agent_id="agent_1",
+        requester_name="Alice",
+        requester_id="user_a",
+        correlation_id="c_t2",
+        problem_text=boundary_text,
+        task_status="completed",
+        owner_canonical_user_id="user_a",
+    )
+    repo = store._repository
+    with repo._connect() as conn:
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        pruned, _counts = prune_conversation_turns_for_cleanup_in_tx(
+            conn,
+            SQLITE,
+            conversation_id="conv_c20_prune",
+            through_turn_index=1,
+            selected_at="2099-01-01T00:00:00+00:00",
+            keep_from=None,
+            existing_tables=tables,
+        )
+        conn.commit()
+    assert pruned is True
+    thread_after = store.get_thread("conv_c20_prune")
+    assert thread_after is not None
+    assert "sk-proj-" not in str(thread_after.get("subject_preview") or "")
+    assert "[REDACTED]" in str(thread_after.get("subject_preview") or "")
+
+    recent = store.list_recent_threads_for_person(owner_canonical_user_id="user_a", limit=10)
+    row = next(r for r in recent if r["conversation_id"] == "conv_c20_prune")
+    assert "sk-proj-" not in row["subject_preview"]
+    snap = store.get_thread_reference_snapshot("conv_c20_prune")
+    assert snap is not None and "sk-proj-" not in snap["title"]
+
+    # 2. create_focused_conversation redacts a title with a key crossing char 160 before cutting.
+    fake_task_info = SimpleNamespace(
+        task=Task(task_id="task_c20_cur", task_type=MessageMetaType.REQUEST, problem_statement="Focus"),
+        meta=MessageMeta(conversation_id="conv_c20_prune", from_agent_name="Alice"),
+    )
+    fake_agent = SimpleNamespace(
+        id="agent_1",
+        team_id="team_test",
+        named_agent_type="TeamArchitect",
+        stores=SimpleNamespace(conversation_store=store),
+        task_manager=SimpleNamespace(
+            current_task_id="task_c20_cur",
+            get_task_info=lambda tid: fake_task_info if tid == "task_c20_cur" else None,
+        ),
+    )
+    monkeypatch.setattr(cm, "get_agent_ref", lambda: fake_agent)
+    monkeypatch.setattr(cm, "_current_private_history_owner", lambda _agent: "user_a")
+    monkeypatch.setattr(cm, "_conversation_owner_denial", lambda _agent, **_kw: None)
+
+    raw_focus = cm.create_focused_conversation(
+        title=boundary_text,
+        summary="Focused summary",
+        source_conversation_id="conv_c20_prune",
+        source_turn_indices_json="[2]",
+    )
+    focus_data = json.loads(raw_focus)
+    new_cid = focus_data["conversation_id"]
+    focused_thread = store.get_thread(new_cid)
+    assert focused_thread is not None
+    assert "sk-proj-" not in str(focused_thread.get("subject_preview") or "")
+    assert "[REDACTED]" in str(focused_thread.get("subject_preview") or "")

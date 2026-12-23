@@ -36,6 +36,7 @@ from storage.work_ledger_sql import (
     LABEL_KIND_REPORT,
     LABEL_KIND_SUBTASK,
     LABEL_PREFIX_BY_KIND,
+    PersonSubtaskLedgerRecord,
     ScopedLedgerEventsPage,
     VALID_LABEL_KINDS,
     WorkLedgerApplyResult,
@@ -637,6 +638,51 @@ class WorkLedger:
         if scope is None:
             return tasks
         return [task for task in tasks if is_task_visible(task, scope)]
+
+    def list_tasks_for_person(
+        self,
+        *,
+        scope: LedgerVisibilityScope,
+        completed_since_utc: Optional[str] = None,
+        limit: int = 12,
+    ) -> list[WorkLedgerTaskRow]:
+        """Return bounded active/recent tasks for ``scope.verified_person_ref`` directly via SQL."""
+
+        person_ref = str(scope.verified_person_ref or "").strip()
+        if not person_ref:
+            return []
+        tasks = list(
+            self._repository.list_work_ledger_tasks_for_person(
+                team_id=self.team_id,
+                owner_agent_id=self.owner_agent_id,
+                person_ref=person_ref,
+                completed_since_utc=completed_since_utc,
+                limit=limit,
+            )
+        )
+        return [task for task in tasks if is_task_visible(task, scope)]
+
+    def list_subtask_labels_for_person(
+        self,
+        *,
+        scope: LedgerVisibilityScope,
+        completed_since_utc: Optional[str] = None,
+        limit: int = 12,
+    ) -> list[PersonSubtaskLedgerRecord]:
+        """Return bounded active/recent delegated subtask labels for ``scope.verified_person_ref`` via SQL."""
+
+        person_ref = str(scope.verified_person_ref or "").strip()
+        if not person_ref or not scope.is_team_lead:
+            return []
+        return list(
+            self._repository.list_work_ledger_subtask_labels_for_person(
+                team_id=self.team_id,
+                owner_agent_id=self.owner_agent_id,
+                person_ref=person_ref,
+                completed_since_utc=completed_since_utc,
+                limit=limit,
+            )
+        )
 
     def get_label(
         self, *, task_id: str, label_kind: str, label_number: int
