@@ -229,6 +229,7 @@ class UserEventStream:
         self._last_error_logged_at: dict[str, float] = {}
         self._inflight_refresh: asyncio.Task[None] | None = None
         self._inflight_force_all: bool = False
+        self._inflight_dirty_gen: int = 0
 
         # Current authoritative snapshots for snapshot-diffed domains.
         self._thread_status_digest: str | None = None
@@ -531,15 +532,16 @@ class WorkspaceEventBroker:
         force_all: bool = False,
         baseline_only: bool = False,
     ) -> UserEventStream:
-        """Run one deduplicated domain refresh for ``owner`` with probes outside the lock (F9/C26/C27)."""
+        """Run one deduplicated domain refresh for ``owner`` with probes outside the lock (F9/C26/C27/C30)."""
 
         stream = self.stream_for(owner)
-        repeats = 0
+        dirty_repeats = 0
+        force_all_waits = 0
         while not self._closing:
             inflight = stream._inflight_refresh
             if inflight is not None and not inflight.done():
                 inflight_was_full = stream._inflight_force_all
-                seen_dirty_gen = stream._dirty_generation
+                seen_dirty_gen = stream._inflight_dirty_gen
                 try:
                     await asyncio.shield(inflight)
                 except asyncio.CancelledError:
@@ -550,18 +552,18 @@ class WorkspaceEventBroker:
                 if self._closing:
                     return stream
                 if force_all and not inflight_was_full:
-                    if repeats >= 2:
+                    if force_all_waits >= 3:
                         return stream
-                    repeats += 1
+                    force_all_waits += 1
                     continue
                 if (
                     not baseline_only
-                    and repeats < 2
+                    and dirty_repeats < 2
                     and stream._dirty_generation != seen_dirty_gen
                     and self._has_runnable_dirty_domains(stream)
                 ):
                     force_all = False
-                    repeats += 1
+                    dirty_repeats += 1
                     continue
                 return stream
 
@@ -575,6 +577,7 @@ class WorkspaceEventBroker:
             )
             stream._inflight_refresh = task
             stream._inflight_force_all = force_all
+            stream._inflight_dirty_gen = seen_dirty_gen
 
             def _on_refresh_done(
                 done_task: asyncio.Task[None],
@@ -583,6 +586,7 @@ class WorkspaceEventBroker:
                 if target._inflight_refresh is done_task:
                     target._inflight_refresh = None
                     target._inflight_force_all = False
+                    target._inflight_dirty_gen = 0
                 if not done_task.cancelled():
                     exc = done_task.exception()
                     if exc is not None:
@@ -604,13 +608,13 @@ class WorkspaceEventBroker:
             if (
                 self._closing
                 or baseline_only
-                or repeats >= 2
+                or dirty_repeats >= 2
                 or stream._dirty_generation == seen_dirty_gen
                 or not self._has_runnable_dirty_domains(stream)
             ):
                 return stream
             force_all = False
-            repeats += 1
+            dirty_repeats += 1
         return stream
 
     async def _run_refresh(

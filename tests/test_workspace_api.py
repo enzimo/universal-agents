@@ -2782,40 +2782,63 @@ async def test_objectives_operational_control_readonly_preserves_sqlite_sessions
         private_authorizer=OwnershipPrivateResourceAuthorizer(),
     )
 
-    route = GatewayRequestRoute(
+    from assistant_gateway.application.website_application import (
+        GatewayRouteContextV1,
+        WebObjectiveControlRequestV1,
+    )
+    from assistant_gateway.application.website_services import (
+        WebsiteOperationsApplication,
+    )
+
+    web_ops = WebsiteOperationsApplication(
+        team=SimpleNamespace(),  # type: ignore[arg-type]
+        mcp=SimpleNamespace(),  # type: ignore[arg-type]
+        event_output=SimpleNamespace(),  # type: ignore[arg-type]
+        operational_controls=ops,
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        schedules=SimpleNamespace(),  # type: ignore[arg-type]
+        memory_operations=SimpleNamespace(),  # type: ignore[arg-type]
+        workspace_browser=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    older_ctx = GatewayRouteContextV1(
+        session_key=older_key,
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id="user_alpha",
+    )
+    saved_ctx = GatewayRouteContextV1(
+        session_key=saved_ask_key,
         channel_name="website",
         user_id="user_alpha",
         chat_id=WEB_CHAT_CHAT_ID,
         canonical_user_id="user_alpha",
     )
 
-    # 1. list_objectives(for_web=True) on an older pinned thread AND an archived saved Ask thread.
-    objs_older = await ops.list_objectives(
-        session_key=older_key, route=route, for_web=True
-    )
-    assert [o.objective_id for o in objs_older] == ["obj_1"]
-    objs_saved = await ops.list_objectives(
-        session_key=saved_ask_key, route=route, for_web=True
-    )
-    assert [o.objective_id for o in objs_saved] == ["obj_1"]
+    # 1. WebsiteOperationsApplication.list_web_chat_objectives passes for_web=True -> read-only on older & archived saved Ask threads (F3/C31).
+    objs_older = await web_ops.list_web_chat_objectives(older_ctx)
+    assert [o.objective_id for o in objs_older.objectives] == ["obj_1"]
+    objs_saved = await web_ops.list_web_chat_objectives(saved_ctx)
+    assert [o.objective_id for o in objs_saved.objectives] == ["obj_1"]
 
-    # 2. control_objective(for_web=True) on both older thread and archived saved Ask thread.
-    ctrl_older = await ops.control_objective(
-        objective_id="obj_1",
-        action="pause",
-        expected_digest="a" * 64,
-        session_key=older_key,
-        route=route,
-        for_web=True,
+    # 2. WebsiteOperationsApplication.control_web_chat_objective passes for_web=True -> read-only on older & archived saved Ask threads (F3/C31).
+    ctrl_older = await web_ops.control_web_chat_objective(
+        WebObjectiveControlRequestV1(
+            context=older_ctx,
+            objective_id="obj_1",
+            action="pause",
+            expected_record_digest="a" * 64,
+        )
     )
     assert ctrl_older.success is True
-    ctrl_saved = await ops.control_objective(
-        objective_id="obj_1",
-        action="pause",
-        expected_digest="a" * 64,
-        session_key=saved_ask_key,
-        route=route,
-        for_web=True,
+    ctrl_saved = await web_ops.control_web_chat_objective(
+        WebObjectiveControlRequestV1(
+            context=saved_ctx,
+            objective_id="obj_1",
+            action="pause",
+            expected_record_digest="a" * 64,
+        )
     )
     assert ctrl_saved.success is True
 
@@ -3894,3 +3917,108 @@ async def test_stream_broker_close_wakes_waiters_and_preserves_caller_cancellati
     with pytest.raises(asyncio.CancelledError):
         await caller
     await broker2.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_waiter_after_cancelled_creator_picks_up_mid_probe_notify() -> None:
+    """C30: When the creator of an in-flight refresh is cancelled and a notify arrives mid-probe, a waiting handler repeats once."""
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        DOMAIN_INBOX,
+        WorkspaceEventBroker,
+    )
+
+    inbox_started = asyncio.Event()
+    inbox_release = asyncio.Event()
+    inbox_calls = 0
+
+    async def _slow_inbox(_owner: str, _q: object) -> dict[str, object]:
+        nonlocal inbox_calls
+        inbox_calls += 1
+        if inbox_calls == 1:
+            inbox_started.set()
+            await inbox_release.wait()
+        return {"reviews": [{"request_id": f"req_{inbox_calls}", "title": "Need access"}]}
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(
+            inbox=_slow_inbox,
+            counts=lambda _u: asyncio.sleep(
+                0, result={"decidable_requests": 1, "unread_notices": 0}
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [
+                SimpleNamespace(session_key="website:web-chat:alpha-1")
+            ],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+                0, result=SimpleNamespace(model_dump=lambda **_k: {"objectives": []})
+            ),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        probe_timeout_seconds=2.0,
+        thread_status_interval_seconds=60.0,
+        inbox_interval_seconds=60.0,
+        objectives_interval_seconds=60.0,
+        tasks_interval_seconds=60.0,
+    )
+
+    # 1. Creator starts force_all refresh and blocks inside inbox probe #1.
+    creator = asyncio.create_task(
+        broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    )
+    await asyncio.wait_for(inbox_started.wait(), timeout=2.0)
+
+    # 2. Creator disconnects (cancelled); then notify(DOMAIN_INBOX) arrives mid-probe BEFORE waiter joins!
+    creator.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await creator
+    broker.notify("user_alpha", domains=(DOMAIN_INBOX,))
+
+    # 3. Waiter joins the still-running refresh -> must compare against _inflight_dirty_gen
+    #    (captured when the refresh started) and execute follow-up inbox probe #2!
+    waiter = asyncio.create_task(
+        broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    )
+    await asyncio.sleep(0.02)
+    inbox_release.set()
+    stream = await asyncio.wait_for(waiter, timeout=2.0)
+
+    assert inbox_calls == 2
+    assert DOMAIN_INBOX not in stream._dirty_domains
+    await broker.close()
