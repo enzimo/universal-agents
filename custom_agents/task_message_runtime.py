@@ -1256,6 +1256,7 @@ async def _handle_task_query_for_parent(
             except Exception as exc:  # noqa: BLE001 - classify peer-turn failure without altering local task
                 from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
                 from custom_agents.protocol1_delegation import (
+                    load_trusted_peer_question_metadata,
                     mark_trusted_peer_question_closed,
                     record_trusted_peer_question_retry_attempt,
                 )
@@ -1295,27 +1296,40 @@ async def _handle_task_query_for_parent(
                 if is_transient_provider_error:
                     outbox_cfg = getattr(self, "turn_action_outbox", None)
                     raw_max_attempts = (
-                        outbox_cfg.get("max_auto_attempts", 3)
+                        outbox_cfg.get("max_auto_attempts", 4)
                         if isinstance(outbox_cfg, dict)
-                        else 3
+                        else 4
                     )
                     try:
                         max_peer_attempts = max(1, int(raw_max_attempts))
                     except (TypeError, ValueError):
-                        max_peer_attempts = 3
-                    attempts, should_retry = await asyncio.to_thread(
+                        max_peer_attempts = 4
+                    prior_meta = await asyncio.to_thread(
+                        load_trusted_peer_question_metadata,
+                        self,
+                        question_id=task_query_msg.task_query_id,
+                    )
+                    prior_count = (
+                        int(prior_meta.get("turn_retry_attempts") or 0)
+                        if isinstance(prior_meta, dict)
+                        else 0
+                    )
+                    # Default to a 15s->30s->60s->120s backoff (~3.75 min) so a 1-minute provider
+                    # rate limit does not close a colleague's question prematurely, while still
+                    # honoring an explicit test/operator initial_retry_delay_seconds override.
+                    if isinstance(outbox_cfg, dict) and "initial_retry_delay_seconds" in outbox_cfg:
+                        planned_delay = _turn_action_retry_delay_seconds(self, prior_count + 1)
+                    else:
+                        planned_delay = float(min(120.0, 15.0 * (2 ** max(0, prior_count))))
+                    attempts, should_retry, retry_delay = await asyncio.to_thread(
                         record_trusted_peer_question_retry_attempt,
                         self,
                         question_id=task_query_msg.task_query_id,
                         max_attempts=max_peer_attempts,
+                        retry_delay_seconds=planned_delay,
                         error=f"{type(exc).__name__}: {exc}",
                     )
                     if should_retry:
-                        retry_delay = (
-                            _turn_action_retry_delay_seconds(self, attempts)
-                            if isinstance(outbox_cfg, dict)
-                            else float(min(30, 2 ** attempts))
-                        )
                         self.logger.warning(
                             "Peer question turn failed transiently; retaining in deferred inbox for retry. "
                             "event=peer_question_turn_retry_retained agent_id=%s question_id=%s "

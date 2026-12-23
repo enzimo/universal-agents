@@ -23,7 +23,7 @@ import logging
 import re
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Mapping, Optional, Sequence, cast
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
@@ -1626,19 +1626,24 @@ def record_trusted_peer_question_retry_attempt(
     agent: Any,
     *,
     question_id: str,
-    max_attempts: int = 3,
+    max_attempts: int = 4,
+    retry_delay_seconds: float = 15.0,
     error: str = "",
-) -> tuple[int, bool]:
+    now: Optional[datetime] = None,
+) -> tuple[int, bool, float]:
     """Increment durable retry attempts for a transient peer-question turn failure.
 
-    Returns ``(attempt_count, should_retry)`` where ``should_retry`` is True while
-    ``attempt_count < max_attempts``.
+    Returns ``(attempt_count, should_retry, next_delay_seconds)``. If a wake arrives
+    before ``next_turn_retry_at``, does not burn an attempt and returns the remaining
+    delay so early queue wakes never exhaust retries prematurely.
     """
 
     clean_qid = str(question_id or "").strip()
     limit = max(1, int(max_attempts))
+    delay_s = max(0.0, float(retry_delay_seconds))
+    current_now = now or datetime.now(timezone.utc)
     if not clean_qid:
-        return (1, 1 < limit)
+        return (1, 1 < limit, delay_s)
     stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
     prior_attempts = 0
     if isinstance(stored, Mapping):
@@ -1646,11 +1651,24 @@ def record_trusted_peer_question_retry_attempt(
             prior_attempts = max(0, int(stored.get("turn_retry_attempts") or 0))
         except (TypeError, ValueError):
             prior_attempts = 0
+        raw_next_retry = str(stored.get("next_turn_retry_at") or "").strip()
+        if raw_next_retry and prior_attempts > 0:
+            try:
+                due_at = datetime.fromisoformat(raw_next_retry.replace("Z", "+00:00"))
+                if due_at.tzinfo is None:
+                    due_at = due_at.replace(tzinfo=timezone.utc)
+                remaining = (due_at - current_now).total_seconds()
+                if remaining > 0.0:
+                    return (prior_attempts, True, remaining)
+            except ValueError:
+                pass
     attempts = prior_attempts + 1
+    next_due = (current_now + timedelta(seconds=delay_s)).isoformat()
     patch = {
         "turn_retry_attempts": attempts,
         "last_turn_retry_error": str(error or "")[:200],
-        "last_turn_retry_at": datetime.now(timezone.utc).isoformat(),
+        "last_turn_retry_at": current_now.isoformat(),
+        "next_turn_retry_at": next_due,
     }
     cache_key = _trusted_peer_cache_key(agent, clean_qid)
     with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
@@ -1699,7 +1717,7 @@ def record_trusted_peer_question_retry_attempt(
                 clean_qid,
                 exc,
             )
-    return (attempts, attempts < limit)
+    return (attempts, attempts < limit, delay_s)
 
 
 def mark_trusted_peer_question_closed(

@@ -2596,12 +2596,22 @@ class DefaultContextEngine:
                 if active_tid and callable(getattr(self.task_manager, "get_task", None))
                 else incoming_task
             )
+            budget_parts: list[str] = []
+            if active_tid and callable(getattr(self.task_manager, "count_recoverable_pauses", None)):
+                pause_count = int(self.task_manager.count_recoverable_pauses(active_tid) or 0)
+                if pause_count > 0:
+                    budget_parts.append(f"recoverable pauses used: {pause_count}")
+            if hard_limit is not None and estimated_tokens >= int(hard_limit * 0.7):
+                budget_parts.append(f"context {estimated_tokens}/{hard_limit} tok")
+            budget_summary = "; ".join(budget_parts) if budget_parts else None
             state = build_research_sources_state(
                 task=active_task_obj or incoming_task,
                 task_manager=self.task_manager,
                 artifact_repository=self.artifact_repository,
                 team_id=self.team_id,
                 verified_person=verified_person,
+                scope=workspace_scope(self.workspace_dir, verified_person),
+                runtime_budget_summary=budget_summary,
                 logger=self.logger,
             )
             brief_text, _ = render_research_sources_brief(

@@ -2634,8 +2634,31 @@ async def test_peer_question_turn_limits_and_failover_keep_waiting_task_untouche
             label_kind=LABEL_KIND_QUESTION, record_id="pq_overload_1", task_id="sub_b"
         )
         assert ov_lbl is not None and ov_lbl.state == "open"
+        assert (ov_lbl.metadata or {}).get("turn_retry_attempts") == 1
 
-        # Attempt 2 (exhausted): closes label with warning, removes from inbox, sub_b still WAITING.
+        # Early wake before next_turn_retry_at does NOT burn attempt 2 or close the question.
+        await agent_ov.deferred_inbox.drain(dispatch=_dispatch_ov, available=lambda: True)
+        _cancel_timers(agent_ov)
+        assert len(agent_ov.deferred_inbox) == 1
+        _assert_waiting_and_no_lead_message(tm_ov, capture_ov)
+        ov_lbl_early = ledger_ov.get_label_by_record_id(
+            label_kind=LABEL_KIND_QUESTION, record_id="pq_overload_1", task_id="sub_b"
+        )
+        assert ov_lbl_early is not None and ov_lbl_early.state == "open"
+        assert (ov_lbl_early.metadata or {}).get("turn_retry_attempts") == 1
+
+        # Once next_turn_retry_at is due, Attempt 2 exhausts retries, closes label with warning, and leaves sub_b WAITING.
+        clear_trusted_peer_question_cache_for_agent(agent_ov)
+        ledger_ov.update_label_state(
+            label_kind=LABEL_KIND_QUESTION,
+            record_id="pq_overload_1",
+            task_id="sub_b",
+            state="open",
+            metadata_patch={
+                "next_turn_retry_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+            },
+            durable=True,
+        )
         await agent_ov.deferred_inbox.drain(dispatch=_dispatch_ov, available=lambda: True)
         _cancel_timers(agent_ov)
         assert len(agent_ov.deferred_inbox) == 0

@@ -825,7 +825,10 @@ class _TurnState:
     msg_content: ContentType
     msg_header: MessageHeader
     msg_meta: MessageMeta
-    is_peer_answer_turn: bool = field(init=False)
+
+    @property
+    def is_peer_answer_turn(self) -> bool:
+        return _is_peer_question_answer_turn(self.msg_content, self.msg_meta)
     prompt_content: ContentType = field(init=False)
     prompt_meta: MessageMeta = field(init=False)
     active_task_id: str | None = field(init=False)
@@ -2718,9 +2721,6 @@ class LLMTurnExecutor:
 
     async def _prepare_turn(self, turn: _TurnState) -> ContentType | None:
         self.effects.refresh_runtime_llm_selection()
-        turn.is_peer_answer_turn = _is_peer_question_answer_turn(
-            turn.msg_content, turn.msg_meta
-        )
         isolated_recovery_task = (
             isinstance(turn.msg_content, Task)
             and turn.msg_content.task_type == MessageMetaType.REQUEST

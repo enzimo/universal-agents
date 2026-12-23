@@ -109,30 +109,75 @@ _INLINE_SECRET_ENV_RE = re.compile(
 )
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _URL_CREDENTIAL_RE = re.compile(r"(?i)(https?://[^/\s:@]+):([^/\s@]+)@")
-_SENSITIVE_QUERY_PARAM_RE = re.compile(
-    r"(?i)(?:^|[_-])("
-    r"token|key|api[_-]?key|secret|password|passwd|pwd|auth|sig|signature|"
-    r"session|cookie|credential|access[_-]?token|refresh[_-]?token|bearer|client[_-]?secret"
-    r")$"
-)
-RESEARCH_TOOL_NAMES = frozenset(
+_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+_PARAM_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SENSITIVE_PARAM_TOKENS = frozenset(
     {
-        "brave_web_search_artifact",
-        "brave_llm_context_artifact",
-        "web_artifact_inspect",
-        "capture_web_screenshot",
-        "searxng",
-        "crawl4ai",
-        "web_search",
-        "web_fetch",
-        "fetch_url",
-        "http_request",
-        "http_get",
-        "search_web",
-        "browse_web",
-        "read_url",
+        "token",
+        "key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "auth",
+        "sig",
+        "signature",
+        "session",
+        "sessionid",
+        "cookie",
+        "credential",
+        "credentials",
+        "bearer",
+        "jwt",
+        "code",
+        "sas",
     }
 )
+_SENSITIVE_PARAM_SUFFIXES = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "signature",
+    "apikey",
+    "sessionid",
+    "authkey",
+    "accesskey",
+    "privatekey",
+    "key",
+)
+# Exact fn:web_research function names from ua_definitions/access/tools/functions.yaml.
+RESEARCH_TOOL_NAMES = frozenset(
+    {
+        "exa_search",
+        "exa_get_contents",
+        "brave_web_search_artifact",
+        "brave_llm_context_artifact",
+        "capture_web_screenshot",
+        "searxng",
+        "web_artifact_inspect",
+    }
+)
+RESEARCH_TOOL_PREFIXES = ("crawl4ai_",)
+
+
+def is_research_tool_name(name: str) -> bool:
+    """Whether ``name`` is a real web-research catalog tool or Crawl4AI MCP tool."""
+    clean = str(name or "").strip()
+    return clean in RESEARCH_TOOL_NAMES or clean.startswith(RESEARCH_TOOL_PREFIXES)
+
+
+def _is_sensitive_query_param(name: str) -> bool:
+    raw = str(name or "").strip()
+    if not raw:
+        return False
+    split_camel = _CAMEL_SPLIT_RE.sub(r"\1_\2", raw).lower()
+    tokens = [tok for tok in _PARAM_TOKEN_SPLIT_RE.split(split_camel) if tok]
+    if any(tok in _SENSITIVE_PARAM_TOKENS for tok in tokens):
+        return True
+    compact = "".join(tokens)
+    return any(compact.endswith(suffix) for suffix in _SENSITIVE_PARAM_SUFFIXES)
 
 
 def redact_coding_text(value: str) -> str:
@@ -174,7 +219,7 @@ def sanitize_research_url(raw_url: str, *, max_chars: int = 180) -> Optional[str
         pairs = parse_qsl(parsed.query, keep_blank_values=True)
         safe_pairs: list[tuple[str, str]] = []
         for key, val in pairs:
-            if _SENSITIVE_QUERY_PARAM_RE.search(key) or redact_coding_text(val) != val:
+            if _is_sensitive_query_param(key) or redact_coding_text(val) != val:
                 safe_pairs.append((key, "REDACTED"))
             else:
                 safe_pairs.append((key, val))
@@ -334,7 +379,7 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
             meta["commands"] = commands
         if work_dirs:
             meta["work_dirs"] = work_dirs
-    elif name in RESEARCH_TOOL_NAMES:
+    elif is_research_tool_name(name):
         urls: list[str] = []
         raw_url = tool_input.get("url") or tool_input.get("target_url")
         if isinstance(raw_url, str):
@@ -400,22 +445,29 @@ def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
             preview = _extract_shell_result_preview(tool_result, tool_name=tool_name)
             if preview:
                 call["result_preview"] = preview
-        elif tool_name in RESEARCH_TOOL_NAMES:
-            extracted_aids = _extract_research_result_artifact_ids(tool_result)
+        elif is_research_tool_name(tool_name):
+            extracted_aids, extracted_paths = _extract_research_result_metadata(tool_result)
             if extracted_aids:
                 existing_aids = list(call.get("artifact_ids") or [])
                 for aid in extracted_aids:
                     if aid not in existing_aids and len(existing_aids) < 4:
                         existing_aids.append(aid)
                 call["artifact_ids"] = existing_aids
+            if extracted_paths:
+                existing_paths = list(call.get("artifact_paths") or [])
+                for path_item in extracted_paths:
+                    if path_item not in existing_paths and len(existing_paths) < 4:
+                        existing_paths.append(path_item)
+                call["artifact_paths"] = existing_paths
 
 
-def _extract_research_result_artifact_ids(tool_result: Mapping[str, Any]) -> list[str]:
-    """Extract bounded artifact IDs returned by web/research artifact tools."""
-    found: list[str] = []
+def _extract_research_result_metadata(tool_result: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Extract bounded artifact IDs and inspectable paths returned by web/research artifact tools."""
+    found_ids: list[str] = []
+    found_paths: list[str] = []
     content = tool_result.get("content")
     if not isinstance(content, list):
-        return found
+        return found_ids, found_paths
     for item in content:
         if not isinstance(item, Mapping):
             continue
@@ -436,9 +488,27 @@ def _extract_research_result_artifact_ids(tool_result: Mapping[str, Any]) -> lis
         raw_aid = parsed.get("artifact_id")
         if isinstance(raw_aid, str) and raw_aid.strip():
             clean_aid = _sanitize_short(raw_aid, 120)
-            if clean_aid and clean_aid not in found and len(found) < 4:
-                found.append(clean_aid)
-    return found
+            if clean_aid and clean_aid not in found_ids and len(found_ids) < 4:
+                found_ids.append(clean_aid)
+        files = parsed.get("files") if isinstance(parsed.get("files"), Mapping) else None
+        candidate_path: Optional[str] = None
+        if files is not None:
+            for key in ("markdown", "manifest", "normalized_json"):
+                val = files.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidate_path = val.strip()
+                    break
+        if not candidate_path:
+            for key in ("path", "artifact_dir"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidate_path = val.strip()
+                    break
+        if candidate_path:
+            clean_path = _sanitize_short(candidate_path, 240)
+            if clean_path and clean_path not in found_paths and len(found_paths) < 4:
+                found_paths.append(clean_path)
+    return found_ids, found_paths
 
 
 def _last_non_empty_line(text: str) -> str:

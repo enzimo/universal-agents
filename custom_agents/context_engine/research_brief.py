@@ -29,17 +29,19 @@ from pathlib import Path
 import re
 from typing import Any, Optional
 
+from custom_agents.context_engine._git_workspace import is_within_roots
 from custom_agents.context_engine.layer2_snapshot import neutralize_context_delta_tags
 from custom_agents.token_estimation import estimate_tokens
 from custom_agents.turn_provenance import RESEARCH_SOURCES_BRIEF_TAG, neutralize_fence_tags
 from custom_agents.turn_work_notes import (
-    RESEARCH_TOOL_NAMES as _RESEARCH_TOOL_NAMES,
     TURN_WORK_EVENT,
+    is_research_tool_name,
     redact_coding_text,
     sanitize_research_url as _sanitize_research_url,
 )
 from custom_agents.verified_sender import sanitize_single_line_metadata
 from custom_messages.enums import MessageMetaType
+from ua_kernel.instance_layout import WorkspaceScope
 from ua_kernel.redaction import redact_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,6 +94,7 @@ class ResearchSourcesState:
     sources_overflow: int = 0
     artifacts: tuple[ResearchArtifactEntry, ...] = ()
     artifacts_overflow: int = 0
+    current_focus: Optional[str] = None
     findings: tuple[str, ...] = ()
     open_unknowns: tuple[str, ...] = ()
     pending_clarifications: tuple[str, ...] = ()
@@ -102,6 +105,7 @@ class ResearchSourcesState:
         return bool(
             self.sources
             or self.artifacts
+            or self.current_focus
             or self.findings
             or self.open_unknowns
             or self.pending_clarifications
@@ -118,14 +122,26 @@ def _clean_text(value: object, *, max_chars: int = 160) -> str:
     return sanitize_single_line_metadata(neutralized, fallback="", max_chars=max_chars)
 
 
-def _safe_artifact_rel_path(raw_path: object) -> str:
+def _safe_artifact_rel_path(
+    raw_path: object,
+    *,
+    scope: Optional[WorkspaceScope] = None,
+) -> str:
     cleaned = str(raw_path or "").strip()
     if not cleaned or "\x00" in cleaned:
         return ""
     p = Path(cleaned)
-    if p.is_absolute() or ".." in p.parts:
+    if p.is_absolute():
+        if scope is not None and is_within_roots(p, scope.roots):
+            try:
+                rel = str(p.resolve().relative_to(scope.home.resolve()))
+                return sanitize_single_line_metadata(rel, fallback="", max_chars=140)
+            except ValueError:
+                pass
         return sanitize_single_line_metadata(p.name, fallback="", max_chars=80)
-    return sanitize_single_line_metadata(cleaned, fallback="", max_chars=96)
+    if ".." in p.parts:
+        return sanitize_single_line_metadata(p.name, fallback="", max_chars=80)
+    return sanitize_single_line_metadata(cleaned, fallback="", max_chars=140)
 
 
 def _extract_urls_and_query_from_call(call: Mapping[str, Any]) -> tuple[list[str], Optional[str]]:
@@ -188,6 +204,8 @@ def _extract_urls_and_query_from_call(call: Mapping[str, Any]) -> tuple[list[str
 
 def _collect_sources_and_call_artifacts(
     task: Any,
+    *,
+    scope: Optional[WorkspaceScope] = None,
 ) -> tuple[list[ResearchSourceEntry], list[ResearchArtifactEntry]]:
     sources_by_key: dict[tuple[str, str], ResearchSourceEntry] = {}
     artifacts_by_id: dict[str, ResearchArtifactEntry] = {}
@@ -198,64 +216,51 @@ def _collect_sources_and_call_artifacts(
         if not isinstance(details, Mapping):
             continue
         event = str(details.get("event") or "").strip()
-        if event == TURN_WORK_EVENT:
-            raw_calls = details.get("tool_calls")
-            if not isinstance(raw_calls, list):
+        if event != TURN_WORK_EVENT:
+            continue
+        raw_calls = details.get("tool_calls")
+        if not isinstance(raw_calls, list):
+            continue
+        for call in raw_calls:
+            if not isinstance(call, Mapping):
                 continue
-            for call in raw_calls:
-                if not isinstance(call, Mapping):
-                    continue
-                tool_name = sanitize_single_line_metadata(str(call.get("tool") or "").strip(), max_chars=40)
-                if not tool_name:
-                    continue
-                status = sanitize_single_line_metadata(str(call.get("status") or "unknown").strip(), max_chars=24)
-                is_research_tool = tool_name in _RESEARCH_TOOL_NAMES or bool(call.get("urls"))
-                if not is_research_tool:
-                    continue
-                urls, query = _extract_urls_and_query_from_call(call)
-                for safe_url in urls:
-                    key = ("url", safe_url)
-                    sources_by_key[key] = ResearchSourceEntry(
-                        tool=tool_name,
-                        status=status,
-                        url=safe_url,
-                        query=query,
-                    )
-                if not urls and query:
-                    key = ("query", f"{tool_name}:{query.lower()}")
-                    sources_by_key[key] = ResearchSourceEntry(
-                        tool=tool_name,
-                        status=status,
-                        query=query,
-                    )
-                for raw_aid in call.get("artifact_ids") or ():
-                    if isinstance(raw_aid, str) and raw_aid.strip():
-                        clean_aid = sanitize_single_line_metadata(raw_aid, fallback="", max_chars=80)
-                        if clean_aid and clean_aid not in artifacts_by_id:
-                            artifacts_by_id[clean_aid] = ResearchArtifactEntry(
-                                artifact_id=clean_aid,
-                                label=tool_name,
-                                kind=tool_name,
-                            )
-        elif event == "research_source":
-            raw_url = details.get("url")
-            safe_url = sanitize_research_url(str(raw_url)) if isinstance(raw_url, str) else None
-            query = _clean_text(details.get("query"), max_chars=120) or None
-            tool_name = sanitize_single_line_metadata(
-                str(details.get("tool") or "research").strip(), fallback="research", max_chars=40
-            )
-            status = sanitize_single_line_metadata(
-                str(details.get("status") or "ok").strip(), fallback="ok", max_chars=24
-            )
-            note = _clean_text(details.get("note") or details.get("title"), max_chars=100)
-            if safe_url:
-                sources_by_key[("url", safe_url)] = ResearchSourceEntry(
-                    tool=tool_name, status=status, url=safe_url, query=query, note=note
+            tool_name = sanitize_single_line_metadata(str(call.get("tool") or "").strip(), max_chars=40)
+            if not tool_name:
+                continue
+            status = sanitize_single_line_metadata(str(call.get("status") or "unknown").strip(), max_chars=24)
+            is_research_tool = is_research_tool_name(tool_name) or bool(call.get("urls"))
+            if not is_research_tool:
+                continue
+            urls, query = _extract_urls_and_query_from_call(call)
+            for safe_url in urls:
+                key = ("url", safe_url)
+                sources_by_key[key] = ResearchSourceEntry(
+                    tool=tool_name,
+                    status=status,
+                    url=safe_url,
+                    query=query,
                 )
-            elif query:
-                sources_by_key[("query", f"{tool_name}:{query.lower()}")] = ResearchSourceEntry(
-                    tool=tool_name, status=status, query=query, note=note
+            if not urls and query:
+                key = ("query", f"{tool_name}:{query.lower()}")
+                sources_by_key[key] = ResearchSourceEntry(
+                    tool=tool_name,
+                    status=status,
+                    query=query,
                 )
+            raw_artifact_paths = call.get("artifact_paths") or ()
+            first_rel_path = ""
+            if isinstance(raw_artifact_paths, list) and raw_artifact_paths:
+                first_rel_path = _safe_artifact_rel_path(raw_artifact_paths[0], scope=scope)
+            for raw_aid in call.get("artifact_ids") or ():
+                if isinstance(raw_aid, str) and raw_aid.strip():
+                    clean_aid = sanitize_single_line_metadata(raw_aid, fallback="", max_chars=80)
+                    if clean_aid:
+                        artifacts_by_id[clean_aid] = ResearchArtifactEntry(
+                            artifact_id=clean_aid,
+                            label=tool_name,
+                            kind=tool_name,
+                            path=first_rel_path,
+                        )
 
     return list(sources_by_key.values()), list(artifacts_by_id.values())
 
@@ -266,15 +271,16 @@ def _collect_handoff_and_repo_artifacts(
     artifact_repository: Any,
     team_id: Optional[str],
     verified_person: Optional[str],
+    scope: Optional[WorkspaceScope],
     existing_artifacts: Sequence[ResearchArtifactEntry],
     logger: logging.Logger,
 ) -> list[ResearchArtifactEntry]:
-    by_id: dict[str, ResearchArtifactEntry] = {item.artifact_id: item for item in existing_artifacts}
+    by_id: dict[str, ResearchArtifactEntry] = {}
 
     handoff = getattr(task, "worker_handoff_packet", None)
     for handle in getattr(handoff, "artifact_handles", None) or ():
         aid = sanitize_single_line_metadata(getattr(handle, "artifact_id", ""), fallback="", max_chars=80)
-        if not aid or aid in by_id:
+        if not aid:
             continue
         label = _clean_text(
             getattr(handle, "summary", "") or getattr(handle, "label", "") or aid,
@@ -285,8 +291,11 @@ def _collect_handoff_and_repo_artifacts(
             fallback="",
             max_chars=40,
         )
-        rel_path = _safe_artifact_rel_path(getattr(handle, "storage_path", ""))
+        rel_path = _safe_artifact_rel_path(getattr(handle, "storage_path", ""), scope=scope)
         by_id[aid] = ResearchArtifactEntry(artifact_id=aid, label=label, kind=kind, path=rel_path)
+
+    for item in existing_artifacts:
+        by_id[item.artifact_id] = item
 
     clean_team = str(team_id or "").strip()
     clean_task_id = str(getattr(task, "task_id", "") or "").strip()
@@ -298,13 +307,14 @@ def _collect_handoff_and_repo_artifacts(
         and callable(getattr(artifact_repository, "list_artifacts", None))
     ):
         try:
+            # list_artifacts returns newest rows first; fetch enough to preserve newest items cleanly.
             rows = artifact_repository.list_artifacts(
                 team_id=clean_team,
                 verified_person_id=clean_person,
                 include_team_shared=True,
                 states=("active",),
                 source_task_id=clean_task_id,
-                limit=MAX_RESEARCH_ARTIFACTS * 2,
+                limit=50,
                 system_override=False,
             )
         except Exception as exc:  # noqa: BLE001 - fail closed on optional artifact lookup
@@ -316,7 +326,8 @@ def _collect_handoff_and_repo_artifacts(
                 exc,
             )
             rows = ()
-        for row in rows or ():
+        # Reverse to oldest-to-newest so trailing [-MAX_RESEARCH_ARTIFACTS:] always keeps the newest results.
+        for row in reversed(list(rows or ())):
             row_owner = str(getattr(row, "owner_canonical_user_id", "") or "").strip()
             # Never expose another person's private artifact when verified_person is absent or mismatched.
             if clean_person is None:
@@ -327,62 +338,43 @@ def _collect_handoff_and_repo_artifacts(
             aid = sanitize_single_line_metadata(getattr(row, "artifact_id", ""), fallback="", max_chars=80)
             if not aid:
                 continue
-            kind = sanitize_single_line_metadata(
-                getattr(row, "artifact_kind", "") or getattr(row, "source_tool_name", ""),
+            source_tool = sanitize_single_line_metadata(
+                getattr(row, "source_tool_name", ""),
                 fallback="",
                 max_chars=40,
             )
-            rel_path = _safe_artifact_rel_path(getattr(row, "storage_path", ""))
-            label = kind or rel_path or aid
+            kind = sanitize_single_line_metadata(
+                getattr(row, "artifact_kind", ""),
+                fallback="",
+                max_chars=40,
+            )
+            rel_path = _safe_artifact_rel_path(getattr(row, "storage_path", ""), scope=scope)
+            label = source_tool or kind or rel_path or aid
+            # Refresh order so newest repository rows always sit at the tail of by_id.
+            by_id.pop(aid, None)
             by_id[aid] = ResearchArtifactEntry(artifact_id=aid, label=label, kind=kind, path=rel_path)
 
     return list(by_id.values())
 
 
-def _extract_digest_lists(task: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _extract_digest_state(task: Any) -> tuple[Optional[str], tuple[str, ...], tuple[str, ...]]:
+    """Extract current focus, resolved unknowns (findings), and open unknowns from ExecutionDigest."""
     digest = getattr(task, "execution_digest", None)
     if digest is None:
-        return (), ()
-    if isinstance(digest, Mapping):
-        raw_findings = digest.get("key_findings") or digest.get("findings") or ()
-        raw_unknowns = digest.get("unknowns") or digest.get("open_questions") or ()
-        summary = digest.get("summary") or digest.get("current_focus") or digest.get("goal_summary")
-    else:
-        raw_findings = getattr(digest, "key_findings", None) or getattr(digest, "findings", None) or ()
-        raw_unknowns = getattr(digest, "unknowns", None) or getattr(digest, "open_questions", None) or ()
-        summary = (
-            getattr(digest, "summary", None)
-            or getattr(digest, "current_focus", None)
-            or getattr(digest, "goal_summary", None)
-        )
+        return None, (), ()
 
+    raw_focus = getattr(digest, "current_focus", None) or getattr(digest, "goal_summary", None)
+    current_focus = _clean_text(raw_focus, max_chars=140) or None
+
+    raw_unknowns = getattr(digest, "unknowns", None) or ()
     findings: list[str] = []
-    if isinstance(raw_findings, (list, tuple)):
-        for item in raw_findings:
-            cleaned = _clean_text(item, max_chars=140)
-            if cleaned and cleaned not in findings:
-                findings.append(cleaned)
-
     unknowns: list[str] = []
     if isinstance(raw_unknowns, (list, tuple)):
         for item in raw_unknowns:
-            if isinstance(item, str):
-                cleaned = _clean_text(item, max_chars=140)
-                if cleaned and cleaned not in unknowns:
-                    unknowns.append(cleaned)
-                continue
-            item_summary = (
-                item.get("summary") if isinstance(item, Mapping) else getattr(item, "summary", None)
-            )
-            item_status_raw = (
-                item.get("status") if isinstance(item, Mapping) else getattr(item, "status", "open")
-            )
+            item_summary = getattr(item, "summary", None)
+            item_status_raw = getattr(item, "status", "open")
             item_status = str(getattr(item_status_raw, "value", item_status_raw) or "open").strip().lower()
-            item_res = (
-                item.get("resolution_summary")
-                if isinstance(item, Mapping)
-                else getattr(item, "resolution_summary", None)
-            )
+            item_res = getattr(item, "resolution_summary", None)
             clean_summary = _clean_text(item_summary, max_chars=120)
             if not clean_summary:
                 continue
@@ -394,12 +386,7 @@ def _extract_digest_lists(task: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
             elif clean_summary not in unknowns:
                 unknowns.append(clean_summary)
 
-    if not findings and isinstance(summary, str) and summary.strip():
-        cleaned_summary = _clean_text(summary, max_chars=160)
-        if cleaned_summary:
-            findings.append(cleaned_summary)
-
-    return tuple(findings[-MAX_RESEARCH_FINDINGS:]), tuple(unknowns[-MAX_RESEARCH_UNKNOWNS:])
+    return current_focus, tuple(findings[-MAX_RESEARCH_FINDINGS:]), tuple(unknowns[-MAX_RESEARCH_UNKNOWNS:])
 
 
 def _collect_pending_clarifications(
@@ -446,6 +433,7 @@ def build_research_sources_state(
     artifact_repository: Any = None,
     team_id: Optional[str] = None,
     verified_person: Optional[str] = None,
+    scope: Optional[WorkspaceScope] = None,
     runtime_budget_summary: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
 ) -> ResearchSourcesState:
@@ -454,7 +442,7 @@ def build_research_sources_state(
     if task is None:
         return ResearchSourcesState()
 
-    raw_sources, call_artifacts = _collect_sources_and_call_artifacts(task)
+    raw_sources, call_artifacts = _collect_sources_and_call_artifacts(task, scope=scope)
     sources_overflow = max(0, len(raw_sources) - MAX_RESEARCH_SOURCES)
     kept_sources = tuple(raw_sources[-MAX_RESEARCH_SOURCES:])
 
@@ -463,13 +451,14 @@ def build_research_sources_state(
         artifact_repository=artifact_repository,
         team_id=team_id,
         verified_person=verified_person,
+        scope=scope,
         existing_artifacts=call_artifacts,
         logger=log,
     )
     artifacts_overflow = max(0, len(all_artifacts) - MAX_RESEARCH_ARTIFACTS)
     kept_artifacts = tuple(all_artifacts[-MAX_RESEARCH_ARTIFACTS:])
 
-    findings, open_unknowns = _extract_digest_lists(task)
+    current_focus, findings, open_unknowns = _extract_digest_state(task)
     pending_clarifications = _collect_pending_clarifications(task, task_manager, logger=log)
     budget_note = _clean_text(runtime_budget_summary, max_chars=120) or None
 
@@ -478,6 +467,7 @@ def build_research_sources_state(
         sources_overflow=sources_overflow,
         artifacts=kept_artifacts,
         artifacts_overflow=artifacts_overflow,
+        current_focus=current_focus,
         findings=findings,
         open_unknowns=open_unknowns,
         pending_clarifications=pending_clarifications,
@@ -557,6 +547,9 @@ def render_research_sources_brief(
 
     if state.budget_note:
         _try_add([f"Budget: {_clean_text(state.budget_note, max_chars=120)}"])
+
+    if state.current_focus:
+        _try_add([f"Current focus: {_clean_text(state.current_focus, max_chars=140)}"])
 
     if state.findings:
         finding_lines = [f"- {_clean_text(f, max_chars=140)}" for f in state.findings if f]
