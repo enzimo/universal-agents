@@ -995,14 +995,16 @@ def _collect_plan_or_digest_items(
 
 
 def _clean_clause_value(value: Any, *, max_chars: int) -> str:
-    """Sanitize a single contract clause value so it never contains the ' | ' clause delimiter."""
+    """Sanitize a single contract clause value so it never contains pipe separators."""
 
     cleaned = _clean_text(value, max_chars=max_chars)
     if not cleaned:
         return ""
     while " | " in cleaned:
         cleaned = cleaned.replace(" | ", " / ")
-    return cleaned[:max_chars]
+    if "|" in cleaned:
+        cleaned = cleaned.replace("|", "/")
+    return cleaned[:max_chars].strip()
 
 
 def _select_best_intent(
@@ -1048,7 +1050,7 @@ def _compose_contract_summary(
     parts: list[str] = []
     for raw_clause in (intent_clause, objective_clause, constraints_clause, plan_clause, assignment_clause):
         if raw_clause:
-            parts.append(raw_clause.replace(" | ", " / "))
+            parts.append(raw_clause.replace(" | ", " / ").replace("|", "/"))
 
     joined = " | ".join(parts)
     if not joined:

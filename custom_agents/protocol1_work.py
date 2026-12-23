@@ -8956,6 +8956,7 @@ async def dispatch_agent_protocol1_outbound(
         )
         from custom_agents.protocol1_delegation import (
             load_trusted_peer_question_metadata,
+            mark_trusted_peer_question_answered,
             sanitize_wire_peer_edge,
         )
 
@@ -8996,6 +8997,13 @@ async def dispatch_agent_protocol1_outbound(
             schedule_run=schedule_run,
             person_id=person_id,
         )
+        if reply_peer_edge is not None:
+            await asyncio.to_thread(
+                mark_trusted_peer_question_answered,
+                agent,
+                question_id=content.task_query_id,
+                answer_text=str(content.message or ""),
+            )
         return True
 
     if is_worker_setup_request:

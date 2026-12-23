@@ -2187,6 +2187,32 @@ def test_rebuilt_packet_respects_removed_objective_constraints_objective_switch_
     assert "| Constraints: never touch production" in nested_pipe.contract_summary
     assert "| Constraints: none" not in nested_pipe.contract_summary
 
+    # Trailing pipe at the end of a clause value must never swallow subsequent clauses.
+    first_trail = assemble_worker_handoff_packet(
+        root_task_id="root_pipe_trail",
+        parent_task_id="root_pipe_trail",
+        instructions="go",
+        resolved_intent_version=1,
+        resolved_intent_text="Run cat log |",
+        parent_handoff_packet=WorkerHandoffPacketV1(
+            root_task_id="root_pipe_trail",
+            parent_task_id="root_pipe_trail",
+            intent_version=1,
+            contract_summary="Intent: old | Constraints: never touch prod | Assignment: prev",
+        ),
+    )
+    assert "| Constraints: never touch prod" in first_trail.contract_summary
+    assert "| Assignment: go" in first_trail.contract_summary
+    nested_trail = assemble_worker_handoff_packet(
+        root_task_id="root_pipe_trail",
+        parent_task_id="sub_pipe_trail",
+        instructions="finish",
+        work_ledger=None,
+        parent_handoff_packet=first_trail,
+    )
+    assert "| Constraints: never touch prod" in nested_trail.contract_summary
+    assert "| Assignment: finish" in nested_trail.contract_summary
+
     # 3. Parent (v3) + prior (v4) with no local intent keeps v4 and prior constraints; refused objective drops old plan/non-goals.
     parent_v3 = WorkerHandoffPacketV1(
         root_task_id="root_merge",

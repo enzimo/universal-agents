@@ -2822,11 +2822,18 @@ async def _execute_turn_decision_outbox(
         batch_final_status = "failed"
         raise
     finally:
+        is_peer_question_reply = bool(
+            isinstance(incoming_content, TaskQuery)
+            and incoming_content.query_type == MessageMetaType.REQUEST
+            and isinstance(getattr(incoming_meta, "peer_edge", None), dict)
+            and bool(getattr(incoming_meta, "peer_edge", {}).get("answering_peer_question"))
+        )
         await self.task_manager.operations_runtime.run(
             coordinator.complete_batch,
             lease_id=lease_id,
             root_task_id=root_task_id,
             batch_id=batch.batch_id,
             status=batch_final_status,
+            project_state=not is_peer_question_reply,
         )
     return result_content

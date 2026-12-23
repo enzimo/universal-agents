@@ -663,21 +663,16 @@ class Protocol1CustodyCoordinator:
             resolved_root = _resolve_root_task_id(self._task_manager, info, getattr(info, "meta", None))
             if resolved_root:
                 root_ids.add(resolved_root)
-            tasks_map = getattr(self._task_manager, "tasks", None)
-            is_terminal = getattr(self._task_manager, "is_terminal_state", None)
             for root_id in list(root_ids):
-                has_other_open = False
-                if isinstance(tasks_map, dict) and callable(is_terminal) and root_id != task_id:
-                    for other_tid, other_info in tasks_map.items():
-                        if other_tid == task_id or is_terminal(getattr(other_info, "state", None)):
-                            continue
-                        other_root = _resolve_root_task_id(
-                            self._task_manager, other_info, getattr(other_info, "meta", None)
-                        )
-                        if other_root == root_id:
-                            has_other_open = True
-                            break
-                if not has_other_open:
+                if root_id == task_id:
+                    ledger.close_root_task(root_id)
+                    continue
+                other_open = self._task_manager.list_tasks_for_root(
+                    root_id,
+                    active_only=True,
+                    exclude_task_id=task_id,
+                )
+                if not other_open:
                     ledger.close_root_task(root_id)
         else:
             ledger.close_root_task(task_id)

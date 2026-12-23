@@ -238,6 +238,19 @@ class AgentBridgeSetupAndEscalationHandler:
         open_request = self.find_open_question_request(queries, decoded.question_id)
         peer_edge = getattr(decoded, "peer_edge", None)
         if isinstance(peer_edge, Mapping):
+            if agent.task_manager.is_terminal_state(parent_task_info.state):
+                agent_logger.warning(
+                    "Agent refused peer task.answer because asking task has already closed. "
+                    "event=agent_peer_answer_task_closed agent_id=%s task_id=%s question_id=%s "
+                    "issuer_agent=%s state=%s message_id=%s",
+                    agent_id,
+                    decoded.task_id,
+                    decoded.question_id,
+                    issuer_agent,
+                    getattr(parent_task_info.state, "value", parent_task_info.state),
+                    verified.frame.message_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
             if (
                 open_request is None
                 or open_request.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE
@@ -385,23 +398,38 @@ class AgentBridgeSetupAndEscalationHandler:
                 return str(root_rec.topology).strip()
         return "hub_and_spoke"
 
-    def _find_peer_root_record_and_topology(self, root_task_id: str) -> tuple[Optional[Any], str]:
-        """Resolve receiver's own thread record or active task sharing ``root_task_id``."""
+    async def _find_peer_root_record_and_topology(
+        self, root_task_id: str
+    ) -> tuple[Optional[Any], str, Optional[str]]:
+        """Resolve receiver's own active thread record or held task sharing ``root_task_id``.
 
+        Refuses closed thread records so late peer questions after root/task closure never
+        re-open or re-populate the peer exchange ledger.
+        """
+
+        agent = self._ctx.agent
         thread_store = getattr(self._ctx.bridge, "thread_record_store", None) if self._ctx.bridge is not None else None
         if thread_store is not None and callable(getattr(thread_store, "find_by_root_task_id", None)):
-            rec = thread_store.find_by_root_task_id(root_task_id)
+            rec = await asyncio.to_thread(thread_store.find_by_root_task_id, root_task_id)
             if rec is not None:
-                return rec, str(getattr(rec, "topology", "hub_and_spoke") or "hub_and_spoke").strip()
-        agent = self._ctx.agent
-        tasks_map = getattr(agent.task_manager, "tasks", None)
-        if isinstance(tasks_map, Mapping):
-            for tid, info in tasks_map.items():
-                if agent.task_manager.is_terminal_state(getattr(info, "state", None)):
-                    continue
-                if self._resolve_task_root_id(str(tid), info) == root_task_id:
-                    return info, self._resolve_task_topology(str(tid), root_task_id)
-        return None, "hub_and_spoke"
+                rec_status = str(getattr(rec, "status", "") or "").strip().lower()
+                if rec_status not in {"open", "active"}:
+                    return None, "hub_and_spoke", None
+                rec_task_id = str(getattr(rec, "task_id", "") or "").strip() or None
+                return rec, str(getattr(rec, "topology", "hub_and_spoke") or "hub_and_spoke").strip(), rec_task_id
+        active_tasks = await run_task_manager_op(
+            agent.task_manager,
+            agent.task_manager.list_tasks_for_root,
+            root_task_id,
+            active_only=True,
+        )
+        for info in active_tasks or ():
+            tid = str(getattr(getattr(info, "task", None), "task_id", "") or "").strip()
+            if not tid:
+                continue
+            topo = await asyncio.to_thread(self._resolve_task_topology, tid, root_task_id)
+            return info, topo, tid
+        return None, "hub_and_spoke", None
 
     def validate_question_closed(
         self,
@@ -693,12 +721,12 @@ class AgentBridgeSetupAndEscalationHandler:
                 raise DeliveryRefused("not_holder", task_id=decoded.task_id)
             if self._custody_coordinator.has_pending_pre_adoption_takeover(claimed_root):
                 raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
-            root_record, active_topology = await asyncio.to_thread(
-                self._find_peer_root_record_and_topology, claimed_root
+            root_record, active_topology, local_task_id = await self._find_peer_root_record_and_topology(
+                claimed_root
             )
             if root_record is None or active_topology not in PEER_TOPOLOGIES:
                 agent_logger.warning(
-                    "Refused peer task.question because receiver holds no peer-topology task for root_task_id. "
+                    "Refused peer task.question because receiver holds no open peer-topology task for root_task_id. "
                     "event=agent_peer_question_root_missing agent_id=%s root_task_id=%s topology=%s question_id=%s",
                     agent_id,
                     claimed_root,
@@ -755,6 +783,7 @@ class AgentBridgeSetupAndEscalationHandler:
                 peer_edge=decoded.peer_edge,
                 purpose_type=decoded.purpose_type,
                 question_text=decoded.text,
+                local_task_id=local_task_id,
             )
             if self._ctx.bridge is not None:
                 await self._ctx.bridge._apply_registry_ledger_effect(

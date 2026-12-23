@@ -1019,6 +1019,72 @@ async def handle_secure_credential_collection_result(
     )
 
 
+async def _resolve_inbound_peer_query_context(
+    self: Any,
+    task_query_msg: TaskQuery,
+    incoming_msg_header: MessageHeader,
+    incoming_msg_meta: MessageMeta,
+) -> tuple[bool, MessageMeta, Optional[str]]:
+    """Resolve verified inbound peer-question metadata and this worker's own active local task id."""
+
+    if task_query_msg.query_type != MessageMetaType.REQUEST:
+        return False, incoming_msg_meta, None
+    from custom_agents.protocol1_delegation import (
+        load_trusted_peer_question_metadata,
+        sanitize_wire_peer_edge,
+    )
+
+    peer_edge_meta = getattr(incoming_msg_meta, "peer_edge", None)
+    trusted_peer = await asyncio.to_thread(
+        load_trusted_peer_question_metadata,
+        self,
+        question_id=task_query_msg.task_query_id,
+    )
+    is_peer_req = isinstance(peer_edge_meta, dict) and bool(peer_edge_meta.get("answering_peer_question"))
+    effective_meta = incoming_msg_meta
+    preferred_local_id = (
+        str(trusted_peer.get("local_task_id") or "").strip() or None
+        if isinstance(trusted_peer, dict)
+        else None
+    )
+    if not is_peer_req and isinstance(trusted_peer, dict) and isinstance(trusted_peer.get("peer_edge"), dict):
+        restored_edge = {
+            **sanitize_wire_peer_edge(trusted_peer["peer_edge"], swap_endpoints=False),
+            "answering_peer_question": True,
+            "sender_agent_id": str(
+                trusted_peer.get("sender_agent_id")
+                or getattr(incoming_msg_header, "from_agent_id", "")
+                or ""
+            ),
+            "asking_task_id": str(
+                trusted_peer.get("asking_task_id") or task_query_msg.parent_task_id or ""
+            ),
+            "purpose_type": str(trusted_peer.get("purpose_type") or "input"),
+        }
+        effective_meta = incoming_msg_meta.model_copy(update={"peer_edge": restored_edge}, deep=True)
+        peer_edge_meta = restored_edge
+        is_peer_req = True
+    if not is_peer_req:
+        return False, incoming_msg_meta, None
+
+    root_id = str((peer_edge_meta or {}).get("root_task_id") or "").strip()
+    local_task_id: Optional[str] = None
+    if root_id:
+        active_local = await self.task_manager.operations_runtime.run(
+            self.task_manager.list_tasks_for_root,
+            root_id,
+            active_only=True,
+        )
+        if preferred_local_id:
+            for info in active_local or ():
+                if info.task.task_id == preferred_local_id:
+                    local_task_id = preferred_local_id
+                    break
+        if local_task_id is None and active_local:
+            local_task_id = active_local[0].task.task_id
+    return True, effective_meta, local_task_id
+
+
 async def _handle_task_query_message(
     self: Any,
     task_query_msg: TaskQuery,
@@ -1028,7 +1094,34 @@ async def _handle_task_query_message(
     from_runtime_mailbox: bool = False,
     message_stored_at: Optional[datetime] = None,
 ) -> None:
-    """Handle a TaskQuery as the handling of its parent task (``runtime_context.task_work``)."""
+    """Handle a TaskQuery as the handling of its parent task (or local root task for peer questions)."""
+
+    is_peer_req, resolved_meta, local_task_id = await _resolve_inbound_peer_query_context(
+        self,
+        task_query_msg,
+        incoming_msg_header,
+        incoming_msg_meta,
+    )
+    if is_peer_req:
+        if not local_task_id:
+            self.logger.warning(
+                "[%s] Discarded inbound peer TaskQuery %s because no active local task remains for root_task_id=%s.",
+                self.id,
+                task_query_msg.task_query_id,
+                (getattr(resolved_meta, "peer_edge", None) or {}).get("root_task_id", "-"),
+            )
+            return
+        with TURN_CONTEXT_PORT.require().task_work(local_task_id):
+            await _handle_task_query_for_parent(
+                self,
+                task_query_msg,
+                incoming_msg_header,
+                resolved_meta,
+                from_runtime_mailbox=from_runtime_mailbox,
+                message_stored_at=message_stored_at,
+                peer_local_task_id=local_task_id,
+            )
+        return
 
     with TURN_CONTEXT_PORT.require().task_work(task_query_msg.parent_task_id):
         await _handle_task_query_for_parent(
@@ -1049,6 +1142,7 @@ async def _handle_task_query_for_parent(
     *,
     from_runtime_mailbox: bool = False,
     message_stored_at: Optional[datetime] = None,
+    peer_local_task_id: Optional[str] = None,
 ):
     """
     Receives and handles a TaskQuery message.
@@ -1096,61 +1190,58 @@ async def _handle_task_query_for_parent(
         self.task_manager.get_task_info, parent_task_id
     )
     if task_query_msg.query_type == MessageMetaType.REQUEST:
-        from custom_agents.protocol1_delegation import (
-            load_trusted_peer_question_metadata,
-            sanitize_wire_peer_edge,
+        is_peer_req, resolved_meta, resolved_local_id = await _resolve_inbound_peer_query_context(
+            self,
+            task_query_msg,
+            incoming_msg_header,
+            incoming_msg_meta,
         )
-
-        peer_edge_meta = getattr(incoming_msg_meta, "peer_edge", None)
-        is_peer_req = isinstance(peer_edge_meta, dict) and bool(peer_edge_meta.get("answering_peer_question"))
-        if not is_peer_req:
-            trusted_peer = await asyncio.to_thread(
-                load_trusted_peer_question_metadata,
-                self,
-                question_id=task_query_msg.task_query_id,
-            )
-            if isinstance(trusted_peer, dict) and isinstance(trusted_peer.get("peer_edge"), dict):
-                restored_edge = {
-                    **sanitize_wire_peer_edge(trusted_peer["peer_edge"], swap_endpoints=False),
-                    "answering_peer_question": True,
-                    "sender_agent_id": str(
-                        trusted_peer.get("sender_agent_id")
+        if is_peer_req:
+            effective_local_id = peer_local_task_id or resolved_local_id
+            peer_edge_meta = getattr(resolved_meta, "peer_edge", None) or {}
+            root_id = str(peer_edge_meta.get("root_task_id") or "").strip()
+            if not effective_local_id:
+                self.logger.warning(
+                    "[%s] Discarded inbound peer TaskQuery %s because no active local task remains for root_task_id=%s.",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    root_id or "-",
+                )
+                return
+            peer_ledger = getattr(self, "peer_exchange_ledger", None)
+            if peer_ledger is not None and root_id:
+                peer_ledger.record_question(
+                    root_task_id=root_id,
+                    question_id=task_query_msg.task_query_id,
+                    sender_agent_id=str(
+                        peer_edge_meta.get("sender_agent_id")
                         or getattr(incoming_msg_header, "from_agent_id", "")
                         or ""
                     ),
-                    "asking_task_id": str(trusted_peer.get("asking_task_id") or parent_task_id),
-                    "purpose_type": str(trusted_peer.get("purpose_type") or "input"),
-                }
-                incoming_msg_meta = incoming_msg_meta.model_copy(
-                    update={"peer_edge": restored_edge}, deep=True
+                    sender_agent_type=str(peer_edge_meta.get("sender_agent_type") or ""),
+                    target_agent_id=str(getattr(self, "id", "") or ""),
+                    target_agent_type=str(
+                        peer_edge_meta.get("target_agent_type")
+                        or getattr(self, "named_agent_type", "")
+                        or ""
+                    ),
+                    question_text=str(task_query_msg.message or ""),
+                    purpose=str(peer_edge_meta.get("purpose_type") or "input"),
+                    topology=str(peer_edge_meta.get("topology") or "all_peers"),
+                    finding_refs=peer_edge_meta.get("finding_refs") or (),
                 )
-                peer_edge_meta = restored_edge
-                is_peer_req = True
-                peer_ledger = getattr(self, "peer_exchange_ledger", None)
-                if peer_ledger is not None and restored_edge.get("root_task_id"):
-                    peer_ledger.record_question(
-                        root_task_id=str(restored_edge["root_task_id"]),
-                        question_id=task_query_msg.task_query_id,
-                        sender_agent_id=restored_edge["sender_agent_id"],
-                        sender_agent_type=str(restored_edge.get("sender_agent_type") or ""),
-                        target_agent_id=str(getattr(self, "id", "") or ""),
-                        target_agent_type=str(restored_edge.get("target_agent_type") or getattr(self, "named_agent_type", "") or ""),
-                        question_text=str(task_query_msg.message or trusted_peer.get("question_text") or ""),
-                        purpose=restored_edge["purpose_type"],
-                        topology=str(restored_edge.get("topology") or "all_peers"),
-                        finding_refs=restored_edge.get("finding_refs") or (),
-                    )
-        if is_peer_req:
             self.logger.info(
-                "[%s] Processing verified peer TaskQuery REQUEST %s under worker_peer profile for root_task_id=%s.",
+                "[%s] Processing verified peer TaskQuery REQUEST %s under worker_peer profile "
+                "(root_task_id=%s local_task_id=%s).",
                 self.id,
                 task_query_msg.task_query_id,
-                (peer_edge_meta or {}).get("root_task_id", "-"),
+                root_id or "-",
+                effective_local_id,
             )
             peer_return_query: TaskQuery = await self.process_llm_interaction(
                 msg_content=task_query_msg,
                 msg_header=incoming_msg_header,
-                msg_meta=incoming_msg_meta,
+                msg_meta=resolved_meta,
             )
             self.logger.info(
                 "[%s] Generated peer TaskQuery RESPONSE: [%s]",

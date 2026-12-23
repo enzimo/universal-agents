@@ -926,6 +926,26 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
     )
     peer_ledger_b = PeerExchangeLedger()
     tm_b.peer_exchange_ledger = peer_ledger_b
+    sub_b_pkt = WorkerHandoffPacketV1(
+        root_task_id=root_id,
+        parent_task_id=root_id,
+        intent_version=1,
+        domain_profile="coding",
+        contract_summary="Intent: Fix the parser | Constraints: never touch production | Assignment: Inspect parser branch",
+        non_goals=("Do not touch billing",),
+    )
+    tm_b.add_task(
+        Task(
+            task_id="sub_b",
+            parent_task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Inspect parser branch",
+            worker_handoff_packet=sub_b_pkt,
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_human_peer", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
     admitted_b: list[MessageEnvelope] = []
 
     class _FakeDeferredInbox:
@@ -1094,6 +1114,10 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
     )
     assert len(captured_asm) == 1
     assert captured_asm[0].interaction_class == InteractionClass.WORKER_PEER.value
+    assert "Shared Root Task: root_peer_1" in captured_asm[0].stable_prompt
+    assert "Intent: Fix the parser" in captured_asm[0].stable_prompt
+    assert "Constraints: never touch production" in captured_asm[0].stable_prompt
+    assert "Non-Goals: Do not touch billing" in captured_asm[0].stable_prompt
     assert "Alice prefers concise" not in captured_asm[0].prompt
     assert "Always run unit tests" not in captured_asm[0].prompt
     assert "<peer_exchange_ledger" in captured_asm[0].dynamic_prompt
@@ -1327,7 +1351,401 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
     assert "<peer_exchange_ledger" in after_asm.dynamic_prompt
     assert "Use parser_v14.py" in after_asm.dynamic_prompt
 
-    # 6. Closing the worker task (last open task for root_id) discards the PeerExchangeLedger immediately.
+    # 6. Multi-subtask root: closing one sibling keeps PeerExchangeLedger alive until the last open task ends.
+    sub_a2 = Task(
+        task_id="sub_a2",
+        parent_task_id=root_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Sibling parser check",
+        worker_handoff_packet=pkt_a,
+    )
+    tm_a.add_task(
+        sub_a2,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_a"),
+        sub_a_meta,
+        owner_person_id="person_alice",
+    )
+    assert peer_ledger_a.has_entries(root_id)
+    tm_a.complete_task("sub_a2", datetime.now(timezone.utc).isoformat())
     assert peer_ledger_a.has_entries(root_id)
     tm_a.complete_task("sub_a", datetime.now(timezone.utc).isoformat())
     assert not peer_ledger_a.has_entries(root_id)
+
+    # 7. Late peer answer after asking task closes is refused and does not repopulate the ledger.
+    late_ans = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_b"],
+        agent="worker_b",
+        kind="task.answer",
+        target_agent="worker_a",
+        body={
+            "question_id": "pq_valid_1",
+            "task_id": "sub_a",
+            "text": "Late answer after closure",
+            "peer_edge": sent_kwargs["peer_edge"],
+        },
+    )
+    with pytest.raises(DeliveryRefused):
+        handler_a.validate_task_answer(
+            late_ans,
+            decode_task_answer_envelope(late_ans, receiver_agent_id="worker_a"),
+        )
+    assert not peer_ledger_a.has_entries(root_id)
+
+    # 8. Late peer question after receiver's thread record closes is refused and does not repopulate the ledger.
+    peer_ledger_b.close_root_task(root_id)
+    tm_b.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=True,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_human_peer",
+                    status="closed",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    late_q = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_late_after_close",
+            "task_id": "sub_a",
+            "sequence": 2,
+            "text": "Are you still there?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    with pytest.raises(DeliveryRefused):
+        await handler_b.handle_task_question(
+            decode_agent_task_question(late_q, receiver_agent_id="worker_b"),
+            late_q,
+            _replay("m_late_q"),
+        )
+    assert not peer_ledger_b.has_entries(root_id)
+
+
+@pytest.mark.asyncio
+async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_intact(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Real UniversalAgent + TaskManager answering a signed peer question preserves queue, intent, contract, and reply."""
+
+    from unittest.mock import MagicMock, patch
+
+    from custom_agents.delegation_runtime import resolve_request_intent_for_agent
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_messages.enums import ProgressState
+    from storage.work_ledger_sql import LABEL_KIND_QUESTION
+    from strands.agent.agent_result import AgentResult
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_real_peer_1"
+    now_iso = format_timestamp(NOW)
+
+    tm = TaskManager(db_path=str(tmp_path / "real_worker_b.db"))
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch(
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
+            return_value=_approx_model(),
+        ),
+    ):
+        agent = UniversalAgent(
+            id="worker_b",
+            name="worker_b",
+            role="Worker",
+            tools=[],
+            team_id=TEAM,
+            named_agent_type=type_a,
+            is_team_lead=False,
+            task_manager=tm,
+            instance_root=str(tmp_path / "instance_b"),
+        )
+
+    # Seed worker_b's real queued subtask sub_b with its own handoff packet, thread record, and ledger intent.
+    tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+    tm.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_real_peer",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    sub_b_pkt = WorkerHandoffPacketV1(
+        root_task_id=root_id,
+        parent_task_id=root_id,
+        intent_version=1,
+        domain_profile="coding",
+        contract_summary="Intent: Fix the parser | Constraints: never touch production | Assignment: Inspect parser branch",
+        non_goals=("Do not touch billing",),
+    )
+    sub_b = Task(
+        task_id="sub_b",
+        parent_task_id=root_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Inspect parser branch",
+        worker_handoff_packet=sub_b_pkt,
+    )
+    sub_b_meta = MessageMeta(
+        conversation_id="conv_real_peer",
+        requester_type=RequesterType.AGENT_REQUESTER,
+    )
+    assert tm.add_task(
+        sub_b,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        sub_b_meta,
+        owner_person_id="person_alice",
+    )
+    ledger = WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+    ledger.register_task(
+        task_id="sub_b",
+        root_task_id=root_id,
+        intent_version=1,
+        intent_text="Fix the parser",
+        durable=True,
+    )
+
+    # Wire real bridge stub (replacing only outgoing send_task_answer transport).
+    thread_store = ThreadRecordStore(tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+    bridge = SimpleNamespace(
+        team_id=TEAM,
+        agent_id="worker_b",
+        thread_record_store=thread_store,
+        _apply_registry_ledger_effect=AsyncMock(),
+        send_task_answer=AsyncMock(),
+    )
+    agent.protocol1.work_bridge = bridge
+    admitted: list[MessageEnvelope] = []
+
+    async def _round_trip_admit(
+        envelope: MessageEnvelope, *, replay_admission: ReplayAdmission
+    ) -> ReplayStatus:
+        dumped = envelope.model_dump(mode="json")
+        assert "peer_edge" not in (dumped.get("msg_meta") or {})
+        admitted.append(MessageEnvelope.model_validate(dumped))
+        return ReplayStatus.NEW
+
+    agent.deferred_inbox.admit_with_replay = _round_trip_admit  # type: ignore[method-assign]
+    handler = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent.logger,
+            team_custody_repo=None,
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+
+    signed_q = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_real_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Which parser handles v14?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    decoded_q = decode_agent_task_question(signed_q, receiver_agent_id="worker_b")
+    assert await handler.handle_task_question(decoded_q, signed_q, _replay("m_real_1")) is ReplayStatus.NEW
+
+    # Repeated delivery updates label cleanly without TypeError or fake root intent row.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await handler.handle_task_question(decoded_q, signed_q, _replay("m_real_1_dup")) is ReplayStatus.NEW
+    assert not any("peer_question_metadata_persist_failed" in r.message for r in caplog.records)
+    assert ledger.get_task(root_id) is None
+    assert resolve_request_intent_for_agent(agent, parent_task_id="sub_b", root_task_id=root_id) == (
+        1,
+        "Fix the parser",
+    )
+
+    # Clear in-memory cache so _handle_task_query_message must restore verified peer_edge from durable storage.
+    clear_trusted_peer_question_cache_for_agent(agent)
+
+    # Replace ONLY the model invocation output inside real turn_executor while keeping real context assembly,
+    # real execute_turn_decision outbox batch, and real dispatch_agent_protocol1_outbound.
+    captured_assemblies: list[Any] = []
+
+    async def _fake_invoke_model(turn: Any) -> None:
+        captured_assemblies.append(turn.assembly)
+        decision = ModelWorkerTurnDecision.model_validate(
+            {
+                "summary_for_history": "Answered colleague parser question",
+                "actions": [
+                    {
+                        "action_type": "task_query",
+                        "task_query": {
+                            "query_type": "response",
+                            "message": "Use parser_v14.py",
+                        },
+                    }
+                ],
+            }
+        )
+        turn.result = AgentResult(
+            stop_reason="end_turn",
+            message={"role": "assistant", "content": [{"text": "Use parser_v14.py"}]},
+            metrics=MagicMock(),
+            state={},
+            structured_output=decision,
+        )
+
+    agent.turn_executor._invoke_model = _fake_invoke_model  # type: ignore[method-assign]
+
+    env = admitted[0]
+    assert env.msg_meta.peer_edge is None
+    await _handle_task_query_message(agent, env.msg_content, env.msg_header, env.msg_meta)
+
+    # 1. Context assembly ran under worker_peer with shared contract, constraints, and non-goals.
+    assert len(captured_assemblies) == 1
+    peer_asm = captured_assemblies[0]
+    assert peer_asm.interaction_class == InteractionClass.WORKER_PEER.value
+    assert "Shared Root Task: root_real_peer_1" in peer_asm.stable_prompt
+    assert "Intent: Fix the parser" in peer_asm.stable_prompt
+    assert "Constraints: never touch production" in peer_asm.stable_prompt
+    assert "Non-Goals: Do not touch billing" in peer_asm.stable_prompt
+    assert "<peer_exchange_ledger" in peer_asm.dynamic_prompt
+
+    # 2. Real send step dispatched task.answer with swapped peer_edge and marked the label answered.
+    bridge.send_task_answer.assert_awaited_once()
+    sent_kw = bridge.send_task_answer.await_args.kwargs
+    assert sent_kw["recipient_agent_id"] == "worker_a"
+    assert sent_kw["question_id"] == "pq_real_1"
+    assert sent_kw["task_id"] == "sub_a"
+    assert sent_kw["text"] == "Use parser_v14.py"
+    assert sent_kw["peer_edge"] == {
+        "root_task_id": root_id,
+        "topology": "same_type_peers",
+        "sender_agent_type": type_a,
+        "target_agent_type": type_a,
+    }
+    q_label = ledger.get_label_by_record_id(label_kind=LABEL_KIND_QUESTION, record_id="pq_real_1")
+    assert q_label is not None
+    assert q_label.state == "answered"
+    assert (q_label.metadata or {}).get("answer_text") == "Use parser_v14.py"
+
+    # 3. Real TaskManager list & queue stayed clean: sub_a was never registered, sub_b stays ACCEPTED & queued,
+    #    and a subsequent reassigned sub_a is accepted cleanly.
+    assert tm.get_task_info("sub_a") is None
+    sub_b_info = tm.get_task_info("sub_b")
+    assert sub_b_info is not None
+    assert sub_b_info.state == ProgressState.ACCEPTED
+    assert tm.get_next_task_to_process() == "sub_b"
+    assert tm.add_task(
+        Task(
+            task_id="sub_a",
+            parent_task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Reassigned parser task",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_real_peer", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
+
+    # 4. Intent stayed untouched: no fake 'Peer exchange scope' row and no false superseding_intent_note on sub_b.
+    assert ledger.get_task(root_id) is None
+    assert resolve_request_intent_for_agent(agent, parent_task_id="sub_b", root_task_id=root_id) == (
+        1,
+        "Fix the parser",
+    )
+    sub_b_asm = agent.strands_runtime.context_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=sub_b,
+            incoming_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+            incoming_meta=sub_b_meta,
+            identity_meta=sub_b_meta,
+            execution_task_id="sub_b",
+            incoming_message_json="{}",
+        )
+    )
+    assert "Peer exchange scope" not in sub_b_asm.prompt
+    assert "<superseding_intent_note" not in sub_b_asm.dynamic_prompt

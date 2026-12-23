@@ -528,17 +528,27 @@ class DefaultContextEngine:
         from custom_agents.verified_sender import sanitize_single_line_metadata
         from ua_kernel.redaction import redact_text
 
-        tasks_map = getattr(self.task_manager, "tasks", None) if self.task_manager is not None else None
         contract_summary = ""
         non_goals: tuple[str, ...] = ()
-        if isinstance(tasks_map, Mapping):
-            for _tid, info in tasks_map.items():
+        list_for_root = getattr(self.task_manager, "list_tasks_for_root", None) if self.task_manager is not None else None
+        if callable(list_for_root):
+            held_tasks = list(list_for_root(root_task_id, active_only=False) or ())
+            # Prefer an active task carrying a WorkerHandoffPacketV1, then any task for this root.
+            is_terminal = getattr(self.task_manager, "is_terminal_state", None)
+            ordered = sorted(
+                held_tasks,
+                key=lambda info: (
+                    1 if (callable(is_terminal) and is_terminal(getattr(info, "state", None))) else 0,
+                ),
+            )
+            for info in ordered:
                 task_obj = getattr(info, "task", None)
                 pkt = getattr(task_obj, "worker_handoff_packet", None)
-                if pkt is not None and str(getattr(pkt, "root_task_id", "") or "").strip() == root_task_id:
+                if pkt is not None:
                     contract_summary = str(getattr(pkt, "contract_summary", "") or "").strip()
                     non_goals = tuple(getattr(pkt, "non_goals", ()) or ())
-                    break
+                    if contract_summary or non_goals:
+                        break
         safe_root = sanitize_single_line_metadata(root_task_id, fallback="root", max_chars=96)
         lines = [f"Shared Root Task: {safe_root}"]
         if contract_summary:

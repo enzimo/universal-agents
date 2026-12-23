@@ -488,10 +488,11 @@ class TaskRuntimeCoordinator:
         root_task_id: str,
         batch_id: str,
         status: str = "completed",
+        project_state: bool = True,
     ) -> None:
         if lease_id:
             self.runtime.complete_runtime_batch_lease(lease_id, status=status)
-        if status == "completed":
+        if status == "completed" and project_state:
             self.runtime.project_task_state_after_batch(
                 root_task_id,
                 batch_id=batch_id,

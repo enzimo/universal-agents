@@ -2210,6 +2210,16 @@ class UniversalAgent(BaseModel):
         if isinstance(msg_content, Task):
             return msg_content.task_id
         if isinstance(msg_content, TaskQuery):
+            if (
+                msg_content.query_type == MessageMetaType.REQUEST
+                and TURN_CONTEXT_PORT.is_bound()
+            ):
+                work = TURN_CONTEXT_PORT.require().current_task_work()
+                if work is not None and work.task_id and work.task_id != msg_content.parent_task_id:
+                    from custom_agents.protocol1_delegation import load_trusted_peer_question_metadata
+
+                    if load_trusted_peer_question_metadata(self, question_id=msg_content.task_query_id) is not None:
+                        return work.task_id
             return msg_content.parent_task_id
         if isinstance(
             msg_content,

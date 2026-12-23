@@ -1469,16 +1469,21 @@ def persist_trusted_peer_question_metadata(
     peer_edge: Mapping[str, Any],
     purpose_type: str = "input",
     question_text: str = "",
+    local_task_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Durably persist verified inbound peer-question metadata so restart/deferred restore re-derives worker_peer."""
+    """Durably persist verified inbound peer-question metadata without writing fake root intent."""
 
     clean_qid = str(question_id or "").strip()
     clean_root = str(root_task_id or "").strip()
+    clean_local = str(local_task_id or "").strip() or None
+    label_task_id = clean_local or clean_root
     wire_edge = sanitize_wire_peer_edge(peer_edge, swap_endpoints=False)
     record: dict[str, Any] = {
         "trusted_peer_question": True,
         "question_id": clean_qid,
         "root_task_id": clean_root,
+        "local_task_id": clean_local,
+        "label_task_id": label_task_id,
         "asking_task_id": str(asking_task_id or "").strip(),
         "sender_agent_id": str(sender_agent_id or "").strip(),
         "purpose_type": str(purpose_type or "input").strip() or "input",
@@ -1499,7 +1504,7 @@ def persist_trusted_peer_question_metadata(
     agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
     if (
         clean_qid
-        and clean_root
+        and label_task_id
         and team_id
         and agent_id
         and runtime_store is not None
@@ -1510,22 +1515,13 @@ def persist_trusted_peer_question_metadata(
             from storage.work_ledger_sql import LABEL_KIND_QUESTION
 
             ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
-            if ledger.get_task(clean_root) is None:
-                ledger.register_task(
-                    task_id=clean_root,
-                    root_task_id=clean_root,
-                    intent_version=1,
-                    intent_text="Peer exchange scope",
-                    durable=True,
-                )
             existing = ledger.get_label_by_record_id(
                 label_kind=LABEL_KIND_QUESTION,
                 record_id=clean_qid,
-                task_id=clean_root,
             )
             if existing is None:
                 ledger.allocate_label(
-                    task_id=clean_root,
+                    task_id=label_task_id,
                     label_kind=LABEL_KIND_QUESTION,
                     record_id=clean_qid,
                     state="open",
@@ -1534,13 +1530,12 @@ def persist_trusted_peer_question_metadata(
                     durable=True,
                 )
             else:
-                merged_meta = dict(existing.metadata or {})
-                merged_meta.update(record)
                 ledger.update_label_state(
-                    label=existing.label,
-                    task_id=clean_root,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=clean_qid,
+                    task_id=existing.task_id,
                     state=existing.state,
-                    metadata=merged_meta,
+                    metadata_patch=record,
                     durable=True,
                 )
         except Exception as exc:  # noqa: BLE001 - best-effort durable backup alongside in-memory map
@@ -1552,6 +1547,77 @@ def persist_trusted_peer_question_metadata(
                 exc,
             )
     return record
+
+
+def mark_trusted_peer_question_answered(
+    agent: Any,
+    *,
+    question_id: str,
+    answer_text: str = "",
+) -> bool:
+    """Mark a durably stored inbound peer question label as answered once the reply is sent."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid:
+        return False
+    stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
+    if stored is None:
+        return False
+    answered_at = datetime.now(timezone.utc).isoformat()
+    safe_answer = str(answer_text or "").strip()[:300]
+    patch = {
+        "answer_text": safe_answer,
+        "answered_at": answered_at,
+    }
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        if isinstance(existing_cached, dict):
+            existing_cached["state"] = "answered"
+            existing_cached.update(patch)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    label_task_id = str(
+        stored.get("label_task_id") or stored.get("local_task_id") or stored.get("root_task_id") or ""
+    ).strip() or None
+    if (
+        team_id
+        and agent_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            row = ledger.get_label_by_record_id(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+            )
+            target_tid = row.task_id if row is not None else label_task_id
+            if target_tid:
+                ledger.update_label_state(
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=clean_qid,
+                    task_id=target_tid,
+                    state="answered",
+                    metadata_patch=patch,
+                    durable=True,
+                )
+                return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to mark durable peer-question metadata as answered. "
+                "event=peer_question_metadata_answer_update_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return True
 
 
 def load_trusted_peer_question_metadata(
@@ -2260,6 +2326,7 @@ __all__ = [
     "decode_task_progress",
     "decode_task_report",
     "load_trusted_peer_question_metadata",
+    "mark_trusted_peer_question_answered",
     "persist_trusted_peer_question_metadata",
     "sanitize_wire_peer_edge",
     "sanitize_wire_tool_id",
