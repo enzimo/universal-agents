@@ -299,6 +299,9 @@ def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detect
         "gemini-3-pro",
         "gemini-3-flash",
         "deepseek-r1-distill",
+        "grok-4.20-reasoning",
+        "grok-4.7",
+        "custom-thinking",
     ):
         assert is_mandatory_reasoning_model(unsupported) is True, unsupported
 
@@ -311,6 +314,7 @@ def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detect
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
         "claude-haiku-4-5",
+        "grok-4.20-non-reasoning",
     ):
         assert is_mandatory_reasoning_model(supported) is False, supported
 
@@ -421,13 +425,38 @@ def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detect
         )
         assert resolve_system1_target(agent) is None
 
-    # Realistic provider 400 error strings are recognised as permanent non-reasoning rejections.
+    # Realistic provider 400 error strings are recognised as permanent non-reasoning rejections,
+    # while 429/500/404/context-length errors (even naming '-non-reasoning' models) are NOT.
     err_openai = RuntimeError("Error code: 400 - Unsupported value: 'none' is not supported with the 'gpt-5-mini' model.")
     err_gemini = RuntimeError("400 INVALID_ARGUMENT: Budget 0 is invalid. This model only works in thinking mode.")
     err_transient = RuntimeError("503 Service Unavailable")
-    assert is_permanent_non_reasoning_rejection(err_openai) is True
-    assert is_permanent_non_reasoning_rejection(err_gemini) is True
+
+    class _StatusError(RuntimeError):
+        def __init__(self, msg: str, status_code: int) -> None:
+            super().__init__(msg)
+            self.status_code = status_code
+
+    err_429_grok = _StatusError(
+        "Too many requests for model grok-4.20-non-reasoning. Rate limit: 400000 TPM", 429
+    )
+    err_500_grok = _StatusError(
+        "Internal server error on grok-4.20-non-reasoning (400ms timeout)", 500
+    )
+    err_404 = _StatusError("404 model grok-4.20-non-reasoning not found", 404)
+    err_400_ctx = _StatusError(
+        "400 Bad Request: maximum context length exceeded for grok-4.20-non-reasoning", 400
+    )
+    err_429_gpt51 = _StatusError(
+        "429 rate limit exceeded: reasoning tokens quota reached for gpt-5.1", 429
+    )
+    assert is_permanent_non_reasoning_rejection(err_openai, model_id="gpt-5-mini") is True
+    assert is_permanent_non_reasoning_rejection(err_gemini, model_id="gemini-2.5-pro") is True
     assert is_permanent_non_reasoning_rejection(err_transient) is False
+    assert is_permanent_non_reasoning_rejection(err_429_grok, model_id="grok-4.20-non-reasoning") is False
+    assert is_permanent_non_reasoning_rejection(err_500_grok, model_id="grok-4.20-non-reasoning") is False
+    assert is_permanent_non_reasoning_rejection(err_404, model_id="grok-4.20-non-reasoning") is False
+    assert is_permanent_non_reasoning_rejection(err_400_ctx, model_id="grok-4.20-non-reasoning") is False
+    assert is_permanent_non_reasoning_rejection(err_429_gpt51, model_id="gpt-5.1") is False
 
 
 @pytest.mark.asyncio
@@ -481,7 +510,7 @@ async def test_system1_client_fail_open_cache_free_timeout_strict_json_and_log_r
     assert good_model.calls[0]["cache_config"] is None
     assert good_model.calls[0]["tool_specs"] is None
 
-    # C16: ValidationError never writes rejected private input values to logs.
+    # C16 + C23: ValidationError never writes rejected private input values OR model-invented extra field names to logs.
     secret_value = "my salary is 90000"
     bad_val_model = _FakeStreamModel(text=f'{{"label": "ok", "score": "{secret_value}"}}')
     with caplog.at_level(logging.WARNING, logger="custom_agents.system1_client"):
@@ -498,6 +527,26 @@ async def test_system1_client_fail_open_cache_free_timeout_strict_json_and_log_r
         )
     assert res is None
     assert "event=system1_invalid_output" in caplog.text
+    assert secret_value not in caplog.text
+
+    extra_secret_model = _FakeStreamModel(
+        text=f'{{"label": "ok", "score": 1, "{secret_value}": true}}'
+    )
+    with caplog.at_level(logging.WARNING, logger="custom_agents.system1_client"):
+        caplog.clear()
+        res2 = await invoke_system1_json_async(
+            agent,
+            purpose="routing",
+            system_prompt="Return JSON",
+            user_prompt="hi",
+            schema=_SampleDecision,
+            person_id="bob",
+            key_context=_signed_ctx("bob"),
+            model_override=extra_secret_model,
+        )
+    assert res2 is None
+    assert "event=system1_invalid_output" in caplog.text
+    assert "<unknown>" in caplog.text
     assert secret_value not in caplog.text
 
     # Extra field fails strict extra=forbid schema -> fail-open None.
@@ -673,8 +722,11 @@ async def test_system1_broker_unreachable_and_slow_respect_timeout_without_stall
 async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Verify C01 & C13: fail-closed isolation on missing context, missing person, personal keys, and call-time refusal."""
+    """Verify C01, C13, C20, C22: fail-closed isolation on missing/mismatched context, personal keys, and call-time refusal."""
+
+    from custom_agents.model_keys import with_key_context
 
     person_model_runtime.forget_cached_profiles()
     agent = _make_agent(tmp_path)
@@ -704,7 +756,8 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
     assert stub_model.calls == []
     assert is_system1_available(agent, person_id=None, allow_ownerless_system_work=True) is True
 
-    # 3. C13: Person WITH uncached personal key and NO key_context fails closed (never touches team System 1).
+    # 3. C20 + C22: Broker with StoredKeyState.STORED; positive control (bob) allowed,
+    #    dave (personal key) blocked with exact event, mismatched/bound bob context for dave blocked!
     class _PersonalKeyBroker:
         def __init__(self, *, refuse_second: bool = False) -> None:
             self.refuse_second = refuse_second
@@ -723,7 +776,7 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
             if person == "dave":
                 return ModelKeyReplyV1(
                     address=address,
-                    state=StoredKeyState.PRESENT,
+                    state=StoredKeyState.STORED,
                     key="sk-dave-personal-key-0000000000",
                     owner="person",
                     team_keys_allowed=True,
@@ -738,7 +791,7 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
                 )
             return ModelKeyReplyV1(
                 address=address,
-                state=StoredKeyState.PRESENT,
+                state=StoredKeyState.STORED,
                 key="sk-team-stored-key-0000000000",
                 owner="team",
                 team_keys_allowed=True,
@@ -749,27 +802,52 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
 
     broker_keys = ModelKeys(_PersonalKeyBroker(), env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
     monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: broker_keys)
-    # Without key_context: fails closed immediately!
-    assert is_system1_available(agent, person_id="dave", key_context=None) is False
-    assert (
-        await invoke_system1_json_async(
-            agent,
-            purpose="post_turn",
-            system_prompt="Return JSON",
-            user_prompt="private dave without ctx",
-            schema=_SampleDecision,
-            person_id="dave",
-            key_context=None,
-            model_override=stub_model,
+
+    # Positive control: ordinary person (bob) served by the same fake broker is allowed!
+    assert is_system1_available(agent, person_id="bob", key_context=_signed_ctx("bob")) is True
+
+    # Without key_context: fails closed with exact event (no isolation crash)!
+    with caplog.at_level(logging.DEBUG):
+        caplog.clear()
+        assert is_system1_available(agent, person_id="dave", key_context=None) is False
+        assert "event=system1_skipped_missing_signed_context" in caplog.text
+        assert "system1_isolation_check_failed" not in caplog.text
+
+    # C22 probe 1: dave with bob's signed context is refused (context person mismatch)!
+    with caplog.at_level(logging.DEBUG):
+        caplog.clear()
+        assert (
+            await invoke_system1_json_async(
+                agent,
+                purpose="post_turn",
+                system_prompt="Return JSON",
+                user_prompt="dave prompt under bob ctx",
+                schema=_SampleDecision,
+                person_id="dave",
+                key_context=_signed_ctx("bob"),
+                model_override=stub_model,
+            )
+            is None
         )
-        is None
-    )
-    assert stub_model.calls == []
+        assert stub_model.calls == []
+        assert "event=system1_skipped_context_person_mismatch" in caplog.text
+        assert "system1_isolation_check_failed" not in caplog.text
 
-    # With key_context: broker returns KeySource.PERSONAL -> fails closed!
-    assert is_system1_available(agent, person_id="dave", key_context=_signed_ctx("dave")) is False
+    # C22 probe 2: dave with key_context=None while bob's context is bound is refused!
+    with caplog.at_level(logging.DEBUG), with_key_context(_signed_ctx("bob")):
+        caplog.clear()
+        assert is_system1_available(agent, person_id="dave", key_context=None) is False
+        assert "event=system1_skipped_context_person_mismatch" in caplog.text
+        assert "system1_isolation_check_failed" not in caplog.text
 
-    # 4. C13: Call-time refusal off-path under bind_model_keys (with_key_context forwards signed context to _bound_call).
+    # With dave's own key_context: broker returns StoredKeyState.STORED + owner="person" -> exact event!
+    with caplog.at_level(logging.DEBUG):
+        caplog.clear()
+        assert is_system1_available(agent, person_id="dave", key_context=_signed_ctx("dave")) is False
+        assert "event=system1_skipped_personal_key_active" in caplog.text
+        assert "system1_isolation_check_failed" not in caplog.text
+
+    # 4. C13 + C20: Call-time refusal off-path under bind_model_keys; broker asked twice, exact event logged.
     refusing_broker = _PersonalKeyBroker(refuse_second=True)
     call_time_keys = ModelKeys(refusing_broker, env_lookup={}.get)
     monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: call_time_keys)
@@ -780,7 +858,6 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
         provider="openai",
         model_id="gpt-4o-mini",
     )
-    # Clear cache between pre-check and stream call so _bound_call asks broker again with frank's signed context.
     orig_select = system1_client.select_system1_model
 
     def _select_and_clear_cache(*args: Any, **kwargs: Any) -> Any:
@@ -789,18 +866,23 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
         return selected
 
     monkeypatch.setattr(system1_client, "select_system1_model", _select_and_clear_cache)
-    res_frank = await invoke_system1_json_async(
-        agent,
-        purpose="post_turn",
-        system_prompt="Return JSON",
-        user_prompt="private frank off-path",
-        schema=_SampleDecision,
-        person_id="frank",
-        key_context=_signed_ctx("frank"),
-        model_override=bound_stub,
-    )
+    with caplog.at_level(logging.DEBUG):
+        caplog.clear()
+        res_frank = await invoke_system1_json_async(
+            agent,
+            purpose="post_turn",
+            system_prompt="Return JSON",
+            user_prompt="private frank off-path",
+            schema=_SampleDecision,
+            person_id="frank",
+            key_context=_signed_ctx("frank"),
+            model_override=bound_stub,
+        )
     assert res_frank is None
     assert bound_stub.calls == []
+    assert refusing_broker.calls == 2
+    assert "event=model_key_team_keys_refused" in caplog.text
+    assert "system1_isolation_check_failed" not in caplog.text
     monkeypatch.setattr(system1_client, "select_system1_model", orig_select)
 
     # 5. Person with may_use_team_keys=False and NO own_model, even with OPENAI_API_KEY env override set.

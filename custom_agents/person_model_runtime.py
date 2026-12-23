@@ -415,6 +415,61 @@ def _endpoint_for_provider(provider: str | None, litellm_api_base: str | None) -
     return None
 
 
+def resolve_matching_signed_key_context(
+    person_id: Optional[str],
+    key_context: Optional[Mapping[str, Any]] = None,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Resolve a signed broker key context that verifiably matches ``person_id``.
+
+    Returns ``(context, refusal_event)``. Never falls back to another person's bound
+    task context and refuses whenever the context names a different person.
+    """
+
+    from custom_agents.model_keys import task_key_context
+
+    clean_person = str(person_id or "").strip()
+    if not clean_person:
+        return None, "system1_skipped_missing_person_identity"
+
+    def _context_owner(ctx: Mapping[str, Any]) -> Optional[str]:
+        raw = str(ctx.get("canonical_user_id") or "").strip()
+        if raw:
+            return raw
+        tc = ctx.get("task_context")
+        if isinstance(tc, Mapping):
+            subj = str(tc.get("subject_id") or "").strip()
+            if subj:
+                return subj
+        sr = ctx.get("schedule_run")
+        if isinstance(sr, Mapping):
+            owner = str(sr.get("owner_person_id") or sr.get("subject_id") or "").strip()
+            if owner:
+                return owner
+        return None
+
+    candidate: Optional[Mapping[str, Any]] = None
+    if key_context is not None:
+        if {"task_context", "schedule_run"} & set(key_context.keys()):
+            candidate = key_context
+        else:
+            return None, "system1_skipped_missing_signed_context"
+    else:
+        bound_ctx = task_key_context()
+        if bound_ctx:
+            candidate = bound_ctx
+
+    if candidate is None:
+        return None, "system1_skipped_missing_signed_context"
+
+    owner = _context_owner(candidate)
+    if owner is not None and owner != clean_person:
+        return None, "system1_skipped_context_person_mismatch"
+
+    resolved = dict(candidate)
+    resolved["canonical_user_id"] = clean_person
+    return resolved, None
+
+
 def team_system1_allowed(
     agent: Any,
     person_id: Optional[str] = None,
@@ -433,8 +488,8 @@ def team_system1_allowed(
     - no verified person is known and ``allow_ownerless_system_work`` is False;
     - for a verified person, PersonSettings cannot be read (missing store, missing team_id,
       or storage error), own_model is configured, or may_use_team_keys is False;
-    - for a verified person, no signed broker key context is available (preventing uncached
-      personal-key bypasses on off-path calls);
+    - for a verified person, no matching signed broker key context is available (preventing
+      uncached personal-key bypasses or cross-person context reuse);
     - a personal model key applies for this person (cached or resolved via no-wait broker
       lookup under the signed context) or the broker refuses team keys / is unavailable.
     """
@@ -445,7 +500,6 @@ def team_system1_allowed(
         ModelKeyUnavailableError,
         last_call_used_personal_key,
         process_model_keys,
-        task_key_context,
     )
     from custom_messages.contracts.model_keys_v1 import KeySource
 
@@ -534,20 +588,15 @@ def team_system1_allowed(
         )
         return False
 
-    effective_key_ctx: dict[str, Any] | None = None
-    if key_context and ({"task_context", "schedule_run"} & set(key_context.keys())):
-        effective_key_ctx = dict(key_context)
-        effective_key_ctx.setdefault("canonical_user_id", effective_person)
-    else:
-        bound_ctx = task_key_context()
-        if bound_ctx:
-            effective_key_ctx = dict(bound_ctx)
-            effective_key_ctx.setdefault("canonical_user_id", effective_person)
-
+    effective_key_ctx, refusal_event = resolve_matching_signed_key_context(
+        effective_person,
+        key_context,
+    )
     if effective_key_ctx is None:
         logger.debug(
-            "Skipping team System 1 because no signed broker key context is available for person. "
-            "event=system1_skipped_missing_signed_context agent_id=%s person_id=%s",
+            "Skipping team System 1 because signed broker key context was missing or belonged to another person. "
+            "event=%s agent_id=%s person_id=%s",
+            refusal_event or "system1_skipped_missing_signed_context",
             getattr(agent, "id", None),
             effective_person,
         )
@@ -773,6 +822,7 @@ __all__ = [
     "person_for_meta",
     "person_for_task",
     "person_model_active",
+    "resolve_matching_signed_key_context",
     "restore_team_model",
     "select_turn_model",
     "summary_model_for",

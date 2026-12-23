@@ -60,8 +60,9 @@ _OPENAI_REASONING_MODEL_PATTERN = re.compile(
     r"^(?:gpt-(?:[5-9]|[1-9]\d+)(?:$|[-.])|o[1-9](?:$|[-.]))"
 )
 # Models that cannot disable reasoning/thinking (o-series, first-gen gpt-5 / gpt-5-mini /
-# gpt-5-nano before gpt-5.1, gemini-2.5-pro, gemini-3-pro, gemini-3-flash where lowest is
-# minimal rather than off, deepseek-r1, qwq, grok-3-mini).
+# gpt-5-nano before gpt-5.1, gemini-2.5-pro, gemini-3-pro/flash where lowest is minimal
+# rather than off, deepseek-r1, qwq, grok-3-mini, grok-4 reasoning variants, or any model
+# explicitly ending in -reasoning (excluding -non-reasoning) or -thinking).
 _MANDATORY_REASONING_MODEL_PATTERN = re.compile(
     r"^(?:"
     r"o[1-9](?:$|[-.])|"
@@ -70,7 +71,10 @@ _MANDATORY_REASONING_MODEL_PATTERN = re.compile(
     r"gemini-3(?:\.\d+)?-(?:pro|flash)(?:$|[-.])|"
     r"deepseek-r1(?:$|[-.])|"
     r"qwq(?:$|[-.])|"
-    r"grok-3-mini(?:$|[-.])"
+    r"grok-3-mini(?:$|[-.])|"
+    r"grok-4(?:$|\.\d+(?:$|-(?!non-reasoning\b)(?:reasoning|multi-agent)\b))|"
+    r".*(?<!non)-reasoning(?:$|[-.])|"
+    r".*-thinking(?:$|[-.])"
     r")"
 )
 # OpenAI GPT-5.1+ / GPT-6+ models that explicitly accept reasoning effort="none".

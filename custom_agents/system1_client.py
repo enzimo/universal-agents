@@ -35,9 +35,9 @@ from custom_agents._ports import PERSON_MODEL_BUNDLE_PORT
 from custom_agents.model_keys import (
     ModelKeyNotAllowedError,
     last_call_used_personal_key,
-    task_key_context,
     with_key_context,
 )
+from custom_agents.person_model_runtime import resolve_matching_signed_key_context
 from custom_agents.prompt_caching import clone_model_without_cache_config
 from custom_agents.strands_model_factory import (
     StrandsModelFactoryConfig,
@@ -180,18 +180,20 @@ def resolve_system1_target(agent: Any) -> Optional[ResolvedSystem1Target]:
         )
         return None
 
-    diag = _diagnostics_bucket(agent)
-    with _CACHE_LOCK:
-        unsupported_routes = diag.get("unsupported_routes")
-        if isinstance(unsupported_routes, set) and (provider, model_id) in unsupported_routes:
-            return None
-
-    return ResolvedSystem1Target(
+    candidate = ResolvedSystem1Target(
         provider=provider,
         model_id=model_id,
         timeout_ms=settings.timeout_ms,
         worker_compression_timeout_ms=settings.worker_compression_timeout_ms,
     )
+    rkey = _route_key(agent, candidate, instance_root=infer_instance_root(agent))
+    diag = _diagnostics_bucket(agent)
+    with _CACHE_LOCK:
+        unsupported_routes = diag.get("unsupported_routes")
+        if isinstance(unsupported_routes, set) and rkey in unsupported_routes:
+            return None
+
+    return candidate
 
 
 def _team_system1_allowed(
@@ -455,58 +457,124 @@ def _extract_http_status_code(exc: BaseException) -> Optional[int]:
     return None
 
 
-def is_permanent_non_reasoning_rejection(exc: BaseException) -> bool:
-    """Detect provider 400 / invalid-parameter refusals when a model cannot disable reasoning."""
+def is_permanent_non_reasoning_rejection(
+    exc: BaseException,
+    *,
+    model_id: Optional[str] = None,
+) -> bool:
+    """Detect provider 400/422 parameter refusals when a model cannot disable reasoning.
+
+    Never triggers on rate limits (429), 404, 5xx, context-length errors, or model ids
+    containing ``-non-reasoning``.
+    """
+
+    status_code = _extract_http_status_code(exc)
+    if status_code is not None and status_code not in (400, 422):
+        return False
 
     text = str(exc or "").lower()
-    status_code = _extract_http_status_code(exc)
-    is_client_error = status_code == 400 or any(
-        marker in text
-        for marker in (
-            "400",
-            "bad request",
-            "invalid_request",
-            "invalid argument",
-            "unsupported value",
-            "unsupported parameter",
-            "not supported",
-            "is invalid",
-        )
-    )
-    if not is_client_error:
-        return False
-    reasoning_param_markers = (
-        "reasoning",
-        "thinking",
+    if model_id:
+        clean_id = str(model_id).strip().lower()
+        for variant in {clean_id, clean_id.rsplit("/", 1)[-1]}:
+            if variant:
+                text = text.replace(variant, "<model>")
+    # Strip generic "-non-reasoning" substrings from any model name quoted by the provider.
+    text = text.replace("-non-reasoning", "")
+
+    if status_code is None:
+        if any(
+            transient in text
+            for transient in (
+                "429",
+                "rate limit",
+                "too many requests",
+                "500",
+                "502",
+                "503",
+                "504",
+                "404",
+                "not found",
+                "context length",
+                "context_length",
+                "maximum context",
+            )
+        ):
+            return False
+        if not any(
+            client_marker in text
+            for client_marker in (
+                "invalid_request",
+                "invalid_argument",
+                "invalid argument",
+                "bad request",
+                "unsupported value",
+                "unsupported parameter",
+                "error code: 400",
+                "http 400",
+                "400 ",
+                "422 ",
+            )
+        ):
+            return False
+
+    explicit_refusal_phrases = (
+        "only works in thinking mode",
+        "budget 0 is invalid",
         "thinking_budget",
         "thinking_config",
-        "budget 0",
-        "value: 'none'",
-        'value: "none"',
+        "reasoning_effort",
+        "reasoning.effort",
+        "unsupported value: 'none'",
+        'unsupported value: "none"',
         "'none' is not supported",
         '"none" is not supported',
-        "effort",
+        "thinking cannot be disabled",
+        "reasoning cannot be disabled",
+        "does not support disabling thinking",
+        "does not support disabling reasoning",
+        "unsupported parameter: 'reasoning'",
+        'unsupported parameter: "reasoning"',
+        "unsupported parameter: 'thinking'",
+        'unsupported parameter: "thinking"',
     )
-    return any(marker in text for marker in reasoning_param_markers)
+    return any(phrase in text for phrase in explicit_refusal_phrases)
 
 
-def _effective_signed_key_context(
-    *,
-    person_id: Optional[str],
-    key_context: Optional[Mapping[str, Any]],
-) -> Optional[dict[str, Any]]:
-    if key_context and ({"task_context", "schedule_run"} & set(key_context.keys())):
-        ctx = dict(key_context)
-        if person_id:
-            ctx.setdefault("canonical_user_id", str(person_id).strip())
-        return ctx
-    bound = task_key_context()
-    if bound:
-        ctx = dict(bound)
-        if person_id:
-            ctx.setdefault("canonical_user_id", str(person_id).strip())
-        return ctx
-    return None
+def _allowed_schema_field_names(schema: type[BaseModel]) -> frozenset[str]:
+    names: set[str] = set()
+    visited: set[type[BaseModel]] = set()
+
+    def _collect(model_cls: type[BaseModel]) -> None:
+        if model_cls in visited:
+            return
+        visited.add(model_cls)
+        for field_name, field_info in model_cls.model_fields.items():
+            names.add(field_name)
+            ann = field_info.annotation
+            if isinstance(ann, type) and issubclass(ann, BaseModel):
+                _collect(ann)
+
+    _collect(schema)
+    return frozenset(names)
+
+
+def _sanitized_validation_errors(
+    exc: ValidationError,
+    schema: type[BaseModel],
+) -> list[tuple[tuple[Any, ...], str]]:
+    """Return safe (loc, type) pairs with model-invented field names replaced by '<unknown>'."""
+
+    allowed_fields = _allowed_schema_field_names(schema)
+    sanitized: list[tuple[tuple[Any, ...], str]] = []
+    for err in exc.errors(include_input=False, include_url=False):
+        safe_loc = tuple(
+            part
+            if isinstance(part, int) or (isinstance(part, str) and part in allowed_fields)
+            else "<unknown>"
+            for part in (err.get("loc") or ())
+        )
+        sanitized.append((safe_loc, str(err.get("type") or "unknown")))
+    return sanitized
 
 
 async def invoke_system1_json_async(
@@ -538,10 +606,22 @@ async def invoke_system1_json_async(
         else (target.timeout_ms if target is not None else 500)
     )
     timeout_seconds = max(0.05, effective_timeout_ms / 1000.0)
-    effective_key_ctx = _effective_signed_key_context(
-        person_id=person_id,
-        key_context=key_context,
-    )
+    effective_key_ctx: Optional[dict[str, Any]] = None
+    if person_id:
+        effective_key_ctx, refusal_event = resolve_matching_signed_key_context(
+            person_id,
+            key_context,
+        )
+        if effective_key_ctx is None:
+            logger.debug(
+                "Skipping System 1 call because signed key context was missing or mismatched. "
+                "event=%s agent_id=%s purpose=%s person_id=%s",
+                refusal_event or "system1_skipped_missing_signed_context",
+                getattr(agent, "id", None),
+                purpose,
+                person_id,
+            )
+            return None
 
     async def _run_bounded() -> Optional[_ModelT]:
         started = time.monotonic()
@@ -601,11 +681,8 @@ async def invoke_system1_json_async(
         return None
     except ValidationError as exc:
         _record_call_outcome(agent, succeeded=False, purpose=purpose)
-        # Never log rejected input values, msg, or ctx (which may quote private turn text).
-        error_summary = [
-            (tuple(err.get("loc", ())), err.get("type"))
-            for err in exc.errors(include_input=False, include_url=False)
-        ]
+        # Never log rejected input values, msg, ctx, or model-invented extra field names.
+        error_summary = _sanitized_validation_errors(exc, schema)
         logger.warning(
             "System 1 returned schema-invalid output; falling back cleanly. "
             "event=system1_invalid_output agent_id=%s purpose=%s error_type=ValidationError fields=%s",
@@ -626,15 +703,16 @@ async def invoke_system1_json_async(
         return None
     except Exception as exc:  # noqa: BLE001 - System 1 is strictly non-authoritative and fail-open
         _record_call_outcome(agent, succeeded=False, purpose=purpose)
-        if target is not None and is_permanent_non_reasoning_rejection(exc):
+        if target is not None and is_permanent_non_reasoning_rejection(exc, model_id=target.model_id):
+            rkey = _route_key(agent, target, instance_root=infer_instance_root(agent))
             diag = _diagnostics_bucket(agent)
             with _CACHE_LOCK:
                 routes = diag.setdefault("unsupported_routes", set())
                 if isinstance(routes, set):
-                    routes.add((target.provider, target.model_id))
+                    routes.add(rkey)
             _warn_once(
                 agent,
-                f"rejected_non_reasoning:{target.provider}:{target.model_id}",
+                f"rejected_non_reasoning:{rkey}",
                 "System 1 provider rejected non-reasoning request parameters; disabling this System 1 route fail-open. "
                 "event=system1_non_reasoning_rejected agent_id=%s provider=%s model_id=%s error_type=%s",
                 getattr(agent, "id", None),
