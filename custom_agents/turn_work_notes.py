@@ -64,6 +64,7 @@ ENDED_BY_ANSWER_HELD = "answer_held"
 # Bounds that keep notes and their prompt section small.
 MAX_TOOL_CALLS_PER_NOTE = 40
 MAX_INPUT_PREVIEW_CHARS = 160
+MAX_EXACT_ARTIFACT_PATH_CHARS = 1024
 MAX_SENT_PREVIEW_CHARS = 600
 MAX_NOTES_SHOWN = 6
 # The whole section stays under this; the newest turns are kept. The section is
@@ -405,9 +406,21 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
         if artifact_ids:
             meta["artifact_ids"] = artifact_ids
         raw_path = tool_input.get("path") or tool_input.get("artifact_path")
-        if isinstance(raw_path, str) and raw_path.strip():
-            meta["paths"] = [_sanitize_short(raw_path, 240)]
+        if isinstance(raw_path, str):
+            exact_path = _exact_printable_path(raw_path)
+            if exact_path:
+                meta["paths"] = [exact_path]
     return meta
+
+
+def _exact_printable_path(raw: str) -> Optional[str]:
+    """Return a single-line printable path up to MAX_EXACT_ARTIFACT_PATH_CHARS, or None (never truncating)."""
+    cleaned = str(raw or "").strip()
+    if not cleaned or len(cleaned) > MAX_EXACT_ARTIFACT_PATH_CHARS or not cleaned.isprintable():
+        return None
+    if any(ch in cleaned for ch in ("\r", "\n", "\t", "\x85", "\u2028", "\u2029")):
+        return None
+    return cleaned
 
 
 def _sanitize_research_tool_input(value: Any) -> Any:
@@ -533,7 +546,7 @@ def _extract_research_result_metadata(tool_result: Mapping[str, Any]) -> tuple[l
                     candidate_path = val.strip()
                     break
         if candidate_path:
-            clean_path = _sanitize_short(candidate_path, 240)
+            clean_path = _exact_printable_path(candidate_path)
             if clean_path and clean_path not in found_paths and len(found_paths) < 4:
                 found_paths.append(clean_path)
     return found_ids, found_paths

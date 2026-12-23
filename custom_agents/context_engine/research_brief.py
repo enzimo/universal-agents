@@ -124,9 +124,11 @@ def _clean_text(value: object, *, max_chars: int = 160) -> str:
 
 
 def _clean_exact_path(raw: str) -> str:
-    """Return ``raw`` unchanged when single-line and printable, never truncating with an ellipsis."""
+    """Return ``raw`` unchanged only when strictly printable and single-line (never truncating)."""
     cleaned = str(raw or "").strip()
-    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+    if not cleaned or not cleaned.isprintable():
+        return ""
+    if sanitize_single_line_metadata(cleaned, fallback="", max_chars=len(cleaned) + 1) != cleaned:
         return ""
     if "<" in cleaned or ">" in cleaned:
         return ""
