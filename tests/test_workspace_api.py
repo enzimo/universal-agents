@@ -1598,7 +1598,12 @@ async def test_auth_http_sign_in_session_logout_bootstrap_invite_and_channel_iso
             "event=workspace_api_config_loaded enabled=True" in rec.getMessage()
             for rec in caplog.records
         )
-        # Invalid & empty tokens -> 401 JSON.
+        # Invalid & empty tokens -> 401 JSON; wrong method preserves Allow header (C24).
+        bad_method = await client.get("/api/workspace/auth")
+        assert bad_method.status == 405
+        assert "POST" in bad_method.headers.get("Allow", "")
+        assert (await bad_method.json())["code"] == "method_not_allowed"
+
         bad = await client.post("/api/workspace/auth", json={"token": "bad_token"})
         assert bad.status == 401
         assert (await bad.json())["code"] == "unauthorized"

@@ -14,11 +14,14 @@ from collections.abc import Awaitable, Callable
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, get_args
 
 from aiohttp import web
 
-from assistant_gateway.application.website_application import WebsiteGatewayApplication
+from assistant_gateway.application.website_application import (
+    WebObjectiveControlRequestV1,
+    WebsiteGatewayApplication,
+)
 from assistant_gateway.interactive_apps.host_ports import (
     InteractiveAppRuntimeContext,
     InternalWebsiteHostEnvironment,
@@ -76,7 +79,13 @@ _STATUS_ERROR_CODES: dict[int, str] = {
 
 _EMPTY_TASK_INVENTORY_DIGEST = contract_sha256({"tasks": []})
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
-_VALID_OBJECTIVE_ACTIONS = frozenset({"pause", "resume", "stop", "abandon", "delete"})
+_VALID_OBJECTIVE_ACTIONS = frozenset(
+    str(action)
+    for action in get_args(WebObjectiveControlRequestV1.model_fields["action"].annotation)
+)
+_REBUILT_RESPONSE_DROP_HEADERS = frozenset(
+    {"content-type", "content-length", "content-encoding", "cache-control", "pragma"}
+)
 
 
 class WorkspaceApiError(Exception):
@@ -98,6 +107,16 @@ def workspace_json_response(
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
     return response
+
+
+def _copy_preserved_headers(source: web.Response, target: web.Response) -> web.Response:
+    """Preserve non-body headers such as Allow (405) or Retry-After when rebuilding an error response (C24)."""
+
+    for header_name, header_value in source.headers.items():
+        if header_name.lower() in _REBUILT_RESPONSE_DROP_HEADERS:
+            continue
+        target.headers.add(header_name, header_value)
+    return target
 
 
 def _normalize_error_response(response: web.Response) -> web.Response:
@@ -140,11 +159,17 @@ def _normalize_error_response(response: web.Response) -> web.Response:
             for extra_key in ("saved_knowledge_page", "saved_knowledge_url"):
                 if extra_key in body:
                     envelope[extra_key] = body[extra_key]
-            return workspace_json_response(envelope, status=response.status)
+            return _copy_preserved_headers(
+                response,
+                workspace_json_response(envelope, status=response.status),
+            )
     message = raw_text or str(response.reason or "Request failed.").strip()
-    return workspace_json_response(
-        {"status": "error", "code": default_code, "message": message},
-        status=response.status,
+    return _copy_preserved_headers(
+        response,
+        workspace_json_response(
+            {"status": "error", "code": default_code, "message": message},
+            status=response.status,
+        ),
     )
 
 

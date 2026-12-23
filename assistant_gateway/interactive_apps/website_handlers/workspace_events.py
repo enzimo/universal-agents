@@ -1095,8 +1095,13 @@ async def _drain_transcript_messages(
     transcript_cursor: str,
     response: web.StreamResponse,
     write_timeout: float,
+    first_page: Any = None,
 ) -> tuple[str, int, int]:
     """Page durable transcript events directly without buffering in memory.
+
+    When ``first_page`` is provided (for example after cursor validation on the
+    restart path), it is drained before fetching subsequent pages so the frame
+    format stays in one place (C23).
 
     Returns ``(updated_transcript_cursor, updated_transcript_seq, emitted_count)``.
     """
@@ -1106,13 +1111,18 @@ async def _drain_transcript_messages(
         application.transcripts.cursor_sequence, current_tc
     )
     emitted = 0
+    prefetched = first_page
     while True:
-        page = await asyncio.to_thread(
-            application.transcripts.list_events,
-            owner_canonical_user_id=owner,
-            after_cursor=current_tc,
-            limit=TRANSCRIPT_PAGE_LIMIT,
-        )
+        if prefetched is not None:
+            page = prefetched
+            prefetched = None
+        else:
+            page = await asyncio.to_thread(
+                application.transcripts.list_events,
+                owner_canonical_user_id=owner,
+                after_cursor=current_tc,
+                limit=TRANSCRIPT_PAGE_LIMIT,
+            )
         if not page.messages:
             current_tc = page.next_cursor
             current_tseq = await asyncio.to_thread(
@@ -1133,6 +1143,7 @@ async def _drain_transcript_messages(
                 state_seq=state_seq,
                 transcript_cursor=msg_tc,
             )
+            dumped = msg.model_dump(mode="json")
             payload = {
                 "cursor": cursor_str,
                 "seq": state_seq + msg_seq,
@@ -1140,8 +1151,8 @@ async def _drain_transcript_messages(
                 "transcript_seq": msg_seq,
                 "stream_id": stream_id,
                 "type": "thread.message",
-                "timestamp": msg.model_dump(mode="json")["created_at_utc"],
-                "data": msg.model_dump(mode="json"),
+                "timestamp": dumped["created_at_utc"],
+                "data": dumped,
             }
             await _write_frame(
                 response,
@@ -1449,71 +1460,27 @@ async def _initialize_client_stream(
             timeout=write_timeout,
         )
 
-        # Now drain the pre-fetched page and any remaining durable transcript pages.
-        transcript_cursor = requested_cursor.transcript_cursor
-        transcript_seq = requested_tseq
-        if first_page.messages:
-            for idx, msg in enumerate(first_page.messages):
-                msg_seq = int(msg.event_sequence)
-                msg_tc = (
-                    first_page.next_cursor
-                    if idx == len(first_page.messages) - 1
-                    else broker.application.transcripts.event_cursor_for_sequence(
-                        msg_seq,
-                        reference_cursor=first_page.next_cursor,
-                    )
-                )
-                msg_cursor = format_workspace_cursor(
-                    stream_id=stream.stream_id,
-                    state_seq=state_seq,
-                    transcript_cursor=msg_tc,
-                )
-                dumped = msg.model_dump(mode="json")
-                await _write_frame(
-                    response,
-                    _format_sse_frame(
-                        event_id=msg_cursor,
-                        event_type="thread.message",
-                        payload={
-                            "cursor": msg_cursor,
-                            "seq": state_seq + msg_seq,
-                            "state_seq": state_seq,
-                            "transcript_seq": msg_seq,
-                            "stream_id": stream.stream_id,
-                            "type": "thread.message",
-                            "timestamp": dumped["created_at_utc"],
-                            "data": dumped,
-                        },
-                    ),
-                    timeout=write_timeout,
-                )
-                transcript_cursor = msg_tc
-                transcript_seq = msg_seq
-            if first_page.has_more:
-                try:
-                    transcript_cursor, transcript_seq, _ = await _drain_transcript_messages(
-                        application=broker.application,
-                        owner=owner,
-                        stream_id=stream.stream_id,
-                        state_seq=state_seq,
-                        transcript_cursor=transcript_cursor,
-                        response=response,
-                        write_timeout=write_timeout,
-                    )
-                except TranscriptCursorError as exc:
-                    await _emit_cursor_reset(
-                        broker=broker,
-                        stream=stream,
-                        response=response,
-                        reason=str(exc),
-                        write_timeout=write_timeout,
-                    )
-                    return 0, "", 0, False
-        else:
-            transcript_cursor = first_page.next_cursor
-            transcript_seq = await asyncio.to_thread(
-                broker.application.transcripts.cursor_sequence, transcript_cursor
+        # Now drain the pre-fetched page and any remaining durable transcript pages via the shared helper (C23).
+        try:
+            transcript_cursor, transcript_seq, _ = await _drain_transcript_messages(
+                application=broker.application,
+                owner=owner,
+                stream_id=stream.stream_id,
+                state_seq=state_seq,
+                transcript_cursor=requested_cursor.transcript_cursor,
+                response=response,
+                write_timeout=write_timeout,
+                first_page=first_page,
             )
+        except TranscriptCursorError as exc:
+            await _emit_cursor_reset(
+                broker=broker,
+                stream=stream,
+                response=response,
+                reason=str(exc),
+                write_timeout=write_timeout,
+            )
+            return 0, "", 0, False
         return state_seq, transcript_cursor, transcript_seq, True
 
     try:
