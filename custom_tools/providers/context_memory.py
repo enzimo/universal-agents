@@ -701,15 +701,19 @@ def create_focused_conversation(
                         source_taint_sources.append(clean_src)
 
         creator_task_ids: list[str] = []
-        for candidate_tid in (
-            current_task_id,
-            getattr(current_task_info, "root_task_id", None) if current_task_info is not None else None,
-        ):
-            clean_tid = str(candidate_tid or "").strip()
-            if clean_tid and clean_tid not in creator_task_ids:
-                creator_task_ids.append(clean_tid)
-        if creator_task_ids:
-            from custom_agents.turn_provenance import peek_unpersisted_taint
+        if current_task_id:
+            from custom_agents.turn_provenance import (
+                peek_unpersisted_taint,
+                resolve_provenance_root_task_ids,
+            )
+
+            for candidate_tid in (
+                current_task_id,
+                *resolve_provenance_root_task_ids(agent, task_id=current_task_id),
+            ):
+                clean_tid = str(candidate_tid or "").strip()
+                if clean_tid and clean_tid not in creator_task_ids:
+                    creator_task_ids.append(clean_tid)
 
             get_taint = getattr(agent.stores.conversation_store, "get_task_provenance_taint", None)
             for tid in creator_task_ids:

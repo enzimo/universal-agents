@@ -3253,7 +3253,6 @@ class _RelationalConversationRepository:
         tainted_map: dict[str, bool],
         sources_map: dict[str, set[str]],
         *,
-        _ancestors: frozenset[str] = frozenset(),
         _depth: int = 0,
     ) -> None:
         """Propagate taint from focused-conversation source threads and fail closed on unverified zero-turn summaries."""
@@ -3367,7 +3366,7 @@ class _RelationalConversationRepository:
                 src
                 for srcs in source_edges.values()
                 for src in srcs
-                if src not in batch_set and src not in _ancestors
+                if src not in batch_set
             }
         )
         existing_external: set[str] = set()
@@ -3381,18 +3380,16 @@ class _RelationalConversationRepository:
 
         external_taint_map: dict[str, tuple[bool, list[str], list[str]]] = {}
         if existing_external:
-            next_ancestors = _ancestors | frozenset(source_edges.keys())
             external_taint_map = self._conversation_taint_map_on_conn(
                 conn,
                 sorted(existing_external),
-                _ancestors=next_ancestors,
                 _depth=_depth + 1,
             )
 
         resolved_in_batch: dict[str, tuple[bool, set[str]]] = {}
 
         def _resolve_node(node: str, path: frozenset[str]) -> tuple[bool, set[str]]:
-            if node in path or node in _ancestors:
+            if node in path:
                 return True, {f"source_thread_unverified:{node}"}
             if node in resolved_in_batch:
                 return resolved_in_batch[node]
@@ -3431,7 +3428,6 @@ class _RelationalConversationRepository:
         conn: Any,
         conversation_ids: Sequence[str],
         *,
-        _ancestors: frozenset[str] = frozenset(),
         _depth: int = 0,
     ) -> dict[str, tuple[bool, list[str], list[str]]]:
         """Compute conservative per-conversation taint using shared terminal and running-turn rules."""
@@ -3449,7 +3445,6 @@ class _RelationalConversationRepository:
             conversation_ids,
             tainted_map,
             sources_map,
-            _ancestors=_ancestors,
             _depth=_depth,
         )
         return {
@@ -4677,6 +4672,57 @@ class _RelationalConversationRepository:
                         context_epoch_id,
                         len(inactive_paths),
                     )
+
+            # Monotonically carry forward focused-thread provenance (external_content_tainted,
+            # taint_sources, source_conversation_id) from retained epochs and compaction_state
+            # before inserting and pruning so taint survives past MAX_CONTEXT_EPOCHS_PER_CONVERSATION.
+            resolved_manifest = dict(resolved_manifest) if isinstance(resolved_manifest, Mapping) else {}
+            carried_tainted = bool(resolved_manifest.get("external_content_tainted"))
+            carried_sources: list[str] = list(self._as_str_list(resolved_manifest.get("taint_sources")))
+            carried_source_cid = str(resolved_manifest.get("source_conversation_id") or "").strip()
+
+            prior_epoch_rows = conn.execute(
+                f"""
+                SELECT rehydration_manifest_json
+                FROM conversation_context_epochs
+                WHERE conversation_id = {bind}
+                ORDER BY epoch_index DESC
+                """,
+                (conversation_id,),
+            ).fetchall()
+            prior_thread_row = conn.execute(
+                f"""
+                SELECT compaction_state_json
+                FROM conversation_threads
+                WHERE conversation_id = {bind}
+                """,
+                (conversation_id,),
+            ).fetchone()
+            prior_dicts: list[dict[str, Any]] = []
+            for prow in prior_epoch_rows:
+                parsed = _json_loads(prow[0], {})
+                if isinstance(parsed, dict):
+                    prior_dicts.append(parsed)
+            if prior_thread_row is not None:
+                parsed_cs = _json_loads(prior_thread_row[0], {})
+                if isinstance(parsed_cs, dict):
+                    prior_dicts.append(parsed_cs)
+            for pdict in prior_dicts:
+                if bool(pdict.get("external_content_tainted")):
+                    carried_tainted = True
+                for src in self._as_str_list(pdict.get("taint_sources")):
+                    if src not in carried_sources:
+                        carried_sources.append(src)
+                if not carried_source_cid:
+                    candidate_src = str(pdict.get("source_conversation_id") or "").strip()
+                    if candidate_src:
+                        carried_source_cid = candidate_src
+            if carried_tainted:
+                resolved_manifest["external_content_tainted"] = True
+                if carried_sources:
+                    resolved_manifest["taint_sources"] = carried_sources[:32]
+            if carried_source_cid and not str(resolved_manifest.get("source_conversation_id") or "").strip():
+                resolved_manifest["source_conversation_id"] = carried_source_cid
 
             conn.execute(
                 f"""

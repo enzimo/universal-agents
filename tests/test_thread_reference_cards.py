@@ -1646,6 +1646,127 @@ def test_focused_conversation_taint_zero_turn_fail_closed_and_unpersisted_taint(
         for row in post_compact_search["threads"]
     )
 
+    # Commit >20 additional epochs so epoch 1 (the seed epoch) is pruned past MAX_CONTEXT_EPOCHS_PER_CONVERSATION;
+    # monotonic taint must survive on BOTH get_thread_reference_snapshot and search_past_threads.
+    for extra_idx in range(22):
+        latest_ep = store.get_latest_context_epoch(tainted_focus_cid)
+        store.commit_context_epoch(
+            conversation_id=tainted_focus_cid,
+            trigger="periodic_compaction",
+            expected_epoch_id=(latest_ep or {}).get("context_epoch_id"),
+            through_turn_index=13,
+            preserved_suffix_start_turn=14,
+            latest_task_id=f"t_ep_extra_{extra_idx}",
+            summary_json={"summary_markdown": f"Compacted summary {extra_idx}"},
+            summary_markdown=f"Compacted summary {extra_idx}",
+            rehydration_manifest={"turn_count": 13},
+            compactor_type="heuristic_sliding_window",
+            created_by_agent_id=LEAD_ID,
+            base_snapshot_sha256=None,
+            base_snapshot_json=None,
+            delta_rev=0,
+            deltas=[],
+        )
+    retained_epochs = store.list_context_epochs(tainted_focus_cid)
+    assert len(retained_epochs) <= 20
+    assert all(int(ep.get("epoch_index") or 0) > 1 for ep in retained_epochs)
+    post_prune_snap = store.get_thread_reference_snapshot(tainted_focus_cid)
+    assert post_prune_snap is not None and post_prune_snap["external_content_tainted"] is True
+    post_prune_search = store.search_past_threads(
+        owner_canonical_user_id=ALICE,
+        team_id=TEAM,
+        query="Focused",
+        limit=10,
+    )
+    assert any(
+        row["conversation_id"] == tainted_focus_cid and row["external_content_tainted"] is True
+        for row in post_prune_search["threads"]
+    )
+
+    # Multi-hop clean focused chain where the middle thread is omitted from search results must stay clean,
+    # while a real 2-thread source loop fails closed as tainted from either end and in-batch.
+    alpha_focus = json.loads(
+        cm.create_focused_conversation(
+            title="Alpha chain start",
+            summary="Clean alpha",
+            source_conversation_id="conv_src_clean",
+        )
+    )["conversation_id"]
+    middle_focus = json.loads(
+        cm.create_focused_conversation(
+            title="Middle bridge",
+            summary="Clean middle",
+            source_conversation_id=alpha_focus,
+        )
+    )["conversation_id"]
+    alpha_two_focus = json.loads(
+        cm.create_focused_conversation(
+            title="Alpha two leaf",
+            summary="Clean leaf",
+            source_conversation_id=middle_focus,
+        )
+    )["conversation_id"]
+    chain_search = store.search_past_threads(
+        owner_canonical_user_id=ALICE,
+        team_id=TEAM,
+        query="Alpha",
+        limit=10,
+    )
+    chain_by_cid = {row["conversation_id"]: row for row in chain_search["threads"]}
+    assert alpha_focus in chain_by_cid and alpha_two_focus in chain_by_cid
+    assert middle_focus not in chain_by_cid
+    assert chain_by_cid[alpha_focus]["external_content_tainted"] is False
+    assert chain_by_cid[alpha_two_focus]["external_content_tainted"] is False
+
+    # Real 2-thread source loop (conv_loop_a <-> conv_loop_b) fails closed as tainted.
+    for loop_cid, target_cid in (("conv_loop_a", "conv_loop_b"), ("conv_loop_b", "conv_loop_a")):
+        store.ensure_thread(
+            conversation_id=loop_cid,
+            team_id=TEAM,
+            owner_canonical_user_id=ALICE,
+            owner_agent_id=LEAD_ID,
+            owner_agent_name="TeamLead",
+            requester_name="Alice",
+            requester_id=ALICE,
+            root_task_id=f"root_{loop_cid}",
+            subject_preview=f"Loop cycle thread {loop_cid}",
+        )
+        with store._repository._connect() as conn:
+            conn.execute(
+                "UPDATE conversation_threads SET compaction_state_json = ? WHERE conversation_id = ?",
+                (json.dumps({"source_conversation_id": target_cid}), loop_cid),
+            )
+            conn.commit()
+    assert store.get_thread_reference_snapshot("conv_loop_a")["external_content_tainted"] is True
+    assert store.get_thread_reference_snapshot("conv_loop_b")["external_content_tainted"] is True
+    loop_search = store.search_past_threads(
+        owner_canonical_user_id=ALICE,
+        team_id=TEAM,
+        query="Loop cycle",
+        limit=10,
+    )
+    assert len(loop_search["threads"]) == 2
+    assert all(row["external_content_tainted"] is True for row in loop_search["threads"])
+
+    # Focused conversation created from a CLEAN source while the CURRENT task has UNPERSISTED
+    # in-memory taint (before durable write) must also inherit taint monotonically.
+    _latch_unpersisted_taint("t_focus_call", ("web_fetch",))
+    try:
+        unpersisted_creator_focus = json.loads(
+            cm.create_focused_conversation(
+                title="Focused from clean source by unpersisted tainted turn",
+                summary="Summary authored while unpersisted taint latched",
+                source_conversation_id="conv_src_clean",
+            )
+        )
+        unpersisted_creator_snap = store.get_thread_reference_snapshot(
+            unpersisted_creator_focus["conversation_id"]
+        )
+        assert unpersisted_creator_snap is not None
+        assert unpersisted_creator_snap["external_content_tainted"] is True
+    finally:
+        _clear_unpersisted_taint("t_focus_call")
+
     # Focused conversation created from a CLEAN source while the CURRENT task is durably tainted
     # must inherit the creator task's taint (monotonic taint propagation).
     store.record_task_provenance_taint(
@@ -1832,6 +1953,34 @@ async def test_production_paths_interrupt_resume_lead_steering_and_protocol1_ste
         referenced_conversations=refs,
         interrupt_responses=[{"interrupt_id": "int_rec_1", "response": "Use rollback checklist"}],
     )
+    # Crash-order test: simulate enqueue_task raising once during _take_interrupt_response.
+    # Reference metadata + resume directive are already persisted (card renders even after crash),
+    # and redelivery completes recovery cleanly without treating the incomplete attempt as duplicate.
+    enqueue_calls = {"n": 0}
+    orig_enqueue = tm.enqueue_task
+
+    def _flaky_enqueue(tid: str, *, front: bool = False) -> Any:
+        enqueue_calls["n"] += 1
+        if enqueue_calls["n"] == 1:
+            raise RuntimeError("transient enqueue failure")
+        return orig_enqueue(tid, front=front)
+
+    monkeypatch.setattr(tm, "enqueue_task", _flaky_enqueue)
+    with pytest.raises(RuntimeError, match="transient enqueue failure"):
+        await _take_interrupt_response(
+            agent_rec,
+            tm.get_task_info("task_prod_recovery"),
+            ans,
+            "steer_rec_1",
+            channel,
+        )
+    # Even after crashing at enqueue_task, Layer 5 already finds and renders the recovery reference!
+    l5_after_crash = build_thread_reference_cards_for_agent(
+        agent_rec,
+        _make_request(task_id="task_prod_recovery", refs=()),
+    )
+    assert '<referenced_thread conversation_id="conv_prod_tainted"' in l5_after_crash
+    # Redelivery completes cleanly because recovery_refs did not mark the answer taken.
     rec_outcome = await _take_interrupt_response(
         agent_rec,
         tm.get_task_info("task_prod_recovery"),
@@ -1846,6 +1995,7 @@ async def test_production_paths_interrupt_resume_lead_steering_and_protocol1_ste
     assert "Incident postmortem" not in directive
     assert "shown separately if access is confirmed" in directive
     assert "verified and rendered separately" not in directive
+    assert directive.count("for steering event steer_rec_1") == 1
     # Verify reference metadata history entry was written BEFORE the final recovery marker.
     rec_events = [
         (getattr(e, "details", None) or {}).get("event")
@@ -2089,6 +2239,16 @@ async def test_production_paths_interrupt_resume_lead_steering_and_protocol1_ste
         "conv_prod_tainted",
         "conv_prod_bob",
     ]
+    # Live-resume path also persisted recovery reference metadata BEFORE the recovery directive
+    # so a crash before live resume still recovers the reference cards cleanly in Layer 5.
+    wait_events = [
+        (getattr(e, "details", None) or {}).get("event")
+        for e in tm.get_task_history_entries("task_prod_wait_answer", limit=None)
+    ]
+    assert "task_steering_interrupt_response_recovery_refs" in wait_events
+    assert wait_events.index("task_steering_interrupt_response_recovery_refs") < wait_events.index(
+        steering_rt.INTERRUPT_RESPONSE_RECOVERY_EVENT
+    )
 
     # 6. apply_protocol1_task_steer non-person_as_is branch (guidance_source="person_after_timeout")
     #    reaches protocol1_control_work.py directly, preserves referenced_conversations, renders & taints.
