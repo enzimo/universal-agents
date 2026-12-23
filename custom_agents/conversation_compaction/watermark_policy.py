@@ -18,7 +18,9 @@ from typing import Any, Optional
 from custom_agents.context_engine.native_history import TERMINAL_HISTORY_TURN_STATUSES
 
 SMALL_CONTEXT_WINDOW_THRESHOLD = 64_000
-VALID_WORKLOAD_PROFILES: frozenset[str] = frozenset({"chat", "objective", "coding"})
+VALID_WORKLOAD_PROFILES: frozenset[str] = frozenset(
+    {"chat", "objective", "coding", "research", "operations"}
+)
 
 
 @dataclass(frozen=True)
@@ -55,11 +57,15 @@ _SMALL_PROFILES: dict[str, tuple[int, int, int, int, int]] = {
     "chat": (24_000, 10_000, 16, 6, 4),
     "objective": (28_000, 12_000, 20, 8, 4),
     "coding": (32_000, 14_000, 24, 8, 4),
+    "research": (28_000, 12_000, 18, 6, 4),
+    "operations": (20_000, 8_000, 14, 4, 4),
 }
 _FRONTIER_PROFILES: dict[str, tuple[int, int, int, int, int]] = {
     "chat": (40_000, 16_000, 20, 8, 6),
     "objective": (44_000, 18_000, 24, 8, 6),
     "coding": (48_000, 20_000, 28, 10, 6),
+    "research": (44_000, 18_000, 22, 8, 6),
+    "operations": (32_000, 12_000, 16, 6, 4),
 }
 
 

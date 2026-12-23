@@ -39,7 +39,7 @@ _COMPACTOR_TYPE_ALIASES: Final[dict[str, str]] = {
     "noop": "noop",
 }
 VALID_COMPACTION_WORKLOAD_PROFILES: Final[frozenset[str]] = frozenset(
-    {"chat", "objective", "coding"}
+    {"chat", "objective", "coding", "research", "operations"}
 )
 
 
@@ -381,6 +381,34 @@ def validate_conversation_compactor_config(
     if not isinstance(raw_options, dict):
         raise ValueError(f"{prefix}.options must be a mapping (got {type(raw_options).__name__}).")
     opts = dict(raw_options)
+    if opts.get("domain_profile") is not None:
+        raw_domain = opts["domain_profile"]
+        if (
+            not isinstance(raw_domain, str)
+            or raw_domain.strip().lower() not in VALID_COMPACTION_WORKLOAD_PROFILES
+        ):
+            raise ValueError(
+                f"{prefix}.options.domain_profile must be one of "
+                f"{sorted(VALID_COMPACTION_WORKLOAD_PROFILES)} (got {raw_domain!r})."
+            )
+        norm_domain = raw_domain.strip().lower()
+        if opts.get("workload_profile") is not None:
+            raw_wp = opts["workload_profile"]
+            if (
+                not isinstance(raw_wp, str)
+                or raw_wp.strip().lower() not in VALID_COMPACTION_WORKLOAD_PROFILES
+            ):
+                raise ValueError(
+                    f"{prefix}.options.workload_profile must be one of "
+                    f"{sorted(VALID_COMPACTION_WORKLOAD_PROFILES)} (got {raw_wp!r})."
+                )
+            if raw_wp.strip().lower() != norm_domain:
+                raise ValueError(
+                    f"{prefix}.options.workload_profile ({raw_wp!r}) and "
+                    f"domain_profile ({raw_domain!r}) disagree."
+                )
+        opts["workload_profile"] = norm_domain
+        opts.pop("domain_profile", None)
     if opts.get("workload_profile") is not None:
         raw_profile = opts["workload_profile"]
         if (

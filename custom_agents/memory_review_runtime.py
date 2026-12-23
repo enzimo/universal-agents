@@ -29,9 +29,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from access_control.ownership import PRIVATE_READ, RESOURCE_CONVERSATION, private_access
-from custom_agents.coding_workload_profile import (
-    coding_specialist_reason,
-    is_coding_worker_for_memory_review,
+from custom_agents.context_engine.context_profile import (
+    TEAM_LEAD_AGENT_TYPE,
+    is_eligible_for_personal_memory_review,
+    is_worker_conversation_id,
 )
 from custom_agents.memory_plugins.base import ReviewJobRef
 from runtime_settings.memory_config import (
@@ -463,26 +464,24 @@ def enqueue_conversation_window_review_job(
         return None
     if named_agent_type == MEM_REVIEW_AGENT_TYPE and trigger != "stale_conversation":
         return None
-    if trigger != "stale_conversation" and is_coding_worker_for_memory_review(
-        named_agent_type=named_agent_type,
-        is_team_lead=is_team_lead,
-        agent_definition_workload_profile=agent_definition_workload_profile,
-    ):
-        if logger is not None:
-            reason = coding_specialist_reason(
-                named_agent_type,
-                is_team_lead=is_team_lead,
-                agent_definition_workload_profile=agent_definition_workload_profile,
-            )
-            logger.debug(
-                "Skipping MemReviewAgent conversation window enqueue for coding worker turn. "
-                "event=memory_review_coding_worker_skipped named_agent_type=%s "
-                "agent_definition_workload_profile=%s reason=%s",
-                named_agent_type,
-                agent_definition_workload_profile,
-                reason,
-            )
-        return None
+    if trigger != "stale_conversation":
+        eligible, skip_reason = is_eligible_for_personal_memory_review(
+            is_team_lead=is_team_lead,
+            named_agent_type=named_agent_type,
+            incoming_content=task,
+            incoming_meta=msg_meta,
+        )
+        if not eligible:
+            if logger is not None:
+                logger.debug(
+                    "Skipping MemReviewAgent conversation window enqueue for non-human_lead turn. "
+                    "event=memory_review_non_human_lead_skipped named_agent_type=%s "
+                    "agent_definition_workload_profile=%s reason=%s",
+                    named_agent_type,
+                    agent_definition_workload_profile,
+                    skip_reason,
+                )
+            return None
     if memory_review_store is None or conversation_store is None or not team_id:
         return None
     if not _is_reviewable_completed_user_turn(task, msg_meta, task_status=task_status):
@@ -688,29 +687,28 @@ def enqueue_pre_compaction_review_job(
         return None
     if named_agent_type == MEM_REVIEW_AGENT_TYPE:
         return None
-    if is_coding_worker_for_memory_review(
-        named_agent_type=named_agent_type,
+    conversation_id = str(thread.get("conversation_id") or "").strip()
+    latest_turn = turns_to_compact[-1] if turns_to_compact else {}
+    eligible, skip_reason = is_eligible_for_personal_memory_review(
         is_team_lead=is_team_lead,
-        agent_definition_workload_profile=agent_definition_workload_profile,
-    ):
+        named_agent_type=named_agent_type,
+        conversation_id=conversation_id or None,
+        requester_type=latest_turn.get("requester_type") if isinstance(latest_turn, Mapping) else None,
+        delivery_mode=latest_turn.get("delivery_mode") if isinstance(latest_turn, Mapping) else None,
+    )
+    if not eligible:
         if logger is not None:
-            reason = coding_specialist_reason(
-                named_agent_type,
-                is_team_lead=is_team_lead,
-                agent_definition_workload_profile=agent_definition_workload_profile,
-            )
             logger.debug(
-                "Skipping MemReviewAgent pre-compaction enqueue for coding worker turn. "
-                "event=memory_review_pre_compaction_coding_worker_skipped named_agent_type=%s "
+                "Skipping MemReviewAgent pre-compaction enqueue for non-human_lead turn. "
+                "event=memory_review_pre_compaction_non_human_lead_skipped named_agent_type=%s "
                 "agent_definition_workload_profile=%s reason=%s",
                 named_agent_type,
                 agent_definition_workload_profile,
-                reason,
+                skip_reason,
             )
         return None
     if memory_review_store is None or conversation_store is None or not team_id:
         return None
-    conversation_id = str(thread.get("conversation_id") or "").strip()
     canonical_user_id = str(thread.get("owner_canonical_user_id") or "").strip()
     if not conversation_id or not canonical_user_id:
         return None
@@ -888,24 +886,6 @@ def enqueue_stale_conversation_review_jobs(
             thread_row = conversation_store.get_thread(conversation_id)
             if isinstance(thread_row, dict):
                 turn_owner_type = str(thread_row.get("owner_named_agent_type") or "").strip() or None
-        if turn_owner_type and is_coding_worker_for_memory_review(
-            named_agent_type=turn_owner_type,
-            is_team_lead=False,
-        ):
-            if logger is not None:
-                logger.debug(
-                    "Skipping stale-conversation MemReviewAgent enqueue for coding worker conversation. "
-                    "event=memory_review_stale_coding_worker_skipped conversation_id=%s owner_named_agent_type=%s",
-                    conversation_id,
-                    turn_owner_type,
-                )
-            continue
-        latest_task_id = str(turn.get("task_id") or new_id("memory_review"))
-        task = Task(
-            task_id=latest_task_id,
-            task_type=MessageMetaType.REQUEST,
-            problem_statement=str(turn.get("problem_text") or ""),
-        )
         gateway_context = None
         raw_gateway_context = turn.get("gateway_context")
         if isinstance(raw_gateway_context, GatewayContext):
@@ -915,6 +895,36 @@ def enqueue_stale_conversation_review_jobs(
                 gateway_context = GatewayContext.model_validate(raw_gateway_context)
             except Exception:
                 gateway_context = None
+        effective_owner_type = turn_owner_type or TEAM_LEAD_AGENT_TYPE
+        stale_meta_probe = MessageMeta(
+            conversation_id=conversation_id,
+            requester_type=turn.get("requester_type") or RequesterType.USER_REQUESTER,
+            gateway_context=gateway_context,
+        )
+        eligible, skip_reason = is_eligible_for_personal_memory_review(
+            is_team_lead=(effective_owner_type == TEAM_LEAD_AGENT_TYPE),
+            named_agent_type=effective_owner_type,
+            delivery_mode=turn.get("delivery_mode"),
+            conversation_id=conversation_id,
+            incoming_meta=stale_meta_probe,
+        )
+        if is_worker_conversation_id(conversation_id) or not eligible:
+            if logger is not None:
+                logger.debug(
+                    "Skipping stale-conversation MemReviewAgent enqueue for non-human_lead conversation. "
+                    "event=memory_review_stale_non_human_lead_skipped conversation_id=%s "
+                    "owner_named_agent_type=%s reason=%s",
+                    conversation_id,
+                    turn_owner_type,
+                    skip_reason,
+                )
+            continue
+        latest_task_id = str(turn.get("task_id") or new_id("memory_review"))
+        task = Task(
+            task_id=latest_task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=str(turn.get("problem_text") or ""),
+        )
         meta = MessageMeta(
             conversation_id=conversation_id,
             requester_type=RequesterType.USER_REQUESTER,

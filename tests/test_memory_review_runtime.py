@@ -364,3 +364,83 @@ def test_stale_review_candidates_apply_owner_filter_before_limit(tmp_path: Path)
     assert not conversations.list_conversation_memory_review_candidates(team_id="team_test", canonical_user_id="other_user", limit=1)
     own = conversations.list_conversation_memory_review_candidates(team_id="team_test", canonical_user_id="canonical_user_1", limit=1)
     assert [row["conversation_id"] for row in own] == ["conversation_review"]
+
+
+def test_stale_review_skips_worker_conv_and_scheduled_and_specialist_threads(tmp_path: Path) -> None:
+    """Stale-conversation review skips worker_conv_, specialist, and scheduled threads without wasting quota."""
+    from custom_agents.context_engine.context_profile import make_worker_conversation_id
+
+    conversation_store, memory_store, _ = _stores(tmp_path)
+    worker_conv = make_worker_conversation_id("sub_worker_9")
+
+    for conv_id, owner_type, req_type, gw_ctx in (
+        (worker_conv, "TeamArchitect", RequesterType.USER_REQUESTER.value, {"canonical_user_id": "user_a"}),
+        ("conv_researcher", "WebResearchAgent", RequesterType.USER_REQUESTER.value, {"canonical_user_id": "user_a"}),
+        (
+            "conv_scheduled",
+            "TeamArchitect",
+            RequesterType.TIMER_REQUESTER.value,
+            {"canonical_user_id": "user_a", "delivery_mode": "cron", "scheduled_job_id": "sched_1"},
+        ),
+        ("conv_human_lead", "TeamArchitect", RequesterType.USER_REQUESTER.value, {"canonical_user_id": "user_a"}),
+    ):
+        task_id = f"task_{conv_id}"
+        conversation_store.ensure_thread(
+            conversation_id=conv_id,
+            team_id="team_test",
+            owner_canonical_user_id="user_a",
+            owner_agent_id="agent_1",
+            owner_agent_name=owner_type,
+            owner_named_agent_type=owner_type,
+            requester_name="User A",
+            requester_id="user_a",
+            root_task_id=task_id,
+        )
+        conversation_store.append_turn(
+            conversation_id=conv_id,
+            task_id=task_id,
+            followup_to_task_id=None,
+            owner_agent_id="agent_1",
+            owner_named_agent_type=owner_type,
+            requester_name="User A",
+            requester_id="user_a",
+            requester_type=req_type,
+            delivery_mode=gw_ctx.get("delivery_mode"),
+            correlation_id=f"corr_{conv_id}",
+            problem_text="Remember this preference.",
+            gateway_context=gw_ctx,
+            task_status="completed",
+            owner_canonical_user_id="user_a",
+        )
+        conversation_store.update_turn_completion(
+            task_id=task_id,
+            task_status="completed",
+            final_answer_text="Noted.",
+            turn_summary_text="Summary.",
+        )
+
+    with conversation_store._repository._connect() as conn:
+        conn.execute("UPDATE conversation_threads SET updated_at = ?", ("2026-01-01T00:00:00+00:00",))
+        conn.commit()
+
+    jobs = enqueue_stale_conversation_review_jobs(
+        memory_review_store=memory_store,
+        conversation_store=conversation_store,
+        team_id="team_test",
+        named_agent_type="MemReviewAgent",
+        agent_id="memrev_1",
+        memory_config={
+            "review": {
+                "periodic_turn_interval": 15,
+                "stale_conversation_after_seconds": 60,
+                "max_stale_conversations_per_run": 1,
+            }
+        },
+        canonical_user_id="user_a",
+        now_utc="2026-01-03T00:00:00+00:00",
+    )
+    assert len(jobs) == 1
+    queued_job = memory_store.get_review_job(jobs[0].job_id)
+    assert queued_job is not None
+    assert queued_job.source_payload["conversation_id"] == "conv_human_lead"
+

@@ -39,6 +39,10 @@ def test_code_writing_agent_bundle_declares_coding_workload_profile() -> None:
     assert code_def.workload_profile == "coding"
     assert code_def.to_runtime_config()["agent_definition_workload_profile"] == "coding"
     assert catalog.agent_types["TeamArchitect"].workload_profile is None
+    assert catalog.agent_types["WebResearchAgent"].workload_profile == "research"
+    assert catalog.agent_types["InternalImprovementAgent"].workload_profile == "operations"
+    assert catalog.agent_types["MemReviewAgent"].workload_profile == "operations"
+    assert catalog.agent_types["KnowledgeCuratorAgent"].workload_profile == "operations"
 
 
 def test_coding_specialist_detection_uses_definition_and_avoids_name_misfires() -> None:
@@ -244,7 +248,7 @@ def test_memory_review_skips_coding_worker_turns_but_keeps_team_lead_and_other_a
         is None
     )
 
-    # Non-coding worker still queues pre-compaction review even when a team-wide coding compactor is configured.
+    # Non-lead workers (including non-coding specialists) also skip personal MemReviewAgent under dual-topology policy.
     non_coding_thread = _seed_thread("conv_research_pre", "task_research_pre", "researcher_1")
     non_coding_turns = conv_store.get_conversation_turns(conversation_id="conv_research_pre", limit=10)
     non_coding_job = enqueue_pre_compaction_review_job(
@@ -259,7 +263,7 @@ def test_memory_review_skips_coding_worker_turns_but_keeps_team_lead_and_other_a
         turns_to_compact=non_coding_turns,
         memory_config=memory_config,
     )
-    assert non_coding_job is not None
+    assert non_coding_job is None
 
     # 2. Pre-compaction review STILL enqueues for person-facing TeamLead turns.
     lead_thread = _seed_thread("conv_lead_pre", "task_lead_pre", "lead_1")
@@ -1879,4 +1883,306 @@ def test_coding_clarity_clearing_handles_oserror_resets_after_reduce_and_validat
     msgs.extend(_pair("overflow_2", 40_000))
     mgr.reduce_context(agent, invocation_state={})
     assert mgr._coding_clarity_next_trigger_tokens is None
+
+
+def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_policies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify two-axis resolution across all 4 interaction classes, 5 domain profiles, overrides, and policies."""
+    from custom_agents.agent_catalog import AgentDefinition
+    from custom_agents.context_engine.context_profile import (
+        DomainProfile,
+        InteractionClass,
+        is_eligible_for_personal_memory_review,
+        is_one_shot_system_run,
+        is_worker_conversation_id,
+        make_worker_conversation_id,
+        policy_for_context_profile,
+        resolve_context_profile,
+    )
+    from custom_agents.conversation_compaction.watermark_policy import resolve_watermark_thresholds
+    from custom_messages.contracts.task_v1 import TaskQuery
+
+    # Deterministic worker conversation IDs isolate distinct tasks and remain stable on retry.
+    w1 = make_worker_conversation_id("sub_task_1")
+    assert w1 == make_worker_conversation_id("sub_task_1")
+    assert w1 != make_worker_conversation_id("sub_task_2")
+    assert is_worker_conversation_id(w1) is True
+    assert is_worker_conversation_id("conv_human_1") is False
+
+    # 1. human_lead keeps usermem, working brief, live efforts, thread references, and MemReviewAgent.
+    lead_req = Task(task_id="t_lead", task_type=MessageMetaType.REQUEST, problem_statement="Plan Q3 launch")
+    lead_meta = MessageMeta(
+        conversation_id="conv_human_1",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="interactive"),
+    )
+    lead_profile = resolve_context_profile(
+        configured_profile="chat",
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        verified_person=ALICE,
+        incoming_content=lead_req,
+        incoming_meta=lead_meta,
+    )
+    assert lead_profile.interaction_class is InteractionClass.HUMAN_LEAD
+    assert lead_profile.domain_profile is DomainProfile.CHAT
+    lead_policy = policy_for_context_profile(lead_profile)
+    assert lead_policy.include_usermem is True
+    assert lead_policy.include_working_brief is True
+    assert lead_policy.include_ambient_live_efforts is True
+    assert lead_policy.include_thread_references is True
+    assert lead_policy.eligible_for_personal_memory_review is True
+    assert lead_policy.disable_cache_for_run is False
+
+    # Objective-linked human_lead auto-selects domain_profile='objective' unless overridden.
+    obj_meta = lead_meta.model_copy(update={"objective_id": "obj_42"})
+    assert (
+        resolve_context_profile(
+            configured_profile="chat",
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            verified_person=ALICE,
+            incoming_content=lead_req,
+            incoming_meta=obj_meta,
+        ).domain_profile
+        is DomainProfile.OBJECTIVE
+    )
+    assert (
+        resolve_context_profile(
+            configured_profile="chat",
+            explicit_override=True,
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            verified_person=ALICE,
+            incoming_content=lead_req,
+            incoming_meta=obj_meta,
+        ).domain_profile
+        is DomainProfile.CHAT
+    )
+
+    # 2. Delegated subtask from scheduled OR ownerless lead run resolves to lead_worker (not system_automation).
+    sub_from_sched = Task(
+        task_id="sub_sched_1",
+        parent_task_id="root_sched_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Research vendor status",
+    )
+    sub_sched_meta = MessageMeta(
+        conversation_id="conv_sched_1",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        gateway_context=GatewayContext(
+            canonical_user_id=ALICE,
+            scheduled_job_id="sched_daily_1",
+            delivery_mode="cron",
+        ),
+    )
+    sched_worker_profile = resolve_context_profile(
+        configured_profile="chat",
+        is_team_lead=False,
+        named_agent_type="WebResearchAgent",
+        verified_person=ALICE,
+        incoming_content=sub_from_sched,
+        incoming_meta=sub_sched_meta,
+        protocol1_origin="schedule_run",
+    )
+    assert sched_worker_profile.interaction_class is InteractionClass.LEAD_WORKER
+    assert sched_worker_profile.domain_profile is DomainProfile.RESEARCH
+    sched_worker_policy = policy_for_context_profile(sched_worker_profile)
+    assert sched_worker_policy.include_handoff_packet is True
+    assert sched_worker_policy.include_usermem is False
+    assert sched_worker_policy.include_ambient_live_efforts is False
+    assert sched_worker_policy.include_research_brief is True
+    assert sched_worker_policy.eligible_for_personal_memory_review is False
+
+    # Ownerless delegation (origin=system_work) targeting InternalImprovementAgent stays lead_worker + operations.
+    ownerless_sub = Task(
+        task_id="sub_sys_1",
+        parent_task_id="root_sys_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Clean workspace artifacts",
+    )
+    ownerless_meta = MessageMeta(
+        requester_type=RequesterType.TIMER_REQUESTER,
+        gateway_context=GatewayContext(delivery_mode="internal_improvement"),
+    )
+    ownerless_worker_profile = resolve_context_profile(
+        configured_profile="chat",
+        is_team_lead=False,
+        named_agent_type="InternalImprovementAgent",
+        access_role="system",
+        verified_person=None,
+        incoming_content=ownerless_sub,
+        incoming_meta=ownerless_meta,
+        protocol1_origin="system_work",
+    )
+    assert ownerless_worker_profile.interaction_class is InteractionClass.LEAD_WORKER
+    assert ownerless_worker_profile.domain_profile is DomainProfile.OPERATIONS
+    assert policy_for_context_profile(ownerless_worker_profile).include_handoff_packet is True
+
+    # 3. worker_peer applies ONLY to inbound peer questions; peer answer resuming asker stays lead_worker.
+    peer_edge = {
+        "root_task_id": "root_1",
+        "topology": "all_peers",
+        "sender_agent_type": "CodeWritingAgent",
+        "target_agent_type": "WebResearchAgent",
+    }
+    peer_q = TaskQuery(
+        task_query_id="q_peer_1",
+        query_type=MessageMetaType.REQUEST,
+        message="Which API version is current?",
+        parent_task_id="sub_a",
+    )
+    peer_q_profile = resolve_context_profile(
+        is_team_lead=False,
+        named_agent_type="WebResearchAgent",
+        incoming_content=peer_q,
+        incoming_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        peer_edge=peer_edge,
+    )
+    assert peer_q_profile.interaction_class is InteractionClass.WORKER_PEER
+    peer_policy = policy_for_context_profile(peer_q_profile)
+    assert peer_policy.include_peer_ledger is True
+    assert peer_policy.include_usermem is False
+    assert peer_policy.include_coremem is False
+    assert peer_policy.include_kb_catalog is False
+    assert peer_policy.eligible_for_personal_memory_review is False
+
+    peer_ans = TaskQuery(
+        task_query_id="q_peer_1",
+        query_type=MessageMetaType.RESPONSE,
+        message="v2.4 is current.",
+        parent_task_id="sub_a",
+    )
+    peer_ans_profile = resolve_context_profile(
+        is_team_lead=False,
+        named_agent_type="CodeWritingAgent",
+        incoming_content=peer_ans,
+        incoming_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        peer_edge=peer_edge,
+    )
+    assert peer_ans_profile.interaction_class is InteractionClass.LEAD_WORKER
+
+    # 4. system_automation: person-owned recurring schedule keeps schedule thread/usermem & 5m cache;
+    #    ownerless/internal maintenance gets run deltas & no usermem; true one-shot disables cache.
+    top_sched_task = Task(task_id="t_cron_1", task_type=MessageMetaType.REQUEST, problem_statement="Daily digest")
+    person_cron_profile = resolve_context_profile(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        verified_person=ALICE,
+        incoming_content=top_sched_task,
+        incoming_meta=sub_sched_meta,
+        protocol1_origin="schedule_run",
+    )
+    assert person_cron_profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+    assert person_cron_profile.person_owned_recurring_schedule is True
+    assert person_cron_profile.is_one_shot is False
+    person_cron_policy = policy_for_context_profile(person_cron_profile)
+    assert person_cron_policy.include_usermem is True
+    assert person_cron_policy.include_conversation_history is True
+    assert person_cron_policy.include_system_run_deltas is False
+    assert person_cron_policy.disable_cache_for_run is False
+    assert person_cron_policy.eligible_for_personal_memory_review is False
+
+    maint_profile = resolve_context_profile(
+        is_team_lead=False,
+        named_agent_type="InternalImprovementAgent",
+        access_role="system",
+        verified_person=None,
+        incoming_content=Task(task_id="t_maint_1", task_type=MessageMetaType.REQUEST, problem_statement="Audit"),
+        incoming_meta=ownerless_meta,
+        protocol1_origin="system_work",
+    )
+    assert maint_profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+    assert maint_profile.person_owned_recurring_schedule is False
+    assert maint_profile.is_one_shot is False
+    maint_policy = policy_for_context_profile(maint_profile)
+    assert maint_policy.include_usermem is False
+    assert maint_policy.include_conversation_history is False
+    assert maint_policy.include_system_run_deltas is True
+    assert maint_policy.disable_cache_for_run is False
+    assert maint_policy.eligible_for_personal_memory_review is False
+
+    memrev_profile = resolve_context_profile(
+        is_team_lead=False,
+        named_agent_type="MemReviewAgent",
+        access_role="system",
+        verified_person=ALICE,
+        incoming_content=Task(task_id="t_memrev_1", task_type=MessageMetaType.REQUEST, problem_statement="Review"),
+        incoming_meta=MessageMeta(gateway_context=GatewayContext(delivery_mode="memory_review")),
+        is_memory_review_task=True,
+    )
+    assert memrev_profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+    assert memrev_profile.is_one_shot is True
+    assert policy_for_context_profile(memrev_profile).disable_cache_for_run is True
+    assert is_one_shot_system_run(delivery_mode="deferred") is True
+    assert is_one_shot_system_run(schedule_kind="one_shot") is True
+    assert is_one_shot_system_run(delivery_mode="cron") is False
+
+    # 5. domain_profile config/env/agent-definition aliases and watermark profiles.
+    agent_def_alias = AgentDefinition(
+        display_name="Researcher",
+        role="Research specialist",
+        description="Finds facts",
+        domain_profile="research",
+    )
+    assert agent_def_alias.workload_profile == "research"
+    with pytest.raises(ValueError, match="disagree"):
+        AgentDefinition(
+            display_name="Bad",
+            role="Bad",
+            description="Bad",
+            workload_profile="coding",
+            domain_profile="research",
+        )
+
+    alias_cfg = Config(
+        {
+            "agent_types": {
+                "WebResearchAgent": {
+                    "agent": {
+                        "conversation_compactor": {
+                            "options": {"domain_profile": "operations"},
+                        }
+                    }
+                }
+            }
+        }
+    )
+    resolved_alias = resolve_agent_type_settings(alias_cfg, "WebResearchAgent")
+    assert resolved_alias["context_compaction_workload_profile"] == "operations"
+    assert resolved_alias["context_compaction_workload_profile_explicit"] is True
+
+    monkeypatch.delenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE", raising=False)
+    monkeypatch.setenv("CONTEXT_DOMAIN_PROFILE", "research")
+    env_domain_cfg = load_config(config_path=None)
+    assert env_domain_cfg.get("agent.conversation_compactor.options.workload_profile") == "research"
+
+    for profile_name in ("chat", "coding", "research", "objective", "operations"):
+        small_wt = resolve_watermark_thresholds(context_window_tokens=32_000, workload_profile=profile_name)
+        frontier_wt = resolve_watermark_thresholds(context_window_tokens=200_000, workload_profile=profile_name)
+        assert small_wt.workload_profile == profile_name
+        assert frontier_wt.workload_profile == profile_name
+        assert frontier_wt.trigger_tokens > small_wt.trigger_tokens
+
+    # Personal MemReviewAgent eligibility strictly allows only human_lead.
+    assert is_eligible_for_personal_memory_review(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        incoming_content=lead_req,
+        incoming_meta=lead_meta,
+    )[0] is True
+    assert is_eligible_for_personal_memory_review(
+        is_team_lead=False,
+        named_agent_type="WebResearchAgent",
+        incoming_content=sub_from_sched,
+        incoming_meta=sub_sched_meta,
+    )[0] is False
+    assert is_eligible_for_personal_memory_review(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        incoming_content=top_sched_task,
+        incoming_meta=sub_sched_meta,
+    )[0] is False
+
 

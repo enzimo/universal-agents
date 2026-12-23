@@ -494,7 +494,10 @@ def _apply_env_overrides(
         _set_compactor_option(
             "trigger_message_count", "context_compaction_trigger_message_count", int(env_value)
         )
-    if env_value := os.getenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE"):
+    if env_value := (
+        os.getenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE")
+        or os.getenv("CONTEXT_DOMAIN_PROFILE")
+    ):
         _set_compactor_option(
             "workload_profile", "context_compaction_workload_profile", env_value.strip().lower()
         )

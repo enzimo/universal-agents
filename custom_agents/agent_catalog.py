@@ -163,7 +163,8 @@ class AgentDefinition(BaseModel):
     # person; access_control.standard_grants). Only release definitions may
     # set it (checked when the catalog is hydrated).
     access_role: Literal["worker", "system"] = "worker"
-    workload_profile: Literal["chat", "objective", "coding"] | None = None
+    workload_profile: Literal["chat", "objective", "coding", "research", "operations"] | None = None
+    domain_profile: Literal["chat", "objective", "coding", "research", "operations"] | None = None
     onboarding: AgentOnboardingDefinition = Field(
         default_factory=AgentOnboardingDefinition
     )
@@ -199,6 +200,17 @@ class AgentDefinition(BaseModel):
         # approved (custom_agents.generated_agent_runtime).
         if self.provisioning_record_ref and not self.default_tools:
             raise ValueError("provisioning_record_ref requires default_tools.")
+        if (
+            self.workload_profile is not None
+            and self.domain_profile is not None
+            and self.workload_profile != self.domain_profile
+        ):
+            raise ValueError(
+                "workload_profile and domain_profile cannot disagree when both are set "
+                f"({self.workload_profile!r} != {self.domain_profile!r})."
+            )
+        if self.workload_profile is None and self.domain_profile is not None:
+            self.workload_profile = self.domain_profile
         return self
 
 

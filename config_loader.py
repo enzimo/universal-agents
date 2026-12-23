@@ -1106,8 +1106,22 @@ def resolve_agent_type_settings(
                 "options"
             )
         )
-        merged = deep_merge_dicts(merged, agent_overrides)
-        if "workload_profile" in per_type_compactor_opts and per_type_compactor_opts.get("workload_profile") is not None:
+        # If a per-type override specifies domain_profile without workload_profile, normalize it
+        # before deep-merging so the team-level default workload_profile ('chat') does not collide.
+        effective_agent_overrides = agent_overrides
+        if (
+            "domain_profile" in per_type_compactor_opts
+            and per_type_compactor_opts.get("domain_profile") is not None
+            and per_type_compactor_opts.get("workload_profile") is None
+        ):
+            effective_agent_overrides = copy.deepcopy(agent_overrides)
+            override_opts = effective_agent_overrides["agent"]["conversation_compactor"]["options"]
+            override_opts["workload_profile"] = override_opts.pop("domain_profile")
+        merged = deep_merge_dicts(merged, effective_agent_overrides)
+        if (
+            ("workload_profile" in per_type_compactor_opts and per_type_compactor_opts.get("workload_profile") is not None)
+            or ("domain_profile" in per_type_compactor_opts and per_type_compactor_opts.get("domain_profile") is not None)
+        ):
             merged["agent"]["context_compaction_workload_profile_explicit"] = True
 
     merged = normalize_runtime_sections(merged)

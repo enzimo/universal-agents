@@ -17,13 +17,19 @@ from __future__ import annotations
 
 from typing import Optional
 
-CODE_WRITING_AGENT_TYPE = "CodeWritingAgent"
-VALID_WORKLOAD_PROFILES: frozenset[str] = frozenset({"chat", "objective", "coding"})
+from custom_agents.context_engine.context_profile import (
+    CODE_WRITING_AGENT_TYPE as _CODE_WRITING_AGENT_TYPE,
+    VALID_DOMAIN_PROFILES,
+    normalize_domain_profile,
+    resolve_domain_profile,
+)
+
+CODE_WRITING_AGENT_TYPE: str = _CODE_WRITING_AGENT_TYPE
+VALID_WORKLOAD_PROFILES: frozenset[str] = VALID_DOMAIN_PROFILES
 
 
 def _normalize_profile(raw: Optional[str]) -> Optional[str]:
-    cleaned = str(raw or "").strip().lower()
-    return cleaned if cleaned in VALID_WORKLOAD_PROFILES else None
+    return normalize_domain_profile(raw)
 
 
 def coding_specialist_reason(
@@ -68,19 +74,14 @@ def resolve_effective_workload_profile(
     explicit_override: bool = False,
     agent_definition_workload_profile: Optional[str] = None,
 ) -> str:
-    """Resolve the active workload profile (``chat``, ``objective``, or ``coding``)."""
-    normalized_configured = _normalize_profile(configured_profile) or "chat"
-    if explicit_override:
-        return normalized_configured
-    if normalized_configured != "chat":
-        return normalized_configured
-    if not is_team_lead:
-        declared = _normalize_profile(agent_definition_workload_profile)
-        if declared is not None:
-            return declared
-        if is_coding_specialist(named_agent_type, is_team_lead=False):
-            return "coding"
-    return "chat"
+    """Resolve the active domain/workload profile (``chat``, ``coding``, ``research``, ``objective``, ``operations``)."""
+    return resolve_domain_profile(
+        configured_profile,
+        named_agent_type=named_agent_type,
+        is_team_lead=is_team_lead,
+        explicit_override=explicit_override,
+        agent_definition_workload_profile=agent_definition_workload_profile,
+    ).value
 
 
 def is_coding_worker_for_memory_review(

@@ -242,6 +242,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.context_engine._git_workspace": "DP2t",
     "custom_agents.context_engine.coding_brief": "DP2t",
     "custom_agents.context_engine.config": "DP2t",
+    "custom_agents.context_engine.context_profile": "DP2t",
     "custom_agents.context_engine.default": "DP2t",
     "custom_agents.context_engine.kb_catalog": "DP2t",
     "custom_agents.context_engine.layer2_snapshot": "DP2t",
