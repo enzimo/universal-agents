@@ -16,10 +16,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 import logging
 import re
 from typing import Any, Optional
 
+from access_catalog.catalog import load_catalog
 from access_catalog.tool_use_unwrap import unwrap_tool_use
 from topic_tags import (
     SCOPE_KIND_PERSONAL,
@@ -46,33 +48,61 @@ _GITHUB_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Deterministic mapping from built-in / MCP tool names to concise tool domains.
-_EXACT_TOOL_DOMAINS: dict[str, str] = {
-    "delegate_to_agent": "delegation",
-    "forward_subtask": "delegation",
-    "shared_work": "work_ledger",
-    "inspect_work_ledger": "work_ledger",
-    "file_read": "files",
-    "file_write": "files",
-    "file_move": "files",
-    "workspace_file_link": "files",
-    "inspect_user_attachment": "files",
-    "inspect_tool_result_artifact": "artifacts",
-    "shell": "shell",
-    "python_env": "python",
-    "memory": "memory",
-    "topic_tags": "memory",
-    "search_past_threads": "memory",
-    "get_conversation_turns": "memory",
+# Deterministic mapping from access_catalog tool_id -> concise tool:<domain> slug.
+# Meta/wrapper/wait tool IDs (fn:tool_loading, fn:tool_scripts, fn:wait, fn:long_wait)
+# are intentionally excluded so wrapper calls do not add noisy tool tags.
+TOOL_ID_TO_DOMAIN: dict[str, str] = {
+    "code:python": "python",
+    "code:shell": "shell",
+    "fn:access": "access",
+    "fn:access_proposals": "access",
+    "fn:access_workflows": "access",
+    "fn:agent_management": "delegation",
+    "fn:calculator": "calculator",
+    "fn:capabilities": "access",
+    "fn:change_review": "changes",
+    "fn:changes": "changes",
+    "fn:communication": "communication",
+    "fn:conversations": "conversations",
+    "fn:custody": "delegation",
+    "fn:diagnostics": "telemetry",
+    "fn:execution_control": "execution",
+    "fn:execution_plan": "plan",
+    "fn:files": "files",
+    "fn:heartbeat": "heartbeat",
+    "fn:knowledge": "knowledge",
+    "fn:knowledge_curation": "knowledge",
+    "fn:local_context": "artifacts",
+    "fn:memory": "memory",
+    "fn:memory_read": "memory",
+    "fn:memory_review_inspection": "memory",
+    "fn:memory_review_maintenance": "memory",
+    "fn:model_lookup": "models",
+    "fn:objectives": "objective",
+    "fn:own_context": "context",
+    "fn:publishing": "publishing",
+    "fn:readonly_inspection": "inspection",
+    "fn:runtime_control": "runtime",
+    "fn:runtime_settings": "runtime",
+    "fn:runtime_status": "runtime",
+    "fn:schedule_kind_defaults": "schedule",
+    "fn:schedule_runs": "schedule",
+    "fn:schedules": "schedule",
+    "fn:shared_work": "work_ledger",
+    "fn:skills": "skills",
+    "fn:solution_variations": "variations",
+    "fn:steering": "steering",
+    "fn:task_queue": "queue",
+    "fn:team_skill_plans": "skills",
+    "fn:telemetry": "telemetry",
+    "fn:tool_setup": "setup",
+    "fn:web_research": "web",
+    "fn:work_ledger": "work_ledger",
+    "fn:worker_pools": "delegation",
 }
-_PREFIX_TOOL_DOMAINS: tuple[tuple[str, str], ...] = (
-    ("knowledge_", "knowledge"),
-    ("kb_", "knowledge"),
-    ("objective_", "objective"),
-    ("create_objective", "objective"),
-    ("update_objective", "objective"),
-    ("schedule_", "schedule"),
-    ("manage_schedule", "schedule"),
+
+# Fallback prefixes for external/MCP tools that are not static built-in catalog functions.
+_EXTERNAL_PREFIX_TOOL_DOMAINS: tuple[tuple[str, str], ...] = (
     ("github_", "github"),
     ("gh_", "github"),
     ("git_", "git"),
@@ -84,11 +114,16 @@ _PREFIX_TOOL_DOMAINS: tuple[tuple[str, str], ...] = (
     ("gmail_", "email"),
     ("mail_", "email"),
     ("calendar_", "calendar"),
-    ("ssh_", "ssh"),
-    ("exec_", "execution"),
     ("mcp_", "mcp"),
-    ("broker_", "broker"),
 )
+
+_KNOWLEDGE_TOOL_IDS: frozenset[str] = frozenset({"fn:knowledge", "fn:knowledge_curation"})
+
+
+@lru_cache(maxsize=1)
+def _catalog_function_to_tool_id() -> dict[str, str]:
+    catalog = load_catalog()
+    return {fn_name.lower(): fn.tool_id for fn_name, fn in catalog.functions.items()}
 
 
 @dataclass(frozen=True)
@@ -174,15 +209,27 @@ def derive_turn_interaction_class(
     return INTERACTION_CLASS_LEAD_WORKER
 
 
-def map_tool_name_to_domain(tool_name: str) -> Optional[str]:
+def map_tool_name_to_domain(
+    tool_name: str,
+    *,
+    tool_input: Optional[Mapping[str, Any]] = None,
+) -> Optional[str]:
     """Map an executed tool name to its deterministic ``tool:<domain>`` domain slug."""
 
     clean = str(tool_name or "").strip().lower()
-    if not clean or clean in {"call_tool", "describe_tools", "use_tools", "run_tool_script"}:
+    if not clean:
         return None
-    if clean in _EXACT_TOOL_DOMAINS:
-        return _EXACT_TOOL_DOMAINS[clean]
-    for prefix, domain in _PREFIX_TOOL_DOMAINS:
+    if clean == "secure_cli":
+        if isinstance(tool_input, Mapping):
+            provider = str(tool_input.get("provider") or "").strip().lower()
+            if provider and not contains_secret_pattern(provider) and redact_text(provider) == provider:
+                return provider
+        return None
+    catalog_map = _catalog_function_to_tool_id()
+    tool_id = catalog_map.get(clean)
+    if tool_id is not None:
+        return TOOL_ID_TO_DOMAIN.get(tool_id)
+    for prefix, domain in _EXTERNAL_PREFIX_TOOL_DOMAINS:
         if clean.startswith(prefix):
             return domain
     if ":" in clean:
@@ -272,18 +319,21 @@ def _scan_structured_mapping(
         if isinstance(val, str) and val.strip():
             buckets["sched"].append(val.strip())
 
-    if lower_tool.startswith(("knowledge_", "kb_")) or "kb_topic_path" in data or "topic_path" in data:
-        for key in ("topic_path", "kb_topic_path", "page_path", "path", "slug"):
+    tool_id = _catalog_function_to_tool_id().get(lower_tool)
+    is_knowledge_tool = (
+        tool_id in _KNOWLEDGE_TOOL_IDS
+        or lower_tool.startswith(("knowledge_", "kb_"))
+        or "kb_topic_path" in data
+        or "topic_path" in data
+    )
+    if is_knowledge_tool:
+        for key in ("page", "target_page", "topic_path", "kb_topic_path", "page_path", "path", "slug"):
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 buckets["kb"].append(val.strip())
 
     for key in ("target_named_agent_type", "worker_agent_type", "target_agent_type"):
         val = data.get(key)
-        if isinstance(val, str) and val.strip():
-            buckets["worker"].append(val.strip())
-    if lower_tool == "delegate_to_agent":
-        val = data.get("agent_type") or data.get("named_agent_type")
         if isinstance(val, str) and val.strip():
             buckets["worker"].append(val.strip())
 
@@ -386,13 +436,23 @@ def extract_structural_turn_tags(
     # 3. WorkLedger labels/records (subtask agent types and structured metadata).
     for label in work_ledger_labels or ():
         if isinstance(label, Mapping):
+            label_kind = str(label.get("label_kind") or "").strip().lower()
             meta_dict = label.get("metadata")
             if isinstance(meta_dict, Mapping):
+                if label_kind == "subtask":
+                    target = meta_dict.get("target")
+                    if isinstance(target, str) and target.strip():
+                        buckets["worker"].append(target.strip())
                 _scan_structured_mapping(meta_dict, tool_name="work_ledger", buckets=buckets)
             _scan_structured_mapping(label, tool_name="work_ledger", buckets=buckets)
         else:
+            label_kind = str(getattr(label, "label_kind", "") or "").strip().lower()
             meta_dict = getattr(label, "metadata", None)
             if isinstance(meta_dict, Mapping):
+                if label_kind == "subtask":
+                    target = meta_dict.get("target")
+                    if isinstance(target, str) and target.strip():
+                        buckets["worker"].append(target.strip())
                 _scan_structured_mapping(meta_dict, tool_name="work_ledger", buckets=buckets)
 
     if extra_worker_agent_type and str(extra_worker_agent_type).strip():
@@ -416,10 +476,13 @@ def extract_structural_turn_tags(
                 use_id = str(tool_use.get("toolUseId") or "").strip()
                 if use_id and effective_name:
                     tool_name_by_use_id[use_id] = effective_name
-                domain = map_tool_name_to_domain(effective_name)
+                effective_input = unwrapped.inputs if isinstance(unwrapped.inputs, Mapping) else input_map
+                domain = map_tool_name_to_domain(
+                    effective_name,
+                    tool_input=effective_input if isinstance(effective_input, Mapping) else None,
+                )
                 if domain:
                     buckets["tool"].append(domain)
-                effective_input = unwrapped.inputs if isinstance(unwrapped.inputs, Mapping) else input_map
                 if isinstance(effective_input, Mapping):
                     _scan_structured_mapping(
                         effective_input,
@@ -531,6 +594,7 @@ __all__ = [
     "INTERACTION_CLASS_SYSTEM_AUTOMATION",
     "INTERACTION_CLASS_WORKER_PEER",
     "STRUCTURAL_TAG_SOURCE",
+    "TOOL_ID_TO_DOMAIN",
     "TurnTaggingPolicy",
     "decide_tagging_policy",
     "derive_turn_interaction_class",

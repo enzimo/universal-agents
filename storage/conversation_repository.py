@@ -3120,7 +3120,7 @@ class _RelationalConversationRepository:
         lock_clause = self._dialect.for_update
         existing = conn.execute(
             f"""
-            SELECT conversation_id, turn_index, tag, source, scope_kind, tag_kind,
+            SELECT conversation_id, turn_index, tag, canonical_user_id, source, scope_kind, tag_kind,
                    from_tainted_turn, signal_flags_json
             FROM conversation_turn_tags
             WHERE conversation_id = {b} AND turn_index = {b} AND tag = {b}
@@ -3158,11 +3158,13 @@ class _RelationalConversationRepository:
             )
             return
 
-        # Enforce precedence (manual > structural > semantic) and monotonic taint.
+        # Enforce precedence (manual > structural > semantic), personal-scope retention, and monotonic taint.
         # Pre-upgrade or restored manual/agent_tool rows carry column default 'semantic',
         # so treat existing source in ('manual', 'agent_tool') as manual rank.
         existing_source = str(existing["source"] or "").strip().lower()
         existing_kind = str(existing["tag_kind"] or TAG_KIND_SEMANTIC).strip().lower()
+        existing_scope = str(existing["scope_kind"] or scope_kind).strip().lower() or scope_kind
+        existing_user = str(existing["canonical_user_id"] or "").strip()
         if existing_source in {"manual", "agent_tool"}:
             existing_kind = TAG_KIND_MANUAL
         existing_rank = TAG_KIND_PRECEDENCE.get(existing_kind, 1)
@@ -3170,11 +3172,26 @@ class _RelationalConversationRepository:
         if existing_rank > incoming_rank:
             effective_kind = existing_kind
             effective_source = str(existing["source"] or source or "manual")
-            effective_scope = str(existing["scope_kind"] or scope_kind)
+            effective_scope = existing_scope
+            effective_user = existing_user or clean_user
+        elif existing_rank == incoming_rank:
+            effective_kind = tag_kind
+            effective_source = source or str(existing["source"] or "manual")
+            if existing_scope == SCOPE_KIND_PERSONAL or scope_kind == SCOPE_KIND_PERSONAL:
+                effective_scope = SCOPE_KIND_PERSONAL
+                effective_user = existing_user or clean_user
+            else:
+                effective_scope = scope_kind
+                effective_user = clean_user or existing_user
         else:
             effective_kind = tag_kind
             effective_source = source or "manual"
-            effective_scope = scope_kind
+            if existing_scope == SCOPE_KIND_PERSONAL and scope_kind != SCOPE_KIND_PERSONAL:
+                effective_scope = SCOPE_KIND_PERSONAL
+                effective_user = existing_user or clean_user
+            else:
+                effective_scope = scope_kind
+                effective_user = clean_user or existing_user
         effective_tainted = 1 if (bool(existing["from_tainted_turn"]) or bool(from_tainted_turn)) else 0
         flags_json = (
             self._encode_signal_flags(existing["signal_flags_json"], signal_flags)
@@ -3191,7 +3208,7 @@ class _RelationalConversationRepository:
             """,
             (
                 team_id,
-                clean_user,
+                effective_user,
                 effective_source,
                 status,
                 created_by_agent_id,

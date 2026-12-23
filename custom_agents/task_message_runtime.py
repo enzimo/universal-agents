@@ -924,6 +924,7 @@ async def handle_secure_credential_collection_result(
                 publish=getattr(self, "_publish_turn_outbound", None),
                 agent_name=getattr(self, "name", None),
                 schedule_background=background_compaction_scheduler_for_agent(self),
+                agent=self,
             )
             await self.notify_context_after_turn(
                 task_info=parent_task_info,
@@ -966,6 +967,7 @@ async def handle_secure_credential_collection_result(
                 named_agent_type=self.named_agent_type,
                 summary_generator=self.stores.conversation_summary_generator,
                 schedule_background=background_compaction_scheduler_for_agent(self),
+                agent=self,
             )
             await self.notify_context_after_turn(
                 task_info=parent_task_info,
@@ -2820,6 +2822,7 @@ async def apply_task_processing_result(
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
                     schedule_background=background_compaction_scheduler_for_agent(self),
+                    agent=self,
                 )
                 await self.notify_context_after_turn(
                     task_info=task_info,

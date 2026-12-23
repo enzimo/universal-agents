@@ -61,9 +61,11 @@ from custom_agents.structural_turn_tagging import (
 from custom_agents.system1_client import is_personal_bundle_active, resolve_system1_target
 from custom_agents.system1_post_turn_tagger import (
     PostTurnTaggingJob,
+    build_bounded_redacted_excerpt,
     get_or_create_agent_post_turn_tagger,
     persist_inline_lead_turn_tags,
     pop_pending_inline_turn_tags,
+    sanitize_semantic_tags,
 )
 from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOT_APPLICABLE,
@@ -77,7 +79,7 @@ from custom_agents.conversation_summary import (
     stringify_task_answer,
     stringify_task_errors,
 )
-from custom_agents.turn_provenance import resolve_turn_provenance
+from custom_agents.turn_provenance import ORIGIN_UNKNOWN, resolve_turn_provenance
 from custom_agents.instance_delivery_context import has_delivery_ref
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -690,11 +692,11 @@ async def finalize_conversation_turn(
     agent_id: str,
     team_id: Optional[str],
     named_agent_type: Optional[str],
+    agent: Any,
     summary_generator: Optional[ConversationSummaryGeneratorHandle] = None,
     publish: Optional[Callable[..., Awaitable[Any]]] = None,
     agent_name: Optional[str] = None,
     schedule_background: Optional[Callable[[Coroutine[Any, Any, None]], Any]] = None,
-    agent: Any = None,
 ) -> None:
     """Persist detached turn data in Stage 1, then run single-flight off-lane compaction in Stage 2.
 
@@ -922,7 +924,8 @@ async def _schedule_or_persist_semantic_turn_tags(
     conversation_id = str(stage1_meta["conversation_id"])
     turn_index = int(stage1_meta["turn_index"])
     owner_person_id = str(stage1_meta["owner_person_id"])
-    from_tainted_turn = bool(stage1_meta.get("external_content_tainted", False))
+    from_tainted_turn = bool(stage1_meta.get("from_tainted_turn", False))
+    sanitized_inline_tags = sanitize_semantic_tags(inline_turn_tags)
 
     personal_bundle_active = is_personal_bundle_active(agent) if agent is not None else False
 
@@ -952,6 +955,7 @@ async def _schedule_or_persist_semantic_turn_tags(
             recent_person_tags=tuple(stage1_meta.get("recent_person_tags") or ()),
             from_tainted_turn=from_tainted_turn,
             timeout_ms=target.timeout_ms,
+            inline_turn_tags=tuple(sanitized_inline_tags),
         )
         enqueued = tagger.enqueue(
             agent=agent,
@@ -962,7 +966,7 @@ async def _schedule_or_persist_semantic_turn_tags(
         if enqueued is not None:
             return
 
-    if inline_turn_tags:
+    if sanitized_inline_tags:
         try:
             await task_manager.operations_runtime.run(
                 partial(
@@ -971,7 +975,7 @@ async def _schedule_or_persist_semantic_turn_tags(
                     conversation_id=conversation_id,
                     turn_index=turn_index,
                     owner_person_id=owner_person_id,
-                    raw_tags=inline_turn_tags,
+                    raw_tags=sanitized_inline_tags,
                     team_id=team_id,
                     agent_id=agent_id,
                     from_tainted_turn=from_tainted_turn,
@@ -1092,6 +1096,12 @@ def _finalize_conversation_turn_storage(
             completion_kwargs["taint_sources"] = provenance.taint_sources
         conversation_store.update_turn_completion(**completion_kwargs)
 
+        # Fail closed for tag taint: turns with unknown provenance (for example a transient
+        # taint-read failure or an empty transcript) are treated as tainted for all tag writes.
+        effective_tag_tainted = bool(provenance.external_content_tainted) or (
+            provenance.origin_class == ORIGIN_UNKNOWN
+        )
+
         # Deterministic zero-LLM structural turn tagging scoped by interaction_class.
         turn_index_value: Optional[int] = None
         owner_person_id = str(getattr(task_info, "owner_person_id", None) or "").strip()
@@ -1117,6 +1127,23 @@ def _finalize_conversation_turn_storage(
             and owner_person_id
             and not review_turn
         ):
+            work_ledger_labels: list[Any] = []
+            runtime_state_store = getattr(task_manager, "runtime_state_store", None)
+            list_labels_fn = getattr(runtime_state_store, "list_work_ledger_labels", None)
+            if callable(list_labels_fn) and team_id and agent_id:
+                try:
+                    work_ledger_labels = list(
+                        list_labels_fn(
+                            team_id=team_id,
+                            owner_agent_id=agent_id,
+                            task_id=task_info.task.task_id,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001 - WorkLedger lookup is best-effort
+                    logger.debug(
+                        "Failed to read WorkLedger labels for structural turn tagging: %s",
+                        exc,
+                    )
             try:
                 persist_structural_tags_for_turn(
                     conversation_store=conversation_store,
@@ -1126,9 +1153,10 @@ def _finalize_conversation_turn_storage(
                     interaction_class=interaction_class,
                     team_id=team_id,
                     agent_id=agent_id,
-                    from_tainted_turn=bool(provenance.external_content_tainted),
+                    from_tainted_turn=effective_tag_tainted,
                     task_info=task_info,
                     strands_messages=strands_messages,
+                    work_ledger_labels=work_ledger_labels,
                 )
             except Exception as exc:  # noqa: BLE001 - structural tagging must never fail turn finalization
                 logger.warning(
@@ -1168,6 +1196,16 @@ def _finalize_conversation_turn_storage(
                         task_info.task.task_id,
                         exc,
                     )
+    user_excerpt = build_bounded_redacted_excerpt(
+        getattr(task_info.task, "problem_statement", None)
+        or summary_result.user_request_summary
+        or "",
+        max_chars=900,
+    )
+    assistant_excerpt = build_bounded_redacted_excerpt(
+        summary_result.assistant_response_summary or final_answer_text or "",
+        max_chars=900,
+    )
     return {
         "should_compact": bool(not interrupted and not review_turn),
         "conversation_id": task_info.meta.conversation_id,
@@ -1175,20 +1213,15 @@ def _finalize_conversation_turn_storage(
         "turn_index": turn_index_value,
         "owner_person_id": owner_person_id,
         "external_content_tainted": bool(provenance.external_content_tainted),
+        "from_tainted_turn": effective_tag_tainted,
         "allow_semantic_tagging": bool(
             not interrupted
             and not review_turn
             and interaction_class == INTERACTION_CLASS_HUMAN_LEAD
             and bool(owner_person_id)
         ),
-        "user_message_excerpt": str(
-            getattr(task_info.task, "problem_statement", None)
-            or summary_result.user_request_summary
-            or ""
-        ),
-        "assistant_response_summary": str(
-            summary_result.assistant_response_summary or final_answer_text or ""
-        ),
+        "user_message_excerpt": user_excerpt,
+        "assistant_response_summary": assistant_excerpt,
         "tool_names": tool_names,
         "recent_person_tags": recent_person_tags,
     }

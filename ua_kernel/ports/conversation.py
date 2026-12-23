@@ -123,6 +123,7 @@ class ConversationFinalizePort(Protocol):
         agent_id: str,
         team_id: str | None,
         named_agent_type: str | None,
+        agent: Any,
         summary_generator: Any = None,
         publish: Callable[..., Awaitable[Any]] | None = None,
         agent_name: str | None = None,

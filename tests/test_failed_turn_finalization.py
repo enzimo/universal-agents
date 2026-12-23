@@ -36,7 +36,7 @@ async def test_only_normal_turns_use_configured_summary_and_compaction(tmp_path,
         conversation_artifact_offloader=None, strands_messages=[], task_manager=manager,
         task_info=manager.get_task_info(task.task_id), task_status=status.value,
         logger=logging.getLogger(__name__), agent_id="lead", team_id="team",
-        named_agent_type="TeamArchitect", summary_generator=summary,
+        named_agent_type="TeamArchitect", agent=None, summary_generator=summary,
     )
     row = store.get_turn_by_task_id(task.task_id)
     assert row["task_status"] == status.value

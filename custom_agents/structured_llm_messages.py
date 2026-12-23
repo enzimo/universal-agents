@@ -1555,6 +1555,12 @@ class ModelWorkerTurnDecision(ModelAgentTurnDecision):
     )
     turn_tags: SkipJsonSchema[None] = None
 
+    @field_validator("turn_tags", mode="before")
+    @classmethod
+    def _sanitize_turn_tags(cls, value: Any) -> None:
+        # Workers do not emit inline turn_tags; drop any unsolicited value without failing the turn.
+        return None
+
 
 class FireworksModelTaskPayload(_ModelTurnSchemaBase):
     """Task payload."""
@@ -1956,6 +1962,12 @@ class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):
         description="Ordered actions run sequentially.",
     )
     turn_tags: SkipJsonSchema[None] = None
+
+    @field_validator("turn_tags", mode="before")
+    @classmethod
+    def _sanitize_turn_tags(cls, value: Any) -> None:
+        # Workers do not emit inline turn_tags; drop any unsolicited value without failing the turn.
+        return None
 
 
 class DelegateTaskAction(BaseModel):

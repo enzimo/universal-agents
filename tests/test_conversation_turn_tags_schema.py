@@ -355,6 +355,57 @@ def test_tag_precedence_monotonic_taint_carrier_only_flags_and_cascades(tmp_path
     assert reused_res == {"persisted": False, "tags": [], "signals_persisted": False}
     assert "pr-413" not in {row["tag"] for row in repo.list_turn_tags(conversation_id="conv_a", turn_index=turn_2)}
 
+    # Equal-rank structural writes preserve personal scope and canonical_user_id in BOTH write orders.
+    repo.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_a",
+        turn_index=turn_2,
+        expected_owner_canonical_user_id=ALICE,
+        tags=["repo:acme/personal-first"],
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="runtime_structural",
+        scope_kind="personal",
+        tag_kind="structural",
+    )
+    repo.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_a",
+        turn_index=turn_2,
+        expected_owner_canonical_user_id=ALICE,
+        tags=["repo:acme/personal-first"],
+        team_id=TEAM,
+        canonical_user_id="",
+        source="runtime_structural",
+        scope_kind="task",
+        tag_kind="structural",
+    )
+    repo.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_a",
+        turn_index=turn_2,
+        expected_owner_canonical_user_id=ALICE,
+        tags=["repo:acme/task-first"],
+        team_id=TEAM,
+        canonical_user_id="",
+        source="runtime_structural",
+        scope_kind="task",
+        tag_kind="structural",
+    )
+    repo.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_a",
+        turn_index=turn_2,
+        expected_owner_canonical_user_id=ALICE,
+        tags=["repo:acme/task-first"],
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="runtime_structural",
+        scope_kind="personal",
+        tag_kind="structural",
+    )
+    t2_by_tag = {row["tag"]: row for row in repo.list_turn_tags(conversation_id="conv_a", turn_index=turn_2)}
+    assert t2_by_tag["repo:acme/personal-first"]["scope_kind"] == "personal"
+    assert t2_by_tag["repo:acme/personal-first"]["canonical_user_id"] == ALICE
+    assert t2_by_tag["repo:acme/task-first"]["scope_kind"] == "personal"
+    assert t2_by_tag["repo:acme/task-first"]["canonical_user_id"] == ALICE
+
     # list_recent_person_turn_tags excludes tainted tags and excludes all structural tags.
     repo.tag_turn(
         conversation_id="conv_a",

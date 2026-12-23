@@ -104,13 +104,24 @@ class PostTurnTaggingJob:
     recent_person_tags: tuple[str, ...]
     from_tainted_turn: bool
     timeout_ms: Optional[int] = None
+    inline_turn_tags: tuple[str, ...] = ()
+
+
+def build_bounded_redacted_excerpt(text: Any, *, max_chars: int = _MAX_EXCERPT_CHARS) -> str:
+    """Cut raw text to a bounded pre-redaction window, redact secrets, and clip to ``max_chars``."""
+
+    safe_max = max(1, int(max_chars))
+    raw = str(text or "")
+    # Pre-truncate before running secret regexes so multi-MB inputs stay O(1).
+    pre_cut = raw[: safe_max * 4]
+    cleaned = redact_text(pre_cut).strip()
+    if len(cleaned) <= safe_max:
+        return cleaned
+    return cleaned[: max(1, safe_max - 1)].rstrip() + "…"
 
 
 def _clip_redacted(text: Any, *, max_chars: int = _MAX_EXCERPT_CHARS) -> str:
-    cleaned = redact_text(str(text or "")).strip()
-    if len(cleaned) <= max_chars:
-        return cleaned
-    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+    return build_bounded_redacted_excerpt(text, max_chars=max_chars)
 
 
 def build_post_turn_tagger_payload(job: PostTurnTaggingJob) -> str:
@@ -302,7 +313,15 @@ class System1PostTurnTagger:
                     key_context=job.key_context,
                     model_override=self._model_override,
                 )
-                if decision is None or self._closing:
+                if self._closing:
+                    return
+                if decision is None:
+                    if job.inline_turn_tags:
+                        await self._persist_inline_fallback(
+                            conversation_store=conversation_store,
+                            operations_runtime=operations_runtime,
+                            job=job,
+                        )
                     return
 
                 tags = sanitize_semantic_tags(decision.tags, max_tags=MAX_SEMANTIC_TURN_TAGS)
@@ -370,6 +389,36 @@ class System1PostTurnTagger:
         self._in_flight_writes.add(write_fut)
         write_fut.add_done_callback(self._in_flight_writes.discard)
         # Shield the short SQLite/PG write so cancelling the outer job waits for DB commit/unlock.
+        await asyncio.shield(write_fut)
+
+    async def _persist_inline_fallback(
+        self,
+        *,
+        conversation_store: Any,
+        operations_runtime: Any,
+        job: PostTurnTaggingJob,
+    ) -> None:
+        if conversation_store is None or not job.inline_turn_tags:
+            return
+
+        def _write() -> list[str]:
+            return persist_inline_lead_turn_tags(
+                conversation_store=conversation_store,
+                conversation_id=job.conversation_id,
+                turn_index=job.turn_index,
+                owner_person_id=job.owner_person_id,
+                raw_tags=job.inline_turn_tags,
+                team_id=job.team_id,
+                agent_id=job.agent_id,
+                from_tainted_turn=job.from_tainted_turn,
+            )
+
+        if operations_runtime is not None and callable(getattr(operations_runtime, "run", None)):
+            write_fut: asyncio.Future[Any] = asyncio.ensure_future(operations_runtime.run(_write))
+        else:
+            write_fut = asyncio.ensure_future(asyncio.to_thread(_write))
+        self._in_flight_writes.add(write_fut)
+        write_fut.add_done_callback(self._in_flight_writes.discard)
         await asyncio.shield(write_fut)
 
     async def cancel_and_drain(self) -> None:
@@ -448,6 +497,7 @@ __all__ = [
     "PostTurnTaggingJob",
     "System1PostTurnTagger",
     "System1PostTurnTaggingResult",
+    "build_bounded_redacted_excerpt",
     "build_post_turn_tagger_payload",
     "cancel_agent_post_turn_tagger",
     "get_or_create_agent_post_turn_tagger",
