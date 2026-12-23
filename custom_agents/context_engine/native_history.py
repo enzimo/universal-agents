@@ -169,34 +169,19 @@ class NativeHistoryProjector:
             else (latest_epoch if isinstance(latest_epoch, Mapping) else None)
         )
         epoch_through_turn = int((epoch or {}).get("through_turn_index") or 0)
-        turns = self._load_turns(
+        terminal_turns, unfinished_turns, duplicate_task_ids = load_post_epoch_turns(
             store,
             conversation_id=conversation_id,
-            after_turn_index=epoch_through_turn,
+            epoch_through_turn=epoch_through_turn,
+            exclude_task_id=exclude_task_id,
+            config=self.config,
         )
-        turns, duplicate_task_ids = self._dedupe_turns(turns)
         if duplicate_task_ids:
             _LOGGER.warning(
                 "conversation_id=<%s>, duplicate_task_ids=<%s> | duplicate conversation turns removed before projection",
                 conversation_id,
                 ",".join(duplicate_task_ids),
             )
-
-        eligible_turns = [
-            turn
-            for turn in turns
-            if turn.get("task_id") != exclude_task_id
-            and self._is_model_visible_turn(turn)
-            and int(turn.get("turn_index") or 0) > epoch_through_turn
-        ]
-
-        terminal_turns: list[dict[str, Any]] = []
-        unfinished_turns: list[dict[str, Any]] = []
-        for turn in eligible_turns:
-            if self._is_terminal_turn(turn):
-                terminal_turns.append(turn)
-            else:
-                unfinished_turns.append(turn)
 
         epoch_pair = self._build_epoch_pair(epoch)
         if not terminal_turns and not epoch_pair and not unfinished_turns:
@@ -545,6 +530,44 @@ class NativeHistoryProjector:
         return "\n".join(lines)
 
 
+def load_post_epoch_turns(
+    store: Any,
+    *,
+    conversation_id: str,
+    epoch_through_turn: int = 0,
+    exclude_task_id: Optional[str] = None,
+    config: Optional[NativeHistoryConfig] = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Load, deduplicate, and classify model-visible post-epoch turns identically to NativeHistoryProjector.
+
+    Returns ``(terminal_turns, unfinished_turns, duplicate_task_ids)`` with
+    ``include_pending_delivery=False`` so undelivered scheduled replies stay hidden
+    from both Layer-3 projection and pre-turn topic resolution.
+    """
+    projector = NativeHistoryProjector(config=config)
+    turns = projector._load_turns(  # noqa: SLF001 - shared read-only turn selection helper
+        store,
+        conversation_id=conversation_id,
+        after_turn_index=epoch_through_turn,
+    )
+    turns, duplicate_task_ids = projector._dedupe_turns(turns)  # noqa: SLF001
+    eligible_turns = [
+        turn
+        for turn in turns
+        if turn.get("task_id") != exclude_task_id
+        and projector._is_model_visible_turn(turn)  # noqa: SLF001
+        and int(turn.get("turn_index") or 0) > epoch_through_turn
+    ]
+    terminal_turns: list[dict[str, Any]] = []
+    unfinished_turns: list[dict[str, Any]] = []
+    for turn in eligible_turns:
+        if projector._is_terminal_turn(turn):  # noqa: SLF001
+            terminal_turns.append(turn)
+        else:
+            unfinished_turns.append(turn)
+    return terminal_turns, unfinished_turns, duplicate_task_ids
+
+
 __all__ = [
     "DEFAULT_HISTORY_TRIM_STEP_TURNS",
     "DEFAULT_MAX_UNCOMPACTED_TURNS",
@@ -554,4 +577,5 @@ __all__ = [
     "TERMINAL_HISTORY_TURN_STATUSES",
     "format_canonical_assistant_turn_text",
     "format_canonical_user_turn_text",
+    "load_post_epoch_turns",
 ]

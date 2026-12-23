@@ -61,6 +61,7 @@ from storage.work_ledger_sql import (
     WorkLedgerLabelAllocation,
     WorkLedgerTaskUpsert,
 )
+from ua_kernel.conversation_delivery_states import DELIVERY_STATE_PENDING_GATEWAY
 
 TEAM = "team_amb_router"
 ALICE = "usr_alice"
@@ -368,7 +369,7 @@ async def test_fast_bypass_rules_zero_llm_calls(
         owner_canonical_user_id=ALICE,
     )
     for tid, problem, answer in (
-        ("t_cur_1", "Topic: billing-migration. Let's plan the Stripe billing-migration webhook cutover.", "Outlined the billing-migration webhook cutover steps."),
+        ("t_cur_1", "Topic: billing-migration. Let's plan the Stripe billing-migration webhook cutover with batch_size = 50.", "Decided batch_size = 50 for the billing-migration webhook cutover."),
         ("t_cur_2", "Topic: nats-tls. Now let's configure nats-tls certificate rotation for the cluster.", "Configured nats-tls certificate rotation."),
         ("t_cur_3", "Topic: nats-tls. Verify the nats-tls CA bundle expiry window.", "Verified nats-tls CA bundle expiry window."),
     ):
@@ -412,7 +413,8 @@ async def test_fast_bypass_rules_zero_llm_calls(
         # Confirm finalized task working brief was cleaned up just like production.
         assert store.get_working_brief(lineage_key=tid, owner_agent_id=agent.id) is None
 
-    # New task_id on active topic -> deterministic fast-bypass (0 System 1 calls!).
+    # New task_id on active topic -> deterministic fast-bypass (0 System 1 calls!)
+    # BOTH when naming the topic key AND when sharing >=2 words with the topic's goals without naming the key!
     req_active = _make_request(
         task_id="t_cur_new_active",
         conversation_id="conv_cur",
@@ -421,7 +423,69 @@ async def test_fast_bypass_rules_zero_llm_calls(
     assert await resolve_ambiguity_route_for_agent(agent, req_active, model_override=fake_model) is None
     assert fake_model.calls == []
 
-    # New task_id switching back to earlier dormant topic -> dormant_topics populated from durable turns!
+    req_active_no_key = _make_request(
+        task_id="t_cur_new_active_no_key",
+        conversation_id="conv_cur",
+        problem_statement="Continue with the certificate rotation for the cluster.",
+    )
+    assert await resolve_ambiguity_route_for_agent(agent, req_active_no_key, model_override=fake_model) is None
+    assert fake_model.calls == []
+
+    # Unrelated ambiguous message in the same conversation STILL calls System 1.
+    unrelated_model = _FakeSystem1RouterModel(
+        response_text='{"intent": "recall_past_thread", "matched_conversation_ids": ["conv_past_pr"]}'
+    )
+    req_unrelated = _make_request(
+        task_id="t_cur_unrelated",
+        conversation_id="conv_cur",
+        problem_statement="What happened with that PR?",
+    )
+    unrelated_route = await resolve_ambiguity_route_for_agent(agent, req_unrelated, model_override=unrelated_model)
+    assert unrelated_route is not None
+    assert len(unrelated_model.calls) == 1
+
+    # Seed an undelivered pending_gateway timer turn on another topic: it must NOT appear in active or dormant topics
+    # and resolve_conversation_topic_checkpoint must match DefaultContextEngine's working brief!
+    store.append_turn(
+        conversation_id="conv_cur",
+        task_id="t_pending_timer",
+        followup_to_task_id=None,
+        owner_agent_id=agent.id,
+        requester_name="Scheduler",
+        requester_id="timer",
+        requester_type="timer_req",
+        correlation_id="corr_timer",
+        problem_text="Topic: payroll-audit. Run scheduled payroll-audit reconciliation.",
+        task_status="completed",
+        owner_canonical_user_id=ALICE,
+        delivery_state=DELIVERY_STATE_PENDING_GATEWAY,
+    )
+    store.update_turn_completion(
+        task_id="t_pending_timer",
+        task_status="completed",
+        final_answer_text="Payroll audit completed.",
+        turn_summary_text="Topic: payroll-audit. Completed payroll-audit reconciliation.",
+    )
+    from custom_agents.context_engine.working_brief import resolve_conversation_topic_checkpoint
+
+    shared_cp = resolve_conversation_topic_checkpoint(
+        store=store,
+        conversation_id="conv_cur",
+        owner_agent_id=agent.id,
+        owner_canonical_user_id=ALICE,
+        team_id=TEAM,
+    )
+    assert "payroll-audit" not in shared_cp.topics
+    assert shared_cp.active_topic != "payroll-audit"
+    # Active-topic follow-up STILL hits 0ms fast-bypass despite the undelivered timer turn!
+    assert await resolve_ambiguity_route_for_agent(agent, req_active_no_key, model_override=fake_model) is None
+    assert fake_model.calls == []
+    # Engine's own assembly agrees with resolve_conversation_topic_checkpoint (no payroll-audit in working brief).
+    asm_check = engine.assemble(req_active_no_key)
+    assert "payroll-audit" not in (asm_check.working_brief_text or "")
+
+    # New task_id switching back to earlier dormant topic -> dormant_topics populated from durable turns
+    # with clean goal/decision text and NEVER raw TopicDecision repr fields like 'turn_index=' or 'task_id='!
     req_switch = _make_request(
         task_id="t_cur_new_switch",
         conversation_id="conv_cur",
@@ -431,7 +495,12 @@ async def test_fast_bypass_rules_zero_llm_calls(
     assert switch_input is not None
     assert switch_input.active_topic_key is not None
     assert len(switch_input.dormant_topics) >= 1
+    assert all("payroll-audit" not in d.topic_key for d in switch_input.dormant_topics)
     dormant_key = switch_input.dormant_topics[0].topic_key
+    dormant_crumb = switch_input.dormant_topics[0].breadcrumb
+    assert "turn_index=" not in dormant_crumb
+    assert "task_id=" not in dormant_crumb
+    assert not dormant_crumb.startswith("Earlier topic ")
     switch_model = _FakeSystem1RouterModel(
         response_text=(
             f'{{"intent": "switch_dormant_topic", "matched_conversation_ids": [], '
@@ -446,6 +515,8 @@ async def test_fast_bypass_rules_zero_llm_calls(
     assert switch_route.dormant_breadcrumb.topic_key == dormant_key
     switch_hint, _ = render_ambiguity_router_hint_with_taint(switch_route)
     assert dormant_key in switch_hint
+    assert "turn_index=" not in switch_hint
+    assert "task_id=" not in switch_hint
 
     # 5. Worker agent, disabled System 1, and resumed task turns skip routing and queue 0 lane jobs when off/worker!
     worker, _, tm_w, _, _ = _make_store_and_agent(tmp_path, db_name="worker.db", is_team_lead=False)

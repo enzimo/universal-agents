@@ -451,25 +451,35 @@ def _extract_active_and_dormant_topics(
         clean_key = _clean_text(tkey, max_chars=64)
         if not clean_key:
             continue
+        goal_texts = [g.strip() for g in topic_state.goals[-4:] if isinstance(g, str) and g.strip()]
+        decision_texts = [
+            d.value.strip()
+            for d in topic_state.decisions[-4:]
+            if isinstance(d.value, str) and d.value.strip()
+        ]
+        question_texts = [
+            q.strip() for q in topic_state.open_questions[-4:] if isinstance(q, str) and q.strip()
+        ]
+        ask_texts = [
+            a.strip() for a in topic_state.pending_user_asks[-4:] if isinstance(a, str) and a.strip()
+        ]
         if active_key and tkey == active_key:
-            for item in (
-                *(getattr(topic_state, "open_questions", ()) or ()),
-                *(getattr(topic_state, "decisions", ()) or ()),
-                *(getattr(topic_state, "active_goals", ()) or ()),
-            )[:6]:
-                text_val = getattr(item, "text", item)
-                if isinstance(text_val, str) and text_val.strip():
-                    active_keywords.append(text_val.strip())
+            if topic_state.title.strip():
+                active_keywords.append(topic_state.title.strip())
+            if topic_state.current_state.strip():
+                active_keywords.append(topic_state.current_state.strip())
+            active_keywords.extend(goal_texts)
+            active_keywords.extend(decision_texts)
+            active_keywords.extend(question_texts)
+            active_keywords.extend(ask_texts)
             continue
         if len(dormant) >= MAX_DORMANT_TOPICS:
             continue
         bits: list[str] = []
-        for field_name in ("active_goals", "decisions", "open_questions"):
-            vals = getattr(topic_state, field_name, None) or ()
-            for entry in vals[:2]:
-                entry_text = _clean_text(getattr(entry, "text", entry), max_chars=90)
-                if entry_text:
-                    bits.append(entry_text)
+        for entry in (*goal_texts[-2:], *decision_texts[-2:], *question_texts[-2:]):
+            entry_text = _clean_text(entry, max_chars=90)
+            if entry_text and entry_text not in bits:
+                bits.append(entry_text)
         summary = "; ".join(bits[:3]) if bits else f"Earlier topic '{clean_key}'"
         dormant.append(
             AmbiguityRouterDormantTopic(

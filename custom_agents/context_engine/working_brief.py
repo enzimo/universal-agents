@@ -36,6 +36,7 @@ from custom_agents.context_engine.layer2_snapshot import (
     consolidate_active_deltas,
     neutralize_context_delta_tags,
 )
+from custom_agents.context_engine.native_history import load_post_epoch_turns
 from custom_agents.context_engine.topic_state import (
     DEFAULT_TOPIC_KEY,
     StructuredTopicCheckpoint,
@@ -450,9 +451,6 @@ def _resolve_topic_checkpoint_from_inputs(
     return checkpoint, epoch_topic_seed, persisted_seed
 
 
-_TERMINAL_TURN_STATUSES = frozenset({"completed", "failed", "cancelled"})
-
-
 def resolve_conversation_topic_checkpoint(
     *,
     store: Any,
@@ -509,38 +507,30 @@ def resolve_conversation_topic_checkpoint(
             if isinstance(raw_epoch, Mapping):
                 latest_epoch = raw_epoch
         except Exception as exc:
-            log.debug("Failed to load latest context epoch for topic checkpoint: %s", exc)
+            log.warning(
+                "Failed to load latest context epoch for topic checkpoint. "
+                "event=topic_checkpoint_epoch_load_failed conversation_id=%s error=%s",
+                clean_cid,
+                exc,
+            )
 
     through_turn = int((latest_epoch or {}).get("through_turn_index") or 0)
     post_epoch_turns: list[Mapping[str, Any]] = []
-    get_recent = getattr(store, "get_recent_turns", None)
-    if callable(get_recent):
-        try:
-            raw_turns = get_recent(
-                clean_cid,
-                limit=64,
-                include_pending_delivery=True,
-                include_memory_review_turns=False,
-                after_turn_index=through_turn if through_turn > 0 else None,
-            )
-        except TypeError:
-            try:
-                raw_turns = get_recent(clean_cid, limit=64)
-            except Exception:
-                raw_turns = []
-        except Exception as exc:
-            log.debug("Failed to load post-epoch turns for topic checkpoint: %s", exc)
-            raw_turns = []
-        for turn in raw_turns or ():
-            if not isinstance(turn, Mapping):
-                continue
-            if exclude_task_id and turn.get("task_id") == exclude_task_id:
-                continue
-            if int(turn.get("turn_index") or 0) <= through_turn:
-                continue
-            status = str(turn.get("task_status") or "").strip().lower()
-            if status in _TERMINAL_TURN_STATUSES:
-                post_epoch_turns.append(turn)
+    try:
+        terminal_turns, _unfinished, _dupes = load_post_epoch_turns(
+            store,
+            conversation_id=clean_cid,
+            epoch_through_turn=through_turn,
+            exclude_task_id=exclude_task_id,
+        )
+        post_epoch_turns = list(terminal_turns)
+    except Exception as exc:
+        log.warning(
+            "Failed to load post-epoch turns for topic checkpoint. "
+            "event=topic_checkpoint_turns_load_failed conversation_id=%s error=%s",
+            clean_cid,
+            exc,
+        )
 
     persisted_row = (
         _load_owned_persisted_brief_row(
