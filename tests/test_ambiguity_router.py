@@ -25,16 +25,22 @@ from custom_agents.context_engine.ambiguity_router import (
     AmbiguityRouterDecision,
     AmbiguityRouterDormantTopic,
     VerifiedMatchedThread,
+    build_ambiguity_router_prompt,
     prepare_ambiguity_router_input_for_agent,
     render_ambiguity_router_hint_with_taint,
     resolve_ambiguity_route_for_agent,
 )
 from custom_agents.context_engine.base import ContextAssemblyRequest, ContextBudgetExceededError
 from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+from custom_agents.conversation_runtime import finalize_conversation_turn
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.model_keys import ModelKeys
+from custom_agents.schedule_store import ScheduleStore
+from custom_agents.sdk.strands.turn import LLMTurnExecutor, _TurnState
+from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
 from custom_agents.turn_provenance import AMBIGUITY_ROUTER_HINT_TAG, strip_recall_loop_fences
+from custom_agents.work_ledger import LABEL_KIND_SUBTASK, WorkLedger
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
 from custom_messages.contracts.routing_v1 import (
@@ -42,12 +48,19 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import ConversationReferenceV1, Task, TaskQuery
 from custom_messages.endpoints import EndpointKind
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, ScheduleManagementClass
+from default_values import DEFAULT_VALUES
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.person_departure_repository import PersonDepartureRepository
+from storage.work_ledger_sql import (
+    WorkLedgerChanges,
+    WorkLedgerLabelAllocation,
+    WorkLedgerTaskUpsert,
+)
 
 TEAM = "team_amb_router"
 ALICE = "usr_alice"
@@ -158,7 +171,7 @@ def _make_store_and_agent(
         stores=SimpleNamespace(
             conversation_store=store,
             access_repository=access_repo,
-            scheduled_message_store=None,
+            schedule_store=None,
         ),
         strands_runtime=AgentStrandsRuntimeState(strands_generation=1),
         turn_execution=AgentTurnExecutionState(),
@@ -319,44 +332,306 @@ async def test_fast_bypass_rules_zero_llm_calls(
     assert await resolve_ambiguity_route_for_agent(agent, req_clar, model_override=fake_model) is None
     assert fake_model.calls == []
 
-    # 4. Deterministic active-topic match -> bypassed (0 LLM calls).
-    store.upsert_working_brief(
-        lineage_key="conv_cur",
-        owner_agent_id=agent.id,
-        task_id="task_prev",
-        root_task_id="task_prev",
+    # 4. Deterministic active-topic match AND dormant-topic breadcrumb via REAL assembled + finalized turns
+    # (never pre-seeding a brief under conversation_id; finished task briefs are deleted by finalize_conversation_turn).
+    fake_counter_model = SimpleNamespace(
+        count_tokens=lambda messages, **_kw: max(1, sum(len(str(m)) for m in messages) // 4)
+    )
+    engine = DefaultContextEngine(
+        task_manager=tm,
+        conversation_store=store,
+        conversation_compactor=None,
+        logger=agent.logger,
+        model=fake_counter_model,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _p=None: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: ALICE,
+        ),
+        agent_id=agent.id,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        system_prompt="You are TeamArchitect.",
+        context_window_tokens=32_000,
+    )
+    store.ensure_thread(
         conversation_id="conv_cur",
         team_id=TEAM,
+        owner_agent_id=agent.id,
+        owner_agent_name="TeamArchitect",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id="t_cur_1",
+        subject_preview="billing-migration and nats-tls",
         owner_canonical_user_id=ALICE,
-        context_epoch_id=None,
-        base_snapshot_sha256=None,
-        active_topic="nats-tls",
-        brief_json={
-            "checkpoint": {
-                "active_topic": "nats-tls",
-                "topics": {
-                    "nats-tls": {
-                        "topic_key": "nats-tls",
-                        "active_goals": ["Rotate NATS TLS certificates"],
-                    },
-                    "billing-migration": {
-                        "topic_key": "billing-migration",
-                        "active_goals": ["Switch Stripe webhooks"],
-                    },
-                },
-            }
-        },
-        brief_markdown="Active topic: nats-tls",
     )
-    req_active = _make_request(problem_statement="Please rotate the nats-tls certificates now.")
+    for tid, problem, answer in (
+        ("t_cur_1", "Topic: billing-migration. Let's plan the Stripe billing-migration webhook cutover.", "Outlined the billing-migration webhook cutover steps."),
+        ("t_cur_2", "Topic: nats-tls. Now let's configure nats-tls certificate rotation for the cluster.", "Configured nats-tls certificate rotation."),
+        ("t_cur_3", "Topic: nats-tls. Verify the nats-tls CA bundle expiry window.", "Verified nats-tls CA bundle expiry window."),
+    ):
+        req_turn = _make_request(task_id=tid, conversation_id="conv_cur", problem_statement=problem)
+        store.append_turn(
+            conversation_id="conv_cur",
+            task_id=tid,
+            followup_to_task_id=None,
+            owner_agent_id=agent.id,
+            requester_name=ALICE,
+            requester_id=ALICE,
+            correlation_id=f"corr_{tid}",
+            problem_text=problem,
+            task_status="accepted",
+            owner_canonical_user_id=ALICE,
+        )
+        tm.add_task(
+            task=req_turn.incoming_content,
+            header=req_turn.incoming_header,
+            meta=req_turn.incoming_meta,
+            owner_person_id=ALICE,
+        )
+        engine.assemble(req_turn)
+        tinfo = tm.get_task_info(tid)
+        assert tinfo is not None
+        tinfo.task.answer = answer
+        await finalize_conversation_turn(
+            conversation_store=store,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            strands_messages=[{"role": "user", "content": [{"text": problem}]}],
+            task_manager=tm,
+            task_info=tinfo,
+            task_status=ProgressState.COMPLETED.value,
+            logger=agent.logger,
+            agent_id=agent.id,
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            agent=None,
+        )
+        # Confirm finalized task working brief was cleaned up just like production.
+        assert store.get_working_brief(lineage_key=tid, owner_agent_id=agent.id) is None
+
+    # New task_id on active topic -> deterministic fast-bypass (0 System 1 calls!).
+    req_active = _make_request(
+        task_id="t_cur_new_active",
+        conversation_id="conv_cur",
+        problem_statement="Please rotate the nats-tls certificates now.",
+    )
     assert await resolve_ambiguity_route_for_agent(agent, req_active, model_override=fake_model) is None
     assert fake_model.calls == []
 
-    # 5. Worker agent (non-lead) and disabled System 1 -> bypassed (0 LLM calls).
-    worker, _, _, _, _ = _make_store_and_agent(tmp_path, db_name="worker.db", is_team_lead=False)
-    assert prepare_ambiguity_router_input_for_agent(worker, _make_request()) is None
-    disabled, _, _, _, _ = _make_store_and_agent(tmp_path, db_name="disabled.db", system1_enabled="off")
-    assert prepare_ambiguity_router_input_for_agent(disabled, _make_request()) is None
+    # New task_id switching back to earlier dormant topic -> dormant_topics populated from durable turns!
+    req_switch = _make_request(
+        task_id="t_cur_new_switch",
+        conversation_id="conv_cur",
+        problem_statement="Let's go back to the earlier webhook cutover.",
+    )
+    switch_input = prepare_ambiguity_router_input_for_agent(agent, req_switch)
+    assert switch_input is not None
+    assert switch_input.active_topic_key is not None
+    assert len(switch_input.dormant_topics) >= 1
+    dormant_key = switch_input.dormant_topics[0].topic_key
+    switch_model = _FakeSystem1RouterModel(
+        response_text=(
+            f'{{"intent": "switch_dormant_topic", "matched_conversation_ids": [], '
+            f'"matched_effort_ids": [], "load_dormant_breadcrumb": true, '
+            f'"dormant_topic_key": "{dormant_key}"}}'
+        )
+    )
+    switch_route = await resolve_ambiguity_route_for_agent(agent, req_switch, model_override=switch_model)
+    assert switch_route is not None
+    assert switch_route.intent == "switch_dormant_topic"
+    assert switch_route.dormant_breadcrumb is not None
+    assert switch_route.dormant_breadcrumb.topic_key == dormant_key
+    switch_hint, _ = render_ambiguity_router_hint_with_taint(switch_route)
+    assert dormant_key in switch_hint
+
+    # 5. Worker agent, disabled System 1, and resumed task turns skip routing and queue 0 lane jobs when off/worker!
+    worker, _, tm_w, _, _ = _make_store_and_agent(tmp_path, db_name="worker.db", is_team_lead=False)
+    lane_calls_worker = 0
+    orig_w_run = tm_w.operations_runtime.run
+
+    async def _spy_w_run(*a: Any, **kw: Any) -> Any:
+        nonlocal lane_calls_worker
+        lane_calls_worker += 1
+        return await orig_w_run(*a, **kw)
+
+    monkeypatch.setattr(tm_w.operations_runtime, "run", _spy_w_run)
+    assert await resolve_ambiguity_route_for_agent(worker, _make_request()) is None
+    assert lane_calls_worker == 0
+
+    disabled, _, tm_d, _, _ = _make_store_and_agent(tmp_path, db_name="disabled.db", system1_enabled="off")
+    lane_calls_off = 0
+    orig_d_run = tm_d.operations_runtime.run
+
+    async def _spy_d_run(*a: Any, **kw: Any) -> Any:
+        nonlocal lane_calls_off
+        lane_calls_off += 1
+        return await orig_d_run(*a, **kw)
+
+    monkeypatch.setattr(tm_d.operations_runtime, "run", _spy_d_run)
+    assert await resolve_ambiguity_route_for_agent(disabled, _make_request()) is None
+    assert lane_calls_off == 0
+
+    # Resumed parent task (already has a delegated subtask) does NOT re-route on resume!
+    req_resumed = _make_request(task_id="task_resumed_parent", problem_statement="What happened with that PR?")
+    tm.add_task(
+        task=req_resumed.incoming_content,
+        header=req_resumed.incoming_header,
+        meta=req_resumed.incoming_meta,
+        owner_person_id=ALICE,
+    )
+    tm.add_subtask(
+        "task_resumed_parent",
+        Task(task_id="sub_of_resumed", parent_task_id="task_resumed_parent", task_type=MessageMetaType.REQUEST, problem_statement="Check"),
+        MessageHeader(from_routing_path="/team/t/agent/lead_amb", to_routing_path="/team/t/agent/w1"),
+        MessageMeta(msg_correlation_id="corr_sub", requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    assert await resolve_ambiguity_route_for_agent(agent, req_resumed, model_override=fake_model) is None
+    assert fake_model.calls == []
+
+    # Default overflow degrade list includes ambiguity_router_hint alongside ambient_live_efforts.
+    degrade_list = DEFAULT_VALUES.agent.context_engine.value["overflow_recovery"]["degrade_sections"]
+    assert "ambiguity_router_hint" in degrade_list
+
+
+@pytest.mark.asyncio
+async def test_real_work_ledger_and_schedule_store_candidates_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify real WorkLedger subtasks and real ScheduleStore schedules become candidates with person isolation and zero raw worker summaries."""
+
+    _patch_identity_and_keys(monkeypatch)
+    agent, _store, tm, _, _ = _make_store_and_agent(tmp_path, db_name="real_efforts.db")
+    now_dt = datetime.now(timezone.utc)
+    recent_ts = now_dt.isoformat()
+
+    # Real WorkLedger backed by TaskManager.runtime_state_store.
+    ledger = WorkLedger(
+        repository=tm.runtime_state_store,
+        team_id=TEAM,
+        owner_agent_id=agent.id,
+        logger=agent.logger,
+    )
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id="task_alice_bg",
+                    root_task_id="task_alice_bg",
+                    person_ref=ALICE,
+                    state="working",
+                    now=recent_ts,
+                ),
+                WorkLedgerTaskUpsert(
+                    task_id="task_bob_bg",
+                    root_task_id="task_bob_bg",
+                    person_ref=BOB,
+                    state="working",
+                    now=recent_ts,
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="task_alice_bg",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub_alice_1",
+                    state="open",
+                    summary="RAW_WORKER_SECRET_SUMMARY_DO_NOT_LEAK",
+                    metadata={"target": "WebResearchAgent"},
+                    now=recent_ts,
+                ),
+                WorkLedgerLabelAllocation(
+                    task_id="task_bob_bg",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub_bob_1",
+                    state="open",
+                    summary="Bob secret subtask summary",
+                    metadata={"target": "FinanceAgent"},
+                    now=recent_ts,
+                ),
+            ),
+        )
+    )
+
+    # Real ScheduleStore backed by the same storage_settings.
+    sched_store = ScheduleStore(storage_settings=tm.storage_settings)
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_alice_kpi",
+            schedule_name="Daily KPI check",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Check KPIs"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=recent_ts,
+        ),
+        owner_vouched=True,
+    )
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_bob_private",
+            schedule_name="Bob private reminder",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Bob reminder"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=BOB, delivery_mode="proactive")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=recent_ts,
+        ),
+        owner_vouched=True,
+    )
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_system_internal",
+            schedule_name="Internal system maintenance",
+            management_class=ScheduleManagementClass.SYSTEM,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Maintain"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="memory_review")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=recent_ts,
+        ),
+        owner_vouched=False,
+    )
+    agent.stores.schedule_store = sched_store
+
+    req = _make_request(task_id="task_eff_query", problem_statement="Check on my delegated task and daily KPI schedule.")
+    router_input = prepare_ambiguity_router_input_for_agent(agent, req, now=now_dt)
+    assert router_input is not None
+    effort_ids = {e.effort_id for e in router_input.candidate_efforts}
+    assert "subtask:sub_alice_1" in effort_ids
+    assert "schedule:sched_alice_kpi" in effort_ids
+    assert "subtask:sub_bob_1" not in effort_ids
+    assert "schedule:sched_bob_private" not in effort_ids
+    assert "schedule:sched_system_internal" not in effort_ids
+
+    prompt_json = build_ambiguity_router_prompt(router_input)
+    assert "RAW_WORKER_SECRET_SUMMARY_DO_NOT_LEAK" not in prompt_json
+    assert "Bob" not in prompt_json
+    assert "Daily KPI check" in prompt_json
+
+    match_model = _FakeSystem1RouterModel(
+        response_text=(
+            '{"intent": "reference_live_effort", "matched_conversation_ids": [], '
+            '"matched_effort_ids": ["subtask:sub_alice_1", "schedule:sched_alice_kpi", "subtask:sub_bob_1"], '
+            '"load_dormant_breadcrumb": false}'
+        )
+    )
+    route = await resolve_ambiguity_route_for_agent(agent, req, model_override=match_model, now=now_dt)
+    assert route is not None
+    assert [e.effort_id for e in route.matched_efforts] == ["subtask:sub_alice_1", "schedule:sched_alice_kpi"]
+    rendered, _ = render_ambiguity_router_hint_with_taint(route)
+    assert "subtask:sub_alice_1" in rendered
+    assert "schedule:sched_alice_kpi" in rendered
+    assert "Daily KPI check" in rendered
+    assert "RAW_WORKER_SECRET_SUMMARY_DO_NOT_LEAK" not in rendered
 
 
 @pytest.mark.asyncio
@@ -694,15 +969,13 @@ async def test_layer4_byte_stability_conditional_taint_fence_safety_and_single_c
     with pytest.raises(Exception):
         AmbiguityRouterDecision.model_validate({"intent": "invented_free_text_intent"})
 
-    # Overflow recovery reuse: invoking router once before _assemble_context_with_recovery reuses result across retries.
+    # Real LLMTurnExecutor._prepare_turn calls resolve_ambiguity_route ONCE and reuses it across overflow recovery.
     router_calls = 0
 
     async def _counting_router(_req: ContextAssemblyRequest) -> AmbiguityRouteResult:
         nonlocal router_calls
         router_calls += 1
         return route_result
-
-    from custom_agents.sdk.strands.turn import LLMTurnExecutor
 
     assemble_attempts = 0
     seen_routes: list[Any] = []
@@ -720,36 +993,61 @@ async def test_layer4_byte_stability_conditional_taint_fence_safety_and_single_c
                 reserved_output_tokens=100,
                 source_lengths={},
             )
-        return asm_with
+        return engine.assemble(req)
+
+    class _FakeDecisionModel:
+        __name__ = "FakeTurnDecision"
+
+    class _EffectsStub:
+        def __init__(self) -> None:
+            self.create_context_engine = lambda: None
+            self.history_task_id_for_content = lambda c: c.task_id
+            self.select_turn_model = lambda _tid: None
+            self.refresh_shared_work_count = AsyncMock(return_value=None)
+            self.resolve_ambiguity_route = _counting_router
+            self.set_active_execution_context = lambda _tid: None
+
+        def refresh_runtime_llm_selection(self) -> None:
+            return None
 
     fake_ctx = SimpleNamespace(assemble=_flaky_assemble, compact=lambda *_a, **_kw: SimpleNamespace(compacted=True))
     driver = SimpleNamespace(
         context=lambda: fake_ctx,
         _require_context=lambda: fake_ctx,
-        tasks=SimpleNamespace(runtime=tm.operations_runtime),
-        effects=SimpleNamespace(
-            create_context_engine=lambda: None,
-            history_task_id_for_content=lambda c: c.task_id,
-            resolve_ambiguity_route=_counting_router,
+        tasks=SimpleNamespace(
+            runtime=tm.operations_runtime,
+            is_isolated_recovery_task=lambda _tid: False,
+            is_plan_step_task=lambda _tid: False,
         ),
+        effects=_EffectsStub(),
         settings=SimpleNamespace(id="lead_amb"),
         logger=agent.logger,
+        _resolve_objective_work_context=AsyncMock(return_value=(None, None)),
+        _turn_decision_structured_output_model=lambda: _FakeDecisionModel,
         _should_recover_context_overflow=lambda: True,
         _max_context_recovery_attempts=lambda: 2,
         _context_overflow_degrade_sections=lambda: (),
         _run_off_lane_context_compaction=AsyncMock(return_value=SimpleNamespace(compacted=True)),
         _notify_if_conversation_summary_trimmed=AsyncMock(return_value=False),
         _record_context_overflow_recovery_event=AsyncMock(return_value=None),
+        _assemble_context_with_recovery=None,
     )
-    resolved = await driver.effects.resolve_ambiguity_route(base_req)
-    req_for_recovery = replace(base_req, ambiguity_route_result=resolved)
-    recovered = await LLMTurnExecutor._assemble_context_with_recovery(
-        driver,
-        request=req_for_recovery,
-        original_content=base_req.incoming_content,
+    driver._assemble_context_with_recovery = lambda **kw: LLMTurnExecutor._assemble_context_with_recovery(driver, **kw)
+
+    turn_state = _TurnState(
+        msg_content=base_req.incoming_content,
+        msg_header=base_req.incoming_header,
+        msg_meta=base_req.incoming_meta,
     )
-    assert recovered.dynamic_prompt == asm_with.dynamic_prompt
-    assert recovered.stable_prompt == asm_with.stable_prompt
+    early_result = await LLMTurnExecutor._prepare_turn(driver, turn_state)
+    assert early_result is None
     assert router_calls == 1
     assert assemble_attempts == 2
     assert seen_routes == [route_result, route_result]
+    assert f'<{AMBIGUITY_ROUTER_HINT_TAG} read_only="true">' in turn_state.assembly.dynamic_prompt
+
+    # Verify UniversalAgent wires resolve_ambiguity_route_for_agent into TurnRuntimeEffects.
+    import inspect
+
+    executor_src = inspect.getsource(UniversalAgent.turn_executor.fget)
+    assert "resolve_ambiguity_route=partial(resolve_ambiguity_route_for_agent, self)" in executor_src

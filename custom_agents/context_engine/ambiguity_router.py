@@ -38,7 +38,7 @@ import re
 import sqlite3
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from access_control.ownership import (
     PRIVATE_READ,
@@ -58,7 +58,7 @@ from custom_agents.context_engine.thread_references import (
     latest_answer_referenced_conversations,
     latest_recovery_interrupt_referenced_conversations,
 )
-from custom_agents.context_engine.topic_state import coerce_topic_checkpoint
+from custom_agents.context_engine.working_brief import resolve_conversation_topic_checkpoint
 from custom_agents.system1_client import (
     invoke_system1_json_async,
     is_personal_bundle_active,
@@ -394,43 +394,56 @@ def _is_deterministic_active_topic_match(
     return len(overlap) >= 2 or (len(topic_tokens) == 1 and len(overlap) == 1)
 
 
+def _is_resumed_task_turn(
+    task_manager: Any,
+    task_id: Optional[str],
+) -> bool:
+    """Return True when ``task_id`` already ran an earlier turn or delegated subtasks."""
+
+    if task_manager is None or not task_id:
+        return False
+    get_subtasks = getattr(task_manager, "get_subtasks", None)
+    if callable(get_subtasks):
+        try:
+            if get_subtasks(task_id):
+                return True
+        except _STORAGE_ERRORS as exc:
+            _LOGGER.debug("Ambiguity router could not inspect subtasks for %s: %s", task_id, exc)
+    render_earlier = getattr(task_manager, "render_earlier_turn_work_markdown", None)
+    if callable(render_earlier):
+        try:
+            if str(render_earlier(task_id) or "").strip():
+                return True
+        except _STORAGE_ERRORS as exc:
+            _LOGGER.debug("Ambiguity router could not inspect earlier turn work for %s: %s", task_id, exc)
+    return False
+
+
 def _extract_active_and_dormant_topics(
     conversation_store: Any,
     *,
     conversation_id: Optional[str],
     agent_id: str,
     task_id: Optional[str],
+    owner_canonical_user_id: Optional[str],
+    team_id: Optional[str],
+    logger: logging.Logger,
 ) -> tuple[Optional[str], list[str], tuple[AmbiguityRouterDormantTopic, ...]]:
-    """Read active topic keywords and dormant topic breadcrumbs from the thread's working brief."""
+    """Build active topic keywords and dormant topic breadcrumbs from durable epoch + turns."""
 
     if conversation_store is None or not conversation_id:
         return None, [], ()
-    brief_row = None
-    getter = getattr(conversation_store, "get_working_brief", None)
-    if callable(getter):
-        for lineage in (task_id, conversation_id):
-            if not lineage:
-                continue
-            try:
-                brief_row = getter(lineage_key=lineage, owner_agent_id=agent_id)
-            except _STORAGE_ERRORS:
-                brief_row = None
-            if isinstance(brief_row, Mapping):
-                break
-    if not isinstance(brief_row, Mapping):
-        return None, [], ()
 
-    brief_json = brief_row.get("brief_json")
-    raw_checkpoint = (
-        brief_json.get("checkpoint")
-        if isinstance(brief_json, Mapping)
-        else None
+    checkpoint = resolve_conversation_topic_checkpoint(
+        store=conversation_store,
+        conversation_id=conversation_id,
+        owner_agent_id=agent_id,
+        owner_canonical_user_id=owner_canonical_user_id,
+        team_id=team_id,
+        lineage_key=task_id,
+        exclude_task_id=task_id,
+        logger=logger,
     )
-    checkpoint = coerce_topic_checkpoint(raw_checkpoint) if isinstance(raw_checkpoint, Mapping) else None
-    if checkpoint is None:
-        raw_active = str(brief_row.get("active_topic") or "").strip()
-        return (raw_active or None), [], ()
-
     active_key = str(checkpoint.active_topic or "").strip() or None
     active_keywords: list[str] = []
     dormant: list[AmbiguityRouterDormantTopic] = []
@@ -479,7 +492,7 @@ def _collect_candidate_efforts(
     now: datetime,
     logger: logging.Logger,
 ) -> tuple[AmbiguityRouterCandidateEffort, ...]:
-    """Collect up to MAX_CANDIDATE_EFFORTS person-visible effort summaries (never raw outputs)."""
+    """Collect up to MAX_CANDIDATE_EFFORTS person-visible effort summaries (never raw worker outputs)."""
 
     efforts: list[AmbiguityRouterCandidateEffort] = []
     seen_ids: set[str] = set()
@@ -498,60 +511,100 @@ def _collect_candidate_efforts(
             )
         )
 
-    # 1. Delegated tasks (active + recent 24h) from WorkLedger.
-    if work_ledger is not None and hasattr(work_ledger, "list_labels_for_scope"):
+    # 1. Delegated tasks (active + recent 24h) from WorkLedger: IDs, states, and worker types ONLY (never raw summary).
+    if work_ledger is not None:
         scope = LedgerVisibilityScope(
             verified_person_ref=verified_person,
             is_team_lead=True,
             current_task_id=current_task_id,
             current_root_task_id=current_task_id,
         )
-        cutoff = now - timedelta(hours=RECENT_TASKS_WINDOW_HOURS)
-        try:
-            labels = work_ledger.list_labels_for_scope(scope, label_kind="subtask", open_only=False)
-        except _STORAGE_ERRORS as exc:
-            logger.debug("Ambiguity router skipped work ledger labels on storage error: %s", exc)
-            labels = ()
-        for row in labels:
+        since_24h = (now - timedelta(hours=RECENT_TASKS_WINDOW_HOURS)).isoformat()
+        seen_task_ids: set[str] = set()
+        list_subtasks = getattr(work_ledger, "list_subtask_labels_for_person", None)
+        if not callable(list_subtasks):
+            logger.warning(
+                "WorkLedger is missing list_subtask_labels_for_person; skipping delegated subtask candidates. "
+                "event=ambiguity_router_work_ledger_unavailable"
+            )
+            subtasks: Sequence[Any] = ()
+        else:
+            try:
+                subtasks = list_subtasks(
+                    scope=scope,
+                    completed_since_utc=since_24h,
+                    limit=MAX_CANDIDATE_EFFORTS,
+                )
+            except _STORAGE_ERRORS as exc:
+                logger.warning(
+                    "Failed to read delegated subtasks for ambiguity router. "
+                    "event=ambiguity_router_subtasks_failed error=%s",
+                    exc,
+                )
+                subtasks = ()
+        for item in subtasks:
             if len(efforts) >= MAX_CANDIDATE_EFFORTS:
                 break
-            state = str(getattr(row, "state", "") or "").strip().lower()
-            updated = str(getattr(row, "updated_at", "") or "").strip()
-            if state in {"completed", "failed", "cancelled"} and updated:
+            lbl = item.label
+            meta = lbl.metadata if isinstance(lbl.metadata, Mapping) else {}
+            agent_type = _clean_text(subtask_target_agent_type(meta), max_chars=36)
+            state = _clean_text(lbl.state, max_chars=24) or "unknown"
+            sub_id = _clean_text(lbl.record_id, max_chars=48)
+            qualified = _clean_text(getattr(item, "qualified_label", "") or lbl.label, max_chars=32)
+            label_text = f"{qualified} ({agent_type})" if agent_type else qualified
+            _add(f"subtask:{sub_id or qualified}", "delegated_task", label_text, state)
+            seen_task_ids.add(str(getattr(item, "task_id", "") or ""))
+
+        if len(efforts) < MAX_CANDIDATE_EFFORTS:
+            list_tasks = getattr(work_ledger, "list_tasks_for_person", None)
+            if callable(list_tasks):
                 try:
-                    dt = datetime.fromisoformat(updated.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    if dt < cutoff:
+                    tasks = list_tasks(
+                        scope=scope,
+                        completed_since_utc=since_24h,
+                        limit=MAX_CANDIDATE_EFFORTS,
+                    )
+                except _STORAGE_ERRORS as exc:
+                    logger.warning(
+                        "Failed to read tasks for ambiguity router. "
+                        "event=ambiguity_router_tasks_failed error=%s",
+                        exc,
+                    )
+                    tasks = ()
+                for task_item in tasks:
+                    if len(efforts) >= MAX_CANDIDATE_EFFORTS:
+                        break
+                    tid = str(getattr(task_item, "task_id", "") or "").strip()
+                    if not tid or tid == current_task_id or tid in seen_task_ids:
                         continue
-                except ValueError:
-                    pass
-            target = subtask_target_agent_type(getattr(row, "metadata", None)) or "worker"
-            summary = _clean_text(getattr(row, "summary", ""), max_chars=60)
-            label_name = getattr(row, "label", "") or getattr(row, "record_id", "")
-            _add(
-                f"subtask:{getattr(row, 'record_id', '') or label_name}",
-                "delegated_task",
-                f"{label_name} ({target}): {summary}" if summary else f"{label_name} ({target})",
-                state or "active",
-            )
+                    state = _clean_text(getattr(task_item, "state", ""), max_chars=24) or "unknown"
+                    tlabel = _clean_text(getattr(task_item, "label", ""), max_chars=32) or tid
+                    _add(f"task:{tid}", "delegated_task", f"{tlabel} ({tid})", state)
 
     # 2. Active Objectives visible to this verified person.
-    if (
-        len(efforts) < MAX_CANDIDATE_EFFORTS
-        and objective_repository is not None
-        and hasattr(objective_repository, "list_objectives")
-    ):
-        try:
-            objectives = objective_repository.list_objectives(
-                limit=MAX_CANDIDATE_EFFORTS,
-                owner_agent_id=agent_id,
-                include_closed=False,
-                view=ObjectiveView(person_id=verified_person),
+    if len(efforts) < MAX_CANDIDATE_EFFORTS and objective_repository is not None:
+        list_objectives = getattr(objective_repository, "list_objectives", None)
+        if not callable(list_objectives):
+            logger.warning(
+                "ObjectiveRepository is missing list_objectives; skipping objective candidates. "
+                "event=ambiguity_router_objectives_unavailable"
             )
-        except _STORAGE_ERRORS as exc:
-            logger.debug("Ambiguity router skipped objectives on storage error: %s", exc)
-            objectives = ()
+            objectives: Sequence[Any] = ()
+        else:
+            try:
+                objectives = list_objectives(
+                    limit=MAX_CANDIDATE_EFFORTS,
+                    owner_agent_id=agent_id,
+                    include_closed=False,
+                    view=ObjectiveView(person_id=verified_person),
+                )
+            except _STORAGE_ERRORS as exc:
+                logger.warning(
+                    "Failed to read objectives for ambiguity router. "
+                    "event=ambiguity_router_objectives_failed error=%s",
+                    exc,
+                )
+                objectives = ()
         for obj in objectives:
             if len(efforts) >= MAX_CANDIDATE_EFFORTS:
                 break
@@ -562,33 +615,43 @@ def _collect_candidate_efforts(
                 obj.status or "active",
             )
 
-    # 3. Strictly person-owned Schedules.
-    if (
-        len(efforts) < MAX_CANDIDATE_EFFORTS
-        and schedule_store is not None
-        and hasattr(schedule_store, "list_all")
-    ):
-        try:
-            schedules = schedule_store.list_all()
-        except _STORAGE_ERRORS as exc:
-            logger.debug("Ambiguity router skipped schedules on storage error: %s", exc)
-            schedules = ()
+    # 3. Strictly person-owned Schedules (never SYSTEM schedules; uses real schedule_name).
+    if len(efforts) < MAX_CANDIDATE_EFFORTS and schedule_store is not None and team_id:
+        list_valid = getattr(schedule_store, "list_valid_scheduled_messages", None)
+        list_all = getattr(schedule_store, "list_scheduled_messages", None)
+        if not callable(list_valid) and not callable(list_all):
+            logger.warning(
+                "Schedule store is missing list_valid_scheduled_messages; skipping schedule candidates. "
+                "event=ambiguity_router_schedule_store_unavailable"
+            )
+            schedules: Sequence[Any] = ()
+        else:
+            try:
+                schedules = (
+                    list_valid(team_id=team_id) if callable(list_valid) else list_all(team_id=team_id)
+                )
+            except (*_STORAGE_ERRORS, ValidationError, ValueError, KeyError) as exc:
+                logger.warning(
+                    "Failed to read schedules for ambiguity router. "
+                    "event=ambiguity_router_schedules_failed error=%s",
+                    exc,
+                )
+                schedules = ()
         for sched in schedules:
             if len(efforts) >= MAX_CANDIDATE_EFFORTS:
                 break
-            mgmt = getattr(sched, "management_class", None)
-            if mgmt == ScheduleManagementClass.TEAM_OPERATIONAL:
-                continue
-            sched_team = str(getattr(sched, "team_id", None) or "").strip()
-            if team_id and sched_team and sched_team != team_id:
+            if getattr(sched, "management_class", None) == ScheduleManagementClass.SYSTEM:
                 continue
             owner = owner_canonical_user_id_for_schedule(sched)
-            if owner != verified_person:
+            if owner is None or owner != verified_person:
+                continue
+            if not bool(getattr(sched, "enabled", True)):
                 continue
             sid = str(getattr(sched, "schedule_id", "") or "").strip()
-            name = str(getattr(sched, "name", "") or getattr(sched, "description", "") or sid).strip()
-            status = "enabled" if getattr(sched, "enabled", True) else "disabled"
-            _add(f"schedule:{sid}", "schedule", name, status)
+            if not sid:
+                continue
+            name = _clean_text(getattr(sched, "schedule_name", ""), max_chars=64) or sid
+            _add(f"schedule:{sid}", "schedule", name, "active")
 
     return tuple(efforts)
 
@@ -742,6 +805,15 @@ def prepare_ambiguity_router_input_for_agent(
         return None
 
     current_task_id = request.execution_task_id or incoming_task.task_id
+    # Fast-bypass 3: route a task only on its first turn (skip resumed turns after subtasks/earlier work).
+    if _is_resumed_task_turn(task_manager, current_task_id):
+        log.debug(
+            "Pre-turn ambiguity router bypassed because task already has subtasks or earlier turn work. "
+            "event=ambiguity_router_fast_bypass reason=resumed_task_turn task_id=%s",
+            current_task_id,
+        )
+        return None
+
     current_conversation_id = getattr(request.incoming_meta, "conversation_id", None)
     conversation_store = getattr(stores, "conversation_store", None) or getattr(
         agent, "conversation_store", None
@@ -755,9 +827,12 @@ def prepare_ambiguity_router_input_for_agent(
         conversation_id=current_conversation_id,
         agent_id=agent_id,
         task_id=current_task_id,
+        owner_canonical_user_id=verified_person,
+        team_id=team_id,
+        logger=log,
     )
 
-    # Fast-bypass 3: deterministic match against the current active topic.
+    # Fast-bypass 4: deterministic match against the current active topic.
     if _is_deterministic_active_topic_match(
         raw_user_message,
         active_topic_key=active_topic_key,
@@ -772,8 +847,8 @@ def prepare_ambiguity_router_input_for_agent(
 
     work_ledger = work_ledger_for_agent(agent)
     objective_repository = getattr(task_manager, "objective_repository", None)
-    schedule_store = getattr(stores, "scheduled_message_store", None) or getattr(
-        agent, "scheduled_message_store", None
+    schedule_store = getattr(stores, "schedule_store", None) or getattr(
+        agent, "schedule_store", None
     )
     candidate_efforts = _collect_candidate_efforts(
         work_ledger=work_ledger,
@@ -1047,6 +1122,17 @@ async def resolve_ambiguity_route_for_agent(
     now: Optional[datetime] = None,
 ) -> Optional[AmbiguityRouteResult]:
     """Run the 3-step off-lane pre-turn System 1 ambiguity router (never fails the turn)."""
+
+    # Cheap in-memory pre-check BEFORE touching the storage lane so worker turns and
+    # default System-1-off runs queue zero work on operations_runtime.
+    if not bool(getattr(agent, "is_team_lead", False)):
+        return None
+    if request.isolated_recovery_task or request.plan_step_task:
+        return None
+    if resolve_system1_target(agent) is None:
+        return None
+    if is_personal_bundle_active(agent):
+        return None
 
     log = getattr(agent, "logger", None) or _LOGGER
     task_manager = getattr(agent, "task_manager", None)

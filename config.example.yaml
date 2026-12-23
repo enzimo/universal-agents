@@ -464,6 +464,7 @@ agent:
       max_provider_retry_attempts: 1            # Maximum provider-overflow retry attempts after provider rejects context.
       degrade_sections:                         # Lower-priority sections that may be omitted during recovery only.
         - ambient_live_efforts
+        - ambiguity_router_hint
         - task_runtime_timing
         - domain_topic_recall
         - knowledge_recall

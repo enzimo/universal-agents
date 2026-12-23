@@ -1028,6 +1028,7 @@ class AgentDefaultValues:
                 "max_provider_retry_attempts": 1,
                 "degrade_sections": [
                     "ambient_live_efforts",
+                    "ambiguity_router_hint",
                     "task_runtime_timing",
                     "domain_topic_recall",
                     "knowledge_recall",
