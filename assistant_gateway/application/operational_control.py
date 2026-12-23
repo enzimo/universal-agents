@@ -661,6 +661,7 @@ class GatewayOperationalControlApplication:
             session_key=session_key,
             conversation_id=conversation_id,
             route=route,
+            read_only=bool(session_key),
         )
         self._authorize_private(
             person=person,
@@ -690,6 +691,7 @@ class GatewayOperationalControlApplication:
             session_key=session_key,
             conversation_id=conversation_id,
             route=route,
+            read_only=bool(for_web and session_key),
         )
         self._authorize_private(
             person=person,
@@ -741,11 +743,13 @@ class GatewayOperationalControlApplication:
         session_key: str | None,
         conversation_id: str | None,
         route: GatewayRequestRoute,
+        read_only: bool = False,
     ) -> tuple[_ResolvedOperationalControl, GatewayCommandPerson]:
         resolved = self._resolve(
             session_key=session_key,
             conversation_id=conversation_id,
             route=route,
+            read_only=read_only,
         )
         person = self._request_context.manager_principal(resolved.route)
         return resolved, person
@@ -1256,23 +1260,34 @@ class GatewayOperationalControlApplication:
         session_key: str | None,
         conversation_id: str | None,
         route: GatewayRequestRoute,
+        read_only: bool = False,
     ) -> _ResolvedOperationalControl:
-        session = self._sessions.resolve_session(
-            requested_session_key=session_key,
-            default_session_key=self._settings.default_session_key,
-            manager_agent_id=self._manager.manager_id,
-            owner_canonical_user_id=self._request_context.canonical_user_id(route),
-            default_owner_canonical_user_id=(
-                self._settings.default_owner_canonical_user_id
-            ),
-            route=GatewaySessionRoute(
-                channel_name=route.channel_name,
-                user_id=route.user_id,
-                chat_id=route.chat_id,
-                thread_id=route.thread_id,
-            ),
-            enforce_owner_scope=self._request_context.users_enabled,
-        )
+        if read_only and session_key:
+            existing = self._sessions.resolve_existing_session_readonly(
+                requested_session_key=session_key,
+                owner_canonical_user_id=self._request_context.canonical_user_id(route),
+                enforce_owner_scope=self._request_context.users_enabled,
+            )
+            if existing is None:
+                raise PermissionError("Session not found.")
+            session = existing
+        else:
+            session = self._sessions.resolve_session(
+                requested_session_key=session_key,
+                default_session_key=self._settings.default_session_key,
+                manager_agent_id=self._manager.manager_id,
+                owner_canonical_user_id=self._request_context.canonical_user_id(route),
+                default_owner_canonical_user_id=(
+                    self._settings.default_owner_canonical_user_id
+                ),
+                route=GatewaySessionRoute(
+                    channel_name=route.channel_name,
+                    user_id=route.user_id,
+                    chat_id=route.chat_id,
+                    thread_id=route.thread_id,
+                ),
+                enforce_owner_scope=self._request_context.users_enabled,
+            )
         presentation = self._request_context.requester_presentation_for_session(
             session,
             route,

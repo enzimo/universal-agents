@@ -300,7 +300,10 @@ class WebsiteIdentityApplication:
                 enrollment_label=(invited_user.web_invite_label or "Initial browser"),
             )
         expected = str(self._bootstrap_tokens.read() or "").strip()
-        if not expected or not hmac.compare_digest(str(raw_token or ""), expected):
+        if not expected or not hmac.compare_digest(
+            str(raw_token or "").encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
             return None
         return GatewayWebChatIdentity(
             auth_kind="bootstrap",
@@ -334,7 +337,10 @@ class WebsiteIdentityApplication:
                 source_token_id=normalized_token_id,
             )
         expected = str(self._bootstrap_tokens.read() or "").strip()
-        if not expected or not hmac.compare_digest(str(raw_token or ""), expected):
+        if not expected or not hmac.compare_digest(
+            str(raw_token or "").encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
             return None
         return GatewayWebChatIdentity(
             auth_kind="bootstrap",

@@ -240,6 +240,9 @@ class WebsiteConversationHandlers:
         logger: logging.Logger | None,
         runtime: InteractiveAppRuntimeContext | None,
         normalize_session_id: bool = False,
+        allowed_commands: frozenset[str] | None = None,
+        refuse_disallowed_commands_with_403: bool = False,
+        require_web_chat_channel: bool = False,
     ) -> None:
         self.operations: WebsiteConversationHandlersOperations
         self._logger = logger or LOGGER
@@ -248,6 +251,13 @@ class WebsiteConversationHandlers:
         self.runtime = runtime
         self.settings = config
         self._normalize_session_id = normalize_session_id
+        self._allowed_commands = (
+            allowed_commands
+            if allowed_commands is not None
+            else frozenset(_WEB_CHAT_ALLOWED_COMMANDS)
+        )
+        self._refuse_disallowed_commands_with_403 = refuse_disallowed_commands_with_403
+        self._require_web_chat_channel = require_web_chat_channel
 
     def _saved_ask_locked_response(
         self,
@@ -920,6 +930,13 @@ class WebsiteConversationHandlers:
         existing_session = self.application.sessions.get_session_details(session_key)
         if (
             existing_session is None
+            or (
+                self._require_web_chat_channel
+                and (
+                    existing_session.channel_name != self.channel_name
+                    or existing_session.chat_id != WEB_CHAT_CHAT_ID
+                )
+            )
             or not self.application.sessions.can_access_web_chat_session(
                 session_key=session_key,
                 owner_canonical_user_id=owner,
@@ -1243,6 +1260,13 @@ class WebsiteConversationHandlers:
         if not text.startswith("/"):
             return None
         command_name = text.split(maxsplit=1)[0].strip().lower()
+        if (
+            self._refuse_disallowed_commands_with_403
+            and command_name not in self._allowed_commands
+        ):
+            raise web.HTTPForbidden(
+                text="This slash command is not permitted via the external workspace API."
+            )
         if command_name == "/reply":
             return self._local_exchange_response(
                 owner=owner,
@@ -1253,7 +1277,7 @@ class WebsiteConversationHandlers:
                 response_text="The /reply command is available only in the local CLI.",
                 response_message_type=COMMAND_REPLY_MESSAGE_TYPE,
             )
-        if command_name not in _WEB_CHAT_ALLOWED_COMMANDS:
+        if command_name not in self._allowed_commands:
             return self._local_exchange_response(
                 owner=owner,
                 session_key=session_key,

@@ -171,9 +171,15 @@ authorization via `GatewayAccessInbox` and `GatewayAccessMap`.
     missing or not visible to the signed-in user).
 - `POST /api/workspace/inbox/requests/{request_id}/decision`
   - Request JSON:
-    `{"choice": "approve|deny|approve_read_only|approve_for_task", "note": "", "keep": false, "kept_item_ids": [], "keep_hours": null, "hand_on": true}`
+    `{"choice": "<choice>", "note": "", "keep": false, "kept_item_ids": [], "keep_hours": null, "hand_on": true}`
+  - Valid `choice` values:
+    - Access requests (`AccessReviewChoice`): `approve`, `approve_read` (read-only), `approve_task` (for the waiting task only), `approve_all` (approve whole change/proposal keeping proposed rows), or `deny`.
+    - Staged change reviews (`CHANGE_REVIEW_CHOICES`): `keep_current`, `use_change`, or `stop_request`.
+  - Optional checkbox fields forwarded directly to `GatewayAccessInbox.decide`:
+    `keep` (bool), `kept_item_ids` (list of strings, up to 80), `keep_hours` (int), and `hand_on` (bool).
   - Response `200`: `{"status": "ok", "review": {...}}` (`409 refused` if
-    unauthorized or already decided).
+    unauthorized or already decided; `400 bad_request` if `request_id` contains
+    control characters).
 - `POST /api/workspace/inbox/notices/read`
   - Request JSON: `{"all": true}` or `{"notice_ids": ["..."]}` (up to 100 IDs).
   - Response `200`: `{"status": "ok", "marked": 1, "unread_notices": 0}`
@@ -208,6 +214,12 @@ Web Chat threads (never unrecorded Telegram or Discord channel histories).
   - Replaying the same `client_request_id` on the same thread returns the
     recorded exchange without dispatching a duplicate turn. When the thread has
     a waiting question, the message steers/answers that pending query.
+  - **Slash-command restriction:** Privileged administrative/credential slash
+    commands (`/user`, `/access`, `/auth`, `/link`, `/accounts`, `/setup`,
+    `/mcp`, `/disable`, `/upgrade`) are refused with `403 forbidden` on
+    `/api/workspace/chat` so a derived 12-hour bearer session cannot mint
+    permanent tokens or bypass Access Inbox controls. Non-Web-Chat session keys
+    (such as Telegram or Discord sessions) are rejected with `404 not_found`.
   - Response `200`:
     `{"status": "ok", "session_key": "...", "conversation_id": "...", "messages": [...], "event_cursor": "...", "knowledge_view_sent": false}`
 
@@ -280,9 +292,11 @@ belong to the signed-in user (`404 not_found` otherwise).
       removals (`action: "removed"`) (polled ~15s, on write, or when
       `thread.status` changes; skipped when user has no Web Chat thread).
     - `task.updated`: active task queue snapshots across currently observed
-      team agents (up to 16 observed agents from team presence, keyed by
-      `agent_id`; polled ~15s, on write, or when `thread.status` changes;
-      skipped when user has no Web Chat thread).
+      team agents (up to 16 observed agents from team presence, probed
+      concurrently and keyed by `agent_id`; polled ~15s, on write, or when
+      `thread.status` changes). Departed agents emit `task.updated` with
+      `"removed": true` and an empty task list. Archiving the user's last Web
+      Chat thread clears cached objectives and tasks.
   - `resync`: emitted **first** on `stream_id` mismatch (restart or idle
     eviction) carrying `cursor = ws1:<new_stream_id>:<state_seq>:<requested_transcript_cursor>`
     and an atomic snapshot of `thread_status`, `inbox`, `objectives`,

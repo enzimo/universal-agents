@@ -79,9 +79,28 @@ _STATUS_ERROR_CODES: dict[int, str] = {
 
 _EMPTY_TASK_INVENTORY_DIGEST = contract_sha256({"tasks": []})
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _VALID_OBJECTIVE_ACTIONS = frozenset(
     str(action)
     for action in get_args(WebObjectiveControlRequestV1.model_fields["action"].annotation)
+)
+# Restricted non-privileged slash-command allowlist for /api/workspace/chat (F1):
+# excludes /user, /access, /auth, /link, /accounts, /setup, /mcp, /disable, /upgrade
+# so a derived 12h bearer session cannot mint permanent tokens or alter access/platform rules.
+WORKSPACE_CHAT_ALLOWED_COMMANDS: frozenset[str] = frozenset(
+    {
+        "/help",
+        "/docs",
+        "/tour",
+        "/new",
+        "/objectives",
+        "/pause",
+        "/resume",
+        "/stop",
+        "/abandon",
+        "/delete",
+        "/schedules",
+    }
 )
 _REBUILT_RESPONSE_DROP_HEADERS = frozenset(
     {"content-type", "content-length", "content-encoding", "cache-control", "pragma"}
@@ -199,7 +218,7 @@ def workspace_error_middleware() -> Any:
         except Exception:
             LOGGER.exception(
                 "Unhandled error on external workspace API route. "
-                "event=workspace_api_unhandled_error path=%s",
+                "event=workspace_api_unhandled_error path=%r",
                 request.path,
             )
             return workspace_json_response(
@@ -311,6 +330,9 @@ class WebsiteWorkspaceApiHandlers:
             logger=self._logger,
             runtime=runtime,
             normalize_session_id=True,
+            allowed_commands=WORKSPACE_CHAT_ALLOWED_COMMANDS,
+            refuse_disallowed_commands_with_403=True,
+            require_web_chat_channel=True,
         )
         self.conversation.operations = operations.WebsiteConversationHandlersOperations(
             _json_payload=self._read_json_payload,
@@ -521,18 +543,32 @@ class WebsiteWorkspaceApiHandlers:
     async def handle_inbox_counts(self, request: web.Request) -> web.Response:
         return await self.inbox.counts(request)
 
+    @staticmethod
+    def _validated_request_id(request: web.Request) -> str:
+        raw_id = str(request.match_info.get("request_id") or "")
+        if _CONTROL_CHAR_RE.search(raw_id) or not raw_id.strip():
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "request_id must not be empty or contain control characters.",
+            )
+        return raw_id.strip()
+
     async def handle_inbox_review(self, request: web.Request) -> web.Response:
+        self.auth.require_workspace_session(request)
+        self._validated_request_id(request)
         return await self.inbox.review(request)
 
     async def handle_inbox_decide(self, request: web.Request) -> web.Response:
-        request_id = str(request.match_info.get("request_id") or "").strip()
-        owner = self.auth.session_person(request) or ""
+        web_session = self.auth.require_workspace_session(request)
+        request_id = self._validated_request_id(request)
+        owner = str(web_session.canonical_user_id or "").strip()
         response = await self.inbox.decide(request)
         if response.status == 200:
             self._logger.info(
                 "Access Inbox decision applied through external workspace API. "
                 "event=workspace_api_inbox_decision_applied source=workspace_api "
-                "canonical_user_id=%s request_id=%s",
+                "canonical_user_id=%r request_id=%r",
                 owner,
                 request_id,
             )
@@ -542,7 +578,7 @@ class WebsiteWorkspaceApiHandlers:
             self._logger.warning(
                 "Access Inbox decision refused through external workspace API. "
                 "event=workspace_api_inbox_decision_refused source=workspace_api "
-                "canonical_user_id=%s request_id=%s status=%d",
+                "canonical_user_id=%r request_id=%r status=%d",
                 owner,
                 request_id,
                 response.status,
@@ -610,7 +646,9 @@ class WebsiteWorkspaceApiHandlers:
         owner = str(web_session.canonical_user_id or "").strip()
         resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
         if resolved_key is None:
-            return workspace_json_response({"status": "ok", "objectives": []})
+            return workspace_json_response(
+                {"status": "ok", "schema_version": 1, "objectives": []}
+            )
         proxied = _WorkspaceRequestProxy(
             request,
             verified_session=web_session,
@@ -637,7 +675,14 @@ class WebsiteWorkspaceApiHandlers:
                 "expected_record_digest must be a 64-character lowercase hex digest.",
             )
         session_key = str(payload.get("session_key") or "").strip()
-        if not session_key:
+        if session_key:
+            await asyncio.to_thread(
+                self.auth.permission_api_context,
+                request,
+                web_session,
+                session_key=session_key,
+            )
+        else:
             resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
             if resolved_key is None:
                 raise WorkspaceApiError(
@@ -666,6 +711,14 @@ class WebsiteWorkspaceApiHandlers:
         web_session = self.auth.require_workspace_session(request)
         owner = str(web_session.canonical_user_id or "").strip()
         session_key = str(request.query.get("session_key") or "").strip()
+        if session_key:
+            # Always validate explicit session_key ownership & Web Chat channel even if no agent is observed (F2/F11).
+            await asyncio.to_thread(
+                self.auth.permission_api_context,
+                request,
+                web_session,
+                session_key=session_key,
+            )
         agent_id = str(request.query.get("agent_id") or "").strip()
         if not agent_id:
             agent_id = (await self._default_task_agent_id()) or ""
@@ -739,7 +792,14 @@ class WebsiteWorkspaceApiHandlers:
                 "task_id is required when action is cancel or remove.",
             )
         session_key = str(payload.get("session_key") or "").strip()
-        if not session_key:
+        if session_key:
+            await asyncio.to_thread(
+                self.auth.permission_api_context,
+                request,
+                web_session,
+                session_key=session_key,
+            )
+        else:
             resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
             if resolved_key is None:
                 raise WorkspaceApiError(

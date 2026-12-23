@@ -65,13 +65,16 @@ from assistant_gateway.interactive_apps.website_handlers.conversation import (
 from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
     WorkspaceAuthSupport,
 )
+from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 
 LOGGER = logging.getLogger(__name__)
 
 CURSOR_VERSION = "ws1"
 _STREAM_ID_RE = re.compile(r"^ws_[0-9a-f]{12}$")
+_SEQ_RE = re.compile(r"^[0-9]{1,19}$")
 _TRANSCRIPT_CURSOR_RE = re.compile(r"^[A-Za-z0-9_-]{1,4000}$")
+_EMPTY_TASK_INVENTORY_DIGEST = contract_sha256({"tasks": []})
 
 MAX_USERS_IN_BROKER = 512
 MAX_STATE_EVENTS_PER_USER = 1000
@@ -149,9 +152,9 @@ def parse_workspace_cursor(raw_cursor: str) -> WorkspaceCursor:
     _, stream_id, raw_seq, transcript_cursor = parts
     if not _STREAM_ID_RE.fullmatch(stream_id):
         raise WorkspaceEventCursorError("Event cursor stream_id is invalid.")
-    if not raw_seq.isdigit():
+    if not _SEQ_RE.fullmatch(raw_seq):
         raise WorkspaceEventCursorError(
-            "Event cursor sequence must be a non-negative integer."
+            "Event cursor sequence must be a non-negative ASCII integer."
         )
     if not _TRANSCRIPT_CURSOR_RE.fullmatch(transcript_cursor):
         raise WorkspaceEventCursorError("Event cursor transcript segment is invalid.")
@@ -191,6 +194,7 @@ class _ProbeSnapshot:
     inbox_resolved: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     objectives: dict[str, dict[str, Any]] | None = None
     tasks_by_agent: dict[str, dict[str, Any]] | None = None
+    tasks_failed_agents: set[str] = field(default_factory=set)
     succeeded_domains: set[str] = field(default_factory=set)
     failed_domains: set[str] = field(default_factory=set)
 
@@ -403,6 +407,31 @@ class WorkspaceEventBroker:
         self._streams: OrderedDict[str, UserEventStream] = OrderedDict()
         self._last_cap_warn_at: float | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._closing: bool = False
+
+    @property
+    def closing(self) -> bool:
+        return self._closing
+
+    async def close(self, _app: web.Application | None = None) -> None:
+        """Stop all open SSE streams and cancel/drain tracked background tasks on shutdown (F7)."""
+
+        self._closing = True
+        pending: list[asyncio.Task[Any]] = []
+        for stream in list(self._streams.values()):
+            stream._bump_wakeup()
+            if stream._inflight_refresh is not None and not stream._inflight_refresh.done():
+                pending.append(stream._inflight_refresh)
+            for probe_task in list(stream._domain_inflight.values()):
+                if not probe_task.done():
+                    pending.append(probe_task)
+            for notify_task in list(stream._notify_tasks):
+                if not notify_task.done():
+                    pending.append(notify_task)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def _capture_loop(self) -> None:
         try:
@@ -484,30 +513,63 @@ class WorkspaceEventBroker:
         force_all: bool = False,
         baseline_only: bool = False,
     ) -> UserEventStream:
-        """Run one deduplicated domain refresh for ``owner`` with probes outside the lock."""
+        """Run one deduplicated domain refresh for ``owner`` with probes outside the lock (F9)."""
 
         stream = self.stream_for(owner)
-        inflight = stream._inflight_refresh
-        if inflight is not None and not inflight.done():
-            inflight_was_full = stream._inflight_force_all
-            await asyncio.shield(inflight)
-            if not force_all or inflight_was_full:
-                return stream
-        task = asyncio.create_task(
-            self._run_refresh(
-                stream,
-                force_all=force_all,
-                baseline_only=baseline_only,
+        while not self._closing:
+            inflight = stream._inflight_refresh
+            if inflight is not None and not inflight.done():
+                inflight_was_full = stream._inflight_force_all
+                try:
+                    await asyncio.shield(inflight)
+                except asyncio.CancelledError:
+                    if self._closing:
+                        return stream
+                    raise
+                if self._closing:
+                    return stream
+                if not force_all or inflight_was_full:
+                    if baseline_only or not stream._dirty_domains:
+                        return stream
+                    force_all = False
+                continue
+            task = asyncio.create_task(
+                self._run_refresh(
+                    stream,
+                    force_all=force_all,
+                    baseline_only=baseline_only,
+                )
             )
-        )
-        stream._inflight_refresh = task
-        stream._inflight_force_all = force_all
-        try:
-            await asyncio.shield(task)
-        finally:
-            if stream._inflight_refresh is task:
-                stream._inflight_refresh = None
-                stream._inflight_force_all = False
+            stream._inflight_refresh = task
+            stream._inflight_force_all = force_all
+
+            def _on_refresh_done(
+                done_task: asyncio.Task[None],
+                target: UserEventStream = stream,
+            ) -> None:
+                if target._inflight_refresh is done_task:
+                    target._inflight_refresh = None
+                    target._inflight_force_all = False
+                if not done_task.cancelled():
+                    exc = done_task.exception()
+                    if exc is not None:
+                        self._logger.warning(
+                            "Workspace event refresh failed. "
+                            "event=workspace_api_refresh_failed canonical_user_id=%s",
+                            target.owner,
+                            exc_info=exc,
+                        )
+
+            task.add_done_callback(_on_refresh_done)
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if self._closing:
+                    return stream
+                raise
+            if self._closing or baseline_only or not stream._dirty_domains:
+                return stream
+            force_all = False
         return stream
 
     async def _run_refresh(
@@ -561,6 +623,7 @@ class WorkspaceEventBroker:
                 snapshot.objectives = extra_snapshot.objectives
             if extra_snapshot.tasks_by_agent is not None:
                 snapshot.tasks_by_agent = extra_snapshot.tasks_by_agent
+                snapshot.tasks_failed_agents = extra_snapshot.tasks_failed_agents
             snapshot.succeeded_domains.update(extra_snapshot.succeeded_domains)
             snapshot.failed_domains.update(extra_snapshot.failed_domains)
 
@@ -617,6 +680,8 @@ class WorkspaceEventBroker:
         stream: UserEventStream,
         domain: str,
         coro_factory: Callable[[], Any],
+        *,
+        timeout_seconds: float | None = None,
     ) -> tuple[bool, Any]:
         """Run one domain probe tracked in ``stream._domain_inflight`` without canceling running threads."""
 
@@ -626,10 +691,15 @@ class WorkspaceEventBroker:
             return False, None
         task: asyncio.Task[Any] = asyncio.create_task(coro_factory())
         stream._domain_inflight[domain] = task
+        effective_timeout = (
+            self.probe_timeout_seconds
+            if timeout_seconds is None
+            else max(0.05, float(timeout_seconds))
+        )
         try:
             result = await asyncio.wait_for(
                 asyncio.shield(task),
-                timeout=self.probe_timeout_seconds,
+                timeout=effective_timeout,
             )
             return True, result
         except TimeoutError:
@@ -701,7 +771,8 @@ class WorkspaceEventBroker:
                     )
                 )
             else:
-                # No thread exists yet -> cleanly skipped without fabricating a session (C01).
+                # No active Web Chat thread -> clear cached objectives without fabricating a session (C01/F8).
+                snapshot.objectives = {}
                 snapshot.succeeded_domains.add(DOMAIN_OBJECTIVES)
         if DOMAIN_TASKS in due_domains and not default_session_failed:
             if thread_session_key is not None:
@@ -711,9 +782,14 @@ class WorkspaceEventBroker:
                         stream,
                         DOMAIN_TASKS,
                         functools.partial(self._probe_tasks, stream, thread_session_key),
+                        # Give outer task wrapper headroom above inner per-agent timeouts so
+                        # one hanging agent hits its own timeout while healthy agents succeed (F8).
+                        timeout_seconds=(self.probe_timeout_seconds * 2.0) + 0.1,
                     )
                 )
             else:
+                # No active Web Chat thread -> clear cached tasks without fabricating a session (C01/F8).
+                snapshot.tasks_by_agent = {}
                 snapshot.succeeded_domains.add(DOMAIN_TASKS)
 
         if not probe_coros:
@@ -734,7 +810,9 @@ class WorkspaceEventBroker:
             elif name == DOMAIN_OBJECTIVES:
                 snapshot.objectives = result
             elif name == DOMAIN_TASKS:
-                snapshot.tasks_by_agent = result
+                tasks_map, failed_agents = result
+                snapshot.tasks_by_agent = tasks_map
+                snapshot.tasks_failed_agents = failed_agents
         return snapshot
 
     async def _probe_thread_status(self, stream: UserEventStream) -> dict[str, Any]:
@@ -820,12 +898,17 @@ class WorkspaceEventBroker:
         self,
         stream: UserEventStream,
         session_key: str,
-    ) -> dict[str, dict[str, Any]]:
+    ) -> tuple[dict[str, dict[str, Any]], set[str]]:
+        """Probe observed team agents concurrently with per-agent error/timeout isolation (F8)."""
+
         owner = stream.owner
-        team = await asyncio.to_thread(
-            lambda: self.application.operations.list_web_chat_team_members(
-                presence_only=True
-            )
+        team = await asyncio.wait_for(
+            asyncio.to_thread(
+                lambda: self.application.operations.list_web_chat_team_members(
+                    presence_only=True
+                )
+            ),
+            timeout=self.probe_timeout_seconds,
         )
         members = list(team.model_dump(mode="json").get("members", ()))
         agent_ids: list[str] = []
@@ -838,7 +921,7 @@ class WorkspaceEventBroker:
             if len(agent_ids) >= MAX_PROBED_TASK_AGENTS:
                 break
         if not agent_ids:
-            return {}
+            return {}, set()
         context = GatewayRouteContextV1(
             session_key=session_key,
             channel_name=DELIVERY_CHANNEL_WEBSITE,
@@ -846,20 +929,39 @@ class WorkspaceEventBroker:
             chat_id=WEB_CHAT_CHAT_ID,
             canonical_user_id=owner,
         )
-        tasks_by_agent: dict[str, dict[str, Any]] = {}
-        for agent_id in agent_ids:
-            page = await self.application.operations.list_web_chat_tasks(
-                WebTaskListRequestV1(
-                    context=context,
-                    agent_id=agent_id,
-                    view="active",
-                    offset=0,
-                    limit=20,
-                )
+
+        async def _probe_one_agent(agent_id: str) -> dict[str, Any]:
+            page = await asyncio.wait_for(
+                self.application.operations.list_web_chat_tasks(
+                    WebTaskListRequestV1(
+                        context=context,
+                        agent_id=agent_id,
+                        view="active",
+                        offset=0,
+                        limit=20,
+                    )
+                ),
+                timeout=self.probe_timeout_seconds,
             )
-            dumped = page.model_dump(mode="json")
-            tasks_by_agent[agent_id] = {"agent_id": agent_id, **dumped}
-        return tasks_by_agent
+            return {"agent_id": agent_id, **page.model_dump(mode="json")}
+
+        results = await asyncio.gather(
+            *(_probe_one_agent(agent_id) for agent_id in agent_ids),
+            return_exceptions=True,
+        )
+        tasks_by_agent: dict[str, dict[str, Any]] = {}
+        failed_agents: set[str] = set()
+        for agent_id, result in zip(agent_ids, results, strict=True):
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                failed_agents.add(agent_id)
+                self._log_probe_failure(stream, f"tasks:{agent_id}")
+                continue
+            tasks_by_agent[agent_id] = result
+        if failed_agents and not tasks_by_agent:
+            raise RuntimeError("All observed team agent task probes failed.")
+        return tasks_by_agent, failed_agents
 
     def _apply_snapshot_locked(
         self,
@@ -887,7 +989,10 @@ class WorkspaceEventBroker:
             )
         if snapshot.tasks_by_agent is not None:
             emitted |= self._apply_tasks_locked(
-                stream, snapshot.tasks_by_agent, emit_diffs=emit_diffs
+                stream,
+                snapshot.tasks_by_agent,
+                failed_agents=snapshot.tasks_failed_agents,
+                emit_diffs=emit_diffs,
             )
         return emitted
 
@@ -969,15 +1074,7 @@ class WorkspaceEventBroker:
         next_map: dict[str, tuple[str, dict[str, Any]]] = {}
         for obj_id in sorted(objectives.keys()):
             obj = objectives[obj_id]
-            digest = _stable_digest(
-                (
-                    obj.get("record_digest"),
-                    obj.get("status"),
-                    obj.get("updated_at"),
-                    obj.get("progress_summary"),
-                    obj.get("current_focus"),
-                )
-            )
+            digest = _stable_digest(obj)
             next_map[obj_id] = (digest, dict(obj))
             if emit_diffs and (obj_id not in prev or prev[obj_id][0] != digest):
                 stream._append_locked(
@@ -1001,24 +1098,38 @@ class WorkspaceEventBroker:
         stream: UserEventStream,
         tasks_by_agent: dict[str, dict[str, Any]],
         *,
+        failed_agents: set[str] | None = None,
         emit_diffs: bool,
     ) -> bool:
         emitted = False
         prev = stream._tasks_by_agent
+        failed = failed_agents or set()
         next_map: dict[str, tuple[str, dict[str, Any]]] = {}
         for agent_id in sorted(tasks_by_agent.keys()):
             payload = tasks_by_agent[agent_id]
-            digest = _stable_digest(
-                (
-                    payload.get("inventory_digest"),
-                    payload.get("total"),
-                    payload.get("queued_count"),
-                    payload.get("current_count"),
-                )
-            )
+            digest = _stable_digest(payload)
             next_map[agent_id] = (digest, dict(payload))
             if emit_diffs and (agent_id not in prev or prev[agent_id][0] != digest):
                 stream._append_locked("task.updated", dict(payload))
+                emitted = True
+        # Preserve transiently failed agents' cached entries; emit removal for truly departed agents (F8).
+        for prev_agent_id in sorted(set(prev.keys()) - set(next_map.keys())):
+            if prev_agent_id in failed:
+                next_map[prev_agent_id] = prev[prev_agent_id]
+                continue
+            if emit_diffs:
+                stream._append_locked(
+                    "task.updated",
+                    {
+                        "agent_id": prev_agent_id,
+                        "removed": True,
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": _EMPTY_TASK_INVENTORY_DIGEST,
+                    },
+                )
                 emitted = True
         stream._tasks_by_agent = next_map
         return emitted
@@ -1219,11 +1330,19 @@ async def stream_workspace_events(
 
         seen_generation = stream.wakeup_generation
         last_frame_at = float(broker._clock())
-        while request.transport is not None and not request.transport.is_closing():
+        while (
+            not broker.closing
+            and request.transport is not None
+            and not request.transport.is_closing()
+        ):
             seen_generation, woke = await stream.wait_for_generation(
                 seen_generation, broker.poll_interval_seconds
             )
-            if request.transport is None or request.transport.is_closing():
+            if (
+                broker.closing
+                or request.transport is None
+                or request.transport.is_closing()
+            ):
                 break
 
             # Re-verify bearer session and active token standing off the loop.
@@ -1387,28 +1506,9 @@ async def _initialize_client_stream(
     is_restart = requested_cursor.stream_id != stream.stream_id
     initial_state_seq = stream.latest_state_seq if is_restart else requested_cursor.state_seq
 
-    if not is_restart:
-        await broker.refresh_owner(owner, force_all=True, baseline_only=False)
-        try:
-            async with stream._state_lock:
-                pending_state = stream.events_after(requested_cursor.state_seq)
-        except WorkspaceCursorResetRequired as exc:
-            await _emit_cursor_reset(
-                broker=broker,
-                stream=stream,
-                response=response,
-                reason=exc.reason,
-                write_timeout=write_timeout,
-            )
-            return 0, "", 0, False
-    else:
-        pending_state = []
-        await broker.refresh_owner(owner, force_all=True, baseline_only=True)
-        initial_state_seq = stream.latest_state_seq
-
     if is_restart:
-        # Validate the client's durable transcript cursor BEFORE writing resync so
-        # a replaced transcript stream cleanly receives cursor_reset_required (C19).
+        # Validate the client's durable transcript cursor BEFORE calling refresh_owner so
+        # a replaced transcript stream emits cursor_reset_required without probing (F4/C19).
         try:
             requested_tseq = await asyncio.to_thread(
                 broker.application.transcripts.cursor_sequence,
@@ -1429,6 +1529,14 @@ async def _initialize_client_stream(
                 write_timeout=write_timeout,
             )
             return 0, "", 0, False
+
+        # Pass baseline_only=not stream._initialized so live subscribers on an already-
+        # initialized stream never lose diff events when another client reconnects stale (F4).
+        await broker.refresh_owner(
+            owner,
+            force_all=True,
+            baseline_only=not stream._initialized,
+        )
 
         # Emit ONE atomic resync frame FIRST carrying (new_stream_id, latest_state_seq,
         # requested transcript_cursor) so a disconnect right after resync safely drains
@@ -1482,6 +1590,20 @@ async def _initialize_client_stream(
             )
             return 0, "", 0, False
         return state_seq, transcript_cursor, transcript_seq, True
+
+    await broker.refresh_owner(owner, force_all=True, baseline_only=False)
+    try:
+        async with stream._state_lock:
+            pending_state = stream.events_after(requested_cursor.state_seq)
+    except WorkspaceCursorResetRequired as exc:
+        await _emit_cursor_reset(
+            broker=broker,
+            stream=stream,
+            response=response,
+            reason=exc.reason,
+            write_timeout=write_timeout,
+        )
+        return 0, "", 0, False
 
     try:
         transcript_cursor, transcript_seq, _ = await _drain_transcript_messages(

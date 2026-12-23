@@ -444,6 +444,27 @@ class WorkspaceAuthSupport:
             return ()
         return tuple(str(role) for role in person.roles)
 
+    def _is_owned_web_chat_session(self, owner: str, session_key: str) -> bool:
+        """Verify ``session_key`` is an existing Web Chat session (website/web-chat) owned by ``owner`` (F2)."""
+
+        if not session_key or not self.application.sessions.can_access_web_chat_session(
+            session_key=session_key,
+            owner_canonical_user_id=owner,
+            allow_missing=False,
+        ):
+            return False
+        get_details = getattr(self.application.sessions, "get_session_details", None)
+        if callable(get_details):
+            details = get_details(session_key)
+            if details is None:
+                return False
+            if (
+                details.channel_name != self.channel_name
+                or details.chat_id != WEB_CHAT_CHAT_ID
+            ):
+                return False
+        return True
+
     def default_session_key(self, owner: str) -> str | None:
         """Return the owner's most recent existing Web Chat thread without creating one."""
 
@@ -454,11 +475,7 @@ class WorkspaceAuthSupport:
         )
         for thread in threads:
             candidate = str(getattr(thread, "session_key", "") or "").strip()
-            if candidate and self.application.sessions.can_access_web_chat_session(
-                session_key=candidate,
-                owner_canonical_user_id=owner,
-                allow_missing=False,
-            ):
+            if candidate and self._is_owned_web_chat_session(owner, candidate):
                 return candidate
         return None
 
@@ -478,11 +495,7 @@ class WorkspaceAuthSupport:
                 text="Sign in with a registered user account to use this endpoint."
             )
         normalized_key = str(session_key or "").strip()
-        if not normalized_key or not self.application.sessions.can_access_web_chat_session(
-            session_key=normalized_key,
-            owner_canonical_user_id=owner,
-            allow_missing=False,
-        ):
+        if not self._is_owned_web_chat_session(owner, normalized_key):
             raise web.HTTPNotFound(text="Thread not found.")
         return GatewayRouteContextV1(
             session_key=normalized_key,

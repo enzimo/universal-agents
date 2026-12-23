@@ -804,6 +804,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                 self.application.identity.is_web_chat_user_active,
             )
         )
+        app.on_shutdown.append(self.workspace_api.broker.close)
         app.on_cleanup.append(self.workspace.close)
         return app
 
