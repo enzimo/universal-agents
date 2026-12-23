@@ -465,6 +465,10 @@ def _collect_ledger_fields(
         short_label = str(getattr(label_row, "label", "") or "").strip()
 
         if kind == LABEL_KIND_QUESTION and state in _ANSWERED_QUESTION_STATES:
+            # Skip colleague peer questions answered by this worker's own model so they are
+            # never presented to child workers as person- or lead-given clarifications.
+            if meta_map.get("trusted_peer_question") is True:
+                continue
             q_text = _clean_text(
                 meta_map.get("text") or meta_map.get("question_text") or getattr(label_row, "summary", ""),
                 max_chars=95,

@@ -2491,7 +2491,9 @@ class AgentProtocol1WorkBridge:
         from custom_agents.protocol1_routing import (
             load_routing_context_async,
             resolve_local_execution_task_id,
+            resolve_open_peer_root_thread_record,
         )
+        from storage.thread_record_sql import ThreadRoutingContext
 
         routing_ctx = routing_context
         if routing_ctx is None:
@@ -2507,11 +2509,31 @@ class AgentProtocol1WorkBridge:
                 if isinstance(raw_corr_q, str) and raw_corr_q.strip():
                     question_id = raw_corr_q.strip()
 
+            thread_store = self._thread_record_store()
             routing_ctx = await load_routing_context_async(
-                self._thread_record_store(),
+                thread_store,
                 task_id=task_id,
                 question_id=question_id,
             )
+            if (
+                routing_ctx.record is None
+                and kind in {"task.question", "task.answer"}
+                and isinstance(body.get("peer_edge"), Mapping)
+                and thread_store is not None
+            ):
+                peer_root_record = await asyncio.to_thread(
+                    resolve_open_peer_root_thread_record,
+                    thread_store,
+                    kind=kind,
+                    peer_edge=body.get("peer_edge"),
+                )
+                if peer_root_record is not None:
+                    routing_ctx = ThreadRoutingContext(
+                        record=peer_root_record,
+                        delegation=routing_ctx.delegation,
+                        question=routing_ctx.question,
+                        parent_topology=routing_ctx.parent_topology,
+                    )
         self._enforce_outbound_before_publish(
             kind=kind,
             body=body,
@@ -5295,12 +5317,13 @@ class AgentProtocol1WorkBridge:
                 "recipient_agent_id": cleaned_recipient,
             },
         )
-        await self._apply_outbound_registry_ledger_effect(
-            "task.answer",
-            body,
-            event_id=f"task.answer:out:{question_id}",
-            task_id=task_id,
-        )
+        if not isinstance(peer_edge, Mapping):
+            await self._apply_outbound_registry_ledger_effect(
+                "task.answer",
+                body,
+                event_id=f"task.answer:out:{question_id}",
+                task_id=task_id,
+            )
         return result
 
     async def send_task_progress(
@@ -8972,18 +8995,6 @@ async def dispatch_agent_protocol1_outbound(
         elif isinstance(raw_reply_peer, Mapping) and raw_reply_peer.get("root_task_id"):
             swap_needed = bool(raw_reply_peer.get("answering_peer_question"))
             reply_peer_edge = sanitize_wire_peer_edge(raw_reply_peer, swap_endpoints=swap_needed)
-        if reply_peer_edge is not None:
-            peer_ledger = getattr(agent, "peer_exchange_ledger", None)
-            if peer_ledger is not None:
-                peer_ledger.record_answer(
-                    root_task_id=str(reply_peer_edge["root_task_id"]),
-                    question_id=content.task_query_id,
-                    answer_text=str(content.message or ""),
-                    responder_agent_id=str(getattr(agent, "id", "") or ""),
-                    responder_agent_type=str(reply_peer_edge.get("sender_agent_type") or getattr(agent, "named_agent_type", "") or ""),
-                    topology=str(reply_peer_edge.get("topology") or "all_peers"),
-                    finding_refs=reply_peer_edge.get("finding_refs") or (),
-                )
         await bridge.send_task_answer(
             recipient_agent_id=recipient_id,
             question_id=content.task_query_id,
@@ -8998,6 +9009,21 @@ async def dispatch_agent_protocol1_outbound(
             person_id=person_id,
         )
         if reply_peer_edge is not None:
+            peer_ledger = getattr(agent, "peer_exchange_ledger", None)
+            if peer_ledger is not None:
+                peer_ledger.record_answer(
+                    root_task_id=str(reply_peer_edge["root_task_id"]),
+                    question_id=content.task_query_id,
+                    answer_text=str(content.message or ""),
+                    responder_agent_id=str(getattr(agent, "id", "") or ""),
+                    responder_agent_type=str(
+                        reply_peer_edge.get("sender_agent_type")
+                        or getattr(agent, "named_agent_type", "")
+                        or ""
+                    ),
+                    topology=str(reply_peer_edge.get("topology") or "all_peers"),
+                    finding_refs=reply_peer_edge.get("finding_refs") or (),
+                )
             await asyncio.to_thread(
                 mark_trusted_peer_question_answered,
                 agent,

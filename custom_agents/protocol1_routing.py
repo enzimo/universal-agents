@@ -602,6 +602,26 @@ def _classify_agent_to_agent_edge(
     return "sideways"
 
 
+def resolve_open_peer_root_thread_record(
+    thread_store: Optional[ThreadRecordStore],
+    *,
+    kind: str,
+    peer_edge: Optional[Mapping[str, Any]],
+) -> Optional[TaskThreadRecordRow]:
+    """Return this agent's open/active thread record matching ``peer_edge.root_task_id`` for sideways peer traffic."""
+
+    if thread_store is None or kind not in {"task.question", "task.answer"} or not isinstance(peer_edge, Mapping):
+        return None
+    claimed_root = str(peer_edge.get("root_task_id") or "").strip()
+    if not claimed_root:
+        return None
+    row = thread_store.find_by_root_task_id(claimed_root)
+    if row is None:
+        return None
+    status = str(getattr(row, "status", "") or "").strip().lower()
+    return row if status in {"open", "active"} else None
+
+
 def classify_outbound_publish(
     *,
     kind: str,
@@ -650,6 +670,17 @@ def classify_outbound_publish(
     record = ctx.record
     delegation = ctx.delegation
     question_row = ctx.question
+    if (
+        record is None
+        and thread_store is not None
+        and kind in {"task.question", "task.answer"}
+        and isinstance(body.get("peer_edge"), Mapping)
+    ):
+        record = resolve_open_peer_root_thread_record(
+            thread_store,
+            kind=kind,
+            peer_edge=body.get("peer_edge"),
+        )
     task_info = task_info_lookup(task_id) if (callable(task_info_lookup) and task_id) else None
     if task_info is None and raw_task_id and raw_task_id != task_id and callable(task_info_lookup):
         task_info = task_info_lookup(raw_task_id)
@@ -1011,9 +1042,9 @@ async def enforce_inbound_topology_on_agent(
     delegation = ctx.delegation
     question_row = ctx.question
 
-    # For inbound peer task.question/task.answer, look up the receiver's own thread record
+    # For inbound peer task.question/task.answer, look up the receiver's own open thread record
     # sharing peer_edge.root_task_id so the verified, lead-chosen topology governs admission
-    # without trusting an unverified sender claim.
+    # without trusting an unverified sender claim or reopening closed requests.
     peer_root_record: Optional[TaskThreadRecordRow] = None
     raw_peer_edge = wire_optional(getattr(typed_body, "peer_edge", MISSING)) if typed_body is not None else None
     if (
@@ -1022,9 +1053,12 @@ async def enforce_inbound_topology_on_agent(
         and raw_peer_edge is not None
         and thread_store is not None
     ):
-        claimed_root = str(getattr(raw_peer_edge, "root_task_id", "") or "").strip()
-        if claimed_root:
-            peer_root_record = await asyncio.to_thread(thread_store.find_by_root_task_id, claimed_root)
+        peer_root_record = await asyncio.to_thread(
+            resolve_open_peer_root_thread_record,
+            thread_store,
+            kind=kind,
+            peer_edge=wire_dump(raw_peer_edge),
+        )
 
     effective_record = record or peer_root_record
     topology = (
@@ -1416,5 +1450,6 @@ __all__ = [
     "load_routing_context_async",
     "load_topology_contact_texts",
     "render_topology_contact_paragraph",
+    "resolve_open_peer_root_thread_record",
     "resolve_rule_target",
 ]

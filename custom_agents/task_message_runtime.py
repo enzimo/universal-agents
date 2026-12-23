@@ -1238,11 +1238,41 @@ async def _handle_task_query_for_parent(
                 root_id or "-",
                 effective_local_id,
             )
-            peer_return_query: TaskQuery = await self.process_llm_interaction(
-                msg_content=task_query_msg,
-                msg_header=incoming_msg_header,
-                msg_meta=resolved_meta,
-            )
+            try:
+                peer_return_query: TaskQuery = await self.process_llm_interaction(
+                    msg_content=task_query_msg,
+                    msg_header=incoming_msg_header,
+                    msg_meta=resolved_meta,
+                )
+            except TurnActionRecoveryScheduled:
+                self.logger.info(
+                    "Peer question reply failed transiently and was scheduled for automatic outbox retry. "
+                    "event=peer_question_reply_retry_scheduled agent_id=%s question_id=%s local_task_id=%s",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    effective_local_id,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - isolate peer-reply failure from worker's own task
+                from custom_agents.protocol1_delegation import mark_trusted_peer_question_closed
+
+                self.logger.warning(
+                    "Peer question turn failed; closing peer question without modifying local task. "
+                    "event=peer_question_turn_failed agent_id=%s question_id=%s local_task_id=%s "
+                    "error_type=%s error=%s",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    effective_local_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                await asyncio.to_thread(
+                    mark_trusted_peer_question_closed,
+                    self,
+                    question_id=task_query_msg.task_query_id,
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+                return
             self.logger.info(
                 "[%s] Generated peer TaskQuery RESPONSE: [%s]",
                 self.id,

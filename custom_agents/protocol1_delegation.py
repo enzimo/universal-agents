@@ -1518,6 +1518,7 @@ def persist_trusted_peer_question_metadata(
             existing = ledger.get_label_by_record_id(
                 label_kind=LABEL_KIND_QUESTION,
                 record_id=clean_qid,
+                task_id=label_task_id,
             )
             if existing is None:
                 ledger.allocate_label(
@@ -1533,7 +1534,7 @@ def persist_trusted_peer_question_metadata(
                 ledger.update_label_state(
                     label_kind=LABEL_KIND_QUESTION,
                     record_id=clean_qid,
-                    task_id=existing.task_id,
+                    task_id=label_task_id,
                     state=existing.state,
                     metadata_patch=record,
                     durable=True,
@@ -1597,8 +1598,9 @@ def mark_trusted_peer_question_answered(
             row = ledger.get_label_by_record_id(
                 label_kind=LABEL_KIND_QUESTION,
                 record_id=clean_qid,
+                task_id=label_task_id,
             )
-            target_tid = row.task_id if row is not None else label_task_id
+            target_tid = label_task_id or (row.task_id if row is not None else None)
             if target_tid:
                 ledger.update_label_state(
                     label_kind=LABEL_KIND_QUESTION,
@@ -1613,6 +1615,72 @@ def mark_trusted_peer_question_answered(
             _LOGGER.warning(
                 "Failed to mark durable peer-question metadata as answered. "
                 "event=peer_question_metadata_answer_update_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return True
+
+
+def mark_trusted_peer_question_closed(
+    agent: Any,
+    *,
+    question_id: str,
+    reason: str = "reply_failed",
+) -> bool:
+    """Mark a durably stored inbound peer question label as closed when reply handling fails terminally."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid:
+        return False
+    stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
+    if stored is None:
+        return False
+    closed_at = datetime.now(timezone.utc).isoformat()
+    safe_reason = str(reason or "reply_failed").strip()[:200]
+    patch = {
+        "closed_reason": safe_reason,
+        "closed_at": closed_at,
+    }
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        if isinstance(existing_cached, dict):
+            existing_cached["state"] = "closed"
+            existing_cached.update(patch)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    label_task_id = str(
+        stored.get("label_task_id") or stored.get("local_task_id") or stored.get("root_task_id") or ""
+    ).strip() or None
+    if (
+        team_id
+        and agent_id
+        and label_task_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            ledger.update_label_state(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+                task_id=label_task_id,
+                state="closed",
+                metadata_patch=patch,
+                durable=True,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to mark durable peer-question metadata as closed. "
+                "event=peer_question_metadata_close_update_failed agent_id=%s question_id=%s error=%s",
                 agent_id,
                 clean_qid,
                 exc,
@@ -2327,6 +2395,7 @@ __all__ = [
     "decode_task_report",
     "load_trusted_peer_question_metadata",
     "mark_trusted_peer_question_answered",
+    "mark_trusted_peer_question_closed",
     "persist_trusted_peer_question_metadata",
     "sanitize_wire_peer_edge",
     "sanitize_wire_tool_id",

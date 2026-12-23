@@ -975,8 +975,7 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
     bridge_b = SimpleNamespace(
         team_id=TEAM,
         agent_id="worker_b",
-        thread_record_store=thread_store_b,
-        _apply_registry_ledger_effect=AsyncMock(),
+        thread_store=thread_store_b,
         send_task_answer=AsyncMock(),
     )
     handler_b = AgentBridgeSetupAndEscalationHandler(
@@ -1261,7 +1260,7 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
         deferred_inbox=_FakeDeferredInbox(admitted_a),
         logger=logging.getLogger("test.peer.worker_a"),
     )
-    bridge_a = SimpleNamespace(team_id=TEAM, agent_id="worker_a", thread_record_store=thread_store_a)
+    bridge_a = SimpleNamespace(team_id=TEAM, agent_id="worker_a", thread_store=thread_store_a)
     handler_a = AgentBridgeSetupAndEscalationHandler(
         SimpleNamespace(
             agent=agent_a,
@@ -1460,16 +1459,117 @@ async def test_protocol1_sideways_peer_question_answer_restore_and_root_closure(
     assert not peer_ledger_b.has_entries(root_id)
 
 
+class _CaptureJS:
+    def __init__(self) -> None:
+        self.published: list[tuple[str, bytes, dict[str, str]]] = []
+
+    async def publish(
+        self,
+        subject: str,
+        payload: bytes,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        _ = timeout
+        self.published.append((subject, bytes(payload), dict(headers or {})))
+        return SimpleNamespace(stream="UA1_TEST", seq=len(self.published))
+
+
+class _PeerTeamView:
+    def __init__(self, roster: dict[str, str]) -> None:
+        self._roster = {
+            aid: SimpleNamespace(agent_id=aid, role=role)
+            for aid, role in roster.items()
+        }
+
+    def roster_agent(self, agent_id: str) -> Any:
+        return self._roster.get(agent_id)
+
+    async def lookup_roster_agent(self, agent_id: str, *, refresh: bool = False) -> Any:
+        _ = refresh
+        return self._roster.get(agent_id)
+
+    async def lookup_task(self, task_id: str, *, refresh: bool = False) -> Any:
+        _ = (task_id, refresh)
+        return None
+
+    def snapshot(self) -> Any:
+        return SimpleNamespace(roster=dict(self._roster))
+
+
+def _make_real_peer_bridge(
+    tmp_path: Path,
+    *,
+    db_name: str,
+    agent_id: str,
+    identity: Any,
+    runtime_state_store: Any,
+    team_view_reader: Any,
+    task_info_lookup: Any = None,
+    js: Optional[_CaptureJS] = None,
+) -> tuple[Any, _CaptureJS]:
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+
+    settings = _sqlite_settings(tmp_path, db_name)
+    capture = js or _CaptureJS()
+    outbox = Protocol1DurableOutbox(
+        repository=Protocol1DurableOutboxRepository(settings),
+        js=capture,
+        identity_provider=lambda: identity,
+        owner_scope=f"agent:{TEAM}:{agent_id}",
+        clock=lambda: NOW,
+    )
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:{agent_id}")
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=agent_id,
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: identity,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        on_task_answer=AsyncMock(return_value=ReplayStatus.NEW),
+        on_task_result=AsyncMock(return_value=ReplayStatus.NEW),
+        on_task_question=AsyncMock(return_value=ReplayStatus.NEW),
+        on_task_stop=AsyncMock(return_value=ReplayStatus.NEW),
+        on_task_steer=AsyncMock(return_value=ReplayStatus.NEW),
+        runtime_state_store=runtime_state_store,
+        team_view_reader=team_view_reader,
+        task_info_lookup=task_info_lookup,
+        owns_outbox_drainer=False,
+        emit_claim_on_admit=False,
+        clock=lambda: NOW,
+    )
+    return bridge, capture
+
+
+def _count_ledger_rows_for_task(db_path: Path, *, table: str, task_id: str) -> int:
+    import sqlite3
+
+    with sqlite3.connect(str(db_path)) as conn:
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE task_id = ?",  # noqa: S608 - fixed table names in test
+            (task_id,),
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
 @pytest.mark.asyncio
 async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_intact(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Real UniversalAgent + TaskManager answering a signed peer question preserves queue, intent, contract, and reply."""
+    """Real UniversalAgent + real AgentProtocol1WorkBridge end-to-end sideways peer question/answer flow."""
 
     from unittest.mock import MagicMock, patch
 
+    from custom_agents.context_engine.worker_handoff import assemble_worker_handoff_packet
     from custom_agents.delegation_runtime import resolve_request_intent_for_agent
+    from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
     from custom_agents.strands_agent import UniversalAgent
     from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
     from custom_agents.task_message_runtime import _handle_task_query_message
@@ -1481,8 +1581,10 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
     type_a = fx["type_a"]
     root_id = "root_real_peer_1"
     now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
 
-    tm = TaskManager(db_path=str(tmp_path / "real_worker_b.db"))
+    db_b_path = tmp_path / "real_worker_b.db"
+    tm = TaskManager(db_path=str(db_b_path))
     with (
         patch("custom_agents.strands_agent.Agent"),
         patch(
@@ -1573,17 +1675,29 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
         intent_text="Fix the parser",
         durable=True,
     )
-
-    # Wire real bridge stub (replacing only outgoing send_task_answer transport).
-    thread_store = ThreadRecordStore(tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
-    bridge = SimpleNamespace(
-        team_id=TEAM,
-        agent_id="worker_b",
-        thread_record_store=thread_store,
-        _apply_registry_ledger_effect=AsyncMock(),
-        send_task_answer=AsyncMock(),
+    # Seed an earlier answered non-peer question Q1 on sub_b so pq_real_1 becomes Q2 under sub_b.
+    q1_row = ledger.allocate_label(
+        task_id="sub_b",
+        label_kind=LABEL_KIND_QUESTION,
+        record_id="q_lead_prior",
+        summary="Target Python version?",
+        state="answered",
+        metadata={"text": "Target Python version?", "answer_text": "Python 3.12"},
+        durable=True,
     )
-    agent.protocol1.work_bridge = bridge
+    assert q1_row.label == "Q1"
+
+    # Build a REAL AgentProtocol1WorkBridge for worker_b with only JetStream publish captured.
+    bridge_b, capture_b = _make_real_peer_bridge(
+        tmp_path,
+        db_name="bridge_b.db",
+        agent_id="worker_b",
+        identity=fx["w_b"],
+        runtime_state_store=tm.runtime_state_store,
+        team_view_reader=team_view,
+        task_info_lookup=tm.get_task_info,
+    )
+    agent.protocol1.work_bridge = bridge_b
     admitted: list[MessageEnvelope] = []
 
     async def _round_trip_admit(
@@ -1605,7 +1719,7 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
             team_custody_repo=None,
             replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
             person_resolver=lambda _r: None,
-            bridge=bridge,
+            bridge=bridge_b,
             resolve_team_lead_id=lambda: "lead_1",
         ),
         custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
@@ -1636,12 +1750,15 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
     decoded_q = decode_agent_task_question(signed_q, receiver_agent_id="worker_b")
     assert await handler.handle_task_question(decoded_q, signed_q, _replay("m_real_1")) is ReplayStatus.NEW
 
-    # Repeated delivery updates label cleanly without TypeError or fake root intent row.
+    # Repeated delivery updates the single Q2 label cleanly without fake root intent or sub_a rows.
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         assert await handler.handle_task_question(decoded_q, signed_q, _replay("m_real_1_dup")) is ReplayStatus.NEW
     assert not any("peer_question_metadata_persist_failed" in r.message for r in caplog.records)
     assert ledger.get_task(root_id) is None
+    assert _count_ledger_rows_for_task(db_b_path, table="agent_work_ledger_tasks", task_id="sub_a") == 0
+    assert _count_ledger_rows_for_task(db_b_path, table="agent_work_ledger_labels", task_id="sub_a") == 0
+    assert _count_ledger_rows_for_task(db_b_path, table="agent_work_ledger_waits", task_id="sub_a") == 0
     assert resolve_request_intent_for_agent(agent, parent_task_id="sub_b", root_task_id=root_id) == (
         1,
         "Fix the parser",
@@ -1651,7 +1768,7 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
     clear_trusted_peer_question_cache_for_agent(agent)
 
     # Replace ONLY the model invocation output inside real turn_executor while keeping real context assembly,
-    # real execute_turn_decision outbox batch, and real dispatch_agent_protocol1_outbound.
+    # real execute_turn_decision outbox batch, real dispatch_agent_protocol1_outbound, and real bridge send_task_answer.
     captured_assemblies: list[Any] = []
 
     async def _fake_invoke_model(turn: Any) -> None:
@@ -1694,25 +1811,205 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
     assert "Non-Goals: Do not touch billing" in peer_asm.stable_prompt
     assert "<peer_exchange_ledger" in peer_asm.dynamic_prompt
 
-    # 2. Real send step dispatched task.answer with swapped peer_edge and marked the label answered.
-    bridge.send_task_answer.assert_awaited_once()
-    sent_kw = bridge.send_task_answer.await_args.kwargs
-    assert sent_kw["recipient_agent_id"] == "worker_a"
-    assert sent_kw["question_id"] == "pq_real_1"
-    assert sent_kw["task_id"] == "sub_a"
-    assert sent_kw["text"] == "Use parser_v14.py"
-    assert sent_kw["peer_edge"] == {
+    # 2. Real AgentProtocol1WorkBridge passed Layer-2 send check and published a real signed task.answer frame.
+    assert len(capture_b.published) == 1
+    _pub_subject, pub_bytes, _pub_headers = capture_b.published[0]
+    published_raw = json.loads(pub_bytes.decode("utf-8"))
+    assert published_raw["kind"] == "task.answer"
+    assert published_raw["body"]["question_id"] == "pq_real_1"
+    assert published_raw["body"]["task_id"] == "sub_a"
+    assert published_raw["body"]["text"] == "Use parser_v14.py"
+    assert published_raw["body"]["peer_edge"] == {
         "root_task_id": root_id,
         "topology": "same_type_peers",
         "sender_agent_type": type_a,
         "target_agent_type": type_a,
     }
-    q_label = ledger.get_label_by_record_id(label_kind=LABEL_KIND_QUESTION, record_id="pq_real_1")
-    assert q_label is not None
-    assert q_label.state == "answered"
-    assert (q_label.metadata or {}).get("answer_text") == "Use parser_v14.py"
 
-    # 3. Real TaskManager list & queue stayed clean: sub_a was never registered, sub_b stays ACCEPTED & queued,
+    # Only ONE label (Q2) exists for pq_real_1 under sub_b, marked answered; Q1 untouched; zero rows for sub_a.
+    sub_b_q_labels = ledger.list_labels(task_id="sub_b", label_kind=LABEL_KIND_QUESTION)
+    assert [row.label for row in sub_b_q_labels] == ["Q1", "Q2"]
+    q2_label = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_real_1", task_id="sub_b"
+    )
+    assert q2_label is not None
+    assert q2_label.label == "Q2"
+    assert q2_label.state == "answered"
+    assert (q2_label.metadata or {}).get("answer_text") == "Use parser_v14.py"
+    assert _count_ledger_rows_for_task(db_b_path, table="agent_work_ledger_tasks", task_id="sub_a") == 0
+    assert _count_ledger_rows_for_task(db_b_path, table="agent_work_ledger_labels", task_id="sub_a") == 0
+    assert _count_ledger_rows_for_task(db_b_path, table="agent_work_ledger_waits", task_id="sub_a") == 0
+
+    # 3. Asker worker_a with a REAL AgentProtocol1WorkBridge verifies and admits the real published answer.
+    tm_a = TaskManager(db_path=str(tmp_path / "real_worker_a.db"))
+    tm_a.set_owner_identity("worker_a", "worker_a", TEAM, type_a)
+    tm_a.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_a",
+        owner_agent_name="worker_a",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_a",
+                    task_id="sub_a",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_real_peer",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    peer_ledger_a = PeerExchangeLedger()
+    tm_a.peer_exchange_ledger = peer_ledger_a
+    tm_a.add_task(
+        Task(
+            task_id="sub_a",
+            parent_task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Wire v14 parser",
+            worker_handoff_packet=sub_b_pkt,
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_a"),
+        sub_b_meta,
+        owner_person_id="person_alice",
+    )
+    tm_a.add_task_query(
+        "sub_a",
+        TaskQuery(
+            task_query_id="pq_real_1",
+            query_type=MessageMetaType.REQUEST,
+            parent_task_id="sub_a",
+            message="Which parser handles v14?",
+        ),
+    )
+    peer_ledger_a.record_question(
+        root_task_id=root_id,
+        question_id="pq_real_1",
+        sender_agent_id="worker_a",
+        sender_agent_type=type_a,
+        target_agent_id="worker_b",
+        target_agent_type=type_a,
+        question_text="Which parser handles v14?",
+        purpose="input",
+        topology="same_type_peers",
+    )
+    bridge_a, _capture_a = _make_real_peer_bridge(
+        tmp_path,
+        db_name="bridge_a.db",
+        agent_id="worker_a",
+        identity=fx["w_a"],
+        runtime_state_store=tm_a.runtime_state_store,
+        team_view_reader=team_view,
+        task_info_lookup=tm_a.get_task_info,
+    )
+    admitted_a: list[MessageEnvelope] = []
+
+    class _SimpleInbox:
+        async def admit_with_replay(
+            self, envelope: MessageEnvelope, *, replay_admission: ReplayAdmission
+        ) -> ReplayStatus:
+            _ = replay_admission
+            admitted_a.append(envelope)
+            return ReplayStatus.NEW
+
+    agent_a = SimpleNamespace(
+        id="worker_a",
+        team_id=TEAM,
+        is_team_lead=False,
+        named_agent_type=type_a,
+        task_manager=tm_a,
+        peer_exchange_ledger=peer_ledger_a,
+        deferred_inbox=_SimpleInbox(),
+        logger=logging.getLogger("test.real_peer.worker_a"),
+    )
+    handler_a = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent_a,
+            team_id=TEAM,
+            agent_id="worker_a",
+            is_lead=False,
+            logger=agent_a.logger,
+            team_custody_repo=None,
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge_a,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+    verified_ans = verify_frame(
+        pub_bytes,
+        arrived_on=_pub_subject,
+        receiver=Receiver(
+            installation=INSTALLATION,
+            runtime="worker-host-1",
+            team=TEAM,
+            target="agent",
+            id="worker_a",
+        ),
+        trust=fx["trust"],
+        replay=lambda _k: None,
+        now=NOW,
+    )
+    decoded_ans = decode_task_answer_envelope(verified_ans, receiver_agent_id="worker_a")
+    handler_a.validate_task_answer(verified_ans, decoded_ans)
+    assert await handler_a.admit_answer(decoded_ans, _replay("m_real_ans_1", kind="task.answer")) is ReplayStatus.NEW
+    assert len(admitted_a) == 1
+    assert peer_ledger_a.has_entries(root_id)
+
+    # 4. Outbound peer answer with a wrong root_task_id is refused by Layer-2 send check and publishes nothing.
+    with pytest.raises(TopologyEdgeNotAllowedError):
+        await bridge_b.send_task_answer(
+            recipient_agent_id="worker_a",
+            question_id="pq_wrong_root",
+            task_id="sub_a",
+            text="Should be refused",
+            peer_edge={
+                "root_task_id": "root_does_not_exist",
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        )
+    assert len(capture_b.published) == 1
+
+    # 5. Nested child handoff packet built from worker_b's WorkLedger keeps Q1 (lead/person clarification)
+    #    and excludes Q2 (colleague peer question answered by worker_b's own model).
+    child_pkt = assemble_worker_handoff_packet(
+        root_task_id=root_id,
+        parent_task_id="sub_b",
+        instructions="Run nested regression check",
+        domain_profile="coding",
+        resolved_intent_version=1,
+        resolved_intent_text="Fix the parser",
+        work_ledger=ledger,
+        parent_handoff_packet=sub_b_pkt,
+    )
+    assert any("Target Python version?" in item and "Python 3.12" in item for item in child_pkt.resolved_clarifications)
+    assert not any("Which parser handles v14?" in item or "Use parser_v14.py" in item for item in child_pkt.resolved_clarifications)
+
+    # 6. Real TaskManager list & queue stayed clean: sub_a was never registered, sub_b stays ACCEPTED & queued,
     #    and a subsequent reassigned sub_a is accepted cleanly.
     assert tm.get_task_info("sub_a") is None
     sub_b_info = tm.get_task_info("sub_b")
@@ -1731,7 +2028,7 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
         owner_person_id="person_alice",
     )
 
-    # 4. Intent stayed untouched: no fake 'Peer exchange scope' row and no false superseding_intent_note on sub_b.
+    # 7. Intent stayed untouched: no fake 'Peer exchange scope' row and no false superseding_intent_note on sub_b.
     assert ledger.get_task(root_id) is None
     assert resolve_request_intent_for_agent(agent, parent_task_id="sub_b", root_task_id=root_id) == (
         1,
@@ -1749,3 +2046,383 @@ async def test_real_universal_agent_peer_question_keeps_queue_intent_and_reply_i
     )
     assert "Peer exchange scope" not in sub_b_asm.prompt
     assert "<superseding_intent_note" not in sub_b_asm.dynamic_prompt
+
+
+@pytest.mark.asyncio
+async def test_peer_question_reply_failures_isolate_waiting_worker_task(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Transient retry, exhausted retries, and wrong model output on a peer reply never alter a WAITING worker task."""
+
+    from unittest.mock import MagicMock, patch
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_messages.enums import ProgressState
+    from storage.work_ledger_sql import LABEL_KIND_QUESTION
+    from strands.agent.agent_result import AgentResult
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_fail_1"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+
+    async def _make_waiting_worker(case_name: str, *, max_auto_attempts: int = 2) -> tuple[Any, TaskManager, WorkLedger, Any, _CaptureJS, Any, list[MessageEnvelope]]:
+        sub_dir = tmp_path / case_name
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        tm = TaskManager(db_path=str(sub_dir / "worker_b.db"))
+        with (
+            patch("custom_agents.strands_agent.Agent"),
+            patch(
+                "custom_agents.strands_agent.UniversalAgent.configure_model",
+                return_value=_approx_model(),
+            ),
+        ):
+            agent = UniversalAgent(
+                id="worker_b",
+                name="worker_b",
+                role="Worker",
+                tools=[],
+                team_id=TEAM,
+                named_agent_type=type_a,
+                is_team_lead=False,
+                task_manager=tm,
+                instance_root=str(sub_dir / "instance_b"),
+                turn_action_outbox={
+                    "max_auto_attempts": max_auto_attempts,
+                    "initial_retry_delay_seconds": 60.0,
+                    "max_retry_delay_seconds": 60.0,
+                    "retry_jitter_ratio": 0.0,
+                },
+            )
+        tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+        tm.runtime_state_store.save_task_runtime(
+            owner_agent_id="worker_b",
+            owner_agent_name="worker_b",
+            team_id=TEAM,
+            owner_named_agent_type=type_a,
+            runtime_state_json=json.dumps({"schema_version": 3}),
+            expect_existing=False,
+            thread_changes=ThreadRecordChanges(
+                upsert_records=(
+                    TaskThreadRecordRow(
+                        team_id=TEAM,
+                        owner_agent_id="worker_b",
+                        task_id="sub_b",
+                        requester_target="agent",
+                        requester_id="lead_1",
+                        requester_role="lead",
+                        person_ref=None,
+                        delivery_ref=None,
+                        delivery_edge=None,
+                        root_task_id=root_id,
+                        parent_task_id=root_id,
+                        origin="delegation",
+                        authority_token_id=None,
+                        authority_bound_type=None,
+                        authority_bound_id=None,
+                        authority_schedule_id=None,
+                        topology="same_type_peers",
+                        intent_version=1,
+                        conversation_id="conv_peer_fail",
+                        status="open",
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    ),
+                )
+            ),
+        )
+        sub_b_pkt = WorkerHandoffPacketV1(
+            root_task_id=root_id,
+            parent_task_id=root_id,
+            intent_version=1,
+            domain_profile="coding",
+            contract_summary="Intent: Fix parser | Assignment: Inspect parser branch",
+        )
+        tm.add_task(
+            Task(
+                task_id="sub_b",
+                parent_task_id=root_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Inspect parser branch",
+                worker_handoff_packet=sub_b_pkt,
+            ),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+            MessageMeta(conversation_id="conv_peer_fail", requester_type=RequesterType.AGENT_REQUESTER),
+            owner_person_id="person_alice",
+        )
+        # Dequeue sub_b and mark it WAITING (waiting for its lead's answer).
+        assert tm.get_next_task_to_process() == "sub_b"
+        tm.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+        assert tm.get_task_info("sub_b").state == ProgressState.WAITING
+        assert tm.get_next_task_to_process() is None
+
+        ledger = WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id="worker_b")
+        ledger.register_task(
+            task_id="sub_b",
+            root_task_id=root_id,
+            intent_version=1,
+            intent_text="Fix parser",
+            durable=True,
+        )
+        bridge, capture = _make_real_peer_bridge(
+            sub_dir,
+            db_name="bridge_b.db",
+            agent_id="worker_b",
+            identity=fx["w_b"],
+            runtime_state_store=tm.runtime_state_store,
+            team_view_reader=team_view,
+            task_info_lookup=tm.get_task_info,
+        )
+        agent.protocol1.work_bridge = bridge
+        admitted: list[MessageEnvelope] = []
+
+        async def _round_trip_admit(
+            envelope: MessageEnvelope, *, replay_admission: ReplayAdmission
+        ) -> ReplayStatus:
+            admitted.append(MessageEnvelope.model_validate(envelope.model_dump(mode="json")))
+            return ReplayStatus.NEW
+
+        agent.deferred_inbox.admit_with_replay = _round_trip_admit  # type: ignore[method-assign]
+        handler = AgentBridgeSetupAndEscalationHandler(
+            SimpleNamespace(
+                agent=agent,
+                team_id=TEAM,
+                agent_id="worker_b",
+                is_lead=False,
+                logger=agent.logger,
+                team_custody_repo=None,
+                replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+                person_resolver=lambda _r: None,
+                bridge=bridge,
+                resolve_team_lead_id=lambda: "lead_1",
+            ),
+            custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+            on_admitted=lambda: None,
+        )
+        return agent, tm, ledger, bridge, capture, handler, admitted
+
+    def _assert_waiting_sub_b_untouched(tm: TaskManager) -> None:
+        info = tm.get_task_info("sub_b")
+        assert info is not None
+        assert info.state == ProgressState.WAITING
+        assert tm.get_next_task_to_process() is None
+        assert tm.task_state.runtime_resume_directives.get("sub_b") is None
+
+    # --- Case 1: One transient send failure, then automatic retry succeeds ---
+    agent1, tm1, ledger1, bridge1, capture1, handler1, admitted1 = await _make_waiting_worker("transient_once")
+    q1 = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_retry_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Which branch?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler1.handle_task_question(
+        decode_agent_task_question(q1, receiver_agent_id="worker_b"),
+        q1,
+        _replay("m_fail_1"),
+    ) is ReplayStatus.NEW
+
+    real_send_1 = bridge1.send_task_answer
+    send_attempts_1 = 0
+
+    async def _fail_once_then_send(**kwargs: Any) -> Any:
+        nonlocal send_attempts_1
+        send_attempts_1 += 1
+        if send_attempts_1 == 1:
+            raise ConnectionError("transient transport error")
+        return await real_send_1(**kwargs)
+
+    bridge1.send_task_answer = _fail_once_then_send  # type: ignore[method-assign]
+
+    async def _valid_reply_model(turn: Any) -> None:
+        turn.result = AgentResult(
+            stop_reason="end_turn",
+            message={"role": "assistant", "content": [{"text": "Use v14"}]},
+            metrics=MagicMock(),
+            state={},
+            structured_output=ModelWorkerTurnDecision.model_validate(
+                {
+                    "summary_for_history": "Answered peer question",
+                    "actions": [
+                        {
+                            "action_type": "task_query",
+                            "task_query": {"query_type": "response", "message": "Use v14"},
+                        }
+                    ],
+                }
+            ),
+        )
+
+    agent1.turn_executor._invoke_model = _valid_reply_model  # type: ignore[method-assign]
+    await _handle_task_query_message(
+        agent1, admitted1[0].msg_content, admitted1[0].msg_header, admitted1[0].msg_meta
+    )
+    assert send_attempts_1 == 1
+    assert len(capture1.published) == 0
+    _assert_waiting_sub_b_untouched(tm1)
+    q1_lbl = ledger1.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_retry_1", task_id="sub_b"
+    )
+    assert q1_lbl is not None and q1_lbl.state == "open"
+
+    def _make_retries_due(agent_obj: Any, tm: TaskManager) -> None:
+        for timer in list(agent_obj.pending_work.timers):
+            timer.cancel()
+        agent_obj.pending_work.timers.clear()
+        future_now = datetime.now(timezone.utc) + timedelta(minutes=5)
+        due_ts = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        for rec in tm.runtime_operations_coordinator.due_turn_action_retry_records(now=future_now):
+            tm.runtime_operations_coordinator.mark_turn_action_record(
+                rec.action_id,
+                next_retry_at=due_ts,
+            )
+
+    # Drain automatic retry: reconstructs original peer TaskQuery(REQUEST) + peer_edge and publishes.
+    _make_retries_due(agent1, tm1)
+    assert await agent1.drain_due_turn_action_outbox() is True
+    assert send_attempts_1 == 2
+    assert len(capture1.published) == 1
+    _assert_waiting_sub_b_untouched(tm1)
+    q1_lbl_after = ledger1.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_retry_1", task_id="sub_b"
+    )
+    assert q1_lbl_after is not None and q1_lbl_after.state == "answered"
+
+    # --- Case 2: Every send fails -> retries exhaust, question closes with warning, sub_b stays WAITING ---
+    agent2, tm2, ledger2, bridge2, capture2, handler2, admitted2 = await _make_waiting_worker(
+        "always_fail", max_auto_attempts=2
+    )
+    q2 = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_exhaust_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Still failing?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler2.handle_task_question(
+        decode_agent_task_question(q2, receiver_agent_id="worker_b"),
+        q2,
+        _replay("m_fail_2"),
+    ) is ReplayStatus.NEW
+
+    async def _always_fail_send(**kwargs: Any) -> Any:
+        _ = kwargs
+        raise ConnectionError("persistent transport outage")
+
+    bridge2.send_task_answer = _always_fail_send  # type: ignore[method-assign]
+    agent2.turn_executor._invoke_model = _valid_reply_model  # type: ignore[method-assign]
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await _handle_task_query_message(
+            agent2, admitted2[0].msg_content, admitted2[0].msg_header, admitted2[0].msg_meta
+        )
+        _assert_waiting_sub_b_untouched(tm2)
+        _make_retries_due(agent2, tm2)
+        assert await agent2.drain_due_turn_action_outbox() is True
+
+    assert len(capture2.published) == 0
+    _assert_waiting_sub_b_untouched(tm2)
+    q2_lbl = ledger2.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_exhaust_1", task_id="sub_b"
+    )
+    assert q2_lbl is not None and q2_lbl.state == "closed"
+    assert any("event=peer_question_reply_failed_closed" in rec.message for rec in caplog.records)
+
+    # --- Case 3: Wrong model output (TaskQuery REQUEST instead of RESPONSE) closes question, sub_b stays WAITING ---
+    agent3, tm3, ledger3, _bridge3, capture3, handler3, admitted3 = await _make_waiting_worker("wrong_output")
+    q3 = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_wrong_out_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Wrong model output test?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    assert await handler3.handle_task_question(
+        decode_agent_task_question(q3, receiver_agent_id="worker_b"),
+        q3,
+        _replay("m_fail_3"),
+    ) is ReplayStatus.NEW
+
+    async def _wrong_output_model(turn: Any) -> None:
+        turn.result = AgentResult(
+            stop_reason="end_turn",
+            message={"role": "assistant", "content": [{"text": "Ask back"}]},
+            metrics=MagicMock(),
+            state={},
+            structured_output=ModelWorkerTurnDecision.model_validate(
+                {
+                    "summary_for_history": "Wrongly emitted request",
+                    "actions": [
+                        {
+                            "action_type": "task_query",
+                            "task_query": {
+                                "query_type": "request",
+                                "message": "Can you clarify?",
+                            },
+                        }
+                    ],
+                }
+            ),
+        )
+
+    agent3.turn_executor._invoke_model = _wrong_output_model  # type: ignore[method-assign]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await _handle_task_query_message(
+            agent3, admitted3[0].msg_content, admitted3[0].msg_header, admitted3[0].msg_meta
+        )
+    assert len(capture3.published) == 0
+    _assert_waiting_sub_b_untouched(tm3)
+    q3_lbl = ledger3.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="pq_wrong_out_1", task_id="sub_b"
+    )
+    assert q3_lbl is not None and q3_lbl.state == "closed"
+    assert any("event=peer_question_reply_failed_closed" in rec.message for rec in caplog.records)

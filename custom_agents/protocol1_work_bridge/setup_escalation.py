@@ -334,18 +334,18 @@ class AgentBridgeSetupAndEscalationHandler:
             )
             raise DeliveryRefused("not_holder", task_id=decoded.task_id)
 
+    def _bridge_thread_store(self) -> Any:
+        bridge = self._ctx.bridge
+        if bridge is None:
+            return None
+        return bridge.thread_store
+
     def _expected_peer_responder_id(
         self,
         *,
         question_id: str,
         root_task_id: Optional[str],
     ) -> Optional[str]:
-        thread_store = getattr(self._ctx.bridge, "thread_record_store", None) if self._ctx.bridge is not None else None
-        if thread_store is not None and callable(getattr(thread_store, "get_question", None)):
-            q_row = thread_store.get_question(question_id)
-            peer_id = str(getattr(q_row, "peer_id", "") or "").strip() if q_row is not None else ""
-            if peer_id:
-                return peer_id
         peer_ledger = getattr(self._ctx.agent, "peer_exchange_ledger", None)
         if peer_ledger is not None and root_task_id and callable(getattr(peer_ledger, "get_entries", None)):
             for entry in peer_ledger.get_entries(root_task_id):
@@ -353,13 +353,19 @@ class AgentBridgeSetupAndEscalationHandler:
                     target_id = str(getattr(entry, "target_agent_id", "") or "").strip()
                     if target_id:
                         return target_id
+        thread_store = self._bridge_thread_store()
+        if thread_store is not None and callable(getattr(thread_store, "get_question", None)):
+            q_row = thread_store.get_question(question_id)
+            peer_id = str(getattr(q_row, "peer_id", "") or "").strip() if q_row is not None else ""
+            if peer_id:
+                return peer_id
         return None
 
     def _get_thread_record(self, task_id: str) -> Optional[Any]:
-        thread_store = getattr(self._ctx.bridge, "thread_record_store", None) if self._ctx.bridge is not None else None
+        thread_store = self._bridge_thread_store()
         if thread_store is None:
             return None
-        getter = getattr(thread_store, "get", None) or getattr(thread_store, "get_record", None)
+        getter = getattr(thread_store, "get", None)
         if not callable(getter):
             return None
         rec = getter(task_id)
@@ -391,7 +397,7 @@ class AgentBridgeSetupAndEscalationHandler:
         rec = self._get_thread_record(task_id)
         if rec is not None and getattr(rec, "topology", None):
             return str(rec.topology).strip()
-        thread_store = getattr(self._ctx.bridge, "thread_record_store", None) if self._ctx.bridge is not None else None
+        thread_store = self._bridge_thread_store()
         if thread_store is not None and root_task_id and callable(getattr(thread_store, "find_by_root_task_id", None)):
             root_rec = thread_store.find_by_root_task_id(root_task_id)
             if root_rec is not None and getattr(root_rec, "topology", None):
@@ -408,7 +414,7 @@ class AgentBridgeSetupAndEscalationHandler:
         """
 
         agent = self._ctx.agent
-        thread_store = getattr(self._ctx.bridge, "thread_record_store", None) if self._ctx.bridge is not None else None
+        thread_store = self._bridge_thread_store()
         if thread_store is not None and callable(getattr(thread_store, "find_by_root_task_id", None)):
             rec = await asyncio.to_thread(thread_store.find_by_root_task_id, root_task_id)
             if rec is not None:
@@ -785,13 +791,8 @@ class AgentBridgeSetupAndEscalationHandler:
                 question_text=decoded.text,
                 local_task_id=local_task_id,
             )
-            if self._ctx.bridge is not None:
-                await self._ctx.bridge._apply_registry_ledger_effect(
-                    "task.question",
-                    verified,
-                    event_id=f"task.question:{decoded.question_id}",
-                    task_id=decoded.task_id,
-                )
+            # Peer questions keep one durable label under this worker's own local_task_id
+            # (never writing ledger rows or owed_question waits under the asker's task id).
             peer_status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
                 decoded.task_query_envelope,
                 replay_admission=replay_admission,

@@ -4147,6 +4147,10 @@ class UniversalAgent(BaseModel):
             or due_record.source_task_id
         )
         coordinator = self.get_runtime_coordinator()
+        is_peer_batch = any(
+            isinstance((getattr(rec, "payload_json", None) or {}).get("peer_question_context"), dict)
+            for rec in records
+        )
         lease = None
         try:
             lease = await self.task_manager.operations_runtime.run(
@@ -4167,14 +4171,19 @@ class UniversalAgent(BaseModel):
                         status="pending",
                     )
                 action = self._turn_action_from_outbox_record(record)
+                retry_content, retry_header, retry_meta = (
+                    await turn_action_outbox_runtime.reconstruct_retry_incoming_context(
+                        self, record, source_info
+                    )
+                )
                 await turn_action_outbox_runtime._execute_turn_action_with_recovery(
                     self,
                     batch_id=batch.batch_id,
                     record_id=record.action_id,
                     action=action,
-                    incoming_content=source_info.task,
-                    incoming_header=source_info.header,
-                    incoming_meta=source_info.meta,
+                    incoming_content=retry_content,
+                    incoming_header=retry_header,
+                    incoming_meta=retry_meta,
                 )
                 await self.task_manager.operations_runtime.run(
                     coordinator.interrupt_if_requested,
@@ -4193,6 +4202,7 @@ class UniversalAgent(BaseModel):
                 root_task_id=root_task_id,
                 batch_id=batch.batch_id,
                 status="completed",
+                project_state=not is_peer_batch,
             )
             return True
         except TurnActionRecoveryScheduled:
@@ -4204,6 +4214,7 @@ class UniversalAgent(BaseModel):
                     batch_id=batch.batch_id,
                     # This attempt failed; the outbox owns the pending retry.
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
             return True
         except RuntimeBatchInterrupted:
@@ -4214,12 +4225,14 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="interrupted",
+                    project_state=not is_peer_batch,
                 )
             return True
         except TurnActionRefused as refused:
             # A refused action (a repeated final answer, ua_kernel.turn_errors)
             # ends its task here as in a turn: re-raised, it left the task RETRYING
-            # with the main slot held, and nobody was told.
+            # with the main slot held, and nobody was told. Peer-reply failures stay
+            # isolated to the peer question and never fail the worker's own task.
             if lease is not None:
                 await self.task_manager.operations_runtime.run(
                     coordinator.complete_batch,
@@ -4227,8 +4240,10 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
-            await fail_task_after_turn_error(self, due_record.source_task_id, source_info, refused)
+            if not is_peer_batch:
+                await fail_task_after_turn_error(self, due_record.source_task_id, source_info, refused)
             return True
         except Exception:
             if lease is not None:
@@ -4238,6 +4253,7 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
             raise
         return False
