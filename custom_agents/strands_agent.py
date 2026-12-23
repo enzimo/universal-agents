@@ -1012,6 +1012,11 @@ class UniversalAgent(BaseModel):
         default=None,
         description="Optional workload profile declared on the agent's catalog definition.",
     )
+    peer_exchange_ledger: Optional[Any] = Field(
+        default=None,
+        exclude=True,
+        description="Root-scoped Protocol 1.3 peer exchange ledger discarded when each root task closes.",
+    )
     context_compaction_max_active_history_tokens: Optional[int] = Field(
         default=CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
         description="Optional explicit active-history token ceiling that triggers batch compaction.",
@@ -1636,7 +1641,13 @@ class UniversalAgent(BaseModel):
                 review_job_sink=self._dispatch_memory_review_job,
             )
         from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
+        from custom_agents.context_engine.peer_exchange_ledger import PeerExchangeLedger
         from runtime_settings.knowledge import knowledge_settings
+
+        if getattr(self, "peer_exchange_ledger", None) is None:
+            self.peer_exchange_ledger = PeerExchangeLedger()
+        if self.task_manager is not None:
+            self.task_manager.peer_exchange_ledger = self.peer_exchange_ledger
 
         kb_catalog_cfg = KnowledgeCatalogConfig.from_raw(
             knowledge_settings(self.knowledge_config).catalog.model_dump()
@@ -1661,6 +1672,12 @@ class UniversalAgent(BaseModel):
             named_agent_type=self.named_agent_type,
             team_id=self.team_id,
             workload_profile=self.context_compaction_workload_profile,
+            explicit_workload_profile_override=(
+                "context_compaction_workload_profile" in self.model_fields_set
+            ),
+            agent_definition_workload_profile=self.agent_definition_workload_profile,
+            access_role=getattr(self, "access_role", None),
+            peer_exchange_ledger=self.peer_exchange_ledger,
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),

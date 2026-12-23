@@ -596,6 +596,14 @@ def _load_authorized_objective(
         return None, None, False
 
     if obj is None:
+        if from_parent_packet:
+            logger.info(
+                "Preserved already-verified objective_id from parent/prior handoff packet because no local ObjectiveRecord was found. "
+                "event=worker_handoff_objective_preserved_from_packet task_id=%s objective_id=%s",
+                task_id,
+                clean_obj_id,
+            )
+            return None, clean_obj_id, False
         logger.warning(
             "Omitted unverified objective_id from worker handoff packet because no matching authorized ObjectiveRecord was found. "
             "event=worker_handoff_objective_not_found task_id=%s objective_id=%s",
@@ -986,6 +994,47 @@ def _collect_plan_or_digest_items(
                 )
 
 
+def _clean_clause_value(value: Any, *, max_chars: int) -> str:
+    """Sanitize a single contract clause value so it never contains the ' | ' clause delimiter."""
+
+    cleaned = _clean_text(value, max_chars=max_chars)
+    if not cleaned:
+        return ""
+    while " | " in cleaned:
+        cleaned = cleaned.replace(" | ", " / ")
+    return cleaned[:max_chars]
+
+
+def _select_best_intent(
+    *,
+    local_version: int,
+    local_text: Optional[str],
+    parent_packet: Optional[WorkerHandoffPacketV1],
+    parent_clauses: Mapping[str, str],
+    prior_packet: Optional[WorkerHandoffPacketV1],
+    prior_clauses: Mapping[str, str],
+) -> tuple[int, Optional[str]]:
+    """Choose intent once as the highest version across local, parent, and prior (local wins ties)."""
+
+    candidates: list[tuple[int, int, str]] = []
+    if local_text:
+        candidates.append((max(0, int(local_version)), 2, local_text))
+    if parent_packet is not None and parent_clauses.get("intent"):
+        candidates.append((max(0, int(parent_packet.intent_version or 0)), 1, parent_clauses["intent"]))
+    if prior_packet is not None and prior_clauses.get("intent"):
+        candidates.append((max(0, int(prior_packet.intent_version or 0)), 0, prior_clauses["intent"]))
+    if candidates:
+        best_ver, _rank, best_text = max(candidates, key=lambda item: (item[0], item[1]))
+        return best_ver, f"Intent: {_clean_clause_value(best_text, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
+    # Preserve the highest nonzero version only if a fallback packet carried objective/constraints.
+    fallback_vers = [
+        max(0, int(pkt.intent_version or 0))
+        for pkt, cl in ((parent_packet, parent_clauses), (prior_packet, prior_clauses))
+        if pkt is not None and (cl.get("objective") or cl.get("constraints"))
+    ]
+    return (max(fallback_vers) if fallback_vers else 0), None
+
+
 def _compose_contract_summary(
     *,
     intent_clause: Optional[str],
@@ -997,16 +1046,9 @@ def _compose_contract_summary(
     """Compose a bounded ``contract_summary`` giving assignment and constraints reserved shares."""
 
     parts: list[str] = []
-    if intent_clause:
-        parts.append(intent_clause)
-    if objective_clause:
-        parts.append(objective_clause)
-    if constraints_clause:
-        parts.append(constraints_clause)
-    if plan_clause:
-        parts.append(plan_clause)
-    if assignment_clause:
-        parts.append(assignment_clause)
+    for raw_clause in (intent_clause, objective_clause, constraints_clause, plan_clause, assignment_clause):
+        if raw_clause:
+            parts.append(raw_clause.replace(" | ", " / "))
 
     joined = " | ".join(parts)
     if not joined:
@@ -1026,10 +1068,11 @@ def _compose_contract_summary(
     for clause, cap in budget_map:
         if not clause:
             continue
-        if len(clause) > cap:
-            compact.append(clause[: cap - 1].rstrip() + "…")
+        safe_clause = clause.replace(" | ", " / ")
+        if len(safe_clause) > cap:
+            compact.append(safe_clause[: cap - 1].rstrip() + "…")
         else:
-            compact.append(clause)
+            compact.append(safe_clause)
     out = " | ".join(compact)
     if len(out) > MAX_HANDOFF_CONTRACT_CHARS:
         out = out[: MAX_HANDOFF_CONTRACT_CHARS - 1].rstrip() + "…"
@@ -1112,15 +1155,19 @@ def assemble_worker_handoff_packet(
             local_intent_version = 0
             local_intent_text = root_stmt
 
-    fallback_packet = parent_handoff_packet or prior_handoff_packet
+    fallback_packets = tuple(pkt for pkt in (parent_handoff_packet, prior_handoff_packet) if pkt is not None)
     explicit_obj_id = str(objective_id or "").strip() or None
-    fallback_pkt_obj_id = (
-        str(fallback_packet.objective_id or "").strip() or None
-        if fallback_packet is not None
-        else None
+    verified_pkt_obj_ids = {
+        str(pkt.objective_id).strip()
+        for pkt in fallback_packets
+        if getattr(pkt, "objective_id", None) and str(pkt.objective_id).strip()
+    }
+    first_pkt_obj_id = next(
+        (str(pkt.objective_id).strip() for pkt in fallback_packets if getattr(pkt, "objective_id", None) and str(pkt.objective_id).strip()),
+        None,
     )
-    requested_obj_id = explicit_obj_id or fallback_pkt_obj_id
-    came_from_verified_packet = bool(fallback_pkt_obj_id and requested_obj_id == fallback_pkt_obj_id)
+    requested_obj_id = explicit_obj_id or first_pkt_obj_id
+    came_from_verified_packet = bool(requested_obj_id and requested_obj_id in verified_pkt_obj_ids)
 
     objective, authorized_obj_id, objective_refused = _load_authorized_objective(
         objective_repository,
@@ -1132,16 +1179,6 @@ def assemble_worker_handoff_packet(
         task_id=clean_parent,
         logger=log,
     )
-    # On redispatch or nested delegation when the local store has no record for an already-verified
-    # parent/prior objective_id (and ownership was NOT refused), preserve the verified ID.
-    if (
-        authorized_obj_id is None
-        and not objective_refused
-        and came_from_verified_packet
-        and fallback_pkt_obj_id
-        and is_valid_handoff_record_id(fallback_pkt_obj_id)
-    ):
-        authorized_obj_id = fallback_pkt_obj_id
 
     plan = _load_authorized_plan(
         plan_repository,
@@ -1154,43 +1191,32 @@ def assemble_worker_handoff_packet(
         logger=log,
     )
 
-    # Parse structured clauses from parent/prior packets so local ledger intent only replaces
-    # the Intent clause (when strictly newer or equal), NEVER erasing parent Objective/Constraints.
-    fallback_clauses = _parse_contract_clauses(fallback_packet.contract_summary) if fallback_packet is not None else {}
-    fallback_ver = int(fallback_packet.intent_version or 0) if fallback_packet is not None else 0
+    parent_clauses = _parse_contract_clauses(parent_handoff_packet.contract_summary) if parent_handoff_packet is not None else {}
+    prior_clauses = _parse_contract_clauses(prior_handoff_packet.contract_summary) if prior_handoff_packet is not None else {}
 
-    intent_version = 0
-    intent_clause: Optional[str] = None
-    if local_intent_text and (
-        fallback_packet is None
-        or local_intent_version > fallback_ver
-        or (local_intent_version == fallback_ver and not fallback_clauses.get("intent"))
-        or (local_intent_version == fallback_ver and local_intent_text)
-    ):
-        if fallback_packet is not None and local_intent_version < fallback_ver and fallback_clauses.get("intent"):
-            intent_version = fallback_ver
-            intent_clause = f"Intent: {_clean_text(fallback_clauses['intent'], max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
-        else:
-            intent_version = max(local_intent_version, fallback_ver if fallback_clauses.get("intent") else 0)
-            intent_clause = f"Intent: {_clean_text(local_intent_text, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
-    elif fallback_packet is not None and fallback_clauses.get("intent"):
-        intent_version = fallback_ver
-        intent_clause = f"Intent: {_clean_text(fallback_clauses['intent'], max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
-    elif fallback_packet is not None and fallback_ver > 0 and (
-        fallback_clauses.get("objective") or fallback_clauses.get("constraints")
-    ):
-        intent_version = fallback_ver
+    intent_version, intent_clause = _select_best_intent(
+        local_version=local_intent_version,
+        local_text=local_intent_text,
+        parent_packet=parent_handoff_packet,
+        parent_clauses=parent_clauses,
+        prior_packet=prior_handoff_packet,
+        prior_clauses=prior_clauses,
+    )
 
+    # When ObjectiveRecord loads cleanly, treat its outcome, constraints, and non-goals as
+    # authoritative (including when empty — never resurrect removed constraints/non-goals).
+    # Backfill from parent/prior packets ONLY when objective could not be loaded (and was not
+    # refused for ownership) AND only from packets targeting the same objective_id.
     objective_clause: Optional[str] = None
     constraints_clause: Optional[str] = None
     if objective is not None:
-        outcome = _clean_text(getattr(objective, "desired_outcome", None), max_chars=_CONTRACT_OBJECTIVE_MAX_CHARS)
+        outcome = _clean_clause_value(getattr(objective, "desired_outcome", None), max_chars=_CONTRACT_OBJECTIVE_MAX_CHARS)
         if outcome:
             objective_clause = f"Objective: {outcome}"
         constraints = [
-            _clean_text(c, max_chars=90)
+            _clean_clause_value(c, max_chars=90)
             for c in (getattr(objective, "constraints", None) or ())
-            if _clean_text(c, max_chars=90)
+            if _clean_clause_value(c, max_chars=90)
         ]
         if constraints:
             joined_constraints = "; ".join(constraints[:4])
@@ -1204,14 +1230,21 @@ def assemble_worker_handoff_packet(
                 _clean_text(ng, max_chars=MAX_HANDOFF_NON_GOAL_CHARS),
                 limit=MAX_HANDOFF_NON_GOALS,
             )
-    if objective_clause is None and not objective_refused and fallback_clauses.get("objective"):
-        objective_clause = f"Objective: {_clean_text(fallback_clauses['objective'], max_chars=_CONTRACT_OBJECTIVE_MAX_CHARS)}"
-    if constraints_clause is None and not objective_refused and fallback_clauses.get("constraints"):
-        constraints_clause = f"Constraints: {_clean_text(fallback_clauses['constraints'], max_chars=_CONTRACT_CONSTRAINTS_MAX_CHARS)}"
+    elif not objective_refused:
+        for fb_pkt, fb_clauses in ((parent_handoff_packet, parent_clauses), (prior_handoff_packet, prior_clauses)):
+            if fb_pkt is None:
+                continue
+            pkt_obj_id = str(fb_pkt.objective_id or "").strip() or None
+            if requested_obj_id and pkt_obj_id != requested_obj_id:
+                continue
+            if objective_clause is None and fb_clauses.get("objective"):
+                objective_clause = f"Objective: {_clean_clause_value(fb_clauses['objective'], max_chars=_CONTRACT_OBJECTIVE_MAX_CHARS)}"
+            if constraints_clause is None and fb_clauses.get("constraints"):
+                constraints_clause = f"Constraints: {_clean_clause_value(fb_clauses['constraints'], max_chars=_CONTRACT_CONSTRAINTS_MAX_CHARS)}"
 
     plan_clause: Optional[str] = None
     if plan is not None:
-        plan_goal = _clean_text(getattr(plan, "goal_summary", None), max_chars=_CONTRACT_PLAN_MAX_CHARS)
+        plan_goal = _clean_clause_value(getattr(plan, "goal_summary", None), max_chars=_CONTRACT_PLAN_MAX_CHARS)
         if plan_goal and plan_goal not in f"{intent_clause or ''} {objective_clause or ''}":
             plan_clause = f"Plan: {plan_goal}"
         _collect_plan_or_digest_items(
@@ -1221,10 +1254,17 @@ def assemble_worker_handoff_packet(
             rejected=rejected,
             seen_rejected=seen_rejected,
         )
-    elif fallback_clauses.get("plan"):
-        fb_plan = _clean_text(fallback_clauses["plan"], max_chars=_CONTRACT_PLAN_MAX_CHARS)
-        if fb_plan and fb_plan not in f"{intent_clause or ''} {objective_clause or ''}":
-            plan_clause = f"Plan: {fb_plan}"
+    elif not objective_refused:
+        for fb_pkt, fb_clauses in ((parent_handoff_packet, parent_clauses), (prior_handoff_packet, prior_clauses)):
+            if fb_pkt is None or not fb_clauses.get("plan"):
+                continue
+            pkt_obj_id = str(fb_pkt.objective_id or "").strip() or None
+            if requested_obj_id and pkt_obj_id and pkt_obj_id != requested_obj_id:
+                continue
+            fb_plan = _clean_clause_value(fb_clauses["plan"], max_chars=_CONTRACT_PLAN_MAX_CHARS)
+            if fb_plan and fb_plan not in f"{intent_clause or ''} {objective_clause or ''}":
+                plan_clause = f"Plan: {fb_plan}"
+                break
 
     if parent_task is not None and getattr(parent_task, "execution_digest", None) is not None:
         _collect_plan_or_digest_items(
@@ -1236,16 +1276,22 @@ def assemble_worker_handoff_packet(
         )
 
     # Backfill remaining capacity from parent_handoff_packet / prior_handoff_packet AFTER newer local store entries.
-    for fb_pkt in (parent_handoff_packet, prior_handoff_packet):
-        if fb_pkt is None:
-            continue
-        for item in fb_pkt.non_goals:
-            _append_unique(
-                non_goals,
-                seen_non_goals,
-                _clean_text(item, max_chars=MAX_HANDOFF_NON_GOAL_CHARS),
-                limit=MAX_HANDOFF_NON_GOALS,
-            )
+    # Never resurrect removed non-goals when ObjectiveRecord loaded, when objective was refused, or across different objectives.
+    for fb_pkt in fallback_packets:
+        pkt_obj_id = str(fb_pkt.objective_id or "").strip() or None
+        can_backfill_non_goals = (
+            objective is None
+            and not objective_refused
+            and (not requested_obj_id or pkt_obj_id == requested_obj_id)
+        )
+        if can_backfill_non_goals:
+            for item in fb_pkt.non_goals:
+                _append_unique(
+                    non_goals,
+                    seen_non_goals,
+                    _clean_text(item, max_chars=MAX_HANDOFF_NON_GOAL_CHARS),
+                    limit=MAX_HANDOFF_NON_GOALS,
+                )
         for item in fb_pkt.resolved_clarifications:
             _append_unique(
                 clarifications,
@@ -1261,7 +1307,7 @@ def assemble_worker_handoff_packet(
                 limit=MAX_HANDOFF_REJECTED_APPROACHES,
             )
 
-    clean_instructions = _clean_text(instructions, max_chars=_CONTRACT_ASSIGNMENT_MAX_CHARS)
+    clean_instructions = _clean_clause_value(instructions, max_chars=_CONTRACT_ASSIGNMENT_MAX_CHARS)
     assignment_clause = f"Assignment: {clean_instructions}" if clean_instructions else None
 
     contract_summary = _compose_contract_summary(
@@ -1286,10 +1332,9 @@ def assemble_worker_handoff_packet(
     )
 
     anchor_hints: list[str] = []
-    for fb_pkt in (parent_handoff_packet, prior_handoff_packet):
-        if fb_pkt is not None and fb_pkt.workspace_anchor is not None:
-            if fb_pkt.workspace_anchor.repo_rel_path:
-                anchor_hints.append(fb_pkt.workspace_anchor.repo_rel_path)
+    for fb_pkt in fallback_packets:
+        if fb_pkt.workspace_anchor is not None and fb_pkt.workspace_anchor.repo_rel_path:
+            anchor_hints.append(fb_pkt.workspace_anchor.repo_rel_path)
     for handle in artifact_handles:
         if handle.storage_path:
             anchor_hints.append(handle.storage_path)
@@ -1313,8 +1358,11 @@ def assemble_worker_handoff_packet(
         candidate_hints=anchor_hints,
         logger=log,
     )
-    if workspace_anchor is None and fallback_packet is not None:
-        workspace_anchor = fallback_packet.workspace_anchor
+    if workspace_anchor is None:
+        for fb_pkt in fallback_packets:
+            if fb_pkt.workspace_anchor is not None:
+                workspace_anchor = fb_pkt.workspace_anchor
+                break
 
     inherited_taint = _collect_inherited_taint(
         conversation_store=conversation_store,

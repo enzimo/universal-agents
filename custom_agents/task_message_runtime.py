@@ -1095,6 +1095,70 @@ async def _handle_task_query_for_parent(
     parent_task_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, parent_task_id
     )
+    if task_query_msg.query_type == MessageMetaType.REQUEST:
+        from custom_agents.protocol1_delegation import (
+            load_trusted_peer_question_metadata,
+            sanitize_wire_peer_edge,
+        )
+
+        peer_edge_meta = getattr(incoming_msg_meta, "peer_edge", None)
+        is_peer_req = isinstance(peer_edge_meta, dict) and bool(peer_edge_meta.get("answering_peer_question"))
+        if not is_peer_req:
+            trusted_peer = await asyncio.to_thread(
+                load_trusted_peer_question_metadata,
+                self,
+                question_id=task_query_msg.task_query_id,
+            )
+            if isinstance(trusted_peer, dict) and isinstance(trusted_peer.get("peer_edge"), dict):
+                restored_edge = {
+                    **sanitize_wire_peer_edge(trusted_peer["peer_edge"], swap_endpoints=False),
+                    "answering_peer_question": True,
+                    "sender_agent_id": str(
+                        trusted_peer.get("sender_agent_id")
+                        or getattr(incoming_msg_header, "from_agent_id", "")
+                        or ""
+                    ),
+                    "asking_task_id": str(trusted_peer.get("asking_task_id") or parent_task_id),
+                    "purpose_type": str(trusted_peer.get("purpose_type") or "input"),
+                }
+                incoming_msg_meta = incoming_msg_meta.model_copy(
+                    update={"peer_edge": restored_edge}, deep=True
+                )
+                peer_edge_meta = restored_edge
+                is_peer_req = True
+                peer_ledger = getattr(self, "peer_exchange_ledger", None)
+                if peer_ledger is not None and restored_edge.get("root_task_id"):
+                    peer_ledger.record_question(
+                        root_task_id=str(restored_edge["root_task_id"]),
+                        question_id=task_query_msg.task_query_id,
+                        sender_agent_id=restored_edge["sender_agent_id"],
+                        sender_agent_type=str(restored_edge.get("sender_agent_type") or ""),
+                        target_agent_id=str(getattr(self, "id", "") or ""),
+                        target_agent_type=str(restored_edge.get("target_agent_type") or getattr(self, "named_agent_type", "") or ""),
+                        question_text=str(task_query_msg.message or trusted_peer.get("question_text") or ""),
+                        purpose=restored_edge["purpose_type"],
+                        topology=str(restored_edge.get("topology") or "all_peers"),
+                        finding_refs=restored_edge.get("finding_refs") or (),
+                    )
+        if is_peer_req:
+            self.logger.info(
+                "[%s] Processing verified peer TaskQuery REQUEST %s under worker_peer profile for root_task_id=%s.",
+                self.id,
+                task_query_msg.task_query_id,
+                (peer_edge_meta or {}).get("root_task_id", "-"),
+            )
+            peer_return_query: TaskQuery = await self.process_llm_interaction(
+                msg_content=task_query_msg,
+                msg_header=incoming_msg_header,
+                msg_meta=incoming_msg_meta,
+            )
+            self.logger.info(
+                "[%s] Generated peer TaskQuery RESPONSE: [%s]",
+                self.id,
+                peer_return_query.task_query_id,
+            )
+            return
+
     if not parent_task_info:
         from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 

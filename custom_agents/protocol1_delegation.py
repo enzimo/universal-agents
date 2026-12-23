@@ -18,8 +18,10 @@ from __future__ import annotations
 
 from ua_kernel.agent_constants import LONG_TEXT_MAX
 
+from collections import OrderedDict
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Optional, Sequence, cast
@@ -1404,6 +1406,207 @@ class DecodedAgentTaskQuestion:
     setup_need: Optional[str] = None
     deadline: Optional[str] = None
     assumption: Optional[dict[str, Any]] = None
+    peer_edge: Optional[dict[str, Any]] = None
+
+
+def sanitize_wire_peer_edge(
+    peer_edge: Mapping[str, Any],
+    *,
+    swap_endpoints: bool = False,
+) -> dict[str, Any]:
+    """Return a schema-valid Protocol 1.3 ``peer_edge`` dict, optionally swapping sender/target types for replies."""
+
+    root_task_id = str(peer_edge.get("root_task_id") or "").strip()
+    topology = str(peer_edge.get("topology") or "").strip()
+    sender_type = str(peer_edge.get("sender_agent_type") or "").strip()
+    target_type = str(peer_edge.get("target_agent_type") or "").strip()
+    if swap_endpoints:
+        sender_type, target_type = target_type, sender_type
+    cleaned: dict[str, Any] = {
+        "root_task_id": root_task_id,
+        "topology": topology,
+        "sender_agent_type": sender_type,
+        "target_agent_type": target_type,
+    }
+    raw_refs = peer_edge.get("finding_refs")
+    if isinstance(raw_refs, Sequence) and not isinstance(raw_refs, (str, bytes)):
+        refs = [dict(item) for item in raw_refs if isinstance(item, Mapping)]
+        if refs:
+            cleaned["finding_refs"] = refs[:MAX_LIST_ITEMS]
+    return cleaned
+
+
+_TRUSTED_PEER_QUESTION_CACHE_LOCK = threading.Lock()
+_TRUSTED_PEER_QUESTION_CACHE: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+_MAX_TRUSTED_PEER_QUESTION_CACHE = 512
+
+
+def _trusted_peer_cache_key(agent: Any, question_id: str) -> tuple[str, str, str]:
+    task_manager = getattr(agent, "task_manager", None)
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    return (team_id, agent_id, str(question_id or "").strip())
+
+
+def clear_trusted_peer_question_cache_for_agent(agent: Any) -> None:
+    """Clear in-memory cached peer-question metadata for ``agent`` (used in restart tests)."""
+
+    task_manager = getattr(agent, "task_manager", None)
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        for key in [k for k in _TRUSTED_PEER_QUESTION_CACHE if k[0] == team_id and k[1] == agent_id]:
+            _TRUSTED_PEER_QUESTION_CACHE.pop(key, None)
+
+
+def persist_trusted_peer_question_metadata(
+    agent: Any,
+    *,
+    question_id: str,
+    root_task_id: str,
+    asking_task_id: str,
+    sender_agent_id: str,
+    peer_edge: Mapping[str, Any],
+    purpose_type: str = "input",
+    question_text: str = "",
+) -> dict[str, Any]:
+    """Durably persist verified inbound peer-question metadata so restart/deferred restore re-derives worker_peer."""
+
+    clean_qid = str(question_id or "").strip()
+    clean_root = str(root_task_id or "").strip()
+    wire_edge = sanitize_wire_peer_edge(peer_edge, swap_endpoints=False)
+    record: dict[str, Any] = {
+        "trusted_peer_question": True,
+        "question_id": clean_qid,
+        "root_task_id": clean_root,
+        "asking_task_id": str(asking_task_id or "").strip(),
+        "sender_agent_id": str(sender_agent_id or "").strip(),
+        "purpose_type": str(purpose_type or "input").strip() or "input",
+        "question_text": str(question_text or "").strip()[:300],
+        "peer_edge": wire_edge,
+    }
+    if clean_qid:
+        cache_key = _trusted_peer_cache_key(agent, clean_qid)
+        with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+            _TRUSTED_PEER_QUESTION_CACHE[cache_key] = dict(record)
+            _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
+            while len(_TRUSTED_PEER_QUESTION_CACHE) > _MAX_TRUSTED_PEER_QUESTION_CACHE:
+                _TRUSTED_PEER_QUESTION_CACHE.popitem(last=False)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    if (
+        clean_qid
+        and clean_root
+        and team_id
+        and agent_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            if ledger.get_task(clean_root) is None:
+                ledger.register_task(
+                    task_id=clean_root,
+                    root_task_id=clean_root,
+                    intent_version=1,
+                    intent_text="Peer exchange scope",
+                    durable=True,
+                )
+            existing = ledger.get_label_by_record_id(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+                task_id=clean_root,
+            )
+            if existing is None:
+                ledger.allocate_label(
+                    task_id=clean_root,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=clean_qid,
+                    state="open",
+                    summary=record["question_text"] or f"Peer question {clean_qid}",
+                    metadata=record,
+                    durable=True,
+                )
+            else:
+                merged_meta = dict(existing.metadata or {})
+                merged_meta.update(record)
+                ledger.update_label_state(
+                    label=existing.label,
+                    task_id=clean_root,
+                    state=existing.state,
+                    metadata=merged_meta,
+                    durable=True,
+                )
+        except Exception as exc:  # noqa: BLE001 - best-effort durable backup alongside in-memory map
+            _LOGGER.warning(
+                "Failed to persist durable peer-question metadata to WorkLedger; retaining in-memory record. "
+                "event=peer_question_metadata_persist_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return record
+
+
+def load_trusted_peer_question_metadata(
+    agent: Any,
+    *,
+    question_id: str,
+) -> Optional[dict[str, Any]]:
+    """Load verified inbound peer-question metadata from memory or durable WorkLedger after restart."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid:
+        return None
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        if isinstance(cached, Mapping) and cached.get("trusted_peer_question") is True:
+            _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
+            return dict(cached)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    if (
+        team_id
+        and agent_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            row = ledger.get_label_by_record_id(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+            )
+            meta = dict(row.metadata or {}) if row is not None else {}
+            if meta.get("trusted_peer_question") is True and isinstance(meta.get("peer_edge"), Mapping):
+                with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+                    _TRUSTED_PEER_QUESTION_CACHE[cache_key] = dict(meta)
+                    _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
+                    while len(_TRUSTED_PEER_QUESTION_CACHE) > _MAX_TRUSTED_PEER_QUESTION_CACHE:
+                        _TRUSTED_PEER_QUESTION_CACHE.popitem(last=False)
+                return meta
+        except Exception as exc:  # noqa: BLE001 - fail closed when durable lookup errors
+            _LOGGER.warning(
+                "Failed to load durable peer-question metadata from WorkLedger. "
+                "event=peer_question_metadata_load_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return None
 
 
 def _decode_choices_from_purpose(purpose: Mapping[str, Any]) -> list[TaskQueryChoiceOption]:
@@ -1456,6 +1659,9 @@ def decode_agent_task_question(
     assumption = wire_dump(raw_assumption) if raw_assumption is not None else None
     raw_conv = wire_optional(body.conversation_id)
     conversation_id = raw_conv.strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
+    raw_peer_edge = wire_optional(body.peer_edge)
+    peer_edge = wire_dump(raw_peer_edge) if raw_peer_edge is not None else None
+    is_peer_question = can_answer == "peer" and isinstance(peer_edge, Mapping)
     purpose_details: dict[str, Any] = {k: v for k, v in purpose.items() if k != "type"}
     if deadline:
         purpose_details["deadline"] = deadline
@@ -1472,7 +1678,50 @@ def decode_agent_task_question(
     setup_service: Optional[str] = None
     setup_need: Optional[str] = None
 
-    if purpose_type in {"input", "runtime_pause", "recovery_checkpoint"}:
+    if is_peer_question and purpose_type in {"input", "coordination"}:
+        choices = _decode_choices_from_purpose(purpose) if purpose_type == "input" else []
+        raw_mode = _optional_str(purpose, "choice_mode") if purpose_type == "input" else None
+        choice_mode: Optional[Literal["single", "multiple"]] = (
+            "single" if raw_mode == "single" else ("multiple" if raw_mode == "multiple" else None)
+        )
+        allow_free_text = bool(purpose.get("allow_free_text", True))
+        query = TaskQuery(
+            task_query_id=question_id,
+            query_type=MessageMetaType.REQUEST,
+            message=text,
+            parent_task_id=task_id,
+            query_reason=TaskQueryReason.CLARIFICATION,
+            choice_mode=choice_mode,
+            choices=choices,
+            allow_free_text=allow_free_text,
+        )
+        runtime_peer_edge = {
+            **sanitize_wire_peer_edge(peer_edge, swap_endpoints=False),
+            "answering_peer_question": True,
+            "sender_agent_id": sender_id,
+            "asking_task_id": task_id,
+            "purpose_type": purpose_type,
+        }
+        task_query_envelope = MessageEnvelope(
+            msg_content=query,
+            msg_header=MessageHeader(
+                message_id=verified.frame.message_id,
+                idempotency_key=verified.frame.idempotency_key,
+                from_agent_id=sender_id,
+                to_routing_path=receiver_agent_id,
+                response_routing_key=sender_id,
+                agent_signature="",
+                verified_issuer_kind="agent",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name=sender_id,
+                conversation_id=conversation_id,
+                requester_type=RequesterType.AGENT_REQUESTER,
+                is_response_requested=True,
+                peer_edge=runtime_peer_edge,
+            ),
+        )
+    elif purpose_type in {"input", "runtime_pause", "recovery_checkpoint"}:
         choices = _decode_choices_from_purpose(purpose)
         raw_mode = _optional_str(purpose, "choice_mode")
         choice_mode: Optional[Literal["single", "multiple"]] = (
@@ -1617,6 +1866,7 @@ def decode_agent_task_question(
         setup_need=setup_need,
         deadline=deadline,
         assumption=assumption,
+        peer_edge=dict(peer_edge) if isinstance(peer_edge, Mapping) else None,
     )
 
 
@@ -1631,8 +1881,9 @@ def build_task_answer_body(
     decision: Optional[str] = None,
     passed_on_from: Optional[str] = None,
     passed_on_message_id: Optional[str] = None,
+    peer_edge: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Build a schema-valid ``task.answer`` body for lead -> worker replies."""
+    """Build a schema-valid ``task.answer`` body for lead -> worker or peer -> peer replies."""
 
     body: dict[str, Any] = {
         "question_id": question_id.strip(),
@@ -1660,6 +1911,8 @@ def build_task_answer_body(
             "from": passed_on_from,
             "original_message_id": passed_on_message_id.strip(),
         }
+    if isinstance(peer_edge, Mapping):
+        body["peer_edge"] = sanitize_wire_peer_edge(peer_edge, swap_endpoints=False)
     if not any(field in body for field in ("text", "text_file", "selected_choice_ids", "decision", "attachments")):
         raise ValueError(
             "task.answer body requires at least one of text, text_file, selected_choice_ids, decision, or attachments"
@@ -1994,6 +2247,7 @@ __all__ = [
     "build_task_handback_body",
     "build_task_progress_body",
     "build_worker_result_report_body",
+    "clear_trusted_peer_question_cache_for_agent",
     "decode_agent_task_question",
     "decode_custody_confirmed",
     "decode_custody_moved",
@@ -2005,6 +2259,9 @@ __all__ = [
     "decode_task_handback",
     "decode_task_progress",
     "decode_task_report",
+    "load_trusted_peer_question_metadata",
+    "persist_trusted_peer_question_metadata",
+    "sanitize_wire_peer_edge",
     "sanitize_wire_tool_id",
     "validate_custody_window_for_connection_class",
     "verify_task_request_target",

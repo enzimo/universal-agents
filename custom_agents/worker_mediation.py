@@ -202,6 +202,34 @@ def resolve_current_subtask_holder(
     return SubtaskHolderResolution(status="unknown", reason="no_live_holder_found")
 
 
+def _question_label_update_from_answer(
+    *,
+    task_id: str,
+    question_id: str,
+    state: str,
+    payload: Optional[Mapping[str, Any]],
+    now: str,
+) -> Any:
+    """Build a WorkLedgerLabelStateUpdate for a resolved/answered Q<n> label preserving bounded answer metadata."""
+
+    from custom_agents.work_ledger import LABEL_KIND_QUESTION, WorkLedgerLabelStateUpdate
+    from custom_agents.work_ledger_effects import _bounded_question_answer_patch
+
+    metadata_patch = (
+        _bounded_question_answer_patch(payload)
+        if state == "answered" and isinstance(payload, Mapping)
+        else None
+    )
+    return WorkLedgerLabelStateUpdate(
+        task_id=task_id,
+        label_kind=LABEL_KIND_QUESTION,
+        record_id=question_id,
+        state=state,
+        metadata_patch=metadata_patch,
+        now=now,
+    )
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -893,15 +921,6 @@ async def try_forward_relayed_task_answer(
             guidance_text=f"Answer for prior run's question {q_label}:\n{guidance_text}",
             attachments=wire_items,
         )
-    from custom_agents.work_ledger_effects import _bounded_question_answer_patch
-
-    relayed_answer_patch = _bounded_question_answer_patch(
-        {
-            "text": raw_text,
-            "selected_choice_ids": list(selected_choice_ids),
-            "decision": decision,
-        }
-    )
     await asyncio.to_thread(
         ledger.apply_changes,
         WorkLedgerChanges(
@@ -911,12 +930,15 @@ async def try_forward_relayed_task_answer(
                 WorkLedgerWaitClose(wait_id=f"owed_question:{worker_question_id}", state="resolved", now=now_iso),
             ),
             label_updates=(
-                WorkLedgerLabelStateUpdate(
+                _question_label_update_from_answer(
                     task_id=root_task_id,
-                    label_kind=LABEL_KIND_QUESTION,
-                    record_id=worker_question_id,
+                    question_id=worker_question_id,
                     state="answered",
-                    metadata_patch=relayed_answer_patch,
+                    payload={
+                        "text": raw_text,
+                        "selected_choice_ids": list(selected_choice_ids),
+                        "decision": decision,
+                    },
                     now=now_iso,
                 ),
             ),
@@ -1188,7 +1210,6 @@ async def answer_coordination_from_subtask(
         LABEL_KIND_QUESTION,
         LABEL_KIND_SUBTASK,
         WorkLedgerChanges,
-        WorkLedgerLabelStateUpdate,
         WorkLedgerWaitClose,
     )
 
@@ -1373,9 +1394,6 @@ async def answer_coordination_from_subtask(
             attachments=wire_items,
         )
         delivered_as_guidance = True
-    from custom_agents.work_ledger_effects import _bounded_question_answer_patch
-
-    coord_answer_patch = _bounded_question_answer_patch({"text": text})
     now_iso = _utc_now_iso()
     await asyncio.to_thread(
         ledger.apply_changes,
@@ -1385,12 +1403,11 @@ async def answer_coordination_from_subtask(
                 WorkLedgerWaitClose(wait_id=coordination_wait_id(worker_question_id), state="resolved", now=now_iso),
             ),
             label_updates=(
-                WorkLedgerLabelStateUpdate(
+                _question_label_update_from_answer(
                     task_id=root_task_id,
-                    label_kind=LABEL_KIND_QUESTION,
-                    record_id=worker_question_id,
+                    question_id=worker_question_id,
                     state="answered",
-                    metadata_patch=coord_answer_patch,
+                    payload={"text": text},
                     now=now_iso,
                 ),
             ),
@@ -1644,9 +1661,7 @@ async def deliver_coordination_waits_for_subtask(
     """
 
     from custom_agents.work_ledger import (
-        LABEL_KIND_QUESTION,
         WorkLedgerChanges,
-        WorkLedgerLabelStateUpdate,
         WorkLedgerWaitClose,
     )
 
@@ -1746,12 +1761,14 @@ async def deliver_coordination_waits_for_subtask(
             )
             continue
 
+        answered_text: Optional[str] = None
         if holder.status == "claimed" and holder.holder_agent_id and worker_qid:
             same_run = _is_same_asking_run(meta, holder)
             if outcome_state in {"completed", "partial"}:
                 text, wire_text_file = _extract_answer_payload_for_forwarding(result_answer, note=note)
                 if not text and wire_text_file is None and not result_artifacts:
                     text = f"Subtask {dep_label} finished ({outcome_state})."
+                answered_text = text
                 if same_run:
                     await bridge.send_task_answer(
                         recipient_agent_id=holder.holder_agent_id,
@@ -1818,11 +1835,11 @@ async def deliver_coordination_waits_for_subtask(
                     WorkLedgerWaitClose(wait_id=f"owed_question:{worker_qid}", state=wait_state, now=now_iso),
                 ),
                 label_updates=(
-                    WorkLedgerLabelStateUpdate(
+                    _question_label_update_from_answer(
                         task_id=root_tid,
-                        label_kind=LABEL_KIND_QUESTION,
-                        record_id=worker_qid,
+                        question_id=worker_qid,
                         state=next_state,
+                        payload={"text": answered_text} if (next_state == "answered" and answered_text) else None,
                         now=now_iso,
                     ),
                 )
@@ -1901,9 +1918,7 @@ async def deliver_pending_mediation_answers_for_subtask(
     """
 
     from custom_agents.work_ledger import (
-        LABEL_KIND_QUESTION,
         WorkLedgerChanges,
-        WorkLedgerLabelStateUpdate,
         WorkLedgerWaitClose,
     )
 
@@ -1959,11 +1974,11 @@ async def deliver_pending_mediation_answers_for_subtask(
             WorkLedgerChanges(
                 wait_closes=tuple(wait_closes),
                 label_updates=(
-                    WorkLedgerLabelStateUpdate(
+                    _question_label_update_from_answer(
                         task_id=root_tid,
-                        label_kind=LABEL_KIND_QUESTION,
-                        record_id=worker_qid,
+                        question_id=worker_qid,
                         state=label_state,
+                        payload=pending if pending_kind == "task_answer" else None,
                         now=now_iso,
                     ),
                 )
@@ -2044,9 +2059,7 @@ def commit_pending_mediation_answers_for_redispatch(
 
     from custom_agents.label_intent import work_ledger_for_agent
     from custom_agents.work_ledger import (
-        LABEL_KIND_QUESTION,
         WorkLedgerChanges,
-        WorkLedgerLabelStateUpdate,
         WorkLedgerWaitClose,
     )
 
@@ -2077,11 +2090,11 @@ def commit_pending_mediation_answers_for_redispatch(
             WorkLedgerChanges(
                 wait_closes=tuple(wait_closes),
                 label_updates=(
-                    WorkLedgerLabelStateUpdate(
+                    _question_label_update_from_answer(
                         task_id=root_tid,
-                        label_kind=LABEL_KIND_QUESTION,
-                        record_id=worker_qid,
+                        question_id=worker_qid,
                         state=label_state,
+                        payload=pending if (pending_kind == "task_answer" and isinstance(pending, Mapping)) else None,
                         now=now_iso,
                     ),
                 )

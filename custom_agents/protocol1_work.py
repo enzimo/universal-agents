@@ -401,6 +401,7 @@ class DecodedProtocol1TaskAnswer:
     canonical_user_id: Optional[str]
     taken_over_from_agent_id: Optional[str] = None
     stored_at: Optional[datetime] = None
+    peer_edge: Optional[dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -1177,6 +1178,7 @@ def build_task_question_body(
     relays_question_id: Optional[str] = None,
     raw_purpose: Optional[Mapping[str, Any]] = None,
     deadline: Optional[str] = None,
+    peer_edge: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build a protocol 1 ``task.question`` body from an agent's ``TaskQuery`` (no chat fields)."""
 
@@ -1207,6 +1209,10 @@ def build_task_question_body(
         body["conversation_id"] = conversation_id.strip()
     if deadline and deadline.strip():
         body["deadline"] = deadline.strip()
+    if isinstance(peer_edge, Mapping):
+        from custom_agents.protocol1_delegation import sanitize_wire_peer_edge
+
+        body["peer_edge"] = sanitize_wire_peer_edge(peer_edge, swap_endpoints=False)
     return body
 
 
@@ -1267,6 +1273,8 @@ def decode_task_answer_envelope(
         sender_is_gateway=sender_is_gateway,
     )
     raw_replied = wire_optional(body.replied_message)
+    raw_peer_edge = wire_optional(body.peer_edge)
+    peer_edge = wire_dump(raw_peer_edge) if raw_peer_edge is not None else None
     query = TaskQuery(
         task_query_id=question_id,
         query_type=MessageMetaType.RESPONSE,
@@ -1292,6 +1300,15 @@ def decode_task_answer_envelope(
         if sender_is_gateway and verified.authority is not None
         else RequesterType.AGENT_REQUESTER
     )
+    runtime_peer_edge = (
+        {
+            **peer_edge,
+            "answering_peer_question": False,
+            "responder_agent_id": sender_id,
+        }
+        if isinstance(peer_edge, Mapping)
+        else None
+    )
     envelope = MessageEnvelope(
         msg_content=query,
         msg_header=MessageHeader(
@@ -1308,6 +1325,7 @@ def decode_task_answer_envelope(
             requester_type=requester_type,
             is_response_requested=True,
             gateway_context=gateway_context,
+            peer_edge=runtime_peer_edge,
         ),
     )
     return DecodedProtocol1TaskAnswer(
@@ -1323,6 +1341,7 @@ def decode_task_answer_envelope(
         canonical_user_id=canonical_user_id,
         taken_over_from_agent_id=taken_over_from_agent_id,
         stored_at=stored_at,
+        peer_edge=dict(peer_edge) if isinstance(peer_edge, Mapping) else None,
     )
 
 
@@ -5128,8 +5147,10 @@ class AgentProtocol1WorkBridge:
         conversation_id: Optional[str] = None,
         sequence: int = 1,
         can_answer: str = "lead",
+        raw_purpose: Optional[Mapping[str, Any]] = None,
+        peer_edge: Optional[Mapping[str, Any]] = None,
     ) -> PublishAttemptResult:
-        """Send an agent-to-agent ``task.question`` (TaskQuery, blocking escalation, or worker setup request)."""
+        """Send an agent-to-agent ``task.question`` (TaskQuery, peer question, blocking escalation, or worker setup request)."""
 
         cleaned_recipient = str(recipient_agent_id or "").strip()
         if not cleaned_recipient:
@@ -5143,6 +5164,8 @@ class AgentProtocol1WorkBridge:
                 sequence=sequence,
                 can_answer=can_answer,
                 require_delivery_ref=False,
+                raw_purpose=raw_purpose,
+                peer_edge=peer_edge,
             )
         elif escalation_task is not None and escalation_context is not None:
             resolved_task_id = str(
@@ -5208,12 +5231,13 @@ class AgentProtocol1WorkBridge:
         wire_attachments: Sequence[Mapping[str, Any]] = (),
         passed_on_from: Optional[str] = None,
         passed_on_message_id: Optional[str] = None,
+        peer_edge: Optional[Mapping[str, Any]] = None,
         authority: Optional[Mapping[str, Any]] = None,
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
     ) -> PublishAttemptResult:
-        """Send a protocol 1 ``task.answer`` reply back to a worker agent."""
+        """Send a protocol 1 ``task.answer`` reply back to a worker or peer agent."""
 
         cleaned_recipient = str(recipient_agent_id or "").strip()
         if not cleaned_recipient:
@@ -5248,6 +5272,7 @@ class AgentProtocol1WorkBridge:
             attachments=encoded_attachments,
             passed_on_from=passed_on_from,
             passed_on_message_id=passed_on_message_id,
+            peer_edge=peer_edge,
         )
         identity = self._identity_provider()
         audience = {
@@ -8889,11 +8914,35 @@ async def dispatch_agent_protocol1_outbound(
             header=header,
             fallback_task_id=content.parent_task_id,
         )
+        outbound_peer_edge = getattr(meta, "peer_edge", None) if meta is not None else None
+        wire_peer_edge = None
+        q_can_answer = "lead"
+        if isinstance(outbound_peer_edge, Mapping) and outbound_peer_edge.get("root_task_id"):
+            from custom_agents.protocol1_delegation import sanitize_wire_peer_edge
+
+            wire_peer_edge = sanitize_wire_peer_edge(outbound_peer_edge, swap_endpoints=False)
+            q_can_answer = "peer"
+            peer_ledger = getattr(agent, "peer_exchange_ledger", None)
+            if peer_ledger is not None:
+                peer_ledger.record_question(
+                    root_task_id=str(wire_peer_edge["root_task_id"]),
+                    question_id=content.task_query_id,
+                    sender_agent_id=str(getattr(agent, "id", "") or ""),
+                    sender_agent_type=str(wire_peer_edge.get("sender_agent_type") or getattr(agent, "named_agent_type", "") or ""),
+                    target_agent_id=recipient_id,
+                    target_agent_type=str(wire_peer_edge.get("target_agent_type") or ""),
+                    question_text=str(content.message or ""),
+                    purpose=str(outbound_peer_edge.get("purpose_type") or "input"),
+                    topology=str(wire_peer_edge.get("topology") or "all_peers"),
+                    finding_refs=wire_peer_edge.get("finding_refs") or (),
+                )
         await bridge.send_agent_task_question(
             recipient_agent_id=recipient_id,
             query=content,
             task_id=content.parent_task_id,
             conversation_id=getattr(meta, "conversation_id", None),
+            can_answer=q_can_answer,
+            peer_edge=wire_peer_edge,
         )
         return True
 
@@ -8905,6 +8954,35 @@ async def dispatch_agent_protocol1_outbound(
             header=header,
             fallback_task_id=content.parent_task_id,
         )
+        from custom_agents.protocol1_delegation import (
+            load_trusted_peer_question_metadata,
+            sanitize_wire_peer_edge,
+        )
+
+        raw_reply_peer = getattr(meta, "peer_edge", None) if meta is not None else None
+        trusted_peer_q = load_trusted_peer_question_metadata(agent, question_id=content.task_query_id)
+        reply_peer_edge: Optional[dict[str, Any]] = None
+        if isinstance(trusted_peer_q, Mapping) and isinstance(trusted_peer_q.get("peer_edge"), Mapping):
+            # Swap sender/target agent types relative to the inbound peer question so the
+            # answer's peer_edge names this responder as sender and the original asker as target.
+            reply_peer_edge = sanitize_wire_peer_edge(trusted_peer_q["peer_edge"], swap_endpoints=True)
+            if not recipient_id and trusted_peer_q.get("sender_agent_id"):
+                recipient_id = str(trusted_peer_q["sender_agent_id"])
+        elif isinstance(raw_reply_peer, Mapping) and raw_reply_peer.get("root_task_id"):
+            swap_needed = bool(raw_reply_peer.get("answering_peer_question"))
+            reply_peer_edge = sanitize_wire_peer_edge(raw_reply_peer, swap_endpoints=swap_needed)
+        if reply_peer_edge is not None:
+            peer_ledger = getattr(agent, "peer_exchange_ledger", None)
+            if peer_ledger is not None:
+                peer_ledger.record_answer(
+                    root_task_id=str(reply_peer_edge["root_task_id"]),
+                    question_id=content.task_query_id,
+                    answer_text=str(content.message or ""),
+                    responder_agent_id=str(getattr(agent, "id", "") or ""),
+                    responder_agent_type=str(reply_peer_edge.get("sender_agent_type") or getattr(agent, "named_agent_type", "") or ""),
+                    topology=str(reply_peer_edge.get("topology") or "all_peers"),
+                    finding_refs=reply_peer_edge.get("finding_refs") or (),
+                )
         await bridge.send_task_answer(
             recipient_agent_id=recipient_id,
             question_id=content.task_query_id,
@@ -8913,6 +8991,7 @@ async def dispatch_agent_protocol1_outbound(
             selected_choice_ids=list(content.selected_choice_ids or ()),
             decision=None,
             attachments=list(content.attachments or ()),
+            peer_edge=reply_peer_edge,
             authority=authority,
             schedule_run=schedule_run,
             person_id=person_id,

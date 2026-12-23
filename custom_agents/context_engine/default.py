@@ -32,6 +32,15 @@ from custom_agents.context_engine.coding_brief import (
     render_coding_workspace_brief,
 )
 from custom_agents.context_engine.config import merge_context_engine_config
+from custom_agents.context_engine.context_profile import (
+    ContextProfile,
+    ContextProfilePolicy,
+    InteractionClass,
+    make_worker_conversation_id,
+    policy_for_context_profile,
+    resolve_context_profile,
+    resolve_interaction_class,
+)
 from custom_agents.context_engine.kb_catalog import (
     KnowledgeCatalogConfig,
     load_knowledge_catalog_snapshot,
@@ -45,6 +54,15 @@ from custom_agents.context_engine.live_efforts import (
     DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS,
     MIN_AMBIENT_LIVE_EFFORTS_HEADROOM_TOKENS,
 )
+from custom_agents.context_engine.peer_exchange_ledger import (
+    DEFAULT_PEER_EXCHANGE_LEDGER_MAX_TOKENS,
+    PeerExchangeLedger,
+)
+from custom_agents.context_engine.system_run_deltas import (
+    DEFAULT_SYSTEM_RUN_DELTAS_MAX_TOKENS,
+    build_system_run_deltas,
+)
+from custom_agents.context_engine.worker_handoff import render_worker_handoff_packet
 from custom_agents.context_engine.thread_references import (
     DEFAULT_THREAD_REFERENCES_MAX_TOKENS,
     MIN_THREAD_REFERENCES_HEADROOM_TOKENS,
@@ -190,10 +208,14 @@ class DefaultContextEngine:
         inner_loop_context: Optional[dict[str, Any]] = None,
         workspace_dir: str = ".",
         instance_root: Optional[str] = None,
-        is_team_lead: bool = False,
+        is_team_lead: Optional[bool] = None,
         named_agent_type: Optional[str] = None,
         team_id: Optional[str] = None,
         workload_profile: str = "chat",
+        explicit_workload_profile_override: bool = False,
+        agent_definition_workload_profile: Optional[str] = None,
+        access_role: Optional[str] = None,
+        peer_exchange_ledger: Optional[PeerExchangeLedger] = None,
         instance_config_path: Optional[str] = None,
         adapters: ContextEngineAdapters,
         memory_plugin_manager: Any = None,
@@ -222,6 +244,7 @@ class DefaultContextEngine:
         )
         self.workspace_dir = workspace_dir or "."
         self.instance_root = instance_root
+        self._explicit_is_team_lead: Optional[bool] = is_team_lead
         self.is_team_lead = bool(is_team_lead)
         self.named_agent_type = (
             str(named_agent_type or "").strip()
@@ -234,6 +257,12 @@ class DefaultContextEngine:
             or None
         )
         self.workload_profile = str(workload_profile or "chat").strip().lower() or "chat"
+        self.explicit_workload_profile_override = bool(explicit_workload_profile_override)
+        self.agent_definition_workload_profile = (
+            str(agent_definition_workload_profile or "").strip().lower() or None
+        )
+        self.access_role = str(access_role or "").strip().lower() or None
+        self.peer_exchange_ledger = peer_exchange_ledger if peer_exchange_ledger is not None else PeerExchangeLedger()
         self.instance_config_path = instance_config_path
         self.adapters = adapters
         self.memory_plugin_manager = memory_plugin_manager
@@ -274,6 +303,266 @@ class DefaultContextEngine:
             or incoming_delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
         )
 
+    def _derive_parent_interaction_class(
+        self,
+        request: ContextAssemblyRequest,
+    ) -> Optional[InteractionClass]:
+        explicit_parent = str(getattr(request, "parent_interaction_class", "") or "").strip().lower()
+        if explicit_parent:
+            try:
+                return InteractionClass(explicit_parent)
+            except ValueError:
+                self.logger.warning(
+                    "Ignoring unknown explicit parent_interaction_class=%r. "
+                    "event=context_engine_invalid_parent_interaction_class agent_id=%s",
+                    explicit_parent,
+                    self.agent_id,
+                )
+        if not self.is_team_lead:
+            return None
+        meta = request.incoming_meta
+        content = request.incoming_content
+        req_type = getattr(meta, "requester_type", None) if meta is not None else None
+        req_val = str(getattr(req_type, "value", req_type) or "").strip().lower()
+        esc = getattr(meta, "manager_escalation", None) if meta is not None else None
+        is_agent_originated = bool(
+            esc is not None
+            or req_val == "agent"
+            or (
+                getattr(content, "message_class", None) == "TaskQuery"
+                and getattr(content, "query_type", None) == MessageMetaType.REQUEST
+            )
+        )
+        if not is_agent_originated or self.task_manager is None:
+            return None
+        get_task_info = getattr(self.task_manager, "get_task_info", None)
+        if not callable(get_task_info):
+            return None
+
+        candidate_ids: list[str] = []
+        for raw_id in (
+            getattr(esc, "source_task_id", None) if esc is not None else None,
+            getattr(content, "parent_task_id", None),
+            request.execution_task_id,
+        ):
+            clean = str(raw_id or "").strip()
+            if clean and clean not in candidate_ids:
+                candidate_ids.append(clean)
+
+        self_task_id = str(getattr(content, "task_id", "") or "").strip()
+        visited: set[str] = set()
+        for start_id in candidate_ids:
+            cur_id: Optional[str] = start_id
+            hops = 0
+            while cur_id and cur_id not in visited and hops < 8:
+                visited.add(cur_id)
+                hops += 1
+                info = get_task_info(cur_id)
+                if info is None:
+                    break
+                info_meta = getattr(info, "meta", None)
+                info_task = getattr(info, "task", None)
+                parent_id = str(getattr(info_task, "parent_task_id", "") or "").strip() or None
+                is_same_escalation = (
+                    cur_id == self_task_id
+                    or getattr(info_meta, "manager_escalation", None) is not None
+                )
+                if not is_same_escalation and parent_id is None:
+                    return resolve_interaction_class(
+                        is_team_lead=True,
+                        named_agent_type=self.named_agent_type,
+                        access_role=self.access_role,
+                        protocol1_origin=getattr(info, "protocol1_origin", None),
+                        incoming_content=info_task,
+                        incoming_meta=info_meta,
+                    )
+                cur_id = parent_id
+        return None
+
+    def _resolve_turn_profile_and_policy(
+        self,
+        request: ContextAssemblyRequest,
+        *,
+        is_memory_review_task: bool,
+        verified_person: Optional[str],
+    ) -> tuple[ContextProfile, ContextProfilePolicy]:
+        get_task_info = (
+            getattr(self.task_manager, "get_task_info", None)
+            if self.task_manager is not None
+            else None
+        )
+        task_info = (
+            get_task_info(request.execution_task_id)
+            if (callable(get_task_info) and request.execution_task_id)
+            else None
+        )
+        protocol1_origin = getattr(task_info, "protocol1_origin", None) if task_info is not None else None
+        parent_ic = self._derive_parent_interaction_class(request)
+        effective_lead_flag: Optional[bool] = self._explicit_is_team_lead
+        if effective_lead_flag is None:
+            # Standalone DefaultContextEngine callers that omit is_team_lead default to direct
+            # top-level conversation handling unless the request carries delegated/peer/system markers.
+            content = request.incoming_content
+            meta = request.incoming_meta
+            req_type = getattr(meta, "requester_type", None) if meta is not None else None
+            req_val = str(getattr(req_type, "value", req_type) or "").strip().lower()
+            is_top_level_direct = (
+                getattr(content, "message_class", None) == "Task"
+                and getattr(content, "parent_task_id", None) is None
+                and getattr(content, "worker_handoff_packet", None) is None
+                and req_val in {"", "user_req", "user"}
+                and getattr(meta, "peer_edge", None) is None
+            )
+            effective_lead_flag = True if is_top_level_direct else False
+        profile = resolve_context_profile(
+            configured_profile=self.workload_profile,
+            explicit_override=self.explicit_workload_profile_override,
+            agent_definition_workload_profile=self.agent_definition_workload_profile,
+            is_team_lead=effective_lead_flag,
+            named_agent_type=self.named_agent_type,
+            access_role=self.access_role,
+            verified_person=verified_person,
+            incoming_content=request.incoming_content,
+            incoming_meta=request.incoming_meta,
+            protocol1_origin=protocol1_origin,
+            is_memory_review_task=is_memory_review_task,
+            parent_interaction_class=parent_ic,
+            one_shot_flag=bool(getattr(request, "one_shot_flag", False)),
+        )
+        return profile, policy_for_context_profile(profile)
+
+    def _resolve_worker_root_task_id(
+        self,
+        request: ContextAssemblyRequest,
+        incoming_task: Optional[Task],
+    ) -> Optional[str]:
+        peer_edge = getattr(request.incoming_meta, "peer_edge", None)
+        if isinstance(peer_edge, Mapping):
+            peer_root = str(peer_edge.get("root_task_id") or "").strip()
+            if peer_root:
+                return peer_root
+        pkt = getattr(incoming_task, "worker_handoff_packet", None) if incoming_task is not None else None
+        if pkt is not None and getattr(pkt, "root_task_id", None):
+            return str(pkt.root_task_id).strip()
+        tid = request.execution_task_id or (incoming_task.task_id if incoming_task is not None else None)
+        if tid and self.task_manager is not None:
+            ops = getattr(self.task_manager, "runtime_operations_coordinator", None)
+            if ops is not None and callable(getattr(ops, "resolve_root_task_id", None)):
+                try:
+                    resolved = ops.resolve_root_task_id(tid)
+                    if isinstance(resolved, str) and resolved.strip():
+                        return resolved.strip()
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.debug("Ignoring root_task_id lookup failure for %s: %s", tid, exc)
+        parent_id = getattr(incoming_task, "parent_task_id", None) if incoming_task is not None else None
+        return str(parent_id or "").strip() or None
+
+    def _render_superseding_intent_note(
+        self,
+        packet: Any,
+        *,
+        root_task_id: Optional[str],
+        execution_task_id: Optional[str],
+    ) -> str:
+        """Emit a short Layer-4 superseding-intent note if live intent_version > packet.intent_version (without mutating Layer 2)."""
+
+        if packet is None:
+            return ""
+        packet_version = int(getattr(packet, "intent_version", 0) or 0)
+        live_version = 0
+        live_text = ""
+
+        store = getattr(self.task_manager, "runtime_state_store", None) if self.task_manager is not None else None
+        team_id = self.team_id or getattr(self.task_manager, "team_id", None)
+        owner_id = self.agent_id or getattr(self.task_manager, "agent_id", None)
+        if (
+            store is not None
+            and team_id
+            and owner_id
+            and callable(getattr(store, "apply_work_ledger_changes", None))
+        ):
+            try:
+                from custom_agents._ports import WORK_LEDGER_FACTORY_PORT
+
+                if WORK_LEDGER_FACTORY_PORT.is_bound():
+                    ledger = WORK_LEDGER_FACTORY_PORT.require().create_work_ledger(
+                        repository=store,
+                        team_id=str(team_id),
+                        owner_agent_id=str(owner_id),
+                    )
+                    for candidate_tid in (root_task_id, execution_task_id):
+                        if not candidate_tid:
+                            continue
+                        row = ledger.get_task(candidate_tid)
+                        if row is not None and int(getattr(row, "intent_version", 0) or 0) > live_version:
+                            live_version = int(row.intent_version)
+                            live_text = str(getattr(row, "intent_text", "") or "").strip()
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug("Ignoring live intent lookup failure in WorkLedger: %s", exc)
+
+        if live_version <= packet_version:
+            return ""
+        from custom_agents.turn_provenance import neutralize_fence_tags
+        from custom_agents.turn_work_notes import redact_coding_text
+        from custom_agents.verified_sender import sanitize_single_line_metadata
+        from ua_kernel.redaction import redact_text
+
+        safe_text = sanitize_single_line_metadata(
+            neutralize_fence_tags(redact_coding_text(redact_text(live_text))),
+            fallback="(updated intent recorded)",
+            max_chars=240,
+        )
+        return (
+            '<superseding_intent_note read_only="true">\n'
+            f"Root intent updated from v{packet_version} to v{live_version}: {safe_text}\n"
+            "</superseding_intent_note>"
+        )
+
+    def _render_worker_peer_contract_context(self, root_task_id: Optional[str]) -> str:
+        """Render minimal shared root-task contract for a worker_peer turn (zero personal memory)."""
+
+        if not root_task_id:
+            return ""
+        from custom_agents.turn_provenance import neutralize_fence_tags
+        from custom_agents.turn_work_notes import redact_coding_text
+        from custom_agents.verified_sender import sanitize_single_line_metadata
+        from ua_kernel.redaction import redact_text
+
+        tasks_map = getattr(self.task_manager, "tasks", None) if self.task_manager is not None else None
+        contract_summary = ""
+        non_goals: tuple[str, ...] = ()
+        if isinstance(tasks_map, Mapping):
+            for _tid, info in tasks_map.items():
+                task_obj = getattr(info, "task", None)
+                pkt = getattr(task_obj, "worker_handoff_packet", None)
+                if pkt is not None and str(getattr(pkt, "root_task_id", "") or "").strip() == root_task_id:
+                    contract_summary = str(getattr(pkt, "contract_summary", "") or "").strip()
+                    non_goals = tuple(getattr(pkt, "non_goals", ()) or ())
+                    break
+        safe_root = sanitize_single_line_metadata(root_task_id, fallback="root", max_chars=96)
+        lines = [f"Shared Root Task: {safe_root}"]
+        if contract_summary:
+            safe_contract = sanitize_single_line_metadata(
+                neutralize_fence_tags(redact_coding_text(redact_text(contract_summary))),
+                fallback="",
+                max_chars=360,
+            )
+            if safe_contract:
+                lines.append(f"Shared Contract: {safe_contract}")
+        if non_goals:
+            safe_ng = [
+                sanitize_single_line_metadata(
+                    neutralize_fence_tags(redact_coding_text(redact_text(ng))),
+                    fallback="",
+                    max_chars=120,
+                )
+                for ng in non_goals[:3]
+            ]
+            safe_ng = [item for item in safe_ng if item]
+            if safe_ng:
+                lines.append("Non-Goals: " + "; ".join(safe_ng))
+        return "\n".join(lines)
+
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
         sections: list[ContextSection] = []
@@ -306,168 +595,247 @@ class DefaultContextEngine:
             raise ValueError("Focused task context requires its original execution task id.")
 
         is_memory_review_task = self._is_memory_review_task(request.incoming_meta)
-        # Memory review tasks must never project raw source-conversation history or working briefs
-        # through Layer 3, so tainted assistant outputs omitted from the review payload cannot leak.
-        conversation_id = None if is_memory_review_task else getattr(request.incoming_meta, "conversation_id", None)
+        verified_person = self.adapters.verified_person_of(request.identity_meta)
+        profile, policy = self._resolve_turn_profile_and_policy(
+            request,
+            is_memory_review_task=is_memory_review_task,
+            verified_person=verified_person,
+        )
+        is_worker_peer_turn = profile.interaction_class is InteractionClass.WORKER_PEER
+        raw_conversation_id = getattr(request.incoming_meta, "conversation_id", None)
+        if is_memory_review_task or is_worker_peer_turn:
+            conversation_id: Optional[str] = None
+        elif profile.interaction_class is InteractionClass.LEAD_WORKER:
+            worker_tid = str(
+                request.execution_task_id
+                or (incoming_task.task_id if incoming_task is not None else "")
+                or ""
+            ).strip()
+            conversation_id = make_worker_conversation_id(worker_tid) if worker_tid else None
+        elif profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION and not profile.person_owned_schedule:
+            conversation_id = None
+        else:
+            conversation_id = raw_conversation_id
+
         is_top_level_conversation = bool(
             incoming_task is not None
             and not is_focused
             and not is_memory_review_task
+            and policy.include_conversation_history
             and incoming_task.parent_task_id is None
             and conversation_id
         )
-        verified_person = self.adapters.verified_person_of(request.identity_meta)
         # Single epoch read per assemble() keeps Layer-2 snapshot/deltas and Layer-3 history aligned.
-        effective_epoch: Optional[Mapping[str, Any]] = self._load_latest_context_epoch(
-            conversation_id
+        effective_epoch: Optional[Mapping[str, Any]] = (
+            self._load_latest_context_epoch(conversation_id)
+            if not is_worker_peer_turn
+            else None
         )
 
         # Layer 2: cache-stable team/person context and frozen coremem/usermem epoch snapshot.
-        workspace_context = (
-            ""
-            if "workspace_user_context" in degraded_sections
-            else build_workspace_turn_context(
-                scope=workspace_scope(self.workspace_dir, verified_person),
-                soul_file=InstanceLayout.at(self.instance_root).soul_path
-                if self.is_team_lead and self.instance_root
-                else None,
-            )
-        )
-        delivery_context = (
-            ""
-            if "instance_delivery_context" in degraded_sections
-            else build_instance_delivery_context(
-                instance_config_path=self.instance_config_path,
-                logger=self.logger,
-            )
-        )
-        team_routing_context = self.adapters.build_team_routing_prompt_context()
-        if team_routing_context:
-            team_routing_context = f"Team Routing Context:\n{team_routing_context}"
-        person_role_context = self.adapters.build_person_role_context(request.incoming_meta)
-
         layer2_snapshot_sha256: Optional[str] = None
         layer2_snapshot_revision: Optional[int] = None
         layer2_delta_rev = 0
         layer2_deltas_text = ""
         reconciled_deltas: list[dict[str, Any]] = []
         working_brief_text = ""
+        turn_memory_sections: list[ContextSection] = []
+        superseding_intent_note = ""
+        peer_root_task_id = self._resolve_worker_root_task_id(request, incoming_task)
 
-        pinned_repo = (
-            getattr(self.memory_plugin_manager, "pinned_memory_repository", None)
-            if self.memory_plugin_manager is not None
-            else None
-        )
-        knowledge_repo = (
-            getattr(self.memory_plugin_manager, "knowledge_repository", None)
-            if self.memory_plugin_manager is not None
-            else None
-        )
-        use_frozen_layer2 = bool(
-            incoming_task is not None
-            and not is_focused
-            and (pinned_repo is not None or knowledge_repo is not None)
-            and getattr(self.memory_plugin_manager, "enabled", True)
-        )
-
-        if use_frozen_layer2:
-            static_sections_map = {
-                "workspace_user_context": workspace_context,
-                "instance_delivery_context": delivery_context,
-                "team_routing_context": team_routing_context,
-                "person_role_context": person_role_context,
-            }
-            reconciled, effective_epoch, memory_warnings, kb_catalog_loaded = self._reconcile_frozen_layer2(
-                request=request,
-                conversation_id=conversation_id,
-                latest_epoch=effective_epoch,
-                verified_person=verified_person,
-                static_sections=static_sections_map,
-                is_top_level=(
-                    incoming_task is not None and incoming_task.parent_task_id is None
-                ),
-                is_focused=is_focused,
-                degraded_sections=degraded_sections,
-            )
-            layer2_snapshot_sha256 = reconciled.snapshot_sha256
-            layer2_snapshot_revision = int(reconciled.snapshot_revision)
-            layer2_delta_rev = reconciled.delta_rev
-            reconciled_deltas = list(reconciled.deltas)
-            layer2_deltas_text = render_context_deltas(reconciled_deltas)
-            if reconciled.snapshot_text:
-                stable_parts.append(reconciled.snapshot_text)
-                sections.append(
-                    self._section(
-                        name="layer2_frozen_snapshot",
-                        text=reconciled.snapshot_text,
-                        priority=20,
-                        pinned=True,
-                        source="Layer2SnapshotManager.reconcile",
-                        volatility="stable",
-                    )
-                )
-            non_pinned_stable_sections, turn_memory_sections = self._hydrate_memory_tiers(
-                request=request,
-                incoming_task=incoming_task,
-                is_focused=is_focused,
-                degraded_sections=degraded_sections,
-                skip_pinned_banks=True,
-                skip_knowledge_recall=kb_catalog_loaded,
-            )
-            for memory_section in non_pinned_stable_sections:
-                sections.append(memory_section)
-                stable_parts.append(memory_section.text)
-            turn_memory_sections = [*memory_warnings, *turn_memory_sections]
-        else:
+        if is_worker_peer_turn:
+            peer_contract_text = self._render_worker_peer_contract_context(peer_root_task_id)
             self._append_prompt_section(
                 sections,
                 stable_parts,
-                name="workspace_user_context",
-                text=workspace_context,
+                name="worker_peer_contract",
+                text=peer_contract_text,
                 priority=20,
                 pinned=True,
-                source="workspace_prompt_context.build_workspace_turn_context",
+                source="DefaultContextEngine._render_worker_peer_contract_context",
                 volatility="stable",
             )
-            self._append_prompt_section(
-                sections,
-                stable_parts,
-                name="instance_delivery_context",
-                text=delivery_context,
-                priority=22,
-                pinned=True,
-                source="instance_delivery_context.build_instance_delivery_context",
-                volatility="stable",
+        else:
+            workspace_context = (
+                ""
+                if "workspace_user_context" in degraded_sections
+                else build_workspace_turn_context(
+                    scope=workspace_scope(self.workspace_dir, verified_person),
+                    soul_file=InstanceLayout.at(self.instance_root).soul_path
+                    if self.is_team_lead and self.instance_root
+                    else None,
+                )
             )
-            self._append_prompt_section(
-                sections,
-                stable_parts,
-                name="team_routing_context",
-                text=team_routing_context,
-                priority=24,
-                pinned=True,
-                source="UniversalAgent.build_team_routing_prompt_context",
-                volatility="stable",
+            delivery_context = (
+                ""
+                if "instance_delivery_context" in degraded_sections
+                else build_instance_delivery_context(
+                    instance_config_path=self.instance_config_path,
+                    logger=self.logger,
+                )
             )
-            self._append_prompt_section(
-                sections,
-                stable_parts,
-                name="person_role_context",
-                text=person_role_context,
-                priority=26,
-                pinned=True,
-                source="person_role_context.person_role_context",
-                volatility="stable",
+            team_routing_context = self.adapters.build_team_routing_prompt_context()
+            if team_routing_context:
+                team_routing_context = f"Team Routing Context:\n{team_routing_context}"
+            person_role_context = (
+                self.adapters.build_person_role_context(request.incoming_meta)
+                if policy.include_usermem
+                else ""
             )
-            stable_memory_sections, turn_memory_sections = self._hydrate_memory_tiers(
-                request=request,
-                incoming_task=incoming_task,
-                is_focused=is_focused,
-                degraded_sections=degraded_sections,
+
+            pinned_repo = (
+                getattr(self.memory_plugin_manager, "pinned_memory_repository", None)
+                if self.memory_plugin_manager is not None
+                else None
             )
-            for memory_section in stable_memory_sections:
-                sections.append(memory_section)
-                stable_parts.append(memory_section.text)
+            knowledge_repo = (
+                getattr(self.memory_plugin_manager, "knowledge_repository", None)
+                if self.memory_plugin_manager is not None
+                else None
+            )
+            use_frozen_layer2 = bool(
+                incoming_task is not None
+                and not is_focused
+                and (pinned_repo is not None or knowledge_repo is not None)
+                and getattr(self.memory_plugin_manager, "enabled", True)
+            )
+
+            if use_frozen_layer2:
+                static_sections_map = {
+                    "workspace_user_context": workspace_context,
+                    "instance_delivery_context": delivery_context,
+                    "team_routing_context": team_routing_context,
+                    "person_role_context": person_role_context,
+                }
+                reconciled, effective_epoch, memory_warnings, kb_catalog_loaded = self._reconcile_frozen_layer2(
+                    request=request,
+                    conversation_id=conversation_id,
+                    latest_epoch=effective_epoch,
+                    verified_person=verified_person if policy.include_usermem else None,
+                    static_sections=static_sections_map,
+                    is_top_level=(
+                        incoming_task is not None and incoming_task.parent_task_id is None
+                    ),
+                    is_focused=is_focused,
+                    degraded_sections=degraded_sections,
+                    allow_coremem=policy.include_coremem,
+                    allow_usermem=policy.include_usermem,
+                    allow_kb_catalog=policy.include_kb_catalog,
+                )
+                layer2_snapshot_sha256 = reconciled.snapshot_sha256
+                layer2_snapshot_revision = int(reconciled.snapshot_revision)
+                layer2_delta_rev = reconciled.delta_rev
+                reconciled_deltas = list(reconciled.deltas)
+                layer2_deltas_text = render_context_deltas(reconciled_deltas)
+                if reconciled.snapshot_text:
+                    stable_parts.append(reconciled.snapshot_text)
+                    sections.append(
+                        self._section(
+                            name="layer2_frozen_snapshot",
+                            text=reconciled.snapshot_text,
+                            priority=20,
+                            pinned=True,
+                            source="Layer2SnapshotManager.reconcile",
+                            volatility="stable",
+                        )
+                    )
+                non_pinned_stable_sections, turn_memory_sections = self._hydrate_memory_tiers(
+                    request=request,
+                    incoming_task=incoming_task,
+                    is_focused=is_focused,
+                    degraded_sections=degraded_sections,
+                    skip_pinned_banks=True,
+                    skip_knowledge_recall=kb_catalog_loaded or not policy.include_kb_catalog,
+                    allow_coremem=policy.include_coremem,
+                    allow_usermem=policy.include_usermem,
+                )
+                for memory_section in non_pinned_stable_sections:
+                    sections.append(memory_section)
+                    stable_parts.append(memory_section.text)
+                turn_memory_sections = [*memory_warnings, *turn_memory_sections]
+            else:
+                self._append_prompt_section(
+                    sections,
+                    stable_parts,
+                    name="workspace_user_context",
+                    text=workspace_context,
+                    priority=20,
+                    pinned=True,
+                    source="workspace_prompt_context.build_workspace_turn_context",
+                    volatility="stable",
+                )
+                self._append_prompt_section(
+                    sections,
+                    stable_parts,
+                    name="instance_delivery_context",
+                    text=delivery_context,
+                    priority=22,
+                    pinned=True,
+                    source="instance_delivery_context.build_instance_delivery_context",
+                    volatility="stable",
+                )
+                self._append_prompt_section(
+                    sections,
+                    stable_parts,
+                    name="team_routing_context",
+                    text=team_routing_context,
+                    priority=24,
+                    pinned=True,
+                    source="UniversalAgent.build_team_routing_prompt_context",
+                    volatility="stable",
+                )
+                self._append_prompt_section(
+                    sections,
+                    stable_parts,
+                    name="person_role_context",
+                    text=person_role_context,
+                    priority=26,
+                    pinned=True,
+                    source="person_role_context.person_role_context",
+                    volatility="stable",
+                )
+                stable_memory_sections, turn_memory_sections = self._hydrate_memory_tiers(
+                    request=request,
+                    incoming_task=incoming_task,
+                    is_focused=is_focused,
+                    degraded_sections=degraded_sections,
+                    skip_knowledge_recall=not policy.include_kb_catalog,
+                    allow_coremem=policy.include_coremem,
+                    allow_usermem=policy.include_usermem,
+                )
+                for memory_section in stable_memory_sections:
+                    sections.append(memory_section)
+                    stable_parts.append(memory_section.text)
+
+            # Layer-2 cache-stable WorkerHandoffPacketV1 for lead_worker turns.
+            handoff_packet = (
+                getattr(incoming_task, "worker_handoff_packet", None)
+                if (policy.include_handoff_packet and incoming_task is not None)
+                else None
+            )
+            if handoff_packet is not None:
+                handoff_text = render_worker_handoff_packet(
+                    handoff_packet,
+                    estimate_tokens_fn=self.estimate_tokens,
+                )
+                self._append_prompt_section(
+                    sections,
+                    stable_parts,
+                    name="worker_handoff_packet",
+                    text=handoff_text,
+                    priority=28,
+                    pinned=True,
+                    source="worker_handoff.render_worker_handoff_packet",
+                    volatility="stable",
+                )
+                superseding_intent_note = self._render_superseding_intent_note(
+                    handoff_packet,
+                    root_task_id=peer_root_task_id or getattr(handoff_packet, "root_task_id", None),
+                    execution_task_id=(
+                        request.execution_task_id
+                        or (incoming_task.task_id if incoming_task is not None else None)
+                    ),
+                )
 
         # Precompute Block 0 (canonical user turn for top-level conversations) and Layer 4/5 dynamic texts
         # before history budgeting so the Layer-3 budget reserves the exact token cost of every trailing section.
@@ -504,32 +872,34 @@ class DefaultContextEngine:
         request_time_context = self.adapters.build_request_time_context(request.incoming_meta)
         request_conversation_context = (
             ""
-            if is_focused
+            if (is_focused or is_worker_peer_turn)
             else self.adapters.build_request_conversation_context(
                 request.incoming_meta,
                 getattr(request.incoming_content, "problem_statement", None),
             )
         )
-        tool_setup_text = self._tool_setup_context(request, degraded_sections)
+        tool_setup_text = "" if is_worker_peer_turn else self._tool_setup_context(request, degraded_sections)
         changed_records_text, changed_records_commit = (
             self._extract_text_and_commit(self.adapters.build_changed_records_context(request.identity_meta))
-            if "changed_records_context" not in degraded_sections
+            if (not is_worker_peer_turn and "changed_records_context" not in degraded_sections)
             else ("", None)
         )
         shared_work_text, shared_work_commit = (
             self._extract_text_and_commit(
                 self.adapters.build_shared_work_context(request.identity_meta, request.execution_task_id)
             )
-            if "shared_work_context" not in degraded_sections
+            if (not is_worker_peer_turn and "shared_work_context" not in degraded_sections)
             else ("", None)
         )
         work_digest_text, work_ledger_commit = (
             self._extract_text_and_commit(self.adapters.build_work_ledger_digest(request))
-            if "work_ledger_digest" not in degraded_sections
+            if (not is_worker_peer_turn and "work_ledger_digest" not in degraded_sections)
             else ("", None)
         )
         team_view_text, team_view_commit, team_view_turn_key, team_view_has_turn_key = (
-            self._collect_team_view_context(request, degraded_sections)
+            ("", None, (None, None, None), False)
+            if is_worker_peer_turn
+            else self._collect_team_view_context(request, degraded_sections)
         )
         attachment_inventory = (
             self._conversation_attachments_context(request, degraded_sections)
@@ -703,7 +1073,66 @@ class DefaultContextEngine:
             )
             self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
 
-        # Layer 4: bounded <context_delta> overrides and (inserted below within remaining headroom) Active Working Brief.
+        # Layer 4: bounded <context_delta> overrides, superseding-intent note, peer exchange ledger,
+        # system run deltas, and (inserted below within remaining headroom) Active Working Brief.
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="superseding_intent_note",
+            text=superseding_intent_note,
+            priority=74,
+            pinned=True,
+            source="DefaultContextEngine._render_superseding_intent_note",
+        )
+        peer_exchange_ledger_text = ""
+        if (
+            self.peer_exchange_ledger is not None
+            and peer_root_task_id
+            and (
+                policy.include_peer_ledger
+                or (
+                    profile.interaction_class is InteractionClass.LEAD_WORKER
+                    and self.peer_exchange_ledger.has_entries(peer_root_task_id)
+                )
+            )
+        ):
+            peer_exchange_ledger_text = self.peer_exchange_ledger.render_peer_exchange_ledger(
+                peer_root_task_id,
+                max_tokens=DEFAULT_PEER_EXCHANGE_LEDGER_MAX_TOKENS,
+                estimate_tokens_fn=self.estimate_tokens,
+            )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="peer_exchange_ledger",
+            text=peer_exchange_ledger_text,
+            priority=74,
+            pinned=True,
+            source="PeerExchangeLedger.render_peer_exchange_ledger",
+        )
+        system_run_deltas_text = ""
+        if (
+            policy.include_system_run_deltas
+            and not is_memory_review_task
+            and raw_conversation_id
+            and "system_run_deltas" not in degraded_sections
+        ):
+            system_run_deltas_text = build_system_run_deltas(
+                self.conversation_store,
+                raw_conversation_id,
+                exclude_task_id=getattr(incoming_task, "task_id", None),
+                max_tokens=DEFAULT_SYSTEM_RUN_DELTAS_MAX_TOKENS,
+                estimate_tokens_fn=self.estimate_tokens,
+            )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="system_run_deltas",
+            text=system_run_deltas_text,
+            priority=74,
+            pinned=False,
+            source="system_run_deltas.build_system_run_deltas",
+        )
         self._append_prompt_section(
             sections,
             dynamic_parts,
@@ -899,6 +1328,8 @@ class DefaultContextEngine:
             current_request_context=current_request_context,
             provider_prompt_suffix=provider_prompt_suffix,
             sections=sections,
+            include_working_brief=policy.include_working_brief,
+            include_coding_brief=policy.include_coding_brief,
         )
         (
             dynamic_parts,
@@ -922,6 +1353,7 @@ class DefaultContextEngine:
             current_request_context=current_request_context,
             provider_prompt_suffix=provider_prompt_suffix,
             sections=sections,
+            allow_ambient_live_efforts=policy.include_ambient_live_efforts,
         )
         inserted_layer4_count = (1 if working_brief_text else 0) + (1 if ambient_live_efforts_text else 0)
         (
@@ -945,6 +1377,7 @@ class DefaultContextEngine:
             current_request_context=current_request_context,
             provider_prompt_suffix=provider_prompt_suffix,
             sections=sections,
+            allow_thread_references=policy.include_thread_references,
         )
 
         prompt = self._join_prompt_tiers(
@@ -1076,6 +1509,9 @@ class DefaultContextEngine:
             omitted_count=omitted_count,
             degraded_sections=sorted_degraded,
             offloaded_count=0,
+            interaction_class=profile.interaction_class.value,
+            domain_profile=profile.domain_profile.value,
+            disable_cache_for_run=policy.disable_cache_for_run,
         )
         assembly = AssembledContext(
             sections=sections,
@@ -1105,6 +1541,10 @@ class DefaultContextEngine:
             working_brief_text=working_brief_text,
             ambient_live_efforts_text=ambient_live_efforts_text,
             referenced_thread_cards_text=referenced_thread_cards_text,
+            interaction_class=profile.interaction_class.value,
+            domain_profile=profile.domain_profile.value,
+            disable_cache_for_run=policy.disable_cache_for_run,
+            effective_conversation_id=conversation_id,
             manifest=manifest,
         )
         for plugin in self.plugins:
@@ -1162,6 +1602,14 @@ class DefaultContextEngine:
         if self.conversation_store is None or self.conversation_compactor is None or request is None:
             return None
         if self._is_memory_review_task(request.incoming_meta):
+            return None
+        verified_person = self.adapters.verified_person_of(request.identity_meta)
+        _profile, policy = self._resolve_turn_profile_and_policy(
+            request,
+            is_memory_review_task=False,
+            verified_person=verified_person,
+        )
+        if not policy.include_conversation_history:
             return None
         conversation_id = getattr(request.incoming_meta, "conversation_id", None)
         if not conversation_id:
@@ -1345,6 +1793,8 @@ class DefaultContextEngine:
         degraded_sections: set[str],
         skip_pinned_banks: bool = False,
         skip_knowledge_recall: bool = False,
+        allow_coremem: bool = True,
+        allow_usermem: bool = True,
     ) -> tuple[list[ContextSection], list[ContextSection]]:
         """Split hydrated memory sections by each plugin's declared volatility tier."""
 
@@ -1354,6 +1804,10 @@ class DefaultContextEngine:
         turn_sections: list[ContextSection] = []
         for memory_section in self.memory_plugin_manager.hydrate(request):
             if skip_pinned_banks and memory_section.plugin_id in {COREMEM_BANK, USERMEM_BANK}:
+                continue
+            if not allow_coremem and memory_section.plugin_id == COREMEM_BANK:
+                continue
+            if not allow_usermem and memory_section.plugin_id == USERMEM_BANK:
                 continue
             if skip_knowledge_recall and memory_section.plugin_id == "knowledge_recall":
                 continue
@@ -1379,6 +1833,9 @@ class DefaultContextEngine:
         is_top_level: bool,
         is_focused: bool,
         degraded_sections: set[str],
+        allow_coremem: bool = True,
+        allow_usermem: bool = True,
+        allow_kb_catalog: bool = True,
     ) -> tuple[Any, Optional[Mapping[str, Any]], list[ContextSection], bool]:
         """Reconcile Layer-2 static sections, pinned memory banks, and KB catalog via Layer2SnapshotManager."""
 
@@ -1389,10 +1846,11 @@ class DefaultContextEngine:
         team_id = self.team_id or getattr(mpm, "team_id", None)
         core_cfg = mem_cfg.get(COREMEM_BANK) or {}
         user_cfg = mem_cfg.get(USERMEM_BANK) or {}
-        core_enabled = bool(core_cfg.get("enabled", True)) and bool(core_cfg.get("hydrate_into_context", True))
-        user_enabled = bool(user_cfg.get("enabled", True)) and bool(user_cfg.get("hydrate_into_context", True))
+        core_enabled = bool(allow_coremem) and bool(core_cfg.get("enabled", True)) and bool(core_cfg.get("hydrate_into_context", True))
+        user_enabled = bool(allow_usermem) and bool(user_cfg.get("enabled", True)) and bool(user_cfg.get("hydrate_into_context", True))
         kb_catalog_config_enabled = bool(
-            self.knowledge_catalog_config.enabled
+            allow_kb_catalog
+            and self.knowledge_catalog_config.enabled
             and team_id
             and knowledge_repo is not None
             and callable(getattr(knowledge_repo, "count_catalog_topics", None))
@@ -1903,6 +2361,8 @@ class DefaultContextEngine:
         current_request_context: str,
         provider_prompt_suffix: str,
         sections: list[ContextSection],
+        include_working_brief: bool = True,
+        include_coding_brief: Optional[bool] = None,
     ) -> tuple[list[str], str, int, str]:
         """Build and attach the optional Layer-4 Active Working Brief and coding workspace block within budget."""
         warning_headroom = (
@@ -1915,7 +2375,7 @@ class DefaultContextEngine:
             else 0
         )
         base_brief_markdown = ""
-        if is_top_level_conversation and conversation_id and incoming_task is not None:
+        if include_working_brief and is_top_level_conversation and conversation_id and incoming_task is not None:
             effective_brief_budget = brief_budget
             if hard_limit is not None:
                 remaining_for_brief = max(0, hard_limit - estimated_tokens - warning_headroom)
@@ -1950,8 +2410,13 @@ class DefaultContextEngine:
 
         brief_markdown = base_brief_markdown
         brief_source = "WorkingBriefManager.build_and_persist"
+        coding_enabled = (
+            bool(include_coding_brief)
+            if include_coding_brief is not None
+            else self.workload_profile == "coding"
+        )
         if (
-            self.workload_profile == "coding"
+            coding_enabled
             and incoming_task is not None
             and not is_memory_review_task
             and "coding_workspace_brief" not in degraded_sections
@@ -2048,10 +2513,12 @@ class DefaultContextEngine:
         current_request_context: str,
         provider_prompt_suffix: str,
         sections: list[ContextSection],
+        allow_ambient_live_efforts: bool = True,
     ) -> tuple[list[str], str, int, str]:
         """Attach the optional Layer-4 Ambient Live-Efforts Index within remaining headroom."""
         if (
-            not self.is_team_lead
+            not allow_ambient_live_efforts
+            or not self.is_team_lead
             or is_memory_review_task
             or "ambient_live_efforts" in degraded_sections
         ):
@@ -2168,9 +2635,10 @@ class DefaultContextEngine:
         current_request_context: str,
         provider_prompt_suffix: str,
         sections: list[ContextSection],
+        allow_thread_references: bool = True,
     ) -> tuple[list[str], str, int, str]:
         """Attach Layer-5 Thread Reference Cards AFTER Layer-3 history projection within remaining headroom."""
-        if is_memory_review_task:
+        if not allow_thread_references or is_memory_review_task:
             return dynamic_parts, dynamic_prompt, estimated_tokens, ""
 
         ref_count = self._collect_turn_referenced_conversation_count(request)

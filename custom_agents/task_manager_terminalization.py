@@ -1410,6 +1410,7 @@ class TaskManagerTerminalizationMixin:
             )
             return None
 
+        self._close_peer_exchange_ledger_if_root_terminal(task_id, task_info)
         return self._finish_terminal_effects(
             record,
             now_ts=timestamp,
@@ -1417,6 +1418,51 @@ class TaskManagerTerminalizationMixin:
             raise_on_failure=True,
             defer_archive_until_notified=defer_archive_until_notified,
         )
+
+    def _close_peer_exchange_ledger_if_root_terminal(self, task_id: str, task_info: Any) -> None:
+        """Discard root-scoped peer exchange ledger entries once a root task or its last local task ends."""
+
+        ledger = getattr(self, "peer_exchange_ledger", None)
+        if ledger is None or not callable(getattr(ledger, "close_root_task", None)):
+            return
+        candidate_roots: set[str] = {task_id}
+        pkt = getattr(getattr(task_info, "task", None), "worker_handoff_packet", None)
+        if pkt is not None and getattr(pkt, "root_task_id", None):
+            candidate_roots.add(str(pkt.root_task_id).strip())
+        ops = getattr(self, "runtime_operations_coordinator", None)
+        if ops is not None and callable(getattr(ops, "resolve_root_task_id", None)):
+            try:
+                resolved = ops.resolve_root_task_id(task_id)
+                if isinstance(resolved, str) and resolved.strip():
+                    candidate_roots.add(resolved.strip())
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug("Ignoring root_task_id lookup during peer ledger close for %s: %s", task_id, exc)
+        tasks_map = getattr(self, "tasks", None)
+        for root_id in candidate_roots:
+            if not root_id:
+                continue
+            has_other_open = False
+            if isinstance(tasks_map, dict) and root_id != task_id:
+                for other_tid, other_info in tasks_map.items():
+                    if other_tid == task_id or self.is_terminal_state(getattr(other_info, "state", None)):
+                        continue
+                    other_pkt = getattr(getattr(other_info, "task", None), "worker_handoff_packet", None)
+                    other_root = str(getattr(other_pkt, "root_task_id", "") or "").strip()
+                    if not other_root and ops is not None and callable(getattr(ops, "resolve_root_task_id", None)):
+                        try:
+                            other_root = str(ops.resolve_root_task_id(other_tid) or "").strip()
+                        except Exception as exc:  # noqa: BLE001
+                            self.logger.debug(
+                                "Ignoring root_task_id lookup during sibling peer ledger check for %s: %s",
+                                other_tid,
+                                exc,
+                            )
+                            other_root = ""
+                    if other_root == root_id:
+                        has_other_open = True
+                        break
+            if not has_other_open:
+                ledger.close_root_task(root_id)
 
     def fail_task(
         self,

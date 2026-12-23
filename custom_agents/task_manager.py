@@ -204,6 +204,7 @@ class TaskManager(
             storage_settings=self._storage_settings,
             authority_verifier=authority_verifier,
         )
+        self.peer_exchange_ledger: Optional[Any] = None
         self.task_archive_repository = create_task_archive_repository(
             self._storage_settings,
             logger=self.logger,

@@ -604,6 +604,7 @@ class Protocol1CustodyCoordinator:
         self._awaiting_meta.pop(task_id, None)
         self._pending_custody.pop(task_id, None)
         self._timed_out_meta.pop(task_id, None)
+        self._discard_peer_exchange_ledger_if_root_closed(task_id)
         if (
             popped_takeover is not None
             and popped_takeover.source_owner_agent_id is not None
@@ -638,6 +639,48 @@ class Protocol1CustodyCoordinator:
                 info_seq = int(getattr(info, "custody_sequence", 0) or 0) if info is not None else 0
                 if info_seq > 0:
                     self._record_high_water_sequence(task_id, info_seq)
+
+    def _discard_peer_exchange_ledger_if_root_closed(self, task_id: str) -> None:
+        """Discard root-scoped peer exchange ledger entries when a root task or its last local task closes."""
+
+        ledger = getattr(self._task_manager, "peer_exchange_ledger", None)
+        if ledger is None or not callable(getattr(ledger, "close_root_task", None)):
+            return
+        root_ids: set[str] = set()
+        if task_id:
+            root_ids.add(task_id)
+        ops_runtime = getattr(self._task_manager, "operations_runtime", None)
+        loop = getattr(ops_runtime, "loop", None)
+        inside = getattr(ops_runtime, "inside_operation", None)
+        safe_direct = (
+            ops_runtime is None
+            or loop is None
+            or not loop.is_running()
+            or (callable(inside) and inside())
+        )
+        if safe_direct:
+            info = self._task_manager.get_task_info(task_id)
+            resolved_root = _resolve_root_task_id(self._task_manager, info, getattr(info, "meta", None))
+            if resolved_root:
+                root_ids.add(resolved_root)
+            tasks_map = getattr(self._task_manager, "tasks", None)
+            is_terminal = getattr(self._task_manager, "is_terminal_state", None)
+            for root_id in list(root_ids):
+                has_other_open = False
+                if isinstance(tasks_map, dict) and callable(is_terminal) and root_id != task_id:
+                    for other_tid, other_info in tasks_map.items():
+                        if other_tid == task_id or is_terminal(getattr(other_info, "state", None)):
+                            continue
+                        other_root = _resolve_root_task_id(
+                            self._task_manager, other_info, getattr(other_info, "meta", None)
+                        )
+                        if other_root == root_id:
+                            has_other_open = True
+                            break
+                if not has_other_open:
+                    ledger.close_root_task(root_id)
+        else:
+            ledger.close_root_task(task_id)
 
     def _buffer_event(self, event: _BufferedCustodyEvent) -> None:
         existing = self._pending_custody.get(event.task_id)

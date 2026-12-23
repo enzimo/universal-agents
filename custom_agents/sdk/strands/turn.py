@@ -3301,6 +3301,15 @@ class LLMTurnExecutor:
                             "is_background_upkeep": is_upkeep_agent_type(
                                 self.settings.named_agent_type
                             ),
+                            "is_one_shot": bool(
+                                getattr(turn.assembly, "disable_cache_for_run", False)
+                            ),
+                            "interaction_class": getattr(
+                                turn.assembly, "interaction_class", None
+                            ),
+                            "domain_profile": getattr(
+                                turn.assembly, "domain_profile", None
+                            ),
                             "provider": self.settings.model_provider,
                             "model_id": self.settings.model_id,
                             "litellm_api_mode": self.settings.litellm_api_mode,
