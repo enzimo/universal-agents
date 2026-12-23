@@ -1127,11 +1127,11 @@ def test_f4_team_view_writer_is_agent_reachable_consults_live_team_agents() -> N
 
 
 @pytest.mark.asyncio
-async def test_c19_tasks_steer_and_lead_apply_preserve_referenced_conversations_across_timeout_guidance_restart_and_live_answer(
+async def test_tasks_steer_and_lead_apply_preserve_referenced_conversations_across_timeout_guidance_restart_and_live_answer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C19: referenced_conversations survives team_services hold/account-wait/timeout and lead guidance/restart/answer."""
+    """referenced_conversations survives team_services hold/account-wait/timeout and lead guidance/restart/answer."""
     from datetime import timezone
     import logging
     from custom_agents import task_steering_runtime as tsr

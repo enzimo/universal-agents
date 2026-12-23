@@ -1061,7 +1061,7 @@ class WebsiteConversationHandlers:
         current_conversation_id: str | None,
         raw_ids: Any,
     ) -> tuple[ConversationReferenceV1, ...]:
-        """Strictly validate ``referenced_conversation_ids`` and fail-closed authorize ownership & standing (A2)."""
+        """Strictly validate ``referenced_conversation_ids`` and fail-closed authorize ownership & standing."""
         if not isinstance(raw_ids, list):
             raise web.HTTPBadRequest(
                 text="referenced_conversation_ids must be a JSON array of conversation IDs."

@@ -1308,7 +1308,7 @@ def test_search_past_threads_allowed_in_readonly_subagent_and_propagates_taint()
     assert outer_tainted is True
     assert "readonly_subagent:search_past_threads:conv_b" in outer_srcs
 
-    # C18: failed search_past_threads / get_conversation_turns reads stay clean,
+    # Failed search_past_threads / get_conversation_turns reads stay clean,
     # while failed inspect_tool_result_artifact calls remain fail-closed.
     assert _classify_inner_call_taint(
         "search_past_threads", tool_input={"query": "x"}, tool_value="Permission denied", ok=False, known_mcp_prefixes=()

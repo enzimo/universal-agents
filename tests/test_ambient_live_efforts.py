@@ -1,4 +1,4 @@
-"""Tests for the Layer-4 Ambient Live-Efforts Index (A1, C06, C07, C08)."""
+"""Tests for the Layer-4 Ambient Live-Efforts Index."""
 
 from __future__ import annotations
 
@@ -129,7 +129,7 @@ def test_ambient_live_efforts_assembles_all_four_person_scoped_sources_and_isola
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A1 + C06 + C07 + C08: bounded, fenced, person-scoped index across all 4 sources with zero foreign leaks."""
+    """Bounded, fenced, person-scoped index across all 4 sources with zero foreign leaks."""
     s = _seed_stores(tmp_path)
     conv_store: ConversationStore = s["conv_store"]
     obj_repo = s["obj_repo"]
@@ -216,7 +216,7 @@ def test_ambient_live_efforts_assembles_all_four_person_scoped_sources_and_isola
             )
             conn.commit()
     conv_store.tag_thread(conversation_id="conv_a_recent", tag="launch", team_id=TEAM, canonical_user_id=ALICE)
-    # Open task on 30-day-old thread keeps it visible in Other Recent Threads (C07).
+    # Open task on 30-day-old thread keeps it visible in Other Recent Threads.
     conv_store.append_turn(
         conversation_id="conv_a_old_open",
         task_id="task_old_open",
@@ -230,7 +230,7 @@ def test_ambient_live_efforts_assembles_all_four_person_scoped_sources_and_isola
         owner_canonical_user_id=ALICE,
     )
 
-    # 3. Active Objectives & Plans (C06: >12 newer Bob plans + team Objective with Bob-thread plan!).
+    # 3. Active Objectives & Plans (>12 newer Bob plans + team Objective with Bob-thread plan).
     obj_repo.insert_objective(
         ObjectiveRecord(
             objective_id="obj_a_1",
@@ -307,7 +307,7 @@ def test_ambient_live_efforts_assembles_all_four_person_scoped_sources_and_isola
             updated_at=(NOW - timedelta(days=4)).isoformat(),
         )
     )
-    # C06 critical edge case: team Objective (owner=NULL) + Bob's root_conversation_id -> owned by Bob!
+    # Edge case: team Objective (owner=NULL) + Bob's root_conversation_id -> owned by Bob.
     plan_repo.save_plan(
         PlanRecord(
             plan_id="plan_team_obj_bob_thread",
@@ -412,21 +412,21 @@ def test_ambient_live_efforts_assembles_all_four_person_scoped_sources_and_isola
     assert "plan_a_older" in rendered and "plan_team_ownerless" in rendered
     assert "sched_a_daily" in rendered and "failures=2" in rendered
 
-    # Exclusions & security invariants (A1, C06, C07, C08).
+    # Exclusions & security invariants.
     assert "sub_a_old" not in rendered  # >24h closed subtask excluded
     assert "conv_cur" not in rendered  # current thread excluded
     assert "sub_b_secret" not in rendered
     assert "conv_b_private" not in rendered and "Bob salary" not in rendered
     assert "obj_b_secret" not in rendered
     assert "plan_bob_newer_" not in rendered
-    assert "plan_team_obj_bob_thread" not in rendered  # C06: team Objective + Bob thread excluded!
+    assert "plan_team_obj_bob_thread" not in rendered  # team Objective + Bob thread excluded
     assert "sched_b_private" not in rendered
     assert "sched_sys_mem" not in rendered
-    assert "RAW WORKER OUTPUT" not in rendered  # C08: never raw worker output
-    assert "RAW FAILURE TRACEBACK" not in rendered  # C08: never raw failure text
+    assert "RAW WORKER OUTPUT" not in rendered  # never raw worker output
+    assert "RAW FAILURE TRACEBACK" not in rendered  # never raw failure text
     assert "sk-proj-" not in rendered  # secret redacted
     assert rendered.count("</ambient_live_efforts>") == 1  # forged close tag neutralized
-    assert "private_access_refused" not in caplog.text  # C06: no log spam during listing!
+    assert "private_access_refused" not in caplog.text  # no log spam during listing
 
 
 def test_ambient_live_efforts_strict_gating_empty_omission_and_error_handling(tmp_path: Path) -> None:
@@ -498,7 +498,7 @@ def test_ambient_live_efforts_strict_gating_empty_omission_and_error_handling(tm
             == ""
         )
 
-    # C06: storage errors (sqlite3.Error) are caught and logged, while TypeError propagates.
+    # Storage errors (sqlite3.Error) are caught and logged, while TypeError propagates.
     class _BrokenSqliteStore:
         def list_recent_threads_for_person(self, **_kw):
             raise sqlite3.OperationalError("database is locked")
@@ -533,7 +533,7 @@ def test_ambient_live_efforts_strict_gating_empty_omission_and_error_handling(tm
 
 
 def test_default_context_engine_attaches_live_efforts_without_mutating_layers_1_to_3(tmp_path: Path) -> None:
-    """A1 cache stability: attaching Layer-4 ambient live efforts preserves Layers 1-3 byte-identically."""
+    """Cache stability: attaching Layer-4 ambient live efforts preserves Layers 1-3 byte-identically."""
     s = _seed_stores(tmp_path)
     conv_store: ConversationStore = s["conv_store"]
     # Seed current conversation with 2 completed turns so Layer 3 history_messages is non-empty.
@@ -687,11 +687,11 @@ def test_default_context_engine_attaches_live_efforts_without_mutating_layers_1_
     assert "<ambient_live_efforts" not in degraded_asm.dynamic_prompt
 
 
-def test_c22_live_efforts_reads_real_target_key_and_agent_adapter_wiring(
+def test_live_efforts_reads_real_target_key_and_agent_adapter_wiring(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C22: subtask worker type is read from metadata['target'] (matching outbox writes) via build_ambient_live_efforts_for_agent."""
+    """Subtask worker type is read from metadata['target'] (matching outbox writes) via build_ambient_live_efforts_for_agent."""
     from custom_agents.context_engine.live_efforts import build_ambient_live_efforts_for_agent
     from custom_agents.stuck_schedules import not_running as schedule_not_running
     import custom_agents.access_runtime as access_runtime_mod
@@ -737,7 +737,7 @@ def test_c22_live_efforts_reads_real_target_key_and_agent_adapter_wiring(
             runtime_state_store=s["runtime_repo"],
         ),
         strands_runtime=None,
-        logger=logging.getLogger("test.c22"),
+        logger=logging.getLogger("test.live_efforts_target"),
     )
     rendered = build_ambient_live_efforts_for_agent(
         fake_agent,
@@ -750,8 +750,8 @@ def test_c22_live_efforts_reads_real_target_key_and_agent_adapter_wiring(
     assert "DO NOT SHOW" not in rendered
 
 
-def test_c23_c24_schedule_anomalies_and_strict_person_ownership(tmp_path: Path) -> None:
-    """C23 + C24: crashed (scheduled_run_problems) and overdue unclaimed schedules are flagged without error text; ownerless schedules are excluded."""
+def test_schedule_anomalies_and_strict_person_ownership(tmp_path: Path) -> None:
+    """Crashed (scheduled_run_problems) and overdue unclaimed schedules are flagged without error text; ownerless schedules are excluded."""
     from custom_agents.stuck_schedules import not_running as schedule_not_running
     from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
     from custom_messages.enums import ProgressState
@@ -803,7 +803,7 @@ def test_c23_c24_schedule_anomalies_and_strict_person_ownership(tmp_path: Path) 
         interval_ms=3_600_000,
         next_fire_at=(NOW - timedelta(hours=2)).isoformat(),
     )
-    # 4. C24: Ownerless user schedule (owner=None) must NEVER be shown to Alice (no team-schedule rule).
+    # 4. Ownerless user schedule (owner=None) must never be shown to Alice (no team-schedule rule).
     ownerless_sched = ScheduledMessage(
         schedule_id="sched_ownerless",
         schedule_name="Orphaned schedule",
@@ -884,14 +884,14 @@ def test_c23_c24_schedule_anomalies_and_strict_person_ownership(tmp_path: Path) 
     # Recovered schedule must NOT be marked "last run failed".
     recovered_line = next(line for line in rendered.splitlines() if "sched_recovered" in line)
     assert "last run failed" not in recovered_line
-    # C24: ownerless schedule excluded and no "team" label on schedules.
+    # Ownerless schedule excluded and no "team" label on schedules.
     assert "sched_ownerless" not in rendered
     assert "Orphaned schedule" not in rendered
     assert "RAW SECRET CRASH INPUT" not in rendered
 
 
-def test_c25_balanced_budget_trimming_preserves_all_sections_and_anomalies(tmp_path: Path) -> None:
-    """C25: under a busy workload, balanced trimming keeps all 4 sections, preserves failing schedules, and annotates (+N more)."""
+def test_balanced_budget_trimming_preserves_all_sections_and_anomalies(tmp_path: Path) -> None:
+    """Under a busy workload, balanced trimming keeps all 4 sections, preserves failing schedules, and annotates (+N more)."""
     from custom_agents.stuck_schedules import not_running as schedule_not_running
 
     s = _seed_stores(tmp_path)
@@ -1041,11 +1041,11 @@ def test_c25_balanced_budget_trimming_preserves_all_sections_and_anomalies(tmp_p
     assert "(+" in rendered and "more):" in rendered
 
 
-def test_c32_schedule_row_read_failure_degrades_gracefully(
+def test_schedule_row_read_failure_degrades_gracefully(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C32: storage errors during schedule overdue checks are caught, logged, and never crash the turn."""
+    """Storage errors during schedule overdue checks are caught, logged, and never crash the turn."""
     s = _seed_stores(tmp_path)
     sched_store: ScheduleStore = s["sched_store"]
     sched_store.add(
@@ -1112,11 +1112,11 @@ def test_c32_schedule_row_read_failure_degrades_gracefully(
     assert "schedule_id=sched_locked_1" in caplog.text
 
 
-def test_c26_c27_real_universal_agent_team_lead_assembles_live_efforts_and_reference_cards(
+def test_real_universal_agent_team_lead_assembles_live_efforts_and_reference_cards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C26 + C27: real UniversalAgent TeamLead with real RuntimeStateStore and real AccessRepository assembles both Layer-4 live efforts and Layer-5 reference cards."""
+    """Real UniversalAgent TeamLead with real RuntimeStateStore and real AccessRepository assembles both Layer-4 live efforts and Layer-5 reference cards."""
     from unittest.mock import MagicMock, patch
 
     import custom_agents.access_runtime as access_runtime_mod

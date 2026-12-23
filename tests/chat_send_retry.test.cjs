@@ -14,7 +14,7 @@ const { createThreadReferenceState } = require("../assistant_gateway/onboarding_
 function harness({ active = null } = {}) {
   const original = { id: "original", sessionKey: "original", conversationId: "conv_original", messages: [], title: "Earlier request", pendingDeliveries: new Map() };
   const destination = { id: "destination", sessionKey: "destination", conversationId: "conversation", messages: [], title: "New Chat", pendingDeliveries: new Map() };
-  const activeSelection = active === "destination" ? destination : original;
+  let activeSelection = active === "destination" ? destination : original;
   const requests = [], renders = [], refStatuses = [];
   let refRenders = 0;
   const failures = () => Array.from(destination.pendingDeliveries.values()).filter(delivery => delivery.error);
@@ -74,6 +74,7 @@ function harness({ active = null } = {}) {
     sandbox, requests, failures, renders, refStatuses,
     refRenders: () => refRenders, threadReferenceState,
     original, destination, settle, succeed,
+    setActive(thread) { activeSelection = thread; },
   };
 }
 
@@ -225,6 +226,35 @@ test("failed send with two references restores chips, removing one chip updates 
   assert.deepEqual(h.requests[1].threadReferences.map(r => r.conversationId), ["conv_ref_b"]);
   assert.deepEqual(h.threadReferenceState.ids(), []);
   assert.equal(h.refStatuses.at(-1), "");
+
+  h.succeed(h.requests[1]);
+  await h.settle();
+  assert.equal(h.failures().length, 0);
+});
+
+test("removing a chip while another thread is active still removes it from Retry on the failed thread", async () => {
+  const h = harness({ active: "destination" });
+  const refA = { conversationId: "conv_ref_a", title: "Ref A" };
+  const refB = { conversationId: "conv_ref_b", title: "Ref B" };
+  h.sandbox.sendMessage("Compare both", { thread: h.destination, threadReferences: [refA, refB] });
+  h.requests[0].resolve({
+    ok: false,
+    status: 403,
+    json: async () => ({ error: "You do not have permission to reference one or more selected conversations." }),
+  });
+  await h.settle();
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_a", "conv_ref_b"]);
+
+  // Switch to another conversation, remove refA there, then return and press Retry on destination.
+  h.setActive(h.original);
+  h.sandbox.removeThreadReference("conv_ref_a");
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_b"]);
+
+  h.setActive(h.destination);
+  h.failures()[0].retry();
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual(h.requests[1].threadReferences.map(r => r.conversationId), ["conv_ref_b"]);
+  assert.deepEqual(h.threadReferenceState.ids(), []);
 
   h.succeed(h.requests[1]);
   await h.settle();

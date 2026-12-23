@@ -277,8 +277,8 @@ def test_search_past_threads_is_team_lead_only_in_tool_catalog() -> None:
     assert "search_past_threads" not in functions_of_tool_sets(catalog, STANDARD_TOOL_SETS_BY_ROLE["system"])
 
 
-def test_c17_subject_preview_redacts_before_truncation_and_on_recent_thread_reads(tmp_path: Path) -> None:
-    """C17: Secrets crossing the 160-char subject_preview boundary are redacted before truncation and on readback."""
+def test_subject_preview_redacts_before_truncation_and_on_recent_thread_reads(tmp_path: Path) -> None:
+    """Secrets crossing the 160-char subject_preview boundary are redacted before truncation and on readback."""
     from custom_agents.conversation_runtime import ensure_task_conversation_context
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
@@ -295,19 +295,19 @@ def test_c17_subject_preview_redacts_before_truncation_and_on_recent_thread_read
         owner_agent_id="agent_1",
         owner_agent_name="TeamLead",
         task_request=Task(
-            task_id="task_c17_secret",
+            task_id="task_redact_secret",
             task_type=MessageMetaType.REQUEST,
             problem_statement=problem,
         ),
         msg_header=MessageHeader(from_agent_id="user_a", to_agent_id="agent_1"),
         msg_meta=MessageMeta(
-            conversation_id="conv_c17_write",
+            conversation_id="conv_redact_write",
             gateway_context=GatewayContext(canonical_user_id="user_a"),
         ),
         owner_person_id="user_a",
     )
-    assert meta.conversation_id == "conv_c17_write"
-    stored_conv = store.get_thread("conv_c17_write")
+    assert meta.conversation_id == "conv_redact_write"
+    stored_conv = store.get_thread("conv_redact_write")
     assert stored_conv is not None
     preview = str(stored_conv.get("subject_preview") or "")
     assert "sk-proj-" not in preview
@@ -315,24 +315,24 @@ def test_c17_subject_preview_redacts_before_truncation_and_on_recent_thread_read
 
     # Pre-existing unredacted rows are also redacted when listed via list_recent_threads_for_person.
     store.ensure_thread(
-        conversation_id="conv_c17_legacy",
+        conversation_id="conv_redact_legacy",
         team_id="team_test",
         owner_canonical_user_id="user_a",
         owner_agent_id="agent_1",
         owner_agent_name="TeamLead",
         requester_name="Alice",
         requester_id="user_a",
-        root_task_id="task_c17_legacy",
+        root_task_id="task_redact_legacy",
         subject_preview=f"Check token {secret} now",
     )
     recent = store.list_recent_threads_for_person(owner_canonical_user_id="user_a", limit=10)
-    legacy_row = next(r for r in recent if r["conversation_id"] == "conv_c17_legacy")
+    legacy_row = next(r for r in recent if r["conversation_id"] == "conv_redact_legacy")
     assert "sk-proj-" not in legacy_row["subject_preview"]
     assert "[REDACTED]" in legacy_row["subject_preview"]
 
 
-def test_c20_partial_cleanup_and_focused_conversation_redact_before_160_cut(tmp_path: Path, monkeypatch) -> None:
-    """C20: Partial cleanup rewrite and create_focused_conversation redact secrets crossing char 160 before cutting."""
+def test_partial_cleanup_and_focused_conversation_redact_before_160_cut(tmp_path: Path, monkeypatch) -> None:
+    """Partial cleanup rewrite and create_focused_conversation redact secrets crossing char 160 before cutting."""
     import json
     from types import SimpleNamespace
     from custom_messages.contracts.routing_v1 import MessageMeta

@@ -2283,3 +2283,59 @@ test("opening an archived chat link shows it read-only outside the sidebar and e
   assert.equal(sharedState.archivedPreviewThread, null);
   assert.deepEqual(announcements, ["That archived chat could not be found."]);
 });
+
+test("switchActiveThread keeps a referenced read-only thread chip intact and prunes with notice only when opening a referenced writable thread", () => {
+  const threadReferenceState = createThreadReferenceState();
+  const active = { id: "active", sessionKey: "active", conversationId: "conv_active", title: "Active" };
+  const normalRef = { id: "normal", sessionKey: "normal", conversationId: "conv_normal", title: "Normal Ref" };
+  const savedAskRef = {
+    id: "saved",
+    sessionKey: "saved",
+    conversationId: "conv_saved",
+    title: "Saved Ask Ref",
+    savedKnowledgePage: "personal/saved",
+  };
+  threadReferenceState.add(normalRef, { activeConversationId: active.conversationId });
+  threadReferenceState.add(savedAskRef, { activeConversationId: active.conversationId });
+
+  const statuses = [];
+  let renderCount = 0;
+  const sharedState = {
+    activeThreadId: active.id,
+    archivedPreviewThread: null,
+    threads: [active, normalRef, savedAskRef],
+  };
+  const sandbox = {
+    sharedState,
+    shellState: { threadReferenceState, threadPickerOpen: false },
+    isSavedAskThread: item => Boolean(item && item.savedKnowledgePage),
+    clearSessionLinkFromLocation() {},
+    enforceThreadMemoryBudget() {},
+    touchAndEvictHydratedThreads() {},
+    closeThreadReferencePicker() {},
+    setThreadReferenceStatus(msg) { statuses.push(String(msg || "")); },
+    renderPendingThreadReferences() { renderCount += 1; },
+  };
+  loadFunctions(sandbox, [
+    "activeThread",
+    "isArchivedReadOnlyThread",
+    "isReadOnlyThread",
+    "switchActiveThread",
+  ]);
+
+  // Opening the referenced read-only saved Ask thread keeps both chips intact with no prune notice.
+  sandbox.switchActiveThread(savedAskRef);
+  assert.deepEqual(threadReferenceState.ids(), ["conv_normal", "conv_saved"]);
+  assert.deepEqual(statuses, []);
+
+  // Returning to the original writable thread still has both chips.
+  sandbox.switchActiveThread(active);
+  assert.deepEqual(threadReferenceState.ids(), ["conv_normal", "conv_saved"]);
+  assert.deepEqual(statuses, []);
+
+  // Switching to the referenced writable thread prunes that chip and reports the removal.
+  sandbox.switchActiveThread(normalRef);
+  assert.deepEqual(threadReferenceState.ids(), ["conv_saved"]);
+  assert.deepEqual(statuses, ["Removed reference to the active conversation."]);
+  assert.ok(renderCount >= 3);
+});

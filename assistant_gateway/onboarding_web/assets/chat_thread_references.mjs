@@ -3,6 +3,8 @@
 // state (capped at 5, deduplicated, excluding current conversation), and
 // request payload serialization (JSON + multipart FormData).
 
+import { formatThreadAge } from "./chat_thread_list.mjs";
+
 export const MAX_THREAD_REFERENCES = 5;
 export const THREAD_REF_DRAG_MIME = "application/x-ua-thread-ref";
 export const DEFAULT_COMPOSER_PLACEHOLDER =
@@ -26,15 +28,15 @@ export function formatThreadReferenceDate(timestamp, now = Date.now()) {
   if (!ts) return "";
   const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
   const deltaSeconds = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (deltaSeconds < 60) return "now";
-  if (deltaSeconds < 3600) return `${Math.floor(deltaSeconds / 60)}m`;
-  if (deltaSeconds < 86400) return `${Math.floor(deltaSeconds / 3600)}h`;
+  if (deltaSeconds < 86400) {
+    return formatThreadAge(ts, nowMs);
+  }
   const date = new Date(ts);
   const nowDate = new Date(nowMs);
-  const monthDay = `${SHORT_MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}`;
-  return date.getUTCFullYear() === nowDate.getUTCFullYear()
+  const monthDay = `${SHORT_MONTHS[date.getMonth()]} ${date.getDate()}`;
+  return date.getFullYear() === nowDate.getFullYear()
     ? monthDay
-    : `${monthDay}, ${date.getUTCFullYear()}`;
+    : `${monthDay}, ${date.getFullYear()}`;
 }
 
 export function serializeThreadDragPayload(thread) {

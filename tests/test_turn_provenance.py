@@ -1283,8 +1283,8 @@ def test_script_and_offloaded_artifact_preserve_clean_vs_tainted_verdicts_for_th
     assert legacy_tainted is True
 
 
-def test_c18_failed_thread_history_reads_stay_clean_while_unparseable_success_fails_closed() -> None:
-    """C18: Explicit error results with no returned thread data do not falsely taint; unparseable success still fails closed."""
+def test_failed_thread_history_reads_stay_clean_while_unparseable_success_fails_closed() -> None:
+    """Explicit error results with no returned thread data do not falsely taint; unparseable success still fails closed."""
     from custom_agents.turn_provenance import classify_tool_call
 
     for tool_name in ("search_past_threads", "get_conversation_turns"):

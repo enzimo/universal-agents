@@ -253,22 +253,25 @@ test("buildChatRequestPayload wires referenced_conversation_ids for both JSON an
   assert.deepEqual(JSON.parse(refField[1]), ["conv_a"]);
 });
 
-test("formatThreadReferenceDate distinguishes same-title threads by relative age or short date", () => {
-  const now = Date.UTC(2026, 11, 22, 18, 0, 0);
+test("formatThreadReferenceDate distinguishes same-title threads by relative age or local short date", () => {
+  const now = new Date(2026, 11, 22, 18, 0, 0).getTime();
+  assert.equal(formatThreadReferenceDate(now - 20 * 1000, now), "now");
+  assert.equal(formatThreadReferenceDate(now - 15 * 60 * 1000, now), "15m");
   assert.equal(formatThreadReferenceDate(now - 2 * 3600 * 1000, now), "2h");
-  assert.equal(formatThreadReferenceDate(Date.UTC(2026, 11, 15, 10, 0, 0), now), "Dec 15");
-  assert.equal(formatThreadReferenceDate(Date.UTC(2025, 10, 4, 10, 0, 0), now), "Nov 4, 2025");
+  assert.equal(formatThreadReferenceDate(new Date(2026, 11, 15, 22, 30, 0).getTime(), now), "Dec 15");
+  assert.equal(formatThreadReferenceDate(new Date(2025, 10, 4, 23, 15, 0).getTime(), now), "Nov 4, 2025");
   assert.equal(formatThreadReferenceDate(0, now), "");
   assert.match(DEFAULT_COMPOSER_PLACEHOLDER, /@/);
 });
 
 test("renderThreadReferenceChips and renderThreadPicker show title + date (distinguishing same-title threads), support hidden mode, and wire accessible labels", () => {
-  const now = Date.UTC(2026, 11, 22, 18, 0, 0);
+  const now = new Date(2026, 11, 22, 18, 0, 0).getTime();
+  const dec10 = new Date(2026, 11, 10, 9, 0, 0).getTime();
   const chipContainer = makeFakeElement("div");
   const removed = [];
   const sameTitleItems = [
     { conversationId: "conv_wk_1", title: "Weekly Report", lastActivityAt: now - 3 * 3600 * 1000 },
-    { conversationId: "conv_wk_2", title: "Weekly Report", lastActivityAt: Date.UTC(2026, 11, 10, 9, 0, 0) },
+    { conversationId: "conv_wk_2", title: "Weekly Report", lastActivityAt: dec10 },
   ];
   renderThreadReferenceChips({
     document: fakeDoc,
@@ -308,7 +311,7 @@ test("renderThreadReferenceChips and renderThreadPicker show title + date (disti
     listbox,
     candidates: [
       { conversationId: "conv_wk_1", title: "Weekly Report", lastActivityAt: now - 3 * 3600 * 1000, sectionBadge: "Pinned" },
-      { conversationId: "conv_wk_2", title: "Weekly Report", lastActivityAt: Date.UTC(2026, 11, 10, 9, 0, 0), sectionBadge: "Archived" },
+      { conversationId: "conv_wk_2", title: "Weekly Report", lastActivityAt: dec10, sectionBadge: "Archived" },
     ],
     activeIndex: 1,
     onSelect: (item) => selected.push(item.conversationId),

@@ -1110,8 +1110,8 @@ def test_search_past_threads_redacts_before_truncation_prioritizes_tags_and_repo
     assert capped["scanned_count"] == 3
 
 
-def test_c06_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> None:
-    """C06: PostgreSQL SQL for person-scoped active plans and work-ledger tasks uses %s binds and SQL LIMIT."""
+def test_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> None:
+    """PostgreSQL SQL for person-scoped active plans and work-ledger tasks uses %s binds and SQL LIMIT."""
     from contextlib import contextmanager
     from storage.plan_repository import PostgresPlanRepository
     from storage.work_ledger_sql import (
@@ -1188,7 +1188,7 @@ def test_c06_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> No
         assert "LIMIT %s" in sql
         assert "alice" in params and 6 in params
 
-    # 3. C23: ScheduledRunProblems.open_problem_schedule_ids_on_conn on POSTGRES
+    # 3. ScheduledRunProblems.open_problem_schedule_ids_on_conn on POSTGRES
     from storage.scheduled_run_problems import ScheduledRunProblems
 
     prob_conn = _ScriptedPgConn([(1,), [("sched_fail_1",)]])

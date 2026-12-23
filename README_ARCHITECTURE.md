@@ -10614,13 +10614,16 @@ direct database connections or widening trust boundaries:
   guards). Balanced budget trimming trims from the longest section while
   preserving anomalous schedules until last and annotating trimmed headings
   with `(+N more)`.
-- **Read-only person-scoped `search_past_threads` tool (`custom_tools/providers/conversations.py`, `storage/conversation_repository.py`, `custom_agents/turn_provenance.py`):**
+- **Read-only person-scoped `search_past_threads` tool (`custom_tools/providers/context_memory.py`, `storage/conversation_repository.py`, `custom_agents/turn_provenance.py`):**
   TeamLead-only `fn:conversations` read tool (also permitted inside
   `inspect_with_subagent` via `READONLY_SUBAGENT_ALLOWED_TOOLS`) with SQLite
   and PostgreSQL parity, bounded candidate scan, person/team ownership
-  filtering, tag/date/status filters, redact-before-truncation previews, and
-  per-turn taint propagation when any matched thread is tainted (keeping the
-  consuming turn clean on empty, clean-only, or error outcomes).
+  filtering, `query`, `tag`, `created_after`, `created_before`, and `limit`
+  filters (with `include_archived=False` not yet applied at the repository
+  layer; the tool reports `archive_filter_applied: false` with a note),
+  redact-before-truncation previews, and per-turn taint propagation when any
+  matched thread is tainted (keeping the consuming turn clean on empty,
+  clean-only, or error outcomes).
 - **Verification:** `tests/test_message_contract.py`,
   `tests/test_ambient_live_efforts.py` (including real `UniversalAgent`
   TeamLead verification), `tests/test_thread_reference_cards.py`,

@@ -567,10 +567,10 @@ def test_a_turn_action_called_as_a_tool_keeps_the_guardrails_explanation(name) -
 
 
 @pytest.mark.asyncio
-async def test_c18_tool_script_answer_preserves_clean_tainted_and_failed_thread_reader_verdicts(
+async def test_tool_script_answer_preserves_clean_tainted_and_failed_thread_reader_verdicts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C18: tool_script_runtime._answer records accurate taint verdicts for clean, tainted, and failed thread reads."""
+    """tool_script_runtime._answer records accurate taint verdicts for clean, tainted, and failed thread reads."""
     from custom_agents import tool_script_runtime as tsr
 
     monkeypatch.setattr(tsr, "check_call", lambda *_a, **_kw: None)
