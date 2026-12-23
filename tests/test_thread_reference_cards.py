@@ -1781,8 +1781,81 @@ def test_focused_conversation_taint_zero_turn_fail_closed_and_unpersisted_taint(
             source_conversation_id="conv_src_clean",
         )
     )
-    creator_tainted_snap = store.get_thread_reference_snapshot(creator_tainted_focus["conversation_id"])
+    creator_tainted_cid = creator_tainted_focus["conversation_id"]
+    creator_tainted_snap = store.get_thread_reference_snapshot(creator_tainted_cid)
     assert creator_tainted_snap is not None and creator_tainted_snap["external_content_tainted"] is True
+
+    # Commit >20 additional epochs on creator_tainted_cid (whose source_conversation_id is CLEAN!)
+    # so only carrying external_content_tainted / taint_sources across pruning keeps it tainted.
+    for extra_idx in range(22):
+        latest_ep = store.get_latest_context_epoch(creator_tainted_cid)
+        store.commit_context_epoch(
+            conversation_id=creator_tainted_cid,
+            trigger="periodic_compaction",
+            expected_epoch_id=(latest_ep or {}).get("context_epoch_id"),
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            latest_task_id=f"t_creator_ep_{extra_idx}",
+            summary_json={"summary_markdown": f"Clean-source compacted {extra_idx}"},
+            summary_markdown=f"Clean-source compacted {extra_idx}",
+            rehydration_manifest=[{"storage_path": f"outputs/cite_{extra_idx}.txt"}],
+            compactor_type="heuristic_sliding_window",
+            created_by_agent_id=LEAD_ID,
+            base_snapshot_sha256=None,
+            base_snapshot_json=None,
+            delta_rev=0,
+            deltas=[],
+        )
+    assert all(int(ep.get("epoch_index") or 0) > 1 for ep in store.list_context_epochs(creator_tainted_cid))
+    latest_creator_ep = store.get_latest_context_epoch(creator_tainted_cid)
+    assert isinstance(latest_creator_ep, dict)
+    assert latest_creator_ep["rehydration_manifest"].get("entries") == [{"storage_path": "outputs/cite_21.txt"}]
+    assert store.get_thread_reference_snapshot(creator_tainted_cid)["external_content_tainted"] is True
+    creator_search = store.search_past_threads(
+        owner_canonical_user_id=ALICE,
+        team_id=TEAM,
+        query="tainted turn",
+        limit=10,
+    )
+    assert any(
+        row["conversation_id"] == creator_tainted_cid and row["external_content_tainted"] is True
+        for row in creator_search["threads"]
+    )
+
+    # Root-task provenance lookup: taint latched ONLY on the parent/root task (not the child task)
+    # still marks a focused conversation created from a clean source as tainted.
+    tm.add_task(
+        Task(task_id="t_focus_parent_root", task_type=MessageMetaType.REQUEST, problem_statement="Parent"),
+        MessageHeader(from_agent_id=ALICE, to_agent_id=LEAD_ID),
+        meta,
+        owner_person_id=ALICE,
+    )
+    tm.add_task(
+        Task(
+            task_id="t_focus_child",
+            parent_task_id="t_focus_parent_root",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Child",
+        ),
+        MessageHeader(from_agent_id=ALICE, to_agent_id=LEAD_ID),
+        meta,
+        owner_person_id=ALICE,
+    )
+    monkeypatch.setattr(cm, "bound_task_id", lambda: "t_focus_child")
+    _latch_unpersisted_taint("t_focus_parent_root", ("web_fetch",))
+    try:
+        root_tainted_focus = json.loads(
+            cm.create_focused_conversation(
+                title="Focused from clean source under tainted root",
+                summary="Summary under tainted parent",
+                source_conversation_id="conv_src_clean",
+            )
+        )
+        root_tainted_snap = store.get_thread_reference_snapshot(root_tainted_focus["conversation_id"])
+        assert root_tainted_snap is not None and root_tainted_snap["external_content_tainted"] is True
+    finally:
+        _clear_unpersisted_taint("t_focus_parent_root")
+        monkeypatch.setattr(cm, "bound_task_id", lambda: "t_focus_call")
 
     # In-flight turn with unpersisted in-memory taint propagates onto Layer-5 reference cards.
     store.ensure_thread(

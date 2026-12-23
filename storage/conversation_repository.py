@@ -4676,10 +4676,11 @@ class _RelationalConversationRepository:
             # Monotonically carry forward focused-thread provenance (external_content_tainted,
             # taint_sources, source_conversation_id) from retained epochs and compaction_state
             # before inserting and pruning so taint survives past MAX_CONTEXT_EPOCHS_PER_CONVERSATION.
-            resolved_manifest = dict(resolved_manifest) if isinstance(resolved_manifest, Mapping) else {}
-            carried_tainted = bool(resolved_manifest.get("external_content_tainted"))
-            carried_sources: list[str] = list(self._as_str_list(resolved_manifest.get("taint_sources")))
-            carried_source_cid = str(resolved_manifest.get("source_conversation_id") or "").strip()
+            manifest_is_mapping = isinstance(resolved_manifest, Mapping)
+            manifest_dict: dict[str, Any] = dict(resolved_manifest) if manifest_is_mapping else {}
+            carried_tainted = bool(manifest_dict.get("external_content_tainted"))
+            carried_sources: list[str] = list(self._as_str_list(manifest_dict.get("taint_sources")))
+            carried_source_cid = str(manifest_dict.get("source_conversation_id") or "").strip()
 
             prior_epoch_rows = conn.execute(
                 f"""
@@ -4717,12 +4718,33 @@ class _RelationalConversationRepository:
                     candidate_src = str(pdict.get("source_conversation_id") or "").strip()
                     if candidate_src:
                         carried_source_cid = candidate_src
-            if carried_tainted:
-                resolved_manifest["external_content_tainted"] = True
-                if carried_sources:
-                    resolved_manifest["taint_sources"] = carried_sources[:32]
-            if carried_source_cid and not str(resolved_manifest.get("source_conversation_id") or "").strip():
-                resolved_manifest["source_conversation_id"] = carried_source_cid
+
+            needs_taint_write = carried_tainted and not bool(manifest_dict.get("external_content_tainted"))
+            needs_sources_write = carried_tainted and bool(carried_sources) and (
+                self._as_str_list(manifest_dict.get("taint_sources")) != carried_sources[:32]
+            )
+            needs_source_cid_write = bool(carried_source_cid) and not str(
+                manifest_dict.get("source_conversation_id") or ""
+            ).strip()
+            if manifest_is_mapping:
+                if carried_tainted:
+                    manifest_dict["external_content_tainted"] = True
+                    if carried_sources:
+                        manifest_dict["taint_sources"] = carried_sources[:32]
+                if needs_source_cid_write:
+                    manifest_dict["source_conversation_id"] = carried_source_cid
+                resolved_manifest = manifest_dict
+            elif needs_taint_write or needs_sources_write or needs_source_cid_write:
+                # Preserve non-mapping manifests (such as list-shaped citation manifests)
+                # inside a wrapper dict only when provenance fields must be carried forward.
+                wrapped_manifest: dict[str, Any] = {"entries": resolved_manifest} if resolved_manifest else {}
+                if carried_tainted:
+                    wrapped_manifest["external_content_tainted"] = True
+                    if carried_sources:
+                        wrapped_manifest["taint_sources"] = carried_sources[:32]
+                if carried_source_cid:
+                    wrapped_manifest["source_conversation_id"] = carried_source_cid
+                resolved_manifest = wrapped_manifest
 
             conn.execute(
                 f"""
