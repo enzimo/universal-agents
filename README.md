@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="user_docs_source/assets/agent-mark.png" alt="Universal Agents logo" width="180">
+  <img src="user_docs_source/assets/ua-intro.webp" alt="Universal Agents: AI teams that scale with the task" width="100%">
 </p>
 
-# 🌐 Universal Agents (beta)
+# <img src="user_docs_source/assets/agent-mark.png" alt="" width="36" align="top"> Universal Agents (beta)
 
 Current public version: **0.11.0** · Licensed under the [Apache License 2.0](LICENSE).
 
