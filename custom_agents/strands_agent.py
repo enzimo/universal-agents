@@ -225,7 +225,6 @@ from custom_agents.context_engine.live_efforts import build_ambient_live_efforts
 from custom_agents.stuck_schedules import not_running as schedule_not_running
 from custom_agents.context_engine.thread_references import (
     build_thread_reference_cards_for_agent,
-    render_referenced_conversations_block_for_agent,
 )
 from custom_agents.context_debug_dump import (
     ContextDebugDumpPlugin,
@@ -1695,12 +1694,6 @@ class UniversalAgent(BaseModel):
                 build_thread_reference_cards=lambda req, max_tokens: build_thread_reference_cards_for_agent(
                     self, req, max_tokens=max_tokens
                 ),
-                render_referenced_conversations=lambda req, refs: render_referenced_conversations_block_for_agent(
-                    self,
-                    refs,
-                    identity_meta=req.identity_meta,
-                    task_id=req.execution_task_id,
-                ).text,
             ),
         )
 

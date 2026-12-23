@@ -2130,7 +2130,6 @@ class TaskManager(
         task_query_list: Optional[list] = None,
         *,
         latest_only: bool = False,
-        reference_cards_renderer: Optional[Callable[[Sequence[Any]], str]] = None,
     ) -> str:
         """Clarifications for this task, separate from its general execution history.
 
@@ -2138,7 +2137,9 @@ class TaskManager(
         need the person's answers to questions this exact task asked. Files
         a person sent with an answer are named by id under it (the stored
         answer holds only the files that were kept,
-        ``task_message_runtime._accept_answer_files``).
+        ``task_message_runtime._accept_answer_files``). Referenced thread IDs
+        are listed concisely here; full Layer-5 cards render once after Layer-3
+        history projection within the single Layer-5 budget.
         """
         queries = self.get_task_queries(task_id) if task_query_list is None else task_query_list
         if latest_only:
@@ -2160,10 +2161,20 @@ class TaskManager(
                 )
             )
             refs = getattr(query, "referenced_conversations", None) or ()
-            if refs and callable(reference_cards_renderer):
-                rendered_refs = reference_cards_renderer(refs)
-                if rendered_refs:
-                    lines.append(rendered_refs)
+            if refs:
+                ref_ids = [
+                    sanitize_single_line_metadata(
+                        str(getattr(r, "conversation_id", "") or ""),
+                        fallback="",
+                        max_chars=96,
+                    )
+                    for r in refs
+                ]
+                ref_ids = [rid for rid in ref_ids if rid]
+                if ref_ids:
+                    lines.append(
+                        f"  - Referenced conversations attached to clarification answer: {', '.join(ref_ids)}"
+                    )
             lines.extend(f"  {line}" for line in sent_file_lines(getattr(query, "attachments", None) or [], subject="answer"))
         return "\n".join(lines) + "\n"
 
@@ -2905,7 +2916,6 @@ class TaskManager(
         include_system: bool = True,
         include_agent: bool = True,
         include_execution_digest: bool = True,
-        reference_cards_renderer: Optional[Callable[[Sequence[Any]], str]] = None,
     ) -> str:
         """
         Generates a condensed markdown summary of task execution history.
@@ -3036,7 +3046,6 @@ class TaskManager(
         md += self.render_task_query_history_markdown(
             task_id,
             task_query_list,
-            reference_cards_renderer=reference_cards_renderer,
         )
 
         if subtasks:

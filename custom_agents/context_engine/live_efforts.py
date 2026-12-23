@@ -384,6 +384,18 @@ def _collect_objective_and_plan_lines(
     return lines
 
 
+class _CachedRowScheduleStore:
+    """Thin proxy caching a single ``all_rows()`` read so overdue checks avoid N+1 scans."""
+
+    def __init__(self, inner: Any, rows_by_id: Mapping[str, dict[str, Any]]) -> None:
+        self._inner = inner
+        self._rows_by_id = rows_by_id
+        self.worker_records = getattr(inner, "worker_records", None)
+
+    def get_row(self, schedule_id: str) -> Optional[dict[str, Any]]:
+        return self._rows_by_id.get(schedule_id)
+
+
 def _query_failed_schedule_ids(
     scheduled_run_problems: Any,
     *,
@@ -394,17 +406,12 @@ def _query_failed_schedule_ids(
     if scheduled_run_problems is None or not schedule_ids:
         return frozenset()
     try:
-        if hasattr(scheduled_run_problems, "open_scheduled_run_problem_ids"):
-            return frozenset(
-                scheduled_run_problems.open_scheduled_run_problem_ids(
-                    team_id=team_id,
-                    schedule_ids=schedule_ids,
-                )
+        return frozenset(
+            scheduled_run_problems.open_scheduled_run_problem_ids(
+                team_id=team_id,
+                schedule_ids=schedule_ids,
             )
-        if hasattr(scheduled_run_problems, "open_problem_schedule_ids"):
-            return frozenset(
-                scheduled_run_problems.open_problem_schedule_ids(team_id, schedule_ids)
-            )
+        )
     except _STORAGE_ERRORS as exc:
         logger.warning(
             "Failed to read scheduled_run_problems for ambient live-efforts index. "
@@ -421,6 +428,7 @@ def _schedule_status_and_anomaly(
     now: datetime,
     has_open_problem: bool,
     schedule_not_running: Optional[Callable[..., Any]] = None,
+    logger: Optional[logging.Logger] = None,
 ) -> tuple[str, list[str], bool]:
     """Return ``(status_label, anomaly_flags, is_anomalous)`` without exposing raw error text."""
     ledger = getattr(getattr(msg, "schedule_memory", None), "ledger", None)
@@ -435,7 +443,16 @@ def _schedule_status_and_anomaly(
         anomalies.append(f"failures={failures}")
     overdue_info = None
     if enabled and not is_paused and callable(schedule_not_running) and hasattr(schedule_store, "get_row"):
-        overdue_info = schedule_not_running(schedule_store, msg, now=now)
+        try:
+            overdue_info = schedule_not_running(schedule_store, msg, now=now)
+        except _STORAGE_ERRORS as exc:
+            (logger or _LOGGER).warning(
+                "Failed to check overdue status for schedule in ambient live-efforts index; continuing without overdue flag. "
+                "event=ambient_live_efforts_schedule_overdue_check_failed schedule_id=%s error=%s",
+                str(getattr(msg, "schedule_id", "") or "-"),
+                exc,
+            )
+            overdue_info = None
     if overdue_info is not None:
         anomalies.append("overdue")
     if is_paused:
@@ -493,6 +510,23 @@ def _collect_schedule_lines(
         logger=logger,
     )
 
+    row_store: Any = schedule_store
+    if callable(schedule_not_running) and callable(getattr(schedule_store, "all_rows", None)):
+        try:
+            rows_by_id = {
+                str(r.get("schedule_id")): r
+                for r in schedule_store.all_rows()
+                if isinstance(r, Mapping) and r.get("schedule_id")
+            }
+            row_store = _CachedRowScheduleStore(schedule_store, rows_by_id)
+        except _STORAGE_ERRORS as exc:
+            logger.warning(
+                "Failed to batch-read schedule rows for ambient live-efforts overdue checks; falling back without overdue flags. "
+                "event=ambient_live_efforts_schedule_rows_failed error=%s",
+                exc,
+            )
+            schedule_not_running = None
+
     candidates: list[tuple[int, str, EffortLine]] = []
     for msg in person_messages:
         raw_sid = str(getattr(msg, "schedule_id", "") or "").strip()
@@ -500,11 +534,12 @@ def _collect_schedule_lines(
         if not sid:
             continue
         status, anomalies, is_anomalous = _schedule_status_and_anomaly(
-            schedule_store,
+            row_store,
             msg,
             now=now,
             has_open_problem=(raw_sid in failed_ids),
             schedule_not_running=schedule_not_running,
+            logger=logger,
         )
         if status == "disabled" and not is_anomalous:
             continue

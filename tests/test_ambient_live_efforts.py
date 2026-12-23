@@ -46,7 +46,6 @@ from custom_messages.records.plans import PlanRecord
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.objective_repository import create_objective_repository
 from storage.plan_repository import create_plan_repository
-from storage.runtime_state_repository import create_runtime_state_repository
 from storage.work_ledger_sql import (
     WorkLedgerChanges,
     WorkLedgerLabelAllocation,
@@ -103,20 +102,24 @@ def _make_request(
 
 
 def _seed_stores(tmp_path: Path) -> dict[str, Any]:
+    from custom_agents.task_manager import TaskManager
+
     db_path = tmp_path / "efforts.db"
     settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
     conv_store = ConversationStore(db_path=str(db_path), artifacts_dir=tmp_path / "artifacts")
     obj_repo = create_objective_repository(settings)
     plan_repo = create_plan_repository(settings)
-    runtime_repo = create_runtime_state_repository(settings)
-    ledger = WorkLedger(repository=runtime_repo, team_id=TEAM, owner_agent_id=LEAD_ID)
+    task_manager = TaskManager(storage_settings=settings)
+    runtime_store = task_manager.runtime_state_store
+    ledger = WorkLedger(repository=runtime_store, team_id=TEAM, owner_agent_id=LEAD_ID)
     sched_store = ScheduleStore(storage_settings=settings, default_cron_timezone="UTC")
     return {
         "settings": settings,
         "conv_store": conv_store,
         "obj_repo": obj_repo,
         "plan_repo": plan_repo,
-        "runtime_repo": runtime_repo,
+        "task_manager": task_manager,
+        "runtime_repo": runtime_store,
         "ledger": ledger,
         "sched_store": sched_store,
     }
@@ -857,11 +860,11 @@ def test_c23_c24_schedule_anomalies_and_strict_person_ownership(tmp_path: Path) 
             owner_person_id=ALICE,
         )
 
-    with runtime_repo._connect() as conn:
+    with runtime_repo._repository._connect() as conn:
         ScheduledRunProblems.ensure_schema(conn)
-        ScheduledRunProblems.record_outcome(conn, runtime_repo._dialect, _snap("sched_crashed", "t_fail_1", ProgressState.FAILED), TEAM, LEAD_ID)
-        ScheduledRunProblems.record_outcome(conn, runtime_repo._dialect, _snap("sched_recovered", "t_fail_2", ProgressState.FAILED), TEAM, LEAD_ID)
-        ScheduledRunProblems.record_outcome(conn, runtime_repo._dialect, _snap("sched_recovered", "t_ok_2", ProgressState.COMPLETED), TEAM, LEAD_ID)
+        ScheduledRunProblems.record_outcome(conn, runtime_repo._repository._dialect, _snap("sched_crashed", "t_fail_1", ProgressState.FAILED), TEAM, LEAD_ID)
+        ScheduledRunProblems.record_outcome(conn, runtime_repo._repository._dialect, _snap("sched_recovered", "t_fail_2", ProgressState.FAILED), TEAM, LEAD_ID)
+        ScheduledRunProblems.record_outcome(conn, runtime_repo._repository._dialect, _snap("sched_recovered", "t_ok_2", ProgressState.COMPLETED), TEAM, LEAD_ID)
         conn.commit()
 
     rendered = build_ambient_live_efforts(
@@ -1036,3 +1039,309 @@ def test_c25_balanced_budget_trimming_preserves_all_sections_and_anomalies(tmp_p
     assert "failures=3" in rendered
     # Trimmed sections announce (+N more)
     assert "(+" in rendered and "more):" in rendered
+
+
+def test_c32_schedule_row_read_failure_degrades_gracefully(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C32: storage errors during schedule overdue checks are caught, logged, and never crash the turn."""
+    s = _seed_stores(tmp_path)
+    sched_store: ScheduleStore = s["sched_store"]
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_locked_1",
+            schedule_name="Daily ops digest",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Send ops digest"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        ),
+        owner_vouched=True,
+    )
+
+    # 1. Batch all_rows() raises sqlite3.OperationalError -> degrades gracefully without overdue flag.
+    class _LockedBatchStore:
+        def list_scheduled_messages(self, *, team_id: str) -> list[Any]:
+            return sched_store.list_scheduled_messages(team_id=team_id)
+
+        def all_rows(self) -> list[dict[str, Any]]:
+            raise sqlite3.OperationalError("database is locked")
+
+        def get_row(self, _sid: str) -> dict[str, Any] | None:
+            raise sqlite3.OperationalError("database is locked")
+
+    with caplog.at_level(logging.WARNING):
+        rendered_batch = build_ambient_live_efforts(
+            is_team_lead=True,
+            agent_id=LEAD_ID,
+            team_id=TEAM,
+            verified_person=ALICE,
+            request=_make_request(),
+            schedule_store=_LockedBatchStore(),
+            schedule_not_running=lambda *_a, **_kw: ("2026-12-22T16:00:00Z", "overdue"),
+            now=NOW,
+        )
+    assert "sched_locked_1" in rendered_batch
+    assert "overdue" not in rendered_batch
+    assert "event=ambient_live_efforts_schedule_rows_failed" in caplog.text
+
+    # 2. Per-schedule schedule_not_running raises sqlite3.OperationalError -> caught and logged with schedule_id.
+    caplog.clear()
+
+    def _boom_not_running(_store: Any, _msg: Any, *, now: datetime) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    with caplog.at_level(logging.WARNING):
+        rendered_one = build_ambient_live_efforts(
+            is_team_lead=True,
+            agent_id=LEAD_ID,
+            team_id=TEAM,
+            verified_person=ALICE,
+            request=_make_request(),
+            schedule_store=sched_store,
+            schedule_not_running=_boom_not_running,
+            now=NOW,
+        )
+    assert "sched_locked_1" in rendered_one
+    assert "overdue" not in rendered_one
+    assert "event=ambient_live_efforts_schedule_overdue_check_failed" in caplog.text
+    assert "schedule_id=sched_locked_1" in caplog.text
+
+
+def test_c26_c27_real_universal_agent_team_lead_assembles_live_efforts_and_reference_cards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C26 + C27: real UniversalAgent TeamLead with real RuntimeStateStore and real AccessRepository assembles both Layer-4 live efforts and Layer-5 reference cards."""
+    from unittest.mock import MagicMock, patch
+
+    import custom_agents.access_runtime as access_runtime_mod
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
+    from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
+    from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
+    from custom_messages.enums import ProgressState
+    from custom_messages.wire.authority_bindings import (
+        AuthorityTokenAudienceRecord,
+        AuthorityTokenBoundToRootTaskRecord,
+        AuthorityTokenIssuerRecord,
+        AuthorityTokenRecord,
+    )
+    from storage.access_repository import AccessRepository
+    from storage.scheduled_run_problems import ScheduledRunProblems
+
+    db_path = tmp_path / "real_lead.db"
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    tm = TaskManager(storage_settings=settings, logger=logging.getLogger("test.real_lead.tm"))
+    conv_store = ConversationStore(db_path=str(db_path), artifacts_dir=tmp_path / "artifacts")
+    sched_store = ScheduleStore(storage_settings=settings, default_cron_timezone="UTC")
+
+    fake_model = MagicMock()
+    fake_model.count_tokens.return_value = 64
+    with (
+        patch("custom_agents.strands_agent.Agent") as mock_agent_cls,
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=fake_model),
+    ):
+        mock_agent_cls.return_value.messages = []
+        mock_agent_cls.return_value.model = fake_model
+        agent = UniversalAgent(
+            role="TeamLead",
+            tools=[],
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            is_team_lead=True,
+            task_manager=tm,
+            instance_root=str(tmp_path / "instance"),
+        )
+    agent.stores.conversation_store = conv_store
+    agent.stores.schedule_store = sched_store
+
+    # Seed real AccessRepository (used by people_directory(agent)).
+    access_repo = AccessRepository(settings)
+    alice_ref = new_person_ref()
+    access_repo.replace_people(
+        TEAM,
+        [
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=ALICE,
+                person_ref=alice_ref,
+                standing=PersonStanding.ACTIVE,
+                roles=("member",),
+                display_name="Alice",
+                changed_at_utc=NOW,
+            )
+        ],
+        at=NOW,
+    )
+
+    # Seed real WorkLedger through real RuntimeStateStore (TaskManager.runtime_state_store).
+    ledger = WorkLedger(repository=tm.runtime_state_store, team_id=TEAM, owner_agent_id=agent.id)
+    recent_ts = datetime.now(timezone.utc).isoformat()
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id="task_real_ua_1",
+                    root_task_id="task_real_ua_1",
+                    person_ref=ALICE,
+                    state="working",
+                    now=recent_ts,
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="task_real_ua_1",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub_real_ua_1",
+                    state="open",
+                    metadata={"target": "CodingAgent"},
+                    now=recent_ts,
+                ),
+            ),
+        )
+    )
+
+    # Seed a crashed schedule in real ScheduledRunProblems + ScheduleStore.
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_real_crashed",
+            schedule_name="Real nightly sync",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Sync"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        ),
+        owner_vouched=True,
+    )
+    fail_snap = TaskSnapshotRecord(
+        task_id="t_sched_fail_real",
+        task=Task(task_id="t_sched_fail_real", task_type=MessageMetaType.REQUEST, problem_statement="Sync"),
+        header=MessageHeader(from_agent_id="timer", to_agent_id=agent.id),
+        meta=MessageMeta(
+            requester_type=RequesterType.TIMER_REQUESTER,
+            gateway_context=GatewayContext(
+                canonical_user_id=ALICE,
+                delivery_mode="proactive",
+                task_context=AuthorityTokenRecord(
+                    token_id="019b1234-5678-7abc-8def-0123456789cd",
+                    issuer=AuthorityTokenIssuerRecord(
+                        installation="inst_test",
+                        runtime="sched_1",
+                        membership_epoch=1,
+                        key_id="k_sched_1",
+                    ),
+                    audience=AuthorityTokenAudienceRecord(installation="inst_test", team=TEAM),
+                    bound_to=AuthorityTokenBoundToRootTaskRecord(
+                        type="root_task",
+                        id="t_sched_fail_real",
+                        request_id="schedule_run_t_sched_fail_real",
+                    ),
+                    schedule_id="sched_real_crashed",
+                    issued_at="2026-12-22T17:00:00.000Z",
+                    expires_at="2026-12-22T19:00:00.000Z",
+                    algorithm="ed25519",
+                    signature="A" * 86,
+                ),
+            ),
+        ),
+        state=ProgressState.FAILED,
+        owner_person_id=ALICE,
+    )
+    with tm.runtime_state_store._repository._connect() as conn:
+        ScheduledRunProblems.ensure_schema(conn)
+        ScheduledRunProblems.record_outcome(
+            conn, tm.runtime_state_store._repository._dialect, fail_snap, TEAM, agent.id
+        )
+        conn.commit()
+
+    # Seed Alice's prior conversation for Layer-5 thread reference card.
+    conv_store.ensure_thread(
+        conversation_id="conv_prior_real",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        owner_agent_id=agent.id,
+        owner_agent_name="TeamLead",
+        requester_name="Alice",
+        requester_id=ALICE,
+        root_task_id="root_prior_real",
+        subject_preview="Real architecture design thread",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_prior_real",
+        task_id="t_prior_real_1",
+        followup_to_task_id=None,
+        owner_agent_id=agent.id,
+        requester_name="Alice",
+        requester_id=ALICE,
+        correlation_id="c_prior_real_1",
+        problem_text="Design plan",
+        task_status="in_progress",
+        owner_canonical_user_id=ALICE,
+    )
+    conv_store.update_turn_completion(
+        task_id="t_prior_real_1",
+        task_status="completed",
+        final_answer_text="Finalized architecture decision.",
+        turn_summary_text="Architecture decision",
+        origin_class="person_only",
+        external_content_tainted=False,
+    )
+
+    monkeypatch.setattr(access_runtime_mod, "verified_meta_person_id", lambda _a, _m: ALICE)
+
+    # 1. Real UniversalAgent TeamLead turn WITHOUT references -> Layer-4 succeeds with delegated task + crashed schedule!
+    req_no_refs = _make_request(task_id="t_real_lead_1", conversation_id="conv_cur_real")
+    asm_no_refs = agent.strands_runtime.context_engine.assemble(req_no_refs)
+    assert "<ambient_live_efforts" in asm_no_refs.ambient_live_efforts_text
+    assert "sub_real_ua_1" in asm_no_refs.ambient_live_efforts_text
+    assert "CodingAgent" in asm_no_refs.ambient_live_efforts_text
+    assert "sched_real_crashed" in asm_no_refs.ambient_live_efforts_text
+    assert "last run failed" in asm_no_refs.ambient_live_efforts_text
+
+    # 2. Real UniversalAgent TeamLead turn WITH one owned reference -> Layer-5 card renders cleanly via real people_directory(agent)!
+    req_with_ref = ContextAssemblyRequest(
+        incoming_content=Task(
+            task_id="t_real_lead_2",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Compare with prior architecture thread",
+            referenced_conversations=[ConversationReferenceV1(conversation_id="conv_prior_real")],
+        ),
+        incoming_header=MessageHeader(from_agent_id=ALICE, to_agent_id=agent.id),
+        incoming_meta=req_no_refs.incoming_meta,
+        identity_meta=req_no_refs.identity_meta,
+        execution_task_id="t_real_lead_2",
+        incoming_message_json="{}",
+    )
+    asm_with_ref = agent.strands_runtime.context_engine.assemble(req_with_ref)
+    assert '<referenced_thread conversation_id="conv_prior_real"' in asm_with_ref.referenced_thread_cards_text
+    assert "Real architecture design thread" in asm_with_ref.referenced_thread_cards_text
+
+    # 3. Disable Alice in real AccessRepository -> TeamLead refuses fail-closed with neutral notice and zero title leak!
+    access_repo.replace_people(
+        TEAM,
+        [
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=ALICE,
+                person_ref=alice_ref,
+                standing=PersonStanding.DISABLED,
+                roles=(),
+                display_name="Alice",
+                changed_at_utc=NOW + timedelta(minutes=5),
+            )
+        ],
+        at=NOW + timedelta(minutes=5),
+    )
+    asm_disabled = agent.strands_runtime.context_engine.assemble(req_with_ref)
+    assert "1 referenced thread could not be opened" in asm_disabled.referenced_thread_cards_text
+    assert "Real architecture design thread" not in asm_disabled.referenced_thread_cards_text
+    assert "conv_prior_real" not in asm_disabled.referenced_thread_cards_text

@@ -48,6 +48,8 @@ from custom_agents.context_engine.live_efforts import (
 from custom_agents.context_engine.thread_references import (
     DEFAULT_THREAD_REFERENCES_MAX_TOKENS,
     MIN_THREAD_REFERENCES_HEADROOM_TOKENS,
+    format_budget_omitted_notice,
+    latest_answer_referenced_conversations,
 )
 from custom_agents.context_engine.native_history import (
     NativeHistoryConfig,
@@ -117,10 +119,6 @@ def _no_thread_reference_cards(_request: ContextAssemblyRequest, _max_tokens: in
     return ""
 
 
-def _no_referenced_conversations_block(_request: ContextAssemblyRequest, _refs: Sequence[Any]) -> str:
-    return ""
-
-
 def _default_verified_sender_line(
     _content: Any, _header: Any, _meta: Any, _task_id: Optional[str]
 ) -> str:
@@ -165,10 +163,6 @@ class ContextEngineAdapters:
     # Layer-5 Thread Reference Cards attached after Layer-3 history projection within remaining headroom
     # (custom_agents.context_engine.thread_references.build_thread_reference_cards_for_agent).
     build_thread_reference_cards: Callable[[ContextAssemblyRequest, int], str] = _no_thread_reference_cards
-    # Clarification-history reference card renderer (propagates durable taint before model invocation).
-    render_referenced_conversations: Callable[[ContextAssemblyRequest, Sequence[Any]], str] = (
-        _no_referenced_conversations_block
-    )
 
 
 class DefaultContextEngine:
@@ -548,22 +542,10 @@ class DefaultContextEngine:
         task_clarifications_text = ""
         task_runtime_timing_context = ""
         if incoming_task is not None:
-            has_ref_renderer = (
-                self.adapters.render_referenced_conversations
-                is not _no_referenced_conversations_block
-            )
-            ref_renderer = (
-                (lambda refs: self.adapters.render_referenced_conversations(request, refs))
-                if has_ref_renderer
-                else None
-            )
             if is_focused:
-                query_kwargs: dict[str, Any] = {"latest_only": True}
-                if ref_renderer is not None:
-                    query_kwargs["reference_cards_renderer"] = ref_renderer
                 task_clarifications_text = self.task_manager.render_task_query_history_markdown(
                     request.execution_task_id,
-                    **query_kwargs,
+                    latest_only=True,
                 )
             else:
                 execution_digest = (
@@ -573,18 +555,14 @@ class DefaultContextEngine:
                         task_id=incoming_task.task_id,
                     )
                 )
-                if "task_history" in degraded_sections:
-                    markdown_summary = ""
-                else:
-                    summary_kwargs: dict[str, Any] = {
-                        "task_id": incoming_task.task_id,
-                        "include_execution_digest": False,
-                    }
-                    if ref_renderer is not None:
-                        summary_kwargs["reference_cards_renderer"] = ref_renderer
-                    markdown_summary = self.task_manager.summarize_task_history_markdown(
-                        **summary_kwargs,
+                markdown_summary = (
+                    ""
+                    if "task_history" in degraded_sections
+                    else self.task_manager.summarize_task_history_markdown(
+                        task_id=incoming_task.task_id,
+                        include_execution_digest=False,
                     )
+                )
                 if markdown_summary:
                     markdown_summary = f"Task History:\n{markdown_summary}"
                 task_runtime_timing_context = (
@@ -2138,6 +2116,20 @@ class DefaultContextEngine:
         )
         return candidate_dynamic_parts, candidate_dynamic_prompt, candidate_estimated, index_text
 
+    def _collect_turn_referenced_conversation_count(self, request: ContextAssemblyRequest) -> int:
+        seen: set[str] = set()
+        incoming = request.incoming_content
+        for ref in getattr(incoming, "referenced_conversations", None) or ():
+            cid = str(getattr(ref, "conversation_id", "") or "").strip()
+            if cid:
+                seen.add(cid)
+        task_id = request.execution_task_id or getattr(incoming, "task_id", None)
+        for ref in latest_answer_referenced_conversations(self.task_manager, task_id):
+            cid = str(getattr(ref, "conversation_id", "") or "").strip()
+            if cid:
+                seen.add(cid)
+        return len(seen)
+
     def _attach_layer5_thread_references(
         self,
         *,
@@ -2161,9 +2153,8 @@ class DefaultContextEngine:
         if is_memory_review_task:
             return dynamic_parts, dynamic_prompt, estimated_tokens, ""
 
-        incoming = request.incoming_content
-        refs = getattr(incoming, "referenced_conversations", None) or ()
-        if not refs:
+        ref_count = self._collect_turn_referenced_conversation_count(request)
+        if ref_count <= 0:
             return dynamic_parts, dynamic_prompt, estimated_tokens, ""
 
         reserve_warning = 180 if (hard_limit is not None and soft_limit is not None) else 0
@@ -2179,9 +2170,7 @@ class DefaultContextEngine:
         effective_budget = DEFAULT_THREAD_REFERENCES_MAX_TOKENS
         if hard_limit is not None:
             remaining = max(0, hard_limit - estimated_tokens - warning_headroom)
-            effective_budget = min(effective_budget, remaining)
-            if effective_budget < MIN_THREAD_REFERENCES_HEADROOM_TOKENS:
-                effective_budget = MIN_THREAD_REFERENCES_HEADROOM_TOKENS
+            effective_budget = min(effective_budget, max(MIN_THREAD_REFERENCES_HEADROOM_TOKENS, remaining))
 
         cards_text = self.adapters.build_thread_reference_cards(request, effective_budget)
         if not cards_text:
@@ -2211,32 +2200,38 @@ class DefaultContextEngine:
         ):
             effective_ceiling = effective_ceiling - reserve_warning
         if effective_ceiling is not None and candidate_estimated > effective_ceiling:
-            # Retry at minimal notice budget so a 1-line conversation_id notice survives if headroom permits.
-            tight_text = self.adapters.build_thread_reference_cards(request, 1)
-            if not tight_text or tight_text == cards_text:
-                return dynamic_parts, dynamic_prompt, estimated_tokens, ""
-            tight_parts = [
+            # Always keep a short fixed notice so the model knows threads were attached.
+            notice_text = format_budget_omitted_notice(ref_count)
+            fallback_text = notice_text if len(cards_text) > len(notice_text) else cards_text
+            self.logger.warning(
+                "Layer-5 thread reference cards exceeded remaining context headroom; keeping fixed notice. "
+                "event=thread_reference_cards_budget_omitted ref_count=%d estimated=%d ceiling=%d",
+                ref_count,
+                candidate_estimated,
+                effective_ceiling,
+            )
+            notice_parts = [
                 *dynamic_parts[:insert_dynamic_idx],
-                tight_text,
+                fallback_text,
                 *dynamic_parts[insert_dynamic_idx:],
             ]
-            tight_prompt = self._build_prompt(
-                tight_parts,
+            notice_prompt = self._build_prompt(
+                notice_parts,
                 final_text=current_request_context,
                 suffix_text=provider_prompt_suffix,
             )
-            tight_est = self._estimate_layered_tokens(
+            notice_est = self._estimate_layered_tokens(
                 stable_prompt=stable_prompt,
                 history_tokens=history_tokens,
                 current_user_block=current_user_block,
-                dynamic_prompt=tight_prompt,
+                dynamic_prompt=notice_prompt,
             )
-            if tight_est > effective_ceiling:
+            if hard_limit is not None and notice_est > hard_limit:
                 return dynamic_parts, dynamic_prompt, estimated_tokens, ""
-            cards_text = tight_text
-            candidate_dynamic_parts = tight_parts
-            candidate_dynamic_prompt = tight_prompt
-            candidate_estimated = tight_est
+            cards_text = fallback_text
+            candidate_dynamic_parts = notice_parts
+            candidate_dynamic_prompt = notice_prompt
+            candidate_estimated = notice_est
 
         sections.insert(
             insert_section_idx,

@@ -1574,7 +1574,8 @@ async def consume_pending_proactive_guidance_message(
     rendered_view_sessions = frozenset(
         item.person_steering_id
         for item in guidance
-        if item.person_steering_id and item.knowledge_view is not None
+        if item.person_steering_id
+        and (item.knowledge_view is not None or bool(item.referenced_conversations))
     )
     if rendered_view_sessions:
         agent.turn_execution.consumed_turn_guidance_view_sessions[task_id] = rendered_view_sessions
