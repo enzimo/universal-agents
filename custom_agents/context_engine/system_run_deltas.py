@@ -13,7 +13,7 @@ import logging
 from typing import Any, Optional
 
 from custom_agents.token_estimation import estimate_tokens
-from custom_agents.turn_provenance import SYSTEM_RUN_DELTAS_TAG, neutralize_fence_tags
+from custom_agents.turn_provenance import ORIGIN_PERSON, SYSTEM_RUN_DELTAS_TAG, neutralize_fence_tags
 from custom_agents.turn_work_notes import redact_coding_text
 from custom_agents.verified_sender import sanitize_single_line_metadata
 from ua_kernel.redaction import redact_text
@@ -56,9 +56,6 @@ def _format_run_delta_line(turn: Mapping[str, Any]) -> Optional[str]:
     return f"- [{' | '.join(prefix_parts)}] {detail}"
 
 
-_HUMAN_ORIGIN_CLASSES = frozenset({"person_request", "human_lead"})
-
-
 def _is_person_owned_or_human_turn(turn: Mapping[str, Any]) -> bool:
     if str(turn.get("owner_canonical_user_id") or "").strip():
         return True
@@ -67,7 +64,7 @@ def _is_person_owned_or_human_turn(turn: Mapping[str, Any]) -> bool:
     if req_val == "user_req":
         return True
     origin_val = str(turn.get("origin_class") or "").strip().lower()
-    if origin_val in _HUMAN_ORIGIN_CLASSES:
+    if origin_val == ORIGIN_PERSON:
         return True
     return False
 

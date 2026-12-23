@@ -799,13 +799,44 @@ class AgentBridgeSetupAndEscalationHandler:
                     err or "missing_task_query_envelope",
                 )
                 raise DeliveryRefused("not_holder", task_id=decoded.task_id)
-            # Admit durably before mutating peer_exchange_ledger or trusted peer metadata so
-            # DeferredInboxFull / RuntimeCustodyLost leave no orphaned ledger entries and
-            # duplicate redeliveries never overwrite active retry or answer state.
-            peer_status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
-                decoded.task_query_envelope,
-                replay_admission=replay_admission,
+            # Commit the deferred inbox row, replay entry, and durable WorkLedger peer-question
+            # metadata in a single DB transaction (when admit_with_replay supports work_ledger_changes)
+            # so a crash immediately after admission can never lose peer_edge across restart, failed
+            # admission leaves zero orphaned state, and duplicates never overwrite retry state.
+            import inspect
+
+            from custom_agents.protocol1_delegation import (
+                build_trusted_peer_question_metadata_and_ledger_changes,
+                cache_trusted_peer_question_metadata,
             )
+
+            peer_meta_record, peer_wl_changes = build_trusted_peer_question_metadata_and_ledger_changes(
+                question_id=decoded.question_id,
+                root_task_id=claimed_root,
+                asking_task_id=decoded.task_id,
+                sender_agent_id=decoded.sender_agent_id,
+                peer_edge=decoded.peer_edge,
+                purpose_type=decoded.purpose_type,
+                question_text=decoded.text,
+                local_task_id=local_task_id,
+            )
+            admit_fn = agent.deferred_inbox.admit_with_replay
+            try:
+                admit_params = inspect.signature(admit_fn).parameters
+                atomic_inbox = "work_ledger_changes" in admit_params
+            except (TypeError, ValueError):
+                atomic_inbox = False
+            if atomic_inbox:
+                peer_status: ReplayStatus = await admit_fn(
+                    decoded.task_query_envelope,
+                    replay_admission=replay_admission,
+                    work_ledger_changes=peer_wl_changes,
+                )
+            else:
+                peer_status = await admit_fn(
+                    decoded.task_query_envelope,
+                    replay_admission=replay_admission,
+                )
             if peer_status is ReplayStatus.NEW:
                 peer_ledger = getattr(agent, "peer_exchange_ledger", None)
                 if peer_ledger is not None:
@@ -825,18 +856,21 @@ class AgentBridgeSetupAndEscalationHandler:
                         topology=active_topology,
                         finding_refs=decoded.peer_edge.get("finding_refs") or (),
                     )
-                await asyncio.to_thread(
-                    persist_trusted_peer_question_metadata,
-                    agent,
-                    question_id=decoded.question_id,
-                    root_task_id=claimed_root,
-                    asking_task_id=decoded.task_id,
-                    sender_agent_id=decoded.sender_agent_id,
-                    peer_edge=decoded.peer_edge,
-                    purpose_type=decoded.purpose_type,
-                    question_text=decoded.text,
-                    local_task_id=local_task_id,
-                )
+                if atomic_inbox:
+                    cache_trusted_peer_question_metadata(agent, peer_meta_record)
+                else:
+                    await asyncio.to_thread(
+                        persist_trusted_peer_question_metadata,
+                        agent,
+                        question_id=decoded.question_id,
+                        root_task_id=claimed_root,
+                        asking_task_id=decoded.task_id,
+                        sender_agent_id=decoded.sender_agent_id,
+                        peer_edge=decoded.peer_edge,
+                        purpose_type=decoded.purpose_type,
+                        question_text=decoded.text,
+                        local_task_id=local_task_id,
+                    )
                 self._on_admitted()
             return peer_status
 

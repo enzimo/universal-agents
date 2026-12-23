@@ -72,6 +72,16 @@ STATE_ACTIVE = "active"
 STATE_SOFT_DELETED = "soft_deleted"
 STATE_HELD = "held"
 STATE_PURGED = "purged"
+OFFLOADED_TOOL_RESULT_ARTIFACT_KIND = "tool_result"
+OFFLOADED_WORKER_RESPONSE_ARTIFACT_KIND = "worker_response"
+# Offloaded manifests written under an agent's own state/tool_results directory
+# cannot be opened across agents (tool ownership requires manifest.agent_id == caller.id).
+NON_TRANSFERABLE_OFFLOAD_ARTIFACT_KINDS: frozenset[str] = frozenset(
+    {
+        OFFLOADED_TOOL_RESULT_ARTIFACT_KIND,
+        OFFLOADED_WORKER_RESPONSE_ARTIFACT_KIND,
+    }
+)
 VALID_ARTIFACT_STATES: frozenset[str] = frozenset(
     {
         STATE_ACTIVE,
@@ -2038,6 +2048,7 @@ class ArtifactRepository(Protocol):
         retention_class: Optional[str] = None,
         source_task_id: Optional[str] = None,
         source_conversation_id: Optional[str] = None,
+        exclude_kinds: Sequence[str] = (),
         limit: int = 100,
         system_override: bool = False,
     ) -> list[ArtifactRow]: ...
@@ -2559,6 +2570,7 @@ class _RelationalArtifactRepository:
         retention_class: Optional[str] = None,
         source_task_id: Optional[str] = None,
         source_conversation_id: Optional[str] = None,
+        exclude_kinds: Sequence[str] = (),
         limit: int = 100,
         system_override: bool = False,
     ) -> list[ArtifactRow]:
@@ -2595,6 +2607,11 @@ class _RelationalArtifactRepository:
         if source_conversation_id is not None:
             clauses.append(f"a.source_conversation_id = {b}")
             params.append(str(source_conversation_id))
+        clean_excluded_kinds = [str(k).strip() for k in (exclude_kinds or ()) if str(k or "").strip()]
+        if clean_excluded_kinds:
+            excl_placeholders = ", ".join(b for _ in clean_excluded_kinds)
+            clauses.append(f"a.artifact_kind NOT IN ({excl_placeholders})")
+            params.extend(clean_excluded_kinds)
         safe_limit = max(1, min(int(limit or 100), 1000))
         params.append(safe_limit)
         with self._connect() as conn:
@@ -3729,6 +3746,9 @@ __all__ = [
     "ArtifactSweepResult",
     "DEFAULT_SOFT_DELETE_GRACE_DAYS",
     "MAX_STANDING_OBJECTIVE_PROTECTED_TASKS",
+    "NON_TRANSFERABLE_OFFLOAD_ARTIFACT_KINDS",
+    "OFFLOADED_TOOL_RESULT_ARTIFACT_KIND",
+    "OFFLOADED_WORKER_RESPONSE_ARTIFACT_KIND",
     "PROTECTED_ARTIFACT_STATES",
     "PostgresArtifactRepository",
     "REF_KIND_CONTEXT_EPOCH",

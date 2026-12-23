@@ -2618,8 +2618,9 @@ async def test_all_four_worker_mediation_answer_paths_persist_answer_text_on_que
 def test_handoff_packet_excludes_tool_result_rows_and_ranks_work_ledger_attachments_first(
     tmp_path: Path,
 ) -> None:
-    """Offloaded cross-agent tool_result repository rows are excluded and WorkLedger attachments rank first."""
+    """Offloaded cross-agent tool_result and worker_response rows are excluded in SQL before limit and WorkLedger attachments rank first."""
 
+    from custom_agents.worker_response_offloader import WORKER_RESPONSE_ARTIFACT_KIND
     from storage.work_ledger_sql import LABEL_KIND_ATTACHMENT
 
     runtime_store = RuntimeStateStore(db_path=str(tmp_path / "rt_artifacts_rank.db"))
@@ -2645,7 +2646,21 @@ def test_handoff_packet_excludes_tool_result_rows_and_ranks_work_ledger_attachme
         durable=True,
     )
 
+    # Case 1: Register the real report BEFORE 24 newer tool_result rows so SQL exclude_kinds
+    # must filter before LIMIT 24; otherwise the 24 tool_result rows would hide report_row.
     artifact_repo = create_artifact_repository(_storage(tmp_path, "artifacts_rank.db"))
+    report_row = artifact_repo.register_artifact(
+        team_id=TEAM,
+        owner_agent_id=LEAD_ID,
+        owner_canonical_user_id="person_alice",
+        artifact_kind="report",
+        source_task_id="root_art_rank",
+        storage_path="reports/summary.md",
+        media_type="text/markdown",
+        size_bytes=512,
+        sha256="b" * 64,
+        metadata={"summary": "Shared summary report"},
+    )
     tool_result_ids: set[str] = set()
     for idx in range(24):
         tr_row = artifact_repo.register_artifact(
@@ -2661,18 +2676,6 @@ def test_handoff_packet_excludes_tool_result_rows_and_ranks_work_ledger_attachme
             metadata={"summary": f"Offloaded lead tool result {idx:02d}"},
         )
         tool_result_ids.add(tr_row.artifact_id)
-    report_row = artifact_repo.register_artifact(
-        team_id=TEAM,
-        owner_agent_id=LEAD_ID,
-        owner_canonical_user_id="person_alice",
-        artifact_kind="report",
-        source_task_id="root_art_rank",
-        storage_path="reports/summary.md",
-        media_type="text/markdown",
-        size_bytes=512,
-        sha256="b" * 64,
-        metadata={"summary": "Shared summary report"},
-    )
 
     pkt = assemble_worker_handoff_packet(
         root_task_id="root_art_rank",
@@ -2687,6 +2690,49 @@ def test_handoff_packet_excludes_tool_result_rows_and_ranks_work_ledger_attachme
     assert ids[0] == "art_contract_pdf"
     assert report_row.artifact_id in ids
     assert not any(aid in tool_result_ids for aid in ids)
+
+    # Case 2: Register a real file BEFORE 14 newer worker_response offload rows; none of the
+    # worker_response rows may enter the packet and the older real file must remain visible.
+    artifact_repo_wr = create_artifact_repository(_storage(tmp_path, "artifacts_rank_wr.db"))
+    wr_real_file = artifact_repo_wr.register_artifact(
+        team_id=TEAM,
+        owner_agent_id=LEAD_ID,
+        owner_canonical_user_id="person_alice",
+        artifact_kind="report",
+        source_task_id="root_art_wr",
+        storage_path="reports/spec.md",
+        media_type="text/markdown",
+        size_bytes=400,
+        sha256="c" * 64,
+        metadata={"summary": "Design spec"},
+    )
+    worker_resp_ids: set[str] = set()
+    for idx in range(14):
+        wr_row = artifact_repo_wr.register_artifact(
+            team_id=TEAM,
+            owner_agent_id=LEAD_ID,
+            owner_canonical_user_id="person_alice",
+            artifact_kind=WORKER_RESPONSE_ARTIFACT_KIND,
+            source_task_id="root_art_wr",
+            storage_path=str(tmp_path / "state" / "tool_results" / f"wr_{idx:02d}" / "manifest.json"),
+            media_type="application/json",
+            size_bytes=4096,
+            sha256="d" * 64,
+            metadata={"summary": f"Offloaded worker response {idx:02d}"},
+        )
+        worker_resp_ids.add(wr_row.artifact_id)
+
+    pkt_wr = assemble_worker_handoff_packet(
+        root_task_id="root_art_wr",
+        parent_task_id="root_art_wr",
+        instructions="Review spec",
+        team_id=TEAM,
+        verified_person="person_alice",
+        artifact_repository=artifact_repo_wr,
+    )
+    wr_ids = [h.artifact_id for h in pkt_wr.artifact_handles]
+    assert wr_ids == [wr_real_file.artifact_id]
+    assert not any(aid in worker_resp_ids for aid in wr_ids)
 
 
 def test_safe_relative_path_handles_overlength_workspace_paths_and_oserror(

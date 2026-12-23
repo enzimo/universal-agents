@@ -2631,6 +2631,54 @@ def test_universal_agent_forwards_explicit_workload_profile_flag_to_context_engi
     )
     assert exp_asm.domain_profile == "chat"
 
+    # Build a real UniversalAgent via create_strands_agent (the production factory path) so
+    # strands_team.py forwarding of context_compaction_workload_profile_explicit is exercised directly.
+    from custom_agents.strands_team import create_strands_agent
+
+    factory_cfg = dict(lead_settings)
+    factory_cfg.update(
+        {
+            "id": "lead_factory_1",
+            "name": "TeamArchitect",
+            "role": "Lead",
+            "team_id": "team_alpha",
+            "named_agent_type": "TeamArchitect",
+            "is_team_lead": True,
+            "system_prompt": "Lead factory prompt",
+            "tools": [],
+            "skills_enabled": False,
+            "authorization_config": {"enabled": False},
+            "instance_root": str(tmp_path / "inst_factory"),
+            "task_history_db_path": str(tmp_path / "lead_factory.db"),
+            "storage_sqlite_path": str(tmp_path / "lead_factory.db"),
+        }
+    )
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=_approx_model()),
+        patch(
+            "custom_agents.generated_agent_runtime.apply_generated_agent_provisioning",
+            side_effect=lambda cfg: cfg,
+        ),
+        patch(
+            "custom_agents.providers.mcp_connections.apply_mcp_connection_reconciliation",
+            side_effect=lambda cfg: cfg,
+        ),
+    ):
+        factory_agent = create_strands_agent(factory_cfg)
+    assert factory_agent.context_compaction_workload_profile_explicit is False
+    factory_asm = factory_agent.strands_runtime.context_engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=obj_task,
+            incoming_header=MessageHeader(from_agent_id="gw_1", to_routing_path="lead_factory_1"),
+            incoming_meta=obj_meta,
+            identity_meta=obj_meta,
+            execution_task_id="root_obj_1",
+            incoming_message_json="{}",
+        )
+    )
+    assert factory_asm.domain_profile == "objective"
+
 
 
 

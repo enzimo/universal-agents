@@ -114,6 +114,7 @@ def _manager(agent, pinned=None, conversations=None, **kwargs) -> MemoryPluginMa
         agent_id=agent.id,
         team_id=agent.team_id,
         named_agent_type="TeamArchitect",
+        is_team_lead=True,
         verified_person_of=lambda meta: verified_meta_person_id(agent, meta),
         pinned_memory_repository=pinned,
         conversation_store=conversations,

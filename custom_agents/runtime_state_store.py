@@ -281,6 +281,7 @@ class RuntimeStateStore:
         first: bool,
         expect_existing: bool,
         replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
         """Atomically record a protocol 1 replay entry and persist a deferred message (C03, C41)."""
 
@@ -294,6 +295,7 @@ class RuntimeStateStore:
             first=first,
             expect_existing=expect_existing,
             replay_admission=replay_admission,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def remove_deferred_messages(

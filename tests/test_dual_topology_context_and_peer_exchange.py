@@ -3768,9 +3768,45 @@ def test_grandchild_escalation_inherits_human_lead_and_fail_closed_omits_system_
     assert "<system_run_deltas" not in orphan_asm.dynamic_prompt
     assert "PRIVATE_BONUS_ANSWER_SECRET" not in orphan_asm.prompt
 
-    # 3. Direct build_system_run_deltas checks: person-owned thread returns ""; ownerless thread
-    #    skips person-owned and user_req turns while keeping ownerless timer/system turns.
+    # 3. Direct build_system_run_deltas checks:
+    #    (a) person-owned thread returns "" even when its turn has no owner and a non-person requester;
+    #    (b) ownerless thread skips user_req and ORIGIN_PERSON turns while keeping ownerless timer turns.
+    from custom_agents.turn_provenance import ORIGIN_PERSON
+
     assert build_system_run_deltas(conv_store, "conv_private_alice") == ""
+
+    conv_store.ensure_thread(
+        conversation_id="conv_person_thread_neutral_turn",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        requester_name="timer",
+        requester_id="scheduler",
+        root_task_id="neutral_turn_on_person_thread",
+        subject_preview="Alice scheduled thread",
+    )
+    conv_store.append_turn(
+        conversation_id="conv_person_thread_neutral_turn",
+        task_id="neutral_turn_on_person_thread",
+        followup_to_task_id=None,
+        correlation_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="timer",
+        requester_id="scheduler",
+        problem_text="Neutral turn on person-owned thread",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        task_status="completed",
+        owner_canonical_user_id=None,
+    )
+    conv_store.update_turn_completion(
+        task_id="neutral_turn_on_person_thread",
+        task_status="completed",
+        final_answer_text="PERSON_THREAD_NEUTRAL_TURN_LEAK_FORBIDDEN",
+        turn_summary_text="PERSON_THREAD_NEUTRAL_TURN_LEAK_FORBIDDEN",
+    )
+    assert build_system_run_deltas(conv_store, "conv_person_thread_neutral_turn") == ""
 
     conv_store.ensure_thread(
         conversation_id="conv_mixed_ownerless",
@@ -3823,9 +3859,31 @@ def test_grandchild_escalation_inherits_human_lead_and_fail_closed_omits_system_
         final_answer_text="HUMAN_TURN_LEAK_FORBIDDEN",
         turn_summary_text="HUMAN_TURN_LEAK_FORBIDDEN",
     )
+    conv_store.append_turn(
+        conversation_id="conv_mixed_ownerless",
+        task_id="origin_person_only_1",
+        followup_to_task_id=None,
+        correlation_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="agent",
+        requester_id="agent_1",
+        problem_text="Person-origin turn without owner or user_req",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        task_status="completed",
+        owner_canonical_user_id=None,
+    )
+    conv_store.update_turn_completion(
+        task_id="origin_person_only_1",
+        task_status="completed",
+        final_answer_text="ORIGIN_PERSON_ONLY_LEAK_FORBIDDEN",
+        turn_summary_text="ORIGIN_PERSON_ONLY_LEAK_FORBIDDEN",
+        origin_class=ORIGIN_PERSON,
+    )
     deltas = build_system_run_deltas(conv_store, "conv_mixed_ownerless")
     assert "SYSTEM_DELTA_VISIBLE_OK" in deltas
     assert "HUMAN_TURN_LEAK_FORBIDDEN" not in deltas
+    assert "ORIGIN_PERSON_ONLY_LEAK_FORBIDDEN" not in deltas
 
 
 @pytest.mark.asyncio
@@ -4991,6 +5049,7 @@ async def test_peer_question_replay_skips_answered_closed_and_existing_reply_bat
 @pytest.mark.asyncio
 async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_ledger_and_custody_close(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Direct regression tests for peer failover notice suppression, context budget re-raise, closed-asker answer refusal, outbound ledger skip, and custody-close ledger discard."""
 
@@ -4998,6 +5057,7 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
 
     from custom_agents.context_engine.base import ContextBudgetExceededError
     from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
+    from custom_agents.protocol1_delegation import persist_trusted_peer_question_metadata
     from custom_agents.strands_agent import UniversalAgent
     from custom_messages.enums import ProgressState
     from storage.work_ledger_sql import LABEL_KIND_QUESTION
@@ -5026,6 +5086,11 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
             is_team_lead=False,
             task_manager=tm,
             instance_root=str(tmp_path / "instance_guards"),
+            runtime_budget_policy={
+                "mode": "user_guided",
+                "triggers": {"context_budget_exceeded": True},
+                "max_user_guided_pauses_per_task": 3,
+            },
         )
     tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
     tm.runtime_state_store.save_task_runtime(
@@ -5157,7 +5222,22 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
     assert retried is True
     notify_mock.assert_not_awaited()
 
-    # Guard B: ContextBudgetExceededError during a peer-answer turn re-raises without sending a pause query.
+    # Guard B: ContextBudgetExceededError during a peer-answer turn bound to held task sub_b2 with
+    # user_guided budget policy enabled must re-raise without sending any pause query.
+    pause_subtask_mock = AsyncMock()
+    agent.turn_executor.effects = _dc_replace(
+        agent.turn_executor.effects,
+        send_paused_subtask_response=pause_subtask_mock,
+    )
+    persist_trusted_peer_question_metadata(
+        agent,
+        question_id="pq_guard_1",
+        root_task_id=root_id,
+        asking_task_id="sub_a",
+        sender_agent_id="worker_a",
+        peer_edge=peer_meta.peer_edge or {},
+        local_task_id="sub_b2",
+    )
     agent.turn_executor._assemble_context_with_recovery = AsyncMock(  # type: ignore[method-assign]
         side_effect=ContextBudgetExceededError(
             "budget exceeded",
@@ -5170,15 +5250,18 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
     )
     from custom_agents._ports import TURN_CONTEXT_PORT
 
-    with TURN_CONTEXT_PORT.require().task_work("sub_a"), pytest.raises(ContextBudgetExceededError):
+    with TURN_CONTEXT_PORT.require().task_work("sub_b2") as work, pytest.raises(ContextBudgetExceededError):
+        work.peer_answer_turn = True
         await agent.process_llm_interaction(
             msg_content=peer_q,
             msg_header=peer_hdr,
             msg_meta=peer_meta,
         )
     pause_query_mock.assert_not_awaited()
+    pause_subtask_mock.assert_not_awaited()
 
-    # Guard C: Peer task.answer refused when the asking task has already closed (terminal state).
+    # Guard C: Peer task.answer is accepted while asking task sub_b1 is open, and refused with
+    # event=agent_peer_answer_task_closed once sub_b1 reaches terminal state COMPLETED.
     tm.add_task_query(
         "sub_b1",
         TaskQuery(
@@ -5188,7 +5271,17 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
             message="Question before close",
         ),
     )
-    tm.update_main_task_state("sub_b1", ProgressState.COMPLETED, now_iso)
+    agent.peer_exchange_ledger.record_question(
+        root_task_id=root_id,
+        question_id="pq_closed_asker",
+        sender_agent_id="worker_b",
+        sender_agent_type=type_a,
+        target_agent_id="worker_a",
+        target_agent_type=type_a,
+        question_text="Question before close",
+        purpose="input",
+        topology="same_type_peers",
+    )
     bridge, capture = _make_real_peer_bridge(
         tmp_path,
         db_name="bridge_guards.db",
@@ -5233,8 +5326,14 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
         },
     )
     decoded_late = decode_task_answer_envelope(late_ans, receiver_agent_id="worker_b")
-    with pytest.raises(DeliveryRefused, match="not_holder"):
+    # Control: before sub_b1 closes, this exact peer task.answer passes every validation check.
+    handler.validate_task_answer(late_ans, decoded_late)
+
+    tm.update_main_task_state("sub_b1", ProgressState.COMPLETED, now_iso)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING), pytest.raises(DeliveryRefused, match="not_holder"):
         handler.validate_task_answer(late_ans, decoded_late)
+    assert "event=agent_peer_answer_task_closed" in caplog.text
 
     # Guard D: send_task_answer with peer_edge skips outbound WorkLedger write for the asker's task_id.
     outbound_ledger_spy = AsyncMock()
@@ -5282,4 +5381,238 @@ async def test_peer_guards_failover_notice_context_budget_closed_asker_outbound_
     tm.update_main_task_state("sub_b2", ProgressState.COMPLETED, now_iso)
     custody_coord.record_task_closed("sub_b2")
     assert agent.peer_exchange_ledger.has_entries(root_id) is False
+
+
+@pytest.mark.asyncio
+async def test_peer_question_crash_right_after_admit_survives_restart_and_answers(
+    tmp_path: Path,
+) -> None:
+    """Crash immediately after admit_with_replay commits preserves durable peer metadata so restored inbox still answers."""
+
+    from unittest.mock import MagicMock, patch
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_messages.enums import ProgressState
+    from strands.agent.agent_result import AgentResult
+
+    fx = _build_peer_trust_fixture()
+    type_a = fx["type_a"]
+    root_id = "root_peer_crash_atomic"
+    now_iso = format_timestamp(NOW)
+    team_view = _PeerTeamView({"lead_1": "lead", "worker_a": "worker", "worker_b": "worker"})
+    db_file = str(tmp_path / "worker_crash_atomic.db")
+
+    def _build_worker_instance() -> tuple[UniversalAgent, TaskManager, Any, _CaptureJS]:
+        tm = TaskManager(db_path=db_file)
+        with (
+            patch("custom_agents.strands_agent.Agent"),
+            patch(
+                "custom_agents.strands_agent.UniversalAgent.configure_model",
+                return_value=_approx_model(),
+            ),
+        ):
+            ag = UniversalAgent(
+                id="worker_b",
+                name="worker_b",
+                role="Worker",
+                tools=[],
+                team_id=TEAM,
+                named_agent_type=type_a,
+                is_team_lead=False,
+                task_manager=tm,
+                instance_root=str(tmp_path / "instance_crash_atomic"),
+            )
+        tm.set_owner_identity("worker_b", "worker_b", TEAM, type_a)
+        bridge, capture = _make_real_peer_bridge(
+            tmp_path,
+            db_name="bridge_crash_atomic.db",
+            agent_id="worker_b",
+            identity=fx["w_b"],
+            runtime_state_store=tm.runtime_state_store,
+            team_view_reader=team_view,
+            task_info_lookup=tm.get_task_info,
+        )
+        ag.protocol1.work_bridge = bridge
+        return ag, tm, bridge, capture
+
+    # First process: hold open local task sub_b and simulate a crash immediately after
+    # admit_with_replay commits (before in-memory peer_ledger or _on_admitted runs).
+    agent1, tm1, bridge1, _cap1 = _build_worker_instance()
+    tm1.runtime_state_store.save_task_runtime(
+        owner_agent_id="worker_b",
+        owner_agent_name="worker_b",
+        team_id=TEAM,
+        owner_named_agent_type=type_a,
+        runtime_state_json=json.dumps({"schema_version": 3}),
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id=TEAM,
+                    owner_agent_id="worker_b",
+                    task_id="sub_b",
+                    requester_target="agent",
+                    requester_id="lead_1",
+                    requester_role="lead",
+                    person_ref=None,
+                    delivery_ref=None,
+                    delivery_edge=None,
+                    root_task_id=root_id,
+                    parent_task_id=root_id,
+                    origin="delegation",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="same_type_peers",
+                    intent_version=1,
+                    conversation_id="conv_crash_atomic",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+    tm1.add_task(
+        Task(
+            task_id="sub_b",
+            parent_task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Inspect parser branch",
+            worker_handoff_packet=WorkerHandoffPacketV1(
+                root_task_id=root_id,
+                parent_task_id=root_id,
+                intent_version=1,
+                domain_profile="coding",
+                contract_summary="Intent: Fix parser",
+            ),
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_b"),
+        MessageMeta(conversation_id="conv_crash_atomic", requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="person_alice",
+    )
+    assert tm1.get_next_task_to_process() == "sub_b"
+    tm1.update_main_task_state("sub_b", ProgressState.WAITING, now_iso)
+    tm1.runtime_snapshot_coordinator._persist_runtime_state()
+
+    def _crash_after_commit(*_a: Any, **_kw: Any) -> None:
+        raise RuntimeError("simulated crash right after admit_with_replay")
+
+    agent1.peer_exchange_ledger.record_question = _crash_after_commit  # type: ignore[method-assign]
+    handler1 = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent1,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent1.logger,
+            team_custody_repo=_peer_custody_repo(root_id),
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge1,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+    q = _sign_and_verify_frame(
+        fx,
+        identity=fx["w_a"],
+        agent="worker_a",
+        kind="task.question",
+        target_agent="worker_b",
+        body={
+            "question_id": "pq_crash_atomic_1",
+            "task_id": "sub_a",
+            "sequence": 1,
+            "text": "Still survive crash?",
+            "can_answer": "peer",
+            "purpose": {"type": "input", "allow_free_text": True},
+            "peer_edge": {
+                "root_task_id": root_id,
+                "topology": "same_type_peers",
+                "sender_agent_type": type_a,
+                "target_agent_type": type_a,
+            },
+        },
+    )
+    with pytest.raises(RuntimeError, match="simulated crash right after admit_with_replay"):
+        await handler1.handle_task_question(
+            decode_agent_task_question(q, receiver_agent_id="worker_b"),
+            q,
+            _replay("m_crash_atomic_1"),
+        )
+
+    # Simulate restart: wipe in-memory cache and spin up a fresh worker instance against the same SQLite DB.
+    clear_trusted_peer_question_cache_for_agent(agent1)
+    agent2, tm2, bridge2, capture2 = _build_worker_instance()
+    tm2.runtime_snapshot_coordinator.restore_runtime_state()
+    assert await agent2.deferred_inbox.restore() is True
+    assert len(agent2.deferred_inbox) == 1
+
+    # Redelivering the same frame returns DUPLICATE without losing the atomically stored metadata.
+    handler2 = AgentBridgeSetupAndEscalationHandler(
+        SimpleNamespace(
+            agent=agent2,
+            team_id=TEAM,
+            agent_id="worker_b",
+            is_lead=False,
+            logger=agent2.logger,
+            team_custody_repo=_peer_custody_repo(root_id),
+            replay_ledger=SimpleNamespace(lookup=lambda _k: None, record_standalone=lambda _a: ReplayStatus.NEW),
+            person_resolver=lambda _r: None,
+            bridge=bridge2,
+            resolve_team_lead_id=lambda: "lead_1",
+        ),
+        custody_coordinator=SimpleNamespace(has_pending_pre_adoption_takeover=lambda _tid: False),
+        on_admitted=lambda: None,
+    )
+    assert await handler2.handle_task_question(
+        decode_agent_task_question(q, receiver_agent_id="worker_b"),
+        q,
+        _replay("m_crash_atomic_1"),
+    ) is ReplayStatus.DUPLICATE
+
+    # Drain the restored inbox: durable peer metadata survived the crash, so the worker runs
+    # the worker_peer model turn and publishes the signed task.answer.
+    model_called = 0
+
+    async def _answer_after_restart(turn: Any) -> None:
+        nonlocal model_called
+        model_called += 1
+        assert turn.is_peer_answer_turn is True
+        turn.result = AgentResult(
+            stop_reason="end_turn",
+            message={"role": "assistant", "content": [{"text": "Recovered answer"}]},
+            metrics=MagicMock(),
+            state={},
+            structured_output=ModelWorkerTurnDecision.model_validate(
+                {
+                    "summary_for_history": "Answered colleague after crash recovery",
+                    "actions": [
+                        {
+                            "action_type": "task_query",
+                            "task_query": {"query_type": "response", "message": "Recovered answer"},
+                        }
+                    ],
+                }
+            ),
+        )
+
+    agent2.turn_executor._invoke_model = _answer_after_restart  # type: ignore[method-assign]
+
+    async def _dispatch2(env: MessageEnvelope) -> None:
+        await _handle_task_query_message(agent2, env.msg_content, env.msg_header, env.msg_meta)
+
+    await agent2.deferred_inbox.drain(dispatch=_dispatch2, available=lambda: True)
+    assert model_called == 1
+    assert len(agent2.deferred_inbox) == 0
+    assert len(capture2.published) == 1
+    raw_ans = json.loads(capture2.published[0][1].decode("utf-8"))
+    assert raw_ans["kind"] == "task.answer"
+    assert raw_ans["body"]["question_id"] == "pq_crash_atomic_1"
+    assert raw_ans["body"]["text"] == "Recovered answer"
 

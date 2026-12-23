@@ -570,6 +570,7 @@ class RuntimeStateRepository(Protocol):
         first: bool,
         expect_existing: bool,
         replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus: ...
 
     def remove_deferred_messages(
@@ -2383,6 +2384,7 @@ class _RelationalRuntimeStateRepository:
         first: bool,
         expect_existing: bool,
         replay_admission: Optional[ReplayAdmission] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
         envelope = json.loads(envelope_json)
         try:
@@ -2409,6 +2411,14 @@ class _RelationalRuntimeStateRepository:
                             self._dialect,
                             owner_agent_id=owner_agent_id,
                             messages=[envelope, *messages] if first else [*messages, envelope],
+                        )
+                    if work_ledger_changes is not None and not work_ledger_changes.is_empty and team_id:
+                        apply_work_ledger_changes_on_conn(
+                            tx_conn,
+                            self._dialect,
+                            team_id=team_id,
+                            owner_agent_id=owner_agent_id,
+                            changes=work_ledger_changes,
                         )
 
                 if replay_admission is not None:
@@ -2467,6 +2477,7 @@ class _RelationalRuntimeStateRepository:
         first: bool,
         expect_existing: bool,
         replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
         """Atomically record a protocol 1 replay entry and persist a deferred message in one transaction (C03)."""
 
@@ -2480,6 +2491,7 @@ class _RelationalRuntimeStateRepository:
             first=first,
             expect_existing=expect_existing,
             replay_admission=replay_admission,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def remove_deferred_messages(

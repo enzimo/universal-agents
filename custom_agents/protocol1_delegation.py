@@ -1470,8 +1470,7 @@ def clear_trusted_peer_question_cache_for_agent(agent: Any) -> None:
             _TRUSTED_PEER_QUESTION_CACHE.pop(key, None)
 
 
-def persist_trusted_peer_question_metadata(
-    agent: Any,
+def build_trusted_peer_question_metadata_and_ledger_changes(
     *,
     question_id: str,
     root_task_id: str,
@@ -1481,8 +1480,14 @@ def persist_trusted_peer_question_metadata(
     purpose_type: str = "input",
     question_text: str = "",
     local_task_id: Optional[str] = None,
-) -> dict[str, Any]:
-    """Durably persist verified inbound peer-question metadata without writing fake root intent."""
+) -> tuple[dict[str, Any], Any]:
+    """Build verified peer-question metadata and its atomic ``WorkLedgerChanges`` label allocation."""
+
+    from storage.work_ledger_sql import (
+        LABEL_KIND_QUESTION,
+        WorkLedgerChanges,
+        WorkLedgerLabelAllocation,
+    )
 
     clean_qid = str(question_id or "").strip()
     clean_root = str(root_task_id or "").strip()
@@ -1501,19 +1506,73 @@ def persist_trusted_peer_question_metadata(
         "question_text": str(question_text or "").strip()[:300],
         "peer_edge": wire_edge,
     }
-    if clean_qid:
-        cache_key = _trusted_peer_cache_key(agent, clean_qid)
-        with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
-            existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
-            merged_cached = dict(record)
-            if isinstance(existing_cached, Mapping):
-                for key in _PRESERVED_PEER_QUESTION_STATE_KEYS:
-                    if key in existing_cached:
-                        merged_cached[key] = existing_cached[key]
-            _TRUSTED_PEER_QUESTION_CACHE[cache_key] = merged_cached
-            _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
-            while len(_TRUSTED_PEER_QUESTION_CACHE) > _MAX_TRUSTED_PEER_QUESTION_CACHE:
-                _TRUSTED_PEER_QUESTION_CACHE.popitem(last=False)
+    changes: Any = None
+    if clean_qid and label_task_id:
+        changes = WorkLedgerChanges(
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id=label_task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=clean_qid,
+                    state="open",
+                    summary=record["question_text"] or f"Peer question {clean_qid}",
+                    metadata=record,
+                ),
+            )
+        )
+    return record, changes
+
+
+def cache_trusted_peer_question_metadata(
+    agent: Any,
+    record: Mapping[str, Any],
+) -> None:
+    """Update the in-memory trusted peer-question cache while preserving retry/answer/closed state keys."""
+
+    clean_qid = str(record.get("question_id") or "").strip()
+    if not clean_qid:
+        return
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        merged_cached = dict(record)
+        if isinstance(existing_cached, Mapping):
+            for key in _PRESERVED_PEER_QUESTION_STATE_KEYS:
+                if key in existing_cached:
+                    merged_cached[key] = existing_cached[key]
+        _TRUSTED_PEER_QUESTION_CACHE[cache_key] = merged_cached
+        _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
+        while len(_TRUSTED_PEER_QUESTION_CACHE) > _MAX_TRUSTED_PEER_QUESTION_CACHE:
+            _TRUSTED_PEER_QUESTION_CACHE.popitem(last=False)
+
+
+def persist_trusted_peer_question_metadata(
+    agent: Any,
+    *,
+    question_id: str,
+    root_task_id: str,
+    asking_task_id: str,
+    sender_agent_id: str,
+    peer_edge: Mapping[str, Any],
+    purpose_type: str = "input",
+    question_text: str = "",
+    local_task_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Durably persist verified inbound peer-question metadata without writing fake root intent."""
+
+    record, _changes = build_trusted_peer_question_metadata_and_ledger_changes(
+        question_id=question_id,
+        root_task_id=root_task_id,
+        asking_task_id=asking_task_id,
+        sender_agent_id=sender_agent_id,
+        peer_edge=peer_edge,
+        purpose_type=purpose_type,
+        question_text=question_text,
+        local_task_id=local_task_id,
+    )
+    clean_qid = str(record["question_id"])
+    label_task_id = str(record["label_task_id"] or "")
+    cache_trusted_peer_question_metadata(agent, record)
 
     task_manager = getattr(agent, "task_manager", None)
     runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None

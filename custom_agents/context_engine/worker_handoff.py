@@ -49,7 +49,10 @@ from custom_messages.contracts.worker_handoff_v1 import (
     WorkerHandoffPacketV1,
     is_valid_handoff_record_id,
 )
-from storage.artifact_repository import STATE_ACTIVE
+from storage.artifact_repository import (
+    NON_TRANSFERABLE_OFFLOAD_ARTIFACT_KINDS,
+    STATE_ACTIVE,
+)
 from storage.work_ledger_sql import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_QUESTION,
@@ -833,9 +836,11 @@ def _collect_artifact_handles(
         _merge_artifact_handle(ordered, handle)
 
     # 3. Authoritative ArtifactRepository rows (newest first across lookup task IDs), excluding
-    # cross-agent offloaded tool_result manifests that workers cannot open under tool ownership rules.
+    # cross-agent offloaded tool_result/worker_response manifests in SQL so the query limit counts
+    # only usable artifacts that workers can open.
     clean_team = str(team_id or "").strip()
     clean_person = str(verified_person or "").strip() or None
+    excluded_kinds = tuple(sorted(NON_TRANSFERABLE_OFFLOAD_ARTIFACT_KINDS))
     if artifact_repository is not None and clean_team:
         list_fn = getattr(artifact_repository, "list_artifacts", None)
         if callable(list_fn):
@@ -848,6 +853,7 @@ def _collect_artifact_handles(
                         include_team_shared=True,
                         states=(STATE_ACTIVE,),
                         source_task_id=tid,
+                        exclude_kinds=excluded_kinds,
                         limit=MAX_HANDOFF_ARTIFACTS * 2,
                         system_override=False,
                     )
@@ -870,7 +876,7 @@ def _collect_artifact_handles(
             )
             for tid, row in repo_rows:
                 row_kind = str(getattr(row, "artifact_kind", "") or "").strip().lower()
-                if row_kind == "tool_result":
+                if row_kind in NON_TRANSFERABLE_OFFLOAD_ARTIFACT_KINDS:
                     continue
                 row_owner = str(getattr(row, "owner_canonical_user_id", "") or "").strip() or None
                 if row_owner is not None and row_owner != clean_person:

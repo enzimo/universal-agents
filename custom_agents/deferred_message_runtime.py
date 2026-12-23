@@ -223,6 +223,7 @@ class DeferredMessageInbox:
         envelope: MessageEnvelope,
         *,
         replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[Any] = None,
     ) -> ReplayStatus:
         """Atomically record ``replay_admission`` and persist ``envelope`` in ``agent_deferred_messages`` (C03)."""
 
@@ -245,6 +246,9 @@ class DeferredMessageInbox:
                     self._holds_row = bool(candidate)
                     self._adopt(candidate)
 
+            extra_kwargs: dict[str, Any] = {}
+            if work_ledger_changes is not None:
+                extra_kwargs["work_ledger_changes"] = work_ledger_changes
             try:
                 return await self._io.run(
                     self.repository.admit_protocol1_deferred_message,
@@ -258,6 +262,7 @@ class DeferredMessageInbox:
                     envelope_json=json.dumps(envelope.model_dump(mode="json")),
                     first=first,
                     replay_admission=replay_admission,
+                    **extra_kwargs,
                 )
             except RuntimeCustodyLost as lost:
                 self._release_lost_custody(lost)
