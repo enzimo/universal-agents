@@ -58,6 +58,12 @@ from custom_agents.context_engine.peer_exchange_ledger import (
     DEFAULT_PEER_EXCHANGE_LEDGER_MAX_TOKENS,
     PeerExchangeLedger,
 )
+from custom_agents.context_engine.research_brief import (
+    DEFAULT_RESEARCH_BRIEF_MAX_TOKENS,
+    MIN_RESEARCH_BRIEF_HEADROOM_TOKENS,
+    build_research_sources_state,
+    render_research_sources_brief,
+)
 from custom_agents.context_engine.system_run_deltas import (
     DEFAULT_SYSTEM_RUN_DELTAS_MAX_TOKENS,
     build_system_run_deltas,
@@ -216,6 +222,7 @@ class DefaultContextEngine:
         agent_definition_workload_profile: Optional[str] = None,
         access_role: Optional[str] = None,
         peer_exchange_ledger: Optional[PeerExchangeLedger] = None,
+        artifact_repository: Any = None,
         instance_config_path: Optional[str] = None,
         adapters: ContextEngineAdapters,
         memory_plugin_manager: Any = None,
@@ -263,6 +270,7 @@ class DefaultContextEngine:
         )
         self.access_role = str(access_role or "").strip().lower() or None
         self.peer_exchange_ledger = peer_exchange_ledger if peer_exchange_ledger is not None else PeerExchangeLedger()
+        self.artifact_repository = artifact_repository
         self.instance_config_path = instance_config_path
         self.adapters = adapters
         self.memory_plugin_manager = memory_plugin_manager
@@ -1345,9 +1353,11 @@ class DefaultContextEngine:
             dynamic_parts,
             dynamic_prompt,
             estimated_tokens,
-            ambient_live_efforts_text,
-        ) = self._attach_layer4_ambient_live_efforts(
+            research_sources_brief_text,
+        ) = self._attach_layer4_research_brief(
             request=request,
+            incoming_task=incoming_task,
+            verified_person=verified_person,
             is_memory_review_task=is_memory_review_task,
             degraded_sections=degraded_sections,
             hard_limit=hard_limit,
@@ -1363,9 +1373,34 @@ class DefaultContextEngine:
             current_request_context=current_request_context,
             provider_prompt_suffix=provider_prompt_suffix,
             sections=sections,
+            allow_research_brief=policy.include_research_brief,
+        )
+        prior_layer4_count = (1 if working_brief_text else 0) + (1 if research_sources_brief_text else 0)
+        (
+            dynamic_parts,
+            dynamic_prompt,
+            estimated_tokens,
+            ambient_live_efforts_text,
+        ) = self._attach_layer4_ambient_live_efforts(
+            request=request,
+            is_memory_review_task=is_memory_review_task,
+            degraded_sections=degraded_sections,
+            hard_limit=hard_limit,
+            soft_limit=soft_limit,
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_parts=dynamic_parts,
+            dynamic_prompt=dynamic_prompt,
+            estimated_tokens=estimated_tokens,
+            insert_dynamic_idx=brief_dynamic_insert_idx + prior_layer4_count,
+            insert_section_idx=brief_section_insert_idx + prior_layer4_count,
+            current_request_context=current_request_context,
+            provider_prompt_suffix=provider_prompt_suffix,
+            sections=sections,
             allow_ambient_live_efforts=policy.include_ambient_live_efforts,
         )
-        inserted_layer4_count = (1 if working_brief_text else 0) + (1 if ambient_live_efforts_text else 0)
+        inserted_layer4_count = prior_layer4_count + (1 if ambient_live_efforts_text else 0)
         (
             dynamic_parts,
             dynamic_prompt,
@@ -1549,6 +1584,7 @@ class DefaultContextEngine:
             layer2_delta_rev=layer2_delta_rev,
             layer2_deltas_text=layer2_deltas_text,
             working_brief_text=working_brief_text,
+            research_sources_brief_text=research_sources_brief_text,
             ambient_live_efforts_text=ambient_live_efforts_text,
             referenced_thread_cards_text=referenced_thread_cards_text,
             interaction_class=profile.interaction_class.value,
@@ -2503,6 +2539,126 @@ class DefaultContextEngine:
                     break
 
         return dynamic_parts, dynamic_prompt, estimated_tokens, working_brief_text
+
+    def _attach_layer4_research_brief(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        incoming_task: Any,
+        verified_person: Optional[str],
+        is_memory_review_task: bool,
+        degraded_sections: set[str],
+        hard_limit: Optional[int],
+        soft_limit: Optional[int],
+        stable_prompt: str,
+        history_tokens: int,
+        current_user_block: str,
+        dynamic_parts: list[str],
+        dynamic_prompt: str,
+        estimated_tokens: int,
+        insert_dynamic_idx: int,
+        insert_section_idx: int,
+        current_request_context: str,
+        provider_prompt_suffix: str,
+        sections: list[ContextSection],
+        allow_research_brief: bool = False,
+    ) -> tuple[list[str], str, int, str]:
+        """Build and attach the optional Layer-4 Research Sources Brief within remaining headroom."""
+        if (
+            not allow_research_brief
+            or incoming_task is None
+            or is_memory_review_task
+            or "research_sources_brief" in degraded_sections
+        ):
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        reserve_warning = 180 if (hard_limit is not None and soft_limit is not None) else 0
+        warning_headroom = (
+            reserve_warning
+            if (
+                hard_limit is not None
+                and soft_limit is not None
+                and estimated_tokens >= soft_limit
+            )
+            else 0
+        )
+        effective_budget = DEFAULT_RESEARCH_BRIEF_MAX_TOKENS
+        if hard_limit is not None:
+            remaining = max(0, hard_limit - estimated_tokens - warning_headroom)
+            effective_budget = min(effective_budget, remaining)
+            if effective_budget < MIN_RESEARCH_BRIEF_HEADROOM_TOKENS:
+                return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        try:
+            active_tid = request.execution_task_id or getattr(incoming_task, "task_id", None)
+            active_task_obj = (
+                self.task_manager.get_task(active_tid)
+                if active_tid and callable(getattr(self.task_manager, "get_task", None))
+                else incoming_task
+            )
+            state = build_research_sources_state(
+                task=active_task_obj or incoming_task,
+                task_manager=self.task_manager,
+                artifact_repository=self.artifact_repository,
+                team_id=self.team_id,
+                verified_person=verified_person,
+                logger=self.logger,
+            )
+            brief_text, _ = render_research_sources_brief(
+                state,
+                max_tokens=effective_budget,
+                estimate_tokens_fn=self.estimate_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001 - optional Layer-4 brief must never crash assembly
+            self.logger.warning(
+                "Failed to build Layer-4 research sources brief; omitting research block for this turn. "
+                "event=research_brief_build_failed agent_id=%s task_id=%s error=%s",
+                self.agent_id,
+                getattr(incoming_task, "task_id", None),
+                exc,
+            )
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        if not brief_text:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        candidate_dynamic_parts = [
+            *dynamic_parts[:insert_dynamic_idx],
+            brief_text,
+            *dynamic_parts[insert_dynamic_idx:],
+        ]
+        candidate_dynamic_prompt = self._build_prompt(
+            candidate_dynamic_parts,
+            final_text=current_request_context,
+            suffix_text=provider_prompt_suffix,
+        )
+        candidate_estimated = self._estimate_layered_tokens(
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_prompt=candidate_dynamic_prompt,
+        )
+        effective_ceiling = hard_limit
+        if (
+            effective_ceiling is not None
+            and soft_limit is not None
+            and candidate_estimated >= soft_limit
+        ):
+            effective_ceiling = effective_ceiling - reserve_warning
+        if effective_ceiling is not None and candidate_estimated > effective_ceiling:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        sections.insert(
+            insert_section_idx,
+            self._section(
+                name="research_sources_brief",
+                text=brief_text,
+                priority=75,
+                pinned=False,
+                source="ResearchSourcesBrief",
+            ),
+        )
+        return candidate_dynamic_parts, candidate_dynamic_prompt, candidate_estimated, brief_text
 
     def _attach_layer4_ambient_live_efforts(
         self,

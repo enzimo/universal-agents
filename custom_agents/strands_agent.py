@@ -1678,6 +1678,7 @@ class UniversalAgent(BaseModel):
             agent_definition_workload_profile=self.agent_definition_workload_profile,
             access_role=getattr(self, "access_role", None),
             peer_exchange_ledger=self.peer_exchange_ledger,
+            artifact_repository=self.stores.artifact_repository,
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),
