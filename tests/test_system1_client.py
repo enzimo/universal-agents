@@ -247,7 +247,7 @@ def test_forward_only_config_onboarding_and_team_transfer_upgrades_preserve_syst
     upgraded = upgrade_fn([{"path": ["llm", "provider"], "value": "openai"}])
     assert upgraded == [{"path": ["llm", "provider"], "value": "openai"}]
 
-    # C19: Onboarding carries explicit llm.system1 settings (including enabled='off') from base config.yaml.
+    # Onboarding carries explicit llm.system1 settings (including enabled='off') from base config.yaml.
     base_cfg_path = tmp_path / "base_config.yaml"
     base_cfg_path.write_text(
         yaml.safe_dump(
@@ -288,7 +288,7 @@ def test_forward_only_config_onboarding_and_team_transfer_upgrades_preserve_syst
 
 
 def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detection() -> None:
-    # C15: mandatory-reasoning models (including first-gen gpt-5 / gpt-5-mini, gemini-2.5-pro, gemini-3-pro/flash).
+    # Mandatory-reasoning models (including first-gen gpt-5 / gpt-5-mini, gemini-2.5-pro, gemini-3-pro/flash).
     for unsupported in (
         "o3-mini",
         "openai/o1",
@@ -299,8 +299,12 @@ def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detect
         "gemini-3-pro",
         "gemini-3-flash",
         "deepseek-r1-distill",
+        "grok-4",
+        "grok-4-0709",
+        "grok-4-latest",
         "grok-4.20-reasoning",
         "grok-4.7",
+        "grok-4.7-latest",
         "custom-thinking",
     ):
         assert is_mandatory_reasoning_model(unsupported) is True, unsupported
@@ -385,7 +389,7 @@ def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detect
     )
     assert gemini_model.get_config()["params"]["thinking_config"] == {"thinking_budget": 0}
 
-    # C14: Ordinary native Anthropic models do NOT receive max_tokens or thinking overrides!
+    # Ordinary native Anthropic models do not receive max_tokens or thinking overrides.
     anth_keys = ModelKeys(None, env_lookup={"ANTHROPIC_API_KEY": "sk-ant-test-0000000000000000"}.get)
     ordinary_anth = _build_anthropic_model(
         StrandsModelFactoryConfig(
@@ -419,11 +423,29 @@ def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detect
     assert sys1_anth.get_config()["max_tokens"] == 320
 
     # Mandatory reasoning models on llm.system1 are disabled fail-open at resolve time.
-    for blocked_model in ("o3-mini", "gpt-5-mini", "gemini-2.5-pro", "gemini-3-pro"):
+    for blocked_model in (
+        "o3-mini",
+        "gpt-5-mini",
+        "gemini-2.5-pro",
+        "gemini-3-pro",
+        "grok-4-0709",
+        "grok-4-latest",
+        "grok-4.7-latest",
+    ):
         agent = _make_agent(
             system1={"enabled": "on", "provider": "openai", "model_id": blocked_model}
         )
         assert resolve_system1_target(agent) is None
+
+    # Unknown model families log once that non-reasoning mode could not be confirmed statically.
+    unknown_agent = _make_agent(
+        system1={"enabled": "on", "provider": "gemini", "model_id": "gemini-flash-latest"}
+    )
+    assert resolve_system1_target(unknown_agent) is not None
+    assert (
+        "unconfirmed_non_reasoning:gemini:gemini-flash-latest"
+        in unknown_agent.strands_runtime.system1_diagnostics.get("warned_keys", set())
+    )
 
     # Realistic provider 400 error strings are recognised as permanent non-reasoning rejections,
     # while 429/500/404/context-length errors (even naming '-non-reasoning' models) are NOT.
@@ -510,7 +532,7 @@ async def test_system1_client_fail_open_cache_free_timeout_strict_json_and_log_r
     assert good_model.calls[0]["cache_config"] is None
     assert good_model.calls[0]["tool_specs"] is None
 
-    # C16 + C23: ValidationError never writes rejected private input values OR model-invented extra field names to logs.
+    # ValidationError never writes rejected private input values or model-invented extra field names to logs.
     secret_value = "my salary is 90000"
     bad_val_model = _FakeStreamModel(text=f'{{"label": "ok", "score": "{secret_value}"}}')
     with caplog.at_level(logging.WARNING, logger="custom_agents.system1_client"):
@@ -604,7 +626,7 @@ async def test_system1_broker_unreachable_and_slow_respect_timeout_without_stall
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify C12: unreachable or slow broker stays near timeout_ms and never freezes the event loop."""
+    """Verify unreachable or slow broker stays near timeout_ms and never freezes the event loop."""
 
     agent = _make_agent(tmp_path)
     stub_model = _FakeStreamModel()
@@ -724,7 +746,7 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Verify C01, C13, C20, C22: fail-closed isolation on missing/mismatched context, personal keys, and call-time refusal."""
+    """Verify fail-closed isolation on missing/mismatched context, personal keys, and call-time refusal."""
 
     from custom_agents.model_keys import with_key_context
 
@@ -738,7 +760,7 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
     monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
     assert is_system1_available(agent, person_id="bob", key_context=_signed_ctx("bob")) is True
 
-    # 2. C13: Missing person_id with no bound task fails closed unless explicitly ownerless system work.
+    # 2. Missing person_id with no bound task fails closed unless explicitly ownerless system work.
     stub_model = _FakeStreamModel()
     assert is_system1_available(agent, person_id=None) is False
     assert (
@@ -756,7 +778,7 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
     assert stub_model.calls == []
     assert is_system1_available(agent, person_id=None, allow_ownerless_system_work=True) is True
 
-    # 3. C20 + C22: Broker with StoredKeyState.STORED; positive control (bob) allowed,
+    # 3. Broker with StoredKeyState.STORED; positive control (bob) allowed,
     #    dave (personal key) blocked with exact event, mismatched/bound bob context for dave blocked!
     class _PersonalKeyBroker:
         def __init__(self, *, refuse_second: bool = False) -> None:
@@ -813,7 +835,7 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
         assert "event=system1_skipped_missing_signed_context" in caplog.text
         assert "system1_isolation_check_failed" not in caplog.text
 
-    # C22 probe 1: dave with bob's signed context is refused (context person mismatch)!
+    # Probe 1: dave with bob's signed context is refused (context person mismatch).
     with caplog.at_level(logging.DEBUG):
         caplog.clear()
         assert (
@@ -833,7 +855,7 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
         assert "event=system1_skipped_context_person_mismatch" in caplog.text
         assert "system1_isolation_check_failed" not in caplog.text
 
-    # C22 probe 2: dave with key_context=None while bob's context is bound is refused!
+    # Probe 2: dave with key_context=None while bob's context is bound is refused.
     with caplog.at_level(logging.DEBUG), with_key_context(_signed_ctx("bob")):
         caplog.clear()
         assert is_system1_available(agent, person_id="dave", key_context=None) is False
@@ -847,7 +869,7 @@ async def test_system1_personal_model_and_key_isolation_blocks_team_keys(
         assert "event=system1_skipped_personal_key_active" in caplog.text
         assert "system1_isolation_check_failed" not in caplog.text
 
-    # 4. C13 + C20: Call-time refusal off-path under bind_model_keys; broker asked twice, exact event logged.
+    # 4. Call-time refusal off-path under bind_model_keys; broker asked twice, exact event logged.
     refusing_broker = _PersonalKeyBroker(refuse_second=True)
     call_time_keys = ModelKeys(refusing_broker, env_lookup={}.get)
     monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: call_time_keys)
@@ -956,7 +978,7 @@ def test_system1_model_cache_reuses_entries_across_alternating_purposes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify C18: alternating routing/tagging/compression purposes cache per purpose without thrashing."""
+    """Verify alternating routing/tagging/compression purposes cache per purpose without thrashing."""
 
     team_keys = ModelKeys(None, env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
     monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)

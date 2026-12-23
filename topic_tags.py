@@ -6,10 +6,12 @@ generated models so normal agent startup does not load the transport contract.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from logging import Logger
 import re
+from typing import Any, Optional
 
-from ua_kernel.redaction import SECRET_VALUE_RE, redact_text
+from ua_kernel.redaction import redact_text
 
 TOPIC_TAG_MAX = 64
 TOPIC_TAGS_MAX = 20
@@ -52,14 +54,36 @@ VALID_SCOPE_KINDS: frozenset[str] = frozenset(
 TURN_SIGNAL_CARRIER_TAG = "__turn_signals__"
 TURN_SIGNAL_CARRIER_STATUS = "signal_meta"
 
-_EXTRA_SECRET_PATTERNS = re.compile(
+ALLOWED_TURN_SIGNAL_BOOL_KEYS: frozenset[str] = frozenset(
+    {
+        "is_ephemeral_chatter",
+        "has_decision_or_change",
+        "has_open_loop",
+        "possible_retraction",
+    }
+)
+
+# High-confidence provider/token secret patterns that avoid false positives on
+# ordinary English topic phrases like "basic authentication", "bearer instruments",
+# or "sk-learn-pipeline-tuning".
+_HIGH_CONFIDENCE_SECRET_RE = re.compile(
     r"(?i)"
-    r"(?:\bbearer\s+[A-Za-z0-9._~+/-]{8,})"
-    r"|(?:\bbasic\s+[A-Za-z0-9+/=]{12,})"
-    r"|(?:-----\s*begin\s+[a-z0-9\s]*private\s+key\s*-----)"
-    r"|(?:\bAKIA[0-9A-Z]{16}\b)"
-    r"|(?:\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[:=]\s*\S+)"
-    r"|(?:\[REDACTED\])"
+    r"\b(?:ghp|github_pat|glpat|xox[baprs]|stb|acu|aca)_[A-Za-z0-9_=-]{12,}\b"
+    r"|\b[A-Za-z0-9_-]{32,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+    r"|\bAIza[A-Za-z0-9_-]{30,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|-----\s*begin\s+[a-z0-9\s]*private\s+key\s*-----"
+    r"|\bauthorization\s*:\s*(?:bearer|basic)\s+\S+"
+    r"|\bbearer\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{16,}"
+    r"|\bbasic\s+(?:[A-Za-z0-9+/]{12,}={1,2}|(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])(?=[A-Za-z0-9+/]*[0-9])[A-Za-z0-9+/]{16,})"
+    r"|\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[:=]\s*\S+"
+    r"|\[REDACTED\]"
+)
+# Provider API keys starting with sk- or xai-: require either a known key sub-prefix
+# (sk-ant-, sk-proj-, sk-or-, sk-live-, sk-test-) or credential-like characters
+# (digits or mixed case) so hyphenated English terms like "sk-learn-pipeline-tuning" pass.
+_SK_OR_XAI_SECRET_RE = re.compile(
+    r"\b(?:sk-(?:ant|proj|or|live|test)-[A-Za-z0-9_-]{10,}|(?:sk|xai)-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{16,})"
 )
 _DIGITS_ONLY_RE = re.compile(r"^[1-9][0-9]{0,11}$")
 _PATH_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
@@ -71,23 +95,44 @@ class TopicTagInputError(ValueError):
 
 
 def contains_secret_pattern(raw_value: str) -> bool:
-    """Return True if ``raw_value`` matches any credential/secret pattern or redaction marker."""
+    """Return True if ``raw_value`` matches a high-confidence credential/secret pattern or redaction marker."""
 
     text = str(raw_value or "")
     if not text:
         return False
-    if SECRET_VALUE_RE.search(text) is not None:
+    if _HIGH_CONFIDENCE_SECRET_RE.search(text) is not None:
         return True
-    if _EXTRA_SECRET_PATTERNS.search(text) is not None:
-        return True
-    if redact_text(text) != text:
+    if _SK_OR_XAI_SECRET_RE.search(text) is not None:
         return True
     return False
 
 
-def normalize_topic_tag(raw_value: str) -> str:
+def sanitize_turn_signal_flags(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and sanitize turn-level triage signal flags to the closed schema."""
+
+    sanitized: dict[str, Any] = {}
+    for key in sorted(ALLOWED_TURN_SIGNAL_BOOL_KEYS):
+        if key in raw:
+            sanitized[key] = bool(raw[key])
+    if "matched_active_topic_id" in raw:
+        raw_topic = raw.get("matched_active_topic_id")
+        if raw_topic is None or str(raw_topic).strip() == "":
+            sanitized["matched_active_topic_id"] = None
+        else:
+            topic_text = str(raw_topic).strip()
+            if contains_secret_pattern(topic_text) or redact_text(topic_text) != topic_text:
+                sanitized["matched_active_topic_id"] = None
+            else:
+                try:
+                    sanitized["matched_active_topic_id"] = normalize_topic_tag(topic_text)
+                except TopicTagInputError:
+                    sanitized["matched_active_topic_id"] = None
+    return sanitized
+
+
+def normalize_topic_tag(raw_value: str, *, reject_secrets: bool = False) -> str:
     raw = str(raw_value or "")
-    if contains_secret_pattern(raw):
+    if reject_secrets and contains_secret_pattern(raw):
         raise TopicTagInputError("Topic tag rejected because it matched a secret pattern.")
     normalized = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower())
     normalized = re.sub(r"-+", "-", normalized).strip("-_")
@@ -137,7 +182,12 @@ def normalize_structural_tag(raw_value: str) -> str:
     return candidate
 
 
-def normalize_tag_for_kind(raw_value: str, *, tag_kind: str = TAG_KIND_SEMANTIC) -> str:
+def normalize_tag_for_kind(
+    raw_value: str,
+    *,
+    tag_kind: str = TAG_KIND_SEMANTIC,
+    reject_secrets: bool = True,
+) -> str:
     """Normalize a tag according to its ``tag_kind`` ('structural', 'semantic', or 'manual')."""
 
     clean_kind = str(tag_kind or TAG_KIND_SEMANTIC).strip().lower()
@@ -145,7 +195,11 @@ def normalize_tag_for_kind(raw_value: str, *, tag_kind: str = TAG_KIND_SEMANTIC)
         raise TopicTagInputError(f"Unsupported tag_kind: {clean_kind!r}.")
     if clean_kind == TAG_KIND_STRUCTURAL:
         return normalize_structural_tag(raw_value)
-    return normalize_topic_tag(raw_value)
+    if clean_kind == TAG_KIND_SEMANTIC and is_structural_tag(raw_value):
+        raise TopicTagInputError(
+            "Semantic tags must not reuse structural 'prefix:value' tags."
+        )
+    return normalize_topic_tag(raw_value, reject_secrets=reject_secrets)
 
 
 def is_structural_tag(tag: str) -> bool:
@@ -166,21 +220,47 @@ def is_noisy_structural_tag(tag: str) -> bool:
     return prefix in NOISY_STRUCTURAL_TAG_PREFIXES
 
 
+def expand_search_filter_tags(tags: Optional[Sequence[str]]) -> list[str]:
+    """Expand explicit search filter tags to match both exact structural tags and ordinary normalized tags."""
+
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for raw_tag in tags or ():
+        clean = str(raw_tag or "").strip()
+        if not clean:
+            continue
+        candidates: list[str] = []
+        if is_structural_tag(clean):
+            try:
+                candidates.append(normalize_structural_tag(clean))
+            except TopicTagInputError:
+                pass
+        candidates.append(normalize_topic_tag(clean, reject_secrets=False))
+        for item in candidates:
+            if item not in seen:
+                seen.add(item)
+                expanded.append(item)
+    return expanded
+
+
 def normalize_search_filter_tag(raw_value: str) -> str:
-    """Normalize an explicit search filter tag, preserving exact structural ``prefix:value`` tags."""
+    """Normalize an explicit search filter tag, preserving valid structural ``prefix:value`` tags."""
 
     raw = str(raw_value or "").strip()
-    if ":" in raw:
-        prefix = raw.split(":", 1)[0].strip().lower()
-        if prefix in STRUCTURAL_TAG_PREFIX_SET:
+    if is_structural_tag(raw):
+        try:
             return normalize_structural_tag(raw)
-    return normalize_topic_tag(raw)
+        except TopicTagInputError:
+            pass
+    return normalize_topic_tag(raw, reject_secrets=False)
 
 
-def normalize_topic_tags(tags: list[str]) -> list[str]:
+def normalize_topic_tags(tags: list[str], *, reject_secrets: bool = False) -> list[str]:
     if not 1 <= len(tags) <= TOPIC_TAGS_MAX:
         raise TopicTagInputError(f"Use between 1 and {TOPIC_TAGS_MAX} topic tags at a time.")
-    return list(dict.fromkeys(normalize_topic_tag(tag) for tag in tags))
+    return list(
+        dict.fromkeys(normalize_topic_tag(tag, reject_secrets=reject_secrets) for tag in tags)
+    )
 
 
 def extract_topic_tags(text: str, logger: Logger) -> list[str]:
@@ -189,7 +269,7 @@ def extract_topic_tags(text: str, logger: Logger) -> list[str]:
     tags: list[str] = []
     for raw in re.findall(r"#([A-Za-z0-9_-]+)", text):
         try:
-            tag = normalize_topic_tag(raw)
+            tag = normalize_topic_tag(raw, reject_secrets=True)
         except TopicTagInputError:
             logger.warning("Skipped an invalid automatic topic tag. event=topic_tag_skipped length=%s", len(raw))
             continue

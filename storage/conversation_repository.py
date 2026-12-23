@@ -28,20 +28,23 @@ from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from id_generation import new_id
 from topic_tags import (
     SCOPE_KIND_PERSONAL,
+    TAG_KIND_MANUAL,
     TAG_KIND_PRECEDENCE,
     TAG_KIND_SEMANTIC,
+    TAG_KIND_STRUCTURAL,
     TOPIC_TAG_MAX,
     TURN_SIGNAL_CARRIER_STATUS,
     TURN_SIGNAL_CARRIER_TAG,
     TopicTagInputError,
     VALID_SCOPE_KINDS,
     VALID_TAG_KINDS,
+    expand_search_filter_tags,
     is_noisy_structural_tag,
     is_structural_tag,
-    normalize_search_filter_tag,
     normalize_tag_for_kind,
     normalize_topic_tag,
     normalize_topic_tags,
+    sanitize_turn_signal_flags,
 )
 from storage.delegated_task_repository import OPEN_DELEGATED_STATUSES
 from storage.operation_outcomes import (
@@ -813,10 +816,10 @@ class ConversationRepository(Protocol):
         *,
         conversation_id: str,
         turn_index: int,
+        expected_owner_canonical_user_id: str,
         tags: Sequence[str] = (),
         team_id: Optional[str] = None,
         canonical_user_id: Optional[str] = None,
-        expected_owner_canonical_user_id: Optional[str] = None,
         source: str = "system1_semantic",
         created_by_agent_id: Optional[str] = None,
         scope_kind: str = SCOPE_KIND_PERSONAL,
@@ -2883,7 +2886,7 @@ class _RelationalConversationRepository:
         never restore a tag or privacy setting changed by a newer command.
         """
 
-        normalized = normalize_topic_tags(tags)
+        normalized = normalize_topic_tags(tags, reject_secrets=True)
         with self._write() as conn:
             if command_outcome is not None:
                 command_outcome.raise_if_stored(conn, self._dialect)
@@ -3090,10 +3093,9 @@ class _RelationalConversationRepository:
         if existing_json:
             parsed = _json_loads(existing_json, {})
             if isinstance(parsed, dict):
-                merged.update(parsed)
+                merged.update(sanitize_turn_signal_flags(parsed))
         if incoming is not None:
-            for key, value in incoming.items():
-                merged[str(key)] = value
+            merged.update(sanitize_turn_signal_flags(incoming))
         return json.dumps(merged, ensure_ascii=True, sort_keys=True)
 
     def _upsert_turn_tag_on_conn(
@@ -3115,12 +3117,14 @@ class _RelationalConversationRepository:
         now_ts: str,
     ) -> None:
         b = self._dialect.bind
+        lock_clause = self._dialect.for_update
         existing = conn.execute(
             f"""
             SELECT conversation_id, turn_index, tag, source, scope_kind, tag_kind,
                    from_tainted_turn, signal_flags_json
             FROM conversation_turn_tags
             WHERE conversation_id = {b} AND turn_index = {b} AND tag = {b}
+            {lock_clause}
             """,
             (conversation_id, int(turn_index), normalized_tag),
         ).fetchone()
@@ -3155,7 +3159,12 @@ class _RelationalConversationRepository:
             return
 
         # Enforce precedence (manual > structural > semantic) and monotonic taint.
+        # Pre-upgrade or restored manual/agent_tool rows carry column default 'semantic',
+        # so treat existing source in ('manual', 'agent_tool') as manual rank.
+        existing_source = str(existing["source"] or "").strip().lower()
         existing_kind = str(existing["tag_kind"] or TAG_KIND_SEMANTIC).strip().lower()
+        if existing_source in {"manual", "agent_tool"}:
+            existing_kind = TAG_KIND_MANUAL
         existing_rank = TAG_KIND_PRECEDENCE.get(existing_kind, 1)
         incoming_rank = TAG_KIND_PRECEDENCE.get(tag_kind, 1)
         if existing_rank > incoming_rank:
@@ -3167,7 +3176,11 @@ class _RelationalConversationRepository:
             effective_source = source or "manual"
             effective_scope = scope_kind
         effective_tainted = 1 if (bool(existing["from_tainted_turn"]) or bool(from_tainted_turn)) else 0
-        flags_json = self._encode_signal_flags(existing["signal_flags_json"], signal_flags)
+        flags_json = (
+            self._encode_signal_flags(existing["signal_flags_json"], signal_flags)
+            if signal_flags is not None
+            else str(existing["signal_flags_json"] or "{}")
+        )
         conn.execute(
             f"""
             UPDATE conversation_turn_tags
@@ -3209,9 +3222,9 @@ class _RelationalConversationRepository:
         signal_flags: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         clean_scope, clean_kind = self._validate_scope_and_kind(scope_kind, tag_kind)
-        normalized_tag = normalize_tag_for_kind(tag, tag_kind=clean_kind)
+        normalized_tag = normalize_tag_for_kind(tag, tag_kind=clean_kind, reject_secrets=True)
         now_ts = utc_now_iso()
-        with self._connect() as conn:
+        with self._write() as conn:
             self._upsert_turn_tag_on_conn(
                 conn,
                 conversation_id=conversation_id,
@@ -3225,10 +3238,26 @@ class _RelationalConversationRepository:
                 scope_kind=clean_scope,
                 tag_kind=clean_kind,
                 from_tainted_turn=bool(from_tainted_turn),
-                signal_flags=signal_flags,
+                signal_flags=None,
                 now_ts=now_ts,
             )
-            conn.commit()
+            if signal_flags is not None:
+                self._upsert_turn_tag_on_conn(
+                    conn,
+                    conversation_id=conversation_id,
+                    turn_index=int(turn_index),
+                    normalized_tag=TURN_SIGNAL_CARRIER_TAG,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                    source=source or "manual",
+                    status=TURN_SIGNAL_CARRIER_STATUS,
+                    created_by_agent_id=created_by_agent_id,
+                    scope_kind=clean_scope,
+                    tag_kind=TAG_KIND_SEMANTIC,
+                    from_tainted_turn=bool(from_tainted_turn),
+                    signal_flags=signal_flags,
+                    now_ts=now_ts,
+                )
         tags = self.list_turn_tags(conversation_id=conversation_id, turn_index=int(turn_index))
         return next(item for item in tags if item["tag"] == normalized_tag)
 
@@ -3237,10 +3266,10 @@ class _RelationalConversationRepository:
         *,
         conversation_id: str,
         turn_index: int,
+        expected_owner_canonical_user_id: str,
         tags: Sequence[str] = (),
         team_id: Optional[str] = None,
         canonical_user_id: Optional[str] = None,
-        expected_owner_canonical_user_id: Optional[str] = None,
         source: str = "system1_semantic",
         created_by_agent_id: Optional[str] = None,
         scope_kind: str = SCOPE_KIND_PERSONAL,
@@ -3249,10 +3278,12 @@ class _RelationalConversationRepository:
         signal_flags: Optional[Mapping[str, Any]] = None,
         max_tags: int = 10,
     ) -> dict[str, Any]:
-        """Atomically persist tags and turn-level signal flags only while the turn still exists with the same owner.
+        """Atomically persist tags and carrier signal flags only while the turn still exists with the same owner.
 
-        Follows the canonical lock order (``conversation_task_links`` -> ``conversation_turn_tags``)
-        so concurrent history clean-up or person departure cannot race and leave orphaned rows.
+        Opens a write transaction immediately (``BEGIN IMMEDIATE`` on SQLite, advisory write lock
+        plus ``FOR UPDATE`` on ``conversation_task_links`` on PostgreSQL) following the canonical
+        ``conversation_task_links`` -> ``conversation_turn_tags`` lock order so concurrent history
+        clean-up or person departure cannot interleave and leave orphaned rows.
         """
 
         clean_scope, clean_kind = self._validate_scope_and_kind(scope_kind, tag_kind)
@@ -3263,7 +3294,11 @@ class _RelationalConversationRepository:
             if len(normalized_tags) >= safe_limit:
                 break
             try:
-                norm = normalize_tag_for_kind(str(raw_tag or ""), tag_kind=clean_kind)
+                norm = normalize_tag_for_kind(
+                    str(raw_tag or ""),
+                    tag_kind=clean_kind,
+                    reject_secrets=True,
+                )
             except TopicTagInputError:
                 self._logger.debug(
                     "Skipped invalid, overlong, or secret-matching turn tag candidate. "
@@ -3277,13 +3312,15 @@ class _RelationalConversationRepository:
                 seen.add(norm)
                 normalized_tags.append(norm)
 
-        if not normalized_tags and signal_flags is None:
+        sanitized_signals = sanitize_turn_signal_flags(signal_flags) if signal_flags is not None else None
+        if not normalized_tags and sanitized_signals is None:
             return {"persisted": False, "tags": [], "signals_persisted": False}
 
         now_ts = utc_now_iso()
         b = self._dialect.bind
         lock_clause = self._dialect.for_update
-        with self._connect() as conn:
+        expected_owner = str(expected_owner_canonical_user_id or "").strip()
+        with self._write() as conn:
             turn_row = conn.execute(
                 f"""
                 SELECT owner_canonical_user_id
@@ -3303,16 +3340,14 @@ class _RelationalConversationRepository:
                 return {"persisted": False, "tags": [], "signals_persisted": False}
 
             current_owner = str(turn_row["owner_canonical_user_id"] or "").strip()
-            if expected_owner_canonical_user_id is not None:
-                expected_owner = str(expected_owner_canonical_user_id or "").strip()
-                if current_owner != expected_owner:
-                    self._logger.info(
-                        "Dropped late turn tag write because turn owner changed. "
-                        "event=turn_tag_write_dropped_missing_or_moved_turn conversation_id=%s turn_index=%s reason=owner_mismatch",
-                        conversation_id,
-                        int(turn_index),
-                    )
-                    return {"persisted": False, "tags": [], "signals_persisted": False}
+            if current_owner != expected_owner:
+                self._logger.info(
+                    "Dropped late turn tag write because turn owner changed. "
+                    "event=turn_tag_write_dropped_missing_or_moved_turn conversation_id=%s turn_index=%s reason=owner_mismatch",
+                    conversation_id,
+                    int(turn_index),
+                )
+                return {"persisted": False, "tags": [], "signals_persisted": False}
 
             for norm in normalized_tags:
                 self._upsert_turn_tag_on_conn(
@@ -3328,12 +3363,12 @@ class _RelationalConversationRepository:
                     scope_kind=clean_scope,
                     tag_kind=clean_kind,
                     from_tainted_turn=bool(from_tainted_turn),
-                    signal_flags=signal_flags,
+                    signal_flags=None,
                     now_ts=now_ts,
                 )
 
             signals_persisted = False
-            if signal_flags is not None:
+            if sanitized_signals is not None:
                 self._upsert_turn_tag_on_conn(
                     conn,
                     conversation_id=conversation_id,
@@ -3347,12 +3382,11 @@ class _RelationalConversationRepository:
                     scope_kind=clean_scope,
                     tag_kind=TAG_KIND_SEMANTIC,
                     from_tainted_turn=bool(from_tainted_turn),
-                    signal_flags=signal_flags,
+                    signal_flags=sanitized_signals,
                     now_ts=now_ts,
                 )
                 signals_persisted = True
 
-            conn.commit()
         return {
             "persisted": True,
             "tags": normalized_tags,
@@ -3434,11 +3468,12 @@ class _RelationalConversationRepository:
         where_parts = [
             f"tnt.status = {b}",
             f"tnt.scope_kind = {b}",
+            f"tnt.tag_kind != {b}",
             f"ct.owner_canonical_user_id = {b}",
             f"(tnt.canonical_user_id = '' OR tnt.canonical_user_id = {b})",
             f"LENGTH(tnt.tag) <= {TOPIC_TAG_MAX}",
         ]
-        params: list[Any] = ["active", SCOPE_KIND_PERSONAL, owner, owner]
+        params: list[Any] = ["active", SCOPE_KIND_PERSONAL, TAG_KIND_STRUCTURAL, owner, owner]
         if team_id:
             where_parts.append(f"(tnt.team_id = {b} OR ct.team_id = {b})")
             params.extend([team_id, team_id])
@@ -3463,7 +3498,7 @@ class _RelationalConversationRepository:
         results: list[dict[str, Any]] = []
         for row in rows:
             tag = str(row["tag"] or "").strip()
-            if not tag or is_noisy_structural_tag(tag):
+            if not tag or is_structural_tag(tag):
                 continue
             results.append(
                 {
@@ -3959,17 +3994,7 @@ class _RelationalConversationRepository:
 
     @staticmethod
     def _dedupe_tags(tags: Optional[Sequence[str]]) -> list[str]:
-        normalized_tags: list[str] = []
-        seen: set[str] = set()
-        for raw_tag in tags or ():
-            clean_tag = str(raw_tag or "").strip()
-            if not clean_tag:
-                continue
-            normalized = normalize_search_filter_tag(clean_tag)
-            if normalized not in seen:
-                normalized_tags.append(normalized)
-                seen.add(normalized)
-        return normalized_tags
+        return expand_search_filter_tags(tags)
 
     @staticmethod
     def _prioritize_matched_tags(

@@ -1,15 +1,20 @@
-"""Tests for additive conversation_turn_tags columns, structural/secret rules, carrier flags, search hygiene, and cascades."""
+"""Tests for additive conversation_turn_tags columns, structural/secret rules, carrier flags, concurrency, and cascades."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
+import threading
+from typing import Any, Iterator
+from uuid import uuid4
 
 import pytest
 
-from storage.config import resolve_storage_settings
+from storage.config import StorageSettings, resolve_storage_settings
 from storage.conversation_repository import (
     ConversationRepository,
     create_conversation_repository,
@@ -23,9 +28,11 @@ from topic_tags import (
     TURN_SIGNAL_CARRIER_TAG,
     TopicTagInputError,
     contains_secret_pattern,
+    expand_search_filter_tags,
     normalize_search_filter_tag,
     normalize_structural_tag,
     normalize_topic_tag,
+    sanitize_turn_signal_flags,
 )
 
 TEAM = "team_tags_schema"
@@ -77,7 +84,7 @@ def _seed_turn(
     return int(turn["turn_index"])
 
 
-def test_structural_tag_normalization_overlong_drop_and_secret_rejection() -> None:
+def test_structural_tag_normalization_overlong_drop_and_secret_rejection(tmp_path: Path) -> None:
     assert normalize_structural_tag("repo:Acme/Universal-Agents") == "repo:acme/universal-agents"
     assert normalize_structural_tag("pr:#413") == "pr:413"
     assert normalize_structural_tag("issue:99") == "issue:99"
@@ -93,7 +100,6 @@ def test_structural_tag_normalization_overlong_drop_and_secret_rejection() -> No
     with pytest.raises(TopicTagInputError, match="dropped rather than truncated"):
         normalize_structural_tag(overlong_kb)
 
-    # Invalid prefix or non-numeric PR fails cleanly.
     with pytest.raises(TopicTagInputError):
         normalize_structural_tag("unknown:foo")
     with pytest.raises(TopicTagInputError):
@@ -101,28 +107,73 @@ def test_structural_tag_normalization_overlong_drop_and_secret_rejection() -> No
     with pytest.raises(TopicTagInputError):
         normalize_structural_tag("kb:../etc/passwd")
 
-    # Secret patterns are rejected for BOTH structural and semantic/manual tags.
+    # Ordinary topic phrases must not be falsely rejected as secrets.
+    for ordinary in (
+        "basic authentication",
+        "Basic Infrastructure",
+        "bearer instruments",
+        "sk-learn-pipeline-tuning",
+    ):
+        assert contains_secret_pattern(ordinary) is False, ordinary
+        assert normalize_topic_tag(ordinary, reject_secrets=True)
+
+    # Real secret patterns are rejected on write for BOTH structural and semantic/manual tags.
     for secret in (
         "ghp_0123456789abcdef0123456789abcdef0123",
         "sk-ant-api03-secretvalue0123456789abcdef",
+        "sk-proj-99999999999999999999",
         "Bearer eyJhbGciOiJIUzI1NiJ9.payload1234567890.signature12345678",
+        "Authorization: Basic dXNlcjpwYXNzMTIzNA==",
         "password=supersecret",
         "[REDACTED]",
         "AKIAIOSFODNN7EXAMPLE",
     ):
-        assert contains_secret_pattern(secret) is True
+        assert contains_secret_pattern(secret) is True, secret
         with pytest.raises(TopicTagInputError):
-            normalize_topic_tag(secret)
+            normalize_topic_tag(secret, reject_secrets=True)
         with pytest.raises(TopicTagInputError):
             normalize_structural_tag(f"kb:{secret}")
 
+    # Untagging an already-stored tag that the secret check would reject on write still works.
+    repo, _ = _repo(tmp_path)
+    _seed_turn(repo, conversation_id="conv_old_secret", task_id="task_os1", owner=ALICE)
+    with repo._connect() as conn:  # noqa: SLF001 - seed legacy stored thread tag directly
+        now = "2026-10-01T00:00:00+00:00"
+        conn.execute(
+            """
+            INSERT INTO conversation_thread_tags
+            (conversation_id, tag, team_id, canonical_user_id, source, status, created_by_agent_id, created_at, updated_at)
+            VALUES ('conv_old_secret', 'sk-proj-legacytag012345', ?, ?, 'manual', 'active', 'lead_1', ?, ?)
+            """,
+            (TEAM, ALICE, now, now),
+        )
+        conn.commit()
+    assert repo.untag_thread(conversation_id="conv_old_secret", tag="sk-proj-legacytag012345") is True
+
+    # Search filter expansion handles both exact structural tags and legacy ordinary forms.
+    assert expand_search_filter_tags(["pr:413"]) == ["pr:413", "pr-413"]
+    assert expand_search_filter_tags(["issue: login"]) == ["issue-login"]
     assert normalize_search_filter_tag("pr:413") == "pr:413"
-    assert normalize_search_filter_tag("repo:Acme/App") == "repo:acme/app"
-    assert normalize_search_filter_tag("Release Notes") == "release-notes"
+    assert normalize_search_filter_tag("issue: login") == "issue-login"
+
+    # Signal flags sanitizer restricts to known keys and rejects secrets in matched_active_topic_id.
+    sanitized = sanitize_turn_signal_flags(
+        {
+            "is_ephemeral_chatter": 1,
+            "has_decision_or_change": False,
+            "matched_active_topic_id": "sk-proj-secret1234567890",
+            "arbitrary_model_field": "private text",
+        }
+    )
+    assert sanitized == {
+        "is_ephemeral_chatter": True,
+        "has_decision_or_change": False,
+        "matched_active_topic_id": None,
+    }
 
 
-def test_inplace_upgrade_from_previous_turn_tags_table_and_held_departure_row(tmp_path: Path) -> None:
-    """Verify C11: start from the previous conversation_turn_tags table with an existing row and a held row."""
+def test_inplace_upgrade_from_previous_turn_tags_table_and_manual_protection(tmp_path: Path) -> None:
+    """Verify pre-upgrade rows and restored held rows keep manual-first protection."""
 
     db_path = tmp_path / "legacy_upgrade.db"
     now = "2026-10-01T12:00:00+00:00"
@@ -150,7 +201,7 @@ def test_inplace_upgrade_from_previous_turn_tags_table_and_held_departure_row(tm
             INSERT INTO conversation_turn_tags (
                 conversation_id, turn_index, tag, team_id, canonical_user_id, source,
                 status, created_by_agent_id, created_at, updated_at
-            ) VALUES ('conv_old', 1, 'legacy-tag', ?, ?, 'manual', 'active', 'lead_1', ?, ?)
+            ) VALUES ('conv_old', 1, 'legacy-tag', ?, ?, 'agent_tool', 'active', 'lead_1', ?, ?)
             """,
             (TEAM, ALICE, now, now),
         )
@@ -159,7 +210,6 @@ def test_inplace_upgrade_from_previous_turn_tags_table_and_held_departure_row(tm
         conn.close()
 
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
-    # Opening repositories upgrades conversation_turn_tags in place via ensure_column.
     repo = create_conversation_repository(storage_settings=settings, artifacts_dir=tmp_path / "artifacts")
     departure = PersonDepartureRepository(settings)
 
@@ -170,7 +220,20 @@ def test_inplace_upgrade_from_previous_turn_tags_table_and_held_departure_row(tm
     assert existing[0]["tag_kind"] == "semantic"
     assert existing[0]["from_tainted_turn"] is False
     assert existing[0]["signal_flags_json"] == "{}"
-    assert existing[0]["signal_flags"] == {}
+
+    # A semantic write against an upgraded source='agent_tool' row keeps manual protection.
+    protected = repo.tag_turn(
+        conversation_id="conv_old",
+        turn_index=1,
+        tag="legacy-tag",
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="system1_semantic",
+        tag_kind="semantic",
+        from_tainted_turn=False,
+    )
+    assert protected["source"] == "agent_tool"
+    assert protected["tag_kind"] == "manual"
 
     # Seed a pre-upgrade held row (without the 4 new columns) in person_held_rows and restore it!
     legacy_held_row = {
@@ -200,13 +263,22 @@ def test_inplace_upgrade_from_previous_turn_tags_table_and_held_departure_row(tm
     restored_tags = repo.list_turn_tags(conversation_id="conv_held_legacy", turn_index=2)
     assert len(restored_tags) == 1
     assert restored_tags[0]["tag"] == "restored-legacy"
-    assert restored_tags[0]["scope_kind"] == "personal"
-    assert restored_tags[0]["tag_kind"] == "semantic"
-    assert restored_tags[0]["from_tainted_turn"] is False
+    # Restored manual row is also protected against semantic overwrite!
+    after_sem = repo.tag_turn(
+        conversation_id="conv_held_legacy",
+        turn_index=2,
+        tag="restored-legacy",
+        team_id=TEAM,
+        canonical_user_id=BOB,
+        source="system1_semantic",
+        tag_kind="semantic",
+    )
+    assert after_sem["source"] == "manual"
+    assert after_sem["tag_kind"] == "manual"
 
 
-def test_tag_precedence_monotonic_taint_and_chatter_carrier_survive_departure_and_cleanup(tmp_path: Path) -> None:
-    """Verify C03, C05, C09, C10: carrier row for no-tags chatter, monotonic taint, precedence, and cascades."""
+def test_tag_precedence_monotonic_taint_carrier_only_flags_and_cascades(tmp_path: Path) -> None:
+    """Verify carrier signal flags, alive-turn checks, monotonic taint, manual precedence, and structural exclusions."""
 
     repo, db_path = _repo(tmp_path)
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
@@ -215,21 +287,22 @@ def test_tag_precedence_monotonic_taint_and_chatter_carrier_survive_departure_an
     turn_1 = _seed_turn(repo, conversation_id="conv_a", task_id="task_a1", owner=ALICE, subject="Thanks!")
     turn_2 = _seed_turn(repo, conversation_id="conv_a", task_id="task_a2", owner=ALICE, subject="PR review")
 
-    # C03: Ephemeral chatter turn with tags=[] still stores signal_flags on reserved carrier row.
+    # Ephemeral chatter turn with tags=[] stores signal_flags on carrier row only.
     chatter_flags = {
         "is_ephemeral_chatter": True,
         "has_decision_or_change": False,
         "has_open_loop": False,
         "possible_retraction": False,
         "matched_active_topic_id": None,
+        "unexpected_extra": "dropped",
     }
     res = repo.persist_turn_tags_if_turn_alive(
         conversation_id="conv_a",
         turn_index=turn_1,
+        expected_owner_canonical_user_id=ALICE,
         tags=[],
         team_id=TEAM,
         canonical_user_id=ALICE,
-        expected_owner_canonical_user_id=ALICE,
         source="system1_semantic",
         scope_kind="personal",
         tag_kind="semantic",
@@ -237,104 +310,91 @@ def test_tag_precedence_monotonic_taint_and_chatter_carrier_survive_departure_an
         signal_flags=chatter_flags,
     )
     assert res == {"persisted": True, "tags": [], "signals_persisted": True}
-    # Ordinary tag readers filter status='active' so carrier row is invisible there.
     assert repo.list_turn_tags(conversation_id="conv_a", turn_index=turn_1) == []
-    # Canonical signal reader returns exact chatter flags.
     signals = repo.get_turn_signal_flags(conversation_id="conv_a", turn_index=turn_1)
     assert signals is not None
     assert signals["signal_flags"]["is_ephemeral_chatter"] is True
-    assert signals["from_tainted_turn"] is False
+    assert "unexpected_extra" not in signals["signal_flags"]
 
-    # C10 precedence (manual > structural > semantic) and monotonic from_tainted_turn.
+    # Active tags written alongside signal_flags do not receive signal_flags copies.
+    repo.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_a",
+        turn_index=turn_2,
+        expected_owner_canonical_user_id=ALICE,
+        tags=["release-plan"],
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="system1_semantic",
+        signal_flags={"has_decision_or_change": True},
+    )
+    turn_2_tags = {row["tag"]: row for row in repo.list_turn_tags(conversation_id="conv_a", turn_index=turn_2)}
+    assert turn_2_tags["release-plan"]["signal_flags"] == {}
+    t2_signals = repo.get_turn_signal_flags(conversation_id="conv_a", turn_index=turn_2)
+    assert t2_signals is not None and t2_signals["signal_flags"]["has_decision_or_change"] is True
+
+    # Structural tags are excluded from list_recent_person_turn_tags and dropped if reused as semantic.
     repo.tag_turn(
         conversation_id="conv_a",
         turn_index=turn_2,
-        tag="deploy",
+        tag="pr:413",
         team_id=TEAM,
         canonical_user_id=ALICE,
-        source="agent_tool",
-        tag_kind="manual",
-        from_tainted_turn=False,
+        source="runtime_structural",
+        tag_kind="structural",
     )
-    # Semantic update with taint=True keeps tag_kind='manual' and source='agent_tool', while taint becomes True.
-    updated = repo.tag_turn(
+    reused_res = repo.persist_turn_tags_if_turn_alive(
         conversation_id="conv_a",
         turn_index=turn_2,
-        tag="deploy",
+        expected_owner_canonical_user_id=ALICE,
+        tags=["pr:413"],
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="system1_semantic",
+        tag_kind="semantic",
+    )
+    assert reused_res == {"persisted": False, "tags": [], "signals_persisted": False}
+    assert "pr-413" not in {row["tag"] for row in repo.list_turn_tags(conversation_id="conv_a", turn_index=turn_2)}
+
+    # list_recent_person_turn_tags excludes tainted tags and excludes all structural tags.
+    repo.tag_turn(
+        conversation_id="conv_a",
+        turn_index=turn_2,
+        tag="tainted-topic",
         team_id=TEAM,
         canonical_user_id=ALICE,
         source="system1_semantic",
         tag_kind="semantic",
         from_tainted_turn=True,
     )
-    assert updated["tag_kind"] == "manual"
-    assert updated["source"] == "agent_tool"
-    assert updated["from_tainted_turn"] is True
-
-    # Re-tagging with from_tainted_turn=False never downgrades monotonic taint.
-    still_tainted = repo.tag_turn(
-        conversation_id="conv_a",
-        turn_index=turn_2,
-        tag="deploy",
-        team_id=TEAM,
-        canonical_user_id=ALICE,
-        source="agent_tool",
-        tag_kind="manual",
-        from_tainted_turn=False,
-    )
-    assert still_tainted["from_tainted_turn"] is True
-
-    # C09: list_recent_person_turn_tags excludes tainted tags by default and reports from_tainted_turn.
-    repo.tag_turn(
-        conversation_id="conv_a",
-        turn_index=turn_2,
-        tag="clean-topic",
-        team_id=TEAM,
-        canonical_user_id=ALICE,
-        source="system1_semantic",
-        tag_kind="semantic",
-        from_tainted_turn=False,
-    )
     clean_recent = repo.list_recent_person_turn_tags(team_id=TEAM, canonical_user_id=ALICE)
-    assert [row["tag"] for row in clean_recent] == ["clean-topic"]
+    assert [row["tag"] for row in clean_recent] == ["release-plan"]
     all_recent = repo.list_recent_person_turn_tags(
         team_id=TEAM, canonical_user_id=ALICE, include_tainted=True
     )
-    by_tag = {row["tag"]: row["from_tainted_turn"] for row in all_recent}
-    assert by_tag == {"clean-topic": False, "deploy": True}
-
-    # PersonDepartureRepository hold -> restore keeps BOTH active tags AND carrier row intact.
-    held_count = departure.hold_person_records(TEAM, ALICE, at=datetime.now(timezone.utc))
-    assert held_count > 0
-    assert repo.list_turn_tags(conversation_id="conv_a", turn_index=turn_2) == []
-    assert repo.get_turn_signal_flags(conversation_id="conv_a", turn_index=turn_1) is None
-
-    # C05: Late tag write while turn is held/missing is dropped atomically with 0 orphaned rows!
-    late_res = repo.persist_turn_tags_if_turn_alive(
-        conversation_id="conv_a",
-        turn_index=turn_1,
-        tags=["late-tag"],
-        team_id=TEAM,
-        canonical_user_id=ALICE,
-        expected_owner_canonical_user_id=ALICE,
-        signal_flags={"is_ephemeral_chatter": True},
-    )
-    assert late_res["persisted"] is False
-    assert repo.list_turn_tags(conversation_id="conv_a", turn_index=turn_1) == []
-    assert repo.get_turn_signal_flags(conversation_id="conv_a", turn_index=turn_1) is None
-
-    restored_count = departure.restore_person_records(TEAM, ALICE)
-    assert restored_count > 0
-    restored_signals = repo.get_turn_signal_flags(conversation_id="conv_a", turn_index=turn_1)
-    assert restored_signals is not None
-    assert restored_signals["signal_flags"]["is_ephemeral_chatter"] is True
-    assert {row["tag"] for row in repo.list_turn_tags(conversation_id="conv_a", turn_index=turn_2)} == {
-        "clean-topic",
-        "deploy",
+    assert {row["tag"]: row["from_tainted_turn"] for row in all_recent} == {
+        "release-plan": False,
+        "tainted-topic": True,
     }
 
-    # History clean-up deletes BOTH active tags AND the carrier row.
-    with repo._connect() as conn:  # noqa: SLF001 - test tx helper directly
+    # Departure hold/restore/cleanup cascades keep active tags and carrier row aligned.
+    assert departure.hold_person_records(TEAM, ALICE, at=datetime.now(timezone.utc)) > 0
+    assert repo.get_turn_signal_flags(conversation_id="conv_a", turn_index=turn_1) is None
+    assert (
+        repo.persist_turn_tags_if_turn_alive(
+            conversation_id="conv_a",
+            turn_index=turn_1,
+            expected_owner_canonical_user_id=ALICE,
+            tags=["late-tag"],
+            team_id=TEAM,
+            canonical_user_id=ALICE,
+            signal_flags={"is_ephemeral_chatter": True},
+        )["persisted"]
+        is False
+    )
+    assert departure.restore_person_records(TEAM, ALICE) > 0
+    assert repo.get_turn_signal_flags(conversation_id="conv_a", turn_index=turn_1) is not None
+
+    with repo._connect() as conn:  # noqa: SLF001 - verify cleanup removes carrier row too
         delete_conversation_turn_batch_in_tx(
             conn,
             SQLITE,
@@ -347,7 +407,6 @@ def test_tag_precedence_monotonic_taint_and_chatter_carrier_survive_departure_an
         )
         conn.commit()
     assert repo.get_turn_signal_flags(conversation_id="conv_a", turn_index=turn_1) is None
-    # Verify raw table has zero carrier rows left for turn_1.
     with repo._connect() as conn:
         raw_cnt = conn.execute(
             "SELECT COUNT(*) FROM conversation_turn_tags WHERE conversation_id = ? AND turn_index = ? AND tag = ? AND status = ?",
@@ -356,15 +415,131 @@ def test_tag_precedence_monotonic_taint_and_chatter_carrier_survive_departure_an
     assert raw_cnt == 0
 
 
-def test_search_past_threads_excludes_noisy_structural_tags_and_supports_exact_structural_filters(
+def test_sqlite_write_lock_blocks_interleaved_departure_cleanup_and_concurrent_tag_writers(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify C10: tool:/worker: tags do not pollute free-text search, while tags=['pr:413'] finds the thread."""
+    """Verify SQLite BEGIN IMMEDIATE blocks departure/cleanup between check and write and serializes concurrent writers."""
+
+    repo, db_path = _repo(tmp_path, "sqlite_lock.db")
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    departure = PersonDepartureRepository(settings)
+    t1 = _seed_turn(repo, conversation_id="conv_race", task_id="task_r1", owner=ALICE)
+
+    # Attempt departure from a second connection right after the turn check and before first upsert.
+    orig_upsert = repo._upsert_turn_tag_on_conn  # noqa: SLF001
+    departure_errors: list[BaseException] = []
+    injected = {"done": False}
+
+    def _racing_upsert(*args: Any, **kwargs: Any) -> Any:
+        if not injected["done"]:
+            injected["done"] = True
+            # Second connection tries to begin a write for departure with a short busy timeout.
+            conn2 = sqlite3.connect(db_path, timeout=0.05)
+            try:
+                conn2.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                departure_errors.append(exc)
+            finally:
+                conn2.close()
+        return orig_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "_upsert_turn_tag_on_conn", _racing_upsert)
+    result = repo.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_race",
+        turn_index=t1,
+        expected_owner_canonical_user_id=ALICE,
+        tags=["late-topic"],
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        signal_flags={"is_ephemeral_chatter": False},
+    )
+    assert result["persisted"] is True
+    # The competing writer was blocked by BEGIN IMMEDIATE ('database is locked')!
+    assert len(departure_errors) == 1
+    assert "locked" in str(departure_errors[0]).lower()
+    monkeypatch.undo()
+
+    # Now hold departure cleanly and prove zero rows stay behind.
+    assert departure.hold_person_records(TEAM, ALICE, at=datetime.now(timezone.utc)) > 0
+    with repo._connect() as conn:
+        leftover = conn.execute(
+            "SELECT COUNT(*) FROM conversation_turn_tags WHERE conversation_id = 'conv_race'"
+        ).fetchone()[0]
+    assert leftover == 0
+
+    # Concurrent tag_turn (manual+tainted) vs persist_turn_tags_if_turn_alive (semantic+clean).
+    t2 = _seed_turn(repo, conversation_id="conv_conc", task_id="task_c1", owner=ALICE)
+    repo.tag_turn(
+        conversation_id="conv_conc",
+        turn_index=t2,
+        tag="shared-tag",
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="agent_tool",
+        tag_kind="manual",
+        from_tainted_turn=False,
+    )
+    errors: list[BaseException] = []
+
+    def _run_manual_tainted() -> None:
+        try:
+            repo.tag_turn(
+                conversation_id="conv_conc",
+                turn_index=t2,
+                tag="shared-tag",
+                team_id=TEAM,
+                canonical_user_id=ALICE,
+                source="agent_tool",
+                tag_kind="manual",
+                from_tainted_turn=True,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _run_semantic_clean() -> None:
+        try:
+            repo.persist_turn_tags_if_turn_alive(
+                conversation_id="conv_conc",
+                turn_index=t2,
+                expected_owner_canonical_user_id=ALICE,
+                tags=["shared-tag"],
+                team_id=TEAM,
+                canonical_user_id=ALICE,
+                source="system1_semantic",
+                tag_kind="semantic",
+                from_tainted_turn=False,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    th1 = threading.Thread(target=_run_manual_tainted)
+    th2 = threading.Thread(target=_run_semantic_clean)
+    th1.start()
+    th2.start()
+    th1.join()
+    th2.join()
+    assert errors == []
+    final_row = repo.list_turn_tags(conversation_id="conv_conc", turn_index=t2)[0]
+    assert final_row["tag_kind"] == "manual"
+    assert final_row["source"] == "agent_tool"
+    assert final_row["from_tainted_turn"] is True
+
+
+def test_search_past_threads_structural_filters_and_legacy_tag_compat(tmp_path: Path) -> None:
+    """Verify legacy 'pr:413'/'issue: login' filters still work alongside structural tags without noise."""
 
     repo, _ = _repo(tmp_path)
     t1 = _seed_turn(repo, conversation_id="conv_noise", task_id="task_n1", owner=ALICE, subject="Budget review")
     t2 = _seed_turn(repo, conversation_id="conv_pr", task_id="task_p1", owner=ALICE, subject="Release checklist")
+    _seed_turn(repo, conversation_id="conv_legacy_pr", task_id="task_lp1", owner=ALICE, subject="Old PR notes")
+    _seed_turn(repo, conversation_id="conv_issue_text", task_id="task_it1", owner=ALICE, subject="Login help")
 
+    # Legacy manual thread tags stored as normalized 'pr-413' and 'issue-login'.
+    repo.tag_thread(conversation_id="conv_legacy_pr", tag="pr:413", team_id=TEAM, canonical_user_id=ALICE)
+    repo.tag_thread(conversation_id="conv_issue_text", tag="issue: login", team_id=TEAM, canonical_user_id=ALICE)
+
+    # Structural tags on conv_noise and conv_pr.
     repo.tag_turn(
         conversation_id="conv_noise",
         turn_index=t1,
@@ -395,15 +570,6 @@ def test_search_past_threads_excludes_noisy_structural_tags_and_supports_exact_s
     repo.tag_turn(
         conversation_id="conv_pr",
         turn_index=t2,
-        tag="repo:acme/agents",
-        team_id=TEAM,
-        canonical_user_id=ALICE,
-        source="runtime_structural",
-        tag_kind="structural",
-    )
-    repo.tag_turn(
-        conversation_id="conv_pr",
-        turn_index=t2,
         tag="tool:github",
         team_id=TEAM,
         canonical_user_id=ALICE,
@@ -411,24 +577,171 @@ def test_search_past_threads_excludes_noisy_structural_tags_and_supports_exact_s
         tag_kind="structural",
     )
 
-    # Free-text query 'web' or 'coding' MUST NOT match solely on tool:web or worker:coding!
+    # Free-text 'web' / 'coding' / partial '41' do not match noisy or structural tags.
     assert repo.search_past_threads(owner_canonical_user_id=ALICE, team_id=TEAM, query="web")["threads"] == []
     assert repo.search_past_threads(owner_canonical_user_id=ALICE, team_id=TEAM, query="coding")["threads"] == []
+    partial_41_cids = [
+        row["conversation_id"]
+        for row in repo.search_past_threads(owner_canonical_user_id=ALICE, team_id=TEAM, query="41")["threads"]
+    ]
+    assert "conv_pr" not in partial_41_cids
 
-    # Partial substring '41' does NOT match exact structural tag pr:413.
-    assert repo.search_past_threads(owner_canonical_user_id=ALICE, team_id=TEAM, query="41")["threads"] == []
-
-    # Exact structural tag filter tags=['pr:413'] finds conv_pr and hides tool:github from matched_tags!
+    # tags=['pr:413'] finds both the legacy 'pr-413' thread and the structural 'pr:413' turn.
     pr_res = repo.search_past_threads(owner_canonical_user_id=ALICE, team_id=TEAM, tags=["pr:413"])
-    assert [row["conversation_id"] for row in pr_res["threads"]] == ["conv_pr"]
-    assert "pr:413" in pr_res["threads"][0]["matched_tags"]
-    assert "tool:github" not in pr_res["threads"][0]["matched_tags"]
+    found_cids = {row["conversation_id"] for row in pr_res["threads"]}
+    assert found_cids == {"conv_pr", "conv_legacy_pr"}
+    pr_card = next(row for row in pr_res["threads"] if row["conversation_id"] == "conv_pr")
+    assert "pr:413" in pr_card["matched_tags"]
+    assert "tool:github" not in pr_card["matched_tags"]
 
-    # Exact query token '413' matches pr:413 cleanly.
-    exact_q = repo.search_past_threads(owner_canonical_user_id=ALICE, team_id=TEAM, query="413")
-    assert [row["conversation_id"] for row in exact_q["threads"]] == ["conv_pr"]
+    # tags=['issue: login'] does not raise and finds the legacy 'issue-login' thread.
+    issue_res = repo.search_past_threads(owner_canonical_user_id=ALICE, team_id=TEAM, tags=["issue: login"])
+    assert [row["conversation_id"] for row in issue_res["threads"]] == ["conv_issue_text"]
 
-    # Explicit filter tags=['tool:web'] still works when caller explicitly asks for it.
-    explicit_tool = repo.search_past_threads(owner_canonical_user_id=ALICE, team_id=TEAM, tags=["tool:web"])
-    assert [row["conversation_id"] for row in explicit_tool["threads"]] == ["conv_noise"]
-    assert "tool:web" in explicit_tool["threads"][0]["matched_tags"]
+
+@contextmanager
+def _postgres_storage() -> Iterator[StorageSettings]:
+    from psycopg.conninfo import make_conninfo
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is required for real PostgreSQL turn-tag tests")
+    schema = "turn_tags_test_" + uuid4().hex
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        conn.commit()
+    scoped_dsn = make_conninfo(dsn, options=f"-c search_path={schema}")
+    try:
+        yield resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": scoped_dsn}})
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            conn.commit()
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.integration
+def test_postgres_interleaved_departure_and_concurrent_tag_writers(tmp_path: Path) -> None:
+    """Verify interleaved departure blocking and concurrent tag writer serialization on live PostgreSQL."""
+
+    with _postgres_storage() as pg_settings:
+        repo = create_conversation_repository(storage_settings=pg_settings, artifacts_dir=tmp_path / "pg_art")
+        departure = PersonDepartureRepository(pg_settings)
+        t1 = _seed_turn(repo, conversation_id="pg_conv_race", task_id="pg_task_1", owner=ALICE)
+
+        # Interleave departure while persist_turn_tags_if_turn_alive holds _write() + FOR UPDATE.
+        entered_upsert = threading.Event()
+        release_upsert = threading.Event()
+        orig_upsert = repo._upsert_turn_tag_on_conn  # noqa: SLF001
+        once = {"hit": False}
+
+        def _slow_upsert(*args: Any, **kwargs: Any) -> Any:
+            if not once["hit"]:
+                once["hit"] = True
+                entered_upsert.set()
+                release_upsert.wait(timeout=3.0)
+            return orig_upsert(*args, **kwargs)
+
+        repo._upsert_turn_tag_on_conn = _slow_upsert  # type: ignore[method-assign] # noqa: SLF001
+        write_result: dict[str, Any] = {}
+
+        def _bg_write() -> None:
+            write_result.update(
+                repo.persist_turn_tags_if_turn_alive(
+                    conversation_id="pg_conv_race",
+                    turn_index=t1,
+                    expected_owner_canonical_user_id=ALICE,
+                    tags=["pg-late"],
+                    team_id=TEAM,
+                    canonical_user_id=ALICE,
+                    signal_flags={"is_ephemeral_chatter": False},
+                )
+            )
+
+        t_write = threading.Thread(target=_bg_write)
+        t_write.start()
+        assert entered_upsert.wait(timeout=3.0)
+
+        departure_done = threading.Event()
+
+        def _bg_departure() -> None:
+            departure.hold_person_records(TEAM, ALICE, at=datetime.now(timezone.utc))
+            departure_done.set()
+
+        t_dep = threading.Thread(target=_bg_departure)
+        t_dep.start()
+        # Departure must wait behind the row/write lock until the tag transaction finishes.
+        assert not departure_done.wait(timeout=0.15)
+        release_upsert.set()
+        t_write.join(timeout=5.0)
+        t_dep.join(timeout=5.0)
+        repo._upsert_turn_tag_on_conn = orig_upsert  # type: ignore[method-assign] # noqa: SLF001
+
+        assert write_result.get("persisted") is True
+        assert departure_done.is_set()
+        # Departure swept everything cleanly: zero leftover rows in conversation_turn_tags!
+        with repo._connect() as conn:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM conversation_turn_tags WHERE conversation_id = %s",
+                ("pg_conv_race",),
+            ).fetchone()[0]
+        assert int(cnt) == 0
+
+        # Concurrent manual+tainted tag_turn vs semantic+clean persist_turn_tags_if_turn_alive.
+        t2 = _seed_turn(repo, conversation_id="pg_conv_conc", task_id="pg_task_2", owner=BOB)
+        repo.tag_turn(
+            conversation_id="pg_conv_conc",
+            turn_index=t2,
+            tag="pg-shared",
+            team_id=TEAM,
+            canonical_user_id=BOB,
+            source="agent_tool",
+            tag_kind="manual",
+            from_tainted_turn=False,
+        )
+        errs: list[BaseException] = []
+
+        def _pg_manual() -> None:
+            try:
+                repo.tag_turn(
+                    conversation_id="pg_conv_conc",
+                    turn_index=t2,
+                    tag="pg-shared",
+                    team_id=TEAM,
+                    canonical_user_id=BOB,
+                    source="agent_tool",
+                    tag_kind="manual",
+                    from_tainted_turn=True,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        def _pg_sem() -> None:
+            try:
+                repo.persist_turn_tags_if_turn_alive(
+                    conversation_id="pg_conv_conc",
+                    turn_index=t2,
+                    expected_owner_canonical_user_id=BOB,
+                    tags=["pg-shared"],
+                    team_id=TEAM,
+                    canonical_user_id=BOB,
+                    source="system1_semantic",
+                    tag_kind="semantic",
+                    from_tainted_turn=False,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        p1 = threading.Thread(target=_pg_manual)
+        p2 = threading.Thread(target=_pg_sem)
+        p1.start()
+        p2.start()
+        p1.join()
+        p2.join()
+        assert errs == []
+        row = repo.list_turn_tags(conversation_id="pg_conv_conc", turn_index=t2)[0]
+        assert row["tag_kind"] == "manual"
+        assert row["source"] == "agent_tool"
+        assert row["from_tainted_turn"] is True

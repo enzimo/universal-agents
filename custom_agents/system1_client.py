@@ -42,6 +42,7 @@ from custom_agents.prompt_caching import clone_model_without_cache_config
 from custom_agents.strands_model_factory import (
     StrandsModelFactoryConfig,
     build_strands_model,
+    is_confirmed_non_reasoning_model,
     is_mandatory_reasoning_model,
 )
 from runtime_settings.models import System1Settings
@@ -180,6 +181,18 @@ def resolve_system1_target(agent: Any) -> Optional[ResolvedSystem1Target]:
         )
         return None
 
+    if not is_confirmed_non_reasoning_model(model_id):
+        _warn_once(
+            agent,
+            f"unconfirmed_non_reasoning:{provider}:{model_id}",
+            "Configured llm.system1 model is not in a known non-reasoning family; non-reasoning mode "
+            "could not be confirmed statically. Monitor fallback rates or choose a fast non-reasoning model. "
+            "event=system1_non_reasoning_unconfirmed agent_id=%s provider=%s model_id=%s",
+            getattr(agent, "id", None),
+            provider,
+            model_id,
+        )
+
     candidate = ResolvedSystem1Target(
         provider=provider,
         model_id=model_id,
@@ -227,6 +240,21 @@ def _team_system1_allowed(
             type(exc).__name__,
         )
         return False
+
+
+def is_personal_bundle_active(agent: Any) -> bool:
+    """Return True (fail-closed) when a personal model bundle is active on the current turn."""
+
+    try:
+        return PERSON_MODEL_BUNDLE_PORT.require().active_bundle(agent) is not None
+    except Exception as exc:  # noqa: BLE001 - fail closed for personal-model isolation
+        logger.debug(
+            "Could not verify active personal bundle; failing closed as active. "
+            "event=system1_personal_bundle_check_failed agent_id=%s error_type=%s",
+            getattr(agent, "id", None),
+            type(exc).__name__,
+        )
+        return True
 
 
 def is_system1_available(
@@ -740,6 +768,7 @@ __all__ = [
     "ResolvedSystem1Target",
     "invoke_system1_json_async",
     "is_permanent_non_reasoning_rejection",
+    "is_personal_bundle_active",
     "is_system1_available",
     "parse_system1_settings",
     "resolve_system1_target",

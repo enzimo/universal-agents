@@ -72,9 +72,21 @@ _MANDATORY_REASONING_MODEL_PATTERN = re.compile(
     r"deepseek-r1(?:$|[-.])|"
     r"qwq(?:$|[-.])|"
     r"grok-3-mini(?:$|[-.])|"
-    r"grok-4(?:$|\.\d+(?:$|-(?!non-reasoning\b)(?:reasoning|multi-agent)\b))|"
+    r"grok-4(?:$|-(?:latest|\d{4,8})\b|\.\d+(?:$|-(?!non-reasoning\b)(?:reasoning|multi-agent|latest|\d{4,8})\b))|"
     r".*(?<!non)-reasoning(?:$|[-.])|"
     r".*-thinking(?:$|[-.])"
+    r")"
+)
+# Known natively non-reasoning or explicitly non-reasoning-configured model families.
+_CONFIRMED_NON_REASONING_MODEL_PATTERN = re.compile(
+    r"^(?:"
+    r"gpt-4(?:$|[-.])|"
+    r"gpt-3\.5(?:$|[-.])|"
+    r"gpt-5\.[1-9]\d*(?:$|[-.])|"
+    r"gpt-(?:[6-9]|[1-9]\d+)(?:$|[-.])|"
+    r"claude-(?:3|4|haiku|sonnet|opus)(?:$|[-.])|"
+    r"gemini-(?:1\.5|2\.0|2\.5-flash)(?:$|[-.])|"
+    r".*-non-reasoning(?:$|[-.])"
     r")"
 )
 # OpenAI GPT-5.1+ / GPT-6+ models that explicitly accept reasoning effort="none".
@@ -666,6 +678,12 @@ def is_gemini_disableable_thinking_model(model_id: str) -> bool:
     """Return whether a model id is a Gemini 2.5 Flash family model accepting thinking_budget=0."""
     normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
     return _GEMINI_DISABLEABLE_THINKING_MODEL_PATTERN.match(normalized) is not None
+
+
+def is_confirmed_non_reasoning_model(model_id: str) -> bool:
+    """Return whether a model id belongs to a known non-reasoning or explicitly disableable family."""
+    normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    return _CONFIRMED_NON_REASONING_MODEL_PATTERN.match(normalized) is not None
 
 
 def _xai_oauth_model_params(config: StrandsModelFactoryConfig) -> dict[str, Any]:
