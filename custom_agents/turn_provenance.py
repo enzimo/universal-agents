@@ -49,6 +49,7 @@ PEER_EXCHANGE_LEDGER_TAG = "peer_exchange_ledger"
 RESEARCH_SOURCES_BRIEF_TAG = "research_sources_brief"
 SYSTEM_RUN_DELTAS_TAG = "system_run_deltas"
 AMBIGUITY_ROUTER_HINT_TAG = "ambiguity_router_hint"
+WORKER_RESPONSE_DIGEST_TAG = "worker_response_digest"
 
 STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     CONTEXT_DELTA_TAG,
@@ -62,6 +63,7 @@ STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     RESEARCH_SOURCES_BRIEF_TAG,
     SYSTEM_RUN_DELTAS_TAG,
     AMBIGUITY_ROUTER_HINT_TAG,
+    WORKER_RESPONSE_DIGEST_TAG,
 )
 
 _FENCE_TAG_PATTERN_CACHE: dict[tuple[str, ...], tuple[re.Pattern[str], re.Pattern[str]]] = {}
@@ -1644,6 +1646,7 @@ __all__ = [
     "RESEARCH_SOURCES_BRIEF_TAG",
     "SYSTEM_RUN_DELTAS_TAG",
     "WORKER_HANDOFF_PACKET_TAG",
+    "WORKER_RESPONSE_DIGEST_TAG",
     "TurnProvenanceHook",
     "TurnProvenanceResult",
     "peek_unpersisted_taint",

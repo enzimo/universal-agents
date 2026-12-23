@@ -2972,6 +2972,7 @@ async def _maybe_offload_subtask_answer(
 
     from custom_agents.worker_response_offloader import (
         bounded_worker_response_fallback,
+        compress_offloaded_worker_response_async,
         maybe_offload_worker_response,
         resolve_worker_response_max_inline_tokens,
     )
@@ -3020,7 +3021,20 @@ async def _maybe_offload_subtask_answer(
         logger_=self.logger,
     )
     if offloaded is not None:
-        return offloaded.replacement_answer_text, offloaded.handle_dict()
+        # Artifact is already durably saved and registered; attempt optional System 1
+        # executive compression off the storage lane (seamless fallback to head+tail preview).
+        replacement_text = await compress_offloaded_worker_response_async(
+            self,
+            offloaded=offloaded,
+            raw_answer=normalized_answer,
+            subtask_id=subtask_id,
+            owner_person_id=getattr(parent_info, "owner_person_id", None) if parent_info is not None else None,
+            parent_meta=parent_meta,
+            is_team_lead=is_lead,
+            model=active_model,
+            logger_=self.logger,
+        )
+        return replacement_text, offloaded.handle_dict()
     if exceeded_limit:
         fallback = await asyncio.to_thread(
             bounded_worker_response_fallback,
@@ -3291,17 +3305,57 @@ async def _handle_task_response(
         msg_header=msg_header,
         msg_meta=msg_meta,
     )
+    # Re-check subtask terminal state atomically inside the same lane operation that
+    # writes the subtask answer so a duplicate response or watchdog timeout that finished
+    # during off-lane artifact/System 1 work can never be overwritten.
+    def _save_subtask_result_if_not_terminal() -> Any:
+        current = self.task_manager.get_task_info(subtask_id)
+        if current is None or current.state in {
+            ProgressState.COMPLETED,
+            ProgressState.FAILED,
+            ProgressState.CANCELLED,
+            ProgressState.ABANDONED,
+        }:
+            return None
+        return self.task_manager.update_task_result(
+            subtask_id,
+            TaskResultUpdate(
+                answer=normalized_answer,
+                errors=sub_task_response.errors,
+                failure=sub_task_response.failure,
+            ),
+        )
+
     subtask_info = await self.task_manager.operations_runtime.run(
-        self.task_manager.update_task_result,
-        subtask_info.task.task_id,
-        TaskResultUpdate(
-            answer=normalized_answer,
-            errors=sub_task_response.errors,
-            failure=sub_task_response.failure,
-        ),
+        _save_subtask_result_if_not_terminal
     )
     if subtask_info is None:
+        self.logger.warning(
+            "[%s] Dropped late subtask response because subtask became terminal during offload/compression. "
+            "event=late_subtask_response_dropped_after_offload subtask_id=%s parent_task_id=%s",
+            self.id,
+            subtask_id,
+            parent_task_id,
+        )
         return
+    if (
+        isinstance(offloaded_handle, Mapping)
+        and bool(offloaded_handle.get("external_content_tainted"))
+    ):
+        from custom_agents.turn_provenance import record_durable_task_taint
+
+        taint_sources = tuple(offloaded_handle.get("taint_sources") or ()) or (
+            f"worker_response:{subtask_id}",
+        )
+        def _record_offload_taint() -> None:
+            record_durable_task_taint(
+                self,
+                tainted=True,
+                taint_sources=taint_sources,
+                task_id=parent_task_id,
+            )
+
+        await self.task_manager.operations_runtime.run(_record_offload_taint)
     from ua_kernel.shared_work_text import (
         SUBTASK_COORDINATION_SUMMARY_EVENT,
         extract_coordination_events_from_task,
