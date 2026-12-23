@@ -63,6 +63,7 @@ from runtime_settings.common import (
     refuse_retired_memory_graph_and_sqlite_vector_settings,
     refuse_retired_thread_window_settings,
     upgrade_retired_thread_window_and_compaction_settings,
+    normalize_compactor_domain_profile_aliases,
     validate_conversation_compactor_config,
 )
 from runtime_settings.mcp import (
@@ -203,7 +204,7 @@ class Config:
     """Configuration container with dot-notation access."""
 
     def __init__(self, data: Dict[str, Any] = None):
-        self._data = data or {}
+        self._data = normalize_compactor_domain_profile_aliases(copy.deepcopy(data)) if data else {}
 
     def get(self, key: str, default: Any = None) -> Any:
         """Get a config value by dot-notation key (e.g., 'transport.nats_url')."""
@@ -539,6 +540,7 @@ def load_config(
             config_data, applied_steps = _migrate_config_dict(
                 raw_data, source_path=config_file
             )
+            normalize_compactor_domain_profile_aliases(config_data)
             removed_secret_fields = _drop_env_owned_api_key_fields(config_data)
             validate_agent_tool_lists(config_data)
             validate_memory_configurations(config_data)
@@ -1065,7 +1067,7 @@ def resolve_agent_type_settings(
     Generic defaults come from the top-level `transport`, `llm`, and `agent` maps.
     Optional per-agent overrides come from `agent_types.<AgentType>`.
     """
-    raw_config = config.to_dict()
+    raw_config = normalize_compactor_domain_profile_aliases(copy.deepcopy(config.to_dict()))
     # Configurations built in memory skip the file loader's checks.
     refuse_removed_access_settings(raw_config)
     authorization_cfg = deep_merge_dicts(
@@ -1106,22 +1108,8 @@ def resolve_agent_type_settings(
                 "options"
             )
         )
-        # If a per-type override specifies domain_profile without workload_profile, normalize it
-        # before deep-merging so the team-level default workload_profile ('chat') does not collide.
-        effective_agent_overrides = agent_overrides
-        if (
-            "domain_profile" in per_type_compactor_opts
-            and per_type_compactor_opts.get("domain_profile") is not None
-            and per_type_compactor_opts.get("workload_profile") is None
-        ):
-            effective_agent_overrides = copy.deepcopy(agent_overrides)
-            override_opts = effective_agent_overrides["agent"]["conversation_compactor"]["options"]
-            override_opts["workload_profile"] = override_opts.pop("domain_profile")
-        merged = deep_merge_dicts(merged, effective_agent_overrides)
-        if (
-            ("workload_profile" in per_type_compactor_opts and per_type_compactor_opts.get("workload_profile") is not None)
-            or ("domain_profile" in per_type_compactor_opts and per_type_compactor_opts.get("domain_profile") is not None)
-        ):
+        merged = deep_merge_dicts(merged, agent_overrides)
+        if "workload_profile" in per_type_compactor_opts and per_type_compactor_opts.get("workload_profile") is not None:
             merged["agent"]["context_compaction_workload_profile_explicit"] = True
 
     merged = normalize_runtime_sections(merged)

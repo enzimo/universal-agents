@@ -439,8 +439,8 @@ def enqueue_conversation_window_review_job(
     task_status: str,
     memory_config: dict[str, Any] | None,
     trigger: str,
+    is_team_lead: bool,
     allow_partial: bool = False,
-    is_team_lead: bool = False,
     agent_definition_workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
@@ -671,7 +671,7 @@ def enqueue_pre_compaction_review_job(
     thread: Mapping[str, Any],
     turns_to_compact: Sequence[Mapping[str, Any]],
     memory_config: dict[str, Any] | None,
-    is_team_lead: bool = False,
+    is_team_lead: bool,
     agent_definition_workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
@@ -688,23 +688,39 @@ def enqueue_pre_compaction_review_job(
     if named_agent_type == MEM_REVIEW_AGENT_TYPE:
         return None
     conversation_id = str(thread.get("conversation_id") or "").strip()
-    latest_turn = turns_to_compact[-1] if turns_to_compact else {}
     eligible, skip_reason = is_eligible_for_personal_memory_review(
         is_team_lead=is_team_lead,
         named_agent_type=named_agent_type,
         conversation_id=conversation_id or None,
-        requester_type=latest_turn.get("requester_type") if isinstance(latest_turn, Mapping) else None,
-        delivery_mode=latest_turn.get("delivery_mode") if isinstance(latest_turn, Mapping) else None,
     )
     if not eligible:
         if logger is not None:
             logger.debug(
-                "Skipping MemReviewAgent pre-compaction enqueue for non-human_lead turn. "
+                "Skipping MemReviewAgent pre-compaction enqueue for non-human_lead thread. "
                 "event=memory_review_pre_compaction_non_human_lead_skipped named_agent_type=%s "
                 "agent_definition_workload_profile=%s reason=%s",
                 named_agent_type,
                 agent_definition_workload_profile,
                 skip_reason,
+            )
+        return None
+    # Check turns only to skip pure non-person batches (e.g. dedicated schedule threads);
+    # a mixed person thread ending in a one-time reminder still queues its person turns.
+    if turns_to_compact and not any(
+        is_eligible_for_personal_memory_review(
+            is_team_lead=is_team_lead,
+            named_agent_type=named_agent_type,
+            conversation_id=conversation_id or None,
+            requester_type=turn.get("requester_type") if isinstance(turn, Mapping) else None,
+            delivery_mode=turn.get("delivery_mode") if isinstance(turn, Mapping) else None,
+        )[0]
+        for turn in turns_to_compact
+    ):
+        if logger is not None:
+            logger.debug(
+                "Skipping MemReviewAgent pre-compaction enqueue because no turn in batch is human_lead. "
+                "event=memory_review_pre_compaction_no_human_turns_skipped conversation_id=%s",
+                conversation_id or "-",
             )
         return None
     if memory_review_store is None or conversation_store is None or not team_id:
@@ -944,6 +960,7 @@ def enqueue_stale_conversation_review_jobs(
             task_status="completed",
             memory_config=memory_config,
             trigger="stale_conversation",
+            is_team_lead=(effective_owner_type == TEAM_LEAD_AGENT_TYPE),
             allow_partial=True,
             logger=logger,
         )

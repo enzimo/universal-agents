@@ -737,6 +737,25 @@ def _refuse_removed_tool_fields(agent_type: str, definition: dict[str, Any], cat
         )
 
 
+def _normalize_agent_def_domain_profile_alias(raw: dict[str, Any], *, label: str) -> dict[str, Any]:
+    """Normalize ``domain_profile`` -> ``workload_profile`` within one agent definition source."""
+
+    if "domain_profile" not in raw:
+        return raw
+    normalized = dict(raw)
+    domain_val = normalized.pop("domain_profile")
+    if domain_val is None:
+        return normalized
+    existing_wp = normalized.get("workload_profile")
+    if existing_wp is not None and existing_wp != domain_val:
+        raise ValueError(
+            f"{label}: workload_profile and domain_profile cannot disagree when both are set "
+            f"({existing_wp!r} != {domain_val!r})."
+        )
+    normalized["workload_profile"] = domain_val
+    return normalized
+
+
 def _agent_definition_from_raw(
     *,
     agent_type: str,
@@ -767,7 +786,13 @@ def _agent_definition_from_raw(
     rendered = _render_template_value(copy.deepcopy(template.definition), params)
     if not isinstance(rendered, dict):
         raise ValueError(f"Agent template {use.extends!r} did not render to a mapping.")
-    rendered = _deep_merge_dicts(rendered, use.overrides)
+    rendered = _normalize_agent_def_domain_profile_alias(
+        rendered, label=f"template {use.extends!r}"
+    )
+    normalized_overrides = _normalize_agent_def_domain_profile_alias(
+        dict(use.overrides), label=f"agent {agent_type!r} overrides"
+    )
+    rendered = _deep_merge_dicts(rendered, normalized_overrides)
     _refuse_removed_tool_fields(agent_type, rendered, catalog_path)
     prompt_source_path = (
         catalog_path if "prompt_ref" in use.overrides else template_path

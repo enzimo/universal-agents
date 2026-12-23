@@ -1886,10 +1886,13 @@ def test_coding_clarity_clearing_handles_oserror_resets_after_reduce_and_validat
 
 
 def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_policies(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Verify two-axis resolution across all 4 interaction classes, 5 domain profiles, overrides, and policies."""
-    from custom_agents.agent_catalog import AgentDefinition
+    import logging
+    from custom_agents.agent_catalog import AgentDefinition, AgentTemplateDefinition, _agent_definition_from_raw
     from custom_agents.context_engine.context_profile import (
         DomainProfile,
         InteractionClass,
@@ -1901,6 +1904,7 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         resolve_context_profile,
     )
     from custom_agents.conversation_compaction.watermark_policy import resolve_watermark_thresholds
+    from custom_messages.contracts.routing_v1 import ManagerEscalationContext
     from custom_messages.contracts.task_v1 import TaskQuery
 
     # Deterministic worker conversation IDs isolate distinct tasks and remain stable on retry.
@@ -1934,6 +1938,113 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
     assert lead_policy.include_thread_references is True
     assert lead_policy.eligible_for_personal_memory_review is True
     assert lead_policy.disable_cache_for_run is False
+
+    # Deferred gateway person_request stays human_lead with prompt caching preserved.
+    deferred_meta = MessageMeta(
+        conversation_id="conv_human_1",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="deferred"),
+    )
+    deferred_profile = resolve_context_profile(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        verified_person=ALICE,
+        incoming_content=lead_req,
+        incoming_meta=deferred_meta,
+    )
+    assert deferred_profile.interaction_class is InteractionClass.HUMAN_LEAD
+    assert deferred_profile.is_one_shot is False
+    assert policy_for_context_profile(deferred_profile).disable_cache_for_run is False
+
+    # TeamLead handling a worker's question or manager_escalation keeps the parent task's class
+    # (human_lead for person request, system_automation for scheduled parent) while skipping MemReviewAgent.
+    worker_q_to_lead = TaskQuery(
+        task_query_id="q_w_1",
+        query_type=MessageMetaType.REQUEST,
+        message="Which format does the person prefer?",
+        parent_task_id="sub_1",
+    )
+    worker_q_meta = MessageMeta(
+        conversation_id="conv_human_1",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE),
+    )
+    lead_q_person = resolve_context_profile(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        verified_person=ALICE,
+        incoming_content=worker_q_to_lead,
+        incoming_meta=worker_q_meta,
+    )
+    assert lead_q_person.interaction_class is InteractionClass.HUMAN_LEAD
+    assert policy_for_context_profile(lead_q_person).include_usermem is True
+    assert is_eligible_for_personal_memory_review(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        incoming_content=worker_q_to_lead,
+        incoming_meta=worker_q_meta,
+    )[0] is False
+
+    lead_q_sched = resolve_context_profile(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        verified_person=ALICE,
+        incoming_content=worker_q_to_lead,
+        incoming_meta=worker_q_meta,
+        parent_interaction_class=InteractionClass.SYSTEM_AUTOMATION,
+    )
+    assert lead_q_sched.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+
+    esc_meta = MessageMeta(
+        conversation_id="conv_human_1",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE),
+        manager_escalation=ManagerEscalationContext(
+            escalation_type="needs_user_input",
+            source_task_id="sub_1",
+        ),
+    )
+    esc_task = Task(task_id="t_esc_1", parent_task_id="t_lead", task_type=MessageMetaType.REQUEST, problem_statement="Escalate")
+    assert (
+        resolve_context_profile(
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            verified_person=ALICE,
+            incoming_content=esc_task,
+            incoming_meta=esc_meta,
+        ).interaction_class
+        is InteractionClass.HUMAN_LEAD
+    )
+    assert (
+        resolve_context_profile(
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            verified_person=ALICE,
+            incoming_content=esc_task,
+            incoming_meta=esc_meta,
+            parent_interaction_class=InteractionClass.SYSTEM_AUTOMATION,
+        ).interaction_class
+        is InteractionClass.SYSTEM_AUTOMATION
+    )
+    assert is_eligible_for_personal_memory_review(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        incoming_content=esc_task,
+        incoming_meta=esc_meta,
+    )[0] is False
+
+    # Task RESPONSE with parent_task_id does not trigger the delegated REQUEST parent rule on TeamLead.
+    sub_resp = Task(task_id="sub_1", parent_task_id="t_lead", task_type=MessageMetaType.RESPONSE, answer="Done")
+    assert (
+        resolve_context_profile(
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            verified_person=ALICE,
+            incoming_content=sub_resp,
+            incoming_meta=lead_meta,
+        ).interaction_class
+        is InteractionClass.HUMAN_LEAD
+    )
 
     # Objective-linked human_lead auto-selects domain_profile='objective' unless overridden.
     obj_meta = lead_meta.model_copy(update={"objective_id": "obj_42"})
@@ -2063,8 +2174,9 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
     )
     assert peer_ans_profile.interaction_class is InteractionClass.LEAD_WORKER
 
-    # 4. system_automation: person-owned recurring schedule keeps schedule thread/usermem & 5m cache;
-    #    ownerless/internal maintenance gets run deltas & no usermem; true one-shot disables cache.
+    # 4. system_automation: person-owned schedules (recurring AND one-time) keep schedule thread/usermem & 5m cache;
+    #    ownerless/internal maintenance (including MemReviewAgent) get run deltas & no usermem;
+    #    only explicit one_shot_flag=True disables prompt caching.
     top_sched_task = Task(task_id="t_cron_1", task_type=MessageMetaType.REQUEST, problem_statement="Daily digest")
     person_cron_profile = resolve_context_profile(
         is_team_lead=True,
@@ -2075,7 +2187,7 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         protocol1_origin="schedule_run",
     )
     assert person_cron_profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION
-    assert person_cron_profile.person_owned_recurring_schedule is True
+    assert person_cron_profile.person_owned_schedule is True
     assert person_cron_profile.is_one_shot is False
     person_cron_policy = policy_for_context_profile(person_cron_profile)
     assert person_cron_policy.include_usermem is True
@@ -2083,6 +2195,26 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
     assert person_cron_policy.include_system_run_deltas is False
     assert person_cron_policy.disable_cache_for_run is False
     assert person_cron_policy.eligible_for_personal_memory_review is False
+
+    # Person-owned one-time reminder schedule still preserves usermem/history and caching.
+    onetime_meta = MessageMeta(
+        conversation_id="conv_human_1",
+        requester_type=RequesterType.TIMER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE, scheduled_job_id="sched_once_1"),
+    )
+    person_onetime_profile = resolve_context_profile(
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        verified_person=ALICE,
+        incoming_content=Task(task_id="t_once_1", task_type=MessageMetaType.REQUEST, problem_statement="Remind me"),
+        incoming_meta=onetime_meta,
+        protocol1_origin="schedule_run",
+    )
+    assert person_onetime_profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION
+    assert person_onetime_profile.person_owned_schedule is True
+    assert person_onetime_profile.is_one_shot is False
+    assert policy_for_context_profile(person_onetime_profile).include_usermem is True
+    assert policy_for_context_profile(person_onetime_profile).disable_cache_for_run is False
 
     maint_profile = resolve_context_profile(
         is_team_lead=False,
@@ -2094,7 +2226,7 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         protocol1_origin="system_work",
     )
     assert maint_profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION
-    assert maint_profile.person_owned_recurring_schedule is False
+    assert maint_profile.person_owned_schedule is False
     assert maint_profile.is_one_shot is False
     maint_policy = policy_for_context_profile(maint_profile)
     assert maint_policy.include_usermem is False
@@ -2103,6 +2235,7 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
     assert maint_policy.disable_cache_for_run is False
     assert maint_policy.eligible_for_personal_memory_review is False
 
+    # MemReviewAgent runs multiple tool turns and keeps its 5m prompt cache lifetime unless explicit one_shot_flag.
     memrev_profile = resolve_context_profile(
         is_team_lead=False,
         named_agent_type="MemReviewAgent",
@@ -2113,13 +2246,27 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         is_memory_review_task=True,
     )
     assert memrev_profile.interaction_class is InteractionClass.SYSTEM_AUTOMATION
-    assert memrev_profile.is_one_shot is True
-    assert policy_for_context_profile(memrev_profile).disable_cache_for_run is True
-    assert is_one_shot_system_run(delivery_mode="deferred") is True
-    assert is_one_shot_system_run(schedule_kind="one_shot") is True
-    assert is_one_shot_system_run(delivery_mode="cron") is False
+    assert memrev_profile.person_owned_schedule is False
+    assert memrev_profile.is_one_shot is False
+    assert policy_for_context_profile(memrev_profile).disable_cache_for_run is False
 
-    # 5. domain_profile config/env/agent-definition aliases and watermark profiles.
+    # Explicit single-call one_shot_flag disables prompt caching on system_automation.
+    oneshot_sys = resolve_context_profile(
+        is_team_lead=False,
+        named_agent_type="InternalImprovementAgent",
+        access_role="system",
+        verified_person=None,
+        incoming_content=Task(task_id="t_oneshot_1", task_type=MessageMetaType.REQUEST, problem_statement="Ping"),
+        incoming_meta=ownerless_meta,
+        protocol1_origin="system_work",
+        one_shot_flag=True,
+    )
+    assert oneshot_sys.is_one_shot is True
+    assert policy_for_context_profile(oneshot_sys).disable_cache_for_run is True
+    assert is_one_shot_system_run(one_shot_flag=True) is True
+    assert is_one_shot_system_run(one_shot_flag=False) is False
+
+    # 5. domain_profile alias normalization per source (before merges) across config, env, and templates.
     agent_def_alias = AgentDefinition(
         display_name="Researcher",
         role="Research specialist",
@@ -2136,22 +2283,59 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
             domain_profile="research",
         )
 
-    alias_cfg = Config(
-        {
-            "agent_types": {
-                "WebResearchAgent": {
-                    "agent": {
-                        "conversation_compactor": {
-                            "options": {"domain_profile": "operations"},
-                        }
-                    }
-                }
-            }
+    # Template with workload_profile overridden by domain_profile cleanly resolves to override.
+    tpl = AgentTemplateDefinition(
+        definition={
+            "display_name": "Base",
+            "role": "Base role",
+            "description": "Base desc",
+            "workload_profile": "coding",
         }
     )
-    resolved_alias = resolve_agent_type_settings(alias_cfg, "WebResearchAgent")
+    _, _, merged_tpl_def = _agent_definition_from_raw(
+        agent_type="CustomResearcher",
+        raw_definition={"extends": "base_tpl", "overrides": {"domain_profile": "research"}},
+        templates={"base_tpl": (tmp_path / "t.yaml", tpl)},
+        catalog_path=tmp_path / "a.yaml",
+    )
+    assert merged_tpl_def.workload_profile == "research"
+
+    # Team-level domain_profile overridden by per-agent workload_profile or domain_profile succeeds without conflict.
+    team_domain_cfg = Config(
+        {
+            "agent": {"conversation_compactor": {"options": {"domain_profile": "research"}}},
+            "agent_types": {
+                "CodeWritingAgent": {
+                    "agent": {"conversation_compactor": {"options": {"workload_profile": "coding"}}}
+                },
+                "WebResearchAgent": {
+                    "agent": {"conversation_compactor": {"options": {"domain_profile": "operations"}}}
+                },
+            },
+        }
+    )
+    resolved_code_override = resolve_agent_type_settings(team_domain_cfg, "CodeWritingAgent")
+    assert resolved_code_override["context_compaction_workload_profile"] == "coding"
+    assert resolved_code_override["context_compaction_workload_profile_explicit"] is True
+    resolved_alias = resolve_agent_type_settings(team_domain_cfg, "WebResearchAgent")
     assert resolved_alias["context_compaction_workload_profile"] == "operations"
     assert resolved_alias["context_compaction_workload_profile_explicit"] is True
+
+    # config.yaml with domain_profile: research + CONTEXT_COMPACTION_WORKLOAD_PROFILE=coding resolves cleanly.
+    from config_loader import CONFIG_SCHEMA_VERSION
+
+    cfg_file = tmp_path / "config_domain_alias.yaml"
+    cfg_file.write_text(
+        f"schema_version: {CONFIG_SCHEMA_VERSION}\n"
+        "agent:\n  conversation_compactor:\n    options:\n      domain_profile: research\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE", "coding")
+    monkeypatch.setenv("CONTEXT_DOMAIN_PROFILE", "operations")
+    caplog.set_level(logging.WARNING)
+    loaded_override_cfg = load_config(config_path=str(cfg_file))
+    assert loaded_override_cfg.get("agent.conversation_compactor.options.workload_profile") == "coding"
+    assert any("CONTEXT_DOMAIN_PROFILE" in rec.getMessage() for rec in caplog.records)
 
     monkeypatch.delenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE", raising=False)
     monkeypatch.setenv("CONTEXT_DOMAIN_PROFILE", "research")
@@ -2165,7 +2349,7 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         assert frontier_wt.workload_profile == profile_name
         assert frontier_wt.trigger_tokens > small_wt.trigger_tokens
 
-    # Personal MemReviewAgent eligibility strictly allows only human_lead.
+    # Personal MemReviewAgent eligibility strictly allows only direct person human_lead turns.
     assert is_eligible_for_personal_memory_review(
         is_team_lead=True,
         named_agent_type="TeamArchitect",
@@ -2184,5 +2368,6 @@ def test_two_axis_context_profiles_interaction_classes_domain_profiles_and_polic
         incoming_content=top_sched_task,
         incoming_meta=sub_sched_meta,
     )[0] is False
+
 
 

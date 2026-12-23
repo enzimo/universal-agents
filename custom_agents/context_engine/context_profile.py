@@ -11,22 +11,29 @@ Separates runtime context assembly along two orthogonal axes:
 
 Design invariants:
 - Structural precedence: after verified inbound peer-question turns
-  (``worker_peer``), any delegated ``REQUEST`` carrying ``parent_task_id``
-  (excluding worker-to-lead ``manager_escalation``) resolves to ``lead_worker``
-  regardless of inherited ``scheduled_job_id``, ``TIMER_REQUESTER``, or
-  ``system_work``/``schedule_run`` origin. Only top-level scheduled or
-  maintenance runs resolve to ``system_automation``.
+  (``worker_peer``), a non-lead worker executing a delegated ``Task`` ``REQUEST``
+  with ``parent_task_id`` resolves to ``lead_worker`` regardless of inherited
+  ``scheduled_job_id``, ``TIMER_REQUESTER``, ``system_work``/``schedule_run``
+  origin, or target system agent type. Only top-level scheduled or maintenance
+  runs resolve to ``system_automation``.
+- TeamLead turns handling a worker's question or ``manager_escalation`` stay on
+  the interaction class of the lead's parent task (``human_lead`` for a person's
+  request, ``system_automation`` for a scheduled/system run) so the lead keeps
+  the person's context and preferences, while the personal ``MemReviewAgent``
+  gate independently rejects non-person turns.
 - ``worker_peer`` applies solely to turns answering a peer's question; a
   resumed asking worker stays ``lead_worker`` so its cached Layers 1-2 stay
   byte-identical across the peer exchange.
 - Personal ``usermem`` is always omitted for ``lead_worker``, ``worker_peer``,
-  and internal/ownerless ``system_automation`` runs. Person-owned recurring
-  schedules preserve their dedicated schedule thread history and ``usermem``
-  while skipping personal ``MemReviewAgent`` and keeping 5m prompt caching.
-- Prompt caching is disabled (``disable_cache_for_run=True``) only for true
-  single-call one-shot maintenance/summary/review runs, never for multi-call
-  recurring schedules.
-- Only ``human_lead`` turns are eligible for personal ``MemReviewAgent`` review.
+  and internal/ownerless ``system_automation`` runs. Person-owned schedules
+  (decided from ownership alone, independent of caching) preserve their
+  dedicated schedule thread history and ``usermem`` while skipping personal
+  ``MemReviewAgent``.
+- Prompt caching is disabled (``disable_cache_for_run=True``) only when code
+  that makes a single model call explicitly sets ``one_shot_flag=True``;
+  multi-call scheduled runs and ``MemReviewAgent`` keep their 5-minute TTL.
+- Only direct person-authored ``human_lead`` turns are eligible for personal
+  ``MemReviewAgent`` review.
 """
 
 from __future__ import annotations
@@ -112,7 +119,6 @@ _SYSTEM_DELIVERY_MODES: frozenset[str] = frozenset(
         "system",
     }
 )
-_ONE_SHOT_DELIVERY_MODES: frozenset[str] = frozenset({"memory_review", "deferred"})
 _SYSTEM_ORIGINS: frozenset[str] = frozenset({"schedule_run", "system_work"})
 
 
@@ -122,7 +128,7 @@ class ContextProfile:
 
     interaction_class: InteractionClass
     domain_profile: DomainProfile
-    person_owned_recurring_schedule: bool = False
+    person_owned_schedule: bool = False
     is_one_shot: bool = False
 
 
@@ -183,8 +189,8 @@ def _effective_is_team_lead(
     is_team_lead: Optional[bool],
     named_agent_type: Optional[str],
 ) -> bool:
-    if is_team_lead is True:
-        return True
+    if is_team_lead is not None:
+        return bool(is_team_lead)
     return str(named_agent_type or "").strip() == TEAM_LEAD_AGENT_TYPE
 
 
@@ -204,39 +210,63 @@ def is_peer_question_message(
         effective_peer_edge = getattr(incoming_meta, "peer_edge", None)
     if not isinstance(effective_peer_edge, Mapping):
         return False
-    # Only a peer's inbound question (TaskQuery REQUEST) triggers worker_peer; a peer answer
-    # (TaskQuery RESPONSE) resumes the asking worker's own lead_worker task without stripping context.
     msg_class = getattr(incoming_content, "message_class", None)
     if msg_class == "TaskQuery":
         return getattr(incoming_content, "query_type", None) == MessageMetaType.REQUEST
     return bool(effective_peer_edge.get("answering_peer_question"))
 
 
-def is_one_shot_system_run(
-    *,
-    named_agent_type: Optional[str] = None,
-    delivery_mode: Optional[str] = None,
-    schedule_kind: Optional[str] = None,
-    is_memory_review_task: bool = False,
-    one_shot_flag: bool = False,
-) -> bool:
-    """Return True strictly for single-call one-shot maintenance/summary/review runs.
+def is_one_shot_system_run(*, one_shot_flag: bool = False) -> bool:
+    """Return True strictly when a caller performing a single model call explicitly marks one_shot_flag.
 
-    Multi-call recurring schedules (``cron``) and multi-tool maintenance agents
-    (``InternalImprovementAgent``, ``KnowledgeCuratorAgent``) return False so
-    they preserve their 5-minute prompt cache TTL across inner tool turns.
+    Multi-call scheduled runs, person-owned one-time schedules, deferred person
+    requests, and multi-tool maintenance agents (including ``MemReviewAgent``)
+    return False so they keep their configured prompt-caching policy.
     """
 
-    if one_shot_flag or is_memory_review_task:
-        return True
-    clean_type = str(named_agent_type or "").strip()
-    if clean_type == MEM_REVIEW_AGENT_TYPE:
-        return True
-    clean_mode = str(delivery_mode or "").strip().lower()
-    if clean_mode in _ONE_SHOT_DELIVERY_MODES:
-        return True
-    clean_kind = str(schedule_kind or "").strip().lower()
-    return clean_kind == "one_shot"
+    return bool(one_shot_flag)
+
+
+def _is_task_request_with_parent(
+    *,
+    parent_task_id: Optional[str],
+    incoming_content: Any,
+) -> bool:
+    """Return True strictly for a Task REQUEST carrying a non-empty parent_task_id."""
+
+    if incoming_content is not None:
+        msg_class = getattr(incoming_content, "message_class", None)
+        if msg_class == "Task":
+            if getattr(incoming_content, "task_type", None) != MessageMetaType.REQUEST:
+                return False
+            raw_parent = str(parent_task_id or getattr(incoming_content, "parent_task_id", None) or "").strip()
+            return bool(raw_parent)
+        # Non-Task messages (e.g. TaskQuery) carry parent_task_id for the queried task, not delegation.
+        return False
+    return bool(str(parent_task_id or "").strip())
+
+
+def _is_system_turn_metadata(
+    *,
+    is_memory_review_task: bool,
+    clean_access_role: str,
+    clean_type: str,
+    clean_origin: str,
+    req_value: str,
+    clean_mode: str,
+    clean_sched: str,
+    has_schedule_run: bool,
+) -> bool:
+    return bool(
+        is_memory_review_task
+        or clean_access_role == "system"
+        or clean_type in SYSTEM_MAINTENANCE_AGENT_TYPES
+        or clean_origin in _SYSTEM_ORIGINS
+        or req_value in _SYSTEM_REQUESTER_VALUES
+        or clean_mode in _SYSTEM_DELIVERY_MODES
+        or bool(clean_sched)
+        or has_schedule_run
+    )
 
 
 def resolve_interaction_class(
@@ -255,6 +285,7 @@ def resolve_interaction_class(
     has_worker_handoff_packet: bool = False,
     is_memory_review_task: bool = False,
     is_peer_question_turn: bool = False,
+    parent_interaction_class: Optional[InteractionClass] = None,
     incoming_content: Any = None,
     incoming_meta: Any = None,
     peer_edge: Optional[Mapping[str, Any]] = None,
@@ -268,12 +299,6 @@ def resolve_interaction_class(
         is_peer_question_turn=is_peer_question_turn,
     ):
         return InteractionClass.WORKER_PEER
-
-    clean_parent = str(parent_task_id or "").strip() or None
-    if clean_parent is None and incoming_content is not None:
-        raw_parent = getattr(incoming_content, "parent_task_id", None)
-        if getattr(incoming_content, "message_class", None) == "Task":
-            clean_parent = str(raw_parent or "").strip() or None
 
     if incoming_meta is not None:
         if requester_type is None:
@@ -300,38 +325,47 @@ def resolve_interaction_class(
     clean_mode = str(delivery_mode or "").strip().lower()
     clean_sched = str(scheduled_job_id or "").strip()
     req_value = _normalize_requester_value(requester_type)
+    effective_lead = _effective_is_team_lead(is_team_lead=is_team_lead, named_agent_type=clean_type)
 
-    # Structural rule: any delegated subtask (parent_task_id set, excluding worker->lead
-    # escalations) is lead_worker even if delegated from a scheduled or ownerless lead run
+    is_system_turn = _is_system_turn_metadata(
+        is_memory_review_task=is_memory_review_task,
+        clean_access_role=clean_access_role,
+        clean_type=clean_type,
+        clean_origin=clean_origin,
+        req_value=req_value,
+        clean_mode=clean_mode,
+        clean_sched=clean_sched,
+        has_schedule_run=has_schedule_run,
+    )
+
+    if effective_lead:
+        # TeamLead handling a worker question or manager_escalation keeps the class of its
+        # parent task (human_lead for a person request, system_automation for a scheduled/system
+        # run) so the lead retains person context/preferences while answering the worker.
+        if parent_interaction_class is InteractionClass.SYSTEM_AUTOMATION or is_system_turn:
+            return InteractionClass.SYSTEM_AUTOMATION
+        return InteractionClass.HUMAN_LEAD
+
+    # Non-lead worker structural rule: a delegated Task REQUEST with parent_task_id (excluding
+    # manager_escalation) is lead_worker even if delegated from a scheduled or ownerless run
     # or targeting a system agent type.
-    if clean_parent is not None and not has_manager_escalation:
+    if (
+        _is_task_request_with_parent(parent_task_id=parent_task_id, incoming_content=incoming_content)
+        and not has_manager_escalation
+    ):
         return InteractionClass.LEAD_WORKER
     if (
         has_worker_handoff_packet
-        or has_manager_escalation
         or is_worker_conversation_id(conversation_id)
         or clean_origin == "delegation"
         or req_value in _AGENT_REQUESTER_VALUES
     ):
         return InteractionClass.LEAD_WORKER
 
-    # Top-level scheduled, maintenance, or ownerless automation runs.
-    if (
-        is_memory_review_task
-        or clean_access_role == "system"
-        or clean_type in SYSTEM_MAINTENANCE_AGENT_TYPES
-        or clean_origin in _SYSTEM_ORIGINS
-        or req_value in _SYSTEM_REQUESTER_VALUES
-        or clean_mode in _SYSTEM_DELIVERY_MODES
-        or bool(clean_sched)
-        or has_schedule_run
-    ):
+    if is_system_turn:
         return InteractionClass.SYSTEM_AUTOMATION
 
-    if not _effective_is_team_lead(is_team_lead=is_team_lead, named_agent_type=clean_type):
-        return InteractionClass.LEAD_WORKER
-
-    return InteractionClass.HUMAN_LEAD
+    return InteractionClass.LEAD_WORKER
 
 
 def resolve_domain_profile(
@@ -389,8 +423,8 @@ def resolve_context_profile(
     protocol1_origin: Optional[str] = None,
     is_memory_review_task: bool = False,
     is_peer_question_turn: bool = False,
+    parent_interaction_class: Optional[InteractionClass] = None,
     peer_edge: Optional[Mapping[str, Any]] = None,
-    schedule_kind: Optional[str] = None,
     one_shot_flag: bool = False,
 ) -> ContextProfile:
     """Resolve the full two-axis ContextProfile for one turn."""
@@ -402,6 +436,7 @@ def resolve_context_profile(
         protocol1_origin=protocol1_origin,
         is_memory_review_task=is_memory_review_task,
         is_peer_question_turn=is_peer_question_turn,
+        parent_interaction_class=parent_interaction_class,
         incoming_content=incoming_content,
         incoming_meta=incoming_meta,
         peer_edge=peer_edge,
@@ -427,26 +462,18 @@ def resolve_context_profile(
         objective_work_session_id=objective_session_id,
     )
 
-    gw = getattr(incoming_meta, "gateway_context", None) if incoming_meta is not None else None
-    delivery_mode = getattr(gw, "delivery_mode", None) if gw is not None else None
-    scheduled_job_id = getattr(gw, "scheduled_job_id", None) if gw is not None else None
-    has_schedule_run = bool(getattr(gw, "schedule_run", None) is not None) if gw is not None else False
     clean_type = str(named_agent_type or "").strip()
     clean_access_role = str(access_role or "").strip().lower()
     clean_origin = str(protocol1_origin or "").strip().lower()
 
     one_shot = (
         interaction_class is InteractionClass.SYSTEM_AUTOMATION
-        and is_one_shot_system_run(
-            named_agent_type=clean_type,
-            delivery_mode=delivery_mode,
-            schedule_kind=schedule_kind,
-            is_memory_review_task=is_memory_review_task,
-            one_shot_flag=one_shot_flag,
-        )
+        and is_one_shot_system_run(one_shot_flag=one_shot_flag)
     )
-    # Person-owned recurring schedules (verified person, non-system maintenance agent,
-    # non-ownerless origin, non-one-shot) keep their dedicated schedule thread history and usermem.
+    # Decide person-owned schedule context strictly from verified ownership (independent of
+    # caching or recurrence): internal maintenance agents and ownerless runs use strict
+    # system_automation (run deltas, no usermem), while person-owned schedules keep their
+    # dedicated schedule thread history and usermem while skipping MemReviewAgent.
     is_internal_or_ownerless = (
         is_memory_review_task
         or clean_access_role == "system"
@@ -454,25 +481,14 @@ def resolve_context_profile(
         or clean_origin == "system_work"
         or not str(verified_person or "").strip()
     )
-    is_recurring_schedule = bool(
-        str(scheduled_job_id or "").strip()
-        or has_schedule_run
-        or clean_origin == "schedule_run"
-        or str(delivery_mode or "").strip().lower() in {"cron", "scheduled"}
-        or _normalize_requester_value(getattr(incoming_meta, "requester_type", None))
-        in _SYSTEM_REQUESTER_VALUES
-    )
-    person_owned_recurring_schedule = bool(
-        interaction_class is InteractionClass.SYSTEM_AUTOMATION
-        and not is_internal_or_ownerless
-        and not one_shot
-        and is_recurring_schedule
+    person_owned_schedule = bool(
+        interaction_class is InteractionClass.SYSTEM_AUTOMATION and not is_internal_or_ownerless
     )
 
     return ContextProfile(
         interaction_class=interaction_class,
         domain_profile=domain_profile,
-        person_owned_recurring_schedule=person_owned_recurring_schedule,
+        person_owned_schedule=person_owned_schedule,
         is_one_shot=one_shot,
     )
 
@@ -546,7 +562,7 @@ def policy_for_context_profile(profile: ContextProfile) -> ContextProfilePolicy:
         )
 
     # SYSTEM_AUTOMATION
-    if profile.person_owned_recurring_schedule:
+    if profile.person_owned_schedule:
         return ContextProfilePolicy(
             interaction_class=ic,
             domain_profile=dp,
@@ -608,9 +624,35 @@ def is_eligible_for_personal_memory_review(
 ) -> tuple[bool, str]:
     """Return ``(eligible, reason)`` for personal MemReviewAgent enqueueing.
 
-    Only ``human_lead`` turns are eligible; all ``lead_worker``, ``worker_peer``,
-    and ``system_automation`` work skips personal memory review.
+    Only direct person-authored ``human_lead`` turns are eligible; worker
+    questions, escalations, worker threads, ``lead_worker``, ``worker_peer``,
+    and ``system_automation`` work all skip personal memory review.
     """
+
+    eff_conv_id = conversation_id or (
+        getattr(incoming_meta, "conversation_id", None) if incoming_meta is not None else None
+    )
+    if is_worker_conversation_id(eff_conv_id):
+        return False, "worker_conversation_thread"
+
+    eff_has_escalation = has_manager_escalation or (
+        getattr(incoming_meta, "manager_escalation", None) is not None if incoming_meta is not None else False
+    )
+    if eff_has_escalation:
+        return False, "manager_escalation_turn"
+
+    eff_req_val = _normalize_requester_value(
+        requester_type
+        if requester_type is not None
+        else (getattr(incoming_meta, "requester_type", None) if incoming_meta is not None else None)
+    )
+    if eff_req_val in _AGENT_REQUESTER_VALUES:
+        return False, "agent_requester_turn"
+
+    if incoming_content is not None and getattr(incoming_content, "message_class", None) == "TaskQuery":
+        return False, "task_query_turn"
+    if _is_task_request_with_parent(parent_task_id=parent_task_id, incoming_content=incoming_content):
+        return False, "delegated_subtask_turn"
 
     ic = resolve_interaction_class(
         is_team_lead=is_team_lead,
@@ -622,8 +664,8 @@ def is_eligible_for_personal_memory_review(
         delivery_mode=delivery_mode,
         scheduled_job_id=scheduled_job_id,
         has_schedule_run=has_schedule_run,
-        conversation_id=conversation_id,
-        has_manager_escalation=has_manager_escalation,
+        conversation_id=eff_conv_id,
+        has_manager_escalation=eff_has_escalation,
         has_worker_handoff_packet=has_worker_handoff_packet,
         is_memory_review_task=is_memory_review_task,
         is_peer_question_turn=is_peer_question_turn,

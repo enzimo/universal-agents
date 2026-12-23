@@ -176,6 +176,7 @@ def _enqueue(
         task_status="completed",
         memory_config=MEMORY_CONFIG,
         trigger="turn_cadence",
+        is_team_lead=True,
         allow_partial=allow_partial,
     )
     if job is not None and bind_to_reviewer and env.reviewer.task_manager.current_task_id:

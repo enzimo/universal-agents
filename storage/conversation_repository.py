@@ -2601,6 +2601,10 @@ class _RelationalConversationRepository:
             JOIN conversation_task_links tl ON tl.conversation_id = ct.conversation_id
             WHERE tl.task_status = 'completed'
               AND tl.memory_review_status = {self._dialect.bind}
+              AND SUBSTR(ct.conversation_id, 1, 12) <> 'worker_conv_'
+              AND (ct.owner_named_agent_type IS NULL OR ct.owner_named_agent_type = '' OR ct.owner_named_agent_type = 'TeamArchitect')
+              AND (tl.owner_named_agent_type IS NULL OR tl.owner_named_agent_type = '' OR tl.owner_named_agent_type = 'TeamArchitect')
+              AND COALESCE(tl.delivery_mode, '') NOT IN ('cron', 'heartbeat', 'memory_review', 'internal_improvement', 'knowledge_curation', 'proactive', 'scheduled', 'system')
 {_memory_review_eligible_turn_sql("tl")}
         """
         params: list[Any] = [
