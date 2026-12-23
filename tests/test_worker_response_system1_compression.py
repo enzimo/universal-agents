@@ -745,7 +745,6 @@ async def test_terminal_transition_race_leaves_no_answer_or_parent_taint_and_tag
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify lost try_transition_task_state leaves no rejected answer and no parent taint, outcome tags run after bubble_subtask_result, prompt/token budget aligns, and credentials scrub."""
-    from unittest.mock import AsyncMock
     from custom_agents.worker_response_offloader import WORKER_COMPRESSION_SYSTEM_PROMPT
 
     person_model_runtime.forget_cached_profiles()
@@ -764,31 +763,55 @@ async def test_terminal_transition_race_leaves_no_answer_or_parent_taint_and_tag
     assert "at most 4 items per list" in WORKER_COMPRESSION_SYSTEM_PROMPT
     assert "160 characters" in WORKER_COMPRESSION_SYSTEM_PROMPT
 
-    # 2. All 5 common credential formats scrubbed in select_worker_response_compression_input (both full and chunked paths).
-    pem_block = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0workerSecret\n-----END PRIVATE KEY-----"
+    # 2. All common credential formats (env, JSON, headers, tokens, and cut PEM blocks) scrubbed while ordinary prose stays intact.
+    pem_lines = [f"MIIEvQIBADANBgkqhkiG9w0workerSecretLine{i:02d}" for i in range(25)]
+    pem_block = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        + "\n".join(pem_lines)
+        + "\n-----END PRIVATE KEY-----"
+    )
     secret_report = (
         "# Findings\n"
+        "The token budget for this request is 400 tokens.\n"
         "password: workerPassword42\n"
+        "DB_PASSWORD=hunter2dbpass\n"
+        "OPENAI_API_KEY=abc123def456\n"
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n"
+        '{"password": "jsonPassword99"}\n'
+        "{'api_key': 'singleQuotedApiKey77'}\n"
+        '"Authorization": "Bearer quotedBearerToken88"\n'
+        "token=bareTokenValue12345\n"
         "aws=AKIAIOSFODNN7EXAMPLE\n"
         "Authorization: Bearer workerBearerSecret888888\n"
         "api_key=workerApiKeySecret555\n"
-        f"{pem_block}\n"
     )
+    # Place the 25-line PEM block so a closing chunk cut would land right in the middle of the key body.
+    chunked_pem_report = secret_report + ("filler line\n" * 180) + pem_block + "\nfinal summary line\n"
     for slice_res in (
-        select_worker_response_compression_input(secret_report, max_input_chars=5000),
-        select_worker_response_compression_input(secret_report + ("filler line\n" * 300) + secret_report, max_input_chars=1200),
+        select_worker_response_compression_input(secret_report + pem_block, max_input_chars=5000),
+        select_worker_response_compression_input(chunked_pem_report, max_input_chars=1200),
     ):
         for leaked in (
             "workerPassword42",
+            "hunter2dbpass",
+            "abc123def456",
+            "wJalrXUtnFEMI",
+            "jsonPassword99",
+            "singleQuotedApiKey77",
+            "quotedBearerToken88",
+            "bareTokenValue12345",
             "AKIAIOSFODNN7EXAMPLE",
             "workerBearerSecret888888",
             "workerApiKeySecret555",
-            "MIIEvQIBADANBgkqhkiG9w0workerSecret",
+            "workerSecretLine00",
+            "workerSecretLine12",
+            "workerSecretLine24",
         ):
             assert leaked not in slice_res.text
         assert "[REDACTED]" in slice_res.text
+        assert "The token budget for this request is 400 tokens." in slice_res.text
 
-    # 3. Lost terminal try_transition_task_state race must NOT write answer AND must NOT taint parent_task_id!
+    # 3. Concurrent terminal transition during off-lane compression must NOT write answer AND must NOT taint parent_task_id!
     lead, store, _art_repo, tm, _access = _make_lead_env(tmp_path, db_name="race_atomic.db")
     parent_task = Task(task_id="p_atomic", task_type=MessageMetaType.REQUEST, problem_statement="Audit")
     parent_header = MessageHeader(from_routing_path="/team/t/user/alice", to_routing_path="/team/t/agent/lead_wcomp")
@@ -818,12 +841,19 @@ async def test_terminal_transition_race_leaves_no_answer_or_parent_taint_and_tag
         taint_sources=["web_fetch"],
     )
 
-    # Simulate a concurrent transition claiming terminal ownership right when try_transition_task_state runs.
-    monkeypatch.setattr(
-        tm.runtime_operations_coordinator,
-        "try_transition_task_state",
-        lambda *_a, **_kw: False,
-    )
+    async def _compress_while_watchdog_fails_subtask(*_a: Any, **_kw: Any) -> str:
+        # Simulate a concurrent watchdog failing the subtask while off-lane compression awaits.
+        await tm.operations_runtime.run(
+            tm.runtime_operations_coordinator.try_transition_task_state,
+            "sub_atomic",
+            allowed_from={ProgressState.ACCEPTED, ProgressState.IN_PROGRESS},
+            to_state=ProgressState.FAILED,
+            timestamp="2026-12-23T00:00:01Z",
+            reason="Watchdog timeout",
+            source="watchdog",
+        )
+        return '{"offloaded_worker_response": true, "summary_mode": "system1_executive_digest"}'
+
     raw_report = _make_large_structured_report(total_middle_lines=350)
     resp_task = Task(
         task_id="sub_atomic",
@@ -848,16 +878,82 @@ async def test_terminal_transition_race_leaves_no_answer_or_parent_taint_and_tag
     )
     monkeypatch.setattr(
         "custom_agents.worker_response_offloader.compress_offloaded_worker_response_async",
-        AsyncMock(return_value='{"offloaded_worker_response": true, "summary_mode": "system1_executive_digest"}'),
+        _compress_while_watchdog_fails_subtask,
     )
     await _handle_task_response(lead, resp_task, resp_header, resp_meta)
 
     # Neither subtask answer nor parent_task_id taint was written!
     sub_after = tm.get_task_info("sub_atomic")
     assert sub_after is not None
+    assert sub_after.state == ProgressState.FAILED
     assert sub_after.task.answer in (None, "")
     parent_taint = store.get_task_provenance_taint("p_atomic")
     assert parent_taint is None or not parent_taint.get("external_content_tainted")
+
+    # 3b. Failed update_task_result (raise once, and None return once) leaves subtask non-terminal so redelivery saves answer and bubbles!
+    import sqlite3
+
+    for fail_mode in ("raise", "return_none"):
+        lead_r, _store_r, _art_r, tm_r, _acc_r = _make_lead_env(tmp_path, db_name=f"retry_{fail_mode}.db")
+        p_id = f"p_retry_{fail_mode}"
+        s_id = f"s_retry_{fail_mode}"
+        tm_r.add_task(
+            task=Task(task_id=p_id, task_type=MessageMetaType.REQUEST, problem_statement="Retry test"),
+            header=parent_header,
+            meta=parent_meta,
+            owner_person_id=ALICE,
+        )
+        tm_r.add_subtask(
+            p_id,
+            Task(task_id=s_id, parent_task_id=p_id, task_type=MessageMetaType.REQUEST, problem_statement="Work"),
+            MessageHeader(from_routing_path="/team/t/agent/lead_wcomp", to_routing_path="/team/t/agent/w1"),
+            MessageMeta(msg_correlation_id=f"corr_{s_id}", requester_type=RequesterType.AGENT_REQUESTER),
+        )
+        orig_update = tm_r.update_task_result
+        attempts = [0]
+        bubbled: list[str] = []
+        orig_bub = tm_r.bubble_subtask_result
+
+        def _flaky_update(*args: Any, _orig=orig_update, _att=attempts, _mode=fail_mode, **kwargs: Any) -> Any:
+            _att[0] += 1
+            if _att[0] == 1:
+                if _mode == "raise":
+                    raise sqlite3.OperationalError("database is locked")
+                return None
+            return _orig(*args, **kwargs)
+
+        def _rec_bubble(pid: str, sid: str, _orig=orig_bub, _b=bubbled) -> Any:
+            _b.append(sid)
+            return _orig(pid, sid)
+
+        monkeypatch.setattr(tm_r, "update_task_result", _flaky_update)
+        monkeypatch.setattr(tm_r, "bubble_subtask_result", _rec_bubble)
+
+        retry_resp = Task(
+            task_id=s_id,
+            parent_task_id=p_id,
+            task_type=MessageMetaType.RESPONSE,
+            answer="THE RECOVERED ANSWER",
+            task_state=[(ProgressState.COMPLETED, "2026-12-23T00:00:00Z")],
+        )
+        if fail_mode == "raise":
+            with pytest.raises(sqlite3.OperationalError):
+                await _handle_task_response(lead_r, retry_resp, resp_header, resp_meta)
+        else:
+            await _handle_task_response(lead_r, retry_resp, resp_header, resp_meta)
+
+        mid_info = tm_r.get_task_info(s_id)
+        assert mid_info is not None
+        assert mid_info.state != ProgressState.COMPLETED
+        assert bubbled == []
+
+        # Redeliver the reply -> succeeds cleanly, stores answer, marks COMPLETED, and bubbles once!
+        await _handle_task_response(lead_r, retry_resp, resp_header, resp_meta)
+        final_info = tm_r.get_task_info(s_id)
+        assert final_info is not None
+        assert final_info.state == ProgressState.COMPLETED
+        assert final_info.task.answer == "THE RECOVERED ANSWER"
+        assert bubbled == [s_id]
 
     # 4. Ordering: _record_lead_worker_outcome_structural_tags runs AFTER bubble_subtask_result.
     lead2, _store2, _art2, tm2, _acc2 = _make_lead_env(tmp_path, db_name="order_bubble.db")

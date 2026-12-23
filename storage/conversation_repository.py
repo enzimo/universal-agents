@@ -3258,18 +3258,27 @@ class _RelationalConversationRepository:
             if not effective_from_tainted:
                 turn_row = conn.execute(
                     f"""
-                    SELECT external_content_tainted, origin_class
+                    SELECT external_content_tainted, origin_class, task_status
                     FROM conversation_task_links
                     WHERE conversation_id = {b} AND turn_index = {b}
                     """,
                     (conversation_id, int(turn_index)),
                 ).fetchone()
-                if turn_row is not None and (
-                    bool(turn_row["external_content_tainted"])
-                    or str(turn_row["origin_class"] or "").strip().lower()
-                    in {"external_tainted", "unknown"}
-                ):
-                    effective_from_tainted = True
+                if turn_row is not None:
+                    origin_norm = str(turn_row["origin_class"] or "").strip().lower()
+                    status_norm = str(turn_row["task_status"] or "").strip().lower()
+                    is_finished_turn = status_norm in {
+                        "completed",
+                        "failed",
+                        "cancelled",
+                        "abandoned",
+                    }
+                    if (
+                        bool(turn_row["external_content_tainted"])
+                        or origin_norm in {"external_tainted", "unknown"}
+                        or (origin_norm == "" and is_finished_turn)
+                    ):
+                        effective_from_tainted = True
             self._upsert_turn_tag_on_conn(
                 conn,
                 conversation_id=conversation_id,
@@ -3539,7 +3548,7 @@ class _RelationalConversationRepository:
                 "tnt.from_tainted_turn = 0 "
                 "AND (ctl.task_id IS NULL OR ("
                 "COALESCE(ctl.external_content_tainted, 0) = 0 "
-                "AND LOWER(COALESCE(ctl.origin_class, '')) NOT IN ('external_tainted', 'unknown')"
+                "AND LOWER(COALESCE(ctl.origin_class, '')) NOT IN ('', 'external_tainted', 'unknown')"
                 "))"
             )
         where_sql = " AND ".join(where_parts)
@@ -3549,7 +3558,7 @@ class _RelationalConversationRepository:
                        CASE
                            WHEN tnt.from_tainted_turn != 0
                                 OR COALESCE(ctl.external_content_tainted, 0) != 0
-                                OR LOWER(COALESCE(ctl.origin_class, '')) IN ('external_tainted', 'unknown')
+                                OR LOWER(COALESCE(ctl.origin_class, '')) IN ('', 'external_tainted', 'unknown')
                            THEN 1
                            ELSE 0
                        END

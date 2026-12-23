@@ -3326,10 +3326,20 @@ async def _handle_task_response(
             )
         ]
 
-    # Claim terminal state atomically in the same serialized task-lane operation as
-    # writing the subtask result and recording parent taint, so a lost race against a
-    # concurrent watchdog, cancellation, or duplicate response leaves no rejected answer
-    # and never falsely taints the parent task.
+    # Commit answer, history/plan, parent taint, and terminal state inside ONE serialized
+    # task-lane operation so no concurrent writer can interleave between the terminal check
+    # and the transition, while writing answer and taint BEFORE the terminal transition so
+    # a failed write or process stop leaves the subtask non-terminal and safely redeliverable.
+    allowed_from_states = {
+        ProgressState.ACCEPTED,
+        ProgressState.IN_PROGRESS,
+        ProgressState.WAITING,
+        ProgressState.PAUSED,
+        ProgressState.PARTIAL,
+        ProgressState.RETRYING,
+        ProgressState.UNDEFINED,
+    }
+
     def _commit_subtask_response_atomically() -> tuple[str, Any]:
         current = self.task_manager.get_task_info(subtask_id)
         if current is None or current.state in {
@@ -3342,32 +3352,9 @@ async def _handle_task_response(
         if self.task_manager.is_execution_cancelled(subtask_id):
             return ("cancelled", None)
 
-        if self.task_manager.is_terminal_state(next_state):
-            transitioned = self.task_manager.runtime_operations_coordinator.try_transition_task_state(
-                subtask_id,
-                allowed_from={
-                    ProgressState.ACCEPTED,
-                    ProgressState.IN_PROGRESS,
-                    ProgressState.WAITING,
-                    ProgressState.PAUSED,
-                    ProgressState.PARTIAL,
-                    ProgressState.RETRYING,
-                    ProgressState.UNDEFINED,
-                },
-                to_state=next_state,
-                timestamp=next_state_timestamp,
-                reason="Delegated subtask response arrived.",
-                event_id=self.get_runtime_coordinator().replay_event_id,
-                source="coordinator",
-            )
-            if not transitioned:
-                return ("transition_rejected", None)
-        else:
-            self.task_manager.update_main_task_state(
-                subtask_id,
-                next_state,
-                next_state_timestamp,
-            )
+        will_terminalize = self.task_manager.is_terminal_state(next_state)
+        if will_terminalize and current.state not in allowed_from_states:
+            return ("transition_rejected", None)
 
         updated = self.task_manager.update_task_result(
             subtask_id,
@@ -3423,21 +3410,39 @@ async def _handle_task_response(
                 task_id=parent_task_id,
             )
 
+        if will_terminalize:
+            transitioned = self.task_manager.runtime_operations_coordinator.try_transition_task_state(
+                subtask_id,
+                allowed_from=allowed_from_states,
+                to_state=next_state,
+                timestamp=next_state_timestamp,
+                reason="Delegated subtask response arrived.",
+                event_id=self.get_runtime_coordinator().replay_event_id,
+                source="coordinator",
+            )
+            if not transitioned:
+                return ("transition_rejected", None)
+        else:
+            self.task_manager.update_main_task_state(
+                subtask_id,
+                next_state,
+                next_state_timestamp,
+            )
+
         return ("committed", updated)
 
     commit_status, subtask_info = await self.task_manager.operations_runtime.run(
         _commit_subtask_response_atomically
     )
     if commit_status != "committed" or subtask_info is None:
-        if commit_status in {"already_terminal", "transition_rejected", "cancelled"}:
-            self.logger.warning(
-                "[%s] Dropped late subtask response because subtask became terminal during offload/compression. "
-                "event=late_subtask_response_dropped_after_offload subtask_id=%s parent_task_id=%s reason=%s",
-                self.id,
-                subtask_id,
-                parent_task_id,
-                commit_status,
-            )
+        self.logger.warning(
+            "[%s] Dropped subtask response commit without terminalizing subtask. "
+            "event=subtask_response_commit_dropped subtask_id=%s parent_task_id=%s reason=%s",
+            self.id,
+            subtask_id,
+            parent_task_id,
+            commit_status,
+        )
         return
     await _attach_offloaded_worker_handle(
         self,

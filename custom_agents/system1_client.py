@@ -62,25 +62,41 @@ _SYSTEM1_PEM_BLOCK_RE = re.compile(
     r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----[\s\S]*?(?:-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----|$)",
     re.IGNORECASE,
 )
+_SYSTEM1_PEM_ORPHAN_END_RE = re.compile(
+    r"^[\s\S]*?-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----",
+    re.IGNORECASE,
+)
 _SYSTEM1_EXTRA_SECRET_RE = re.compile(
     r"(?i)"
     r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
-    r"|\bauthorization\s*:\s*(?:bearer|basic)\s+\S+"
+    r'|["\']?\bauthorization["\']?\s*[:=]\s*["\']?(?:bearer|basic)\s+[^\s"\',}\]]+["\']?'
     r"|\bbearer\s+[A-Za-z0-9._~+/=-]{12,}"
-    r"|\b(?:password|passwd|passphrase|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|secret)\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)"
+    r'|(?<![A-Za-z0-9_])["\']?[A-Za-z0-9_-]*(?:password|passwd|passphrase|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|client[_-]?secret|secret[_-]?key|private[_-]?key|secret|token)["\']?\s*[:=]\s*(?:"[^"\n]*"|\'[^\'\n]*\'|[^\s,}\]]+)'
 )
 _CACHE_LOCK = threading.Lock()
 _FALLBACK_WARN_EVERY = 5
 _MAX_CACHED_SYSTEM1_MODELS = 8
 
 
+def redact_system1_pem_blocks(value: str) -> str:
+    """Scrub complete or truncated PEM private key blocks before slicing chunks."""
+
+    text = str(value or "")
+    if not text or "private key" not in text.lower():
+        return text
+    text = _SYSTEM1_PEM_BLOCK_RE.sub("[REDACTED]", text)
+    if "end " in text.lower() and "private key" in text.lower():
+        text = _SYSTEM1_PEM_ORPHAN_END_RE.sub("[REDACTED]", text)
+    return text
+
+
 def redact_system1_excerpt_text(value: str) -> str:
-    """Scrub provider tokens and common credential patterns before sending text to System 1."""
+    """Scrub provider tokens, PEM blocks, and env/JSON/header credentials before sending text to System 1."""
 
     text = str(value or "")
     if not text:
         return ""
-    text = _SYSTEM1_PEM_BLOCK_RE.sub("[REDACTED]", text)
+    text = redact_system1_pem_blocks(text)
     text = redact_text(text)
     text = _SYSTEM1_EXTRA_SECRET_RE.sub("[REDACTED]", text)
     return text
@@ -864,6 +880,7 @@ __all__ = [
     "is_system1_available",
     "parse_system1_settings",
     "redact_system1_excerpt_text",
+    "redact_system1_pem_blocks",
     "resolve_system1_target",
     "select_system1_model",
 ]

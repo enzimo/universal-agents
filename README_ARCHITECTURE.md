@@ -11057,11 +11057,12 @@ direct database connections or widening trust boundaries:
   runs off-lane System 1 executive compression
   (`compress_offloaded_worker_response_async`, bounded by
   `llm.system1.worker_compression_timeout_ms`, default 2,500 ms) **after** the
-  raw artifact is already saved, and `_handle_task_response` atomically claims
-  the subtask's terminal state (`try_transition_task_state`) in the same
-  serialized task-lane operation before committing the digest and parent task
-  taint so a lost race against a watchdog, cancellation, or duplicate response
-  leaves no rejected answer or false parent taint. The formatted digest
+  raw artifact is already saved, and `_handle_task_response` commits the
+  digest, parent task taint, and subtask terminal transition
+  (`try_transition_task_state`) in one serialized task-lane operation (checking
+  terminal/cancellation eligibility before writing, and writing answer and
+  taint before the terminal transition so a failed write leaves the subtask
+  redeliverable while concurrent writers cannot interleave). The formatted digest
   (`summary_mode: "system1_executive_digest"`, structurally fenced with
   `<worker_response_digest>` and monotonic `untrusted_external_content="true"`
   plus parent task taint propagation whenever the worker response was tainted)

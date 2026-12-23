@@ -40,6 +40,7 @@ from custom_agents.system1_client import (
     invoke_system1_json_async,
     is_personal_bundle_active,
     redact_system1_excerpt_text,
+    redact_system1_pem_blocks,
     resolve_system1_target,
 )
 from custom_agents.token_estimation import count_text_tokens, estimate_tokens, truncate_to_token_budget
@@ -982,10 +983,13 @@ def select_worker_response_compression_input(
     character coverage so the digest explicitly discloses unread portions.
     """
 
-    text = str(raw_text or "")
-    original_chars = len(text)
+    raw = str(raw_text or "")
+    original_chars = len(raw)
+    # Scrub full PEM private key blocks BEFORE cutting head/middle/tail chunks so a
+    # closing excerpt that lands inside a multi-line key body never leaks key material.
+    text = redact_system1_pem_blocks(raw)
     budget = max(1000, int(max_input_chars))
-    if original_chars <= budget:
+    if len(text) <= budget:
         return WorkerCompressionInputSlice(
             text=redact_system1_excerpt_text(text),
             input_chars_read=original_chars,
@@ -998,10 +1002,10 @@ def select_worker_response_compression_input(
     headings_budget = max(400, budget - head_chars - tail_chars - 200)
 
     head_raw = text[:head_chars]
-    head_cut = head_chars < original_chars and not text[head_chars].isspace()
+    head_cut = head_chars < len(text) and not text[head_chars].isspace()
     head_clean = _redact_bounded_chunk(head_raw, cut_end=head_cut)
 
-    tail_start = max(head_chars, original_chars - tail_chars)
+    tail_start = max(head_chars, len(text) - tail_chars)
     tail_raw = text[tail_start:]
     tail_cut = tail_start > 0 and not text[tail_start - 1].isspace()
     tail_clean = _redact_bounded_chunk(tail_raw, cut_start=tail_cut)

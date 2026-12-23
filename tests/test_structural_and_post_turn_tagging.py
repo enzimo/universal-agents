@@ -1601,10 +1601,18 @@ def test_excerpt_scrubs_common_credentials_and_github_reserved_routes_skipped() 
     """Verify common credential patterns are scrubbed in post-turn excerpts, reserved GitHub paths emit no repo tags, and search_past_threads documents structural prefixes."""
     from custom_tools.providers.context_memory import search_past_threads
 
-    # 1. All 5 common credential formats scrubbed in build_bounded_redacted_excerpt.
+    # 1. All common credential formats (env, JSON, headers, tokens, PEM/orphan-END PEM) scrubbed while ordinary prose stays intact.
     pem_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbodydata\n-----END RSA PRIVATE KEY-----"
     raw_secret_text = (
+        "The token budget is 400 tokens. "
         "password: superSecretValue99 "
+        "DB_PASSWORD=dbHunter2 "
+        "OPENAI_API_KEY=openaiSecret77 "
+        "AWS_SECRET_ACCESS_KEY=awsSecretAccess99 "
+        '{"password": "jsonPass88"} '
+        "{'api_key': 'singleKey66'} "
+        '"Authorization": "Bearer quotedAuth55" '
+        "token=bareTok44 "
         "aws=AKIAIOSFODNN7EXAMPLE "
         "Authorization: Bearer myTopSecretBearerToken123456 "
         "api_key=my_custom_api_key_98765 "
@@ -1613,6 +1621,13 @@ def test_excerpt_scrubs_common_credentials_and_github_reserved_routes_skipped() 
     scrubbed = build_bounded_redacted_excerpt(raw_secret_text, max_chars=900)
     for leaked in (
         "superSecretValue99",
+        "dbHunter2",
+        "openaiSecret77",
+        "awsSecretAccess99",
+        "jsonPass88",
+        "singleKey66",
+        "quotedAuth55",
+        "bareTok44",
         "AKIAIOSFODNN7EXAMPLE",
         "myTopSecretBearerToken123456",
         "my_custom_api_key_98765",
@@ -1621,6 +1636,12 @@ def test_excerpt_scrubs_common_credentials_and_github_reserved_routes_skipped() 
     ):
         assert leaked not in scrubbed
     assert "[REDACTED]" in scrubbed
+    assert "The token budget is 400 tokens." in scrubbed
+
+    orphan_pem_chunk = "MIIEowIBAAKCAQEAorphanKeyLine\n-----END RSA PRIVATE KEY-----\nsafe trailing note"
+    scrubbed_orphan = build_bounded_redacted_excerpt(orphan_pem_chunk, max_chars=400)
+    assert "MIIEowIBAAKCAQEAorphanKeyLine" not in scrubbed_orphan
+    assert "safe trailing note" in scrubbed_orphan
 
     # 2. Reserved GitHub first path segments emit zero repo: tags while real repos/PRs extract cleanly.
     reserved_urls = [

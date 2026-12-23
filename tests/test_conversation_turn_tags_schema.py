@@ -57,6 +57,7 @@ def _seed_turn(
     task_id: str,
     owner: str = ALICE,
     subject: str = "Weekly update",
+    task_status: str = "completed",
 ) -> int:
     repo.ensure_thread(
         conversation_id=conversation_id,
@@ -78,7 +79,7 @@ def _seed_turn(
         requester_id=owner,
         correlation_id=f"corr_{task_id}",
         problem_text=subject,
-        task_status="completed",
+        task_status=task_status,
         owner_canonical_user_id=owner,
     )
     return int(turn["turn_index"])
@@ -286,6 +287,15 @@ def test_tag_precedence_monotonic_taint_carrier_only_flags_and_cascades(tmp_path
 
     turn_1 = _seed_turn(repo, conversation_id="conv_a", task_id="task_a1", owner=ALICE, subject="Thanks!")
     turn_2 = _seed_turn(repo, conversation_id="conv_a", task_id="task_a2", owner=ALICE, subject="PR review")
+    repo.update_turn_completion(
+        task_id="task_a2",
+        task_status="completed",
+        final_answer_text="Reviewed PR cleanly.",
+        turn_summary_text="PR review complete.",
+        origin_class="person",
+        external_content_tainted=False,
+        taint_sources=[],
+    )
 
     # Ephemeral chatter turn with tags=[] stores signal_flags on carrier row only.
     chatter_flags = {
@@ -843,6 +853,17 @@ def test_taint_propagation_for_tag_turn_tool_upgraded_rows_expected_task_id_and_
         external_content_tainted=False,
         taint_sources=[],
     )
+    # Pre-upgrade completed turn whose origin_class defaulted to '' (empty string).
+    t_blank_done = _seed_turn(repo, conversation_id="conv_upg", task_id="task_blank_done", owner=ALICE)
+    repo.update_turn_completion(
+        task_id="task_blank_done",
+        task_status="completed",
+        final_answer_text="pre-upgrade answer",
+        turn_summary_text="pre-upgrade summary",
+        origin_class="",
+        external_content_tainted=False,
+        taint_sources=[],
+    )
 
     # Simulate upgraded pre-v0.11.1 rows where from_tainted_turn defaulted to 0 via raw SQL insert.
     with repo._write() as conn:
@@ -850,6 +871,7 @@ def test_taint_propagation_for_tag_turn_tool_upgraded_rows_expected_task_id_and_
             (t_clean, "clean-legacy-tag"),
             (t_tainted, "tainted-legacy-tag"),
             (t_unknown, "unknown-legacy-tag"),
+            (t_blank_done, "blank-origin-legacy-tag"),
         ):
             conn.execute(
                 """
@@ -877,7 +899,38 @@ def test_taint_propagation_for_tag_turn_tool_upgraded_rows_expected_task_id_and_
         "clean-legacy-tag": False,
         "tainted-legacy-tag": True,
         "unknown-legacy-tag": True,
+        "blank-origin-legacy-tag": True,
     }
+
+    # tag_turn on a completed blank-origin turn marks it tainted, whereas an in-progress
+    # blank-origin turn (origin_class='' before completion) is NOT permanently tainted.
+    t_blank_inflight = _seed_turn(
+        repo,
+        conversation_id="conv_upg",
+        task_id="task_blank_inflight",
+        owner=ALICE,
+        task_status="in_progress",
+    )
+    done_tag = repo.tag_turn(
+        conversation_id="conv_upg",
+        turn_index=t_blank_done,
+        tag="blank-done-manual",
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="agent_tool",
+        tag_kind="manual",
+    )
+    assert done_tag["from_tainted_turn"] is True
+    inflight_tag = repo.tag_turn(
+        conversation_id="conv_upg",
+        turn_index=t_blank_inflight,
+        tag="inflight-manual",
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="agent_tool",
+        tag_kind="manual",
+    )
+    assert inflight_tag["from_tainted_turn"] is False
 
     # 2. _tag_turn tool propagates BOTH target-turn taint and active-task taint.
     repo.record_task_provenance_taint(
