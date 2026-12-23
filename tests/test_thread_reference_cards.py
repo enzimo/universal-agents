@@ -1805,11 +1805,18 @@ def test_focused_conversation_taint_zero_turn_fail_closed_and_unpersisted_taint(
             base_snapshot_json=None,
             delta_rev=0,
             deltas=[],
+            thread_compaction_update={
+                "compaction_state": {"compactor_type": "heuristic_sliding_window"},
+            },
         )
     assert all(int(ep.get("epoch_index") or 0) > 1 for ep in store.list_context_epochs(creator_tainted_cid))
     latest_creator_ep = store.get_latest_context_epoch(creator_tainted_cid)
     assert isinstance(latest_creator_ep, dict)
-    assert latest_creator_ep["rehydration_manifest"].get("entries") == [{"storage_path": "outputs/cite_21.txt"}]
+    wrapped_manifest = latest_creator_ep["rehydration_manifest"]
+    assert wrapped_manifest.get("entries") == [{"storage_path": "outputs/cite_21.txt"}]
+    assert wrapped_manifest.get("external_content_tainted") is True
+    assert "focused_creator_task:t_focus_call" in (wrapped_manifest.get("taint_sources") or ())
+    assert wrapped_manifest.get("source_conversation_id") == "conv_src_clean"
     assert store.get_thread_reference_snapshot(creator_tainted_cid)["external_content_tainted"] is True
     creator_search = store.search_past_threads(
         owner_canonical_user_id=ALICE,
