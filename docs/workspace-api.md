@@ -102,11 +102,20 @@ Stable error codes:
 - `thread_archived` (`409`): message sent to an archived thread.
 - `thread_saved` (`409`): message sent to a locked saved Knowledge Ask thread
   (also includes `saved_knowledge_page` and `saved_knowledge_url`).
+- `gone` (`410`): requested resource is no longer available.
+- `payload_too_large` (`413`): request body exceeds the gateway's maximum size
+  limit.
+- `unsupported_media_type` (`415`): unsupported media type on the request.
+- `unprocessable_entity` (`422`): semantically invalid payload (for example an
+  unacceptable `knowledge_view` on `POST /api/workspace/chat`).
 - `service_unavailable` (`503`): required backend service is unavailable.
 - `session_capacity_exceeded` (`503`): global workspace session limit reached.
 - `timeout` (`504`): downstream team service timed out.
 - `internal_error` (`500`): unexpected server failure (internal details are
   logged server-side and omitted from the response).
+- `error` (any other `4xx`/`5xx` status): fallback code for HTTP statuses not
+  listed above; clients should handle unknown codes by HTTP status code rather
+  than failing deserialization on a closed enum.
 
 ## Endpoints
 
