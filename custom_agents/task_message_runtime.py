@@ -557,6 +557,11 @@ def _history_has_credential_event(
     )
 
 
+PEER_QUESTION_RETRY_INITIAL_DELAY_SECONDS = 15.0
+PEER_QUESTION_RETRY_MAX_DELAY_SECONDS = 60.0
+PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS = 4
+
+
 def _fetch_archived_task_history(get_entries: Any, parent_task_id: str) -> Any:
     try:
         sig = inspect.signature(get_entries)
@@ -1295,14 +1300,14 @@ async def _handle_task_query_for_parent(
                 if is_transient_provider_error:
                     outbox_cfg = getattr(self, "turn_action_outbox", None)
                     raw_max_attempts = (
-                        outbox_cfg.get("max_auto_attempts", 4)
+                        outbox_cfg.get("max_auto_attempts", PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS)
                         if isinstance(outbox_cfg, dict)
-                        else 4
+                        else PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS
                     )
                     try:
                         max_peer_attempts = max(1, int(raw_max_attempts))
                     except (TypeError, ValueError):
-                        max_peer_attempts = 4
+                        max_peer_attempts = PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS
                     prior_meta = await asyncio.to_thread(
                         load_trusted_peer_question_metadata,
                         self,
@@ -1313,18 +1318,15 @@ async def _handle_task_query_for_parent(
                         if isinstance(prior_meta, dict)
                         else 0
                     )
-                    # Use a dedicated 15s -> 30s -> 60s peer-turn retry schedule (105s total wait
-                    # across 4 attempts before closing on the 4th failure) so a 1-minute provider
-                    # rate limit does not close a colleague's question prematurely; do not inherit
-                    # the short 2s transport outbox retry delay unless explicitly overridden via
-                    # peer_question_retry_delay_seconds.
-                    base_peer_delay = 15.0
-                    if isinstance(outbox_cfg, dict) and "peer_question_retry_delay_seconds" in outbox_cfg:
-                        try:
-                            base_peer_delay = max(0.0, float(outbox_cfg["peer_question_retry_delay_seconds"]))
-                        except (TypeError, ValueError):
-                            base_peer_delay = 15.0
-                    planned_delay = float(min(60.0, base_peer_delay * (2 ** max(0, prior_count))))
+                    # Fixed 15s -> 30s -> 60s peer-turn retry schedule (105s total wait
+                    # across 4 attempts before closing on the 4th failure) so a 1-minute
+                    # provider rate limit does not close a colleague's question prematurely.
+                    planned_delay = float(
+                        min(
+                            PEER_QUESTION_RETRY_MAX_DELAY_SECONDS,
+                            PEER_QUESTION_RETRY_INITIAL_DELAY_SECONDS * (2 ** max(0, prior_count)),
+                        )
+                    )
                     attempts, should_retry, retry_delay = await asyncio.to_thread(
                         record_trusted_peer_question_retry_attempt,
                         self,

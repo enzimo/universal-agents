@@ -807,7 +807,7 @@ async def test_default_context_engine_attaches_research_brief_in_layer4_preservi
 
 
 def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_path: Path) -> None:
-    """Offloaded tool results saved via real ToolResultArtifactStorage render inspect_tool_result_artifact paths that open cleanly."""
+    """Offloaded tool results saved via TaskAwareWorkspaceStorage render exact openable paths even past 200 chars, or omit paths cleanly under tight budgets."""
     import json as _json
     import re as _re
 
@@ -816,7 +816,15 @@ def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_pa
     from custom_tools.tool_result_artifact_tools import inspect_tool_result_artifact
     from ua_kernel.instance_layout import InstanceLayout
 
-    layout = InstanceLayout.at(tmp_path / "instance")
+    # Build a deeply nested instance directory so real manifest paths exceed 220 characters
+    # regardless of tmp_path length on the host running pytest.
+    deep_instance_root = (
+        tmp_path
+        / "operator_workspace_root_directory"
+        / "production_universal_agents_deployment"
+        / "team_research_instance_storage_folder"
+    )
+    layout = InstanceLayout.at(deep_instance_root)
     ws_dir = tmp_path / "workspace"
     tm = TaskManager(db_path=str(tmp_path / "tm_real_tool_results.db"))
     repo = create_artifact_repository(_sqlite_settings(tmp_path, "real_tool_results_artifacts.db"))
@@ -828,6 +836,7 @@ def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_pa
         artifact_repository=repo,
     )
 
+    long_task_id = "sub_tr_12345678-9abc-def0-1234-56789abcdef0"
     handoff = WorkerHandoffPacketV1(
         root_task_id="root_tr_1",
         parent_task_id="root_tr_1",
@@ -836,7 +845,7 @@ def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_pa
         contract_summary="Intent: Compare crawl4ai docs",
     )
     task = Task(
-        task_id="sub_tr_1",
+        task_id=long_task_id,
         parent_task_id="root_tr_1",
         task_type=MessageMetaType.REQUEST,
         problem_statement="Compare crawl4ai docs",
@@ -851,6 +860,7 @@ def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_pa
     tm.add_task(task, header, meta, owner_person_id="person_alice")
 
     written_manifests: list[str] = []
+    written_ids: list[str] = []
     for idx in range(1, 4):
         saved = storage.write_artifact(
             result={"content": [{"text": f"Crawl4AI markdown page {idx} content"}]},
@@ -858,16 +868,19 @@ def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_pa
                 "team_id": "team_res",
                 "agent_id": "researcher_1",
                 "named_agent_type": "WebResearchAgent",
-                "task_id": "sub_tr_1",
+                "task_id": long_task_id,
                 "conversation_id": "worker_conv_tr_1",
                 "owner_canonical_user_id": "person_alice",
             },
             tool_name="crawl4ai_md",
-            tool_use_id=f"tu_c4_{idx}",
+            tool_use_id=f"tu_c4_call_identifier_{idx}",
             reason="oversized_tool_result",
             details={"bytes": 4096},
         )
-        written_manifests.append(str(saved["artifact_manifest_path"]))
+        manifest_str = str(saved["artifact_manifest_path"])
+        assert len(manifest_str) > 220, f"Expected >220 char manifest path, got {len(manifest_str)}"
+        written_manifests.append(manifest_str)
+        written_ids.append(str(saved["artifact_id"]))
 
     engine = DefaultContextEngine(
         agent_id="researcher_1",
@@ -893,19 +906,21 @@ def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_pa
             incoming_header=header,
             incoming_meta=meta,
             identity_meta=meta,
-            execution_task_id="sub_tr_1",
+            execution_task_id=long_task_id,
             incoming_message_json="{}",
         )
     )
     brief = asm.research_sources_brief_text
     assert brief.startswith('<research_sources_brief read_only="true">')
     assert "(manifest.json)" not in brief
-    matches = _re.findall(r"inspect_tool_result_artifact:\s*([^\)]+manifest\.json)", brief)
+    assert "…" not in brief
+    matches = _re.findall(r"inspect_tool_result_artifact:\s*([^\)]+)", brief)
     assert len(matches) >= 1
+    for shown in matches:
+        assert shown.strip() in written_manifests
     shown_manifest = matches[-1].strip()
-    assert shown_manifest in written_manifests
 
-    # Open the exact path shown in the brief using the real inspect_tool_result_artifact tool!
+    # Open the exact >220-char path shown in the brief using the real inspect_tool_result_artifact tool!
     fake_agent_for_tool = SimpleNamespace(
         id="researcher_1",
         team_id="team_res",
@@ -917,7 +932,7 @@ def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_pa
     )
     token = _agent_ctx.set(fake_agent_for_tool)
     try:
-        with task_work("sub_tr_1"):
+        with task_work(long_task_id):
             inspected = inspect_tool_result_artifact(manifest_path=shown_manifest, action="manifest")
     finally:
         _agent_ctx.reset(token)
@@ -928,3 +943,22 @@ def test_research_brief_real_tool_result_artifacts_open_with_inspect_tool(tmp_pa
     body = _json.loads(raw_content[0]["text"])
     assert body["status"] == "success"
     assert body["manifest_path"] == shown_manifest
+
+    # Under a tight token budget where the >220-char path cannot fit, the brief omits the path and
+    # tool name cleanly (never emitting a truncated path) while keeping the artifact id and tool label.
+    state = build_research_sources_state(
+        task=task,
+        task_manager=tm,
+        artifact_repository=repo,
+        team_id="team_res",
+        verified_person="person_alice",
+        scope=workspace_scope(ws_dir, "person_alice"),
+        tool_results_dir=layout.tool_results_dir,
+    )
+    tight_brief, tight_tokens = render_research_sources_brief(state, max_tokens=60)
+    assert tight_brief
+    assert tight_tokens <= 60
+    assert "…" not in tight_brief
+    assert "inspect_tool_result_artifact" not in tight_brief
+    assert written_ids[-1] in tight_brief
+    assert "crawl4ai_md" in tight_brief

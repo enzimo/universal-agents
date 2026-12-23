@@ -123,13 +123,23 @@ def _clean_text(value: object, *, max_chars: int = 160) -> str:
     return sanitize_single_line_metadata(neutralized, fallback="", max_chars=max_chars)
 
 
+def _clean_exact_path(raw: str) -> str:
+    """Return ``raw`` unchanged when single-line and printable, never truncating with an ellipsis."""
+    cleaned = str(raw or "").strip()
+    if not cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return ""
+    if "<" in cleaned or ">" in cleaned:
+        return ""
+    return cleaned
+
+
 def _safe_artifact_rel_path(
     raw_path: object,
     *,
     scope: Optional[WorkspaceScope] = None,
     tool_results_dir: Optional[Path] = None,
 ) -> tuple[str, str]:
-    """Return ``(inspect_tool, safe_path)`` for an artifact path without leaking unrelated host paths."""
+    """Return ``(inspect_tool, exact_path)`` without ever truncating paths or leaking unrelated host paths."""
     cleaned = str(raw_path or "").strip()
     if not cleaned or "\x00" in cleaned:
         return "", ""
@@ -139,25 +149,21 @@ def _safe_artifact_rel_path(
             try:
                 resolved_tr = tool_results_dir.resolve()
                 if is_within_roots(p, (resolved_tr,)):
-                    return (
-                        "inspect_tool_result_artifact",
-                        sanitize_single_line_metadata(str(p.resolve()), fallback="", max_chars=200),
-                    )
+                    exact = _clean_exact_path(str(p.resolve()))
+                    return ("inspect_tool_result_artifact", exact) if exact else ("", "")
             except OSError:
                 pass
         if scope is not None and is_within_roots(p, scope.roots):
             try:
-                rel = str(p.resolve().relative_to(scope.home.resolve()))
-                return (
-                    "web_artifact_inspect",
-                    sanitize_single_line_metadata(rel, fallback="", max_chars=140),
-                )
+                exact_rel = _clean_exact_path(str(p.resolve().relative_to(scope.home.resolve())))
+                return ("web_artifact_inspect", exact_rel) if exact_rel else ("", "")
             except ValueError:
                 pass
         return "", ""
     if ".." in p.parts:
         return "", ""
-    return "", sanitize_single_line_metadata(cleaned, fallback="", max_chars=140)
+    exact = _clean_exact_path(cleaned)
+    return ("", exact) if exact else ("", "")
 
 
 def _extract_urls_and_query_from_call(call: Mapping[str, Any]) -> tuple[list[str], Optional[str]]:
@@ -537,12 +543,12 @@ def _format_source_line(entry: ResearchSourceEntry) -> str:
     return f"- [{tool}: {status}] {target}{extra}{note}"
 
 
-def _format_artifact_line(entry: ResearchArtifactEntry) -> str:
+def _format_artifact_line(entry: ResearchArtifactEntry, *, include_path: bool = True) -> str:
     aid = sanitize_single_line_metadata(entry.artifact_id, fallback="artifact", max_chars=64)
     label = _clean_text(entry.label or entry.kind, max_chars=64)
-    if entry.path and entry.inspect_tool:
+    if include_path and entry.path and entry.inspect_tool:
         path_part = f" ({entry.inspect_tool}: {entry.path})"
-    elif entry.path:
+    elif include_path and entry.path:
         path_part = f" ({entry.path})"
     else:
         path_part = ""
@@ -557,16 +563,17 @@ def _fit_section_items(
     *,
     existing_overflow: int,
     try_add: Callable[[Sequence[str]], bool],
-) -> None:
+) -> bool:
     if not item_lines:
-        return
+        return False
     for keep_count in range(len(item_lines), 0, -1):
         omitted = existing_overflow + (len(item_lines) - keep_count)
         block = [heading, *item_lines[-keep_count:]]
         if omitted:
             block.append(f"- (+{omitted} more)")
         if try_add(block):
-            return
+            return True
+    return False
 
 
 def render_research_sources_brief(
@@ -623,13 +630,22 @@ def render_research_sources_brief(
         )
 
     if state.artifacts:
-        artifact_lines = [_format_artifact_line(a) for a in state.artifacts]
-        _fit_section_items(
+        artifact_lines = [_format_artifact_line(a, include_path=True) for a in state.artifacts]
+        if not _fit_section_items(
             "Saved research artifacts:",
             artifact_lines,
             existing_overflow=state.artifacts_overflow,
             try_add=_try_add,
-        )
+        ):
+            # If the full inspectable paths exceed remaining budget, omit path and tool name
+            # cleanly instead of ever truncating a path into an unopenable string.
+            compact_lines = [_format_artifact_line(a, include_path=False) for a in state.artifacts]
+            _fit_section_items(
+                "Saved research artifacts:",
+                compact_lines,
+                existing_overflow=state.artifacts_overflow,
+                try_add=_try_add,
+            )
 
     if not body_lines:
         return "", 0
