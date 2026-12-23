@@ -934,6 +934,43 @@ class GatewayTranscriptService:
             stream.latest_event_sequence,
         )
 
+    def event_cursor_for_sequence(
+        self,
+        event_sequence: int,
+        *,
+        reference_cursor: str | None = None,
+    ) -> str:
+        """Build a durable event cursor for one exact ``event_sequence`` without extra DB reads."""
+
+        stream_id: str | None = None
+        if reference_cursor:
+            payload = self._decode_payload(reference_cursor)
+            if payload.get("kind") != "events":
+                raise TranscriptCursorError("Event cursor kind is invalid.")
+            raw_stream = payload.get("stream")
+            if isinstance(raw_stream, str) and raw_stream:
+                stream_id = raw_stream
+        if not stream_id:
+            stream_id = self._repository.get_transcript_stream_state().stream_id
+        return self._encode_event_cursor(stream_id, max(0, int(event_sequence)))
+
+    def cursor_sequence(self, cursor: str) -> int:
+        """Return the durable integer sequence encoded inside a transcript event cursor."""
+
+        payload = self._decode_payload(cursor)
+        if payload.get("kind") != "events":
+            raise TranscriptCursorError("Event cursor kind is invalid.")
+        raw_sequence = payload.get("sequence")
+        if isinstance(raw_sequence, bool) or not isinstance(raw_sequence, (int, str)):
+            raise TranscriptCursorError("Event cursor sequence is invalid.")
+        try:
+            sequence = int(raw_sequence)
+        except ValueError as exc:
+            raise TranscriptCursorError("Event cursor sequence is invalid.") from exc
+        if sequence < 0:
+            raise TranscriptCursorError("Event cursor sequence is invalid.")
+        return sequence
+
     @staticmethod
     def safe_presentation_text(*, content: str, message_type: str) -> str:
         return _SENSITIVE_RESPONSE_TEXT.get(message_type, content)

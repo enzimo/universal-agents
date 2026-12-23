@@ -294,6 +294,15 @@ class _FakeGateway:
     def resolve_web_token(self, raw_token: str):
         return self.resolve_web_user_token(raw_token)
 
+    def resolve_web_token_with_id(self, raw_token: str):
+        resolved = self.resolve_web_token(raw_token)
+        if resolved is None:
+            return None
+        return resolved, f"fake_tok_{raw_token}"
+
+    def is_web_user_token_active(self, canonical_user_id: str, token_id: str) -> bool:
+        return bool(token_id) and self.is_web_chat_user_active(canonical_user_id)
+
     def get_web_chat_appearance(self, canonical_user_id: str):
         record = self.state_store.identity_repository.get_gateway_user_appearance(
             canonical_user_id

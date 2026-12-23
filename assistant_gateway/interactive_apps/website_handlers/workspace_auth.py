@@ -9,9 +9,15 @@ Workspace bearer sessions are strictly isolated from browser Web Chat sessions
   user's cap evicts only that user's oldest session, and hitting the global cap
   (``MAX_WORKSPACE_SESSIONS``) refuses new issuance with 503 instead of evicting
   other users.
-- Underlying UA Web Chat token revocation is rechecked via a read-only lookup
-  on ``GET /api/workspace/session`` and at a bounded interval on regular calls
-  and SSE ticks, revoking every workspace session bound to that token.
+- Every workspace session requires a non-empty ``source_token_id`` tying it to
+  the issuing UA Web Chat token (fail-closed). Underlying token standing is
+  checked off the asyncio event loop by ``check_request_standing`` (invoked from
+  the ``check_signed_in_person`` middleware) on ``GET /api/workspace/session``
+  and at a bounded interval on regular calls; ``require_workspace_session``
+  consumes that middleware answer without touching the database on the loop.
+- Calling ``require_workspace_session`` without a prior middleware check (for
+  example on subsequent ticks of a long-lived SSE stream) performs synchronous
+  database I/O and MUST run in a worker thread (``asyncio.to_thread``).
 - Route contexts always use ``chat_id=WEB_CHAT_CHAT_ID`` ('web-chat') over an
   existing owner-verified Web Chat thread and never fabricate synthetic session
   keys.
@@ -50,6 +56,7 @@ WORKSPACE_SESSION_TTL_SECONDS = _WEB_CHAT_SESSION_TTL_SECONDS
 MAX_WORKSPACE_SESSIONS = 1024
 MAX_SESSIONS_PER_USER = 16
 DEFAULT_TOKEN_RECHECK_INTERVAL_SECONDS = 60.0
+WORKSPACE_SESSION_PATH = "/api/workspace/session"
 
 
 class WorkspaceSessionCapacityError(RuntimeError):
@@ -64,7 +71,7 @@ class WorkspaceSession:
     display_name: str | None
     expires_at: float
     created_at: float
-    source_token_id: str | None = None
+    source_token_id: str
     last_token_check_at: float = 0.0
 
 
@@ -97,19 +104,25 @@ class WorkspaceSessionStore:
         *,
         canonical_user_id: str,
         display_name: str | None,
-        source_token_id: str | None = None,
+        source_token_id: str,
     ) -> tuple[str, WorkspaceSession]:
-        """Issue a new bearer token, enforcing per-user and global session caps."""
+        """Issue a new bearer token, enforcing non-empty source_token_id and session caps."""
 
+        normalized_user = str(canonical_user_id or "").strip()
+        normalized_source_token = str(source_token_id or "").strip()
+        if not normalized_user:
+            raise ValueError("Workspace sessions require a canonical_user_id.")
+        if not normalized_source_token:
+            raise ValueError("Workspace sessions require a non-empty source_token_id.")
         now = float(self._clock())
         raw_token = f"{WORKSPACE_BEARER_PREFIX}{secrets.token_urlsafe(32)}"
         digest = _token_digest(raw_token)
         session = WorkspaceSession(
-            canonical_user_id=canonical_user_id,
+            canonical_user_id=normalized_user,
             display_name=display_name,
             expires_at=float(int(now) + self._ttl_seconds),
             created_at=now,
-            source_token_id=source_token_id,
+            source_token_id=normalized_source_token,
             last_token_check_at=now,
         )
         with self._lock:
@@ -117,7 +130,7 @@ class WorkspaceSessionStore:
             user_digests = [
                 (item.created_at, key)
                 for key, item in self._sessions.items()
-                if item.canonical_user_id == canonical_user_id
+                if item.canonical_user_id == normalized_user
             ]
             if len(user_digests) >= self._max_sessions_per_user:
                 user_digests.sort()
@@ -129,7 +142,7 @@ class WorkspaceSessionStore:
                     "Workspace session capacity reached; refusing new session without "
                     "evicting other users. event=workspace_api_session_capacity_exceeded "
                     "canonical_user_id=%s active_sessions=%d max_sessions=%d",
-                    canonical_user_id,
+                    normalized_user,
                     len(self._sessions),
                     self._max_sessions,
                 )
@@ -155,7 +168,9 @@ class WorkspaceSessionStore:
                 return None
             return session
 
-    def touch_token_check(self, raw_token: str, *, checked_at: float | None = None) -> None:
+    def touch_token_check(
+        self, raw_token: str, *, checked_at: float | None = None
+    ) -> None:
         """Record when the underlying UA Web Chat token was last verified active."""
 
         if not raw_token:
@@ -276,6 +291,31 @@ class WorkspaceAuthSupport:
             return None
         return session.canonical_user_id
 
+    def check_request_standing(
+        self,
+        request: web.Request,
+        *,
+        force_token_recheck: bool = False,
+    ) -> bool:
+        """Run the combined user + token standing DB check (designed to run off the event loop).
+
+        Invoked inside a worker thread by the ``check_signed_in_person`` middleware
+        before every ``/api/workspace/*`` handler so async handlers perform zero
+        database I/O on the asyncio loop.
+        """
+
+        raw_token = self.extract_bearer_token(request)
+        session = self.sessions.lookup(raw_token)
+        if session is None:
+            return False
+        return self._verify_standing_sync(
+            raw_token=raw_token,
+            session=session,
+            force_token_recheck=(
+                force_token_recheck or request.path == WORKSPACE_SESSION_PATH
+            ),
+        )
+
     def require_workspace_session(
         self,
         request: web.Request,
@@ -283,7 +323,13 @@ class WorkspaceAuthSupport:
         allow_enrollment_pending: bool = False,
         force_token_recheck: bool = False,
     ) -> WebChatSession:
-        """Validate bearer session, active user status, and underlying token standing."""
+        """Validate bearer session using the middleware's off-loop check when available.
+
+        NOTE: When no middleware verdict is present on ``request`` (for example on
+        later ticks of an SSE stream after the initial verdict was consumed) or when
+        ``force_token_recheck=True``, this method performs synchronous database I/O
+        and MUST be called from a worker thread (``asyncio.to_thread``).
+        """
 
         _ = allow_enrollment_pending
         raw_token = self.extract_bearer_token(request)
@@ -292,40 +338,28 @@ class WorkspaceAuthSupport:
             raise web.HTTPUnauthorized(
                 text="Workspace bearer session is missing, invalid, or expired."
             )
+        if not str(session.source_token_id or "").strip():
+            self.sessions.revoke(raw_token)
+            raise web.HTTPUnauthorized(
+                text="Workspace bearer session has no issuing token binding."
+            )
         checked_active = take_checked_person(request, session.canonical_user_id)
         if checked_active is False:
+            # Middleware already ran standing checks (or a test injected False);
+            # ensure any remaining user sessions are cleared without extra DB I/O.
             self._invalidate_user(session.canonical_user_id)
             raise web.HTTPUnauthorized(
-                text="Workspace user is disabled or no longer has team access."
+                text="Workspace user or issuing Web Chat token is no longer active."
             )
-        now = float(self._clock())
-        needs_token_check = force_token_recheck or (
-            session.source_token_id is not None
-            and (now - session.last_token_check_at)
-            >= self._token_recheck_interval_seconds
-        )
-        if needs_token_check:
-            if not self.application.identity.is_workspace_token_active(
-                session.canonical_user_id,
-                session.source_token_id,
-            ):
-                if session.source_token_id:
-                    self._invalidate_source_token(
-                        session.canonical_user_id, session.source_token_id
-                    )
-                else:
-                    self._invalidate_user(session.canonical_user_id)
+        if checked_active is None or force_token_recheck:
+            ok = self._verify_standing_sync(
+                raw_token=raw_token,
+                session=session,
+                force_token_recheck=force_token_recheck,
+            )
+            if not ok:
                 raise web.HTTPUnauthorized(
                     text="Workspace user or issuing Web Chat token is no longer active."
-                )
-            self.sessions.touch_token_check(raw_token, checked_at=now)
-        elif checked_active is None:
-            if not self.application.identity.is_web_chat_user_active(
-                session.canonical_user_id
-            ):
-                self._invalidate_user(session.canonical_user_id)
-                raise web.HTTPUnauthorized(
-                    text="Workspace user is disabled or no longer has team access."
                 )
         return WebChatSession(
             expires_at=session.expires_at,
@@ -338,17 +372,45 @@ class WorkspaceAuthSupport:
             enrollment_label="",
         )
 
+    def _verify_standing_sync(
+        self,
+        *,
+        raw_token: str,
+        session: WorkspaceSession,
+        force_token_recheck: bool,
+    ) -> bool:
+        if not str(session.source_token_id or "").strip():
+            self.sessions.revoke(raw_token)
+            return False
+        now = float(self._clock())
+        needs_token_check = force_token_recheck or (
+            (now - session.last_token_check_at) >= self._token_recheck_interval_seconds
+        )
+        if needs_token_check:
+            if not self.application.identity.is_workspace_token_active(
+                session.canonical_user_id,
+                session.source_token_id,
+            ):
+                self._invalidate_source_token(
+                    session.canonical_user_id, session.source_token_id
+                )
+                return False
+            self.sessions.touch_token_check(raw_token, checked_at=now)
+            return True
+        if not self.application.identity.is_web_chat_user_active(
+            session.canonical_user_id
+        ):
+            self._invalidate_user(session.canonical_user_id)
+            return False
+        return True
+
     def resolve_roles(self, canonical_user_id: str) -> tuple[str, ...]:
         """Look up the user's current active team roles on every call (never cached)."""
 
-        access_inbox = getattr(self.application, "access_inbox", None)
-        person_lookup = getattr(access_inbox, "person", None)
-        if callable(person_lookup):
-            person = person_lookup(canonical_user_id)
-            if person is None:
-                return ()
-            return tuple(str(role) for role in getattr(person, "roles", ()))
-        return ()
+        person = self.application.access_inbox.person(canonical_user_id)
+        if person is None:
+            return ()
+        return tuple(str(role) for role in person.roles)
 
     def default_session_key(self, owner: str) -> str | None:
         """Return the owner's most recent existing Web Chat thread without creating one."""
@@ -428,6 +490,7 @@ __all__ = [
     "MAX_SESSIONS_PER_USER",
     "MAX_WORKSPACE_SESSIONS",
     "WORKSPACE_BEARER_PREFIX",
+    "WORKSPACE_SESSION_PATH",
     "WORKSPACE_SESSION_TTL_SECONDS",
     "WorkspaceAuthSupport",
     "WorkspaceSession",

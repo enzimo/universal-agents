@@ -1137,9 +1137,9 @@ class WebIdentityApplication(Protocol):
     def is_workspace_token_active(
         self,
         canonical_user_id: str,
-        source_token_id: str | None = None,
+        source_token_id: str,
     ) -> bool:
-        """Read-only check that the user and optional issuing Web Chat token remain active."""
+        """Read-only check that the user and issuing Web Chat token remain active."""
 
     def issue_web_user_enrollment_token(
         self,
@@ -1358,6 +1358,17 @@ class WebTranscriptApplication(Protocol):
 
     def snapshot_cursor(self) -> str:
         """Return the durable owner-wide high-water cursor for session hydration."""
+
+    def event_cursor_for_sequence(
+        self,
+        event_sequence: int,
+        *,
+        reference_cursor: str | None = None,
+    ) -> str:
+        """Build a durable event cursor for one exact transcript event_sequence."""
+
+    def cursor_sequence(self, cursor: str) -> int:
+        """Return the durable integer sequence encoded in a transcript event cursor."""
 
     def list_messages(
         self,
