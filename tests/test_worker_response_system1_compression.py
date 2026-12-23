@@ -341,7 +341,7 @@ async def test_handle_task_response_saves_artifact_before_system1_propagates_tai
     monkeypatch.setattr(
         person_model_runtime,
         "broker_key_context_from_meta",
-        lambda _meta, person_id=None: {
+        lambda _meta, person_id=None, **_kw: {
             "canonical_user_id": person_id or ALICE,
             "task_context": {"subject_id": person_id or ALICE},
         },
@@ -501,7 +501,7 @@ async def test_compression_seamless_fallback_on_timeout_invalid_json_disabled_an
     monkeypatch.setattr(
         person_model_runtime,
         "broker_key_context_from_meta",
-        lambda _meta, person_id=None: {
+        lambda _meta, person_id=None, **_kw: {
             "canonical_user_id": person_id or ALICE,
             "task_context": {"subject_id": person_id or ALICE},
         },
@@ -737,3 +737,194 @@ def test_shortened_blocker_and_clamped_outcome_mark_ellipsis_and_report_count() 
     )
     assert expected_short_label in heavy_rendered
     assert "26 items shortened" not in heavy_rendered
+
+
+@pytest.mark.asyncio
+async def test_terminal_transition_race_leaves_no_answer_or_parent_taint_and_tags_run_after_bubble(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify lost try_transition_task_state leaves no rejected answer and no parent taint, outcome tags run after bubble_subtask_result, prompt/token budget aligns, and credentials scrub."""
+    from unittest.mock import AsyncMock
+    from custom_agents.worker_response_offloader import WORKER_COMPRESSION_SYSTEM_PROMPT
+
+    person_model_runtime.forget_cached_profiles()
+    team_keys = ModelKeys(None, env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
+    monkeypatch.setattr(
+        person_model_runtime,
+        "broker_key_context_from_meta",
+        lambda _meta, person_id=None, **_kw: {
+            "canonical_user_id": person_id or ALICE,
+            "task_context": {"subject_id": person_id or ALICE},
+        },
+    )
+
+    # 1. Prompt limits align with 900-token output budget.
+    assert "at most 4 items per list" in WORKER_COMPRESSION_SYSTEM_PROMPT
+    assert "160 characters" in WORKER_COMPRESSION_SYSTEM_PROMPT
+
+    # 2. All 5 common credential formats scrubbed in select_worker_response_compression_input (both full and chunked paths).
+    pem_block = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0workerSecret\n-----END PRIVATE KEY-----"
+    secret_report = (
+        "# Findings\n"
+        "password: workerPassword42\n"
+        "aws=AKIAIOSFODNN7EXAMPLE\n"
+        "Authorization: Bearer workerBearerSecret888888\n"
+        "api_key=workerApiKeySecret555\n"
+        f"{pem_block}\n"
+    )
+    for slice_res in (
+        select_worker_response_compression_input(secret_report, max_input_chars=5000),
+        select_worker_response_compression_input(secret_report + ("filler line\n" * 300) + secret_report, max_input_chars=1200),
+    ):
+        for leaked in (
+            "workerPassword42",
+            "AKIAIOSFODNN7EXAMPLE",
+            "workerBearerSecret888888",
+            "workerApiKeySecret555",
+            "MIIEvQIBADANBgkqhkiG9w0workerSecret",
+        ):
+            assert leaked not in slice_res.text
+        assert "[REDACTED]" in slice_res.text
+
+    # 3. Lost terminal try_transition_task_state race must NOT write answer AND must NOT taint parent_task_id!
+    lead, store, _art_repo, tm, _access = _make_lead_env(tmp_path, db_name="race_atomic.db")
+    parent_task = Task(task_id="p_atomic", task_type=MessageMetaType.REQUEST, problem_statement="Audit")
+    parent_header = MessageHeader(from_routing_path="/team/t/user/alice", to_routing_path="/team/t/agent/lead_wcomp")
+    parent_meta = MessageMeta(
+        msg_correlation_id="corr_atomic",
+        conversation_id="conv_atomic",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE),
+    )
+    tm.add_task(task=parent_task, header=parent_header, meta=parent_meta, owner_person_id=ALICE)
+    sub_task = Task(
+        task_id="sub_atomic",
+        parent_task_id="p_atomic",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Inspect",
+    )
+    tm.add_subtask(
+        "p_atomic",
+        sub_task,
+        MessageHeader(from_routing_path="/team/t/agent/lead_wcomp", to_routing_path="/team/t/agent/w1"),
+        MessageMeta(msg_correlation_id="corr_sub_atomic", requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    store.record_task_provenance_taint(
+        root_task_id="sub_atomic",
+        team_id=TEAM,
+        tainted=True,
+        taint_sources=["web_fetch"],
+    )
+
+    # Simulate a concurrent transition claiming terminal ownership right when try_transition_task_state runs.
+    monkeypatch.setattr(
+        tm.runtime_operations_coordinator,
+        "try_transition_task_state",
+        lambda *_a, **_kw: False,
+    )
+    raw_report = _make_large_structured_report(total_middle_lines=350)
+    resp_task = Task(
+        task_id="sub_atomic",
+        parent_task_id="p_atomic",
+        task_type=MessageMetaType.RESPONSE,
+        answer=raw_report,
+        task_state=[(ProgressState.COMPLETED, "2026-12-23T00:00:00Z")],
+    )
+    resp_header = MessageHeader(
+        from_agent_id="w1",
+        from_routing_path="/team/t/agent/w1",
+        to_routing_path="/team/t/agent/lead_wcomp",
+    )
+    resp_meta = MessageMeta(
+        msg_correlation_id="corr_sub_atomic",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        from_agent_name="ResearchAgent",
+    )
+    monkeypatch.setattr(
+        "custom_agents.delegated_work_runtime.task_response_matches_holder",
+        lambda *_a, **_kw: True,
+    )
+    monkeypatch.setattr(
+        "custom_agents.worker_response_offloader.compress_offloaded_worker_response_async",
+        AsyncMock(return_value='{"offloaded_worker_response": true, "summary_mode": "system1_executive_digest"}'),
+    )
+    await _handle_task_response(lead, resp_task, resp_header, resp_meta)
+
+    # Neither subtask answer nor parent_task_id taint was written!
+    sub_after = tm.get_task_info("sub_atomic")
+    assert sub_after is not None
+    assert sub_after.task.answer in (None, "")
+    parent_taint = store.get_task_provenance_taint("p_atomic")
+    assert parent_taint is None or not parent_taint.get("external_content_tainted")
+
+    # 4. Ordering: _record_lead_worker_outcome_structural_tags runs AFTER bubble_subtask_result.
+    lead2, _store2, _art2, tm2, _acc2 = _make_lead_env(tmp_path, db_name="order_bubble.db")
+    p2 = Task(task_id="p_ord", task_type=MessageMetaType.REQUEST, problem_statement="Audit")
+    tm2.add_task(task=p2, header=parent_header, meta=parent_meta, owner_person_id=ALICE)
+    s2 = Task(task_id="sub_ord", parent_task_id="p_ord", task_type=MessageMetaType.REQUEST, problem_statement="Inspect")
+    tm2.add_subtask(
+        "p_ord",
+        s2,
+        MessageHeader(from_routing_path="/team/t/agent/lead_wcomp", to_routing_path="/team/t/agent/w1"),
+        MessageMeta(msg_correlation_id="corr_sub_ord", requester_type=RequesterType.AGENT_REQUESTER),
+    )
+    call_order: list[str] = []
+    orig_bubble = tm2.bubble_subtask_result
+
+    def _spy_bubble(*args: Any, **kwargs: Any) -> Any:
+        call_order.append("bubble_subtask_result")
+        return orig_bubble(*args, **kwargs)
+
+    async def _spy_outcome_tags(*args: Any, **kwargs: Any) -> None:
+        call_order.append("record_outcome_structural_tags")
+
+    monkeypatch.setattr(tm2, "bubble_subtask_result", _spy_bubble)
+    monkeypatch.setattr(
+        "custom_agents.task_message_runtime._record_lead_worker_outcome_structural_tags",
+        _spy_outcome_tags,
+    )
+    small_resp = Task(
+        task_id="sub_ord",
+        parent_task_id="p_ord",
+        task_type=MessageMetaType.RESPONSE,
+        answer="Short ok answer.",
+        task_state=[(ProgressState.COMPLETED, "2026-12-23T00:00:00Z")],
+    )
+    await _handle_task_response(lead2, small_resp, resp_header, resp_meta)
+    assert call_order == ["bubble_subtask_result", "record_outcome_structural_tags"]
+
+    # 5. compress_offloaded_worker_response_async requests max_output_tokens=900.
+    captured_max_tokens: list[int] = []
+
+    async def _spy_invoke(*_a: Any, **kw: Any) -> Any:
+        captured_max_tokens.append(int(kw.get("max_output_tokens") or 0))
+        return None
+
+    monkeypatch.setattr(
+        "custom_agents.worker_response_offloader.invoke_system1_json_async",
+        _spy_invoke,
+    )
+    off = offload_worker_response(
+        raw_report,
+        artifact_root=tmp_path / "state" / "tool_results",
+        parent_task_id="p_ord",
+        subtask_id="sub_ord",
+        team_id=TEAM,
+        agent_id=lead2.id,
+        owner_person_id=ALICE,
+        artifact_repository=_art2,
+        conversation_store=_store2,
+        max_inline_tokens=200,
+    )
+    assert off is not None
+    await compress_offloaded_worker_response_async(
+        lead2,
+        offloaded=off,
+        raw_answer=raw_report,
+        subtask_id="sub_ord",
+        owner_person_id=ALICE,
+        parent_meta=parent_meta,
+    )
+    assert captured_max_tokens == [900]

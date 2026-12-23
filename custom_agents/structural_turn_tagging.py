@@ -47,6 +47,28 @@ _GITHUB_URL_RE = re.compile(
     r"https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/(pull|issues)/([1-9][0-9]{0,11}))?",
     re.IGNORECASE,
 )
+# Reserved top-level GitHub routes that are never repository owners.
+_RESERVED_GITHUB_FIRST_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "settings",
+        "features",
+        "search",
+        "orgs",
+        "topics",
+        "explore",
+        "marketplace",
+        "sponsors",
+        "notifications",
+        "pulls",
+        "issues",
+        "login",
+        "signup",
+        "about",
+        "pricing",
+        "enterprise",
+        "apps",
+    }
+)
 
 # Deterministic mapping from access_catalog tool_id -> concise tool:<domain> slug.
 # Meta/wrapper/wait tool IDs (fn:tool_loading, fn:tool_scripts, fn:wait, fn:long_wait)
@@ -270,6 +292,9 @@ def _extract_github_from_string(text: str, buckets: dict[str, list[str]]) -> Non
         slug = match.group(1).rstrip(".")
         if slug.endswith(".git"):
             slug = slug[:-4]
+        first_segment = slug.split("/", 1)[0].strip().lower()
+        if not first_segment or first_segment in _RESERVED_GITHUB_FIRST_SEGMENTS:
+            continue
         buckets["repo"].append(slug)
         kind = (match.group(2) or "").lower()
         number = match.group(3) or ""
@@ -545,6 +570,7 @@ def persist_structural_tags_for_turn(
     extra_worker_agent_type: Optional[str] = None,
     is_terminal_outcome: bool = True,
     max_tags: int = DEFAULT_MAX_STRUCTURAL_TAGS,
+    expected_task_id: Optional[str] = None,
 ) -> list[str]:
     """Extract and atomically persist deterministic structural tags if allowed by interaction_class."""
 
@@ -570,20 +596,23 @@ def persist_structural_tags_for_turn(
         return []
 
     owner = str(expected_owner_canonical_user_id or "").strip()
-    result = persist_fn(
-        conversation_id=conversation_id,
-        turn_index=int(turn_index),
-        expected_owner_canonical_user_id=owner,
-        tags=tags,
-        team_id=team_id,
-        canonical_user_id=owner if policy.scope_kind == SCOPE_KIND_PERSONAL else "",
-        source=STRUCTURAL_TAG_SOURCE,
-        created_by_agent_id=agent_id,
-        scope_kind=policy.scope_kind,
-        tag_kind=TAG_KIND_STRUCTURAL,
-        from_tainted_turn=bool(from_tainted_turn),
-        max_tags=max_tags,
-    )
+    persist_kwargs: dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "turn_index": int(turn_index),
+        "expected_owner_canonical_user_id": owner,
+        "tags": tags,
+        "team_id": team_id,
+        "canonical_user_id": owner if policy.scope_kind == SCOPE_KIND_PERSONAL else "",
+        "source": STRUCTURAL_TAG_SOURCE,
+        "created_by_agent_id": agent_id,
+        "scope_kind": policy.scope_kind,
+        "tag_kind": TAG_KIND_STRUCTURAL,
+        "from_tainted_turn": bool(from_tainted_turn),
+        "max_tags": max_tags,
+    }
+    if expected_task_id is not None:
+        persist_kwargs["expected_task_id"] = expected_task_id
+    result = persist_fn(**persist_kwargs)
     return list(result.get("tags") or []) if result.get("persisted") else []
 
 

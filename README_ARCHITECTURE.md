@@ -10738,16 +10738,18 @@ direct database connections or widening trust boundaries:
   redact-before-truncation previews, and per-turn taint propagation when any
   matched thread is tainted (keeping the consuming turn clean on empty,
   clean-only, or error outcomes).
-- **Optional System 1 Reflex Tier, Structural/Post-Turn Tagging, and Layer-4 Ambiguity Routing (`custom_agents/system1_client.py`, `custom_agents/structural_turn_tagging.py`, `custom_agents/system1_post_turn_tagger.py`, `custom_agents/context_engine/ambiguity_router.py`, `storage/conversation_repository.py`, `custom_agents/conversation_runtime.py`, `custom_agents/llm_turn_runtime.py`):**
+- **Optional System 1 Reflex Tier, Structural/Post-Turn Tagging, and Layer-4 Ambiguity Routing (`custom_agents/system1_client.py`, `custom_agents/structural_turn_tagging.py`, `custom_agents/system1_post_turn_tagger.py`, `custom_agents/context_engine/ambiguity_router.py`, `storage/conversation_repository.py`, `custom_agents/conversation_runtime.py`, `custom_agents/sdk/strands/turn.py`):**
   - *Fail-open reflex client (`llm.system1`):* Strictly optional non-reasoning
     model tier (`enabled: auto|on|off`, `provider`, `model_id`,
-    `timeout_ms=500`, `worker_compression_timeout_ms=2500`). Never required at
-    startup or for turn completion, always sets `cache_config=None`, refuses
+    `timeout_ms=500`, `post_turn_timeout_ms=2500`,
+    `worker_compression_timeout_ms=2500`). Never required at startup or for
+    turn completion, always sets `cache_config=None`, refuses
     mandatory-reasoning model families (`o1`/`o3`/`o4`, `deepseek-r1`, `qwq`)
-    fail-open, logs fallback-rate warnings, and skips System 1 completely
-    whenever a person uses `/auth model me`, a personal model bundle, or
-    personal-key isolation (`may_use_team_keys=False`) so user data never leaves
-    to a team-configured reflex model.
+    and unexpected streamed reasoning chunks fail-open, logs fallback-rate
+    warnings, and skips System 1 completely whenever a person uses `/auth model
+    me`, a personal model bundle, or personal-key isolation
+    (`may_use_team_keys=False`) so user data never leaves to a team-configured
+    reflex model.
   - *Additive `conversation_turn_tags` metadata and zero-LLM structural tagging:*
     Adds backward-compatible columns `scope_kind` (`'personal'`, `'task'`, or
     `'team'`), `tag_kind` (`'structural'`, `'semantic'`, or `'manual'`),
@@ -10768,12 +10770,16 @@ direct database connections or widening trust boundaries:
     `manual > structural > semantic` and treating `ORIGIN_UNKNOWN` as tainted.
   - *Off-critical-path async System 1 post-turn tagging and inline fallback:*
     After durable `human_lead` turn finalization returns without blocking
-    delivery, a bounded per-agent worker (`System1PostTurnTagger`)
-    asynchronously enriches non-chatter turns with System 1 semantic tags and
-    chatter triage (filtering bounded, secret-redacted excerpts before any
-    model call and cancelling cleanly on shutdown). When System 1 is off,
-    skipped for personal-model isolation, or fails/times out, the runtime falls
-    back seamlessly to optional `lead_inline` semantic tags from
+    delivery, a bounded per-agent worker (`System1PostTurnTagger`, bounded by
+    `llm.system1.post_turn_timeout_ms`, default 2,500 ms) asynchronously runs
+    System 1 semantic tagging and chatter triage (scrubbing secrets on bounded
+    excerpts before any model call and cancelling cleanly on shutdown). On
+    substantive turns it writes active semantic tags and carrier triage flags;
+    when System 1 marks a turn `is_ephemeral_chatter=true` with `tags=[]`, no
+    active semantic tags are written and only the `__turn_signals__` carrier
+    row (`status='signal_meta'`) records the triage flags. When System 1 is
+    off, skipped for personal-model isolation, or fails/times out, the runtime
+    falls back seamlessly to optional `lead_inline` semantic tags from
     `AgentTurnDecision.turn_tags` (workers always coerce `turn_tags` to `None`).
   - *Conditional off-lane Layer-4 ambiguity router:* Before TeamLead invokes
     the main model on a verified-person top-level turn, `ambiguity_router`
@@ -11051,16 +11057,20 @@ direct database connections or widening trust boundaries:
   runs off-lane System 1 executive compression
   (`compress_offloaded_worker_response_async`, bounded by
   `llm.system1.worker_compression_timeout_ms`, default 2,500 ms) **after** the
-  raw artifact is already saved, and atomically re-checks that the parent task
-  is not terminal before committing the digest. The formatted digest
+  raw artifact is already saved, and `_handle_task_response` atomically claims
+  the subtask's terminal state (`try_transition_task_state`) in the same
+  serialized task-lane operation before committing the digest and parent task
+  taint so a lost race against a watchdog, cancellation, or duplicate response
+  leaves no rejected answer or false parent taint. The formatted digest
   (`summary_mode: "system1_executive_digest"`, structurally fenced with
-  `<worker_response_digest>` and monotonic `tainted="true"` plus parent task
-  taint propagation whenever the worker response was tainted) preserves
-  `Outcome`, `Blockers`, and `Open questions` ahead of `Key findings` and
-  `Files/artifacts`, trims lowest-priority items first within its token budget
-  with explicit `Omitted for length` counts and coverage notes, and falls back
-  seamlessly to the deterministic head+tail preview on timeout, invalid output,
-  disabled System 1, or personal-model isolation. `WorkLedger.result_answer`
+  `<worker_response_digest>` and monotonic `untrusted_external_content="true"`
+  plus parent task taint propagation whenever the worker response was tainted)
+  preserves `Outcome`, `Blockers`, and `Open questions` ahead of `Key findings`
+  and `Files/artifacts`, trims lowest-priority items first within its token
+  budget with explicit `Omitted for length` counts (including shortened-item
+  ellipsis and counts) and coverage notes, and falls back seamlessly to the
+  deterministic head+tail preview on timeout, invalid output, disabled System
+  1, or personal-model isolation. `WorkLedger.result_answer`
   retains the verbatim answer so `forward_subtask` delivers the full worker
   output to the person without loss even after artifact retention cleanup,
   while `inspect_work_ledger` bounds its returned text view.

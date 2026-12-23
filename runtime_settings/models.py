@@ -165,6 +165,8 @@ class PromptCachingOverrideSettings(BaseModel):
 
 SYSTEM1_TIMEOUT_MS_MIN = 50
 SYSTEM1_TIMEOUT_MS_MAX = 30_000
+SYSTEM1_POST_TURN_TIMEOUT_MS_MIN = 100
+SYSTEM1_POST_TURN_TIMEOUT_MS_MAX = 60_000
 SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MIN = 100
 SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MAX = 60_000
 
@@ -174,6 +176,7 @@ class System1Settings(BaseModel):
     provider: Optional[str] = LLM_DEFAULTS.system1.value["provider"]
     model_id: Optional[str] = LLM_DEFAULTS.system1.value["model_id"]
     timeout_ms: int = LLM_DEFAULTS.system1.value["timeout_ms"]
+    post_turn_timeout_ms: int = LLM_DEFAULTS.system1.value["post_turn_timeout_ms"]
     worker_compression_timeout_ms: int = LLM_DEFAULTS.system1.value[
         "worker_compression_timeout_ms"
     ]
@@ -207,6 +210,26 @@ class System1Settings(BaseModel):
             raise ValueError(
                 f"llm.system1.timeout_ms must be between {SYSTEM1_TIMEOUT_MS_MIN} "
                 f"and {SYSTEM1_TIMEOUT_MS_MAX}."
+            )
+        return parsed
+
+    @field_validator("post_turn_timeout_ms", mode="before")
+    @classmethod
+    def _normalize_post_turn_timeout_ms(cls, value: Any) -> int:
+        if value in (None, ""):
+            return int(LLM_DEFAULTS.system1.value["post_turn_timeout_ms"])
+        if isinstance(value, bool):
+            raise ValueError("llm.system1.post_turn_timeout_ms must be an integer.")
+        parsed = int(value)
+        if not (
+            SYSTEM1_POST_TURN_TIMEOUT_MS_MIN
+            <= parsed
+            <= SYSTEM1_POST_TURN_TIMEOUT_MS_MAX
+        ):
+            raise ValueError(
+                "llm.system1.post_turn_timeout_ms must be between "
+                f"{SYSTEM1_POST_TURN_TIMEOUT_MS_MIN} and "
+                f"{SYSTEM1_POST_TURN_TIMEOUT_MS_MAX}."
             )
         return parsed
 

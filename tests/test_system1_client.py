@@ -209,6 +209,7 @@ def test_system1_settings_validation_env_overrides_and_projection(monkeypatch: p
         "provider": "anthropic",
         "model_id": "claude-haiku-4-5",
         "timeout_ms": 600,
+        "post_turn_timeout_ms": 2500,
         "worker_compression_timeout_ms": 2800,
     }
 
@@ -275,6 +276,7 @@ def test_forward_only_config_onboarding_and_team_transfer_upgrades_preserve_syst
         "provider": "openai",
         "model_id": "gpt-4o-mini",
         "timeout_ms": 900,
+        "post_turn_timeout_ms": 2500,
         "worker_compression_timeout_ms": 3100,
     }
     inst = GatewayInstanceConfig.create(
@@ -1025,3 +1027,404 @@ def test_system1_model_cache_reuses_entries_across_alternating_purposes(
     )
     assert rebuilt is not seen[0]
     assert built_count == 4
+
+
+@pytest.mark.asyncio
+async def test_real_secure_tool_broker_service_accepts_system1_person_key_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uncached person System 1 key lookups succeed through a real SecureToolBrokerService with signed identity."""
+    from datetime import datetime, timezone
+    from aiohttp.test_utils import TestClient, TestServer
+    from custom_messages.contracts.model_keys_v1 import EndpointKind
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.enums import RequesterType
+    from custom_agents.model_keys import HttpModelKeyBroker
+    from custom_agents.person_model_runtime import broker_key_context_from_meta, team_system1_allowed
+    from secure_tool_broker.model_key_page import team_model_key_store
+    from secure_tool_broker.model_keys import StoredModelKey
+    from secure_tool_broker.service import SecureToolBrokerService
+    from tests.broker_access_support import (
+        BROKER_ROOT,
+        TEST_TEAM,
+        access_store,
+        caller_token,
+        linked_gate,
+        signed_task_context,
+    )
+
+    person_model_runtime.forget_cached_profiles()
+    team_model_key_store.cache_clear()
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_MODE", "files")
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIALS_DIR", str(tmp_path / "broker_credentials"))
+
+    store = access_store(tmp_path / "sys1.db")
+    endpoint = well_known_endpoint(EndpointKind.OPENAI)
+    team_model_key_store(TEST_TEAM).save(
+        StoredModelKey(
+            address=endpoint.address,
+            kind=EndpointKind.OPENAI,
+            key="sk-team-live-broker-key-0123456789",
+            saved_at=datetime.now(timezone.utc),
+            saved_by_person_id="admin-1",
+            tested_model_id="gpt-4o-mini",
+        )
+    )
+
+    app = SecureToolBrokerService(token=BROKER_ROOT, access_gate=linked_gate(store)).build_app()
+    async with TestClient(TestServer(app)) as broker:
+        broker_url = str(broker.make_url("/")).rstrip("/")
+        monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", broker_url)
+        monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", caller_token())
+        http_broker = HttpModelKeyBroker()
+        live_keys = ModelKeys(http_broker, env_lookup=lambda _name: None)
+        monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: live_keys)
+
+        agent = _make_agent(tmp_path)
+        agent.id = "lead_broker_test"
+        agent.named_agent_type = "TeamArchitect"
+        agent.team_id = TEST_TEAM
+
+        raw_signed_ctx = signed_task_context(person_id="alice")
+        meta = MessageMeta(
+            msg_correlation_id="corr_broker",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(
+                canonical_user_id="alice",
+                task_context=raw_signed_ctx,
+            ),
+        )
+        ctx = broker_key_context_from_meta(meta, person_id="alice", agent=agent)
+        assert ctx is not None
+        assert ctx["agent_id"] == "lead_broker_test"
+        assert ctx["named_agent_type"] == "TeamArchitect"
+        assert ctx["team_id"] == TEST_TEAM
+
+        # Uncached lookup through real SecureToolBrokerService succeeds!
+        allowed = await asyncio.to_thread(
+            team_system1_allowed,
+            agent,
+            person_id="alice",
+            key_context=ctx,
+            system1_provider="openai",
+        )
+        assert allowed is True
+
+        # Verify the broker would indeed reject a context missing agent_id / named_agent_type.
+        bad_ctx = {k: v for k, v in ctx.items() if k not in {"agent_id", "named_agent_type"}}
+        resp = await broker.post(
+            "/v1/model-keys/lookup",
+            headers={"Authorization": f"Bearer {caller_token()}"},
+            json={"address": endpoint.address, "context": bad_ctx, "purpose": "chat"},
+        )
+        assert resp.status == 403
+        body = await resp.text()
+        assert "does not name the agent" in body
+
+
+@pytest.mark.asyncio
+async def test_gemini_direct_provider_uses_max_output_tokens_and_separates_request_validation_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Direct provider='gemini' emits max_output_tokens for GenerateContentConfig and separates local request ValidationError from output schema errors."""
+    from strands.models.gemini import GeminiModel
+    from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
+
+    team_keys = ModelKeys(None, env_lookup={"GEMINI_API_KEY": "AIzaSyTestKey01234567890123456789012"}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
+
+    cfg = StrandsModelFactoryConfig(
+        provider="gemini",
+        model_id="gemini-2.5-flash",
+        temperature=0.0,
+        max_output_tokens=300,
+        disable_reasoning=True,
+    )
+    model = build_strands_model(cfg)
+    assert isinstance(model, GeminiModel)
+    params = model.config.get("params") or {}
+    assert params.get("max_output_tokens") == 300
+    assert "max_tokens" not in params
+    assert params.get("thinking_config") == {"thinking_budget": 0}
+
+    # Exercise real GeminiModel._format_request_config -> google.genai.types.GenerateContentConfig!
+    gen_cfg = model._format_request_config(
+        tool_specs=None,
+        system_prompt="Return JSON",
+        params=params,
+    )
+    assert gen_cfg.max_output_tokens == 300
+    assert gen_cfg.thinking_config is not None
+    assert gen_cfg.thinking_config.thinking_budget == 0
+
+    # Local request-construction ValidationError inside stream() must log system1_request_config_error, NOT system1_invalid_output.
+    class _RequestValidationBoomModel:
+        config = {"model_id": "gemini-2.5-flash"}
+
+        def get_config(self) -> dict[str, Any]:
+            return dict(self.config)
+
+        async def stream(self, **_kwargs: Any):
+            if False:
+                yield {}
+            _SampleDecision.model_validate({"label": 123, "unexpected_param": True})
+
+    agent = _make_agent(tmp_path, system1={"enabled": "on", "provider": "gemini", "model_id": "gemini-2.5-flash"})
+    caplog.set_level(logging.WARNING)
+    res = await invoke_system1_json_async(
+        agent,
+        purpose="routing",
+        system_prompt="Return JSON",
+        user_prompt="hi",
+        schema=_SampleDecision,
+        person_id="bob",
+        key_context=_signed_ctx("bob"),
+        model_override=_RequestValidationBoomModel(),
+    )
+    assert res is None
+    assert any("event=system1_request_config_error" in rec.message for rec in caplog.records)
+    assert not any("event=system1_invalid_output" in rec.message for rec in caplog.records)
+
+
+def test_personal_key_removal_reenables_system1_after_ttl_without_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing a personal key re-enables System 1 once the key-cache TTL elapses without process restart."""
+    from custom_messages.contracts.model_keys_v1 import ModelKeyReplyV1, StoredKeyState
+    from custom_agents.model_keys import RECHECK_SECONDS
+    from custom_agents.person_model_runtime import team_system1_allowed
+
+    now = [1000.0]
+    alice_has_personal_anthropic = [True]
+
+    class _FakeBroker:
+        def lookup(self, address: str, context: Any, *, purpose: Any = None, **_kw: Any) -> ModelKeyReplyV1:
+            if "anthropic" in address and alice_has_personal_anthropic[0]:
+                return ModelKeyReplyV1(
+                    address=address,
+                    state=StoredKeyState.STORED,
+                    key="sk-ant-personal-01234567890123456",
+                    owner="person",
+                    team_keys_allowed=True,
+                )
+            return ModelKeyReplyV1(
+                address=address,
+                state=StoredKeyState.STORED,
+                key="sk-team-openai-01234567890123456",
+                owner="team",
+                team_keys_allowed=True,
+            )
+
+        def report(self, _report: Any) -> None:
+            return None
+
+    keys = ModelKeys(_FakeBroker(), env_lookup=lambda _name: None, clock=lambda: now[0])
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: keys)
+    person_model_runtime.forget_cached_profiles()
+
+    agent = _make_agent(tmp_path)
+    ctx = _signed_ctx("alice")
+
+    # Alice resolves a personal Anthropic key -> both _cache and _held store it -> System 1 blocked.
+    resolved = keys.resolve(well_known_endpoint(EndpointKind.ANTHROPIC), ctx, no_wait=True)
+    assert resolved.source.value == "personal"
+    assert keys.has_personal_key_for("alice") is True
+    assert team_system1_allowed(agent, person_id="alice", key_context=ctx, system1_provider="openai") is False
+
+    # Alice removes her personal key and cache TTL elapses -> _held still retains old value for log
+    # scrubbing, but has_personal_key_for and team_system1_allowed re-enable without restart!
+    alice_has_personal_anthropic[0] = False
+    now[0] += RECHECK_SECONDS + 5.0
+    assert keys.has_personal_key_for("alice") is False
+    assert team_system1_allowed(agent, person_id="alice", key_context=ctx, system1_provider="openai") is True
+
+
+def test_documented_non_reasoning_models_and_grok_non_reasoning_classify_without_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every documented recommended model, grok-4.20-0309-non-reasoning, gpt-4o-mini, and Bedrock Haiku IDs resolve cleanly without warnings."""
+    from custom_agents.strands_model_factory import (
+        is_confirmed_non_reasoning_model,
+        is_mandatory_reasoning_model,
+    )
+
+    recommended = [
+        ("openai", "gpt-4o-mini"),
+        ("openai", "gpt-4.1-mini"),
+        ("anthropic", "claude-haiku-4-5"),
+        ("bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("bedrock", "global.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("gemini", "gemini-2.5-flash-lite"),
+        ("gemini", "gemini-2.5-flash"),
+        ("litellm", "xai/grok-4.20-0309-non-reasoning"),
+        ("xai", "grok-4.20-0309-non-reasoning"),
+    ]
+    caplog.set_level(logging.WARNING)
+    for provider, model_id in recommended:
+        assert is_mandatory_reasoning_model(model_id) is False, f"unexpected mandatory reasoning: {model_id}"
+        assert is_confirmed_non_reasoning_model(model_id) is True, f"not confirmed non-reasoning: {model_id}"
+        agent = _make_agent(
+            tmp_path,
+            system1={"enabled": "on", "provider": provider, "model_id": model_id},
+        )
+        target = resolve_system1_target(agent)
+        assert target is not None
+        assert target.post_turn_timeout_ms == 2500
+
+    assert not any("event=system1_non_reasoning_unconfirmed" in rec.message for rec in caplog.records)
+    # Reasoning grok-4 dated/reasoning variants remain blocked.
+    assert is_mandatory_reasoning_model("grok-4.20-0309-reasoning") is True
+    assert is_mandatory_reasoning_model("grok-4-0709") is True
+
+
+@pytest.mark.asyncio
+async def test_reasoning_content_stream_chunks_are_rejected_and_route_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unrecognized model emitting reasoningContent chunks is rejected and its route disabled fail-open."""
+
+    team_keys = ModelKeys(None, env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
+    person_model_runtime.forget_cached_profiles()
+
+    class _ReasoningStreamModel:
+        config = {"model_id": "custom-hidden-thinker"}
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_config(self) -> dict[str, Any]:
+            return dict(self.config)
+
+        async def stream(self, **_kwargs: Any):
+            self.calls += 1
+            yield {
+                "contentBlockDelta": {
+                    "delta": {"reasoningContent": {"reasoningText": {"text": "internal chain of thought"}}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"text": '{"label": "ok"}'}}}
+
+    agent = _make_agent(
+        tmp_path,
+        system1={"enabled": "on", "provider": "openai", "model_id": "custom-hidden-thinker"},
+    )
+    model = _ReasoningStreamModel()
+    caplog.set_level(logging.WARNING)
+    res1 = await invoke_system1_json_async(
+        agent,
+        purpose="routing",
+        system_prompt="Return JSON",
+        user_prompt="hi",
+        schema=_SampleDecision,
+        person_id="bob",
+        key_context=_signed_ctx("bob"),
+        model_override=model,
+    )
+    assert res1 is None
+    assert model.calls == 1
+    assert any("event=system1_reasoning_content_rejected" in rec.message for rec in caplog.records)
+    # Route is now marked unsupported fail-open for subsequent calls.
+    assert resolve_system1_target(agent) is None
+
+
+@pytest.mark.asyncio
+async def test_post_turn_timeout_setting_team_forwarding_and_isolation_defense_in_depth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify post_turn_timeout_ms settings/env, strands_team system1 forwarding, and defense-in-depth isolation checks."""
+    from access_control.person_settings import PersonSettings
+    from custom_agents import strands_agent
+    from custom_agents.person_model_runtime import team_system1_allowed
+    from custom_agents.strands_team import create_strands_agent
+    from runtime_settings.models import System1Settings
+    from tests.broker_access_support import access_store
+
+    # 1. post_turn_timeout_ms default, validation, and env override.
+    default_s1 = System1Settings()
+    assert default_s1.post_turn_timeout_ms == 2500
+    with pytest.raises(Exception):
+        System1Settings(post_turn_timeout_ms=50)
+
+    monkeypatch.setenv("LLM_SYSTEM1_POST_TURN_TIMEOUT_MS", "4200")
+    cfg_dict: dict[str, Any] = {
+        "transport": {},
+        "llm": {},
+        "embedding": {},
+        "agent": {},
+        "security_layer": {},
+        "workspace": {},
+        "otel": {},
+    }
+    _apply_env_overrides(cfg_dict, ignore_nats_env=True)
+    assert cfg_dict["llm"]["system1"]["post_turn_timeout_ms"] == 4200
+
+    # 2. Direct regression test for strands_team.create_strands_agent forwarding system1 config into UniversalAgent.
+    s1_cfg = {
+        "enabled": "on",
+        "provider": "openai",
+        "model_id": "gpt-4o-mini",
+        "timeout_ms": 600,
+        "post_turn_timeout_ms": 3100,
+        "worker_compression_timeout_ms": 2800,
+    }
+    captured_agent_kwargs: dict[str, Any] = {}
+
+    class _CapturingUniversalAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_agent_kwargs.update(kwargs)
+
+    monkeypatch.setattr(strands_agent, "UniversalAgent", _CapturingUniversalAgent)
+    create_strands_agent(
+        {
+            "team_id": "team_s1",
+            "named_agent_type": "TeamArchitect",
+            "is_team_lead": True,
+            "instance_root": str(tmp_path / "inst_s1"),
+            "storage_sqlite_path": str(tmp_path / "inst_s1" / "task_history.db"),
+            "system1": s1_cfg,
+            "tools": [],
+        }
+    )
+    assert captured_agent_kwargs["system1"] == s1_cfg
+
+    # 3. Defense-in-depth isolation checks: may_use_team_keys=False and last_call_used_personal_key().
+    team_keys = ModelKeys(None, env_lookup={"OPENAI_API_KEY": "sk-team-env-key-0000000000000"}.get)
+    monkeypatch.setattr("custom_agents.model_keys.process_model_keys", lambda: team_keys)
+    person_model_runtime.forget_cached_profiles()
+
+    agent = _make_agent(tmp_path)
+    access_repo = access_store(tmp_path / "sys1.db")
+    PersonSettings(access_repo, TEAM).set_team_keys("carol", False, by="admin-1")
+    assert (
+        team_system1_allowed(
+            agent,
+            person_id="carol",
+            key_context=_signed_ctx("carol"),
+            system1_provider="openai",
+        )
+        is False
+    )
+
+    # Even if a model call runs, if last_call_used_personal_key() becomes True during streaming, output is discarded!
+    monkeypatch.setattr(system1_client, "last_call_used_personal_key", lambda: True)
+    ok_model = _FakeStreamModel(text='{"label": "should_be_discarded"}')
+    discarded = await invoke_system1_json_async(
+        agent,
+        purpose="routing",
+        system_prompt="Return JSON",
+        user_prompt="hi",
+        schema=_SampleDecision,
+        person_id="bob",
+        key_context=_signed_ctx("bob"),
+        model_override=ok_model,
+    )
+    assert discarded is None

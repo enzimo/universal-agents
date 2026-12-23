@@ -26,7 +26,10 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from custom_agents.system1_client import invoke_system1_json_async
+from custom_agents.system1_client import (
+    invoke_system1_json_async,
+    redact_system1_excerpt_text,
+)
 from runtime_hosting.turn_context import detached_context
 from topic_tags import (
     SCOPE_KIND_PERSONAL,
@@ -35,7 +38,6 @@ from topic_tags import (
     normalize_tag_for_kind,
     sanitize_turn_signal_flags,
 )
-from ua_kernel.redaction import redact_text
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +107,7 @@ class PostTurnTaggingJob:
     from_tainted_turn: bool
     timeout_ms: Optional[int] = None
     inline_turn_tags: tuple[str, ...] = ()
+    expected_task_id: Optional[str] = None
 
 
 def build_bounded_redacted_excerpt(text: Any, *, max_chars: int = _MAX_EXCERPT_CHARS) -> str:
@@ -132,7 +135,7 @@ def build_bounded_redacted_excerpt(text: Any, *, max_chars: int = _MAX_EXCERPT_C
                 pre_cut = f"{prefix}[REDACTED]" if tail_len >= 24 else prefix.rstrip()
     else:
         pre_cut = raw
-    cleaned = redact_text(pre_cut).strip()
+    cleaned = redact_system1_excerpt_text(pre_cut).strip()
     if len(cleaned) <= safe_max:
         return cleaned
     return cleaned[: max(1, safe_max - 1)].rstrip() + "…"
@@ -170,7 +173,7 @@ def sanitize_semantic_tags(
         if not isinstance(item, str):
             continue
         raw = item.strip()
-        if not raw or redact_text(raw) != raw:
+        if not raw or redact_system1_excerpt_text(raw) != raw:
             continue
         try:
             norm = normalize_tag_for_kind(raw, tag_kind=TAG_KIND_SEMANTIC, reject_secrets=True)
@@ -192,6 +195,7 @@ def persist_inline_lead_turn_tags(
     team_id: Optional[str],
     agent_id: Optional[str],
     from_tainted_turn: bool,
+    expected_task_id: Optional[str] = None,
 ) -> list[str]:
     """Persist optional stripped ``AgentTurnDecision.turn_tags`` with ``source='lead_inline'``."""
 
@@ -204,20 +208,23 @@ def persist_inline_lead_turn_tags(
     if not tags:
         return []
     owner = str(owner_person_id or "").strip()
-    result = persist_fn(
-        conversation_id=conversation_id,
-        turn_index=int(turn_index),
-        expected_owner_canonical_user_id=owner,
-        tags=tags,
-        team_id=team_id,
-        canonical_user_id=owner,
-        source=LEAD_INLINE_TAG_SOURCE,
-        created_by_agent_id=agent_id,
-        scope_kind=SCOPE_KIND_PERSONAL,
-        tag_kind=TAG_KIND_SEMANTIC,
-        from_tainted_turn=bool(from_tainted_turn),
-        max_tags=MAX_SEMANTIC_TURN_TAGS,
-    )
+    persist_kwargs: dict[str, Any] = {
+        "conversation_id": conversation_id,
+        "turn_index": int(turn_index),
+        "expected_owner_canonical_user_id": owner,
+        "tags": tags,
+        "team_id": team_id,
+        "canonical_user_id": owner,
+        "source": LEAD_INLINE_TAG_SOURCE,
+        "created_by_agent_id": agent_id,
+        "scope_kind": SCOPE_KIND_PERSONAL,
+        "tag_kind": TAG_KIND_SEMANTIC,
+        "from_tainted_turn": bool(from_tainted_turn),
+        "max_tags": MAX_SEMANTIC_TURN_TAGS,
+    }
+    if expected_task_id is not None:
+        persist_kwargs["expected_task_id"] = expected_task_id
+    result = persist_fn(**persist_kwargs)
     return list(result.get("tags") or []) if result.get("persisted") else []
 
 
@@ -384,21 +391,24 @@ class System1PostTurnTagger:
             return
 
         def _write() -> dict[str, Any]:
-            return persist_fn(
-                conversation_id=job.conversation_id,
-                turn_index=job.turn_index,
-                expected_owner_canonical_user_id=job.owner_person_id,
-                tags=tags,
-                team_id=job.team_id,
-                canonical_user_id=job.owner_person_id,
-                source=SYSTEM1_SEMANTIC_TAG_SOURCE,
-                created_by_agent_id=job.agent_id,
-                scope_kind=SCOPE_KIND_PERSONAL,
-                tag_kind=TAG_KIND_SEMANTIC,
-                from_tainted_turn=job.from_tainted_turn,
-                signal_flags=signal_flags,
-                max_tags=MAX_SEMANTIC_TURN_TAGS,
-            )
+            persist_kwargs: dict[str, Any] = {
+                "conversation_id": job.conversation_id,
+                "turn_index": job.turn_index,
+                "expected_owner_canonical_user_id": job.owner_person_id,
+                "tags": tags,
+                "team_id": job.team_id,
+                "canonical_user_id": job.owner_person_id,
+                "source": SYSTEM1_SEMANTIC_TAG_SOURCE,
+                "created_by_agent_id": job.agent_id,
+                "scope_kind": SCOPE_KIND_PERSONAL,
+                "tag_kind": TAG_KIND_SEMANTIC,
+                "from_tainted_turn": job.from_tainted_turn,
+                "signal_flags": signal_flags,
+                "max_tags": MAX_SEMANTIC_TURN_TAGS,
+            }
+            if job.expected_task_id is not None:
+                persist_kwargs["expected_task_id"] = job.expected_task_id
+            return persist_fn(**persist_kwargs)
 
         if operations_runtime is not None and callable(getattr(operations_runtime, "run", None)):
             write_fut: asyncio.Future[Any] = asyncio.ensure_future(operations_runtime.run(_write))
@@ -429,6 +439,7 @@ class System1PostTurnTagger:
                 team_id=job.team_id,
                 agent_id=job.agent_id,
                 from_tainted_turn=job.from_tainted_turn,
+                expected_task_id=job.expected_task_id,
             )
 
         if operations_runtime is not None and callable(getattr(operations_runtime, "run", None)):
@@ -480,17 +491,22 @@ async def cancel_agent_post_turn_tagger(agent: Any) -> None:
 
 
 def record_pending_inline_turn_tags(agent: Any, task_id: Optional[str], tags: Sequence[str] | None) -> None:
-    """Capture stripped ``AgentTurnDecision.turn_tags`` off the delivery/Layer-3 path until turn finalization."""
+    """Capture or clear stripped ``AgentTurnDecision.turn_tags`` off the delivery/Layer-3 path until turn finalization."""
 
-    if not task_id or not tags:
+    if not task_id:
         return
     turn_execution = getattr(agent, "turn_execution", None)
     pending = getattr(turn_execution, "pending_inline_turn_tags", None)
     if not isinstance(pending, dict):
         return
-    while len(pending) >= 64:
+    key = str(task_id)
+    cleaned = [str(tag) for tag in (tags or ()) if str(tag or "").strip()]
+    if not cleaned:
+        pending.pop(key, None)
+        return
+    while len(pending) >= 64 and key not in pending:
         pending.pop(next(iter(pending)))
-    pending[str(task_id)] = list(tags)[:MAX_SEMANTIC_TURN_TAGS]
+    pending[key] = cleaned[:MAX_SEMANTIC_TURN_TAGS]
 
 
 def pop_pending_inline_turn_tags(agent: Any, task_id: Optional[str]) -> list[str]:

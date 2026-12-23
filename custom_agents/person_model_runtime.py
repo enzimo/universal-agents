@@ -367,7 +367,15 @@ def active_bundle(agent: Any) -> PersonModelBundle | None:
     return bundle
 
 
-def broker_key_context_from_meta(meta: Any, *, person_id: str | None = None) -> dict[str, Any] | None:
+def broker_key_context_from_meta(
+    meta: Any,
+    *,
+    person_id: str | None = None,
+    agent: Any = None,
+    agent_id: str | None = None,
+    named_agent_type: str | None = None,
+    team_id: str | None = None,
+) -> dict[str, Any] | None:
     """Build a trusted broker key-lookup context from signed task/schedule metadata."""
 
     gateway_context = getattr(meta, "gateway_context", None)
@@ -381,6 +389,27 @@ def broker_key_context_from_meta(meta: Any, *, person_id: str | None = None) -> 
     clean_person = str(person_id or getattr(gateway_context, "canonical_user_id", None) or "").strip()
     if clean_person:
         context["canonical_user_id"] = clean_person
+    clean_agent_id = str(
+        agent_id
+        or (getattr(agent, "id", None) if agent is not None else None)
+        or ""
+    ).strip()
+    if clean_agent_id:
+        context["agent_id"] = clean_agent_id
+    clean_agent_type = str(
+        named_agent_type
+        or (getattr(agent, "named_agent_type", None) if agent is not None else None)
+        or ""
+    ).strip()
+    if clean_agent_type:
+        context["named_agent_type"] = clean_agent_type
+    clean_team = str(
+        team_id
+        or (getattr(agent, "team_id", None) if agent is not None else None)
+        or ""
+    ).strip()
+    if clean_team:
+        context["team_id"] = clean_team
     if signed is not None:
         context["task_context"] = (
             signed.model_dump(mode="json") if hasattr(signed, "model_dump") else signed
@@ -390,6 +419,28 @@ def broker_key_context_from_meta(meta: Any, *, person_id: str | None = None) -> 
             run.model_dump(mode="json") if hasattr(run, "model_dump") else run
         )
     return context
+
+
+def attach_agent_identity_to_key_context(
+    agent: Any,
+    key_context: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return a copy of ``key_context`` with ``agent_id``, ``named_agent_type``, and ``team_id`` populated from ``agent`` when absent."""
+
+    enriched = dict(key_context)
+    if not str(enriched.get("agent_id") or "").strip():
+        clean_id = str(getattr(agent, "id", None) or "").strip()
+        if clean_id:
+            enriched["agent_id"] = clean_id
+    if not str(enriched.get("named_agent_type") or "").strip():
+        clean_type = str(getattr(agent, "named_agent_type", None) or "").strip()
+        if clean_type:
+            enriched["named_agent_type"] = clean_type
+    if not str(enriched.get("team_id") or "").strip():
+        clean_team = str(getattr(agent, "team_id", None) or "").strip()
+        if clean_team:
+            enriched["team_id"] = clean_team
+    return enriched
 
 
 def _endpoint_for_provider(provider: str | None, litellm_api_base: str | None) -> Any | None:
@@ -601,6 +652,7 @@ def team_system1_allowed(
             effective_person,
         )
         return False
+    effective_key_ctx = attach_agent_identity_to_key_context(agent, effective_key_ctx)
 
     endpoints_to_check = []
     s1_endpoint = _endpoint_for_provider(
@@ -813,6 +865,7 @@ __all__ = [
     "summaries_with_person_model",
     "active_bundle",
     "apply_model",
+    "attach_agent_identity_to_key_context",
     "broker_key_context_from_meta",
     "bundle_for_person",
     "factory_provider",

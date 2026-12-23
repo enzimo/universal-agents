@@ -2833,10 +2833,9 @@ async def _execute_turn_decision_outbox(
     )
     lease_id = lease.lease_id if lease is not None else None
 
-    if decision.turn_tags:
-        from custom_agents.system1_post_turn_tagger import record_pending_inline_turn_tags
+    from custom_agents.system1_post_turn_tagger import record_pending_inline_turn_tags
 
-        record_pending_inline_turn_tags(self, source_task_id, decision.turn_tags)
+    record_pending_inline_turn_tags(self, source_task_id, decision.turn_tags)
 
     if decision.summary_for_history:
         await self.task_manager.operations_runtime.run(

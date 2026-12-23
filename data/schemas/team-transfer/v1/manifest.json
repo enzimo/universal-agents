@@ -91,7 +91,7 @@
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "e225e6f1b939d1d23c0ce278bfa8c487c0ff2a28f8b0aa45d66bdd589ee32ab6"
+      "sha256": "e28d1d1f61acd6dc3ab540c7e7d32c4691680ca6c5dd6d2c0f5d887e9057dfd8"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",

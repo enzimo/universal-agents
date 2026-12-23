@@ -1632,6 +1632,9 @@ timeout or model error falls back cleanly to deterministic behavior.
   active topic, no background efforts or candidate threads exist, or System 1
   is off or bypassed for personal-model isolation; other messages with
   background candidates can wait up to `timeout_ms` before failing open.
+- `llm.system1.post_turn_timeout_ms` (default `2500`, range `100`–`60000`): hard
+  timeout in milliseconds for off-critical-path post-turn semantic tagging and
+  chatter triage after a reply has already been finalized.
 - `llm.system1.worker_compression_timeout_ms` (default `2500`, range
   `100`–`60000`): hard timeout in milliseconds for summarizing oversized
   offloaded worker responses into a compact executive digest with coverage and

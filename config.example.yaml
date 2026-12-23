@@ -214,6 +214,7 @@ llm:
     provider: null                              # Optional provider for System 1 calls (e.g. "openai", "anthropic", "gemini", "litellm").
     model_id: null                              # Optional fast non-reasoning model id for System 1 calls.
     timeout_ms: 500                             # Hard timeout (ms) for pre-turn Layer-4 ambiguity routing (50..30000).
+    post_turn_timeout_ms: 2500                  # Hard timeout (ms) for off-critical-path post-turn semantic tagging and chatter triage (100..60000).
     worker_compression_timeout_ms: 2500         # Hard timeout (ms) for oversized worker-response executive compression (100..60000).
 
   # Runtime-owned model-provider failover policy.

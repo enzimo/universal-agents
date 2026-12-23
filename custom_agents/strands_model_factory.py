@@ -59,6 +59,13 @@ _GROK_REASONING_EFFORT_MODEL_PREFIXES = (
 _OPENAI_REASONING_MODEL_PATTERN = re.compile(
     r"^(?:gpt-(?:[5-9]|[1-9]\d+)(?:$|[-.])|o[1-9](?:$|[-.]))"
 )
+# Optional Bedrock regional/vendor prefix (e.g. us.anthropic., global.anthropic., anthropic.)
+# stripped when normalizing model IDs for capability classification.
+_BEDROCK_MODEL_PREFIX_RE = re.compile(
+    r"^(?:(?:us|eu|ap|apac|global)\.)?(?:anthropic|amazon|meta|mistral|cohere|deepseek|openai|google)\."
+)
+_MODEL_VERSION_SUFFIX_RE = re.compile(r":\d+$")
+
 # Models that cannot disable reasoning/thinking (o-series, first-gen gpt-5 / gpt-5-mini /
 # gpt-5-nano before gpt-5.1, gemini-2.5-pro, gemini-3-pro/flash where lowest is minimal
 # rather than off, deepseek-r1, qwq, grok-3-mini, grok-4 reasoning variants, or any model
@@ -72,15 +79,16 @@ _MANDATORY_REASONING_MODEL_PATTERN = re.compile(
     r"deepseek-r1(?:$|[-.])|"
     r"qwq(?:$|[-.])|"
     r"grok-3-mini(?:$|[-.])|"
-    r"grok-4(?:$|-(?:latest|\d{4,8})\b|\.\d+(?:$|-(?!non-reasoning\b)(?:reasoning|multi-agent|latest|\d{4,8})\b))|"
+    r"grok-4(?:$|-(?:latest|\d{4,8})\b|\.\d+(?:$|-(?:reasoning|multi-agent|latest|\d{4,8})\b))|"
     r".*(?<!non)-reasoning(?:$|[-.])|"
     r".*-thinking(?:$|[-.])"
     r")"
 )
+_EXPLICIT_NON_REASONING_MODEL_PATTERN = re.compile(r".*-non-reasoning(?:$|[-.])")
 # Known natively non-reasoning or explicitly non-reasoning-configured model families.
 _CONFIRMED_NON_REASONING_MODEL_PATTERN = re.compile(
     r"^(?:"
-    r"gpt-4(?:$|[-.])|"
+    r"gpt-4(?:o(?:$|[-.])|$|[-.])|"
     r"gpt-3\.5(?:$|[-.])|"
     r"gpt-5\.[1-9]\d*(?:$|[-.])|"
     r"gpt-(?:[6-9]|[1-9]\d+)(?:$|[-.])|"
@@ -542,11 +550,12 @@ def _chat_model_params(config: StrandsModelFactoryConfig, *, provider: str) -> d
     params: dict[str, Any] = {}
     _add_supported_temperature(params, config, provider=provider)
     if config.max_output_tokens is not None and int(config.max_output_tokens) > 0:
-        token_parameter = (
-            "max_completion_tokens"
-            if _uses_max_completion_tokens(config, provider=provider)
-            else "max_tokens"
-        )
+        if provider == "gemini":
+            token_parameter = "max_output_tokens"
+        elif _uses_max_completion_tokens(config, provider=provider):
+            token_parameter = "max_completion_tokens"
+        else:
+            token_parameter = "max_tokens"
         params[token_parameter] = int(config.max_output_tokens)
     if config.disable_reasoning:
         if provider == "litellm" and (
@@ -654,9 +663,17 @@ def _add_supported_temperature(
     params["temperature"] = config.temperature
 
 
+def _normalize_model_id_tail(model_id: str) -> str:
+    """Normalize a model id by stripping routing slashes, Bedrock region/vendor prefixes, and :N suffixes."""
+    tail = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    tail = _BEDROCK_MODEL_PREFIX_RE.sub("", tail)
+    tail = _MODEL_VERSION_SUFFIX_RE.sub("", tail)
+    return tail
+
+
 def is_openai_reasoning_model(model_id: str) -> bool:
     """Return whether a native or routed model id identifies an OpenAI reasoning model."""
-    normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    normalized = _normalize_model_id_tail(model_id)
     if normalized.startswith(_OPENAI_TEMPERATURE_SUPPORTED_MODEL_PREFIXES):
         return False
     return _OPENAI_REASONING_MODEL_PATTERN.match(normalized) is not None
@@ -664,25 +681,27 @@ def is_openai_reasoning_model(model_id: str) -> bool:
 
 def is_mandatory_reasoning_model(model_id: str) -> bool:
     """Return whether a model id identifies an always-reasoning model that cannot disable reasoning."""
-    normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    normalized = _normalize_model_id_tail(model_id)
+    if _EXPLICIT_NON_REASONING_MODEL_PATTERN.match(normalized) is not None:
+        return False
     return _MANDATORY_REASONING_MODEL_PATTERN.match(normalized) is not None
 
 
 def is_openai_none_effort_model(model_id: str) -> bool:
     """Return whether a model id is an OpenAI GPT-5.1+/6+ family model accepting effort='none'."""
-    normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    normalized = _normalize_model_id_tail(model_id)
     return _OPENAI_NONE_EFFORT_MODEL_PATTERN.match(normalized) is not None
 
 
 def is_gemini_disableable_thinking_model(model_id: str) -> bool:
     """Return whether a model id is a Gemini 2.5 Flash family model accepting thinking_budget=0."""
-    normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    normalized = _normalize_model_id_tail(model_id)
     return _GEMINI_DISABLEABLE_THINKING_MODEL_PATTERN.match(normalized) is not None
 
 
 def is_confirmed_non_reasoning_model(model_id: str) -> bool:
     """Return whether a model id belongs to a known non-reasoning or explicitly disableable family."""
-    normalized = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
+    normalized = _normalize_model_id_tail(model_id)
     return _CONFIRMED_NON_REASONING_MODEL_PATTERN.match(normalized) is not None
 
 

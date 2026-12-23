@@ -927,6 +927,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "llm.system1.provider": "Optional provider for System 1 calls (for example openai, anthropic, gemini, litellm, bedrock, xai).",
     "llm.system1.model_id": "Optional fast non-reasoning model id for System 1 calls (mandatory-reasoning models such as o1/o3/o4 are refused fail-open).",
     "llm.system1.timeout_ms": "Hard timeout in milliseconds for pre-turn System 1 ambiguity routing (50 to 30000; default 500).",
+    "llm.system1.post_turn_timeout_ms": "Hard timeout in milliseconds for off-critical-path System 1 post-turn semantic tagging and chatter triage (100 to 60000; default 2500).",
     "llm.system1.worker_compression_timeout_ms": "Hard timeout in milliseconds for System 1 worker-response executive compression (100 to 60000; default 2500).",
     "llm.failover": "Runtime-owned model-provider failover policy.",
     "llm.failover.enabled": "Master switch for cross-provider failover. false keeps same-provider behavior.",

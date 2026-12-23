@@ -796,3 +796,183 @@ def test_postgres_interleaved_departure_and_concurrent_tag_writers(tmp_path: Pat
         assert row["tag_kind"] == "manual"
         assert row["source"] == "agent_tool"
         assert row["from_tainted_turn"] is True
+
+
+def test_taint_propagation_for_tag_turn_tool_upgraded_rows_expected_task_id_and_manual_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _tag_turn taint, pre-upgrade tainted/unknown-origin exclusion, expected_task_id reuse guard, and manual tag metadata preservation."""
+    from types import SimpleNamespace
+    from custom_tools.providers import memory as memory_provider
+    from storage.conversation_repository import SqliteConversationRepository
+
+    repo = SqliteConversationRepository(
+        tmp_path / "conv_taint_reuse_meta.db",
+        artifacts_dir=tmp_path / "artifacts",
+    )
+
+    # 1. Pre-upgrade tainted & unknown-origin turns whose conversation_turn_tags.from_tainted_turn defaulted to 0.
+    t_clean = _seed_turn(repo, conversation_id="conv_upg", task_id="task_clean", owner=ALICE)
+    repo.update_turn_completion(
+        task_id="task_clean",
+        task_status="completed",
+        final_answer_text="clean answer",
+        turn_summary_text="clean summary",
+        origin_class="person",
+        external_content_tainted=False,
+        taint_sources=[],
+    )
+    t_tainted = _seed_turn(repo, conversation_id="conv_upg", task_id="task_tainted", owner=ALICE)
+    repo.update_turn_completion(
+        task_id="task_tainted",
+        task_status="completed",
+        final_answer_text="fetched web page",
+        turn_summary_text="tainted summary",
+        origin_class="external_tainted",
+        external_content_tainted=True,
+        taint_sources=["web_fetch"],
+    )
+    t_unknown = _seed_turn(repo, conversation_id="conv_upg", task_id="task_unknown", owner=ALICE)
+    repo.update_turn_completion(
+        task_id="task_unknown",
+        task_status="completed",
+        final_answer_text="unknown provenance",
+        turn_summary_text="unknown summary",
+        origin_class="unknown",
+        external_content_tainted=False,
+        taint_sources=[],
+    )
+
+    # Simulate upgraded pre-v0.11.1 rows where from_tainted_turn defaulted to 0 via raw SQL insert.
+    with repo._write() as conn:
+        for t_idx, tag_name in (
+            (t_clean, "clean-legacy-tag"),
+            (t_tainted, "tainted-legacy-tag"),
+            (t_unknown, "unknown-legacy-tag"),
+        ):
+            conn.execute(
+                """
+                INSERT INTO conversation_turn_tags (
+                    conversation_id, turn_index, tag, team_id, canonical_user_id, source,
+                    status, created_by_agent_id, scope_kind, tag_kind, from_tainted_turn,
+                    signal_flags_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'manual', 'active', 'lead_old', 'personal', 'semantic', 0, '{}',
+                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+                """,
+                ("conv_upg", t_idx, tag_name, TEAM, ALICE),
+            )
+
+    clean_only = repo.list_recent_person_turn_tags(
+        team_id=TEAM, canonical_user_id=ALICE, include_tainted=False
+    )
+    assert [row["tag"] for row in clean_only] == ["clean-legacy-tag"]
+    with_tainted = {
+        row["tag"]: row["from_tainted_turn"]
+        for row in repo.list_recent_person_turn_tags(
+            team_id=TEAM, canonical_user_id=ALICE, include_tainted=True
+        )
+    }
+    assert with_tainted == {
+        "clean-legacy-tag": False,
+        "tainted-legacy-tag": True,
+        "unknown-legacy-tag": True,
+    }
+
+    # 2. _tag_turn tool propagates BOTH target-turn taint and active-task taint.
+    repo.record_task_provenance_taint(
+        root_task_id="active_tainted_root",
+        team_id=TEAM,
+        tainted=True,
+        taint_sources=["web_fetch"],
+    )
+    fake_agent = SimpleNamespace(
+        id="lead_manual",
+        team_id=TEAM,
+        stores=SimpleNamespace(conversation_store=repo),
+    )
+    monkeypatch.setattr(memory_provider, "_conversation_store_for_agent", lambda _a: repo)
+
+    # Calling _tag_turn on a clean turn while executing inside a tainted active task -> from_tainted_turn=True.
+    monkeypatch.setattr(
+        "custom_agents.turn_provenance.resolve_provenance_root_task_ids",
+        lambda _a, task_id=None: ["active_tainted_root"],
+    )
+    res_active = memory_provider._tag_turn(
+        fake_agent, ALICE, conversation_id="conv_upg", turn_index=t_clean, tags=["active-tainted-tag"]
+    )
+    assert res_active["tags"][0]["from_tainted_turn"] is True
+
+    # Calling _tag_turn from a clean active task targeting a tainted turn -> from_tainted_turn=True.
+    monkeypatch.setattr(
+        "custom_agents.turn_provenance.resolve_provenance_root_task_ids",
+        lambda _a, task_id=None: [],
+    )
+    res_target = memory_provider._tag_turn(
+        fake_agent, ALICE, conversation_id="conv_upg", turn_index=t_tainted, tags=["target-tainted-tag"]
+    )
+    assert res_target["tags"][0]["from_tainted_turn"] is True
+    assert [
+        row["tag"]
+        for row in repo.list_recent_person_turn_tags(
+            team_id=TEAM, canonical_user_id=ALICE, include_tainted=False
+        )
+    ] == ["clean-legacy-tag"]
+
+    # 3. Higher-priority manual tag preserves created_by_agent_id and team_id when lower-priority write arrives.
+    repo.tag_turn(
+        conversation_id="conv_upg",
+        turn_index=t_clean,
+        tag="owner-meta-tag",
+        team_id="team_original",
+        canonical_user_id=ALICE,
+        source="agent_tool",
+        created_by_agent_id="lead_manual_orig",
+        tag_kind="manual",
+    )
+    repo.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_upg",
+        turn_index=t_clean,
+        expected_owner_canonical_user_id=ALICE,
+        expected_task_id="task_clean",
+        tags=["owner-meta-tag"],
+        team_id="team_other",
+        canonical_user_id=ALICE,
+        source="system1_semantic",
+        created_by_agent_id="worker_bg",
+        scope_kind="personal",
+        tag_kind="semantic",
+    )
+    preserved = next(
+        row
+        for row in repo.list_turn_tags(conversation_id="conv_upg", turn_index=t_clean)
+        if row["tag"] == "owner-meta-tag"
+    )
+    assert preserved["tag_kind"] == "manual"
+    assert preserved["source"] == "agent_tool"
+    assert preserved["created_by_agent_id"] == "lead_manual_orig"
+    assert preserved["team_id"] == "team_original"
+
+    # 4. expected_task_id prevents a late write from attaching to a brand-new turn reusing the same turn_index.
+    t_old = _seed_turn(repo, conversation_id="conv_reuse", task_id="task_old_1", owner=ALICE)
+    assert t_old == 1
+    with repo._write() as conn:
+        conn.execute(
+            "DELETE FROM conversation_task_links WHERE conversation_id = ? AND task_id = ?",
+            ("conv_reuse", "task_old_1"),
+        )
+    t_new = _seed_turn(repo, conversation_id="conv_reuse", task_id="task_new_1", owner=ALICE)
+    assert t_new == 1
+    dropped = repo.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_reuse",
+        turn_index=1,
+        expected_owner_canonical_user_id=ALICE,
+        expected_task_id="task_old_1",
+        tags=["stale-tag-from-deleted-turn"],
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="system1_semantic",
+        tag_kind="semantic",
+    )
+    assert dropped["persisted"] is False
+    assert repo.list_turn_tags(conversation_id="conv_reuse", turn_index=1) == []

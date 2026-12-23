@@ -390,8 +390,9 @@ A model call that stops sending output ends after
 over to a fallback model or ends with the model-timeout message. These limits,
 `llm.request_timeout_seconds`, and the optional `llm.system1.*` reflex-tier
 settings (`enabled`, `provider`, `model_id`, `timeout_ms`,
-`worker_compression_timeout_ms`, which fail open when unset or slow and are
-automatically bypassed for people using `/auth model me` or personal-only keys)
+`post_turn_timeout_ms`, `worker_compression_timeout_ms`, which fail open when
+unset or slow and are automatically bypassed for people using `/auth model me`
+or personal-only keys)
 are operator settings in the instance config (per type under
 `agent_types.<AgentType>.llm` for request/stream/call timeouts), not runtime
 settings. If a high reasoning effort keeps hitting the idle limit, tell the

@@ -37,7 +37,10 @@ from custom_agents.model_keys import (
     last_call_used_personal_key,
     with_key_context,
 )
-from custom_agents.person_model_runtime import resolve_matching_signed_key_context
+from custom_agents.person_model_runtime import (
+    attach_agent_identity_to_key_context,
+    resolve_matching_signed_key_context,
+)
 from custom_agents.prompt_caching import clone_model_without_cache_config
 from custom_agents.strands_model_factory import (
     StrandsModelFactoryConfig,
@@ -48,19 +51,55 @@ from custom_agents.strands_model_factory import (
 from runtime_settings.models import System1Settings
 from runtime_settings.runtime_paths import infer_instance_root
 from ua_kernel.provider_errors import ModelKeyError
+from ua_kernel.redaction import redact_text
 
 logger = logging.getLogger(__name__)
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL | re.IGNORECASE)
+_SYSTEM1_PEM_BLOCK_RE = re.compile(
+    r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----[\s\S]*?(?:-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----|$)",
+    re.IGNORECASE,
+)
+_SYSTEM1_EXTRA_SECRET_RE = re.compile(
+    r"(?i)"
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bauthorization\s*:\s*(?:bearer|basic)\s+\S+"
+    r"|\bbearer\s+[A-Za-z0-9._~+/=-]{12,}"
+    r"|\b(?:password|passwd|passphrase|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|secret)\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)"
+)
 _CACHE_LOCK = threading.Lock()
 _FALLBACK_WARN_EVERY = 5
 _MAX_CACHED_SYSTEM1_MODELS = 8
 
 
+def redact_system1_excerpt_text(value: str) -> str:
+    """Scrub provider tokens and common credential patterns before sending text to System 1."""
+
+    text = str(value or "")
+    if not text:
+        return ""
+    text = _SYSTEM1_PEM_BLOCK_RE.sub("[REDACTED]", text)
+    text = redact_text(text)
+    text = _SYSTEM1_EXTRA_SECRET_RE.sub("[REDACTED]", text)
+    return text
+
+
 class _System1ToolAttemptError(RuntimeError):
     """Raised if a System 1 model attempts a tool call (tools are never executed)."""
+
+
+class _System1ReasoningContentError(RuntimeError):
+    """Raised if a System 1 model emits reasoning/thinking chunks."""
+
+
+class _System1OutputSchemaError(RuntimeError):
+    """Wraps Pydantic ValidationError from output-schema parsing (distinct from request config errors)."""
+
+    def __init__(self, exc: ValidationError) -> None:
+        super().__init__(str(exc))
+        self.validation_error = exc
 
 
 @dataclass(frozen=True)
@@ -70,6 +109,7 @@ class ResolvedSystem1Target:
     provider: str
     model_id: str
     timeout_ms: int
+    post_turn_timeout_ms: int
     worker_compression_timeout_ms: int
 
 
@@ -197,6 +237,7 @@ def resolve_system1_target(agent: Any) -> Optional[ResolvedSystem1Target]:
         provider=provider,
         model_id=model_id,
         timeout_ms=settings.timeout_ms,
+        post_turn_timeout_ms=settings.post_turn_timeout_ms,
         worker_compression_timeout_ms=settings.worker_compression_timeout_ms,
     )
     rkey = _route_key(agent, candidate, instance_root=infer_instance_root(agent))
@@ -434,7 +475,10 @@ def _parse_strict_json(raw_text: str, schema: type[_ModelT]) -> _ModelT:
     parsed = json.loads(candidate)
     if not isinstance(parsed, dict):
         raise ValueError("System 1 JSON output must be a JSON object.")
-    return schema.model_validate(parsed)
+    try:
+        return schema.model_validate(parsed)
+    except ValidationError as exc:
+        raise _System1OutputSchemaError(exc) from exc
 
 
 async def _collect_stream_text(
@@ -456,14 +500,23 @@ async def _collect_stream_text(
         start = event.get("contentBlockStart")
         if isinstance(start, Mapping):
             inner_start = start.get("start")
-            if isinstance(inner_start, Mapping) and inner_start.get("toolUse"):
-                raise _System1ToolAttemptError("System 1 model attempted a tool call.")
+            if isinstance(inner_start, Mapping):
+                if inner_start.get("toolUse"):
+                    raise _System1ToolAttemptError("System 1 model attempted a tool call.")
+                if inner_start.get("reasoningContent") or inner_start.get("thinking"):
+                    raise _System1ReasoningContentError(
+                        "System 1 model emitted reasoning content."
+                    )
         delta = event.get("contentBlockDelta")
         if isinstance(delta, Mapping):
             inner_delta = delta.get("delta")
             if isinstance(inner_delta, Mapping):
                 if inner_delta.get("toolUse"):
                     raise _System1ToolAttemptError("System 1 model emitted toolUse delta.")
+                if inner_delta.get("reasoningContent") or inner_delta.get("thinking"):
+                    raise _System1ReasoningContentError(
+                        "System 1 model emitted reasoning content delta."
+                    )
                 if isinstance(inner_delta.get("text"), str):
                     text_parts.append(inner_delta["text"])
         stop = event.get("messageStop")
@@ -650,6 +703,7 @@ async def invoke_system1_json_async(
                 person_id,
             )
             return None
+        effective_key_ctx = attach_agent_identity_to_key_context(agent, effective_key_ctx)
 
     async def _run_bounded() -> Optional[_ModelT]:
         started = time.monotonic()
@@ -707,16 +761,54 @@ async def invoke_system1_json_async(
             effective_timeout_ms,
         )
         return None
-    except ValidationError as exc:
+    except _System1OutputSchemaError as exc:
         _record_call_outcome(agent, succeeded=False, purpose=purpose)
         # Never log rejected input values, msg, ctx, or model-invented extra field names.
-        error_summary = _sanitized_validation_errors(exc, schema)
+        error_summary = _sanitized_validation_errors(exc.validation_error, schema)
         logger.warning(
             "System 1 returned schema-invalid output; falling back cleanly. "
             "event=system1_invalid_output agent_id=%s purpose=%s error_type=ValidationError fields=%s",
             getattr(agent, "id", None),
             purpose,
             error_summary,
+        )
+        return None
+    except _System1ReasoningContentError:
+        _record_call_outcome(agent, succeeded=False, purpose=purpose)
+        if target is not None:
+            rkey = _route_key(agent, target, instance_root=infer_instance_root(agent))
+            diag = _diagnostics_bucket(agent)
+            with _CACHE_LOCK:
+                routes = diag.setdefault("unsupported_routes", set())
+                if isinstance(routes, set):
+                    routes.add(rkey)
+            _warn_once(
+                agent,
+                f"emitted_reasoning:{rkey}",
+                "System 1 model emitted reasoning content; rejecting response and disabling this route fail-open. "
+                "event=system1_reasoning_content_rejected agent_id=%s provider=%s model_id=%s purpose=%s",
+                getattr(agent, "id", None),
+                target.provider,
+                target.model_id,
+                purpose,
+            )
+        else:
+            logger.warning(
+                "System 1 model emitted reasoning content; falling back cleanly. "
+                "event=system1_reasoning_content_rejected agent_id=%s purpose=%s",
+                getattr(agent, "id", None),
+                purpose,
+            )
+        return None
+    except ValidationError as exc:
+        # Must precede ValueError because Pydantic's ValidationError subclasses ValueError.
+        _record_call_outcome(agent, succeeded=False, purpose=purpose)
+        logger.warning(
+            "System 1 local request configuration failed validation; falling back cleanly. "
+            "event=system1_request_config_error agent_id=%s purpose=%s error_type=%s",
+            getattr(agent, "id", None),
+            purpose,
+            type(exc).__name__,
         )
         return None
     except (json.JSONDecodeError, ValueError, _System1ToolAttemptError) as exc:
@@ -771,6 +863,7 @@ __all__ = [
     "is_personal_bundle_active",
     "is_system1_available",
     "parse_system1_settings",
+    "redact_system1_excerpt_text",
     "resolve_system1_target",
     "select_system1_model",
 ]

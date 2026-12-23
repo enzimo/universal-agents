@@ -62,6 +62,7 @@ from custom_agents.context_engine.working_brief import resolve_conversation_topi
 from custom_agents.system1_client import (
     invoke_system1_json_async,
     is_personal_bundle_active,
+    redact_system1_excerpt_text,
     resolve_system1_target,
 )
 from custom_agents.turn_provenance import (
@@ -75,7 +76,6 @@ from custom_messages.enums import ScheduleManagementClass
 from storage.objective_repository import ObjectiveView
 from storage.work_ledger_sql import subtask_target_agent_type
 from storage.work_ledger_types import LedgerVisibilityScope
-from ua_kernel.redaction import redact_text
 
 try:
     import psycopg
@@ -316,7 +316,7 @@ def _clean_text(value: Any, *, max_chars: int = 80) -> str:
     else:
         pre_cut = raw
     sanitized = sanitize_single_line_metadata(
-        neutralize_fence_tags(redact_text(pre_cut)),
+        neutralize_fence_tags(redact_system1_excerpt_text(pre_cut)),
         max_chars=max_chars,
     )
     return sanitized.strip()
@@ -786,7 +786,11 @@ def prepare_ambiguity_router_input_for_agent(
         )
         return None
 
-    key_context = broker_key_context_from_meta(request.identity_meta, person_id=verified_person)
+    key_context = broker_key_context_from_meta(
+        request.identity_meta,
+        person_id=verified_person,
+        agent=agent,
+    )
     if key_context is None:
         return None
 
@@ -1062,7 +1066,10 @@ def verify_ambiguity_router_decision_for_agent(
             tainted_cids.append(clean_cid)
             taint_sources.append(f"ambiguity_router_thread:{clean_cid}")
 
-        title = _clean_text(snapshot.get("subject_preview"), max_chars=80) or "(untitled)"
+        title = _clean_text(
+            snapshot.get("title") or snapshot.get("subject_preview"),
+            max_chars=80,
+        ) or "(untitled)"
         raw_tags = snapshot.get("tags") or snapshot.get("top_tags") or ()
         tags = tuple(
             cleaned

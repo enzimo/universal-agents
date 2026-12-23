@@ -39,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 from custom_agents.system1_client import (
     invoke_system1_json_async,
     is_personal_bundle_active,
+    redact_system1_excerpt_text,
     resolve_system1_target,
 )
 from custom_agents.token_estimation import count_text_tokens, estimate_tokens, truncate_to_token_budget
@@ -82,8 +83,9 @@ WORKER_COMPRESSION_SYSTEM_PROMPT = (
     '"files_or_artifacts": ["<path or artifact name>"], '
     '"blockers": ["<blocker or error>"], '
     '"open_questions": ["<unresolved question>"]}\n'
-    "Rules: stay factual to the provided text only; omit speculative details; keep lists short (at most 6 items) "
-    "and keep each list item under 200 characters and outcome under 500 characters."
+    "Rules: stay factual to the provided text only; omit speculative details; keep each list short "
+    "(at most 4 items per list), keep each list item under 160 characters (never over 200 characters), "
+    "and keep outcome under 360 characters."
 )
 
 
@@ -965,7 +967,7 @@ def _redact_bounded_chunk(raw: str, *, cut_start: bool = False, cut_end: bool = 
         else:
             tail_len = len(chunk) - (ws + 1)
             chunk = chunk[: ws + 1] + "[REDACTED]" if tail_len >= 24 else chunk[:ws].rstrip()
-    return redact_text(chunk)
+    return redact_system1_excerpt_text(chunk)
 
 
 def select_worker_response_compression_input(
@@ -985,7 +987,7 @@ def select_worker_response_compression_input(
     budget = max(1000, int(max_input_chars))
     if original_chars <= budget:
         return WorkerCompressionInputSlice(
-            text=redact_text(text),
+            text=redact_system1_excerpt_text(text),
             input_chars_read=original_chars,
             original_chars=original_chars,
             truncated=False,
@@ -1012,7 +1014,7 @@ def select_worker_response_compression_input(
         if not stripped or len(stripped) > 140:
             continue
         if _HEADING_LINE_RE.match(stripped):
-            clean_line = redact_text(stripped)
+            clean_line = redact_system1_excerpt_text(stripped)
             if heading_chars_read + len(clean_line) + 1 > headings_budget:
                 break
             heading_lines.append(clean_line)
@@ -1305,7 +1307,11 @@ async def compress_offloaded_worker_response_async(
     if clean_owner is not None:
         from custom_agents.person_model_runtime import broker_key_context_from_meta
 
-        key_context = broker_key_context_from_meta(parent_meta, person_id=clean_owner)
+        key_context = broker_key_context_from_meta(
+            parent_meta,
+            person_id=clean_owner,
+            agent=agent,
+        )
         if key_context is None:
             return offloaded.replacement_answer_text
     else:
@@ -1343,7 +1349,7 @@ async def compress_offloaded_worker_response_async(
         user_prompt=user_prompt,
         schema=WorkerResponseExecutiveDigest,
         timeout_ms=target.worker_compression_timeout_ms,
-        max_output_tokens=550,
+        max_output_tokens=900,
         person_id=clean_owner,
         key_context=key_context,
         allow_ownerless_system_work=allow_ownerless,

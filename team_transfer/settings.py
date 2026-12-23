@@ -884,8 +884,8 @@ __all__ = [
 # state.storage.sqlite.vector.* (and storage.sqlite.vector.*); older exports strip those keys on import,
 # both as direct record paths and nested inside mapping records such as ('agent_types',).
 # V41 added optional llm.system1 (enabled='auto', provider=None, model_id=None, timeout_ms=500,
-# worker_compression_timeout_ms=2500); older exports omit it and inherit the fail-open defaults
-# while explicit choices travel unchanged.
+# post_turn_timeout_ms=2500, worker_compression_timeout_ms=2500); older exports omit it and inherit
+# the fail-open defaults while explicit choices travel unchanged.
 
 
 def _prune_emptied_mappings(before: Any, after: Any) -> Any:

@@ -932,9 +932,11 @@ async def _schedule_or_persist_semantic_turn_tags(
     key_context = broker_key_context_from_meta(
         getattr(task_info, "meta", None),
         person_id=owner_person_id,
+        agent=agent,
     )
     target = resolve_system1_target(agent) if agent is not None else None
     tagger = get_or_create_agent_post_turn_tagger(agent) if agent is not None else None
+    expected_task_id = str(getattr(getattr(task_info, "task", None), "task_id", "") or "").strip() or None
 
     if (
         target is not None
@@ -954,8 +956,9 @@ async def _schedule_or_persist_semantic_turn_tags(
             tool_names=tuple(stage1_meta.get("tool_names") or ()),
             recent_person_tags=tuple(stage1_meta.get("recent_person_tags") or ()),
             from_tainted_turn=from_tainted_turn,
-            timeout_ms=target.timeout_ms,
+            timeout_ms=target.post_turn_timeout_ms,
             inline_turn_tags=tuple(sanitized_inline_tags),
+            expected_task_id=expected_task_id,
         )
         enqueued = tagger.enqueue(
             agent=agent,
@@ -979,6 +982,7 @@ async def _schedule_or_persist_semantic_turn_tags(
                     team_id=team_id,
                     agent_id=agent_id,
                     from_tainted_turn=from_tainted_turn,
+                    expected_task_id=expected_task_id,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - inline fallback tagging must never fail a turn
@@ -1103,85 +1107,101 @@ def _finalize_conversation_turn_storage(
         )
 
         # Deterministic zero-LLM structural turn tagging scoped by interaction_class.
+        # Everything after update_turn_completion is non-critical and wrapped so a transient
+        # DB error never aborts answer delivery or fails a completed task.
         turn_index_value: Optional[int] = None
         owner_person_id = str(getattr(task_info, "owner_person_id", None) or "").strip()
         recent_person_tags: list[str] = []
-        tool_names = extract_tool_names_from_strands_messages(strands_messages)
-        interaction_class = derive_turn_interaction_class(
-            is_team_lead=is_team_lead,
-            named_agent_type=named_agent_type,
-            task_info=task_info,
-            is_review_turn=review_turn,
-        )
-        turn_getter = getattr(conversation_store, "get_turn_by_task_id", None)
-        turn_row = turn_getter(task_info.task.task_id) if callable(turn_getter) else None
-        if isinstance(turn_row, Mapping):
-            raw_turn_index = turn_row.get("turn_index")
-            if raw_turn_index is not None:
-                turn_index_value = int(raw_turn_index)
-            if not owner_person_id:
-                owner_person_id = str(turn_row.get("owner_canonical_user_id") or "").strip()
-        if (
-            turn_index_value is not None
-            and interaction_class == INTERACTION_CLASS_HUMAN_LEAD
-            and owner_person_id
-            and not review_turn
-        ):
-            work_ledger_labels: list[Any] = []
-            runtime_state_store = getattr(task_manager, "runtime_state_store", None)
-            list_labels_fn = getattr(runtime_state_store, "list_work_ledger_labels", None)
-            if callable(list_labels_fn) and team_id and agent_id:
-                try:
-                    work_ledger_labels = list(
-                        list_labels_fn(
-                            team_id=team_id,
-                            owner_agent_id=agent_id,
-                            task_id=task_info.task.task_id,
+        tool_names: list[str] = []
+        interaction_class = "system_automation"
+        try:
+            tool_names = extract_tool_names_from_strands_messages(strands_messages)
+            interaction_class = derive_turn_interaction_class(
+                is_team_lead=is_team_lead,
+                named_agent_type=named_agent_type,
+                task_info=task_info,
+                is_review_turn=review_turn,
+            )
+            turn_getter = getattr(conversation_store, "get_turn_by_task_id", None)
+            turn_row = turn_getter(task_info.task.task_id) if callable(turn_getter) else None
+            if isinstance(turn_row, Mapping):
+                raw_turn_index = turn_row.get("turn_index")
+                if raw_turn_index is not None:
+                    turn_index_value = int(raw_turn_index)
+                if not owner_person_id:
+                    owner_person_id = str(turn_row.get("owner_canonical_user_id") or "").strip()
+            if (
+                turn_index_value is not None
+                and interaction_class == INTERACTION_CLASS_HUMAN_LEAD
+                and owner_person_id
+                and not review_turn
+            ):
+                work_ledger_labels: list[Any] = []
+                runtime_state_store = getattr(task_manager, "runtime_state_store", None)
+                list_labels_fn = getattr(runtime_state_store, "list_work_ledger_labels", None)
+                if callable(list_labels_fn) and team_id and agent_id:
+                    try:
+                        work_ledger_labels = list(
+                            list_labels_fn(
+                                team_id=team_id,
+                                owner_agent_id=agent_id,
+                                task_id=task_info.task.task_id,
+                            )
                         )
-                    )
-                except Exception as exc:  # noqa: BLE001 - WorkLedger lookup is best-effort
-                    logger.debug(
-                        "Failed to read WorkLedger labels for structural turn tagging: %s",
-                        exc,
-                    )
-            try:
-                persist_structural_tags_for_turn(
-                    conversation_store=conversation_store,
-                    conversation_id=str(task_info.meta.conversation_id),
-                    turn_index=turn_index_value,
-                    expected_owner_canonical_user_id=owner_person_id,
-                    interaction_class=interaction_class,
-                    team_id=team_id,
-                    agent_id=agent_id,
-                    from_tainted_turn=effective_tag_tainted,
-                    task_info=task_info,
-                    strands_messages=strands_messages,
-                    work_ledger_labels=work_ledger_labels,
-                )
-            except Exception as exc:  # noqa: BLE001 - structural tagging must never fail turn finalization
-                logger.warning(
-                    "[%s] Structural turn tagging failed for task %s: %s",
-                    agent_id,
-                    task_info.task.task_id,
-                    exc,
-                )
-            recent_fn = getattr(conversation_store, "list_recent_person_turn_tags", None)
-            if callable(recent_fn) and not interrupted:
+                    except Exception as exc:  # noqa: BLE001 - WorkLedger lookup is best-effort
+                        logger.debug(
+                            "Failed to read WorkLedger labels for structural turn tagging: %s",
+                            exc,
+                        )
                 try:
-                    recent_rows = recent_fn(
+                    persist_structural_tags_for_turn(
+                        conversation_store=conversation_store,
+                        conversation_id=str(task_info.meta.conversation_id),
+                        turn_index=turn_index_value,
+                        expected_owner_canonical_user_id=owner_person_id,
+                        interaction_class=interaction_class,
                         team_id=team_id,
-                        canonical_user_id=owner_person_id,
-                        limit=16,
-                        include_tainted=False,
+                        agent_id=agent_id,
+                        from_tainted_turn=effective_tag_tainted,
+                        task_info=task_info,
+                        strands_messages=strands_messages,
+                        work_ledger_labels=work_ledger_labels,
+                        expected_task_id=task_info.task.task_id,
                     )
-                    recent_person_tags = [
-                        str(row["tag"]) for row in recent_rows if isinstance(row, Mapping) and row.get("tag")
-                    ]
-                except Exception as exc:  # noqa: BLE001 - recent-tag lookup is best-effort
-                    logger.debug(
-                        "Failed to read recent person turn tags for post-turn snapshot: %s",
+                except Exception as exc:  # noqa: BLE001 - structural tagging must never fail turn finalization
+                    logger.warning(
+                        "[%s] Structural turn tagging failed for task %s: %s",
+                        agent_id,
+                        task_info.task.task_id,
                         exc,
                     )
+                recent_fn = getattr(conversation_store, "list_recent_person_turn_tags", None)
+                if callable(recent_fn) and not interrupted:
+                    try:
+                        recent_rows = recent_fn(
+                            team_id=team_id,
+                            canonical_user_id=owner_person_id,
+                            limit=16,
+                            include_tainted=False,
+                        )
+                        recent_person_tags = [
+                            str(row["tag"])
+                            for row in recent_rows
+                            if isinstance(row, Mapping) and row.get("tag")
+                        ]
+                    except Exception as exc:  # noqa: BLE001 - recent-tag lookup is best-effort
+                        logger.debug(
+                            "Failed to read recent person turn tags for post-turn snapshot: %s",
+                            exc,
+                        )
+        except Exception as exc:  # noqa: BLE001 - post-completion tagging must never abort answer delivery
+            logger.warning(
+                "[%s] Post-completion turn tagging setup failed for task %s; continuing delivery. "
+                "event=post_completion_turn_tagging_failed error=%s",
+                agent_id,
+                task_info.task.task_id,
+                exc,
+            )
     finally:
         if is_terminal_status:
             delete_briefs = getattr(conversation_store, "delete_working_briefs_for_task", None)

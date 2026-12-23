@@ -274,6 +274,8 @@ def _apply_env_overrides(
         system1["model_id"] = env_value
     if env_value := os.getenv("LLM_SYSTEM1_TIMEOUT_MS"):
         system1["timeout_ms"] = int(env_value)
+    if env_value := os.getenv("LLM_SYSTEM1_POST_TURN_TIMEOUT_MS"):
+        system1["post_turn_timeout_ms"] = int(env_value)
     if env_value := os.getenv("LLM_SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS"):
         system1["worker_compression_timeout_ms"] = int(env_value)
     if system1:

@@ -483,6 +483,7 @@ class LlmDefaultValues:
             "provider": None,
             "model_id": None,
             "timeout_ms": 500,
+            "post_turn_timeout_ms": 2500,
             "worker_compression_timeout_ms": 2500,
         },
         (

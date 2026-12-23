@@ -4573,6 +4573,11 @@
           "default": null,
           "title": "Model Id"
         },
+        "post_turn_timeout_ms": {
+          "default": 2500,
+          "title": "Post Turn Timeout Ms",
+          "type": "integer"
+        },
         "provider": {
           "anyOf": [
             {

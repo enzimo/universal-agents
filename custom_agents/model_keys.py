@@ -391,17 +391,24 @@ class ModelKeys:
             return tuple(resolved.value for resolved in self._held.values() if resolved.value)
 
     def has_personal_key_for(self, person_id: str) -> bool:
-        """Return True if this process has resolved a personal key for ``person_id``."""
+        """Return True if this process has a fresh cached personal key for ``person_id``.
+
+        Checks only TTL-fresh ``_cache`` entries (not un-evicted ``_held`` scrubbing
+        entries) so removing a personal key re-enables team-key paths once the cache
+        recheck interval elapses without requiring a process restart.
+        """
 
         clean_person = str(person_id or "").strip()
         if not clean_person:
             return False
+        now = self._clock()
         with self._lock:
-            for (_address, cached_person), resolved in self._held.items():
-                if cached_person == clean_person and resolved.source is KeySource.PERSONAL:
-                    return True
             for (_address, cached_person), entry in self._cache.items():
-                if cached_person == clean_person and entry.resolved.source is KeySource.PERSONAL:
+                if (
+                    cached_person == clean_person
+                    and entry.resolved.source is KeySource.PERSONAL
+                    and now - entry.fetched_at < RECHECK_SECONDS
+                ):
                     return True
         return False
 

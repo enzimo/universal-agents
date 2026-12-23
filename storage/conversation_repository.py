@@ -817,6 +817,7 @@ class ConversationRepository(Protocol):
         conversation_id: str,
         turn_index: int,
         expected_owner_canonical_user_id: str,
+        expected_task_id: Optional[str] = None,
         tags: Sequence[str] = (),
         team_id: Optional[str] = None,
         canonical_user_id: Optional[str] = None,
@@ -3120,8 +3121,8 @@ class _RelationalConversationRepository:
         lock_clause = self._dialect.for_update
         existing = conn.execute(
             f"""
-            SELECT conversation_id, turn_index, tag, canonical_user_id, source, scope_kind, tag_kind,
-                   from_tainted_turn, signal_flags_json
+            SELECT conversation_id, turn_index, tag, team_id, canonical_user_id, source,
+                   created_by_agent_id, scope_kind, tag_kind, from_tainted_turn, signal_flags_json
             FROM conversation_turn_tags
             WHERE conversation_id = {b} AND turn_index = {b} AND tag = {b}
             {lock_clause}
@@ -3174,9 +3175,17 @@ class _RelationalConversationRepository:
             effective_source = str(existing["source"] or source or "manual")
             effective_scope = existing_scope
             effective_user = existing_user or clean_user
+            effective_team_id = existing["team_id"] if existing["team_id"] not in (None, "") else team_id
+            effective_created_by = (
+                existing["created_by_agent_id"]
+                if existing["created_by_agent_id"] not in (None, "")
+                else created_by_agent_id
+            )
         elif existing_rank == incoming_rank:
             effective_kind = tag_kind
             effective_source = source or str(existing["source"] or "manual")
+            effective_team_id = team_id
+            effective_created_by = created_by_agent_id
             if existing_scope == SCOPE_KIND_PERSONAL or scope_kind == SCOPE_KIND_PERSONAL:
                 effective_scope = SCOPE_KIND_PERSONAL
                 effective_user = existing_user or clean_user
@@ -3186,6 +3195,8 @@ class _RelationalConversationRepository:
         else:
             effective_kind = tag_kind
             effective_source = source or "manual"
+            effective_team_id = team_id
+            effective_created_by = created_by_agent_id
             if existing_scope == SCOPE_KIND_PERSONAL and scope_kind != SCOPE_KIND_PERSONAL:
                 effective_scope = SCOPE_KIND_PERSONAL
                 effective_user = existing_user or clean_user
@@ -3207,11 +3218,11 @@ class _RelationalConversationRepository:
             WHERE conversation_id = {b} AND turn_index = {b} AND tag = {b}
             """,
             (
-                team_id,
+                effective_team_id,
                 effective_user,
                 effective_source,
                 status,
-                created_by_agent_id,
+                effective_created_by,
                 effective_scope,
                 effective_kind,
                 effective_tainted,
@@ -3241,7 +3252,24 @@ class _RelationalConversationRepository:
         clean_scope, clean_kind = self._validate_scope_and_kind(scope_kind, tag_kind)
         normalized_tag = normalize_tag_for_kind(tag, tag_kind=clean_kind, reject_secrets=True)
         now_ts = utc_now_iso()
+        b = self._dialect.bind
         with self._write() as conn:
+            effective_from_tainted = bool(from_tainted_turn)
+            if not effective_from_tainted:
+                turn_row = conn.execute(
+                    f"""
+                    SELECT external_content_tainted, origin_class
+                    FROM conversation_task_links
+                    WHERE conversation_id = {b} AND turn_index = {b}
+                    """,
+                    (conversation_id, int(turn_index)),
+                ).fetchone()
+                if turn_row is not None and (
+                    bool(turn_row["external_content_tainted"])
+                    or str(turn_row["origin_class"] or "").strip().lower()
+                    in {"external_tainted", "unknown"}
+                ):
+                    effective_from_tainted = True
             self._upsert_turn_tag_on_conn(
                 conn,
                 conversation_id=conversation_id,
@@ -3254,7 +3282,7 @@ class _RelationalConversationRepository:
                 created_by_agent_id=created_by_agent_id,
                 scope_kind=clean_scope,
                 tag_kind=clean_kind,
-                from_tainted_turn=bool(from_tainted_turn),
+                from_tainted_turn=effective_from_tainted,
                 signal_flags=None,
                 now_ts=now_ts,
             )
@@ -3271,7 +3299,7 @@ class _RelationalConversationRepository:
                     created_by_agent_id=created_by_agent_id,
                     scope_kind=clean_scope,
                     tag_kind=TAG_KIND_SEMANTIC,
-                    from_tainted_turn=bool(from_tainted_turn),
+                    from_tainted_turn=effective_from_tainted,
                     signal_flags=signal_flags,
                     now_ts=now_ts,
                 )
@@ -3284,6 +3312,7 @@ class _RelationalConversationRepository:
         conversation_id: str,
         turn_index: int,
         expected_owner_canonical_user_id: str,
+        expected_task_id: Optional[str] = None,
         tags: Sequence[str] = (),
         team_id: Optional[str] = None,
         canonical_user_id: Optional[str] = None,
@@ -3337,10 +3366,11 @@ class _RelationalConversationRepository:
         b = self._dialect.bind
         lock_clause = self._dialect.for_update
         expected_owner = str(expected_owner_canonical_user_id or "").strip()
+        clean_expected_task = str(expected_task_id or "").strip() or None
         with self._write() as conn:
             turn_row = conn.execute(
                 f"""
-                SELECT owner_canonical_user_id
+                SELECT owner_canonical_user_id, task_id
                 FROM conversation_task_links
                 WHERE conversation_id = {b} AND turn_index = {b}
                 {lock_clause}
@@ -3361,6 +3391,16 @@ class _RelationalConversationRepository:
                 self._logger.info(
                     "Dropped late turn tag write because turn owner changed. "
                     "event=turn_tag_write_dropped_missing_or_moved_turn conversation_id=%s turn_index=%s reason=owner_mismatch",
+                    conversation_id,
+                    int(turn_index),
+                )
+                return {"persisted": False, "tags": [], "signals_persisted": False}
+
+            current_task_id = str(turn_row["task_id"] or "").strip()
+            if clean_expected_task is not None and current_task_id != clean_expected_task:
+                self._logger.info(
+                    "Dropped late turn tag write because turn task_id changed after reuse. "
+                    "event=turn_tag_write_dropped_missing_or_moved_turn conversation_id=%s turn_index=%s reason=task_id_mismatch",
                     conversation_id,
                     int(turn_index),
                 )
@@ -3495,15 +3535,32 @@ class _RelationalConversationRepository:
             where_parts.append(f"(tnt.team_id = {b} OR ct.team_id = {b})")
             params.extend([team_id, team_id])
         if not include_tainted:
-            where_parts.append("tnt.from_tainted_turn = 0")
+            where_parts.append(
+                "tnt.from_tainted_turn = 0 "
+                "AND (ctl.task_id IS NULL OR ("
+                "COALESCE(ctl.external_content_tainted, 0) = 0 "
+                "AND LOWER(COALESCE(ctl.origin_class, '')) NOT IN ('external_tainted', 'unknown')"
+                "))"
+            )
         where_sql = " AND ".join(where_parts)
         query = f"""
             SELECT tnt.tag,
-                   MAX(tnt.from_tainted_turn) AS from_tainted_turn,
+                   MAX(
+                       CASE
+                           WHEN tnt.from_tainted_turn != 0
+                                OR COALESCE(ctl.external_content_tainted, 0) != 0
+                                OR LOWER(COALESCE(ctl.origin_class, '')) IN ('external_tainted', 'unknown')
+                           THEN 1
+                           ELSE 0
+                       END
+                   ) AS from_tainted_turn,
                    COUNT(*) AS use_count,
                    MAX(tnt.updated_at) AS updated_at
             FROM conversation_turn_tags tnt
             JOIN conversation_threads ct ON ct.conversation_id = tnt.conversation_id
+            LEFT JOIN conversation_task_links ctl
+                ON ctl.conversation_id = tnt.conversation_id
+               AND ctl.turn_index = tnt.turn_index
             WHERE {where_sql}
             GROUP BY tnt.tag
             ORDER BY updated_at DESC, use_count DESC, tnt.tag ASC

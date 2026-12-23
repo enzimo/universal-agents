@@ -843,7 +843,7 @@ async def test_completed_turn_finalization_via_apply_task_processing_result_and_
 ) -> None:
     """Verify real completed-turn paths (apply_task_processing_result and resume_parent_task_if_ready) run System 1 or lead_inline and leave nothing pending."""
 
-    monkeypatch.setattr(person_model_runtime, "broker_key_context_from_meta", lambda meta, person_id=None: {
+    monkeypatch.setattr(person_model_runtime, "broker_key_context_from_meta", lambda meta, person_id=None, **_kw: {
         "canonical_user_id": person_id or ALICE,
         "task_context": {"subject_id": person_id or ALICE},
     })
@@ -1116,7 +1116,7 @@ async def test_unknown_origin_turns_taint_all_tags_and_post_queue_refusal_or_tim
 ) -> None:
     """Verify unknown-origin turns fail closed as tainted, isolated/timed-out System 1 falls back to lead_inline, and excerpts stay bounded."""
 
-    monkeypatch.setattr(person_model_runtime, "broker_key_context_from_meta", lambda meta, person_id=None: {
+    monkeypatch.setattr(person_model_runtime, "broker_key_context_from_meta", lambda meta, person_id=None, **_kw: {
         "canonical_user_id": person_id or ALICE,
         "task_context": {"subject_id": person_id or ALICE},
     })
@@ -1360,3 +1360,325 @@ async def test_unknown_origin_turns_taint_all_tags_and_post_queue_refusal_or_tim
     assert len(stage1["user_message_excerpt"]) <= 900
     assert "sk-proj-secret01234567890" not in stage1["user_message_excerpt"]
     assert len(stage1["assistant_response_summary"]) <= 900
+
+
+@pytest.mark.asyncio
+async def test_post_completion_db_error_never_aborts_delivery_and_post_turn_timeout_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-completion OperationalError in tagging does not fail turn finalization, and background jobs use post_turn_timeout_ms."""
+    import sqlite3
+
+    lead, store, tm, _ = _make_lead_for_finalization(
+        tmp_path=tmp_path,
+        db_name="post_err.db",
+        system1_enabled="on",
+    )
+    lead.system1["timeout_ms"] = 500
+    lead.system1["post_turn_timeout_ms"] = 3300
+
+    # 1. OperationalError raised by get_turn_by_task_id after update_turn_completion commits must NOT raise.
+    _seed_conversation_turn(store, conversation_id="conv_err", task_id="task_err", owner=ALICE)
+    monkeypatch.setattr(
+        store,
+        "get_turn_by_task_id",
+        lambda _tid: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+    )
+    stage1 = _finalize_conversation_turn_storage(
+        conversation_store=store,
+        conversation_artifact_offloader=None,
+        strands_messages=[{"role": "user", "content": [{"text": "hello"}]}],
+        task_manager=tm,
+        task_info=SimpleNamespace(
+            task=Task(task_id="task_err", task_type=MessageMetaType.REQUEST, problem_statement="hello", answer="done"),
+            header=MessageHeader(from_routing_path="/team/t/user/u", to_routing_path="/team/t/agent/lead"),
+            meta=MessageMeta(
+                msg_correlation_id="corr_err",
+                conversation_id="conv_err",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id=ALICE),
+            ),
+            owner_person_id=ALICE,
+        ),
+        task_status=ProgressState.COMPLETED.value,
+        logger=lead.logger,
+        agent_id=lead.id,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+    )
+    assert stage1 is not None
+
+    # 2. Enqueued PostTurnTaggingJob uses post_turn_timeout_ms (not router timeout_ms) and carries expected_task_id.
+    captured_jobs: list[PostTurnTaggingJob] = []
+
+    class _CapturingTagger:
+        def enqueue(self, *, job: PostTurnTaggingJob, **_kw: Any) -> Any:
+            captured_jobs.append(job)
+            return SimpleNamespace()
+
+    lead2, store2, tm2, _ = _make_lead_for_finalization(
+        tmp_path=tmp_path,
+        db_name="post_to.db",
+        system1_enabled="on",
+    )
+    lead2.system1["timeout_ms"] = 500
+    lead2.system1["post_turn_timeout_ms"] = 3300
+    lead2.turn_execution.system1_post_turn_tagger = _CapturingTagger()
+    monkeypatch.setattr(
+        person_model_runtime,
+        "broker_key_context_from_meta",
+        lambda meta, person_id=None, **_kw: {
+            "canonical_user_id": person_id or ALICE,
+            "task_context": {"subject_id": person_id or ALICE},
+        },
+    )
+    _seed_conversation_turn(store2, conversation_id="conv_to2", task_id="task_to2", owner=ALICE)
+    await finalize_conversation_turn(
+        conversation_store=store2,
+        conversation_compactor=None,
+        conversation_artifact_offloader=None,
+        strands_messages=[{"role": "user", "content": [{"text": "check status"}]}],
+        task_manager=tm2,
+        task_info=SimpleNamespace(
+            task=Task(task_id="task_to2", task_type=MessageMetaType.REQUEST, problem_statement="check status", answer="ok"),
+            header=MessageHeader(from_routing_path="/team/t/user/u", to_routing_path="/team/t/agent/lead"),
+            meta=MessageMeta(
+                msg_correlation_id="corr_to2",
+                conversation_id="conv_to2",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id=ALICE),
+            ),
+            owner_person_id=ALICE,
+        ),
+        task_status=ProgressState.COMPLETED.value,
+        logger=lead2.logger,
+        agent_id=lead2.id,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        agent=lead2,
+    )
+    assert len(captured_jobs) == 1
+    assert captured_jobs[0].timeout_ms == 3300
+    assert captured_jobs[0].expected_task_id == "task_to2"
+
+
+@pytest.mark.asyncio
+async def test_outbox_inline_turn_tags_cleared_by_tagless_decision_and_agent_exit_shuts_down_tagger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct regression tests for outbox inline turn_tags buffering/clearing and agent exit tagger shutdown."""
+    from unittest.mock import AsyncMock
+    from custom_agents import strands_agent, turn_action_outbox_runtime
+    from custom_agents.system1_post_turn_tagger import pop_pending_inline_turn_tags
+    from custom_agents.structured_llm_messages import (
+        StructuredAgentTurnDecision,
+        StructuredTaskPayload,
+        TaskResponseAction,
+    )
+
+    lead, _store, tm, _ = _make_lead_for_finalization(
+        tmp_path=tmp_path,
+        db_name="outbox_inline.db",
+        system1_enabled="off",
+    )
+    task = Task(task_id="task_draft", task_type=MessageMetaType.REQUEST, problem_statement="Plan release")
+    header = MessageHeader(from_routing_path="/team/t/user/u", to_routing_path="/team/t/agent/lead")
+    meta = MessageMeta(
+        msg_correlation_id="corr_draft",
+        conversation_id="conv_draft",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE),
+    )
+    tm.add_task(task=task, header=header, meta=meta, owner_person_id=ALICE)
+
+    class _FakeCoord:
+        def begin_batch(self, **_kw: Any) -> Any:
+            return SimpleNamespace(lease_id="lease_1")
+
+        def complete_batch(self, **_kw: Any) -> None:
+            return None
+
+        def finish_batch(self, **_kw: Any) -> None:
+            return None
+
+        def record_batch_completed(self, **_kw: Any) -> None:
+            return None
+
+    lead.get_runtime_coordinator = lambda: _FakeCoord()
+    lead.name = "TeamArchitect"
+    lead._history_task_id_for_content = lambda content: getattr(content, "task_id", None)
+    lead._ensure_turn_action_source_task = AsyncMock()
+    monkeypatch.setattr(
+        tm.runtime_operations_coordinator,
+        "create_turn_action_batch",
+        lambda *_a, **_kw: SimpleNamespace(batch_id="batch_1"),
+    )
+    monkeypatch.setattr(
+        tm.runtime_operations_coordinator,
+        "list_turn_action_records",
+        lambda _bid: [],
+    )
+    monkeypatch.setattr(
+        tm.runtime_operations_coordinator,
+        "mark_turn_action_batch_status",
+        lambda *_a, **_kw: None,
+    )
+
+    # First decision buffers inline turn_tags.
+    draft_decision = StructuredAgentTurnDecision(
+        actions=[
+            TaskResponseAction(
+                task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer="Draft"),
+            )
+        ],
+        turn_tags=["discarded-draft-tag"],
+    )
+    await turn_action_outbox_runtime._execute_turn_decision_outbox(
+        lead,
+        decision=draft_decision,
+        incoming_content=task,
+        incoming_header=header,
+        incoming_meta=meta,
+    )
+    assert lead.turn_execution.pending_inline_turn_tags.get("task_draft") == ["discarded-draft-tag"]
+
+    # Subsequent tagless final decision clears the buffered draft tags!
+    final_decision = StructuredAgentTurnDecision(
+        actions=[
+            TaskResponseAction(
+                task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer="Final"),
+            )
+        ],
+        turn_tags=None,
+    )
+    await turn_action_outbox_runtime._execute_turn_decision_outbox(
+        lead,
+        decision=final_decision,
+        incoming_content=task,
+        incoming_header=header,
+        incoming_meta=meta,
+    )
+    assert "task_draft" not in lead.turn_execution.pending_inline_turn_tags
+    assert pop_pending_inline_turn_tags(lead, "task_draft") == []
+
+    # Direct regression test for UniversalAgent._cleanup_nats_runtime_on_exit cancelling post-turn tagger.
+    drained = False
+
+    class _SpyTagger:
+        async def cancel_and_drain(self) -> None:
+            nonlocal drained
+            drained = True
+
+    monkeypatch.setattr(strands_agent, "close_pending_work", AsyncMock())
+    monkeypatch.setattr(strands_agent, "cancel_agent_background_compactions", AsyncMock())
+    monkeypatch.setattr(strands_agent, "unregister_local_worker", lambda _id: None)
+    monkeypatch.setattr(strands_agent, "_stop_local_team_members", AsyncMock())
+    fake_exit_agent = SimpleNamespace(
+        id="lead_exit",
+        team_id=None,
+        turn_execution=SimpleNamespace(system1_post_turn_tagger=_SpyTagger()),
+        _cancel_scheduler_pass=lambda: None,
+        _local_schedule_task=None,
+        _self_refresh_task=None,
+        _scheduler_task=None,
+        team_comms=None,
+        _close_runtime_stores=lambda: None,
+        refresh_self_agent_state=AsyncMock(),
+    )
+    adapter = SimpleNamespace(close=AsyncMock())
+    await strands_agent.UniversalAgent._cleanup_nats_runtime_on_exit(
+        fake_exit_agent,
+        adapter,
+        close_adapter=False,
+    )
+    assert drained is True
+
+
+def test_excerpt_scrubs_common_credentials_and_github_reserved_routes_skipped() -> None:
+    """Verify common credential patterns are scrubbed in post-turn excerpts, reserved GitHub paths emit no repo tags, and search_past_threads documents structural prefixes."""
+    from custom_tools.providers.context_memory import search_past_threads
+
+    # 1. All 5 common credential formats scrubbed in build_bounded_redacted_excerpt.
+    pem_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbodydata\n-----END RSA PRIVATE KEY-----"
+    raw_secret_text = (
+        "password: superSecretValue99 "
+        "aws=AKIAIOSFODNN7EXAMPLE "
+        "Authorization: Bearer myTopSecretBearerToken123456 "
+        "api_key=my_custom_api_key_98765 "
+        f"{pem_block}"
+    )
+    scrubbed = build_bounded_redacted_excerpt(raw_secret_text, max_chars=900)
+    for leaked in (
+        "superSecretValue99",
+        "AKIAIOSFODNN7EXAMPLE",
+        "myTopSecretBearerToken123456",
+        "my_custom_api_key_98765",
+        "MIIEowIBAAKCAQEAsecretbodydata",
+        "BEGIN RSA PRIVATE KEY",
+    ):
+        assert leaked not in scrubbed
+    assert "[REDACTED]" in scrubbed
+
+    # 2. Reserved GitHub first path segments emit zero repo: tags while real repos/PRs extract cleanly.
+    reserved_urls = [
+        "https://github.com/settings/tokens",
+        "https://github.com/features/actions",
+        "https://github.com/search/advanced",
+        "https://github.com/orgs/acme",
+        "https://github.com/topics/python",
+        "https://github.com/explore/repositories",
+        "https://github.com/marketplace/actions",
+        "https://github.com/sponsors/octocat",
+        "https://github.com/notifications/subscriptions",
+        "https://github.com/pulls/assigned",
+        "https://github.com/issues/mentioned",
+        "https://github.com/login/oauth",
+        "https://github.com/signup/free",
+        "https://github.com/about/careers",
+        "https://github.com/pricing/team",
+        "https://github.com/enterprise/cloud",
+        "https://github.com/apps/universal-agents",
+    ]
+    reserved_msgs = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "toolUse": {
+                        "toolUseId": f"tu_{idx}",
+                        "name": "web_fetch",
+                        "input": {"url": url},
+                    }
+                }
+                for idx, url in enumerate(reserved_urls)
+            ],
+        }
+    ]
+    reserved_tags = extract_structural_turn_tags(strands_messages=reserved_msgs)
+    assert not any(tag.startswith("repo:") for tag in reserved_tags), f"Unexpected repo tags: {reserved_tags}"
+
+    real_msgs = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "toolUse": {
+                        "toolUseId": "tu_real",
+                        "name": "web_fetch",
+                        "input": {"url": "https://github.com/enzimo/universal-agents/pull/414"},
+                    }
+                }
+            ],
+        }
+    ]
+    real_tags = extract_structural_turn_tags(strands_messages=real_msgs)
+    assert "repo:enzimo/universal-agents" in real_tags
+    assert "pr:414" in real_tags
+
+    # 3. search_past_threads documents structural tag prefixes.
+    doc = str(search_past_threads.__doc__ or "")
+    for prefix in ("repo:", "pr:", "issue:", "obj:", "sched:", "kb:"):
+        assert prefix in doc

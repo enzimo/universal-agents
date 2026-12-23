@@ -279,7 +279,7 @@ def _patch_identity_and_keys(monkeypatch: pytest.MonkeyPatch, *, person_id: str 
     monkeypatch.setattr(
         person_model_runtime,
         "broker_key_context_from_meta",
-        lambda _m, person_id=None: {
+        lambda _m, person_id=None, **_kw: {
             "canonical_user_id": person_id or ALICE,
             "task_context": {"subject_id": person_id or ALICE},
         },
@@ -1122,3 +1122,59 @@ async def test_layer4_byte_stability_conditional_taint_fence_safety_and_single_c
 
     executor_src = inspect.getsource(UniversalAgent.turn_executor.fget)
     assert "resolve_ambiguity_route=partial(resolve_ambiguity_route_for_agent, self)" in executor_src
+
+
+@pytest.mark.asyncio
+async def test_verified_matched_thread_renders_real_title_and_clean_text_scrubs_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SqliteConversationRepository thread snapshots render the real thread title (not '(untitled)') and _clean_text scrubs common credentials."""
+    import json
+    from custom_agents.context_engine.ambiguity_router import (
+        _clean_text,
+        render_ambiguity_router_hint_with_taint,
+    )
+
+    _patch_identity_and_keys(monkeypatch)
+    agent, store, _tm, _, _ = _make_store_and_agent(tmp_path, db_name="real_title.db")
+    _seed_thread(
+        store,
+        conversation_id="conv_titled_414",
+        task_id="t_titled_414",
+        owner=ALICE,
+        subject="NATS TLS Cutover Plan",
+    )
+
+    fake_model = _FakeSystem1RouterModel(
+        response_text=json.dumps(
+            {
+                "intent": "recall_past_thread",
+                "matched_conversation_ids": ["conv_titled_414"],
+                "matched_effort_ids": [],
+                "load_dormant_breadcrumb": False,
+                "dormant_topic_key": None,
+            }
+        )
+    )
+    req = _make_request(problem_statement="Where did we leave off on that cutover?")
+    result = await resolve_ambiguity_route_for_agent(agent, req, model_override=fake_model)
+    assert result is not None
+    assert len(result.matched_threads) == 1
+    assert result.matched_threads[0].title == "NATS TLS Cutover Plan"
+    rendered, _rendered_taint = render_ambiguity_router_hint_with_taint(result)
+    assert "NATS TLS Cutover Plan" in rendered
+    assert "(untitled)" not in rendered
+
+    # All 5 common credential formats scrubbed in ambiguity_router._clean_text.
+    pem_block = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0secret\n-----END PRIVATE KEY-----"
+    for secret_str, secret_val in (
+        ("password: routerSecret123", "routerSecret123"),
+        ("aws key AKIAIOSFODNN7EXAMPLE here", "AKIAIOSFODNN7EXAMPLE"),
+        ("Authorization: Bearer routerBearerSecret999999", "routerBearerSecret999999"),
+        ("api_key=routerApiKeySecret777", "routerApiKeySecret777"),
+        (f"key {pem_block}", "MIIEvQIBADANBgkqhkiG9w0secret"),
+    ):
+        cleaned = _clean_text(secret_str, max_chars=120)
+        assert secret_val not in cleaned
+        assert "[REDACTED]" in cleaned
