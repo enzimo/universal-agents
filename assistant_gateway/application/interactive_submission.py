@@ -226,6 +226,17 @@ class GatewayInteractiveSubmissionService:
                 resolved_route.channel_name or "-",
             )
             request = replace(request, knowledge_view=None)
+        if request.referenced_conversations and (
+            not self._transcript.is_web_chat_route(session, resolved_route)
+            or not presentation.canonical_user_id
+        ):
+            self._logger.warning(
+                "Dropping referenced_conversations on non-Web-Chat or unsigned interactive submission. "
+                "event=gateway_referenced_conversations_non_web_chat_dropped session_key=%s channel_name=%s",
+                session.session_key,
+                resolved_route.channel_name or "-",
+            )
+            request = replace(request, referenced_conversations=())
         if self._transcript.is_web_chat_route(session, resolved_route):
             retry = self._transcript.find_retry_exchange(
                 session=session,

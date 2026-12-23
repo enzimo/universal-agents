@@ -183,8 +183,8 @@ class DatabaseRow(Mapping[str, Any]):
         self._values = values
         self._mapping = dict(zip(columns, values))
 
-    def __getitem__(self, key: str | int) -> Any:
-        if isinstance(key, int):
+    def __getitem__(self, key: str | int | slice) -> Any:
+        if isinstance(key, (int, slice)):
             return self._values[key]
         return self._mapping[key]
 

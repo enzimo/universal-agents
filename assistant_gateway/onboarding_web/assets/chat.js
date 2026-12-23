@@ -805,7 +805,21 @@ function mergeTranscriptMessages(thread, messages) {
     );
     reconciliation.acknowledgedMessages.forEach(function (message) {
       shellState.deliveryTracker.acknowledge(message.clientRequestId);
+      var ackDelivery = thread.pendingDeliveries.get(message.clientRequestId);
       thread.pendingDeliveries.delete(message.clientRequestId);
+      if (ackDelivery && ackDelivery.restoredThreadReferenceIds && ackDelivery.restoredThreadReferenceIds.length) {
+        if (shellState.threadReferenceState) {
+          ackDelivery.restoredThreadReferenceIds.forEach(function (cid) {
+            shellState.threadReferenceState.remove(cid);
+          });
+        }
+        if (typeof setThreadReferenceStatus === "function") {
+          setThreadReferenceStatus("");
+        }
+        if (typeof renderPendingThreadReferences === "function") {
+          renderPendingThreadReferences();
+        }
+      }
       releaseMessageAttachmentPreviews(message);
     });
     thread.messages = reconciliation.messages;
@@ -4651,11 +4665,19 @@ function sendMessage(content, options) {
         delivery.error = error.message || "Message failed.";
         delivery.nonRetryable = Boolean(error && error.nonRetryable);
         if (threadReferences.length && shellState.threadReferenceState && activeThread() === thread) {
+          var existingRefIds = new Set(shellState.threadReferenceState.ids());
           shellState.threadReferenceState.restore(threadReferences, {
             activeConversationId: typeof activeConversationIdForReferences === "function"
               ? activeConversationIdForReferences()
               : "",
           });
+          delivery.restoredThreadReferenceIds = threadReferences
+            .map(function (ref) {
+              return typeof ref === "string" ? ref : (ref && ref.conversationId);
+            })
+            .filter(function (cid) {
+              return Boolean(cid) && !existingRefIds.has(cid);
+            });
           if (typeof setThreadReferenceStatus === "function") {
             setThreadReferenceStatus("Message failed; referenced conversations were kept in your composer.");
           }

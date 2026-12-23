@@ -116,22 +116,19 @@ def _render_session_block(
     persisted_refs = session.referenced_conversations
     if persisted_refs:
         if view_already_rendered:
-            ref_ids = [
-                sanitize_single_line_metadata(
-                    str(
-                        r.get("conversation_id", "")
-                        if isinstance(r, Mapping)
-                        else getattr(r, "conversation_id", "")
-                    ),
-                    fallback="",
-                    max_chars=96,
-                )
+            ref_count = sum(
+                1
                 for r in persisted_refs
-            ]
-            ref_ids = [rid for rid in ref_ids if rid]
-            if ref_ids:
+                if str(
+                    r.get("conversation_id", "")
+                    if isinstance(r, Mapping)
+                    else getattr(r, "conversation_id", "")
+                ).strip()
+            )
+            if ref_count:
+                noun = "conversation" if ref_count == 1 else "conversations"
                 lines.append(
-                    f"- referenced_conversations: {', '.join(ref_ids)} (see the guidance above)"
+                    f"- referenced_conversations: {ref_count} attached {noun} (see the guidance above)"
                 )
         elif agent is not None:
             from custom_agents.context_engine.thread_references import (

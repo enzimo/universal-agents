@@ -1594,6 +1594,7 @@ class LLMTurnExecutor:
         sections = recovery.get("degrade_sections")
         if not isinstance(sections, list):
             sections = [
+                "ambient_live_efforts",
                 "task_runtime_timing",
                 "domain_topic_recall",
                 "knowledge_recall",

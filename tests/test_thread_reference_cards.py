@@ -588,7 +588,7 @@ async def test_secondary_paths_render_cards_and_propagate_taint(
     assert i_taint is not None and i_taint["external_content_tainted"] is True
     assert "referenced_thread:conv_tainted_ref" in (i_taint.get("taint_sources") or [])
 
-    # 3. Persisted clarification history prints ONLY IDs; Layer-5 renders deduplicated cards once & taints.
+    # 3. Persisted clarification history prints ONLY neutral count; Layer-5 renders deduplicated cards once & taints.
     agent_q = _make_agent("task_query_hist")
     q_ask = TaskQuery(
         task_query_id="q_1",
@@ -606,7 +606,9 @@ async def test_secondary_paths_render_cards_and_propagate_taint(
     tm.add_task_query("task_query_hist", q_ask)
     tm.add_task_query("task_query_hist", q_ans)
     rendered_q = tm.render_task_query_history_markdown("task_query_hist")
-    assert "conv_tainted_ref" in rendered_q
+    assert "Attached 2 referenced conversations to clarification answer" in rendered_q
+    assert "conv_tainted_ref" not in rendered_q  # raw unverified IDs never leaked in task history
+    assert "conv_bob_ref" not in rendered_q
     assert "<referenced_thread" not in rendered_q  # full cards never injected into task history
     l5_from_answer = build_thread_reference_cards_for_agent(
         agent_q,
@@ -675,6 +677,8 @@ async def test_secondary_paths_render_cards_and_propagate_taint(
         )
     )
     assert "(see the guidance above)" in deduped_s
+    assert "2 attached conversations" in deduped_s
+    assert "conv_bob_ref" not in deduped_s  # refused ID must never leak in deduplicated summary
     assert "<referenced_thread" not in deduped_s
 
 
@@ -832,8 +836,14 @@ def test_answer_history_stability_taint_fencing_and_notices(
     assert taint_rec is not None and taint_rec["external_content_tainted"] is True
 
     # Tight budget in DefaultContextEngine emits fixed budget notice instead of disappearing silently.
+    # Compute window dynamically from baseline token estimate so it never depends on checkout path length.
+    baseline_no_refs = _engine(window_tokens=4096).assemble(
+        _make_request(task_id="task_tight", conversation_id="conv_cur", refs=())
+    )
+    base_est = baseline_no_refs.estimated_tokens
+    tight_window = base_est + 256 + 48  # room for fixed notice (~25 tokens), too small for 5 cards
     with caplog.at_level(logging.WARNING):
-        tight_asm = _engine(window_tokens=760).assemble(
+        tight_asm = _engine(window_tokens=tight_window).assemble(
             _make_request(
                 task_id="task_tight",
                 conversation_id="conv_cur",
@@ -842,6 +852,34 @@ def test_answer_history_stability_taint_fencing_and_notices(
         )
     assert "referenced threads could not be shown due to context budget" in tight_asm.referenced_thread_cards_text
     assert "event=thread_reference_cards_budget_omitted" in caplog.text
+
+    # When even the fixed notice exceeds hard_limit, an explicit warning is logged (never silent).
+    caplog.clear()
+    eng_notice_drop = _engine(window_tokens=4096)
+    with caplog.at_level(logging.WARNING):
+        _, _, _, dropped_cards = eng_notice_drop._attach_layer5_thread_references(
+            request=_make_request(
+                task_id="task_tight_zero",
+                conversation_id="conv_cur",
+                refs=tuple(five_refs),
+            ),
+            is_memory_review_task=False,
+            hard_limit=10,
+            soft_limit=8,
+            stable_prompt="You are TeamLead.",
+            history_tokens=0,
+            current_user_block="Proceed",
+            dynamic_parts=[],
+            dynamic_prompt="Proceed",
+            estimated_tokens=9,
+            insert_dynamic_idx=0,
+            insert_section_idx=0,
+            current_request_context="Proceed",
+            provider_prompt_suffix="",
+            sections=[],
+        )
+    assert dropped_cards == ""
+    assert "event=thread_reference_cards_notice_dropped_hard_limit" in caplog.text
 
     # Worker agent receives neutral notice and logs event=referenced_conversation_worker_cannot_open.
     worker_agent = SimpleNamespace(
@@ -1322,3 +1360,483 @@ async def test_gateway_application_forwards_referenced_conversations_on_request_
         parent_task_id=sent_requests[0].task_id,
     )
     assert sent_answers[0].request_id == answer_context_id(expected_answer)
+
+    # 4. Non-Web-Chat interactive submission drops referenced_conversations with a warning log.
+    tg_session = store.session_repository.create_session(
+        session_key="telegram:refs-1",
+        conversation_id="conv_tg",
+        manager_agent_id=LEAD_ID,
+        channel_name="telegram",
+        user_id=ALICE,
+        chat_id="tg-chat",
+        owner_canonical_user_id=ALICE,
+    )
+    tg_route = GatewayRequestRoute(
+        channel_name="telegram",
+        user_id=ALICE,
+        chat_id="tg-chat",
+        original_message_id="tg-1",
+        canonical_user_id=ALICE,
+    )
+    sent_requests.clear()
+    res_tg = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Hello from telegram",
+            session_key=tg_session.session_key,
+            route=tg_route,
+            referenced_conversations=refs,
+        )
+    )
+    assert res_tg.referenced_conversations_sent is False
+    assert len(sent_requests) == 1
+    assert tuple(sent_requests[0].referenced_conversations) == ()
+
+
+def test_focused_conversation_taint_zero_turn_fail_closed_and_unpersisted_taint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Focused conversations inherit source taint, zero-turn unverified summaries fail closed, and in-memory unpersisted taint propagates."""
+    import json
+    from custom_agents.turn_provenance import _clear_unpersisted_taint, _latch_unpersisted_taint
+    from custom_tools.providers import context_memory as cm
+
+    store, settings = _seed_conv_store(tmp_path)
+    active_people = _FakePeopleStore({(TEAM, ALICE): PersonStanding.ACTIVE})
+
+    # Seed tainted source thread, clean source thread, and an unverified zero-turn summary thread.
+    _seed_thread(store, cid="conv_src_tainted", owner=ALICE, title="Tainted source", tainted=True)
+    _seed_thread(store, cid="conv_src_clean", owner=ALICE, title="Clean source", tainted=False)
+    store.ensure_thread(
+        conversation_id="conv_zero_unverified",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        owner_agent_id=LEAD_ID,
+        owner_agent_name="TeamLead",
+        requester_name="Alice",
+        requester_id=ALICE,
+        root_task_id="seed_zero",
+        subject_preview="Unverified summary thread",
+    )
+    with store._repository._connect() as conn:
+        conn.execute(
+            "UPDATE conversation_threads SET synopsis_markdown = ? WHERE conversation_id = ?",
+            ("Copied external notes without turns", "conv_zero_unverified"),
+        )
+        conn.commit()
+
+    # Create focused conversations via the real create_focused_conversation tool.
+    tm = TaskManager(storage_settings=settings)
+    meta = MessageMeta(
+        conversation_id="conv_cur",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="interactive"),
+    )
+    tm.add_task(
+        Task(task_id="t_focus_call", task_type=MessageMetaType.REQUEST, problem_statement="Focus"),
+        MessageHeader(from_agent_id=ALICE, to_agent_id=LEAD_ID),
+        meta,
+        owner_person_id=ALICE,
+    )
+    fake_agent = SimpleNamespace(
+        id=LEAD_ID,
+        team_id=TEAM,
+        named_agent_type="TeamArchitect",
+        stores=SimpleNamespace(conversation_store=store),
+        task_manager=tm,
+    )
+    monkeypatch.setattr(cm, "get_agent_ref", lambda: fake_agent)
+    monkeypatch.setattr(cm, "bound_task_id", lambda: "t_focus_call")
+    monkeypatch.setattr(cm, "_current_private_history_owner", lambda _a: ALICE)
+    monkeypatch.setattr(cm, "_conversation_owner_denial", lambda *_a, **_kw: None)
+
+    tainted_focus = json.loads(
+        cm.create_focused_conversation(
+            title="Focused from tainted",
+            summary="Summary copied from tainted thread",
+            source_conversation_id="conv_src_tainted",
+        )
+    )
+    clean_focus = json.loads(
+        cm.create_focused_conversation(
+            title="Focused from clean",
+            summary="Summary copied from clean thread",
+            source_conversation_id="conv_src_clean",
+        )
+    )
+    tainted_focus_cid = tainted_focus["conversation_id"]
+    clean_focus_cid = clean_focus["conversation_id"]
+
+    # Reference cards classify tainted focused thread + unverified zero-turn summary as tainted, clean focused thread as clean.
+    res = resolve_and_render_thread_references(
+        referenced_conversations=(
+            ConversationReferenceV1(conversation_id=tainted_focus_cid),
+            ConversationReferenceV1(conversation_id=clean_focus_cid),
+            ConversationReferenceV1(conversation_id="conv_zero_unverified"),
+        ),
+        verified_person=ALICE,
+        conversation_store=store,
+        team_id=TEAM,
+        people_store=active_people,
+    )
+    assert tainted_focus_cid in res.tainted_conversation_ids
+    assert "conv_zero_unverified" in res.tainted_conversation_ids
+    assert clean_focus_cid not in res.tainted_conversation_ids
+
+    # search_past_threads matches the exact same taint classification.
+    search_res = store.search_past_threads(
+        owner_canonical_user_id=ALICE,
+        team_id=TEAM,
+        query="Focused",
+        limit=10,
+    )
+    by_cid = {row["conversation_id"]: row for row in search_res["threads"]}
+    assert by_cid[tainted_focus_cid]["external_content_tainted"] is True
+    assert by_cid[clean_focus_cid]["external_content_tainted"] is False
+
+    # In-flight turn with unpersisted in-memory taint propagates onto Layer-5 reference cards.
+    store.ensure_thread(
+        conversation_id="conv_inflight_unpersisted",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        owner_agent_id=LEAD_ID,
+        owner_agent_name="TeamLead",
+        requester_name="Alice",
+        requester_id=ALICE,
+        root_task_id="task_inflight_taint",
+        subject_preview="Running research thread",
+    )
+    store.append_turn(
+        conversation_id="conv_inflight_unpersisted",
+        task_id="task_inflight_taint",
+        followup_to_task_id=None,
+        owner_agent_id=LEAD_ID,
+        requester_name="Alice",
+        requester_id=ALICE,
+        correlation_id="corr_inflight",
+        problem_text="Researching vendor",
+        task_status="in_progress",
+        owner_canonical_user_id=ALICE,
+    )
+    _latch_unpersisted_taint("task_inflight_taint", ("web_fetch",))
+    try:
+        inflight_res = resolve_and_render_thread_references(
+            referenced_conversations=(ConversationReferenceV1(conversation_id="conv_inflight_unpersisted"),),
+            verified_person=ALICE,
+            conversation_store=store,
+            team_id=TEAM,
+            people_store=active_people,
+        )
+        assert "conv_inflight_unpersisted" in inflight_res.tainted_conversation_ids
+        assert 'tainted="true"' in inflight_res.text
+        assert "referenced_thread:conv_inflight_unpersisted" in inflight_res.taint_sources
+    finally:
+        _clear_unpersisted_taint("task_inflight_taint")
+
+    # Self-reference guard when conv_cur IS seeded and owned by Alice -> refused cleanly.
+    _seed_thread(store, cid="conv_cur_seeded", owner=ALICE, title="Active conversation")
+    self_res = resolve_and_render_thread_references(
+        referenced_conversations=(ConversationReferenceV1(conversation_id="conv_cur_seeded"),),
+        verified_person=ALICE,
+        conversation_store=store,
+        team_id=TEAM,
+        current_conversation_id="conv_cur_seeded",
+        people_store=active_people,
+    )
+    assert self_res.authorized_conversation_ids == ()
+    assert self_res.refused_conversation_ids == ("conv_cur_seeded",)
+    assert "Active conversation" not in self_res.text
+
+    # Unsynced/missing person in people directory (team_person returns None) -> fails closed cleanly.
+    empty_people = _FakePeopleStore({})
+    unsynced_res = resolve_and_render_thread_references(
+        referenced_conversations=(ConversationReferenceV1(conversation_id="conv_src_clean"),),
+        verified_person=ALICE,
+        conversation_store=store,
+        team_id=TEAM,
+        people_store=empty_people,
+    )
+    assert unsynced_res.authorized_conversation_ids == ()
+    assert "Clean source" not in unsynced_res.text
+
+
+@pytest.mark.asyncio
+async def test_production_paths_interrupt_resume_lead_steering_and_protocol1_steer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct production paths (_take_interrupt_response, _resume_interrupted_task_turn, build_lead_steering_context, apply_protocol1_task_steer) wire cards and taint cleanly."""
+    import json
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    import custom_agents.access_runtime as access_runtime_mod
+    import custom_agents.task_steering_runtime as steering_rt
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+    from custom_agents.lead_steering_context import build_lead_steering_context
+    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.task_steering_runtime import (
+        AnswerChannel,
+        _resume_interrupted_task_turn,
+        _take_interrupt_response,
+        consume_pending_proactive_guidance_message,
+    )
+    from custom_messages.enums import ProgressState
+
+    store, settings = _seed_conv_store(tmp_path)
+    _seed_active_person(settings, person_id=ALICE, standing=PersonStanding.ACTIVE)
+    _seed_thread(store, cid="conv_prod_tainted", owner=ALICE, title="Incident postmortem", tainted=True)
+    _seed_thread(store, cid="conv_prod_bob", owner=BOB, title="Bob private", tainted=True)
+
+    tm = TaskManager(storage_settings=settings)
+    meta = MessageMeta(
+        conversation_id="conv_cur",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="interactive"),
+    )
+    header = MessageHeader(from_agent_id=ALICE, to_agent_id=LEAD_ID)
+    monkeypatch.setattr(access_runtime_mod, "verified_meta_person_id", lambda _a, _m: ALICE)
+
+    def _make_runtime_agent(task_id: str) -> Any:
+        task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Investigate outage")
+        tm.add_task(task, header, meta, owner_person_id=ALICE)
+        tm.update_main_task_state(task_id, ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+        return SimpleNamespace(
+            id=LEAD_ID,
+            is_team_lead=True,
+            team_id=TEAM,
+            stores=SimpleNamespace(conversation_store=store),
+            task_manager=tm,
+            turn_execution=AgentTurnExecutionState(),
+            protocol1=SimpleNamespace(work_bridge=None),
+            strands_runtime=None,
+            agent_config={},
+            logger=logging.getLogger("test.prod_paths"),
+        )
+
+    refs = [
+        ConversationReferenceV1(conversation_id="conv_prod_tainted"),
+        ConversationReferenceV1(conversation_id="conv_prod_bob"),
+    ]
+
+    # 1. _take_interrupt_response (recovery path) never embeds <referenced_thread> card text inside
+    #    authoritative steering directive; Layer-5 re-checks access on restart and records taint.
+    agent_rec = _make_runtime_agent("task_prod_recovery")
+    monkeypatch.setattr(
+        steering_rt,
+        "PENDING_WORK_RUNTIME_PORT",
+        SimpleNamespace(require=lambda: SimpleNamespace(schedule_pending_work=lambda _a: None)),
+    )
+    monkeypatch.setattr(
+        steering_rt,
+        "TASK_HUMAN_BLOCKERS_PORT",
+        SimpleNamespace(
+            require=lambda: SimpleNamespace(
+                clear_answered_blocker=lambda *_a, **_kw: None,
+                clear_human_interaction_blocker=lambda *_a, **_kw: None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        steering_rt,
+        "mid_turn_steering_config",
+        lambda _a: {"allow_restart_fallback": True, "apply_proactive_guidance_before_tools": True},
+    )
+    monkeypatch.setattr(steering_rt, "mid_turn_steering_enabled", lambda _a: True)
+
+    async def _keep_passthrough(_ti: Any, s: TaskSteering) -> TaskSteering:
+        return s
+
+    channel = AnswerChannel(
+        keep_files=_keep_passthrough,
+        accepted=AsyncMock(),
+        refused=AsyncMock(),
+    )
+    ans = TaskSteering(
+        steering_id="steer_rec_1",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        target_task_id="task_prod_recovery",
+        guidance_text="Use the rollback checklist from the incident postmortem.",
+        referenced_conversations=refs,
+        interrupt_responses=[{"interrupt_id": "int_rec_1", "response": "Use rollback checklist"}],
+    )
+    rec_outcome = await _take_interrupt_response(
+        agent_rec,
+        tm.get_task_info("task_prod_recovery"),
+        ans,
+        "steer_rec_1",
+        channel,
+    )
+    assert rec_outcome == steering_rt.ANSWER_TAKEN_RECOVERY
+    directive = tm.read_runtime_resume_directive("task_prod_recovery") or ""
+    assert "authoritative steering" in directive
+    assert "<referenced_thread" not in directive  # untrusted cards NEVER saved inside authoritative steering
+    assert "Incident postmortem" not in directive
+    assert "Attached 2 referenced conversations" in directive or "attached 2 referenced conversations" in directive
+    # On restart, Layer-5 re-authorizes those saved metadata refs and propagates taint!
+    l5_rec = build_thread_reference_cards_for_agent(
+        agent_rec,
+        _make_request(task_id="task_prod_recovery", refs=()),
+    )
+    assert '<referenced_thread conversation_id="conv_prod_tainted"' in l5_rec
+    assert "Incident postmortem" in l5_rec
+    assert "Bob private" not in l5_rec
+    rec_taint = store.get_task_provenance_taint("task_prod_recovery")
+    assert rec_taint is not None and rec_taint["external_content_tainted"] is True
+    assert "referenced_thread:conv_prod_tainted" in (rec_taint.get("taint_sources") or [])
+
+    # 2. _resume_interrupted_task_turn injects verified cards into live Strands resume blocks & records taint.
+    agent_live = _make_runtime_agent("task_prod_live_resume")
+    captured_resume_blocks: list[Any] = []
+
+    async def _fake_invoke_resumed(_agent: Any, _work: Any, blocks: Any, **_kw: Any) -> Any:
+        captured_resume_blocks.extend(blocks)
+        return SimpleNamespace(stop_reason="end_turn", message={"content": [{"text": "Done"}]})
+
+    import custom_agents.shared_work_context as swc_mod
+    monkeypatch.setattr(
+        swc_mod,
+        "build_shared_work_context_for_agent_async",
+        AsyncMock(return_value=SimpleNamespace(text="")),
+    )
+    monkeypatch.setattr(
+        steering_rt,
+        "_run_resumed_strands_turn",
+        _fake_invoke_resumed,
+        raising=False,
+    )
+    # Capture right at _build_interrupt_response_blocks inside _resume_interrupted_task_turn by returning empty
+    # after inspecting the rendered cards so we exercise the exact production call site without a real LLM.
+    orig_build_blocks = steering_rt._build_interrupt_response_blocks
+    seen_live_cards: list[str] = []
+
+    def _spy_build_blocks(sess: Any, st: Any, *, shared_work_note: str = "", reference_cards_text: str = "") -> list[dict[str, Any]]:
+        seen_live_cards.append(reference_cards_text)
+        built = orig_build_blocks(sess, st, shared_work_note=shared_work_note, reference_cards_text=reference_cards_text)
+        captured_resume_blocks.extend(built)
+        return []  # exit cleanly before live Strands invocation
+
+    monkeypatch.setattr(steering_rt, "_build_interrupt_response_blocks", _spy_build_blocks)
+    monkeypatch.setattr(steering_rt, "_answer_not_taken", AsyncMock())
+    live_session = StrandsInterruptedTurnSession(
+        task_id="task_prod_live_resume",
+        strands=SimpleNamespace(),
+        msg_content=tm.get_task_info("task_prod_live_resume").task,
+        msg_header=header,
+        msg_meta=meta,
+        invoke_kwargs={},
+        callback_handler=lambda **_kw: None,
+        full_prompt="",
+        created_at="2026-12-22T18:00:00Z",
+        interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_live_1", name="ask", reason={})],
+    )
+    agent_live.turn_execution.interrupted_turn_sessions["task_prod_live_resume"] = live_session
+    agent_live.turn_execution.pending_interrupt_responses["task_prod_live_resume"] = ans.model_copy(
+        update={"target_task_id": "task_prod_live_resume", "steering_id": "steer_live_1"}
+    )
+    await _resume_interrupted_task_turn(agent_live, "task_prod_live_resume", SimpleNamespace())
+    assert len(seen_live_cards) == 1
+    assert '<referenced_thread conversation_id="conv_prod_tainted"' in seen_live_cards[0]
+    assert "Bob private" not in seen_live_cards[0]
+    assert "Incident postmortem" in captured_resume_blocks[0]["interruptResponse"]["response"]
+    live_taint = store.get_task_provenance_taint("task_prod_live_resume")
+    assert live_taint is not None and live_taint["external_content_tainted"] is True
+    assert "referenced_thread:conv_prod_tainted" in (live_taint.get("taint_sources") or [])
+
+    # 3. build_lead_steering_context renders verified cards, records taint, and keeps deduplicated sessions count-only.
+    agent_ctx = _make_runtime_agent("task_prod_lead_ctx")
+    now_dt = datetime(2026, 12, 22, 18, 0, 0, tzinfo=timezone.utc)
+    open_session = SteeringSessionRecord(
+        team_id=TEAM,
+        person_steering_id="ps_prod_1",
+        root_task_id="task_prod_lead_ctx",
+        request_id="req_prod_1",
+        lead_agent_id=LEAD_ID,
+        person_ref=ALICE,
+        text="Check the postmortem thread.",
+        attachments_json=None,
+        replied_message_json=None,
+        state="active",
+        holds_sent=0,
+        direct_forwarded_count=0,
+        account_wait_until=None,
+        hold_until=None,
+        extension_used=False,
+        lead_notified_at=None,
+        lead_message_id=None,
+        decided_at=None,
+        decided_note=None,
+        timed_out_at=None,
+        created_at=now_dt,
+        updated_at=now_dt,
+        referenced_conversations_json=json.dumps([r.model_dump() for r in refs]),
+    )
+    fake_custody_repo = SimpleNamespace(
+        list_by_root_tasks=lambda *_a, **_kw: [],
+        get_request_intent=lambda *_a, **_kw: None,
+        list_steering_targets=lambda *_a, **_kw: [],
+    )
+    steering_ctx_text = build_lead_steering_context(
+        agent_ctx,
+        root_task_id="task_prod_lead_ctx",
+        custody_repo=fake_custody_repo,
+        sessions=[open_session],
+        targets_by_session={"ps_prod_1": []},
+        task_info=tm.get_task_info("task_prod_lead_ctx"),
+    )
+    assert steering_ctx_text is not None
+    assert '<referenced_thread conversation_id="conv_prod_tainted"' in steering_ctx_text
+    assert "Incident postmortem" in steering_ctx_text
+    assert "Bob private" not in steering_ctx_text
+    ctx_taint = store.get_task_provenance_taint("task_prod_lead_ctx")
+    assert ctx_taint is not None and ctx_taint["external_content_tainted"] is True
+    assert "referenced_thread:conv_prod_tainted" in (ctx_taint.get("taint_sources") or [])
+
+    deduped_ctx = build_lead_steering_context(
+        agent_ctx,
+        root_task_id="task_prod_lead_ctx",
+        custody_repo=fake_custody_repo,
+        sessions=[open_session],
+        targets_by_session={"ps_prod_1": []},
+        task_info=tm.get_task_info("task_prod_lead_ctx"),
+        rendered_view_session_ids=frozenset({"ps_prod_1"}),
+    )
+    assert deduped_ctx is not None
+    assert "2 attached conversations (see the guidance above)" in deduped_ctx
+    assert "conv_prod_bob" not in deduped_ctx
+
+    # 4. apply_protocol1_task_steer preserves referenced_conversations -> consume_pending_proactive_guidance_message renders & taints.
+    agent_p1 = _make_runtime_agent("task_prod_p1_steer")
+    tm.update_main_task_state("task_prod_p1_steer", ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
+    decoded = DecodedTaskSteer(
+        task_id="task_prod_p1_steer",
+        steer_id="steer_p1_1",
+        person_steering_id="ps_p1_1",
+        action_type="guidance",
+        guidance_source="person_as_is",
+        guidance_text="Follow the postmortem thread.",
+        attachments=(),
+        replied_message=None,
+        sender_agent_id=LEAD_ID,
+        sender_runtime="team_services",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=now_dt + timedelta(minutes=5),
+        knowledge_view=None,
+        referenced_conversations=tuple(refs),
+    )
+    p1_outcome = await apply_protocol1_task_steer(
+        agent_p1,
+        task_info=tm.get_task_info("task_prod_p1_steer"),
+        decoded=decoded,
+        blob_store=None,
+        logger=agent_p1.logger,
+    )
+    assert p1_outcome == "guidance_applied"
+    consumed_text = await consume_pending_proactive_guidance_message(agent_p1, "task_prod_p1_steer")
+    assert '<referenced_thread conversation_id="conv_prod_tainted"' in consumed_text
+    assert "Incident postmortem" in consumed_text
+    assert "Bob private" not in consumed_text
+    p1_taint = store.get_task_provenance_taint("task_prod_p1_steer")
+    assert p1_taint is not None and p1_taint["external_content_tainted"] is True
+    assert "referenced_thread:conv_prod_tainted" in (p1_taint.get("taint_sources") or [])

@@ -1345,3 +1345,222 @@ def test_real_universal_agent_team_lead_assembles_live_efforts_and_reference_car
     assert "1 referenced thread could not be opened" in asm_disabled.referenced_thread_cards_text
     assert "Real architecture design thread" not in asm_disabled.referenced_thread_cards_text
     assert "conv_prior_real" not in asm_disabled.referenced_thread_cards_text
+
+    # 4. Overdue unclaimed schedule is flagged through the real UniversalAgent schedule_not_running wiring.
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_real_overdue",
+            schedule_name="Overdue compliance report",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Run report"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=(datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(),
+        ),
+        owner_vouched=True,
+    )
+    asm_overdue = agent.strands_runtime.context_engine.assemble(req_no_refs)
+    assert "sched_real_overdue" in asm_overdue.ambient_live_efforts_text
+    assert "overdue" in asm_overdue.ambient_live_efforts_text
+
+
+def test_corrupt_schedule_row_and_unexpected_layer4_error_never_crash_turn(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One corrupt persisted schedule row is skipped with a warning, and unexpected Layer-4 errors degrade cleanly."""
+    s = _seed_stores(tmp_path)
+    sched_store: ScheduleStore = s["sched_store"]
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_alice_ok",
+            schedule_name="Alice daily summary",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Summarize"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ALICE, delivery_mode="proactive")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        ),
+        owner_vouched=True,
+    )
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_bob_corrupt",
+            schedule_name="Bob broken row",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Broken"),
+            payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=BOB, delivery_mode="proactive")),
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamArchitect",
+            interval_ms=3_600_000,
+            next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        ),
+        owner_vouched=True,
+    )
+    # Corrupt Bob's persisted schedule_json in SQLite so _row_message fails validation.
+    with sched_store._repository._connect() as conn:
+        conn.execute(
+            "UPDATE scheduled_messages SET schedule_json = ? WHERE schedule_id = ?",
+            ("{not valid json", "sched_bob_corrupt"),
+        )
+        conn.commit()
+
+    with caplog.at_level(logging.WARNING):
+        rendered = build_ambient_live_efforts(
+            is_team_lead=True,
+            agent_id=LEAD_ID,
+            team_id=TEAM,
+            verified_person=ALICE,
+            request=_make_request(),
+            schedule_store=sched_store,
+            now=NOW,
+        )
+    assert "sched_alice_ok" in rendered
+    assert "sched_bob_corrupt" not in rendered
+    assert "event=schedule_row_unreadable" in caplog.text
+
+    # Unexpected exception from the Layer-4 adapter inside DefaultContextEngine logs and omits cleanly.
+    caplog.clear()
+    engine = DefaultContextEngine(
+        agent_id=LEAD_ID,
+        logger=logging.getLogger("test.l4_guard"),
+        task_manager=SimpleNamespace(
+            get_task_info=lambda _tid: None,
+            render_execution_digest_markdown=lambda *_a, **_kw: "",
+            summarize_task_history_markdown=lambda *_a, **_kw: "",
+            render_earlier_turn_work_markdown=lambda *_a, **_kw: "",
+            render_task_query_history_markdown=lambda *_a, **_kw: "",
+        ),
+        conversation_store=s["conv_store"],
+        conversation_compactor=None,
+        system_prompt="You are TeamLead.",
+        model=SimpleNamespace(count_tokens=lambda messages, **_kw: max(1, len(str(messages)) // 4)),
+        context_window_tokens=4096,
+        reserved_output_tokens=256,
+        is_team_lead=True,
+        team_id=TEAM,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "Time: 2026-12-22T18:00:00Z",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "Team: team_efforts",
+            verified_person_of=lambda _m: ALICE,
+            build_ambient_live_efforts=lambda _req, _budget: (_ for _ in ()).throw(
+                RuntimeError("unexpected live-efforts crash")
+            ),
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        asm = engine.assemble(_make_request())
+    assert asm.ambient_live_efforts_text == ""
+    assert "event=ambient_live_efforts_assembly_failed" in caplog.text
+
+
+def test_standalone_plan_with_missing_conversation_is_excluded_and_failing_schedules_trim_last(
+    tmp_path: Path,
+) -> None:
+    """Missing/held linked conversation rows never turn a standalone plan into team work; priority schedules trim last."""
+    from custom_agents.context_engine.live_efforts import (
+        EffortLine,
+        render_ambient_live_efforts_within_budget,
+    )
+    from custom_agents.context_engine.config import merge_context_engine_config
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+
+    s = _seed_stores(tmp_path)
+    conv_store: ConversationStore = s["conv_store"]
+    plan_repo = s["plan_repo"]
+    recent_ts = (NOW - timedelta(hours=1)).isoformat()
+
+    # Plan whose root_conversation_id points to a missing/deleted conversation row (e.g. departed person).
+    plan_repo.save_plan(
+        PlanRecord(
+            plan_id="plan_missing_conv",
+            owner_agent_id=LEAD_ID,
+            team_id=TEAM,
+            objective_id=None,
+            objective_title="Departed person standalone work",
+            root_conversation_id="conv_deleted_bob",
+            status=PlanStatus.ACTIVE,
+            created_at=recent_ts,
+            updated_at=recent_ts,
+        )
+    )
+    # Plan with an existing ownerless conversation row -> legitimately team-owned.
+    conv_store.ensure_thread(
+        conversation_id="conv_team_open",
+        team_id=TEAM,
+        owner_canonical_user_id=None,
+        owner_agent_id=LEAD_ID,
+        owner_agent_name="TeamLead",
+        requester_name="Team",
+        requester_id="team",
+        root_task_id="root_team_open",
+        subject_preview="Shared team ops",
+    )
+    plan_repo.save_plan(
+        PlanRecord(
+            plan_id="plan_team_existing_unowned",
+            owner_agent_id=LEAD_ID,
+            team_id=TEAM,
+            objective_id=None,
+            objective_title="Shared team ops plan",
+            root_conversation_id="conv_team_open",
+            status=PlanStatus.ACTIVE,
+            created_at=recent_ts,
+            updated_at=recent_ts,
+        )
+    )
+    # Plan with no conversation_id and no objective -> team-owned.
+    plan_repo.save_plan(
+        PlanRecord(
+            plan_id="plan_team_no_conv",
+            owner_agent_id=LEAD_ID,
+            team_id=TEAM,
+            objective_id=None,
+            objective_title="Global team checklist",
+            root_conversation_id=None,
+            status=PlanStatus.ACTIVE,
+            created_at=recent_ts,
+            updated_at=recent_ts,
+        )
+    )
+
+    visible_plans = plan_repo.list_active_plans_for_person(
+        limit=10,
+        owner_agent_id=LEAD_ID,
+        person_id=ALICE,
+    )
+    visible_ids = {p.plan_id for p in visible_plans}
+    assert "plan_missing_conv" not in visible_ids
+    assert "plan_team_existing_unowned" in visible_ids
+    assert "plan_team_no_conv" in visible_ids
+
+    # Tight budget trimming preserves BOTH failing schedules ahead of ordinary tasks/threads.
+    rendered = render_ambient_live_efforts_within_budget(
+        [
+            ("Delegated Tasks", [EffortLine(text="- sub_ord (CodingAgent, open)", priority=False)]),
+            ("Other Recent Threads", [EffortLine(text='- conv_ord "Ordinary thread"', priority=False)]),
+            (
+                "Schedules & Anomalies",
+                [
+                    EffortLine(text='- sched_fail_1 "Billing sync" (active, failures=3)', priority=True),
+                    EffortLine(text='- sched_fail_2 "Invoice run" (active, last run failed)', priority=True),
+                ],
+            ),
+        ],
+        max_tokens=92,
+    )
+    assert "sched_fail_1" in rendered
+    assert "sched_fail_2" in rendered
+    assert "conv_ord" not in rendered
+
+    # ambient_live_efforts is registered in default overflow degrade_sections across config, fallback, and example YAML.
+    assert "ambient_live_efforts" in merge_context_engine_config({})["overflow_recovery"]["degrade_sections"]
+    dummy_exec = SimpleNamespace(settings=SimpleNamespace(context_engine={"overflow_recovery": {"degrade_sections": None}}))
+    assert "ambient_live_efforts" in LLMTurnExecutor._context_overflow_degrade_sections(dummy_exec)
+    example_yaml = (Path(__file__).resolve().parents[1] / "config.example.yaml").read_text(encoding="utf-8")
+    assert "- ambient_live_efforts" in example_yaml

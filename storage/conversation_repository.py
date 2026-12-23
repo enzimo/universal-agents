@@ -3240,10 +3240,151 @@ class _RelationalConversationRepository:
             tainted_map[cid] = True
             self._collect_json_taint_sources(row["taint_sources_json"], sources_map[cid])
 
+    def _collect_zero_turn_and_source_taint_on_conn(
+        self,
+        conn: Any,
+        conversation_ids: Sequence[str],
+        tainted_map: dict[str, bool],
+        sources_map: dict[str, set[str]],
+        *,
+        _visited: frozenset[str] = frozenset(),
+        _depth: int = 0,
+    ) -> None:
+        """Propagate taint from focused-conversation source threads and fail closed on unverified zero-turn summaries."""
+        clean_cids = [cid for cid in conversation_ids if not tainted_map.get(cid, False)]
+        if not clean_cids:
+            return
+        marks = self._dialect.placeholders(len(clean_cids))
+        # Identify which still-clean conversations have any non-memory-review turn rows.
+        turn_count_rows = conn.execute(
+            f"""
+            SELECT conversation_id, COUNT(*) AS cnt
+            FROM conversation_task_links
+            WHERE conversation_id IN ({marks})
+{_exclude_memory_review_turns_sql()}
+            GROUP BY conversation_id
+            """,
+            tuple(clean_cids),
+        ).fetchall()
+        has_turns = {str(r["conversation_id"]): int(r["cnt"] or 0) > 0 for r in turn_count_rows}
+
+        # Inspect thread synopsis/compaction_state and latest epoch summary/manifest for clean threads.
+        thread_rows = conn.execute(
+            f"""
+            SELECT conversation_id, synopsis_markdown, compaction_state_json
+            FROM conversation_threads
+            WHERE conversation_id IN ({marks})
+            """,
+            tuple(clean_cids),
+        ).fetchall()
+        thread_meta = {str(r["conversation_id"]): r for r in thread_rows}
+
+        epoch_rows = conn.execute(
+            f"""
+            SELECT conversation_id, epoch_index, summary_markdown, rehydration_manifest_json
+            FROM conversation_context_epochs
+            WHERE conversation_id IN ({marks})
+            ORDER BY conversation_id ASC, epoch_index DESC
+            """,
+            tuple(clean_cids),
+        ).fetchall()
+        latest_epoch: dict[str, Any] = {}
+        for erow in epoch_rows:
+            ecid = str(erow["conversation_id"])
+            if ecid not in latest_epoch:
+                latest_epoch[ecid] = erow
+
+        source_follow: dict[str, str] = {}
+        for cid in clean_cids:
+            trow = thread_meta.get(cid)
+            erow = latest_epoch.get(cid)
+            comp_state = _json_loads(trow["compaction_state_json"], {}) if trow is not None else {}
+            manifest = _json_loads(erow["rehydration_manifest_json"], {}) if erow is not None else {}
+            if not isinstance(comp_state, dict):
+                comp_state = {}
+            if not isinstance(manifest, dict):
+                manifest = {}
+
+            # Explicit persisted taint flag on focused/seeded thread metadata.
+            if bool(manifest.get("external_content_tainted")) or bool(comp_state.get("external_content_tainted")):
+                tainted_map[cid] = True
+                for raw_src in (manifest.get("taint_sources") or ()) + (comp_state.get("taint_sources") or ()):
+                    clean_src = str(raw_src or "").strip()
+                    if clean_src:
+                        sources_map[cid].add(clean_src)
+                if not sources_map[cid]:
+                    sources_map[cid].add("focused_source_tainted")
+                continue
+
+            src_cid = str(
+                manifest.get("source_conversation_id")
+                or comp_state.get("source_conversation_id")
+                or ""
+            ).strip()
+            if src_cid:
+                source_follow[cid] = src_cid
+                continue
+
+            # Fail closed on zero-turn threads carrying summary/synopsis text with no verifiable source.
+            if not has_turns.get(cid, False):
+                has_summary = bool(
+                    (trow is not None and str(trow["synopsis_markdown"] or "").strip())
+                    or (erow is not None and str(erow["summary_markdown"] or "").strip())
+                )
+                if has_summary:
+                    tainted_map[cid] = True
+                    sources_map[cid].add("zero_turn_summary_unverified")
+
+        if not source_follow:
+            return
+
+        next_visited = _visited | frozenset(conversation_ids)
+        unique_sources = sorted({src for src in source_follow.values() if src not in next_visited})
+        if _depth >= 8:
+            for cid, src_cid in source_follow.items():
+                tainted_map[cid] = True
+                sources_map[cid].add(f"source_thread_depth_exceeded:{src_cid}")
+            return
+
+        existing_sources: set[str] = set()
+        if unique_sources:
+            src_marks = self._dialect.placeholders(len(unique_sources))
+            existing_rows = conn.execute(
+                f"SELECT conversation_id FROM conversation_threads WHERE conversation_id IN ({src_marks})",
+                tuple(unique_sources),
+            ).fetchall()
+            existing_sources = {str(r["conversation_id"]) for r in existing_rows}
+
+        src_taint_map = (
+            self._conversation_taint_map_on_conn(
+                conn,
+                list(existing_sources),
+                _visited=next_visited,
+                _depth=_depth + 1,
+            )
+            if existing_sources
+            else {}
+        )
+        for cid, src_cid in source_follow.items():
+            if src_cid in next_visited or src_cid not in existing_sources:
+                # Cycle or missing/deleted source thread -> fail closed.
+                tainted_map[cid] = True
+                sources_map[cid].add(f"source_thread_unverified:{src_cid}")
+                continue
+            src_tainted, src_sources, _src_running = src_taint_map.get(src_cid, (True, [], []))
+            if src_tainted:
+                tainted_map[cid] = True
+                sources_map[cid].add(f"source_thread:{src_cid}")
+                for src_item in src_sources:
+                    sources_map[cid].add(src_item)
+
     def _conversation_taint_map_on_conn(
         self,
         conn: Any,
         conversation_ids: Sequence[str],
+        *,
+        _visited: frozenset[str] = frozenset(),
+        _depth: int = 0,
     ) -> dict[str, tuple[bool, list[str], list[str]]]:
         """Compute conservative per-conversation taint using shared terminal and running-turn rules."""
         if not conversation_ids:
@@ -3254,6 +3395,14 @@ class _RelationalConversationRepository:
         self._collect_terminal_taint_on_conn(conn, conversation_ids, tainted_map, sources_map)
         self._collect_running_taint_on_conn(
             conn, conversation_ids, tainted_map, sources_map, running_tasks_by_conv
+        )
+        self._collect_zero_turn_and_source_taint_on_conn(
+            conn,
+            conversation_ids,
+            tainted_map,
+            sources_map,
+            _visited=_visited,
+            _depth=_depth,
         )
         return {
             cid: (tainted_map[cid], sorted(sources_map[cid])[:32], running_tasks_by_conv[cid])
@@ -3392,6 +3541,7 @@ class _RelationalConversationRepository:
             normalized_tags=normalized_filter_tags,
         )
         matched_rows: list[dict[str, Any]] = []
+        seen_cids: set[str] = set()
         matched_tags_by_cid: dict[str, list[str]] = {}
         matched_epochs: dict[str, str] = {}
 
@@ -3426,6 +3576,9 @@ class _RelationalConversationRepository:
                 )
                 for row in rows:
                     cid = str(row["conversation_id"])
+                    if cid in seen_cids:
+                        continue
+                    seen_cids.add(cid)
                     epoch_summary = epoch_map.get(cid, "")
                     t_tags = t_tags_map.get(cid, [])
                     tr_tags = turn_tags_map.get(cid, [])

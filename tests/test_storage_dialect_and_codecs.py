@@ -862,6 +862,9 @@ def test_conversation_search_and_snapshot_postgres_sql_dialect_parity(tmp_path: 
             [],  # terminal taint
             [{"conversation_id": "conv_pg_1", "task_id": "t_run_1", "origin_class": "", "external_content_tainted": 0, "taint_sources_json": "[]"}],  # running turns
             [],  # task_provenance_taint
+            [{"conversation_id": "conv_pg_1", "cnt": 1}],  # non-memory-review turn count
+            [{"conversation_id": "conv_pg_1", "synopsis_markdown": "Synopsis text", "compaction_state_json": "{}"}],  # thread metadata
+            [],  # latest epoch manifest
             {"cnt": 1},  # open count
             [{"turn_index": 1, "task_id": "t_run_1", "task_status": "in_progress", "problem_text": "hi", "user_request_summary": "hi", "assistant_response_summary": "", "context_summary_text": "", "turn_summary_text": "", "final_answer_text": "", "created_at": "2026-06-01T00:00:00+00:00", "updated_at": "2026-06-01T00:00:00+00:00"}],
         ]
@@ -869,7 +872,7 @@ def test_conversation_search_and_snapshot_postgres_sql_dialect_parity(tmp_path: 
     pg_repo._connect = lambda: snap_conn  # type: ignore[method-assign]
     snap = pg_repo.get_thread_reference_snapshot("conv_pg_1")
     assert snap is not None and snap["external_content_tainted"] is False
-    assert len(snap_conn.statements) == 9
+    assert len(snap_conn.statements) == 12
     for sql_text, _params in snap_conn.statements:
         assert "%s" in sql_text and "?" not in sql_text
 
@@ -1155,10 +1158,50 @@ def test_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> None:
     assert "%s" in plan_sql and "?" not in plan_sql
     assert "LIMIT %s" in plan_sql
     assert "objectives" in plan_sql and "conversation_threads" in plan_sql
+    assert "EXISTS (SELECT 1 FROM conversation_threads ct" in plan_sql
     assert plan_params == ("lead_1", "alice", 5)
 
     # 2. list_ledger_tasks_for_person_on_conn & list_ledger_subtask_labels_for_person_on_conn on POSTGRES
-    ledger_conn = _ScriptedPgConn([[], []])
+    # Use a real DatabaseRow to ensure PostgreSQL row conversion handles non-empty subtask rows cleanly.
+    from storage.postgres_connection import DatabaseRow
+
+    subtask_columns = [
+        "task_number",
+        "team_id",
+        "owner_agent_id",
+        "task_id",
+        "label_kind",
+        "label_number",
+        "record_id",
+        "idempotency_key",
+        "state",
+        "summary",
+        "metadata_json",
+        "created_at",
+        "updated_at",
+        "last_event_seq",
+    ]
+    pg_subtask_row = DatabaseRow(
+        subtask_columns,
+        (
+            7,
+            "team_1",
+            "lead_1",
+            "task_root_7",
+            "subtask",
+            2,
+            "sub_pg_1",
+            None,
+            "open",
+            "worker note",
+            '{"target": "WebResearchAgent"}',
+            "2026-12-22T10:00:00Z",
+            "2026-12-22T12:00:00Z",
+            4,
+        ),
+    )
+    assert pg_subtask_row[1:4] == ("team_1", "lead_1", "task_root_7")
+    ledger_conn = _ScriptedPgConn([[], [pg_subtask_row]])
     assert (
         list_ledger_tasks_for_person_on_conn(
             ledger_conn,
@@ -1171,18 +1214,20 @@ def test_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> None:
         )
         == []
     )
-    assert (
-        list_ledger_subtask_labels_for_person_on_conn(
-            ledger_conn,
-            POSTGRES,
-            team_id="team_1",
-            owner_agent_id="lead_1",
-            person_ref="alice",
-            completed_since_utc="2026-12-21T00:00:00Z",
-            limit=6,
-        )
-        == []
+    pg_subtasks = list_ledger_subtask_labels_for_person_on_conn(
+        ledger_conn,
+        POSTGRES,
+        team_id="team_1",
+        owner_agent_id="lead_1",
+        person_ref="alice",
+        completed_since_utc="2026-12-21T00:00:00Z",
+        limit=6,
     )
+    assert len(pg_subtasks) == 1
+    assert pg_subtasks[0].task_number == 7
+    assert pg_subtasks[0].task_id == "task_root_7"
+    assert pg_subtasks[0].label.record_id == "sub_pg_1"
+    assert pg_subtasks[0].label.metadata == {"target": "WebResearchAgent"}
     for sql, params in ledger_conn.statements:
         assert "%s" in sql and "?" not in sql
         assert "LIMIT %s" in sql
@@ -1203,3 +1248,79 @@ def test_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> None:
     assert "%s" in prob_sql and "?" not in prob_sql
     assert "recovered_json IS NULL" in prob_sql
     assert prob_params == ("team_1", "sched_fail_1", "sched_ok_2")
+
+
+def test_search_past_threads_deduplicates_across_offset_batches_and_filters_team(tmp_path: Path, monkeypatch) -> None:
+    """OFFSET pagination deduplicates repeated conversation_ids and team_id isolates threads across teams."""
+    import storage.conversation_repository as conv_repo_mod
+    from storage.conversation_repository import SqliteConversationRepository
+
+    repo = SqliteConversationRepository(
+        tmp_path / "search_dedupe.db",
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    for idx, (cid, team) in enumerate(
+        (
+            ("conv_t1_a", "team_alpha"),
+            ("conv_t1_b", "team_alpha"),
+            ("conv_t1_c", "team_alpha"),
+            ("conv_t2_a", "team_beta"),
+        ),
+        start=1,
+    ):
+        repo.ensure_thread(
+            conversation_id=cid,
+            team_id=team,
+            owner_canonical_user_id="alice",
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamLead",
+            requester_name="Alice",
+            requester_id="alice",
+            root_task_id=f"root_{idx}",
+            subject_preview=f"Quarterly roadmap review {cid}",
+        )
+
+    # Team filter returns only team_alpha threads for alice.
+    alpha_only = repo.search_past_threads(
+        owner_canonical_user_id="alice",
+        team_id="team_alpha",
+        query="roadmap",
+        limit=10,
+    )
+    assert {t["conversation_id"] for t in alpha_only["threads"]} == {"conv_t1_a", "conv_t1_b", "conv_t1_c"}
+
+    # Force batch_size=2 and simulate concurrent update shifting conv_t1_b into both OFFSET pages.
+    monkeypatch.setattr(conv_repo_mod, "_SEARCH_CANDIDATE_BATCH_SIZE", 2)
+    orig_connect = repo._connect
+    batch_num = {"n": 0}
+
+    class _ShiftingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=()):
+            if "OFFSET" in sql:
+                batch_num["n"] += 1
+                if batch_num["n"] == 2:
+                    # Simulate conv_t1_a getting bumped to older updated_at so a prior row reappears at OFFSET 2.
+                    self._inner.execute(
+                        "UPDATE conversation_threads SET updated_at = '2099-01-01T00:00:00Z' WHERE conversation_id = 'conv_t1_c'"
+                    )
+            return self._inner.execute(sql, params)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(repo, "_connect", lambda: _ShiftingConn(orig_connect()))
+    deduped = repo.search_past_threads(
+        owner_canonical_user_id="alice",
+        team_id="team_alpha",
+        query="roadmap",
+        limit=10,
+    )
+    returned_ids = [t["conversation_id"] for t in deduped["threads"]]
+    assert len(returned_ids) == len(set(returned_ids))

@@ -474,11 +474,17 @@ def _collect_schedule_lines(
     logger: logging.Logger,
 ) -> list[EffortLine]:
     """Collect active/anomalous schedules strictly owned by ``verified_person``."""
-    if schedule_store is None or not team_id or not hasattr(schedule_store, "list_scheduled_messages"):
+    if schedule_store is None or not team_id:
         return []
+    list_valid = getattr(schedule_store, "list_valid_scheduled_messages", None)
+    list_all = getattr(schedule_store, "list_scheduled_messages", None)
+    if not callable(list_valid) and not callable(list_all):
+        return []
+    from pydantic import ValidationError
+
     try:
-        messages = schedule_store.list_scheduled_messages(team_id=team_id)
-    except _STORAGE_ERRORS as exc:
+        messages = list_valid(team_id=team_id) if callable(list_valid) else list_all(team_id=team_id)
+    except (*_STORAGE_ERRORS, ValidationError, ValueError, KeyError) as exc:
         logger.warning(
             "Failed to read schedules for ambient live-efforts index. "
             "event=ambient_live_efforts_schedules_failed error=%s",
@@ -593,7 +599,17 @@ def _pick_trim_candidate(
     if best_idx is not None:
         return best_idx
 
-    # Phase 2: Among sections with >1 item (all priority), trim the last item from the longest section.
+    # Phase 2: Every section with >1 item holds only priority items (or has 1 item).
+    # Drop remaining non-priority singletons from the bottom first so anomalous
+    # schedules (priority=True) are preserved until last.
+    for sec_idx in range(len(mutable) - 1, -1, -1):
+        items = mutable[sec_idx][1]
+        non_prio = [i for i, item in enumerate(items) if not item.priority]
+        if non_prio:
+            return (sec_idx, non_prio[-1])
+
+    # Phase 3: Only priority items remain. Among sections with >1 item, trim the last
+    # item from the longest section before dropping the final priority item.
     best_len = 1
     for sec_idx, (_title, items, _dropped) in enumerate(mutable):
         if len(items) > best_len or (len(items) == best_len and best_len > 1):
@@ -601,12 +617,6 @@ def _pick_trim_candidate(
             best_idx = (sec_idx, len(items) - 1)
     if best_idx is not None:
         return best_idx
-
-    # Phase 3: Every section has 1 item. Drop non-priority sections from the bottom first.
-    for sec_idx in range(len(mutable) - 1, -1, -1):
-        items = mutable[sec_idx][1]
-        if items and not items[-1].priority:
-            return (sec_idx, len(items) - 1)
 
     # Phase 4: Only single priority items remain; drop from the bottom.
     for sec_idx in range(len(mutable) - 1, -1, -1):

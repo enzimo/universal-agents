@@ -993,7 +993,9 @@ def list_ledger_subtask_labels_for_person_on_conn(
         PersonSubtaskLedgerRecord(
             task_number=int(r[0]),
             task_id=str(r[3]),
-            label=_row_to_label(r[1:]),
+            label=_row_to_label(
+                (r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13])
+            ),
         )
         for r in rows
     ]

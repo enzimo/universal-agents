@@ -10588,10 +10588,14 @@ direct database connections or widening trust boundaries:
     `diverged_at=none`). When both a request and its latest clarification
     answer carry references, answer references take precedence and any overflow
     beyond 5 emits a neutral count notice and `event=thread_reference_cards_merged_cap_exceeded`.
-    Task history records only concise conversation IDs so repeated answers
-    never evict Layer-3 history; steering sessions deduplicate already-rendered
-    cards via `consumed_turn_guidance_view_sessions`. Refusals and worker
-    deliveries emit neutral count-only notices (zero IDs, titles, or reasons).
+    Attached thread references are scoped strictly to the turn (message,
+    guidance, or clarification answer) they accompany and do not stay pinned on
+    later turns. Task history and already-rendered steering summaries record
+    only neutral reference counts (never raw unverified or refused IDs), and
+    interrupt-response recovery directives persist only neutral reference
+    metadata so restart recovery re-checks access and renders cards in Layer 5
+    outside authoritative steering prose. Refusals and worker deliveries emit
+    neutral count-only notices (zero IDs, titles, or reasons).
   - *Monotonic taint & structural fencing:* Summary and recent-turn sections
     render inside `render_fenced_message_content` at every detail level with
     forged closing-tag neutralization and secret redaction; tainted cards carry

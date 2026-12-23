@@ -396,6 +396,18 @@ class _RelationalPlanRepository:
             extra_sql = (" AND " + " AND ".join(extra_guards)) if extra_guards else ""
 
             effective_owner = f"COALESCE({obj_owner_expr}, {conv_owner_expr}, '')"
+            if has_threads:
+                unowned_team_guard = (
+                    f"({effective_owner} = '' AND ("
+                    "COALESCE(TRIM(p.root_conversation_id), '') = '' "
+                    "OR EXISTS ("
+                    "SELECT 1 FROM conversation_threads ct "
+                    "WHERE ct.conversation_id = p.root_conversation_id "
+                    "AND COALESCE(TRIM(ct.owner_canonical_user_id), '') = ''"
+                    ")))"
+                )
+            else:
+                unowned_team_guard = f"({effective_owner} = '' AND COALESCE(TRIM(p.root_conversation_id), '') = '')"
             rows = conn.execute(
                 f"""
                 SELECT p.plan_id, p.owner_agent_id, p.owner_agent_name, p.team_id,
@@ -404,7 +416,7 @@ class _RelationalPlanRepository:
                 FROM plans p
                 WHERE p.owner_agent_id = {b}
                   AND LOWER(COALESCE(p.status, '')) NOT IN ('completed', 'failed', 'cancelled', 'abandoned')
-                  AND ({effective_owner} = '' OR {effective_owner} = {b}){extra_sql}
+                  AND ({unowned_team_guard} OR {effective_owner} = {b}){extra_sql}
                 ORDER BY p.updated_at DESC, p.plan_id ASC
                 LIMIT {b}
                 """,

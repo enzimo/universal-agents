@@ -334,6 +334,10 @@ def search_past_threads(
     strictly within the verified person's own threads. Returns compact metadata cards
     so you can choose which conversation_id to inspect further with
     `get_conversation_turns` or `inspect_with_subagent`.
+
+    Note: `include_archived=False` is accepted for forward compatibility, but archive
+    status is not yet filtered on the agent side; when `include_archived=False` is
+    passed, the result includes `archive_filter_applied: false` and a note.
     """
     agent = get_agent_ref()
     if agent is None:
@@ -670,6 +674,31 @@ def create_focused_conversation(
 
         from storage.conversation_repository import thread_subject_preview
 
+        # Propagate external_content_tainted from the source thread or selected turns
+        # so focused conversations seeded from tainted material never appear clean.
+        source_tainted = False
+        source_taint_sources: list[str] = []
+        get_snap = getattr(agent.stores.conversation_store, "get_thread_reference_snapshot", None)
+        if callable(get_snap):
+            source_snap = get_snap(resolved_source_conversation_id)
+            if isinstance(source_snap, dict) and source_snap.get("external_content_tainted"):
+                source_tainted = True
+                source_taint_sources.append(f"focused_source:{resolved_source_conversation_id}")
+        for turn in selected_turns:
+            turn_origin = str(turn.get("origin_class") or "").strip().lower()
+            if (
+                bool(turn.get("external_content_tainted"))
+                or turn_origin in ("external_tainted", "unknown")
+                or bool(turn.get("taint_sources"))
+            ):
+                source_tainted = True
+                if f"focused_source:{resolved_source_conversation_id}" not in source_taint_sources:
+                    source_taint_sources.append(f"focused_source:{resolved_source_conversation_id}")
+                for raw_src in (turn.get("taint_sources") or ()):
+                    clean_src = str(raw_src or "").strip()
+                    if clean_src and clean_src not in source_taint_sources:
+                        source_taint_sources.append(clean_src)
+
         new_conversation_id = _new_conversation_id()
         seed_task_id = new_id("focus_conv_seed")
         thread = agent.stores.conversation_store.ensure_thread(
@@ -701,6 +730,8 @@ def create_focused_conversation(
                 ],
                 "source_task_ids": [turn.get("task_id") for turn in selected_turns],
                 "current_task_id": current_task_id,
+                "external_content_tainted": source_tainted,
+                "taint_sources": source_taint_sources[:32],
             },
             compactor_type="focused_conversation_seed",
             created_by_agent_id=getattr(agent, "id", None),
@@ -720,6 +751,8 @@ def create_focused_conversation(
                     "source_turn_indices": [
                         turn.get("turn_index") for turn in selected_turns
                     ],
+                    "external_content_tainted": source_tainted,
+                    "taint_sources": source_taint_sources[:32],
                 },
                 "latest_task_id": seed_task_id,
             },

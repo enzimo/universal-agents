@@ -503,9 +503,23 @@ def resolve_and_render_thread_references(
         if snapshot is None:
             refused_ids.append(ref.conversation_id)
             continue
+        is_tainted = bool(snapshot.get("external_content_tainted", False))
+        active_task_ids = [
+            str(tid).strip()
+            for tid in (snapshot.get("active_turn_task_ids") or ())
+            if str(tid or "").strip()
+        ]
+        if not is_tainted and active_task_ids:
+            from custom_agents.turn_provenance import peek_unpersisted_taint
+
+            unpersisted = peek_unpersisted_taint(active_task_ids)
+            if unpersisted:
+                is_tainted = True
+                snapshot = dict(snapshot)
+                snapshot["external_content_tainted"] = True
         authorized_snapshots.append(snapshot)
         authorized_ids.append(ref.conversation_id)
-        if snapshot.get("external_content_tainted", False):
+        if is_tainted:
             tainted_ids.append(ref.conversation_id)
             taint_sources.append(f"referenced_thread:{ref.conversation_id}")
 
@@ -623,6 +637,49 @@ def latest_answer_referenced_conversations(task_manager: Any, task_id: Optional[
     return ()
 
 
+def latest_recovery_interrupt_referenced_conversations(
+    task_manager: Any,
+    task_id: Optional[str],
+) -> tuple[Any, ...]:
+    """Return referenced conversations saved on an active interrupt-response recovery directive.
+
+    Only returns references whose recovery event matches the task's currently active
+    ``runtime_resume_directive``, so they are re-authorized and rendered in Layer 5 on
+    restart without ever embedding untrusted card text inside authoritative steering prose.
+    """
+    if not task_id or task_manager is None:
+        return ()
+    read_directive = getattr(task_manager, "read_runtime_resume_directive", None)
+    if not callable(read_directive):
+        return ()
+    directive = str(read_directive(task_id) or "")
+    if not directive:
+        return ()
+    get_history = getattr(task_manager, "get_task_history_entries", None)
+    if callable(get_history):
+        entries = get_history(task_id, limit=None) or ()
+    else:
+        get_task_info = getattr(task_manager, "get_task_info", None)
+        task_info = get_task_info(task_id) if callable(get_task_info) else None
+        entries = getattr(task_info, "history", None) or ()
+    collected: list[Any] = []
+    for entry in reversed(entries):
+        details = getattr(entry, "details", None)
+        if not isinstance(details, Mapping):
+            continue
+        if details.get("event") != "task_steering_interrupt_response_recovery":
+            continue
+        raw_refs = details.get("referenced_conversations")
+        if not raw_refs:
+            continue
+        dedupe_key = str(details.get("dedupe_key") or details.get("steering_id") or "").strip()
+        if dedupe_key and dedupe_key not in directive:
+            continue
+        collected.extend(raw_refs)
+        break
+    return tuple(collected)
+
+
 def _deduplicate_refs_unbounded(
     raw_refs: Sequence[ConversationReferenceV1 | Mapping[str, Any]],
 ) -> tuple[ConversationReferenceV1, ...]:
@@ -661,7 +718,10 @@ def build_thread_reference_cards_for_agent(
         incoming.task_id if isinstance(incoming, Task) else getattr(incoming, "parent_task_id", None)
     )
     combined: list[Any] = []
-    # Latest answer references take precedence over earlier request references.
+    # Active interrupt recovery and latest answer references take precedence over earlier request references.
+    combined.extend(
+        latest_recovery_interrupt_referenced_conversations(getattr(agent, "task_manager", None), task_id)
+    )
     combined.extend(
         latest_answer_referenced_conversations(getattr(agent, "task_manager", None), task_id)
     )
@@ -719,6 +779,7 @@ __all__ = [
     "format_refusal_notice",
     "format_worker_cannot_open_notice",
     "latest_answer_referenced_conversations",
+    "latest_recovery_interrupt_referenced_conversations",
     "render_referenced_conversations_block_for_agent",
     "render_thread_reference_cards_within_budget",
     "resolve_and_render_thread_references",

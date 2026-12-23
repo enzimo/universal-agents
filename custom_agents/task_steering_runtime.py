@@ -636,19 +636,19 @@ async def _take_interrupt_response(
         )
         return None
     steering = answer
-    ref_cards_text = ""
-    if steering.referenced_conversations:
-        from custom_agents.context_engine.thread_references import (
-            render_referenced_conversations_block_for_agent,
+    # Never persist untrusted referenced-thread card text inside the authoritative
+    # steering recovery directive. Save only neutral reference metadata in the recovery
+    # history entry so restart recovery re-checks access and renders cards in Layer 5.
+    response_text = _format_interrupt_responses(steering)
+    serialized_refs = [r.model_dump() for r in (steering.referenced_conversations or ())]
+    if serialized_refs:
+        count = len(serialized_refs)
+        noun = "conversation" if count == 1 else "conversations"
+        response_text = (
+            f"{response_text}\n\n"
+            f"Note: The requester attached {count} referenced {noun} "
+            "(verified and rendered separately outside steering instructions)."
         )
-
-        ref_cards_text = render_referenced_conversations_block_for_agent(
-            agent,
-            steering.referenced_conversations,
-            identity_meta=getattr(task_info, "meta", None),
-            task_id=task_id,
-        ).text
-    response_text = _format_interrupt_responses(steering, reference_cards_text=ref_cards_text)
     # Distinct replies can contain the same paragraphs. Keep the event
     # identity in the note so text deduplication cannot erase a correction.
     recovery_directive = (
@@ -657,6 +657,13 @@ async def _take_interrupt_response(
         "Continue the original task using this requester input as authoritative steering:\n"
         f"{response_text}"
     )
+    recovery_history_details: dict[str, Any] = {
+        "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
+        "steering_id": steering.steering_id,
+        "dedupe_key": dedupe_key,
+    }
+    if serialized_refs:
+        recovery_history_details["referenced_conversations"] = serialized_refs
     # Read again: the live session may have ended while the files were recorded.
     session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is not None:
@@ -675,10 +682,7 @@ async def _take_interrupt_response(
                 "Mid-turn interrupt response recorded for live resume.",
                 entry_type=TaskHistoryType.TASK_EVENT,
                 importance=TaskHistoryImportance.HIGH,
-                details={
-                    "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
-                    "steering_id": steering.steering_id,
-                },
+                details=recovery_history_details,
             )
             session.pending_recovery_directive = recovery_directive
         _note_replaced_setup_answer(agent, task_id, steering)
@@ -733,10 +737,7 @@ async def _take_interrupt_response(
         "Mid-turn interrupt response recorded for restart-safe recovery.",
         entry_type=TaskHistoryType.TASK_EVENT,
         importance=TaskHistoryImportance.HIGH,
-        details={
-            "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
-            "steering_id": steering.steering_id,
-        },
+        details=recovery_history_details,
     )
     agent.turn_execution.processed_task_steering_ids.add(dedupe_key)
     await channel.accepted(steering, "Interrupt response accepted as durable recovery guidance.")
@@ -943,11 +944,14 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
             render_referenced_conversations_block_for_agent,
         )
 
-        ref_cards_text = render_referenced_conversations_block_for_agent(
-            agent,
-            steering.referenced_conversations,
-            identity_meta=session.msg_meta,
-            task_id=task_id,
+        ref_cards_text = (
+            await asyncio.to_thread(
+                render_referenced_conversations_block_for_agent,
+                agent,
+                steering.referenced_conversations,
+                identity_meta=session.msg_meta,
+                task_id=task_id,
+            )
         ).text
     response_blocks = _build_interrupt_response_blocks(
         session,
@@ -1730,7 +1734,8 @@ async def _guidance_block(
                 render_referenced_conversations_block_for_agent,
             )
 
-            ref_result = render_referenced_conversations_block_for_agent(
+            ref_result = await asyncio.to_thread(
+                render_referenced_conversations_block_for_agent,
                 agent,
                 item.referenced_conversations,
                 identity_meta=identity_meta,

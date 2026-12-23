@@ -50,6 +50,7 @@ from custom_agents.context_engine.thread_references import (
     MIN_THREAD_REFERENCES_HEADROOM_TOKENS,
     format_budget_omitted_notice,
     latest_answer_referenced_conversations,
+    latest_recovery_interrupt_referenced_conversations,
 )
 from custom_agents.context_engine.native_history import (
     NativeHistoryConfig,
@@ -2067,13 +2068,25 @@ class DefaultContextEngine:
             else 0
         )
         effective_budget = DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS
+        # Reserve enough headroom for a fixed Layer-5 omitted-references notice when
+        # references are attached so optional Layer-4 never crowds it out.
+        ref_notice_reserve = 48 if self._collect_turn_referenced_conversation_count(request) > 0 else 0
         if hard_limit is not None:
-            remaining = max(0, hard_limit - estimated_tokens - warning_headroom)
+            remaining = max(0, hard_limit - estimated_tokens - warning_headroom - ref_notice_reserve)
             effective_budget = min(effective_budget, remaining)
             if effective_budget < MIN_AMBIENT_LIVE_EFFORTS_HEADROOM_TOKENS:
                 return dynamic_parts, dynamic_prompt, estimated_tokens, ""
 
-        index_text = self.adapters.build_ambient_live_efforts(request, effective_budget)
+        try:
+            index_text = self.adapters.build_ambient_live_efforts(request, effective_budget)
+        except Exception as exc:  # noqa: BLE001 - optional Layer-4 index must never crash a TeamLead turn
+            self.logger.warning(
+                "Optional Layer-4 ambient live-efforts assembly failed; omitting index for this turn. "
+                "event=ambient_live_efforts_assembly_failed error=%s",
+                exc,
+                exc_info=True,
+            )
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
         if not index_text:
             return dynamic_parts, dynamic_prompt, estimated_tokens, ""
 
@@ -2124,8 +2137,15 @@ class DefaultContextEngine:
             if cid:
                 seen.add(cid)
         task_id = request.execution_task_id or getattr(incoming, "task_id", None)
-        for ref in latest_answer_referenced_conversations(self.task_manager, task_id):
-            cid = str(getattr(ref, "conversation_id", "") or "").strip()
+        for ref in (
+            *latest_recovery_interrupt_referenced_conversations(self.task_manager, task_id),
+            *latest_answer_referenced_conversations(self.task_manager, task_id),
+        ):
+            cid = str(
+                ref.get("conversation_id", "")
+                if isinstance(ref, Mapping)
+                else getattr(ref, "conversation_id", "")
+            ).strip()
             if cid:
                 seen.add(cid)
         return len(seen)
@@ -2227,6 +2247,13 @@ class DefaultContextEngine:
                 dynamic_prompt=notice_prompt,
             )
             if hard_limit is not None and notice_est > hard_limit:
+                self.logger.warning(
+                    "Layer-5 omitted-references notice also exceeded hard context limit and was dropped. "
+                    "event=thread_reference_cards_notice_dropped_hard_limit ref_count=%d notice_est=%d hard_limit=%d",
+                    ref_count,
+                    notice_est,
+                    hard_limit,
+                )
                 return dynamic_parts, dynamic_prompt, estimated_tokens, ""
             cards_text = fallback_text
             candidate_dynamic_parts = notice_parts

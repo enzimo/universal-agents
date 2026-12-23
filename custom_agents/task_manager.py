@@ -2162,18 +2162,16 @@ class TaskManager(
             )
             refs = getattr(query, "referenced_conversations", None) or ()
             if refs:
-                ref_ids = [
-                    sanitize_single_line_metadata(
-                        str(getattr(r, "conversation_id", "") or ""),
-                        fallback="",
-                        max_chars=96,
-                    )
+                ref_count = sum(
+                    1
                     for r in refs
-                ]
-                ref_ids = [rid for rid in ref_ids if rid]
-                if ref_ids:
+                    if str(getattr(r, "conversation_id", "") or "").strip()
+                )
+                if ref_count:
+                    noun = "conversation" if ref_count == 1 else "conversations"
                     lines.append(
-                        f"  - Referenced conversations attached to clarification answer: {', '.join(ref_ids)}"
+                        f"  - Attached {ref_count} referenced {noun} to clarification answer "
+                        "(rendered separately if authorized)."
                     )
             lines.extend(f"  {line}" for line in sent_file_lines(getattr(query, "attachments", None) or [], subject="answer"))
         return "\n".join(lines) + "\n"

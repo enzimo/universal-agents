@@ -597,7 +597,8 @@ or close the page.
 **Referencing earlier conversations and searching past threads:** in Web Chat,
 you can attach up to five of your own earlier conversations (including pinned,
 snoozed, dismissed, or archived saved-Ask threads) as read-only background for
-a message, guidance note, or clarification answer. Drag any thread row from
+a single turn (one message, guidance note, or clarification answer; attached
+threads are sent with that submission and do not stay pinned on later turns). Drag any thread row from
 the left sidebar onto the message box, or type `@` (or click the **@** button
 beside the paperclip) to pick a thread with the keyboard (`ArrowUp`/`ArrowDown`,
 `Enter`/`Tab`, `Escape`). Each attached thread appears above the message box as

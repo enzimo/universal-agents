@@ -310,3 +310,32 @@ test("opening a referenced writable chat auto-prunes its chip and also removes i
   await h.settle();
   assert.equal(h.failures().length, 0);
 });
+
+test("live delivery acknowledgement clears failure-restored reference chips and status while keeping newly attached chips", async () => {
+  const h = harness({ active: "destination" });
+  const refA = { conversationId: "conv_ref_a", title: "Ref A" };
+  const refB = { conversationId: "conv_ref_b", title: "Ref B" };
+  h.sandbox.sendMessage("Lost HTTP reply with ref", { thread: h.destination, threadReferences: [refA] });
+
+  // Simulate dropped HTTP reply -> refA is restored with a failure status line.
+  h.requests[0].reject(new Error("Lost HTTP reply"));
+  await h.settle();
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_a"]);
+  assert.match(h.refStatuses.at(-1), /referenced conversations were kept/i);
+
+  // Person attaches a second chip while waiting.
+  h.threadReferenceState.add(refB, { activeConversationId: h.destination.conversationId });
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_a", "conv_ref_b"]);
+
+  // Live transcript event acknowledges the original message -> restored refA and failure status clear, refB stays.
+  h.sandbox.mergeTranscriptMessages(h.destination, [{
+    message_id: "accepted-live-ref",
+    client_request_id: h.requests[0].id,
+    session_sequence: 1,
+    role: "user",
+    content: "Lost HTTP reply with ref",
+  }]);
+  assert.deepEqual(h.threadReferenceState.ids(), ["conv_ref_b"]);
+  assert.equal(h.refStatuses.at(-1), "");
+  assert.equal(h.destination.pendingDeliveries.size, 0);
+});
