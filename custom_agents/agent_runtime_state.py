@@ -129,6 +129,9 @@ class AgentTurnExecutionState(_PydanticInstanceHolder):
     running_turns: dict[asyncio.Task[Any], TaskWork] = field(default_factory=dict)
     # Tracked post-turn compaction tasks decoupled from reply delivery so exit cancels and joins them.
     background_compaction_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    # Bounded off-path System 1 post-turn semantic tagger and stripped inline turn_tags buffer.
+    system1_post_turn_tagger: Any = None
+    pending_inline_turn_tags: dict[str, list[str]] = field(default_factory=dict)
     runtime_loop: asyncio.AbstractEventLoop | None = None
     # One model turn at a time per lane: the main lane, and one lane per
     # parallel request (runtime_hosting.agent_execution, runtime_hosting.execution_lanes).

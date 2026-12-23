@@ -1443,6 +1443,36 @@ _COMPATIBLE_TASK_QUERY_DESCRIPTION = (
 )
 
 
+_TURN_TAGS_DESCRIPTION = (
+    "Optional up to 10 concise lowercase topic tags for this turn when System 1 is inactive; "
+    "stripped before delivery and history storage."
+)
+
+
+def _coerce_optional_turn_tags(value: Any) -> Optional[List[str]]:
+    """Never-raising before-validator: drops non-string/blank items, deduplicates, and trims to 10."""
+
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        return None
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text:
+            continue
+        lowered = text.lower()
+        if lowered not in seen:
+            seen.add(lowered)
+            cleaned.append(text)
+        if len(cleaned) >= 10:
+            break
+    return cleaned or None
+
+
 class ModelAgentTurnDecision(_ModelTurnSchemaBase):
     """Ordered runtime action batch."""
 
@@ -1460,6 +1490,16 @@ class ModelAgentTurnDecision(_ModelTurnSchemaBase):
         default=None,
         description=_SUMMARY_FOR_HISTORY_DESCRIPTION,
     )
+    turn_tags: Optional[List[str]] = Field(
+        default=None,
+        max_length=10,
+        description=_TURN_TAGS_DESCRIPTION,
+    )
+
+    @field_validator("turn_tags", mode="before")
+    @classmethod
+    def _sanitize_turn_tags(cls, value: Any) -> Optional[List[str]]:
+        return _coerce_optional_turn_tags(value)
 
     @model_validator(mode="after")
     def validate_action_order(self) -> "ModelAgentTurnDecision":
@@ -1478,6 +1518,7 @@ class ModelAgentTurnDecision(_ModelTurnSchemaBase):
         return StructuredAgentTurnDecision(
             actions=[action.to_runtime_action() for action in self.actions],
             summary_for_history=self.summary_for_history,
+            turn_tags=list(self.turn_tags) if self.turn_tags else None,
         )
 
 
@@ -1512,6 +1553,7 @@ class ModelWorkerTurnDecision(ModelAgentTurnDecision):
         min_length=1,
         description="Ordered actions run sequentially.",
     )
+    turn_tags: SkipJsonSchema[None] = None
 
 
 class FireworksModelTaskPayload(_ModelTurnSchemaBase):
@@ -1819,6 +1861,16 @@ class FireworksModelAgentTurnDecision(_ModelTurnSchemaBase):
         default=None,
         description=_SUMMARY_FOR_HISTORY_DESCRIPTION,
     )
+    turn_tags: Optional[List[str]] = Field(
+        default=None,
+        max_length=10,
+        description=_TURN_TAGS_DESCRIPTION,
+    )
+
+    @field_validator("turn_tags", mode="before")
+    @classmethod
+    def _sanitize_turn_tags(cls, value: Any) -> Optional[List[str]]:
+        return _coerce_optional_turn_tags(value)
 
     @model_validator(mode="after")
     def validate_fireworks_wrapper(self) -> "FireworksModelAgentTurnDecision":
@@ -1903,6 +1955,7 @@ class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):
     actions: List[CompatibleWorkerTurnAction] = Field(  # type: ignore[assignment]
         description="Ordered actions run sequentially.",
     )
+    turn_tags: SkipJsonSchema[None] = None
 
 
 class DelegateTaskAction(BaseModel):
@@ -2066,6 +2119,16 @@ class StructuredAgentTurnDecision(BaseModel):
         default=None,
         description="Optional concise runtime-visible summary of why these actions were selected.",
     )
+    turn_tags: Optional[List[str]] = Field(
+        default=None,
+        exclude=True,
+        description="Optional stripped turn topic tags for lead_inline fallback when System 1 is inactive.",
+    )
+
+    @field_validator("turn_tags", mode="before")
+    @classmethod
+    def _sanitize_turn_tags(cls, value: Any) -> Optional[List[str]]:
+        return _coerce_optional_turn_tags(value)
 
     @model_validator(mode="after")
     def validate_action_order(self) -> "StructuredAgentTurnDecision":

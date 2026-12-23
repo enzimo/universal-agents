@@ -3079,6 +3079,85 @@ async def _attach_offloaded_worker_handle(
         )
 
 
+async def _record_lead_worker_outcome_structural_tags(
+    self: Any,
+    *,
+    parent_task_id: str,
+    subtask_id: str,
+    subtask_info: Any,
+    sub_task_response: Task,
+    msg_meta: MessageMeta,
+) -> None:
+    """Persist zero-LLM lead_worker structural outcome tags onto the parent conversation turn."""
+
+    stores = getattr(self, "stores", None)
+    conv_store = getattr(stores, "conversation_store", None) if stores is not None else None
+    if conv_store is None:
+        return
+
+    from custom_agents.structural_turn_tagging import (
+        INTERACTION_CLASS_LEAD_WORKER,
+        persist_structural_tags_for_turn,
+    )
+    from custom_agents.worker_response_offloader import resolve_subtask_provenance
+
+    def _write_outcome_tags() -> None:
+        parent_info = self.task_manager.get_task_info(parent_task_id)
+        turn_getter = getattr(conv_store, "get_turn_by_task_id", None)
+        parent_turn = turn_getter(parent_task_id) if callable(turn_getter) else None
+        if not isinstance(parent_turn, Mapping) or not parent_turn.get("conversation_id") or parent_turn.get("turn_index") is None:
+            self.logger.debug(
+                "Skipped lead_worker outcome structural tags because parent task has no conversation turn. "
+                "event=lead_worker_outcome_tags_skipped_no_parent_turn parent_task_id=%s subtask_id=%s",
+                parent_task_id,
+                subtask_id,
+            )
+            return
+        parent_owner = str(
+            getattr(parent_info, "owner_person_id", None)
+            or parent_turn.get("owner_canonical_user_id")
+            or ""
+        ).strip()
+        root_tid = getattr(parent_info, "protocol1_root_task_id", None) if parent_info is not None else None
+        prov = resolve_subtask_provenance(
+            conv_store,
+            subtask_id=subtask_id,
+            parent_task_id=parent_task_id,
+            root_task_id=root_tid,
+            logger_=self.logger,
+        )
+        worker_type = (
+            getattr(msg_meta, "from_named_agent_type", None)
+            or getattr(getattr(subtask_info, "meta", None), "to_named_agent_type", None)
+            or getattr(msg_meta, "from_agent_name", None)
+        )
+        persist_structural_tags_for_turn(
+            conversation_store=conv_store,
+            conversation_id=str(parent_turn["conversation_id"]),
+            turn_index=int(parent_turn["turn_index"]),
+            expected_owner_canonical_user_id=parent_owner,
+            interaction_class=INTERACTION_CLASS_LEAD_WORKER,
+            team_id=getattr(self, "team_id", None),
+            agent_id=getattr(self, "id", None),
+            from_tainted_turn=prov.external_content_tainted,
+            task_info=subtask_info,
+            subtask_response=sub_task_response,
+            extra_worker_agent_type=str(worker_type or "").strip() or None,
+            is_terminal_outcome=True,
+        )
+
+    try:
+        await self.task_manager.operations_runtime.run(_write_outcome_tags)
+    except Exception as exc:  # noqa: BLE001 - outcome tagging must never break subtask handling
+        self.logger.warning(
+            "Failed to record lead_worker outcome structural tags. "
+            "event=lead_worker_outcome_tags_failed parent_task_id=%s subtask_id=%s error=%s",
+            parent_task_id,
+            subtask_id,
+            exc,
+        )
+
+
 async def _handle_task_response(
     self,
     sub_task_response: Task,
@@ -3298,6 +3377,15 @@ async def _handle_task_response(
         offloaded_handle=offloaded_handle,
         now_ts=now_ts,
     )
+    if next_state in (ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED):
+        await _record_lead_worker_outcome_structural_tags(
+            self,
+            parent_task_id=parent_task_id,
+            subtask_id=subtask_id,
+            subtask_info=subtask_info,
+            sub_task_response=sub_task_response,
+            msg_meta=msg_meta,
+        )
     await self.task_manager.operations_runtime.run(
         self.task_manager.bubble_subtask_result,
         parent_task_id,
