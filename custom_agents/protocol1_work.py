@@ -8654,60 +8654,25 @@ async def dispatch_agent_protocol1_outbound(
             or getattr(agent, "named_agent_type", None) == "TeamArchitect"
         ):
             raise RuntimeError("Only the team lead may attach decisions_ahead to a delegated task.request.")
-        # A4: Propagate the root request's current shared intent (version, text) on delegation.
+        # Propagate the root request's current shared intent (version, text) using the single
+        # shared resolver so wire work.intent and worker_handoff_packet always agree.
+        from custom_agents.delegation_runtime import (
+            assemble_handoff_packet_for_agent,
+            resolve_request_intent_for_agent,
+        )
+
         propagated_intent_version: Optional[int] = None
         propagated_intent_text: Optional[str] = None
         if root_task_id:
-            from custom_messages.contracts.routing_v1 import normalize_intent_text
-
-            bridge_team_id_for_intent = str(
-                getattr(bridge, "team_id", "") or getattr(agent, "team_id", "") or ""
-            ).strip()
-            stores = getattr(agent, "stores", None)
-            custody_repo_for_intent = getattr(bridge, "team_custody_repo", None) or (
-                getattr(stores, "team_custody_repository", None) if stores is not None else None
+            propagated_intent_version, propagated_intent_text = await asyncio.to_thread(
+                resolve_request_intent_for_agent,
+                agent,
+                root_task_id=root_task_id,
+                parent_task_id=content.parent_task_id,
+                work_ledger=bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None,
+                team_custody_repo=getattr(bridge, "team_custody_repo", None),
+                fail_on_ledger_error=False,
             )
-            if (
-                custody_repo_for_intent is not None
-                and bridge_team_id_for_intent
-                and hasattr(custody_repo_for_intent, "get_request_intent")
-            ):
-                try:
-                    intent_rec = await asyncio.to_thread(
-                        custody_repo_for_intent.get_request_intent,
-                        bridge_team_id_for_intent,
-                        root_task_id,
-                    )
-                    if intent_rec is not None:
-                        propagated_intent_version = max(0, int(intent_rec.version))
-                        propagated_intent_text = normalize_intent_text(intent_rec.text)
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.debug("Ignoring custody intent lookup error for root=%s: %s", root_task_id, exc)
-            if propagated_intent_text is None:
-                work_ledger_for_intent = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
-                if work_ledger_for_intent is not None:
-                    try:
-                        ledger_root = await asyncio.to_thread(
-                            work_ledger_for_intent.get_task, root_task_id
-                        )
-                        if ledger_root is not None:
-                            if propagated_intent_version is None or int(ledger_root.intent_version or 0) > propagated_intent_version:
-                                propagated_intent_version = max(0, int(ledger_root.intent_version or 0))
-                            if ledger_root.intent_text:
-                                propagated_intent_text = normalize_intent_text(ledger_root.intent_text)
-                    except Exception as exc:  # noqa: BLE001
-                        _LOGGER.debug("Ignoring work-ledger intent lookup error for root=%s: %s", root_task_id, exc)
-            if propagated_intent_text is None:
-                tm_for_intent = getattr(agent, "task_manager", None)
-                root_info_for_intent = (
-                    tm_for_intent.get_task_info(root_task_id)
-                    if tm_for_intent is not None and callable(getattr(tm_for_intent, "get_task_info", None))
-                    else None
-                )
-                root_stmt = getattr(getattr(root_info_for_intent, "task", None), "problem_statement", None)
-                if isinstance(root_stmt, str) and root_stmt.strip():
-                    propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
-                    propagated_intent_text = normalize_intent_text(root_stmt)
         from custom_agents.work_ledger import resolve_delegation_deadline
 
         _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(agent)
@@ -8731,8 +8696,6 @@ async def dispatch_agent_protocol1_outbound(
             and origin != "person_request"
             and getattr(meta, "manager_escalation", None) is None
         ):
-            from custom_agents.delegation_runtime import assemble_handoff_packet_for_agent
-
             parent_info_for_pkt = (
                 get_info(content.parent_task_id)
                 if callable(get_info)
@@ -8749,6 +8712,8 @@ async def dispatch_agent_protocol1_outbound(
                 ),
                 resolved_root_task_id=root_task_id,
                 resolved_parent_task_id=content.parent_task_id,
+                resolved_intent_version=propagated_intent_version,
+                resolved_intent_text=propagated_intent_text,
             )
         await bridge.send_delegated_task_request(
             task=content,

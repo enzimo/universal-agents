@@ -363,6 +363,50 @@ def _read_ledger_task_with_retry(
     ) from last_exc
 
 
+def _resolve_question_answer_text(meta_map: Mapping[str, Any]) -> str:
+    """Resolve human-readable answer text for an answered Q<n> label.
+
+    Uses explicit ``answer_text``/``answer``/``resolution`` when present, and resolves
+    ``selected_choice_ids`` to their stored ``purpose_payload.choices`` labels; returns
+    empty string when choice IDs cannot all be mapped to human-readable labels.
+    """
+
+    direct = _clean_text(
+        meta_map.get("answer_text") or meta_map.get("answer") or meta_map.get("resolution"),
+        max_chars=135,
+    )
+    raw_choice_ids = meta_map.get("selected_choice_ids")
+    choice_labels: list[str] = []
+    if isinstance(raw_choice_ids, Sequence) and not isinstance(raw_choice_ids, (str, bytes)):
+        ids = [str(cid).strip() for cid in raw_choice_ids if str(cid or "").strip()]
+        if ids:
+            purpose_payload = meta_map.get("purpose_payload")
+            raw_choices = purpose_payload.get("choices") if isinstance(purpose_payload, Mapping) else None
+            label_by_id: dict[str, str] = {}
+            if isinstance(raw_choices, Sequence):
+                for entry in raw_choices:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    cid = str(entry.get("choice_id") or "").strip()
+                    lbl = _clean_text(entry.get("label"), max_chars=80)
+                    if cid and lbl:
+                        label_by_id[cid] = lbl
+            resolved_all = True
+            for cid in ids:
+                mapped = label_by_id.get(cid)
+                if not mapped:
+                    resolved_all = False
+                    break
+                if mapped not in choice_labels:
+                    choice_labels.append(mapped)
+            if not resolved_all:
+                choice_labels = []
+    choices_text = _clean_text(", ".join(choice_labels), max_chars=135) if choice_labels else ""
+    if direct and choices_text and choices_text.lower() not in direct.lower():
+        return _clean_text(f"{choices_text} ({direct})", max_chars=135)
+    return direct or choices_text
+
+
 def _collect_ledger_fields(
     work_ledger: Any,
     *,
@@ -425,10 +469,7 @@ def _collect_ledger_fields(
                 meta_map.get("text") or meta_map.get("question_text") or getattr(label_row, "summary", ""),
                 max_chars=95,
             )
-            a_text = _clean_text(
-                meta_map.get("answer_text") or meta_map.get("answer") or meta_map.get("resolution"),
-                max_chars=135,
-            )
+            a_text = _resolve_question_answer_text(meta_map)
             # Never list a question as resolved unless BOTH the question and its actual answer are present.
             if q_text and a_text:
                 entry = f"{q_text} -> {a_text}"
@@ -626,6 +667,7 @@ def _collect_inherited_taint(
     conversation_store: Any,
     task_ids: Sequence[str],
     parent_handoff_packet: Optional[WorkerHandoffPacketV1],
+    prior_handoff_packet: Optional[WorkerHandoffPacketV1],
     prior_inherited_taint: Optional[HandoffInheritedTaintV1],
     logger: logging.Logger,
 ) -> HandoffInheritedTaintV1:
@@ -634,6 +676,7 @@ def _collect_inherited_taint(
 
     for prior in (
         getattr(parent_handoff_packet, "inherited_taint", None),
+        getattr(prior_handoff_packet, "inherited_taint", None),
         prior_inherited_taint,
     ):
         if prior is not None and bool(getattr(prior, "external_content_tainted", False)):
@@ -745,6 +788,7 @@ def _collect_artifact_handles(
     subtask_attachments: Sequence[Any],
     ledger_artifacts: Sequence[HandoffArtifactHandleV1],
     parent_handoff_packet: Optional[WorkerHandoffPacketV1],
+    prior_handoff_packet: Optional[WorkerHandoffPacketV1],
     scope: Optional[WorkspaceScope],
     logger: logging.Logger,
 ) -> tuple[HandoffArtifactHandleV1, ...]:
@@ -825,10 +869,11 @@ def _collect_artifact_handles(
     for handle in ledger_artifacts:
         _merge_artifact_handle(ordered, handle)
 
-    # 4. Parent handoff packet handles fill any remaining slots (or merge missing metadata).
-    if parent_handoff_packet is not None:
-        for handle in parent_handoff_packet.artifact_handles:
-            _merge_artifact_handle(ordered, handle)
+    # 4. Parent and prior handoff packet handles fill any remaining slots (or merge missing metadata).
+    for fallback_packet in (parent_handoff_packet, prior_handoff_packet):
+        if fallback_packet is not None:
+            for handle in fallback_packet.artifact_handles:
+                _merge_artifact_handle(ordered, handle)
 
     return tuple(list(ordered.values())[:MAX_HANDOFF_ARTIFACTS])
 
@@ -865,14 +910,41 @@ def _build_workspace_anchor(
     )
 
 
-def _strip_assignment_tail(contract_text: str) -> str:
-    marker = " | Assignment:"
-    idx = contract_text.find(marker)
-    if idx >= 0:
-        return contract_text[:idx].strip()
-    if contract_text.startswith("Assignment:"):
-        return ""
-    return contract_text.strip()
+def _parse_contract_clauses(contract_text: str) -> dict[str, str]:
+    """Split a rendered ``contract_summary`` into structured clauses (ignoring ``Assignment:``).
+
+    Preserves ``Intent``, ``Objective``, ``Constraints``, and ``Plan`` separately so a nested
+    or redispatched packet can replace only ``Intent`` with a newer ledger intent while keeping
+    parent ``Objective`` and ``Constraints`` intact with their own reserved budget shares.
+    """
+
+    clauses: dict[str, str] = {}
+    raw = str(contract_text or "").strip()
+    if not raw:
+        return clauses
+    prefixes = (
+        ("intent", "Intent:"),
+        ("intent", "Parent contract:"),
+        ("objective", "Objective:"),
+        ("constraints", "Constraints:"),
+        ("plan", "Plan:"),
+        ("assignment", "Assignment:"),
+    )
+    for part in raw.split(" | "):
+        stripped = part.strip()
+        if not stripped:
+            continue
+        matched = False
+        for key, prefix in prefixes:
+            if stripped.startswith(prefix):
+                val = stripped[len(prefix) :].strip()
+                if key != "assignment" and val and key not in clauses:
+                    clauses[key] = val
+                matched = True
+                break
+        if not matched and "intent" not in clauses:
+            clauses["intent"] = stripped
+    return clauses
 
 
 def _collect_plan_or_digest_items(
@@ -976,7 +1048,10 @@ def assemble_worker_handoff_packet(
     objective_id: Optional[str] = None,
     parent_task: Optional[Task] = None,
     parent_handoff_packet: Optional[WorkerHandoffPacketV1] = None,
+    prior_handoff_packet: Optional[WorkerHandoffPacketV1] = None,
     prior_inherited_taint: Optional[HandoffInheritedTaintV1] = None,
+    resolved_intent_version: Optional[int] = None,
+    resolved_intent_text: Optional[str] = None,
     work_ledger: Any = None,
     objective_repository: Any = None,
     plan_repository: Any = None,
@@ -1016,25 +1091,58 @@ def assemble_worker_handoff_packet(
         logger=log,
     )
 
+    # Combine caller-resolved authoritative intent (custody -> ledger -> root problem_statement)
+    # with direct ledger reads so work.intent and worker_handoff_packet always agree.
+    clean_resolved_intent = _clean_text(resolved_intent_text, max_chars=480) or None
+    clean_resolved_ver = (
+        max(0, int(resolved_intent_version))
+        if resolved_intent_version is not None and not isinstance(resolved_intent_version, bool)
+        else 0
+    )
+    local_intent_version = ledger_intent_version
+    local_intent_text = ledger_intent_text
+    if clean_resolved_intent and (
+        local_intent_text is None or clean_resolved_ver >= local_intent_version
+    ):
+        local_intent_version = clean_resolved_ver
+        local_intent_text = clean_resolved_intent
+    if local_intent_text is None and parent_task is not None and clean_root == clean_parent:
+        root_stmt = _clean_text(getattr(parent_task, "problem_statement", None), max_chars=480)
+        if root_stmt:
+            local_intent_version = 0
+            local_intent_text = root_stmt
+
+    fallback_packet = parent_handoff_packet or prior_handoff_packet
     explicit_obj_id = str(objective_id or "").strip() or None
-    parent_pkt_obj_id = (
-        str(parent_handoff_packet.objective_id or "").strip() or None
-        if parent_handoff_packet is not None
+    fallback_pkt_obj_id = (
+        str(fallback_packet.objective_id or "").strip() or None
+        if fallback_packet is not None
         else None
     )
-    requested_obj_id = explicit_obj_id or parent_pkt_obj_id
-    came_from_parent_packet = bool(parent_pkt_obj_id and requested_obj_id == parent_pkt_obj_id)
+    requested_obj_id = explicit_obj_id or fallback_pkt_obj_id
+    came_from_verified_packet = bool(fallback_pkt_obj_id and requested_obj_id == fallback_pkt_obj_id)
 
     objective, authorized_obj_id, objective_refused = _load_authorized_objective(
         objective_repository,
         objective_id=requested_obj_id,
-        from_parent_packet=came_from_parent_packet,
+        from_parent_packet=came_from_verified_packet,
         team_id=team_id,
         owner_agent_id=owner_agent_id,
         verified_person=verified_person,
         task_id=clean_parent,
         logger=log,
     )
+    # On redispatch or nested delegation when the local store has no record for an already-verified
+    # parent/prior objective_id (and ownership was NOT refused), preserve the verified ID.
+    if (
+        authorized_obj_id is None
+        and not objective_refused
+        and came_from_verified_packet
+        and fallback_pkt_obj_id
+        and is_valid_handoff_record_id(fallback_pkt_obj_id)
+    ):
+        authorized_obj_id = fallback_pkt_obj_id
+
     plan = _load_authorized_plan(
         plan_repository,
         objective=objective,
@@ -1046,23 +1154,32 @@ def assemble_worker_handoff_packet(
         logger=log,
     )
 
-    # Derive intent_version and intent/parent-contract clause from the SAME authoritative source
-    # so nested packets never combine a parent intent_version with an empty parent contract.
+    # Parse structured clauses from parent/prior packets so local ledger intent only replaces
+    # the Intent clause (when strictly newer or equal), NEVER erasing parent Objective/Constraints.
+    fallback_clauses = _parse_contract_clauses(fallback_packet.contract_summary) if fallback_packet is not None else {}
+    fallback_ver = int(fallback_packet.intent_version or 0) if fallback_packet is not None else 0
+
     intent_version = 0
     intent_clause: Optional[str] = None
-    if ledger_intent_text and (
-        parent_handoff_packet is None or ledger_intent_version >= int(parent_handoff_packet.intent_version or 0)
+    if local_intent_text and (
+        fallback_packet is None
+        or local_intent_version > fallback_ver
+        or (local_intent_version == fallback_ver and not fallback_clauses.get("intent"))
+        or (local_intent_version == fallback_ver and local_intent_text)
     ):
-        intent_version = ledger_intent_version
-        intent_clause = f"Intent: {_clean_text(ledger_intent_text, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
-    elif parent_handoff_packet is not None:
-        parent_base = _strip_assignment_tail(parent_handoff_packet.contract_summary)
-        if parent_base:
-            intent_version = int(parent_handoff_packet.intent_version or 0)
-            intent_clause = f"Parent contract: {_clean_text(parent_base, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
-        elif ledger_intent_text:
-            intent_version = ledger_intent_version
-            intent_clause = f"Intent: {_clean_text(ledger_intent_text, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
+        if fallback_packet is not None and local_intent_version < fallback_ver and fallback_clauses.get("intent"):
+            intent_version = fallback_ver
+            intent_clause = f"Intent: {_clean_text(fallback_clauses['intent'], max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
+        else:
+            intent_version = max(local_intent_version, fallback_ver if fallback_clauses.get("intent") else 0)
+            intent_clause = f"Intent: {_clean_text(local_intent_text, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
+    elif fallback_packet is not None and fallback_clauses.get("intent"):
+        intent_version = fallback_ver
+        intent_clause = f"Intent: {_clean_text(fallback_clauses['intent'], max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
+    elif fallback_packet is not None and fallback_ver > 0 and (
+        fallback_clauses.get("objective") or fallback_clauses.get("constraints")
+    ):
+        intent_version = fallback_ver
 
     objective_clause: Optional[str] = None
     constraints_clause: Optional[str] = None
@@ -1087,6 +1204,10 @@ def assemble_worker_handoff_packet(
                 _clean_text(ng, max_chars=MAX_HANDOFF_NON_GOAL_CHARS),
                 limit=MAX_HANDOFF_NON_GOALS,
             )
+    if objective_clause is None and not objective_refused and fallback_clauses.get("objective"):
+        objective_clause = f"Objective: {_clean_text(fallback_clauses['objective'], max_chars=_CONTRACT_OBJECTIVE_MAX_CHARS)}"
+    if constraints_clause is None and not objective_refused and fallback_clauses.get("constraints"):
+        constraints_clause = f"Constraints: {_clean_text(fallback_clauses['constraints'], max_chars=_CONTRACT_CONSTRAINTS_MAX_CHARS)}"
 
     plan_clause: Optional[str] = None
     if plan is not None:
@@ -1100,6 +1221,10 @@ def assemble_worker_handoff_packet(
             rejected=rejected,
             seen_rejected=seen_rejected,
         )
+    elif fallback_clauses.get("plan"):
+        fb_plan = _clean_text(fallback_clauses["plan"], max_chars=_CONTRACT_PLAN_MAX_CHARS)
+        if fb_plan and fb_plan not in f"{intent_clause or ''} {objective_clause or ''}":
+            plan_clause = f"Plan: {fb_plan}"
 
     if parent_task is not None and getattr(parent_task, "execution_digest", None) is not None:
         _collect_plan_or_digest_items(
@@ -1110,23 +1235,25 @@ def assemble_worker_handoff_packet(
             seen_rejected=seen_rejected,
         )
 
-    # Backfill remaining capacity from parent_handoff_packet AFTER newer local store entries.
-    if parent_handoff_packet is not None:
-        for item in parent_handoff_packet.non_goals:
+    # Backfill remaining capacity from parent_handoff_packet / prior_handoff_packet AFTER newer local store entries.
+    for fb_pkt in (parent_handoff_packet, prior_handoff_packet):
+        if fb_pkt is None:
+            continue
+        for item in fb_pkt.non_goals:
             _append_unique(
                 non_goals,
                 seen_non_goals,
                 _clean_text(item, max_chars=MAX_HANDOFF_NON_GOAL_CHARS),
                 limit=MAX_HANDOFF_NON_GOALS,
             )
-        for item in parent_handoff_packet.resolved_clarifications:
+        for item in fb_pkt.resolved_clarifications:
             _append_unique(
                 clarifications,
                 seen_clarifications,
                 _clean_text(item, max_chars=MAX_HANDOFF_CLARIFICATION_CHARS),
                 limit=MAX_HANDOFF_CLARIFICATIONS,
             )
-        for item in parent_handoff_packet.rejected_approaches:
+        for item in fb_pkt.rejected_approaches:
             _append_unique(
                 rejected,
                 seen_rejected,
@@ -1153,14 +1280,16 @@ def assemble_worker_handoff_packet(
         subtask_attachments=subtask_attachments,
         ledger_artifacts=ledger_artifacts,
         parent_handoff_packet=parent_handoff_packet,
+        prior_handoff_packet=prior_handoff_packet,
         scope=workspace_scope,
         logger=log,
     )
 
     anchor_hints: list[str] = []
-    if parent_handoff_packet is not None and parent_handoff_packet.workspace_anchor is not None:
-        if parent_handoff_packet.workspace_anchor.repo_rel_path:
-            anchor_hints.append(parent_handoff_packet.workspace_anchor.repo_rel_path)
+    for fb_pkt in (parent_handoff_packet, prior_handoff_packet):
+        if fb_pkt is not None and fb_pkt.workspace_anchor is not None:
+            if fb_pkt.workspace_anchor.repo_rel_path:
+                anchor_hints.append(fb_pkt.workspace_anchor.repo_rel_path)
     for handle in artifact_handles:
         if handle.storage_path:
             anchor_hints.append(handle.storage_path)
@@ -1184,13 +1313,14 @@ def assemble_worker_handoff_packet(
         candidate_hints=anchor_hints,
         logger=log,
     )
-    if workspace_anchor is None and parent_handoff_packet is not None:
-        workspace_anchor = parent_handoff_packet.workspace_anchor
+    if workspace_anchor is None and fallback_packet is not None:
+        workspace_anchor = fallback_packet.workspace_anchor
 
     inherited_taint = _collect_inherited_taint(
         conversation_store=conversation_store,
         task_ids=lookup_task_ids,
         parent_handoff_packet=parent_handoff_packet,
+        prior_handoff_packet=prior_handoff_packet,
         prior_inherited_taint=prior_inherited_taint,
         logger=log,
     )

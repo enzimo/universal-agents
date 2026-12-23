@@ -442,6 +442,7 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
         team_id=TEAM,
         is_team_lead=True,
         named_agent_type="TeamArchitect",
+        logger=logging.getLogger("test.step7a.outbound"),
         named_agent_type_queue_map={"Researcher": f"{TEAM}_Researcher", "TeamArchitect": f"{TEAM}_TeamArchitect"},
         known_agents=SimpleNamespace(
             agent_map={"lead_1": SimpleNamespace(
@@ -488,6 +489,9 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
         "root_4c",
         "root_4c",
     )
+    assert kw["worker_handoff_packet"] is not None
+    assert kw["worker_handoff_packet"].root_task_id == "root_4c"
+    assert kw["worker_handoff_packet"].parent_task_id == "root_4c"
 
     # 2. Named agent Task(REQUEST) -> target_kind="agent".
     named_env = MessageEnvelope(

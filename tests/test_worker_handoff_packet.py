@@ -1211,3 +1211,869 @@ def test_steer_handback_redispatch_rebuilds_packet_and_preserves_person_conversa
     assert derived.conversation_id == "conv_alice_chat"
     assert derived.gateway_context is not None
     assert derived.gateway_context.canonical_user_id == ALICE
+
+
+@pytest.mark.asyncio
+async def test_real_task_manager_lead_delegation_includes_request_plan_dropped_step_and_ownerless_objective(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real TaskManager + TeamArchitect identity: _create_subtask_request and outbound dispatch carry request text, plan goal, dropped step, and ownerless objective."""
+
+    from custom_agents.agent_runtime_state import (
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentStoreRegistry,
+    )
+    from custom_agents.delegation_runtime import _create_subtask_request
+    from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader
+
+    settings = _storage(tmp_path, "real_tm_lead.db")
+    tm = TaskManager(storage_settings=settings)
+    tm.set_owner_identity("lead_real_1", "TeamArchitect", TEAM, "TeamArchitect")
+    scope_id = tm.durable_manager_scope_id()
+    assert scope_id == f"manager_scope:{TEAM}:TeamArchitect"
+
+    # Admit an ordinary request via real add_task (no manually populated ledger intent_text).
+    tm.add_task(
+        Task(
+            task_id="root_real_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Prepare database migration checklist for production cutover.",
+        ),
+        MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_real_1", response_routing_key="edge:web"),
+        MessageMeta(
+            conversation_id="conv_real_1",
+            objective_id="obj_ownerless_real",
+            requester_type=RequesterType.USER_REQUESTER,
+        ),
+        owner_person_id=None,
+    )
+    # Save a real PlanRecord and ownerless ObjectiveRecord under durable_manager_scope_id.
+    tm.plan_repository.save_plan(
+        PlanRecord(
+            plan_id="plan_real_1",
+            owner_agent_id=scope_id,
+            team_id=TEAM,
+            root_task_id="root_real_1",
+            objective_id="obj_ownerless_real",
+            goal_summary="Zero-downtime PostgreSQL schema cutover",
+            plan_summary="Execute staged migration",
+            plan_items=[
+                ExecutionPlanItem(
+                    step_id="step_drop_1",
+                    title="Full table lock copy",
+                    rationale="Legacy single-step copy",
+                    status=ExecutionPlanItemStatus.DROPPED,
+                    status_detail="Causes unacceptable downtime",
+                )
+            ],
+        )
+    )
+    tm.objective_repository.insert_objective(
+        ObjectiveRecord(
+            objective_id="obj_ownerless_real",
+            title="Production Cutover",
+            desired_outcome="Migrate production tables with zero downtime",
+            why="Team reliability",
+            horizon=ObjectiveHorizon.FINITE,
+            owner_agent_id=scope_id,
+            owner_canonical_user_id=None,
+            team_id=TEAM,
+            current_plan_id="plan_real_1",
+            constraints=["Never lock writes for more than 2 seconds"],
+            success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="All checks green")],
+        )
+    )
+
+    from custom_agents import delegation_runtime as dr_mod
+
+    monkeypatch.setattr(dr_mod, "_verify_delegation_target", lambda *_a, **_kw: _async_return(True))
+    monkeypatch.setattr(
+        dr_mod,
+        "TURN_CONTEXT_PORT",
+        SimpleNamespace(require=lambda: SimpleNamespace(bound_task_id=lambda: "root_real_1")),
+    )
+
+    captured_dispatches: list[dict] = []
+
+    class _CaptureBridge:
+        def _work_ledger(self):
+            return None
+
+        async def send_delegated_task_request(self, **kwargs):
+            captured_dispatches.append(dict(kwargs))
+            return SimpleNamespace(published=True, entry_id="e_1")
+
+    fake_lead = SimpleNamespace(
+        id="lead_real_1",
+        name="TeamArchitect",
+        team_id=TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={"CodeWritingAgent": f"{TEAM}_CodeWritingAgent"},
+        logger=logging.getLogger("test.real_lead"),
+        task_manager=tm,
+        stores=AgentStoreRegistry(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_CaptureBridge()),
+        _validate_outbound_request_routing=lambda **_kw: None,
+    )
+
+    # 1. Delegate through real _create_subtask_request -> packet saved on subtask in TaskManager.
+    comms = CommsMessage(
+        msg_content=Task(
+            task_id="sub_real_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Write migration verification script.",
+        ),
+        msg_meta=MessageMeta(to_named_agent_type="CodeWritingAgent"),
+    )
+    created_info = await _create_subtask_request(fake_lead, comms, attachment_ids=[])
+    assert created_info is not None
+    saved_info = tm.get_task_info("sub_real_1")
+    assert saved_info is not None
+    pkt = saved_info.task.worker_handoff_packet
+    assert pkt is not None
+    assert pkt.root_task_id == "root_real_1"
+    assert pkt.parent_task_id == "root_real_1"
+    assert pkt.objective_id == "obj_ownerless_real"
+    assert "Prepare database migration checklist" in pkt.contract_summary
+    assert "Migrate production tables with zero downtime" in pkt.contract_summary
+    assert "Never lock writes for more than 2 seconds" in pkt.contract_summary
+    assert "Zero-downtime PostgreSQL schema cutover" in pkt.contract_summary
+    assert "Write migration verification script." in pkt.contract_summary
+    assert any("Full table lock copy" in r for r in pkt.rejected_approaches)
+
+    # 2. Outbound dispatch fallback (for a subtask without pre-built packet) builds matching packet & work.intent.
+    env_no_pkt = MessageEnvelope(
+        msg_content=Task(
+            task_id="sub_real_2",
+            parent_task_id="root_real_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Validate rollback script.",
+        ),
+        msg_header=MessageHeader(from_agent_id="lead_real_1", to_routing_path=f"{TEAM}_CodeWritingAgent"),
+        msg_meta=MessageMeta(
+            to_named_agent_type="CodeWritingAgent",
+            objective_id="obj_ownerless_real",
+        ),
+    )
+    assert await dispatch_agent_protocol1_outbound(fake_lead, envelope=env_no_pkt, routing_key=f"{TEAM}_CodeWritingAgent") is True
+    assert len(captured_dispatches) == 1
+    sent_pkt = captured_dispatches[0]["worker_handoff_packet"]
+    assert sent_pkt is not None
+    assert "Prepare database migration checklist" in sent_pkt.contract_summary
+    assert captured_dispatches[0]["intent_text"] == "Prepare database migration checklist for production cutover."
+
+
+async def _async_return(value):
+    return value
+
+
+def test_unverified_canonical_user_id_never_loads_person_objective_artifact_or_workspace(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Meta naming canonical_user_id without a verified authority token must be treated as ownerless."""
+
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+    from custom_agents.task_manager import TaskManager
+
+    settings = _storage(tmp_path, "unverified_person.db")
+    tm = TaskManager(storage_settings=settings)
+    tm.set_owner_identity("lead_sec", "TeamArchitect", TEAM, "TeamArchitect")
+    scope_id = tm.durable_manager_scope_id()
+    art_repo = create_artifact_repository(settings, logger=logging.getLogger("test.sec_art"))
+
+    tm.objective_repository.insert_objective(
+        ObjectiveRecord(
+            objective_id="obj_alice_private",
+            title="Alice Private",
+            desired_outcome="Alice confidential compensation plan",
+            why="Private",
+            horizon=ObjectiveHorizon.FINITE,
+            owner_agent_id=scope_id,
+            owner_canonical_user_id=ALICE,
+            team_id=TEAM,
+            success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+        )
+    )
+    ws_root = tmp_path / "ws_sec"
+    alice_scope = workspace_scope(ws_root, ALICE)
+    git_dir = alice_scope.home / ".git"
+    (git_dir / "refs" / "heads").mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/alice-secret-branch\n", encoding="utf-8")
+    (git_dir / "refs" / "heads" / "alice-secret-branch").write_text("a" * 40 + "\n", encoding="utf-8")
+    art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(alice_scope.home / "private.md"),
+        owner_canonical_user_id=ALICE,
+        owner_agent_id=scope_id,
+        source_task_id="root_sec",
+        artifact_kind="document",
+        media_type="text/markdown",
+        metadata={"summary": "Alice secret file"},
+    )
+
+    fake_agent = SimpleNamespace(
+        id="lead_sec",
+        team_id=TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        workspace_dir=str(ws_root),
+        logger=logging.getLogger("test.sec_agent"),
+        task_manager=tm,
+        stores=AgentStoreRegistry(artifact_repository=art_repo),
+    )
+    # Meta claims canonical_user_id=ALICE but has NO verified task_context token or schedule_run.
+    spoofed_meta = MessageMeta(
+        objective_id="obj_alice_private",
+        gateway_context=GatewayContext(canonical_user_id=ALICE, task_context=None),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        pkt = assemble_handoff_packet_for_agent(
+            fake_agent,
+            task=Task(task_id="sub_sec_1", parent_task_id="root_sec", task_type=MessageMetaType.REQUEST, problem_statement="Check"),
+            meta=spoofed_meta,
+            resolved_root_task_id="root_sec",
+            resolved_parent_task_id="root_sec",
+        )
+    assert pkt.objective_id is None
+    assert "Alice confidential" not in pkt.contract_summary
+    assert pkt.artifact_handles == ()
+    assert pkt.workspace_anchor is None
+    assert any("event=unverified_person_ignored" in r.getMessage() for r in caplog.records)
+
+
+def test_nested_packet_preserves_parent_constraints_with_admitted_worker_ledger_and_long_intent(
+    tmp_path: Path,
+) -> None:
+    """Worker row written by build_admission_work_ledger_changes at same or newer version preserves parent objective & constraints."""
+
+    from custom_agents.work_ledger import build_admission_work_ledger_changes
+
+    long_parent_intent = "Migrate billing ledger across all regions " + ("with auditability " * 16)
+    parent_packet = WorkerHandoffPacketV1(
+        root_task_id="root_nest_c",
+        parent_task_id="root_nest_c",
+        domain_profile="coding",
+        intent_version=3,
+        contract_summary=(
+            f"Intent: {long_parent_intent[:310]} | Objective: Ship billing v2 safely "
+            "| Constraints: never touch production data; keep idempotency keys | Assignment: Parent step"
+        ),
+    )
+
+    # 1. Worker ledger populated via real build_admission_work_ledger_changes at SAME version (3).
+    store_same = RuntimeStateStore(db_path=str(tmp_path / "worker_same.db"))
+    ledger_same = WorkLedger(repository=store_same, team_id=TEAM, owner_agent_id="worker_nest")
+    admitted_info = SimpleNamespace(
+        task=Task(task_id="sub_nest_1", parent_task_id="root_nest_c", task_type=MessageMetaType.REQUEST, problem_statement="Parent step"),
+        meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        header=SimpleNamespace(from_agent_id="lead_1", response_routing_key="lead_1"),
+        protocol1_root_task_id="root_nest_c",
+        owner_person_id=ALICE,
+    )
+    admitted_changes = build_admission_work_ledger_changes(
+        admitted_info,
+        thread_changes=SimpleNamespace(thread_upsert=SimpleNamespace(intent_version=3)),
+        parent_root_task_id="root_nest_c",
+        intent_text="Migrate billing",
+    )
+    assert admitted_changes is not None
+    ledger_same.apply_changes(admitted_changes, durable=True)
+    pkt_same = assemble_worker_handoff_packet(
+        root_task_id="root_nest_c",
+        parent_task_id="sub_nest_1",
+        instructions="List tables",
+        parent_handoff_packet=parent_packet,
+        work_ledger=ledger_same,
+    )
+    assert pkt_same.intent_version == 3
+    assert "Objective: Ship billing v2 safely" in pkt_same.contract_summary
+    assert "never touch production data" in pkt_same.contract_summary
+    assert "Assignment: List tables" in pkt_same.contract_summary
+
+    # 2. Strictly newer worker ledger intent (version 4) replaces ONLY Intent, keeping parent Objective & Constraints.
+    ledger_same.register_task(
+        task_id="root_nest_c",
+        root_task_id="root_nest_c",
+        intent_version=4,
+        intent_text="Steered v4 billing scope",
+        durable=True,
+    )
+    pkt_newer = assemble_worker_handoff_packet(
+        root_task_id="root_nest_c",
+        parent_task_id="sub_nest_1",
+        instructions="List tables v4",
+        parent_handoff_packet=parent_packet,
+        work_ledger=ledger_same,
+    )
+    assert pkt_newer.intent_version == 4
+    assert "Intent: Steered v4 billing scope" in pkt_newer.contract_summary
+    assert "Objective: Ship billing v2 safely" in pkt_newer.contract_summary
+    assert "never touch production data" in pkt_newer.contract_summary
+    assert "Assignment: List tables v4" in pkt_newer.contract_summary
+
+    # 3. Empty worker ledger with long parent intent STILL preserves Constraints.
+    pkt_empty = assemble_worker_handoff_packet(
+        root_task_id="root_nest_c",
+        parent_task_id="sub_nest_1",
+        instructions="List tables empty",
+        parent_handoff_packet=parent_packet,
+        work_ledger=None,
+    )
+    assert pkt_empty.intent_version == 3
+    assert "never touch production data" in pkt_empty.contract_summary
+
+
+@pytest.mark.asyncio
+async def test_real_handback_redispatch_handlers_preserve_snapshot_packet_and_update_after_steer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Exercise real _publish_redispatch (missing parent snapshot fallback) and handle_protocol1_confirmation_timeout_handback (steered rebuild)."""
+
+    from datetime import datetime, timezone
+    from custom_agents import protocol1_work as p1_work_mod
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.worker_handback_runtime import (
+        _publish_redispatch,
+        handle_protocol1_confirmation_timeout_handback,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader
+    from custom_messages.contracts.worker_handback_v1 import (
+        HandedBackTaskV1,
+        WorkerHandbackRecord,
+        WorkerLeaseLossEvidenceV1,
+    )
+
+    sent_envelopes: list = []
+
+    async def _capture_outbound(_agent, *, message, routing_key):
+        sent_envelopes.append(message)
+        return len(sent_envelopes)
+
+    monkeypatch.setattr(p1_work_mod, "send_agent_outbound", _capture_outbound)
+
+    # 1. _publish_redispatch when lead has NO parent task record (restored from snapshot):
+    #    must log warning and preserve prior packet's intent_version, constraints, non-goals, clarifications, domain_profile, taint.
+    tm_empty = TaskManager(storage_settings=_storage(tmp_path, "hb_empty.db"))
+    tm_empty.set_owner_identity("lead_hb_1", "TeamArchitect", TEAM, "TeamArchitect")
+    prior_pkt = WorkerHandoffPacketV1(
+        root_task_id="root_snap_1",
+        parent_task_id="sub_parent_gone",
+        objective_id="obj_snap_1",
+        domain_profile="research",
+        intent_version=3,
+        contract_summary="Intent: Audit vendor pricing | Constraints: use public sources only | Assignment: List tables",
+        non_goals=("Do not contact sales",),
+        resolved_clarifications=("Currency? -> USD",),
+        inherited_taint=HandoffInheritedTaintV1(external_content_tainted=True, taint_sources=("exa_search",)),
+    )
+    hb_task = Task(
+        task_id="sub_snap_child",
+        parent_task_id="sub_parent_gone",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="List tables",
+        worker_handoff_packet=prior_pkt,
+    )
+    handback = WorkerHandbackRecord(
+        handback_id="hb_1",
+        team_id=TEAM,
+        worker_agent_id="worker_old",
+        worker_named_agent_type="CustomAnalyst",
+        evidence=WorkerLeaseLossEvidenceV1(
+            lease_lost_at_utc=datetime(2026, 10, 22, 10, 0, tzinfo=timezone.utc),
+            reason="launch_lease_lost",
+        ),
+        handed_back=HandedBackTaskV1(
+            task_id="sub_snap_child",
+            disposition="interrupted",
+            prior_state="in_progress",
+            task=hb_task,
+            header=MessageHeader(from_agent_id="lead_hb_1", to_routing_path=f"{TEAM}_CustomAnalyst", response_routing_key="lead_hb_1"),
+            meta=MessageMeta(to_named_agent_type="CustomAnalyst"),
+        ),
+    )
+    lead_no_parent = SimpleNamespace(
+        id="lead_hb_1",
+        team_id=TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={"CustomAnalyst": f"{TEAM}_CustomAnalyst"},
+        logger=logging.getLogger("test.hb_snap"),
+        task_manager=tm_empty,
+        stores=AgentStoreRegistry(),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await _publish_redispatch(lead_no_parent, handback, interruptions=1)
+    assert len(sent_envelopes) == 1
+    rebuilt_snap = sent_envelopes[0].msg_content.worker_handoff_packet
+    assert rebuilt_snap is not None
+    assert rebuilt_snap.intent_version == 3
+    assert rebuilt_snap.domain_profile == "research"
+    assert rebuilt_snap.objective_id == "obj_snap_1"
+    assert "Audit vendor pricing" in rebuilt_snap.contract_summary
+    assert "use public sources only" in rebuilt_snap.contract_summary
+    assert "Do not contact sales" in rebuilt_snap.non_goals
+    assert "Currency? -> USD" in rebuilt_snap.resolved_clarifications
+    assert rebuilt_snap.inherited_taint.external_content_tainted is True
+    assert any("event=worker_handback_rebuild_missing_parent" in r.getMessage() for r in caplog.records)
+
+    # 2. handle_protocol1_confirmation_timeout_handback after steering ledger to v4 updates packet while preserving taint.
+    tm_live = TaskManager(storage_settings=_storage(tmp_path, "hb_live.db"))
+    tm_live.set_owner_identity("lead_hb_2", "TeamArchitect", TEAM, "TeamArchitect")
+    tm_live.add_task(
+        Task(task_id="root_to_1", task_type=MessageMetaType.REQUEST, problem_statement="Initial v1"),
+        MessageHeader(from_agent_id="gw_1", to_routing_path="lead_hb_2", response_routing_key="edge:web"),
+        MessageMeta(conversation_id="conv_to_1"),
+        owner_person_id=None,
+    )
+    sub_v1_pkt = WorkerHandoffPacketV1(
+        root_task_id="root_to_1",
+        parent_task_id="root_to_1",
+        domain_profile="coding",
+        intent_version=1,
+        contract_summary="Intent: Initial v1 | Assignment: Build parser",
+        inherited_taint=HandoffInheritedTaintV1(external_content_tainted=True, taint_sources=("shell",)),
+    )
+    tm_live.add_subtask(
+        "root_to_1",
+        Task(
+            task_id="sub_to_1",
+            parent_task_id="root_to_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Build parser",
+            worker_handoff_packet=sub_v1_pkt,
+        ),
+        MessageHeader(from_agent_id="lead_hb_2", to_routing_path=f"{TEAM}_CodeWritingAgent", response_routing_key="lead_hb_2"),
+        MessageMeta(to_named_agent_type="CodeWritingAgent"),
+    )
+    ledger_live = WorkLedger(repository=tm_live.runtime_state_store, team_id=TEAM, owner_agent_id="lead_hb_2")
+    ledger_live.register_task(
+        task_id="root_to_1",
+        root_task_id="root_to_1",
+        intent_version=4,
+        intent_text="Steered v4 parser requirements",
+        durable=True,
+    )
+    from custom_agents import worker_handback_runtime as whr_mod
+
+    monkeypatch.setattr(whr_mod, "_requeue_lead_subtask", lambda *_a, **_kw: True)
+    monkeypatch.setattr(whr_mod, "run_tm_op", lambda _tm, fn, *a, **kw: _async_return(fn(*a, **kw)))
+    lead_live = SimpleNamespace(
+        id="lead_hb_2",
+        team_id=TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={"CodeWritingAgent": f"{TEAM}_CodeWritingAgent"},
+        schedule_workers={},
+        logger=logging.getLogger("test.hb_live"),
+        task_manager=tm_live,
+        stores=AgentStoreRegistry(),
+    )
+    await handle_protocol1_confirmation_timeout_handback(
+        lead_live,
+        task_id="sub_to_1",
+        handback_id="hb_to_1",
+        prior_holder_agent_id="worker_to_1",
+        reason="confirmation_timeout",
+    )
+    assert len(sent_envelopes) == 2
+    rebuilt_to = sent_envelopes[1].msg_content.worker_handoff_packet
+    assert rebuilt_to is not None
+    assert rebuilt_to.intent_version == 4
+    assert "Steered v4 parser requirements" in rebuilt_to.contract_summary
+    assert rebuilt_to.inherited_taint.external_content_tainted is True
+    assert "shell" in rebuilt_to.inherited_taint.taint_sources
+
+
+@pytest.mark.asyncio
+async def test_real_handle_task_request_records_inherited_taint_at_worker_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Admitting a delegated Task carrying a tainted WorkerHandoffPacketV1 through handle_task_request records durable taint immediately."""
+
+    from custom_agents import task_message_runtime as tmr_mod
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader
+
+    settings = _storage(tmp_path, "admit_taint.db")
+    tm = TaskManager(storage_settings=settings)
+    tm.set_owner_identity("worker_admit_1", "CodeWritingAgent", TEAM, "CodeWritingAgent")
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "admit_conv.db"),
+        artifacts_dir=tmp_path / "admit_art",
+        storage_settings=_storage(tmp_path, "admit_conv.db"),
+    )
+
+    monkeypatch.setattr(
+        tmr_mod,
+        "_verify_task_request_context",
+        lambda *_a, **_kw: _async_return((True, None, None, None)),
+    )
+    monkeypatch.setattr(tmr_mod, "apply_redispatch_notice", lambda *_a, **_kw: _async_return(True))
+    monkeypatch.setattr(tmr_mod, "send_task_claim", lambda *_a, **_kw: _async_return(None))
+    monkeypatch.setattr(tmr_mod, "sign_system_escalation", lambda _s, m, **_kw: m)
+
+    worker_agent = SimpleNamespace(
+        id="worker_admit_1",
+        team_id=TEAM,
+        is_team_lead=False,
+        named_agent_type="CodeWritingAgent",
+        logger=logging.getLogger("test.admit_taint"),
+        task_manager=tm,
+        stores=AgentStoreRegistry(conversation_store=conv_store),
+        ensure_request_timezone=lambda m, **_kw: m,
+        trigger_worker_loop=lambda: None,
+        paused=True,
+        should_exit=SimpleNamespace(is_set=lambda: False),
+    )
+
+    tainted_task = Task(
+        task_id="sub_admit_1",
+        parent_task_id="root_admit_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Analyze output",
+        worker_handoff_packet=WorkerHandoffPacketV1(
+            root_task_id="root_admit_1",
+            parent_task_id="root_admit_1",
+            domain_profile="coding",
+            intent_version=1,
+            contract_summary="Intent: Analyze output | Assignment: Analyze output",
+            inherited_taint=HandoffInheritedTaintV1(
+                external_content_tainted=True,
+                taint_sources=("exa_search",),
+            ),
+        ),
+    )
+    await tmr_mod.handle_task_request(
+        worker_agent,
+        tainted_task,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_admit_1", response_routing_key="lead_1"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        protocol1_custody=True,
+        protocol1_root_task_id="root_admit_1",
+        protocol1_origin="delegation",
+    )
+
+    row_sub = conv_store.get_task_provenance_taint("sub_admit_1")
+    row_root = conv_store.get_task_provenance_taint("root_admit_1")
+    assert row_sub is not None and row_sub["external_content_tainted"] is True
+    assert "exa_search" in row_sub["taint_sources"]
+    assert row_root is not None and row_root["external_content_tainted"] is True
+
+
+@pytest.mark.asyncio
+async def test_team_services_change_review_and_access_request_prefer_root_person_conversation_over_worker_conv(
+    tmp_path: Path,
+) -> None:
+    """Real TeamChangeReviewService and TeamAccessRequestService prefer root_row.conversation_id over worker_conv_ custody_row."""
+
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+    from storage.protocol1_replay_ledger import ReplayStatus
+    from storage.team_custody_fsm import STATE_CLAIMED
+    from team_services.access_requests import TeamAccessRequestService
+    from team_services.change_reviews import TeamChangeReviewService
+
+    worker_conv = make_worker_conversation_id("sub_worker_cv")
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
+    root_row = SimpleNamespace(
+        task_id="root_cv_1",
+        root_task_id="root_cv_1",
+        request_id="req_cv_1",
+        state=STATE_CLAIMED,
+        is_terminal=False,
+        holder_agent_id="lead_1",
+        custody_token=1,
+        person_ref="p_alice",
+        conversation_id="conv_alice_real",
+        delivery_ref="dr_QWxpY2VDaGF0UmVm",
+        requester_target="edge",
+        requester_id="web",
+        schedule_id=None,
+    )
+    sub_row = SimpleNamespace(
+        task_id="sub_worker_cv",
+        root_task_id="root_cv_1",
+        request_id="req_cv_1",
+        state=STATE_CLAIMED,
+        is_terminal=False,
+        holder_agent_id="worker_1",
+        custody_token=2,
+        person_ref="p_alice",
+        conversation_id=worker_conv,
+        delivery_ref="dr_QWxpY2VDaGF0UmVm",
+        requester_target="agent",
+        requester_id="lead_1",
+        schedule_id=None,
+    )
+    custody_repo = SimpleNamespace(
+        get=lambda _t, tid: root_row if tid == "root_cv_1" else (sub_row if tid == "sub_worker_cv" else None)
+    )
+    people_repo = SimpleNamespace(
+        person_by_ref=lambda _ref: SimpleNamespace(person_id=ALICE, active=True, person_ref="p_alice", roles=("member",))
+    )
+
+    # 1. Real TeamChangeReviewService.handle_change_review_request opens case with root_row.conversation_id.
+    opened_convs: list[str] = []
+    fake_case = SimpleNamespace(
+        case_id="case_1",
+        person_id=ALICE,
+        request_id="req_cv_1",
+        state="draft",
+        conversation_id="conv_alice_real",
+        review_request_id="req_cr_1",
+        question="Approve?",
+        brief="Brief",
+        expires_at=now,
+        expires_at_utc=now.isoformat(),
+        entries=(),
+    )
+
+    def _open_review(**kwargs):
+        opened_convs.append(kwargs["conversation_id"])
+        return fake_case, True
+
+    cases_repo = SimpleNamespace(
+        find_request_id_for_root_task=lambda *_a: "req_cv_1",
+        get_case=lambda *_a: fake_case,
+        open_review=_open_review,
+    )
+    cr_svc = TeamChangeReviewService(
+        team_id=TEAM,
+        cases=cases_repo,
+        custody_repository=custody_repo,
+        people=people_repo,
+        replay_ledger=SimpleNamespace(lookup=lambda _k: None),
+        outbox_fn=lambda: SimpleNamespace(),
+        installation_fn=lambda: "inst_1",
+        clock=lambda: now,
+    )
+    cr_svc._commit_review_open = AsyncMock(return_value=ReplayStatus.NEW)  # type: ignore[method-assign]
+    cr_svc._store_brief_blob = AsyncMock(return_value={"sha256": "A" * 43, "size": 10, "media_type": "application/json"})  # type: ignore[method-assign]
+    cr_svc._prepare_review_entry = lambda *_a, **_kw: SimpleNamespace()  # type: ignore[method-assign]
+    cr_svc._commit_decision = AsyncMock(return_value=ReplayStatus.NEW)  # type: ignore[method-assign]
+    cr_delivery = SimpleNamespace(
+        replay_key="rk_cr_1",
+        frame_digest="dig_1",
+        verified=SimpleNamespace(
+            frame=SimpleNamespace(issuer=SimpleNamespace(agent="worker_1")),
+            session=SimpleNamespace(agent_type="CodeWritingAgent"),
+            authority=None,
+            body=SimpleNamespace(
+                request_id="req_cr_1",
+                task_id="sub_worker_cv",
+                case_id="case_1",
+                question="Approve change?",
+                reason="Update config",
+            ),
+        ),
+    )
+    await cr_svc.handle_change_review_request(
+        cr_delivery,
+        request_id="req_cr_1",
+        task_id="sub_worker_cv",
+        what={"case_id": "case_1", "question": "Approve change?"},
+        sender_agent_id="worker_1",
+        sender_agent_type="CodeWritingAgent",
+    )
+    assert opened_convs == ["conv_alice_real"]
+
+    # 2. Real TeamAccessRequestService.handle_access_request submits request with root_row.conversation_id.
+    submitted_convs: list[str | None] = []
+
+    class _FakeAccessSvc:
+        def __init__(self) -> None:
+            self.service = SimpleNamespace(store=SimpleNamespace(get_request=lambda _rid: None))
+
+        def submit(self, **kwargs):
+            submitted_convs.append(kwargs.get("conversation_id"))
+            return SimpleNamespace(already_held=True, request=None, reused=False)
+
+    ar_svc = TeamAccessRequestService(
+        team_id=TEAM,
+        custody_repository=custody_repo,
+        people=people_repo,
+        requests_fn=lambda: _FakeAccessSvc(),
+        replay_ledger=SimpleNamespace(lookup=lambda _k: None),
+        outbox_fn=lambda: SimpleNamespace(),
+        installation_fn=lambda: "inst_1",
+        clock=lambda: now,
+    )
+    ar_svc._verify_agent_sender = lambda _v: ("worker_1", "CodeWritingAgent", "worker")  # type: ignore[method-assign]
+    ar_svc._commit_and_publish = AsyncMock(return_value=ReplayStatus.NEW)  # type: ignore[method-assign]
+    from custom_messages.wire.models import AccessRequestBody
+
+    ar_body = AccessRequestBody.model_validate(
+        {
+            "request_id": "req_ar_1",
+            "task_id": "sub_worker_cv",
+            "reason": "Need read access to finance folder",
+            "what": {
+                "type": "access",
+                "target": {"kind": "folder", "id": "team/finance"},
+                "level": "read",
+                "lifetime": "task",
+                "hours": 24,
+                "hand_on": False,
+                "action_digest": "a1b2c3",
+            },
+        }
+    )
+    ar_delivery = SimpleNamespace(
+        replay_key="rk_ar_1",
+        frame_digest="dig_2",
+        verified=SimpleNamespace(
+            frame=SimpleNamespace(issuer=SimpleNamespace(agent="worker_1")),
+            session=SimpleNamespace(agent_type="CodeWritingAgent"),
+            authority=None,
+            body=ar_body,
+        ),
+    )
+    await ar_svc.handle_access_request(ar_delivery)
+    assert submitted_convs == ["conv_alice_real"]
+
+
+def test_choice_id_label_resolution_unknown_choice_omission_and_mediation_guidance_answer(tmp_path: Path) -> None:
+    """Choice-only answers resolve to human-readable labels, unknown choice IDs are omitted, and mediation guidance saves answer_text."""
+
+    from custom_agents.work_ledger_effects import _bounded_question_answer_patch
+    from storage.work_ledger_sql import WorkLedgerLabelStateUpdate
+
+    runtime_store = RuntimeStateStore(db_path=str(tmp_path / "choices.db"))
+    ledger = WorkLedger(repository=runtime_store, team_id=TEAM, owner_agent_id=LEAD_ID)
+    ledger.register_task(task_id="root_ch", root_task_id="root_ch", intent_version=1, intent_text="Schema work", durable=True)
+
+    # 1. Choice-only answer with known label resolves choice_2 -> "Keep users table".
+    ledger.apply_changes(
+        _handle_question_open(
+            LedgerEffectContext(
+                kind="task.question",
+                effect="question_open",
+                event_id="ev_ch_open_1",
+                direction="inbound",
+                task_id="root_ch",
+                root_task_id="root_ch",
+                body={
+                    "question_id": "q_ch_1",
+                    "question": {"text": "May I drop the users table?"},
+                    "purpose": {
+                        "type": "input",
+                        "allow_free_text": False,
+                        "choices": [
+                            {"choice_id": "choice_1", "label": "Drop users table", "recommended": False},
+                            {"choice_id": "choice_2", "label": "Keep users table", "recommended": True},
+                        ],
+                    },
+                },
+                now="2026-10-22T11:00:00Z",
+            )
+        ),
+        durable=True,
+    )
+    ledger.apply_changes(
+        _handle_question_answered(
+            LedgerEffectContext(
+                kind="task.answer",
+                effect="question_answered",
+                event_id="ev_ch_ans_1",
+                direction="outbound",
+                task_id="root_ch",
+                root_task_id="root_ch",
+                body={"question_id": "q_ch_1", "task_id": "root_ch", "selected_choice_ids": ["choice_2"]},
+                now="2026-10-22T11:01:00Z",
+            )
+        ),
+        durable=True,
+    )
+
+    # 2. Choice-only answer with UNKNOWN choice_id must be omitted (never emitting raw 'choice_999').
+    ledger.apply_changes(
+        _handle_question_open(
+            LedgerEffectContext(
+                kind="task.question",
+                effect="question_open",
+                event_id="ev_ch_open_2",
+                direction="inbound",
+                task_id="root_ch",
+                root_task_id="root_ch",
+                body={
+                    "question_id": "q_ch_2",
+                    "question": {"text": "Which region?"},
+                    "purpose": {
+                        "type": "input",
+                        "allow_free_text": False,
+                        "choices": [{"choice_id": "us", "label": "US East", "recommended": True}],
+                    },
+                },
+                now="2026-10-22T11:02:00Z",
+            )
+        ),
+        durable=True,
+    )
+    ledger.apply_changes(
+        _handle_question_answered(
+            LedgerEffectContext(
+                kind="task.answer",
+                effect="question_answered",
+                event_id="ev_ch_ans_2",
+                direction="outbound",
+                task_id="root_ch",
+                root_task_id="root_ch",
+                body={"question_id": "q_ch_2", "task_id": "root_ch", "selected_choice_ids": ["choice_999"]},
+                now="2026-10-22T11:03:00Z",
+            )
+        ),
+        durable=True,
+    )
+
+    # 3. Mediation guidance delivery updates label with _bounded_question_answer_patch so later packets see it.
+    ledger.apply_changes(
+        _handle_question_open(
+            LedgerEffectContext(
+                kind="task.question",
+                effect="question_open",
+                event_id="ev_med_open",
+                direction="inbound",
+                task_id="root_ch",
+                root_task_id="root_ch",
+                body={"question_id": "q_med_1", "question": {"text": "Use strict mode?"}, "purpose": {"type": "input"}},
+                now="2026-10-22T11:04:00Z",
+            )
+        ),
+        durable=True,
+    )
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            label_updates=(
+                WorkLedgerLabelStateUpdate(
+                    task_id="root_ch",
+                    label_kind="question",
+                    record_id="q_med_1",
+                    state="answered",
+                    metadata_patch=_bounded_question_answer_patch({"text": "Yes, enable strict mode"}),
+                    now="2026-10-22T11:05:00Z",
+                ),
+            )
+        ),
+        durable=True,
+    )
+
+    pkt = assemble_worker_handoff_packet(
+        root_task_id="root_ch",
+        parent_task_id="root_ch",
+        instructions="Proceed",
+        work_ledger=ledger,
+    )
+    assert "May I drop the users table? -> Keep users table" in pkt.resolved_clarifications
+    assert "Use strict mode? -> Yes, enable strict mode" in pkt.resolved_clarifications
+    assert not any("choice_2" in c or "choice_999" in c or "Which region?" in c for c in pkt.resolved_clarifications)
+

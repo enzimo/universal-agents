@@ -1225,6 +1225,15 @@ async def _publish_redispatch(
         tm = getattr(agent, "task_manager", None)
         if tm is not None and callable(getattr(tm, "get_task_info", None)):
             parent_info = await run_tm_op(tm, tm.get_task_info, redispatched_task.parent_task_id)
+        if parent_info is None:
+            agent.logger.warning(
+                "Parent task record missing while rebuilding WorkerHandoffPacketV1 for handback redispatch; "
+                "preserving prior packet fields as fallback. "
+                "event=worker_handback_rebuild_missing_parent agent_id=%s task_id=%s parent_task_id=%s",
+                agent.id,
+                redispatched_task.task_id,
+                redispatched_task.parent_task_id,
+            )
         rebuilt_packet = await asyncio.to_thread(
             assemble_handoff_packet_for_agent,
             agent,
@@ -1232,6 +1241,7 @@ async def _publish_redispatch(
             meta=handed_back.meta,
             parent_task_info=parent_info,
             target_named_agent_type=agent_type,
+            prior_handoff_packet=prior_packet,
             prior_inherited_taint=prior_taint,
         )
         redispatched_task = redispatched_task.model_copy(
@@ -1816,6 +1826,15 @@ async def handle_protocol1_confirmation_timeout_handback(
         tm = getattr(agent, "task_manager", None)
         if tm is not None and callable(getattr(tm, "get_task_info", None)):
             parent_info = await run_tm_op(tm, tm.get_task_info, redispatched_task.parent_task_id)
+        if parent_info is None:
+            agent.logger.warning(
+                "Parent task record missing while rebuilding WorkerHandoffPacketV1 for confirmation-timeout redispatch; "
+                "preserving prior packet fields as fallback. "
+                "event=worker_handback_rebuild_missing_parent agent_id=%s task_id=%s parent_task_id=%s",
+                agent.id,
+                redispatched_task.task_id,
+                redispatched_task.parent_task_id,
+            )
         rebuilt_packet = await asyncio.to_thread(
             assemble_handoff_packet_for_agent,
             agent,
@@ -1823,6 +1842,7 @@ async def handle_protocol1_confirmation_timeout_handback(
             meta=info.meta,
             parent_task_info=parent_info,
             target_named_agent_type=target_type,
+            prior_handoff_packet=prior_packet,
             prior_inherited_taint=prior_taint,
         )
         redispatched_task = redispatched_task.model_copy(

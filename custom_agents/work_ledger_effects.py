@@ -576,33 +576,34 @@ def _attachment_label_allocations(
     return tuple(allocs)
 
 
-def _bounded_question_answer_text(body: Mapping[str, Any]) -> Optional[str]:
-    """Extract a bounded, redacted single-line preview of a ``task.answer`` payload for Q<n> metadata."""
+def _bounded_question_answer_patch(body: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """Build a bounded, redacted metadata patch for an answered Q<n> label.
+
+    Stores explicit text/decision in ``answer_text`` and preserves ``selected_choice_ids``
+    separately so downstream readers resolve choice IDs against the stored question's
+    choice labels instead of leaking raw opaque IDs.
+    """
 
     from ua_kernel.redaction import redact_text
 
-    raw_text = _str_opt(body.get("text"))
-    if not raw_text:
-        raw_choices = body.get("selected_choice_ids")
-        if isinstance(raw_choices, list):
-            parts = [str(c).strip() for c in raw_choices if str(c or "").strip()]
-            if parts:
-                raw_text = ", ".join(parts)
-    if not raw_text:
-        raw_text = _str_opt(body.get("decision"))
-    if not raw_text:
-        return None
-    cleaned = " ".join(redact_text(raw_text).split())
-    if not cleaned:
-        return None
-    return cleaned[:240]
+    patch: dict[str, Any] = {}
+    raw_text = _str_opt(body.get("text")) or _str_opt(body.get("decision"))
+    if raw_text:
+        cleaned = " ".join(redact_text(raw_text).split())
+        if cleaned:
+            patch["answer_text"] = cleaned[:240]
+    raw_choices = body.get("selected_choice_ids")
+    if isinstance(raw_choices, list):
+        choice_ids = [str(c).strip() for c in raw_choices if str(c or "").strip()][:20]
+        if choice_ids:
+            patch["selected_choice_ids"] = choice_ids
+    return patch or None
 
 
 def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     question_id = _str_opt(ctx.body.get("question_id")) or ""
     task_id = _resolve_task_id(ctx)
-    answer_text = _bounded_question_answer_text(ctx.body)
-    answer_patch: Optional[dict[str, Any]] = {"answer_text": answer_text} if answer_text else None
+    answer_patch = _bounded_question_answer_patch(ctx.body)
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if ctx.direction == "outbound":

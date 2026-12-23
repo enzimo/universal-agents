@@ -893,6 +893,15 @@ async def try_forward_relayed_task_answer(
             guidance_text=f"Answer for prior run's question {q_label}:\n{guidance_text}",
             attachments=wire_items,
         )
+    from custom_agents.work_ledger_effects import _bounded_question_answer_patch
+
+    relayed_answer_patch = _bounded_question_answer_patch(
+        {
+            "text": raw_text,
+            "selected_choice_ids": list(selected_choice_ids),
+            "decision": decision,
+        }
+    )
     await asyncio.to_thread(
         ledger.apply_changes,
         WorkLedgerChanges(
@@ -907,6 +916,7 @@ async def try_forward_relayed_task_answer(
                     label_kind=LABEL_KIND_QUESTION,
                     record_id=worker_question_id,
                     state="answered",
+                    metadata_patch=relayed_answer_patch,
                     now=now_iso,
                 ),
             ),
@@ -1363,6 +1373,9 @@ async def answer_coordination_from_subtask(
             attachments=wire_items,
         )
         delivered_as_guidance = True
+    from custom_agents.work_ledger_effects import _bounded_question_answer_patch
+
+    coord_answer_patch = _bounded_question_answer_patch({"text": text})
     now_iso = _utc_now_iso()
     await asyncio.to_thread(
         ledger.apply_changes,
@@ -1377,6 +1390,7 @@ async def answer_coordination_from_subtask(
                     label_kind=LABEL_KIND_QUESTION,
                     record_id=worker_question_id,
                     state="answered",
+                    metadata_patch=coord_answer_patch,
                     now=now_iso,
                 ),
             ),
