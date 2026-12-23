@@ -649,3 +649,63 @@ async def test_compression_seamless_fallback_on_timeout_invalid_json_disabled_an
     parsed_sys = json.loads(res_sys)
     assert parsed_sys["summary_mode"] == "system1_executive_digest"
     assert "System job audit complete." in parsed_sys["summary"]
+
+
+def test_shortened_blocker_and_clamped_outcome_mark_ellipsis_and_report_count() -> None:
+    """Items shortened by field limits (>220 chars) or outcome safety clamp end with '…' and report omission count."""
+    from custom_agents.token_estimation import estimate_tokens
+    from custom_agents.worker_response_offloader import WORKER_COMPRESSION_SYSTEM_PROMPT
+
+    assert "200 characters" in WORKER_COMPRESSION_SYSTEM_PROMPT
+
+    long_blocker = ("migration is safe on staging; " * 9) + "EXCEPT table_190 which loses data"
+    assert len(long_blocker) > 220
+    payload_json = json.dumps(
+        {
+            "outcome": "Staging rehearsal finished with one critical caveat.",
+            "key_findings": ["Schema diff verified cleanly."],
+            "files_or_artifacts": [],
+            "blockers": [long_blocker],
+            "open_questions": [],
+        }
+    )
+    digest = WorkerResponseExecutiveDigest.model_validate_json(payload_json)
+    assert len(digest.blockers) == 1
+    assert len(digest.blockers[0]) <= 220
+    assert digest.blockers[0].endswith("…")
+
+    for is_truncated in (False, True):
+        rendered = format_executive_digest(
+            digest,
+            input_chars_read=10_000 if is_truncated else 12_000,
+            original_chars=12_000,
+            truncated=is_truncated,
+            tainted=False,
+            max_tokens=400,
+        )
+        assert estimate_tokens(rendered) <= 400
+        assert "Blockers:\n- " in rendered
+        assert "…" in rendered
+        assert "1 item shortened" in rendered
+        assert "inspect the full artifact" in rendered
+
+    # Final safety clamp when outcome + coverage alone exceeds a tight token budget.
+    long_outcome = " ".join(f"stage_{idx}_details_verified" for idx in range(40))
+    assert len(long_outcome) > 500
+    tight_digest = WorkerResponseExecutiveDigest.model_validate_json(
+        json.dumps({"outcome": long_outcome})
+    )
+    clamped = format_executive_digest(
+        tight_digest,
+        input_chars_read=5_000,
+        original_chars=5_000,
+        truncated=False,
+        tainted=False,
+        max_tokens=100,
+    )
+    assert estimate_tokens(clamped) <= 100
+    outcome_line = next(line for line in clamped.splitlines() if line.startswith("Outcome: "))
+    assert outcome_line.endswith("…")
+    assert "1 item shortened" in clamped
+    assert "inspect the full artifact" in clamped
+

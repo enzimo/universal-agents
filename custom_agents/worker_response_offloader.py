@@ -82,8 +82,16 @@ WORKER_COMPRESSION_SYSTEM_PROMPT = (
     '"files_or_artifacts": ["<path or artifact name>"], '
     '"blockers": ["<blocker or error>"], '
     '"open_questions": ["<unresolved question>"]}\n'
-    "Rules: stay factual to the provided text only; omit speculative details; keep lists short (at most 6 items)."
+    "Rules: stay factual to the provided text only; omit speculative details; keep lists short (at most 6 items) "
+    "and keep each list item under 200 characters and outcome under 500 characters."
 )
+
+
+def _shorten_field_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    clipped = text[: max(1, max_chars - 1)].rstrip()
+    return f"{clipped}…"
 
 
 class WorkerResponseExecutiveDigest(BaseModel):
@@ -97,12 +105,20 @@ class WorkerResponseExecutiveDigest(BaseModel):
     blockers: list[str] = Field(default_factory=list, max_length=6)
     open_questions: list[str] = Field(default_factory=list, max_length=6)
     _validator_omitted_counts: dict[str, int] = PrivateAttr(default_factory=dict)
+    _validator_shortened_count: int = PrivateAttr(default=0)
+    _validator_outcome_shortened: bool = PrivateAttr(default=False)
 
     @model_validator(mode="wrap")
     @classmethod
     def _track_validator_list_omissions(cls, value: Any, handler: Any) -> "WorkerResponseExecutiveDigest":
         omitted: dict[str, int] = {}
+        shortened_count = 0
+        outcome_shortened = False
         if isinstance(value, Mapping):
+            raw_outcome = value.get("outcome")
+            if isinstance(raw_outcome, str) and len(raw_outcome.strip()) > 600:
+                shortened_count += 1
+                outcome_shortened = True
             limits = {
                 "key_findings": 6,
                 "files_or_artifacts": 8,
@@ -112,12 +128,19 @@ class WorkerResponseExecutiveDigest(BaseModel):
             for field_name, limit in limits.items():
                 raw_list = value.get(field_name)
                 if isinstance(raw_list, list):
-                    valid_count = sum(1 for item in raw_list if isinstance(item, str) and item.strip())
-                    if valid_count > limit:
-                        omitted[field_name] = valid_count - limit
+                    valid_items = [item.strip() for item in raw_list if isinstance(item, str) and item.strip()]
+                    if len(valid_items) > limit:
+                        omitted[field_name] = len(valid_items) - limit
+                    for kept in valid_items[:limit]:
+                        if len(kept) > 220:
+                            shortened_count += 1
         instance: WorkerResponseExecutiveDigest = handler(value)
         if omitted:
             instance._validator_omitted_counts = omitted
+        if shortened_count:
+            instance._validator_shortened_count = shortened_count
+        if outcome_shortened:
+            instance._validator_outcome_shortened = True
         return instance
 
     @field_validator("outcome", mode="before")
@@ -126,7 +149,7 @@ class WorkerResponseExecutiveDigest(BaseModel):
         clean = str(value or "").strip()
         if not clean:
             raise ValueError("outcome must be a non-empty string")
-        return clean[:600]
+        return _shorten_field_text(clean, 600)
 
     @field_validator("key_findings", "blockers", "open_questions", mode="before")
     @classmethod
@@ -138,7 +161,7 @@ class WorkerResponseExecutiveDigest(BaseModel):
         out: list[str] = []
         for item in value:
             if isinstance(item, str) and item.strip():
-                out.append(item.strip()[:220])
+                out.append(_shorten_field_text(item.strip(), 220))
             if len(out) >= 6:
                 break
         return out
@@ -153,7 +176,7 @@ class WorkerResponseExecutiveDigest(BaseModel):
         out: list[str] = []
         for item in value:
             if isinstance(item, str) and item.strip():
-                out.append(item.strip()[:220])
+                out.append(_shorten_field_text(item.strip(), 220))
             if len(out) >= 8:
                 break
         return out
@@ -1042,6 +1065,8 @@ def format_executive_digest(
         "key_findings": int(validator_omitted.get("key_findings", 0)),
         "files_or_artifacts": int(validator_omitted.get("files_or_artifacts", 0)),
     }
+    shortened_items = int(getattr(digest, "_validator_shortened_count", 0) or 0)
+    outcome_already_shortened = bool(getattr(digest, "_validator_outcome_shortened", False))
     model_had_blockers = bool(blockers) or dropped["blockers"] > 0
     model_had_open_questions = bool(open_questions) or dropped["open_questions"] > 0
 
@@ -1086,6 +1111,8 @@ def format_executive_digest(
             omitted_bits.append(_pluralize(dropped["key_findings"], "finding", "findings"))
         if dropped["files_or_artifacts"] > 0:
             omitted_bits.append(_pluralize(dropped["files_or_artifacts"], "file/artifact", "files/artifacts"))
+        if shortened_items > 0:
+            omitted_bits.append(_pluralize(shortened_items, "item shortened", "items shortened"))
         if omitted_bits:
             parts.append(f"Omitted for length: {', '.join(omitted_bits)}—inspect the full artifact.")
         return " ".join(parts)
@@ -1127,11 +1154,24 @@ def format_executive_digest(
             return rendered
 
     # Final safety clamp if Outcome + coverage line alone still exceeds budget.
+    if not outcome_already_shortened:
+        shortened_items += 1
     cov_line = _coverage_line()
-    overhead = _estimate(f"{open_tag}\nOutcome: \n{cov_line}\n{close_tag}") + 4
-    outcome_budget = max(16, budget - overhead)
-    clipped_outcome = truncate_to_token_budget(outcome_text, max_tokens=outcome_budget, estimate=_estimate).rstrip()
-    return _render(clipped_outcome)
+    overhead = _estimate(f"{open_tag}\nOutcome: …\n{cov_line}\n{close_tag}") + 4
+    outcome_budget = max(12, budget - overhead)
+    clipped_base = truncate_to_token_budget(
+        outcome_text, max_tokens=outcome_budget, estimate=_estimate
+    ).rstrip()
+    if clipped_base.endswith("…"):
+        clipped_outcome = clipped_base
+    else:
+        clipped_outcome = f"{clipped_base}…" if clipped_base else "…"
+    rendered = _render(clipped_outcome)
+    while len(clipped_base) > 1 and _estimate(rendered) > budget:
+        clipped_base = clipped_base[:-8].rstrip() if len(clipped_base) > 12 else clipped_base[:-1].rstrip()
+        clipped_outcome = f"{clipped_base}…" if clipped_base else "…"
+        rendered = _render(clipped_outcome)
+    return rendered
 
 
 def _meta_names_any_person(meta: Any) -> bool:

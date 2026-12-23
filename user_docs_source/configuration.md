@@ -1626,8 +1626,12 @@ timeout or model error falls back cleanly to deterministic behavior.
   fail-open so reflex calls stay fast and predictable.
 - `llm.system1.timeout_ms` (default `500`, range `50`–`30000`): hard timeout in
   milliseconds for pre-turn ambiguity routing hints (attached only in Layer 4
-  so prompt-cache prefixes stay stable; clear or standalone requests bypass the
-  call in 0 ms).
+  so prompt-cache prefixes stay stable). The router skips the call in 0 ms when
+  explicit thread reference chips are attached, the turn answers a pending
+  clarification question, the task is a resumed turn, the message matches the
+  active topic, no background efforts or candidate threads exist, or System 1
+  is off or bypassed for personal-model isolation; other messages with
+  background candidates can wait up to `timeout_ms` before failing open.
 - `llm.system1.worker_compression_timeout_ms` (default `2500`, range
   `100`–`60000`): hard timeout in milliseconds for summarizing oversized
   offloaded worker responses into a compact executive digest with coverage and
@@ -1635,9 +1639,11 @@ timeout or model error falls back cleanly to deterministic behavior.
   head+tail preview and the full saved artifact remains readable via
   `inspect_tool_result_artifact` and `forward_subtask`.
 
-When configured, System 1 also enriches saved turns asynchronously after reply
-delivery with semantic topic tags and chatter triage (in addition to
-deterministic zero-LLM structural turn tags written for every turn).
+When configured, System 1 also enriches person-to-TeamLead (`human_lead`) turns
+asynchronously after reply delivery with semantic topic tags and chatter triage,
+alongside deterministic zero-LLM structural turn tags written for `human_lead`
+turns and terminal delegated worker outcomes (`lead_worker` turns linked to the
+parent turn; `worker_peer` and `system_automation` turns skip personal tagging).
 
 **Personal-model and key isolation:** turns belonging to a person who configured
 their own model (`/auth model me`) or who uses a personal key without team-key

@@ -10749,36 +10749,47 @@ direct database connections or widening trust boundaries:
     personal-key isolation (`may_use_team_keys=False`) so user data never leaves
     to a team-configured reflex model.
   - *Additive `conversation_turn_tags` metadata and zero-LLM structural tagging:*
-    Adds backward-compatible columns `scope_kind` (`'personal'`/`'team'`),
-    `tag_kind` (`'structural'`/`'semantic'`/`'manual'`/`'signal'`),
+    Adds backward-compatible columns `scope_kind` (`'personal'`, `'task'`, or
+    `'team'`), `tag_kind` (`'structural'`, `'semantic'`, or `'manual'`),
     `from_tainted_turn`, and `signal_flags_json` with SQLite and PostgreSQL
-    parity (upgraded in place on store open, preserved across exports/imports,
-    history cleanup, retention, and person departure). On every turn
-    finalization, `structural_turn_tagging` deterministically extracts
-    catalog-backed domain/entity tags (`tool:*`, `domain:*`, `worker:*`,
-    `objective:*`, `plan:*`, `schedule:*`, `kb:*`, `file:*`) plus zero-LLM
-    turn-signal flags persisted on the reserved `__turn_signals__` carrier row
-    (excluded from user-facing tag listings and topic searches), ranking
-    `manual > structural > semantic` and treating `ORIGIN_UNKNOWN` as tainted.
+    parity (upgraded in place on store open, cleaned up by history cleanup and
+    retention, and held/restored/deleted on person departure). Turn tagging is
+    scoped by interaction class: `human_lead` turns receive deterministic
+    catalog-backed structural tags (`scope_kind='personal'`) across the eight
+    prefixes `repo:*`, `pr:*`, `issue:*`, `obj:*`, `sched:*`, `kb:*`,
+    `worker:*`, and `tool:*` plus async semantic tagging; `lead_worker` turns
+    receive deterministic structural tags (`scope_kind='task'`) on terminal
+    delegated task outcomes only (linked onto the parent conversation turn);
+    and `worker_peer` and `system_automation` turns skip personal tagging
+    completely. Zero-LLM turn-signal flags persist on the reserved
+    `__turn_signals__` carrier row (`tag_kind='semantic'`,
+    `status='signal_meta'`, excluded from user-facing tag listings and topic
+    searches), ranking `manual > structural > semantic` and treating
+    `ORIGIN_UNKNOWN` as tainted.
   - *Off-critical-path async System 1 post-turn tagging and inline fallback:*
-    After durable turn finalization returns without blocking delivery, a
-    bounded per-agent worker (`System1PostTurnTagger`) asynchronously enriches
-    non-chatter turns with System 1 semantic tags and chatter triage (filtering
-    bounded, secret-redacted excerpts before any model call and cancelling
-    cleanly on shutdown). When System 1 is off, skipped for personal-model
-    isolation, or fails/times out, the runtime falls back seamlessly to
-    optional `lead_inline` semantic tags from `AgentTurnDecision.turn_tags`
-    (workers always coerce `turn_tags` to `None`).
+    After durable `human_lead` turn finalization returns without blocking
+    delivery, a bounded per-agent worker (`System1PostTurnTagger`)
+    asynchronously enriches non-chatter turns with System 1 semantic tags and
+    chatter triage (filtering bounded, secret-redacted excerpts before any
+    model call and cancelling cleanly on shutdown). When System 1 is off,
+    skipped for personal-model isolation, or fails/times out, the runtime falls
+    back seamlessly to optional `lead_inline` semantic tags from
+    `AgentTurnDecision.turn_tags` (workers always coerce `turn_tags` to `None`).
   - *Conditional off-lane Layer-4 ambiguity router:* Before TeamLead invokes
-    the main model on a verified-person top-level turn, `ambiguity_router` runs
-    a fast-bypass check (0 ms for clear standalone requests, pending
-    clarification answers, resumed tasks, commands, or turns where System 1 is
-    unavailable/isolated) and otherwise gathers bounded post-epoch turns,
-    active topic checkpoint (`TopicState.goals` / `TopicDecision.value`), and
-    person-scoped effort labels (`WorkLedger` / `ScheduleStore`) off the task
-    storage lane. Within `llm.system1.timeout_ms` (default 500 ms), it emits an
-    advisory `<ambiguity_router_hint read_only="true">` block solely in Layer 4
-    (keeping Layers 1–3 byte-identical with `diverged_at=none`, degradable via
+    the main model on a verified-person top-level turn, `ambiguity_router`
+    bypasses System 1 in 0 ms when explicit thread reference chips are
+    attached, the turn answers a pending clarification question, the task is a
+    resumed turn, the message matches the active topic deterministically, no
+    background effort/thread/dormant-topic candidates exist, or System 1 is
+    disabled/isolated. Any other verified-person first-turn message with
+    background candidates (including standalone messages that do not match the
+    active topic) gathers bounded post-epoch turns, active topic checkpoint
+    (`TopicState.goals` / `TopicDecision.value`), and person-scoped effort
+    labels (`WorkLedger` / `ScheduleStore`) off the task storage lane and calls
+    System 1 within `llm.system1.timeout_ms` (default 500 ms, failing open on
+    timeout). When matched, it emits an advisory
+    `<ambiguity_router_hint read_only="true">` block solely in Layer 4 (keeping
+    Layers 1–3 byte-identical with `diverged_at=none`, degradable via
     `overflow_recovery.degrade_sections`, and durably propagating monotonic
     taint only when the rendered hint incorporates tainted context).
 - **Verification:** `tests/test_message_contract.py`,
