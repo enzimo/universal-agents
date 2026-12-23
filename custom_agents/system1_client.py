@@ -59,23 +59,28 @@ _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL | re.IGNORECASE)
 _PEM_BEGIN_MARKER_RE = re.compile(
-    r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----",
+    r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY(?:\s+BLOCK)?\s*-----",
     re.IGNORECASE,
 )
 _PEM_END_MARKER_RE = re.compile(
-    r"-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----",
+    r"-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY(?:\s+BLOCK)?\s*-----",
     re.IGNORECASE,
 )
 _PEM_INLINE_BLOCK_RE = re.compile(
-    r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----.*?-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----",
+    r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY(?:\s+BLOCK)?\s*-----.*?-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY(?:\s+BLOCK)?\s*-----",
     re.IGNORECASE,
 )
 _PEM_LINE_PREFIX_RE = re.compile(r"^(?:\s*(?:[>+|]|-(?!----)|\d+\s*[:|\t]))*\s*")
 _PEM_HEADER_LINE_RE = re.compile(r"^(?:Proc-Type|DEK-Info)\s*:", re.IGNORECASE)
 _PEM_BASE64_LINE_RE = re.compile(r"^[A-Za-z0-9+/]{12,}={0,2}$")
 _PEM_SHORT_TAIL_BASE64_RE = re.compile(r"^[A-Za-z0-9+/]{2,}={0,2}$")
+_PEM_LONG_BASE64_RUN_IN_LINE_RE = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
+_PEM_PADDED_TAIL_IN_LINE_RE = re.compile(
+    r"(?:^|[\s:|>+#/*`\"'-])[A-Za-z0-9+/]{2,39}={1,2}(?:\\n|[\s`\"'\\,+]|<br\s*/?>)*$",
+    re.IGNORECASE,
+)
 _PEM_MARKER_BASE64_RUN_RE = re.compile(
-    r"(?:\\n)*[A-Za-z0-9+/]{40,}={0,2}(?:\\n[A-Za-z0-9+/=]{2,})*"
+    r"[A-Za-z0-9+/]{40,}={0,2}(?:\\n[A-Za-z0-9+/=]{2,})*"
 )
 _PEM_MARKER_ESCAPED_B64_TAIL_RE = re.compile(r"(?:\\n[A-Za-z0-9+/=]{8,})+")
 
@@ -115,6 +120,10 @@ def _strip_pem_line_wrapper(line: str) -> str:
 
 
 def _is_pem_key_body_line(line: str, *, allow_short_base64: bool = False) -> bool:
+    if _PEM_LONG_BASE64_RUN_IN_LINE_RE.search(line) is not None:
+        return True
+    if allow_short_base64 and _PEM_PADDED_TAIL_IN_LINE_RE.search(line) is not None:
+        return True
     core = _strip_pem_line_wrapper(line)
     if not core:
         return False

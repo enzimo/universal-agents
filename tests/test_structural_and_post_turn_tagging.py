@@ -1687,6 +1687,24 @@ def test_excerpt_scrubs_common_credentials_and_github_reserved_routes_skipped() 
         "header\n-----BEGIN PRIVATE KEY-----\\n"
         + "\\n".join(key_chunks)
         + "\nfooter blocker",
+        # grep -rn file:line: prefix
+        "header\n"
+        + "certs/id_rsa:1:-----BEGIN RSA PRIVATE KEY-----\n"
+        + "\n".join(f"certs/id_rsa:{i + 2}:{chunk}0123456789ABCDEF" for i, chunk in enumerate(key_chunks))
+        + f"\ncerts/id_rsa:{len(key_chunks) + 2}:-----END RSA PRIVATE KEY-----\nfooter blocker",
+        # bare number prefix
+        "header\n"
+        + "1 -----BEGIN PRIVATE KEY-----\n"
+        + "\n".join(f"{i + 2} {chunk}0123456789ABCDEF" for i, chunk in enumerate(key_chunks))
+        + f"\n{len(key_chunks) + 2} -----END PRIVATE KEY-----\nfooter blocker",
+        # '# ' comment prefix
+        "header\n# -----BEGIN PRIVATE KEY-----\n"
+        + "\n".join(f"# {chunk}0123456789ABCDEF" for chunk in key_chunks)
+        + "\n# -----END PRIVATE KEY-----\nfooter blocker",
+        # PGP PRIVATE KEY BLOCK
+        "header\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+        + "\n".join(f"{chunk}0123456789ABCDEF" for chunk in key_chunks)
+        + "\n-----END PGP PRIVATE KEY BLOCK-----\nfooter blocker",
     ]
     for variant in pem_variants:
         scrubbed_var = redact_system1_excerpt_text(variant)
@@ -1699,6 +1717,12 @@ def test_excerpt_scrubs_common_credentials_and_github_reserved_routes_skipped() 
     elapsed = time.monotonic() - t0
     assert len(hyphen_out) == 12_000
     assert elapsed < 0.5, f"Expected linear time on 12k hyphens, took {elapsed:.3f}s"
+
+    t1 = time.monotonic()
+    escaped_nl_out = redact_system1_excerpt_text("-----BEGIN PRIVATE KEY-----" + ("\\n" * 20_000))
+    elapsed_nl = time.monotonic() - t1
+    assert "BEGIN PRIVATE KEY" not in escaped_nl_out
+    assert elapsed_nl < 0.5, f"Expected linear time on 20k literal \\n, took {elapsed_nl:.3f}s"
 
     # 2. Reserved GitHub first path segments emit zero repo: tags while real repos/PRs extract cleanly.
     reserved_urls = [
