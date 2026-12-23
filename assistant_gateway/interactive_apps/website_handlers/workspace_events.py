@@ -216,6 +216,7 @@ class UserEventStream:
         self._subscribers: int = 0
         self._wakeup_cond = asyncio.Condition()
         self._wakeup_generation: int = 0
+        self._notify_tasks: set[asyncio.Task[None]] = set()
         self._dirty_domains: set[str] = set()
         self._last_probed_at: dict[str, float] = {}
         self._domain_failures: dict[str, int] = {}
@@ -280,7 +281,9 @@ class UserEventStream:
             async with self._wakeup_cond:
                 self._wakeup_cond.notify_all()
 
-        loop.create_task(_notify_all())
+        task = loop.create_task(_notify_all())
+        self._notify_tasks.add(task)
+        task.add_done_callback(self._notify_tasks.discard)
 
     async def wait_for_generation(self, seen_generation: int, timeout: float) -> tuple[int, bool]:
         """Wait until ``wakeup_generation`` advances past ``seen_generation`` or ``timeout`` elapses."""
@@ -399,10 +402,18 @@ class WorkspaceEventBroker:
         self._logger = logger or LOGGER
         self._streams: OrderedDict[str, UserEventStream] = OrderedDict()
         self._last_cap_warn_at: float | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _capture_loop(self) -> None:
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
 
     def stream_for(self, owner: str) -> UserEventStream:
         """Return or create the per-user ``UserEventStream`` with idle LRU bounding."""
 
+        self._capture_loop()
         existing = self._streams.get(owner)
         if existing is not None:
             self._streams.move_to_end(owner)
@@ -438,17 +449,33 @@ class WorkspaceEventBroker:
         self._streams[owner] = created
         return created
 
+    def _notify_on_loop(
+        self,
+        owner: str,
+        domains: tuple[str, ...] | None,
+    ) -> None:
+        stream = self._streams.get(owner)
+        if stream is not None:
+            stream.mark_dirty(domains)
+
     def notify(
         self,
         owner: str,
         *,
         domains: tuple[str, ...] | None = None,
     ) -> None:
-        """Wake active SSE subscribers for ``owner`` and mark domains dirty."""
+        """Wake active SSE subscribers for ``owner`` safely from either the loop or a worker thread."""
 
-        stream = self._streams.get(owner)
-        if stream is not None:
-            stream.mark_dirty(domains)
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                loop.call_soon_threadsafe(self._notify_on_loop, owner, domains)
+                return
+        self._notify_on_loop(owner, domains)
 
     async def refresh_owner(
         self,
@@ -1368,6 +1395,127 @@ async def _initialize_client_stream(
         await broker.refresh_owner(owner, force_all=True, baseline_only=True)
         initial_state_seq = stream.latest_state_seq
 
+    if is_restart:
+        # Validate the client's durable transcript cursor BEFORE writing resync so
+        # a replaced transcript stream cleanly receives cursor_reset_required (C19).
+        try:
+            requested_tseq = await asyncio.to_thread(
+                broker.application.transcripts.cursor_sequence,
+                requested_cursor.transcript_cursor,
+            )
+            first_page = await asyncio.to_thread(
+                broker.application.transcripts.list_events,
+                owner_canonical_user_id=owner,
+                after_cursor=requested_cursor.transcript_cursor,
+                limit=TRANSCRIPT_PAGE_LIMIT,
+            )
+        except TranscriptCursorError as exc:
+            await _emit_cursor_reset(
+                broker=broker,
+                stream=stream,
+                response=response,
+                reason=str(exc),
+                write_timeout=write_timeout,
+            )
+            return 0, "", 0, False
+
+        # Emit ONE atomic resync frame FIRST carrying (new_stream_id, latest_state_seq,
+        # requested transcript_cursor) so a disconnect right after resync safely drains
+        # all missed messages on reconnect without losing the resync (C19).
+        async with stream._state_lock:
+            resync_data = stream.resync_payload()
+            state_seq = stream.latest_state_seq
+        resync_cursor = format_workspace_cursor(
+            stream_id=stream.stream_id,
+            state_seq=state_seq,
+            transcript_cursor=requested_cursor.transcript_cursor,
+        )
+        await _write_frame(
+            response,
+            _format_sse_frame(
+                event_id=resync_cursor,
+                event_type="resync",
+                payload={
+                    "cursor": resync_cursor,
+                    "seq": state_seq + requested_tseq,
+                    "state_seq": state_seq,
+                    "transcript_seq": requested_tseq,
+                    "stream_id": stream.stream_id,
+                    "type": "resync",
+                    "timestamp": _utc_now_iso(),
+                    "data": resync_data,
+                },
+            ),
+            timeout=write_timeout,
+        )
+
+        # Now drain the pre-fetched page and any remaining durable transcript pages.
+        transcript_cursor = requested_cursor.transcript_cursor
+        transcript_seq = requested_tseq
+        if first_page.messages:
+            for idx, msg in enumerate(first_page.messages):
+                msg_seq = int(msg.event_sequence)
+                msg_tc = (
+                    first_page.next_cursor
+                    if idx == len(first_page.messages) - 1
+                    else broker.application.transcripts.event_cursor_for_sequence(
+                        msg_seq,
+                        reference_cursor=first_page.next_cursor,
+                    )
+                )
+                msg_cursor = format_workspace_cursor(
+                    stream_id=stream.stream_id,
+                    state_seq=state_seq,
+                    transcript_cursor=msg_tc,
+                )
+                dumped = msg.model_dump(mode="json")
+                await _write_frame(
+                    response,
+                    _format_sse_frame(
+                        event_id=msg_cursor,
+                        event_type="thread.message",
+                        payload={
+                            "cursor": msg_cursor,
+                            "seq": state_seq + msg_seq,
+                            "state_seq": state_seq,
+                            "transcript_seq": msg_seq,
+                            "stream_id": stream.stream_id,
+                            "type": "thread.message",
+                            "timestamp": dumped["created_at_utc"],
+                            "data": dumped,
+                        },
+                    ),
+                    timeout=write_timeout,
+                )
+                transcript_cursor = msg_tc
+                transcript_seq = msg_seq
+            if first_page.has_more:
+                try:
+                    transcript_cursor, transcript_seq, _ = await _drain_transcript_messages(
+                        application=broker.application,
+                        owner=owner,
+                        stream_id=stream.stream_id,
+                        state_seq=state_seq,
+                        transcript_cursor=transcript_cursor,
+                        response=response,
+                        write_timeout=write_timeout,
+                    )
+                except TranscriptCursorError as exc:
+                    await _emit_cursor_reset(
+                        broker=broker,
+                        stream=stream,
+                        response=response,
+                        reason=str(exc),
+                        write_timeout=write_timeout,
+                    )
+                    return 0, "", 0, False
+        else:
+            transcript_cursor = first_page.next_cursor
+            transcript_seq = await asyncio.to_thread(
+                broker.application.transcripts.cursor_sequence, transcript_cursor
+            )
+        return state_seq, transcript_cursor, transcript_seq, True
+
     try:
         transcript_cursor, transcript_seq, _ = await _drain_transcript_messages(
             application=broker.application,
@@ -1389,37 +1537,6 @@ async def _initialize_client_stream(
         return 0, "", 0, False
 
     state_seq = initial_state_seq
-    if is_restart:
-        # After a broker restart or idle eviction, durable messages above were
-        # resumed without loss; emit ONE atomic resync frame carrying all current
-        # domain states plus stale_domains under the new stream_id (C13).
-        async with stream._state_lock:
-            resync_data = stream.resync_payload()
-            state_seq = stream.latest_state_seq
-        cursor_str = format_workspace_cursor(
-            stream_id=stream.stream_id,
-            state_seq=state_seq,
-            transcript_cursor=transcript_cursor,
-        )
-        await _write_frame(
-            response,
-            _format_sse_frame(
-                event_id=cursor_str,
-                event_type="resync",
-                payload={
-                    "cursor": cursor_str,
-                    "seq": state_seq + transcript_seq,
-                    "state_seq": state_seq,
-                    "transcript_seq": transcript_seq,
-                    "stream_id": stream.stream_id,
-                    "type": "resync",
-                    "timestamp": _utc_now_iso(),
-                    "data": resync_data,
-                },
-            ),
-            timeout=write_timeout,
-        )
-        return state_seq, transcript_cursor, transcript_seq, True
 
     emitted_any = bool(pending_state)
     for ev in pending_state:

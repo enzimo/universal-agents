@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import json
 import logging
+import re
 from typing import Any
 
 from aiohttp import web
@@ -39,11 +41,10 @@ from assistant_gateway.interactive_apps.website_handlers.conversation import (
 )
 from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
     WORKSPACE_API_PREFIX,
-    WORKSPACE_STANDING_KEY,
     WorkspaceAuthSupport,
     WorkspaceSessionCapacityError,
-    _token_digest,
 )
+from assistant_gateway.interactive_apps.website_support import WebChatSession
 from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
     DOMAIN_INBOX,
     DOMAIN_OBJECTIVES,
@@ -74,6 +75,8 @@ _STATUS_ERROR_CODES: dict[int, str] = {
 }
 
 _EMPTY_TASK_INVENTORY_DIGEST = contract_sha256({"tasks": []})
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_VALID_OBJECTIVE_ACTIONS = frozenset({"pause", "resume", "stop", "abandon", "delete"})
 
 
 class WorkspaceApiError(Exception):
@@ -97,8 +100,56 @@ def workspace_json_response(
     return response
 
 
+def _normalize_error_response(response: web.Response) -> web.Response:
+    """Normalize any >=400 response from a reused handler into {status:'error', code, message}."""
+
+    default_code = _STATUS_ERROR_CODES.get(response.status, "error")
+    raw_text = (response.text or "").strip()
+    if response.content_type == "application/json" and raw_text:
+        try:
+            body = json.loads(raw_text)
+        except json.JSONDecodeError:
+            body = None
+        if isinstance(body, dict):
+            if (
+                body.get("status") == "error"
+                and isinstance(body.get("code"), str)
+                and isinstance(body.get("message"), str)
+            ):
+                response.headers["Cache-Control"] = "no-store"
+                response.headers["Pragma"] = "no-cache"
+                return response
+            err_field = body.get("error")
+            code = str(body.get("code") or "").strip()
+            message = ""
+            if isinstance(err_field, dict):
+                code = code or str(err_field.get("code") or "").strip()
+                message = str(err_field.get("message") or "").strip()
+            elif isinstance(err_field, str):
+                message = err_field.strip()
+            if not code:
+                status_word = str(body.get("status") or "").strip().lower()
+                code = status_word if status_word in {"refused", "not_found"} else default_code
+            if not message:
+                message = str(body.get("message") or response.reason or "Request failed.").strip()
+            envelope: dict[str, Any] = {
+                "status": "error",
+                "code": code,
+                "message": message,
+            }
+            for extra_key in ("saved_knowledge_page", "saved_knowledge_url"):
+                if extra_key in body:
+                    envelope[extra_key] = body[extra_key]
+            return workspace_json_response(envelope, status=response.status)
+    message = raw_text or str(response.reason or "Request failed.").strip()
+    return workspace_json_response(
+        {"status": "error", "code": default_code, "message": message},
+        status=response.status,
+    )
+
+
 def workspace_error_middleware() -> Any:
-    """Normalize HTTPException and WorkspaceApiError into JSON envelopes for /api/workspace/* only."""
+    """Normalize every >=400 error and unexpected exception into JSON for /api/workspace/* only."""
 
     @web.middleware
     async def middleware(
@@ -117,17 +168,26 @@ def workspace_error_middleware() -> Any:
         except web.HTTPException as exc:
             if exc.status < 400:
                 raise
-            if exc.content_type == "application/json":
-                exc.headers["Cache-Control"] = "no-store"
-                exc.headers["Pragma"] = "no-cache"
-                return exc
-            code = _STATUS_ERROR_CODES.get(exc.status, "error")
-            message = str(exc.text or exc.reason or "Request failed.").strip()
+            return _normalize_error_response(exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception(
+                "Unhandled error on external workspace API route. "
+                "event=workspace_api_unhandled_error path=%s",
+                request.path,
+            )
             return workspace_json_response(
-                {"status": "error", "code": code, "message": message},
-                status=exc.status,
+                {
+                    "status": "error",
+                    "code": "internal_error",
+                    "message": "Internal server error.",
+                },
+                status=500,
             )
         if isinstance(response, web.Response):
+            if response.status >= 400:
+                return _normalize_error_response(response)
             response.headers.setdefault("Cache-Control", "no-store")
             response.headers.setdefault("Pragma", "no-cache")
         return response
@@ -136,16 +196,18 @@ def workspace_error_middleware() -> Any:
 
 
 class _WorkspaceRequestProxy:
-    """Thin request proxy supplying default query/JSON values to reused WebsiteControlsHandlers."""
+    """Thin request proxy supplying default query/JSON values and verified session to reused handlers."""
 
     def __init__(
         self,
         inner: web.Request,
         *,
+        verified_session: WebChatSession,
         query_overrides: dict[str, str] | None = None,
         json_override: dict[str, Any] | None = None,
     ) -> None:
         self._inner = inner
+        self.verified_session = verified_session
         self._query = (
             {**dict(inner.query), **query_overrides}
             if query_overrides
@@ -240,9 +302,16 @@ class WebsiteWorkspaceApiHandlers:
             _json_payload=self._read_json_payload,
             _permission_api_context=self.auth.permission_api_context,
             _permission_json_response=workspace_json_response,
-            _require_permission_browser_session=self.auth.require_workspace_session,
-            _require_permission_write_authority=self.auth.require_workspace_session,
+            _require_permission_browser_session=self._require_controls_session,
+            _require_permission_write_authority=self._require_controls_session,
         )
+
+    def _require_controls_session(self, request: web.Request) -> WebChatSession:
+        """Reuse the already-authenticated session carried by _WorkspaceRequestProxy (C21)."""
+
+        if isinstance(request, _WorkspaceRequestProxy):
+            return request.verified_session
+        return self.auth.require_workspace_session(request)
 
     async def _read_json_payload(self, request: web.Request) -> dict[str, Any]:
         if isinstance(request, _WorkspaceRequestProxy) and request._json_override is not None:
@@ -508,24 +577,6 @@ class WebsiteWorkspaceApiHandlers:
                     return agent_id
         return None
 
-    def _verified_proxy(
-        self,
-        request: web.Request,
-        *,
-        query_overrides: dict[str, str] | None = None,
-        json_override: dict[str, Any] | None = None,
-    ) -> _WorkspaceRequestProxy:
-        """Build a proxy after auth already succeeded so reused controls make zero loop DB reads."""
-
-        raw_token = self.auth.extract_bearer_token(request)
-        if raw_token:
-            request[WORKSPACE_STANDING_KEY] = (_token_digest(raw_token), True)
-        return _WorkspaceRequestProxy(
-            request,
-            query_overrides=query_overrides,
-            json_override=json_override,
-        )
-
     async def handle_objectives_list(self, request: web.Request) -> web.Response:
         session_key = str(request.query.get("session_key") or "").strip()
         if session_key:
@@ -535,8 +586,10 @@ class WebsiteWorkspaceApiHandlers:
         resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
         if resolved_key is None:
             return workspace_json_response({"status": "ok", "objectives": []})
-        proxied = self._verified_proxy(
-            request, query_overrides={"session_key": resolved_key}
+        proxied = _WorkspaceRequestProxy(
+            request,
+            verified_session=web_session,
+            query_overrides={"session_key": resolved_key},
         )
         return await self.controls._handle_web_chat_objectives(proxied)  # type: ignore[arg-type]
 
@@ -544,6 +597,20 @@ class WebsiteWorkspaceApiHandlers:
         web_session = self.auth.require_workspace_session(request)
         owner = str(web_session.canonical_user_id or "").strip()
         payload = await self._access._json_payload(request)
+        raw_action = str(payload.get("action") or "").strip().lower()
+        if raw_action not in _VALID_OBJECTIVE_ACTIONS:
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "action must be one of pause, resume, stop, abandon, or delete.",
+            )
+        digest = str(payload.get("expected_record_digest") or "").strip()
+        if not _DIGEST_RE.fullmatch(digest):
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "expected_record_digest must be a 64-character lowercase hex digest.",
+            )
         session_key = str(payload.get("session_key") or "").strip()
         if not session_key:
             resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
@@ -553,8 +620,18 @@ class WebsiteWorkspaceApiHandlers:
                     "no_thread",
                     "Create a Web Chat thread first or specify session_key.",
                 )
-            payload = {**payload, "session_key": resolved_key}
-        proxied = self._verified_proxy(request, json_override=payload)
+            session_key = resolved_key
+        normalized_payload = {
+            **payload,
+            "session_key": session_key,
+            "action": raw_action,
+            "expected_record_digest": digest,
+        }
+        proxied = _WorkspaceRequestProxy(
+            request,
+            verified_session=web_session,
+            json_override=normalized_payload,
+        )
         response = await self.controls._handle_web_chat_objective_control(proxied)  # type: ignore[arg-type]
         if response.status == 200:
             self.broker.notify(owner, domains=(DOMAIN_OBJECTIVES, DOMAIN_TASKS))
@@ -594,8 +671,9 @@ class WebsiteWorkspaceApiHandlers:
                     "inventory_digest": _EMPTY_TASK_INVENTORY_DIGEST,
                 }
             )
-        proxied = self._verified_proxy(
+        proxied = _WorkspaceRequestProxy(
             request,
+            verified_session=web_session,
             query_overrides={"session_key": session_key, "agent_id": agent_id},
         )
         return await self.controls._handle_web_chat_tasks(proxied)  # type: ignore[arg-type]
@@ -612,6 +690,29 @@ class WebsiteWorkspaceApiHandlers:
                 "action must be one of cancel, remove, or purge.",
             )
         normalized_action = "remove" if raw_action == "cancel" else raw_action
+        digest = str(payload.get("inventory_digest") or "").strip()
+        if not _DIGEST_RE.fullmatch(digest):
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "inventory_digest must be a 64-character lowercase hex digest.",
+            )
+        raw_task_id = payload.get("task_id")
+        task_id: str | None = None
+        if raw_task_id is not None:
+            if not isinstance(raw_task_id, str) or not raw_task_id.strip():
+                raise WorkspaceApiError(
+                    400,
+                    "bad_request",
+                    "task_id must be a non-empty string when provided.",
+                )
+            task_id = raw_task_id.strip()
+        if normalized_action == "remove" and not task_id:
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "task_id is required when action is cancel or remove.",
+            )
         session_key = str(payload.get("session_key") or "").strip()
         if not session_key:
             resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
@@ -636,8 +737,14 @@ class WebsiteWorkspaceApiHandlers:
             "session_key": session_key,
             "agent_id": agent_id,
             "action": normalized_action,
+            "task_id": task_id,
+            "inventory_digest": digest,
         }
-        proxied = self._verified_proxy(request, json_override=updated_payload)
+        proxied = _WorkspaceRequestProxy(
+            request,
+            verified_session=web_session,
+            json_override=updated_payload,
+        )
         response = await self.controls._handle_web_chat_tasks(proxied)  # type: ignore[arg-type]
         if response.status == 200:
             self.broker.notify(owner, domains=(DOMAIN_TASKS,))
