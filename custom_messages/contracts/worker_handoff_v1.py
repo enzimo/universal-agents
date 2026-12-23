@@ -10,6 +10,7 @@ chat history or trusting authorization flags from message bodies.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from typing import Any, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -18,6 +19,13 @@ WORKER_HANDOFF_PACKET_SCHEMA_VERSION: Literal[1] = 1
 WORKER_HANDOFF_PACKET_MIN_TOKENS = 300
 WORKER_HANDOFF_PACKET_MAX_TOKENS = 900
 WORKER_HANDOFF_FENCE_TAG = "worker_handoff_packet"
+HANDOFF_RECORD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+_HANDOFF_RECORD_ID_RE = re.compile(HANDOFF_RECORD_ID_PATTERN)
+
+
+def is_valid_handoff_record_id(value: Any) -> bool:
+    """Return True when ``value`` matches the wire ``record_id`` identifier pattern."""
+    return isinstance(value, str) and bool(_HANDOFF_RECORD_ID_RE.fullmatch(value))
 
 MAX_HANDOFF_CONTRACT_CHARS = 1200
 MAX_HANDOFF_NON_GOALS = 8
@@ -39,7 +47,7 @@ class _HandoffContractModel(BaseModel):
 class HandoffArtifactHandleV1(_HandoffContractModel):
     """Authoritative, bounded reference to one artifact available to the worker."""
 
-    artifact_id: str = Field(min_length=1, max_length=128)
+    artifact_id: str = Field(min_length=1, max_length=128, pattern=HANDOFF_RECORD_ID_PATTERN)
     label: Optional[str] = Field(default=None, min_length=1, max_length=64)
     storage_path: Optional[str] = Field(default=None, min_length=1, max_length=240)
     media_type: Optional[str] = Field(default=None, min_length=1, max_length=100)
@@ -79,9 +87,9 @@ class WorkerHandoffPacketV1(_HandoffContractModel):
     """Deterministic, bounded handoff packet seeded into a fresh delegated worker thread."""
 
     schema_version: Literal[1] = WORKER_HANDOFF_PACKET_SCHEMA_VERSION
-    root_task_id: str = Field(min_length=1, max_length=128)
-    parent_task_id: str = Field(min_length=1, max_length=128)
-    objective_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    root_task_id: str = Field(min_length=1, max_length=128, pattern=HANDOFF_RECORD_ID_PATTERN)
+    parent_task_id: str = Field(min_length=1, max_length=128, pattern=HANDOFF_RECORD_ID_PATTERN)
+    objective_id: Optional[str] = Field(default=None, min_length=1, max_length=128, pattern=HANDOFF_RECORD_ID_PATTERN)
     domain_profile: HandoffDomainProfile = "chat"
     intent_version: int = Field(default=0, ge=0, le=1_000_000_000)
     contract_summary: str = Field(min_length=1, max_length=MAX_HANDOFF_CONTRACT_CHARS)
@@ -160,6 +168,7 @@ def decode_worker_handoff_packet(raw: Any) -> Optional[WorkerHandoffPacketV1]:
 
 
 __all__ = [
+    "HANDOFF_RECORD_ID_PATTERN",
     "HandoffArtifactHandleV1",
     "HandoffDomainProfile",
     "HandoffInheritedTaintV1",
@@ -180,4 +189,5 @@ __all__ = [
     "WorkerHandoffPacketV1",
     "decode_worker_handoff_packet",
     "encode_worker_handoff_packet",
+    "is_valid_handoff_record_id",
 ]

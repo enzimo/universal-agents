@@ -44,6 +44,10 @@ from custom_messages.contracts.routing_v1 import (
     MessageMeta,
     normalize_intent_text,
 )
+from custom_messages.contracts.worker_handoff_v1 import (
+    WorkerHandoffPacketV1,
+    encode_worker_handoff_packet,
+)
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
@@ -429,6 +433,7 @@ def build_delegated_task_request_body(
     deadline_at: Optional[datetime | str] = None,
     deadline_rule: Optional[str] = None,
     expected_offline_until: Optional[datetime | str] = None,
+    worker_handoff_packet: Optional[WorkerHandoffPacketV1 | Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
 
@@ -524,6 +529,24 @@ def build_delegated_task_request_body(
         body["attachments"] = [dict(item) for item in attachments[:MAX_LIST_ITEMS]]
     if reassignment is not None:
         body["reassignment"] = build_reassignment_body(reassignment)
+    if worker_handoff_packet is not None:
+        if origin == "person_request":
+            raise ValueError("worker_handoff_packet is forbidden on person_request task.request frames.")
+        encoded_packet = encode_worker_handoff_packet(worker_handoff_packet)
+        if encoded_packet is not None:
+            expected_root = work["root_task_id"]
+            expected_parent = work.get("parent_task_id")
+            if encoded_packet["root_task_id"] != expected_root:
+                raise ValueError(
+                    f"worker_handoff_packet.root_task_id {encoded_packet['root_task_id']!r} "
+                    f"does not match work.root_task_id {expected_root!r}."
+                )
+            if not expected_parent or encoded_packet["parent_task_id"] != expected_parent:
+                raise ValueError(
+                    f"worker_handoff_packet.parent_task_id {encoded_packet['parent_task_id']!r} "
+                    f"does not match work.parent_task_id {expected_parent!r}."
+                )
+            body["worker_handoff_packet"] = encoded_packet
     return body
 
 

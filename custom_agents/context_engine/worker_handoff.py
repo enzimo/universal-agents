@@ -47,6 +47,7 @@ from custom_messages.contracts.worker_handoff_v1 import (
     WORKER_HANDOFF_FENCE_TAG,
     WORKER_HANDOFF_PACKET_MAX_TOKENS,
     WorkerHandoffPacketV1,
+    is_valid_handoff_record_id,
 )
 from storage.artifact_repository import STATE_ACTIVE
 from storage.work_ledger_sql import (
@@ -64,8 +65,20 @@ _PERMIT_BINDING_PREFIXES: tuple[str, ...] = (
     "schedule_unvouched_permit:",
     "schedule_owner_permit:",
 )
-_REJECTED_STATES: frozenset[str] = frozenset({"failed", "cancelled", "abandoned", "dropped", "blocked"})
-_ANSWERED_QUESTION_STATES: frozenset[str] = frozenset({"answered", "resolved", "closed"})
+# Only terminal negative states count as rejected approaches (waiting/blocked steps are NOT rejected).
+_REJECTED_STATES: frozenset[str] = frozenset({"failed", "cancelled", "abandoned", "dropped"})
+# Only explicitly answered questions count as resolved clarifications (closed/expired had no answer).
+_ANSWERED_QUESTION_STATES: frozenset[str] = frozenset({"answered"})
+
+_CONTRACT_INTENT_MAX_CHARS = 320
+_CONTRACT_OBJECTIVE_MAX_CHARS = 220
+_CONTRACT_CONSTRAINTS_MAX_CHARS = 220
+_CONTRACT_PLAN_MAX_CHARS = 140
+_CONTRACT_ASSIGNMENT_MAX_CHARS = 320
+
+
+class WorkerHandoffAssemblyError(RuntimeError):
+    """Raised when authoritative lineage or WorkLedger intent cannot be read for a handoff packet."""
 
 
 def _clean_text(value: Any, *, max_chars: int = 240) -> str:
@@ -98,60 +111,103 @@ def _is_permit_binding(value: str) -> bool:
     return any(value.startswith(prefix) for prefix in _PERMIT_BINDING_PREFIXES)
 
 
-def resolve_delegation_lineage(
-    *,
-    parent_task_info: Any,
-    task_manager: Any = None,
-) -> tuple[str, str]:
-    """Resolve ``(root_task_id, parent_task_id)`` using the exact same priority as wire dispatch.
-
-    Order:
-    1. Signed authority token ``bound_to.id`` (when ``bound_to.type == 'root_task'`` and not a standing permit).
-    2. ``parent_task_info.protocol1_root_task_id``.
-    3. ``parent_task_info.task.worker_handoff_packet.root_task_id`` (nested worker delegation).
-    4. ``task_manager.runtime_operations_coordinator.resolve_root_task_id(parent_task_id)``.
-    5. ``parent_task_id`` itself.
-    """
-
-    parent_task = getattr(parent_task_info, "task", None)
-    parent_task_id = str(getattr(parent_task, "task_id", "") or "").strip()
-    if not parent_task_id:
-        raise ValueError("resolve_delegation_lineage requires parent_task_info with a non-empty task_id.")
-
-    meta = getattr(parent_task_info, "meta", None)
+def _extract_token_root_task_id(meta: Any) -> Optional[str]:
     gw = getattr(meta, "gateway_context", None) if meta is not None else None
     token = getattr(gw, "task_context", None) if gw is not None else None
     bound = getattr(token, "bound_to", None) if token is not None else None
     bound_type = str(getattr(bound, "type", "") or "").strip()
     bound_id = str(getattr(bound, "id", "") or "").strip()
     if bound_type == "root_task" and bound_id and not _is_permit_binding(bound_id):
-        return bound_id, parent_task_id
+        return bound_id
+    return None
+
+
+def resolve_delegation_lineage(
+    *,
+    parent_task_info: Any = None,
+    parent_task_id: Optional[str] = None,
+    task: Any = None,
+    meta: Any = None,
+    task_manager: Any = None,
+    fail_on_resolver_error: bool = True,
+) -> tuple[str, str]:
+    """Single source of truth for ``(root_task_id, parent_task_id)`` across packet assembly and wire dispatch.
+
+    Resolution priority:
+    1. Signed authority token ``bound_to.id`` (when ``bound_to.type == 'root_task'`` and not a standing permit).
+    2. ``parent_task_info.protocol1_root_task_id`` (looking up ``parent_task_info`` from ``task_manager`` when needed).
+    3. ``parent_task_info.task.worker_handoff_packet.root_task_id`` (nested worker delegation without a person token).
+    4. ``task_manager.runtime_operations_coordinator.resolve_root_task_id(parent_task_id)``.
+    5. ``parent_task_id`` itself (or ``task.task_id`` when top-level).
+    """
+
+    parent_task = getattr(parent_task_info, "task", None) if parent_task_info is not None else None
+    resolved_parent_id = (
+        str(parent_task_id or "").strip()
+        or str(getattr(parent_task, "task_id", "") or "").strip()
+        or str(getattr(task, "parent_task_id", "") or "").strip()
+    )
+    fallback_task_id = str(getattr(task, "task_id", "") or "").strip()
+    if not resolved_parent_id and not fallback_task_id:
+        raise ValueError("resolve_delegation_lineage requires parent_task_info, parent_task_id, or task.")
+
+    if parent_task_info is None and resolved_parent_id and task_manager is not None:
+        get_info_fn = getattr(task_manager, "get_task_info", None)
+        if callable(get_info_fn):
+            try:
+                parent_task_info = get_info_fn(resolved_parent_id)
+                parent_task = getattr(parent_task_info, "task", None) if parent_task_info is not None else None
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Failed to look up parent task info while resolving delegation lineage. "
+                    "event=delegation_lineage_parent_lookup_failed parent_task_id=%s error=%s",
+                    resolved_parent_id,
+                    exc,
+                )
+                if fail_on_resolver_error:
+                    raise WorkerHandoffAssemblyError(
+                        f"Failed to look up parent task {resolved_parent_id} for delegation lineage: {exc}"
+                    ) from exc
+
+    parent_anchor = resolved_parent_id or fallback_task_id
+
+    for candidate_meta in (meta, getattr(parent_task_info, "meta", None) if parent_task_info is not None else None):
+        token_root = _extract_token_root_task_id(candidate_meta)
+        if token_root:
+            return token_root, parent_anchor
 
     p1_root = str(getattr(parent_task_info, "protocol1_root_task_id", "") or "").strip()
     if p1_root:
-        return p1_root, parent_task_id
+        return p1_root, parent_anchor
 
-    parent_packet = getattr(parent_task, "worker_handoff_packet", None)
-    packet_root = str(getattr(parent_packet, "root_task_id", "") or "").strip() if parent_packet is not None else ""
-    if packet_root:
-        return packet_root, parent_task_id
+    for candidate_task in (parent_task, task):
+        pkt = getattr(candidate_task, "worker_handoff_packet", None) if candidate_task is not None else None
+        packet_root = str(getattr(pkt, "root_task_id", "") or "").strip() if pkt is not None else ""
+        if packet_root:
+            return packet_root, parent_anchor
 
-    if task_manager is not None:
+    if task_manager is not None and resolved_parent_id:
         ops = getattr(task_manager, "runtime_operations_coordinator", None)
         resolve_fn = getattr(ops, "resolve_root_task_id", None) if ops is not None else None
         if callable(resolve_fn):
             try:
-                resolved = str(resolve_fn(parent_task_id) or "").strip()
-                if resolved:
-                    return resolved, parent_task_id
+                resolved = str(resolve_fn(resolved_parent_id) or "").strip()
             except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug(
-                    "Falling back to parent_task_id after resolve_root_task_id error for %s: %s",
-                    parent_task_id,
+                _LOGGER.warning(
+                    "Failed to resolve root_task_id via runtime_operations_coordinator. "
+                    "event=delegation_lineage_resolution_failed parent_task_id=%s error=%s",
+                    resolved_parent_id,
                     exc,
                 )
+                if fail_on_resolver_error:
+                    raise WorkerHandoffAssemblyError(
+                        f"Failed to resolve root_task_id for parent task {resolved_parent_id}: {exc}"
+                    ) from exc
+                resolved = ""
+            if resolved:
+                return resolved, parent_anchor
 
-    return parent_task_id, parent_task_id
+    return parent_anchor, parent_anchor
 
 
 def _append_unique(target: list[str], seen: set[str], text: str, *, limit: int) -> None:
@@ -159,6 +215,152 @@ def _append_unique(target: list[str], seen: set[str], text: str, *, limit: int) 
         return
     seen.add(text)
     target.append(text)
+
+
+def _merge_artifact_handle(
+    ordered: dict[str, HandoffArtifactHandleV1],
+    handle: HandoffArtifactHandleV1,
+    *,
+    limit: int = MAX_HANDOFF_ARTIFACTS,
+) -> None:
+    """Insert a new artifact handle up to ``limit``, or merge richer fields into an existing handle."""
+
+    existing = ordered.get(handle.artifact_id)
+    if existing is not None:
+        ordered[handle.artifact_id] = HandoffArtifactHandleV1(
+            artifact_id=existing.artifact_id,
+            label=existing.label or handle.label,
+            storage_path=existing.storage_path or handle.storage_path,
+            media_type=existing.media_type or handle.media_type,
+            sha256=existing.sha256 or handle.sha256,
+            summary=existing.summary or handle.summary,
+        )
+        return
+    if len(ordered) >= limit:
+        return
+    ordered[handle.artifact_id] = handle
+
+
+def _validated_artifact_id(raw_id: Any, *, source: str, task_id: str, logger: logging.Logger) -> Optional[str]:
+    clean = str(raw_id or "").strip()
+    if not clean:
+        return None
+    if not is_valid_handoff_record_id(clean):
+        logger.warning(
+            "Skipped artifact handle whose artifact_id does not satisfy the wire record_id pattern. "
+            "event=worker_handoff_artifact_id_skipped source=%s task_id=%s artifact_id=%r",
+            source,
+            task_id,
+            clean[:80],
+        )
+        return None
+    return clean
+
+
+def _label_recency_key(label_row: Any) -> tuple[str, int, int]:
+    return (
+        str(getattr(label_row, "updated_at", "") or ""),
+        int(getattr(label_row, "last_event_seq", 0) or 0),
+        int(getattr(label_row, "label_number", 0) or 0),
+    )
+
+
+def _extract_subtask_failure_detail(meta_map: Mapping[str, Any], label_row: Any) -> str:
+    """Read failure detail using the exact metadata keys written by WorkLedger handlers."""
+
+    missing = _clean_text(meta_map.get("result_missing"), max_chars=MAX_HANDOFF_REJECTED_CHARS)
+    if missing:
+        return missing
+    for key in ("failure_summary", "reason"):
+        val = _clean_text(meta_map.get(key), max_chars=MAX_HANDOFF_REJECTED_CHARS)
+        if val:
+            return val
+    raw_ans = meta_map.get("result_answer")
+    if isinstance(raw_ans, Mapping):
+        ans_text = _clean_text(raw_ans.get("text") or raw_ans.get("summary"), max_chars=MAX_HANDOFF_REJECTED_CHARS)
+        if ans_text:
+            return ans_text
+    elif isinstance(raw_ans, str):
+        ans_text = _clean_text(raw_ans, max_chars=MAX_HANDOFF_REJECTED_CHARS)
+        if ans_text:
+            return ans_text
+    return _clean_text(getattr(label_row, "summary", ""), max_chars=MAX_HANDOFF_REJECTED_CHARS)
+
+
+def _extract_ledger_attachment_handle(
+    label_row: Any,
+    *,
+    scope: Optional[WorkspaceScope],
+    task_id: str,
+    logger: logging.Logger,
+) -> Optional[HandoffArtifactHandleV1]:
+    rec_id = _validated_artifact_id(
+        getattr(label_row, "record_id", None),
+        source="work_ledger",
+        task_id=task_id,
+        logger=logger,
+    )
+    if rec_id is None:
+        return None
+    meta = getattr(label_row, "metadata", None)
+    meta_map = meta if isinstance(meta, Mapping) else {}
+    wire_att = meta_map.get("wire_attachment")
+    wire_map = wire_att if isinstance(wire_att, Mapping) else {}
+    wire_blob = wire_map.get("blob")
+    blob_map = wire_blob if isinstance(wire_blob, Mapping) else {}
+
+    short_label = _clean_text(getattr(label_row, "label", None) or meta_map.get("kind"), max_chars=64) or None
+    storage_path = _safe_relative_path(meta_map.get("storage_path") or meta_map.get("path"), scope=scope)
+    media_type = (
+        _clean_text(
+            blob_map.get("media_type") or meta_map.get("content_type") or meta_map.get("media_type"),
+            max_chars=100,
+        )
+        or None
+    )
+    sha256 = _clean_text(blob_map.get("sha256") or meta_map.get("sha256"), max_chars=128) or None
+    summary = (
+        _clean_text(
+            meta_map.get("filename")
+            or blob_map.get("name")
+            or getattr(label_row, "summary", ""),
+            max_chars=160,
+        )
+        or None
+    )
+    return HandoffArtifactHandleV1(
+        artifact_id=rec_id,
+        label=short_label,
+        storage_path=storage_path,
+        media_type=media_type,
+        sha256=sha256,
+        summary=summary,
+    )
+
+
+def _read_ledger_task_with_retry(
+    get_task_fn: Callable[[str], Any],
+    task_id: str,
+    *,
+    logger: logging.Logger,
+) -> Any:
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            return get_task_fn(task_id)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt == 0:
+                continue
+    logger.warning(
+        "Failed to read WorkLedger intent row after retry; aborting handoff packet assembly. "
+        "event=worker_handoff_ledger_intent_read_failed store=work_ledger task_id=%s error=%s",
+        task_id,
+        last_exc,
+    )
+    raise WorkerHandoffAssemblyError(
+        f"Failed to read WorkLedger task row for {task_id}: {last_exc}"
+    ) from last_exc
 
 
 def _collect_ledger_fields(
@@ -169,90 +371,134 @@ def _collect_ledger_fields(
     seen_clarifications: set[str],
     rejected: list[str],
     seen_rejected: set[str],
-    artifacts_by_id: dict[str, HandoffArtifactHandleV1],
     scope: Optional[WorkspaceScope],
     logger: logging.Logger,
-) -> tuple[int, Optional[str]]:
+) -> tuple[int, Optional[str], list[HandoffArtifactHandleV1]]:
+    """Read authoritative intent, answered Q<n>, rejected S<n>, and newest A<n> handles from WorkLedger."""
+
     if work_ledger is None:
-        return 0, None
+        return 0, None, []
     max_intent_version = 0
     best_intent_text: Optional[str] = None
     get_task_fn = getattr(work_ledger, "get_task", None)
     list_labels_fn = getattr(work_ledger, "list_labels", None)
 
+    all_labels: list[tuple[str, Any]] = []
     for tid in task_ids:
         if callable(get_task_fn):
-            try:
-                row = get_task_fn(tid)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Ignoring WorkLedger get_task error for %s: %s", tid, exc)
-                row = None
+            row = _read_ledger_task_with_retry(get_task_fn, tid, logger=logger)
             if row is not None:
                 ver = max(0, int(getattr(row, "intent_version", 0) or 0))
                 text = _clean_text(getattr(row, "intent_text", None), max_chars=480)
-                if ver > max_intent_version or (ver == max_intent_version and text and not best_intent_text):
+                if text and (ver > max_intent_version or (ver == max_intent_version and not best_intent_text)):
                     max_intent_version = ver
-                    if text:
-                        best_intent_text = text
+                    best_intent_text = text
 
         if not callable(list_labels_fn):
             continue
         try:
             labels = list(list_labels_fn(task_id=tid, open_only=False) or ())
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Ignoring WorkLedger list_labels error for %s: %s", tid, exc)
+            logger.warning(
+                "Failed to list WorkLedger labels while assembling worker handoff packet. "
+                "event=worker_handoff_store_read_failed store=work_ledger_labels task_id=%s error=%s",
+                tid,
+                exc,
+            )
             labels = []
         for label_row in labels:
-            kind = str(getattr(label_row, "label_kind", "") or "").strip()
-            state = str(getattr(label_row, "state", "") or "").strip().lower()
-            meta = getattr(label_row, "metadata", None)
-            meta_map = meta if isinstance(meta, Mapping) else {}
-            short_label = str(getattr(label_row, "label", "") or "").strip()
+            all_labels.append((tid, label_row))
 
-            if kind == LABEL_KIND_QUESTION and state in _ANSWERED_QUESTION_STATES:
-                q_text = _clean_text(meta_map.get("question_text") or getattr(label_row, "summary", ""), max_chars=90)
-                a_text = _clean_text(meta_map.get("answer_text") or meta_map.get("resolution"), max_chars=130)
-                entry = f"{q_text} -> {a_text}" if (q_text and a_text) else (a_text or q_text)
-                _append_unique(clarifications, seen_clarifications, entry[:MAX_HANDOFF_CLARIFICATION_CHARS], limit=MAX_HANDOFF_CLARIFICATIONS)
-            elif kind == LABEL_KIND_SUBTASK and state in _REJECTED_STATES:
-                summary = _clean_text(
-                    meta_map.get("failure_summary") or meta_map.get("reason") or getattr(label_row, "summary", ""),
-                    max_chars=MAX_HANDOFF_REJECTED_CHARS,
+    # Process newest labels first so later corrections, failures, and attachments survive caps.
+    all_labels.sort(key=lambda pair: _label_recency_key(pair[1]), reverse=True)
+
+    ledger_artifacts: list[HandoffArtifactHandleV1] = []
+    for tid, label_row in all_labels:
+        kind = str(getattr(label_row, "label_kind", "") or "").strip()
+        state = str(getattr(label_row, "state", "") or "").strip().lower()
+        meta = getattr(label_row, "metadata", None)
+        meta_map = meta if isinstance(meta, Mapping) else {}
+        short_label = str(getattr(label_row, "label", "") or "").strip()
+
+        if kind == LABEL_KIND_QUESTION and state in _ANSWERED_QUESTION_STATES:
+            q_text = _clean_text(
+                meta_map.get("text") or meta_map.get("question_text") or getattr(label_row, "summary", ""),
+                max_chars=95,
+            )
+            a_text = _clean_text(
+                meta_map.get("answer_text") or meta_map.get("answer") or meta_map.get("resolution"),
+                max_chars=135,
+            )
+            # Never list a question as resolved unless BOTH the question and its actual answer are present.
+            if q_text and a_text:
+                entry = f"{q_text} -> {a_text}"
+                _append_unique(
+                    clarifications,
+                    seen_clarifications,
+                    entry[:MAX_HANDOFF_CLARIFICATION_CHARS],
+                    limit=MAX_HANDOFF_CLARIFICATIONS,
                 )
-                if summary:
-                    prefix = f"{short_label} ({state}): " if short_label else f"({state}): "
-                    _append_unique(rejected, seen_rejected, (prefix + summary)[:MAX_HANDOFF_REJECTED_CHARS], limit=MAX_HANDOFF_REJECTED_APPROACHES)
-            elif kind == LABEL_KIND_ATTACHMENT and len(artifacts_by_id) < MAX_HANDOFF_ARTIFACTS:
-                rec_id = str(getattr(label_row, "record_id", "") or "").strip()[:128]
-                if rec_id and rec_id not in artifacts_by_id:
-                    artifacts_by_id[rec_id] = HandoffArtifactHandleV1(
-                        artifact_id=rec_id,
-                        label=short_label[:64] or None,
-                        storage_path=_safe_relative_path(meta_map.get("storage_path") or meta_map.get("path"), scope=scope),
-                        media_type=_clean_text(meta_map.get("media_type"), max_chars=100) or None,
-                        sha256=_clean_text(meta_map.get("sha256"), max_chars=128) or None,
-                        summary=_clean_text(getattr(label_row, "summary", "") or meta_map.get("filename"), max_chars=160) or None,
-                    )
-    return max_intent_version, best_intent_text
+        elif kind == LABEL_KIND_SUBTASK and state in _REJECTED_STATES:
+            detail = _extract_subtask_failure_detail(meta_map, label_row)
+            if detail:
+                prefix = f"{short_label} ({state}): " if short_label else f"({state}): "
+                _append_unique(
+                    rejected,
+                    seen_rejected,
+                    (prefix + detail)[:MAX_HANDOFF_REJECTED_CHARS],
+                    limit=MAX_HANDOFF_REJECTED_APPROACHES,
+                )
+        elif kind == LABEL_KIND_ATTACHMENT:
+            handle = _extract_ledger_attachment_handle(label_row, scope=scope, task_id=tid, logger=logger)
+            if handle is not None:
+                ledger_artifacts.append(handle)
+
+    if best_intent_text is None:
+        max_intent_version = 0
+    return max_intent_version, best_intent_text, ledger_artifacts
 
 
 def _load_authorized_objective(
     objective_repository: Any,
     *,
     objective_id: Optional[str],
+    from_parent_packet: bool,
     team_id: Optional[str],
     owner_agent_id: Optional[str],
     verified_person: Optional[str],
+    task_id: str,
     logger: logging.Logger,
 ) -> tuple[Optional[Any], Optional[str], bool]:
     """Load an ObjectiveRecord with fail-closed owner and team verification.
 
+    Never returns an unverified ``objective_id``. When ``objective_repository`` is absent,
+    preserves ``objective_id`` ONLY if it came from an already-verified ``parent_handoff_packet``.
     Returns ``(objective_record, authorized_objective_id, ownership_refused)``.
     """
 
     clean_obj_id = str(objective_id or "").strip()
-    if objective_repository is None or not clean_obj_id:
-        return None, (clean_obj_id or None), False
+    if not clean_obj_id:
+        return None, None, False
+    if not is_valid_handoff_record_id(clean_obj_id):
+        logger.warning(
+            "Skipped objective_id for worker handoff packet because it does not match record_id pattern. "
+            "event=worker_handoff_objective_id_invalid task_id=%s objective_id=%r",
+            task_id,
+            clean_obj_id[:80],
+        )
+        return None, None, False
+
+    if objective_repository is None:
+        if from_parent_packet:
+            return None, clean_obj_id, False
+        logger.warning(
+            "Omitted unverified objective_id from worker handoff packet because no ObjectiveRepository is available. "
+            "event=worker_handoff_objective_unverified task_id=%s objective_id=%s",
+            task_id,
+            clean_obj_id,
+        )
+        return None, None, False
+
     clean_person = str(verified_person or "").strip() or None
     clean_team = str(team_id or "").strip() or None
     clean_owner_agent = str(owner_agent_id or "").strip() or None
@@ -276,7 +522,8 @@ def _load_authorized_objective(
                     else:
                         logger.warning(
                             "Refused ObjectiveRecord for worker handoff packet due to owner mismatch. "
-                            "event=worker_handoff_objective_ownership_refused objective_id=%s person_id=%s",
+                            "event=worker_handoff_objective_ownership_refused task_id=%s objective_id=%s person_id=%s",
+                            task_id,
                             clean_obj_id,
                             clean_person,
                         )
@@ -291,7 +538,8 @@ def _load_authorized_objective(
                 if cand_owner is not None and cand_owner != clean_person:
                     logger.warning(
                         "Refused person-owned ObjectiveRecord for ownerless or foreign worker handoff packet. "
-                        "event=worker_handoff_objective_ownership_refused objective_id=%s",
+                        "event=worker_handoff_objective_ownership_refused task_id=%s objective_id=%s",
+                        task_id,
                         clean_obj_id,
                     )
                     return None, None, True
@@ -299,20 +547,28 @@ def _load_authorized_objective(
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "Failed to load ObjectiveRecord for worker handoff packet; omitting objective fields. "
-            "event=worker_handoff_objective_load_failed objective_id=%s error=%s",
+            "event=worker_handoff_objective_load_failed store=objective_repository task_id=%s objective_id=%s error=%s",
+            task_id,
             clean_obj_id,
             exc,
         )
         return None, None, False
 
     if obj is None:
-        return None, clean_obj_id, False
+        logger.warning(
+            "Omitted unverified objective_id from worker handoff packet because no matching authorized ObjectiveRecord was found. "
+            "event=worker_handoff_objective_not_found task_id=%s objective_id=%s",
+            task_id,
+            clean_obj_id,
+        )
+        return None, None, False
 
     obj_team = str(getattr(obj, "team_id", None) or "").strip() or None
     if clean_team and obj_team and obj_team != clean_team:
         logger.warning(
             "Refused ObjectiveRecord for worker handoff packet due to team mismatch. "
-            "event=worker_handoff_objective_ownership_refused objective_id=%s expected_team=%s actual_team=%s",
+            "event=worker_handoff_objective_ownership_refused task_id=%s objective_id=%s expected_team=%s actual_team=%s",
+            task_id,
             clean_obj_id,
             clean_team,
             obj_team,
@@ -348,7 +604,12 @@ def _load_authorized_plan(
         if plan is None and parent_task_id != root_task_id and callable(getattr(plan_repository, "get_plan_by_task", None)):
             plan = plan_repository.get_plan_by_task(parent_task_id, owner_agent_id=plan_owner)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Ignoring PlanRecord lookup error for worker handoff packet: %s", exc)
+        logger.warning(
+            "Failed to load PlanRecord while assembling worker handoff packet; omitting plan fields. "
+            "event=worker_handoff_store_read_failed store=plan_repository task_id=%s error=%s",
+            parent_task_id,
+            exc,
+        )
         return None
 
     if plan is None:
@@ -416,7 +677,7 @@ def _collect_inherited_taint(
             sources.add("parent_taint_read_failed")
             logger.warning(
                 "Failed to read parent durable taint for worker handoff packet; failing closed to tainted. "
-                "event=worker_handoff_taint_read_failed task_ids=%s error=%s",
+                "event=worker_handoff_taint_read_failed store=conversation_store task_ids=%s error=%s",
                 ",".join(task_ids),
                 exc,
             )
@@ -429,6 +690,52 @@ def _collect_inherited_taint(
     )
 
 
+def _extract_subtask_attachment_handle(
+    att: Any,
+    *,
+    scope: Optional[WorkspaceScope],
+    task_id: str,
+    logger: logging.Logger,
+) -> Optional[HandoffArtifactHandleV1]:
+    aid = _validated_artifact_id(
+        getattr(att, "attachment_id", None),
+        source="subtask_attachments",
+        task_id=task_id,
+        logger=logger,
+    )
+    if aid is None:
+        return None
+    blob_ref_fn = getattr(att, "blob_ref", None)
+    blob_ref = blob_ref_fn() if callable(blob_ref_fn) else None
+    blob_map = blob_ref if isinstance(blob_ref, Mapping) else {}
+    media_type = (
+        _clean_text(
+            getattr(att, "content_type", None)
+            or blob_map.get("media_type")
+            or getattr(att, "mime_type", None),
+            max_chars=100,
+        )
+        or None
+    )
+    sha256 = _clean_text(getattr(att, "sha256", None) or blob_map.get("sha256"), max_chars=128) or None
+    summary = (
+        _clean_text(
+            getattr(att, "caption", None) or getattr(att, "filename", None) or blob_map.get("name"),
+            max_chars=160,
+        )
+        or None
+    )
+    kind = _clean_text(getattr(att, "kind", None), max_chars=64) or "attachment"
+    return HandoffArtifactHandleV1(
+        artifact_id=aid,
+        label=kind,
+        storage_path=_safe_relative_path(getattr(att, "storage_path", None), scope=scope),
+        media_type=media_type,
+        sha256=sha256,
+        summary=summary,
+    )
+
+
 def _collect_artifact_handles(
     *,
     artifact_repository: Any,
@@ -436,20 +743,31 @@ def _collect_artifact_handles(
     verified_person: Optional[str],
     task_ids: Sequence[str],
     subtask_attachments: Sequence[Any],
+    ledger_artifacts: Sequence[HandoffArtifactHandleV1],
     parent_handoff_packet: Optional[WorkerHandoffPacketV1],
-    artifacts_by_id: dict[str, HandoffArtifactHandleV1],
     scope: Optional[WorkspaceScope],
     logger: logging.Logger,
 ) -> tuple[HandoffArtifactHandleV1, ...]:
+    """Assemble bounded artifact handles prioritizing delegation attachments, newest stored artifacts,
+    newest ledger labels, and parent packet handles — merging metadata for duplicate IDs."""
+
+    ordered: dict[str, HandoffArtifactHandleV1] = {}
+    anchor_tid = task_ids[-1] if task_ids else "-"
+
+    # 1. Delegation's own attachments ALWAYS enter first so older task files can never crowd them out.
+    for att in subtask_attachments or ():
+        handle = _extract_subtask_attachment_handle(att, scope=scope, task_id=anchor_tid, logger=logger)
+        if handle is not None:
+            _merge_artifact_handle(ordered, handle)
+
+    # 2. Authoritative ArtifactRepository rows (newest first across lookup task IDs).
     clean_team = str(team_id or "").strip()
     clean_person = str(verified_person or "").strip() or None
-
     if artifact_repository is not None and clean_team:
         list_fn = getattr(artifact_repository, "list_artifacts", None)
         if callable(list_fn):
+            repo_rows: list[tuple[str, Any]] = []
             for tid in task_ids:
-                if len(artifacts_by_id) >= MAX_HANDOFF_ARTIFACTS:
-                    break
                 try:
                     rows = list_fn(
                         team_id=clean_team,
@@ -457,56 +775,62 @@ def _collect_artifact_handles(
                         include_team_shared=True,
                         states=(STATE_ACTIVE,),
                         source_task_id=tid,
-                        limit=MAX_HANDOFF_ARTIFACTS,
+                        limit=MAX_HANDOFF_ARTIFACTS * 2,
                         system_override=False,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug("Ignoring ArtifactRepository list_artifacts error for %s: %s", tid, exc)
+                    logger.warning(
+                        "Failed to list ArtifactRepository rows while assembling worker handoff packet. "
+                        "event=worker_handoff_store_read_failed store=artifact_repository task_id=%s error=%s",
+                        tid,
+                        exc,
+                    )
                     rows = []
                 for row in rows or ():
-                    aid = str(getattr(row, "artifact_id", "") or "").strip()[:128]
-                    if not aid or aid in artifacts_by_id:
-                        continue
-                    row_owner = str(getattr(row, "owner_canonical_user_id", "") or "").strip() or None
-                    if row_owner is not None and row_owner != clean_person:
-                        continue
-                    meta = getattr(row, "metadata", None)
-                    meta_map = meta if isinstance(meta, Mapping) else {}
-                    artifacts_by_id[aid] = HandoffArtifactHandleV1(
+                    repo_rows.append((tid, row))
+            repo_rows.sort(
+                key=lambda pair: (
+                    str(getattr(pair[1], "created_at_utc", "") or ""),
+                    str(getattr(pair[1], "artifact_id", "") or ""),
+                ),
+                reverse=True,
+            )
+            for tid, row in repo_rows:
+                row_owner = str(getattr(row, "owner_canonical_user_id", "") or "").strip() or None
+                if row_owner is not None and row_owner != clean_person:
+                    continue
+                aid = _validated_artifact_id(
+                    getattr(row, "artifact_id", None),
+                    source="artifact_repository",
+                    task_id=tid,
+                    logger=logger,
+                )
+                if aid is None:
+                    continue
+                meta = getattr(row, "metadata", None)
+                meta_map = meta if isinstance(meta, Mapping) else {}
+                _merge_artifact_handle(
+                    ordered,
+                    HandoffArtifactHandleV1(
                         artifact_id=aid,
                         label=_clean_text(getattr(row, "artifact_kind", None), max_chars=64) or None,
                         storage_path=_safe_relative_path(getattr(row, "storage_path", None), scope=scope),
                         media_type=_clean_text(getattr(row, "media_type", None), max_chars=100) or None,
                         sha256=_clean_text(getattr(row, "sha256", None), max_chars=128) or None,
                         summary=_clean_text(meta_map.get("summary") or meta_map.get("title"), max_chars=160) or None,
-                    )
-                    if len(artifacts_by_id) >= MAX_HANDOFF_ARTIFACTS:
-                        break
+                    ),
+                )
 
-    for att in subtask_attachments or ():
-        if len(artifacts_by_id) >= MAX_HANDOFF_ARTIFACTS:
-            break
-        aid = str(getattr(att, "attachment_id", "") or "").strip()[:128]
-        if not aid or aid in artifacts_by_id:
-            continue
-        artifacts_by_id[aid] = HandoffArtifactHandleV1(
-            artifact_id=aid,
-            label="attachment",
-            storage_path=_safe_relative_path(getattr(att, "storage_path", None), scope=scope),
-            media_type=_clean_text(getattr(att, "mime_type", None), max_chars=100) or None,
-            sha256=_clean_text(getattr(att, "sha256", None), max_chars=128) or None,
-            summary=_clean_text(getattr(att, "filename", None), max_chars=160) or None,
-        )
+    # 3. WorkLedger A<n> labels (already sorted newest-first); also merges into existing IDs.
+    for handle in ledger_artifacts:
+        _merge_artifact_handle(ordered, handle)
 
+    # 4. Parent handoff packet handles fill any remaining slots (or merge missing metadata).
     if parent_handoff_packet is not None:
         for handle in parent_handoff_packet.artifact_handles:
-            if len(artifacts_by_id) >= MAX_HANDOFF_ARTIFACTS:
-                break
-            if handle.artifact_id not in artifacts_by_id:
-                artifacts_by_id[handle.artifact_id] = handle
+            _merge_artifact_handle(ordered, handle)
 
-    ordered = sorted(artifacts_by_id.values(), key=lambda h: (h.label or "", h.artifact_id))
-    return tuple(ordered[:MAX_HANDOFF_ARTIFACTS])
+    return tuple(list(ordered.values())[:MAX_HANDOFF_ARTIFACTS])
 
 
 def _build_workspace_anchor(
@@ -539,6 +863,105 @@ def _build_workspace_anchor(
         git_branch=_clean_text(branch, max_chars=120) or None,
         head_sha=_clean_text(head_sha, max_chars=64) or None,
     )
+
+
+def _strip_assignment_tail(contract_text: str) -> str:
+    marker = " | Assignment:"
+    idx = contract_text.find(marker)
+    if idx >= 0:
+        return contract_text[:idx].strip()
+    if contract_text.startswith("Assignment:"):
+        return ""
+    return contract_text.strip()
+
+
+def _collect_plan_or_digest_items(
+    source_obj: Any,
+    *,
+    clarifications: list[str],
+    seen_clarifications: set[str],
+    rejected: list[str],
+    seen_rejected: set[str],
+) -> None:
+    """Append newest rejected plan items and resolved unknowns from a PlanRecord or ExecutionDigest."""
+
+    if source_obj is None:
+        return
+    for item in reversed(list(getattr(source_obj, "plan_items", None) or ())):
+        status_val = str(getattr(getattr(item, "status", None), "value", getattr(item, "status", "")) or "").lower()
+        if status_val in _REJECTED_STATES:
+            title = _clean_text(getattr(item, "title", ""), max_chars=120)
+            detail = _clean_text(getattr(item, "status_detail", None) or getattr(item, "resolution_summary", None), max_chars=100)
+            entry = f"{title} ({status_val}: {detail})" if detail else f"{title} ({status_val})"
+            _append_unique(
+                rejected,
+                seen_rejected,
+                entry[:MAX_HANDOFF_REJECTED_CHARS],
+                limit=MAX_HANDOFF_REJECTED_APPROACHES,
+            )
+    for unk in reversed(list(getattr(source_obj, "unknowns", None) or ())):
+        status_val = str(getattr(getattr(unk, "status", None), "value", getattr(unk, "status", "")) or "").lower()
+        if status_val == "resolved":
+            summ = _clean_text(getattr(unk, "summary", ""), max_chars=95)
+            res = _clean_text(getattr(unk, "resolution_summary", None), max_chars=135)
+            if summ and res:
+                entry = f"{summ} -> {res}"
+                _append_unique(
+                    clarifications,
+                    seen_clarifications,
+                    entry[:MAX_HANDOFF_CLARIFICATION_CHARS],
+                    limit=MAX_HANDOFF_CLARIFICATIONS,
+                )
+
+
+def _compose_contract_summary(
+    *,
+    intent_clause: Optional[str],
+    objective_clause: Optional[str],
+    constraints_clause: Optional[str],
+    plan_clause: Optional[str],
+    assignment_clause: Optional[str],
+) -> str:
+    """Compose a bounded ``contract_summary`` giving assignment and constraints reserved shares."""
+
+    parts: list[str] = []
+    if intent_clause:
+        parts.append(intent_clause)
+    if objective_clause:
+        parts.append(objective_clause)
+    if constraints_clause:
+        parts.append(constraints_clause)
+    if plan_clause:
+        parts.append(plan_clause)
+    if assignment_clause:
+        parts.append(assignment_clause)
+
+    joined = " | ".join(parts)
+    if not joined:
+        return "Execute delegated task."
+    if len(joined) <= MAX_HANDOFF_CONTRACT_CHARS:
+        return joined
+
+    # Preserve assignment and constraints first by trimming lower-priority clauses proportionally.
+    budget_map: list[tuple[Optional[str], int]] = [
+        (intent_clause, 260),
+        (objective_clause, 180),
+        (constraints_clause, 200),
+        (plan_clause, 100),
+        (assignment_clause, 320),
+    ]
+    compact: list[str] = []
+    for clause, cap in budget_map:
+        if not clause:
+            continue
+        if len(clause) > cap:
+            compact.append(clause[: cap - 1].rstrip() + "…")
+        else:
+            compact.append(clause)
+    out = " | ".join(compact)
+    if len(out) > MAX_HANDOFF_CONTRACT_CHARS:
+        out = out[: MAX_HANDOFF_CONTRACT_CHARS - 1].rstrip() + "…"
+    return out
 
 
 def assemble_worker_handoff_packet(
@@ -581,37 +1004,35 @@ def assemble_worker_handoff_packet(
     seen_clarifications: set[str] = set()
     rejected: list[str] = []
     seen_rejected: set[str] = set()
-    artifacts_by_id: dict[str, HandoffArtifactHandleV1] = {}
 
-    intent_version, ledger_intent_text = _collect_ledger_fields(
+    ledger_intent_version, ledger_intent_text, ledger_artifacts = _collect_ledger_fields(
         work_ledger,
         task_ids=lookup_task_ids,
         clarifications=clarifications,
         seen_clarifications=seen_clarifications,
         rejected=rejected,
         seen_rejected=seen_rejected,
-        artifacts_by_id=artifacts_by_id,
         scope=workspace_scope,
         logger=log,
     )
-    if parent_handoff_packet is not None:
-        intent_version = max(intent_version, int(parent_handoff_packet.intent_version or 0))
-        for item in parent_handoff_packet.non_goals:
-            _append_unique(non_goals, seen_non_goals, _clean_text(item, max_chars=MAX_HANDOFF_NON_GOAL_CHARS), limit=MAX_HANDOFF_NON_GOALS)
-        for item in parent_handoff_packet.resolved_clarifications:
-            _append_unique(clarifications, seen_clarifications, _clean_text(item, max_chars=MAX_HANDOFF_CLARIFICATION_CHARS), limit=MAX_HANDOFF_CLARIFICATIONS)
-        for item in parent_handoff_packet.rejected_approaches:
-            _append_unique(rejected, seen_rejected, _clean_text(item, max_chars=MAX_HANDOFF_REJECTED_CHARS), limit=MAX_HANDOFF_REJECTED_APPROACHES)
 
-    requested_obj_id = objective_id or (
-        parent_handoff_packet.objective_id if parent_handoff_packet is not None else None
+    explicit_obj_id = str(objective_id or "").strip() or None
+    parent_pkt_obj_id = (
+        str(parent_handoff_packet.objective_id or "").strip() or None
+        if parent_handoff_packet is not None
+        else None
     )
+    requested_obj_id = explicit_obj_id or parent_pkt_obj_id
+    came_from_parent_packet = bool(parent_pkt_obj_id and requested_obj_id == parent_pkt_obj_id)
+
     objective, authorized_obj_id, objective_refused = _load_authorized_objective(
         objective_repository,
         objective_id=requested_obj_id,
+        from_parent_packet=came_from_parent_packet,
         team_id=team_id,
         owner_agent_id=owner_agent_id,
         verified_person=verified_person,
+        task_id=clean_parent,
         logger=log,
     )
     plan = _load_authorized_plan(
@@ -625,68 +1046,104 @@ def assemble_worker_handoff_packet(
         logger=log,
     )
 
-    contract_parts: list[str] = []
-    if ledger_intent_text:
-        contract_parts.append(f"Intent: {ledger_intent_text}")
+    # Derive intent_version and intent/parent-contract clause from the SAME authoritative source
+    # so nested packets never combine a parent intent_version with an empty parent contract.
+    intent_version = 0
+    intent_clause: Optional[str] = None
+    if ledger_intent_text and (
+        parent_handoff_packet is None or ledger_intent_version >= int(parent_handoff_packet.intent_version or 0)
+    ):
+        intent_version = ledger_intent_version
+        intent_clause = f"Intent: {_clean_text(ledger_intent_text, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
+    elif parent_handoff_packet is not None:
+        parent_base = _strip_assignment_tail(parent_handoff_packet.contract_summary)
+        if parent_base:
+            intent_version = int(parent_handoff_packet.intent_version or 0)
+            intent_clause = f"Parent contract: {_clean_text(parent_base, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
+        elif ledger_intent_text:
+            intent_version = ledger_intent_version
+            intent_clause = f"Intent: {_clean_text(ledger_intent_text, max_chars=_CONTRACT_INTENT_MAX_CHARS)}"
+
+    objective_clause: Optional[str] = None
+    constraints_clause: Optional[str] = None
     if objective is not None:
-        outcome = _clean_text(getattr(objective, "desired_outcome", None), max_chars=300)
+        outcome = _clean_text(getattr(objective, "desired_outcome", None), max_chars=_CONTRACT_OBJECTIVE_MAX_CHARS)
         if outcome:
-            contract_parts.append(f"Objective: {outcome}")
+            objective_clause = f"Objective: {outcome}"
         constraints = [
-            _clean_text(c, max_chars=160)
+            _clean_text(c, max_chars=90)
             for c in (getattr(objective, "constraints", None) or ())
-            if _clean_text(c, max_chars=160)
+            if _clean_text(c, max_chars=90)
         ]
         if constraints:
-            contract_parts.append("Constraints: " + "; ".join(constraints[:4]))
+            joined_constraints = "; ".join(constraints[:4])
+            if len(joined_constraints) > _CONTRACT_CONSTRAINTS_MAX_CHARS:
+                joined_constraints = joined_constraints[: _CONTRACT_CONSTRAINTS_MAX_CHARS - 1].rstrip() + "…"
+            constraints_clause = f"Constraints: {joined_constraints}"
         for ng in getattr(objective, "non_goals", None) or ():
-            _append_unique(non_goals, seen_non_goals, _clean_text(ng, max_chars=MAX_HANDOFF_NON_GOAL_CHARS), limit=MAX_HANDOFF_NON_GOALS)
+            _append_unique(
+                non_goals,
+                seen_non_goals,
+                _clean_text(ng, max_chars=MAX_HANDOFF_NON_GOAL_CHARS),
+                limit=MAX_HANDOFF_NON_GOALS,
+            )
 
+    plan_clause: Optional[str] = None
     if plan is not None:
-        plan_goal = _clean_text(getattr(plan, "goal_summary", None), max_chars=240)
-        if plan_goal and plan_goal not in " ".join(contract_parts):
-            contract_parts.append(f"Plan: {plan_goal}")
-        for item in getattr(plan, "plan_items", None) or ():
-            status_val = str(getattr(getattr(item, "status", None), "value", getattr(item, "status", "")) or "").lower()
-            if status_val in _REJECTED_STATES:
-                title = _clean_text(getattr(item, "title", ""), max_chars=120)
-                detail = _clean_text(getattr(item, "status_detail", None) or getattr(item, "resolution_summary", None), max_chars=100)
-                entry = f"{title} ({status_val}: {detail})" if detail else f"{title} ({status_val})"
-                _append_unique(rejected, seen_rejected, entry[:MAX_HANDOFF_REJECTED_CHARS], limit=MAX_HANDOFF_REJECTED_APPROACHES)
-        for unk in getattr(plan, "unknowns", None) or ():
-            status_val = str(getattr(getattr(unk, "status", None), "value", getattr(unk, "status", "")) or "").lower()
-            if status_val == "resolved":
-                summ = _clean_text(getattr(unk, "summary", ""), max_chars=100)
-                res = _clean_text(getattr(unk, "resolution_summary", None), max_chars=120)
-                entry = f"{summ} -> {res}" if (summ and res) else (res or summ)
-                _append_unique(clarifications, seen_clarifications, entry[:MAX_HANDOFF_CLARIFICATION_CHARS], limit=MAX_HANDOFF_CLARIFICATIONS)
+        plan_goal = _clean_text(getattr(plan, "goal_summary", None), max_chars=_CONTRACT_PLAN_MAX_CHARS)
+        if plan_goal and plan_goal not in f"{intent_clause or ''} {objective_clause or ''}":
+            plan_clause = f"Plan: {plan_goal}"
+        _collect_plan_or_digest_items(
+            plan,
+            clarifications=clarifications,
+            seen_clarifications=seen_clarifications,
+            rejected=rejected,
+            seen_rejected=seen_rejected,
+        )
 
     if parent_task is not None and getattr(parent_task, "execution_digest", None) is not None:
-        digest = parent_task.execution_digest
-        for item in getattr(digest, "plan_items", None) or ():
-            status_val = str(getattr(getattr(item, "status", None), "value", getattr(item, "status", "")) or "").lower()
-            if status_val in _REJECTED_STATES:
-                title = _clean_text(getattr(item, "title", ""), max_chars=120)
-                detail = _clean_text(getattr(item, "status_detail", None) or getattr(item, "resolution_summary", None), max_chars=100)
-                entry = f"{title} ({status_val}: {detail})" if detail else f"{title} ({status_val})"
-                _append_unique(rejected, seen_rejected, entry[:MAX_HANDOFF_REJECTED_CHARS], limit=MAX_HANDOFF_REJECTED_APPROACHES)
-        for unk in getattr(digest, "unknowns", None) or ():
-            status_val = str(getattr(getattr(unk, "status", None), "value", getattr(unk, "status", "")) or "").lower()
-            if status_val == "resolved":
-                summ = _clean_text(getattr(unk, "summary", ""), max_chars=100)
-                res = _clean_text(getattr(unk, "resolution_summary", None), max_chars=120)
-                entry = f"{summ} -> {res}" if (summ and res) else (res or summ)
-                _append_unique(clarifications, seen_clarifications, entry[:MAX_HANDOFF_CLARIFICATION_CHARS], limit=MAX_HANDOFF_CLARIFICATIONS)
+        _collect_plan_or_digest_items(
+            parent_task.execution_digest,
+            clarifications=clarifications,
+            seen_clarifications=seen_clarifications,
+            rejected=rejected,
+            seen_rejected=seen_rejected,
+        )
 
-    clean_instructions = _clean_text(instructions, max_chars=520)
-    if clean_instructions and (not contract_parts or clean_instructions not in " ".join(contract_parts)):
-        contract_parts.append(f"Assignment: {clean_instructions}")
+    # Backfill remaining capacity from parent_handoff_packet AFTER newer local store entries.
+    if parent_handoff_packet is not None:
+        for item in parent_handoff_packet.non_goals:
+            _append_unique(
+                non_goals,
+                seen_non_goals,
+                _clean_text(item, max_chars=MAX_HANDOFF_NON_GOAL_CHARS),
+                limit=MAX_HANDOFF_NON_GOALS,
+            )
+        for item in parent_handoff_packet.resolved_clarifications:
+            _append_unique(
+                clarifications,
+                seen_clarifications,
+                _clean_text(item, max_chars=MAX_HANDOFF_CLARIFICATION_CHARS),
+                limit=MAX_HANDOFF_CLARIFICATIONS,
+            )
+        for item in parent_handoff_packet.rejected_approaches:
+            _append_unique(
+                rejected,
+                seen_rejected,
+                _clean_text(item, max_chars=MAX_HANDOFF_REJECTED_CHARS),
+                limit=MAX_HANDOFF_REJECTED_APPROACHES,
+            )
 
-    contract_summary = " | ".join(part for part in contract_parts if part)
-    if not contract_summary:
-        contract_summary = "Execute delegated task."
-    if len(contract_summary) > MAX_HANDOFF_CONTRACT_CHARS:
-        contract_summary = contract_summary[: MAX_HANDOFF_CONTRACT_CHARS - 1].rstrip() + "…"
+    clean_instructions = _clean_text(instructions, max_chars=_CONTRACT_ASSIGNMENT_MAX_CHARS)
+    assignment_clause = f"Assignment: {clean_instructions}" if clean_instructions else None
+
+    contract_summary = _compose_contract_summary(
+        intent_clause=intent_clause,
+        objective_clause=objective_clause,
+        constraints_clause=constraints_clause,
+        plan_clause=plan_clause,
+        assignment_clause=assignment_clause,
+    )
 
     artifact_handles = _collect_artifact_handles(
         artifact_repository=artifact_repository,
@@ -694,11 +1151,12 @@ def assemble_worker_handoff_packet(
         verified_person=verified_person,
         task_ids=lookup_task_ids,
         subtask_attachments=subtask_attachments,
+        ledger_artifacts=ledger_artifacts,
         parent_handoff_packet=parent_handoff_packet,
-        artifacts_by_id=artifacts_by_id,
         scope=workspace_scope,
         logger=log,
     )
+
     anchor_hints: list[str] = []
     if parent_handoff_packet is not None and parent_handoff_packet.workspace_anchor is not None:
         if parent_handoff_packet.workspace_anchor.repo_rel_path:
@@ -879,6 +1337,7 @@ def propagate_handoff_packet_taint(
 
 
 __all__ = [
+    "WorkerHandoffAssemblyError",
     "assemble_worker_handoff_packet",
     "propagate_handoff_packet_taint",
     "render_worker_handoff_packet",

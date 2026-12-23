@@ -2055,6 +2055,18 @@ async def handle_task_request(
             self, task_request, msg_header, normalized_meta, conversation_admitted=not defer_pool_root_turn_admission,
         )
         return await _record_standalone_replay(replay_ledger, replay_admission)
+    if (
+        task_request.worker_handoff_packet is not None
+        and task_request.worker_handoff_packet.inherited_taint.external_content_tainted
+    ):
+        from custom_agents.context_engine.worker_handoff import propagate_handoff_packet_taint
+
+        await asyncio.to_thread(
+            propagate_handoff_packet_taint,
+            self,
+            packet=task_request.worker_handoff_packet,
+            task_id=task_request.task_id,
+        )
     defer_takeover = bool(protocol1_custody and awaiting_custody)
     redispatch_ok = (
         await apply_redispatch_notice(

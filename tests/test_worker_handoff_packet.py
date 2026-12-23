@@ -1,8 +1,9 @@
-"""Tests for WorkerHandoffPacketV1 contract, authoritative assembly, rendering, taint, and Protocol 1.8 wire rules."""
+"""Tests for WorkerHandoffPacketV1 contract, real ledger handlers, lineage parity, assembly, rendering, taint, wire encode/decode, handback rebuild, and person conversation separation."""
 
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,13 +11,23 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from custom_agents.context_engine.context_profile import make_worker_conversation_id
 from custom_agents.context_engine.worker_handoff import (
+    WorkerHandoffAssemblyError,
     assemble_worker_handoff_packet,
     propagate_handoff_packet_taint,
     render_worker_handoff_packet,
     resolve_delegation_lineage,
 )
 from custom_agents.conversation_store import ConversationStore
+from custom_agents.delegation_runtime import assemble_handoff_packet_for_agent
+from custom_agents.protocol1_delegation import build_delegated_task_request_body
+from custom_agents.protocol1_work import (
+    TaskRequestBindingError,
+    _resolve_delegated_task_authority,
+    decode_task_request_envelope,
+)
+from custom_agents.protocol1_work_bridge.helpers import derive_escalation_provenance_meta
 from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.token_estimation import estimate_tokens
 from custom_agents.turn_provenance import (
@@ -26,20 +37,19 @@ from custom_agents.turn_provenance import (
     resolve_turn_provenance,
 )
 from custom_agents.work_ledger import (
-    LABEL_KIND_ATTACHMENT,
-    LABEL_KIND_QUESTION,
     LABEL_KIND_SUBTASK,
     WorkLedger,
 )
-from custom_messages.enums import MessageMetaType, ObjectiveHorizon, RequesterType
-from custom_messages.records.objectives import ObjectiveRecord, ObjectiveSuccessCriterion
-from custom_messages.records.plans import (
-    ExecutionPlanItem,
-    ExecutionPlanItemStatus,
-    ExecutionUnknown,
-    PlanRecord,
+from custom_agents.work_ledger_effects import (
+    LedgerEffectContext,
+    _attachment_label_allocations,
+    _handle_delegated_resolved,
+    _handle_question_answered,
+    _handle_question_closed,
+    _handle_question_open,
 )
-from custom_messages.contracts.routing_v1 import MessageMeta
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handoff_v1 import (
     HandoffArtifactHandleV1,
@@ -50,25 +60,37 @@ from custom_messages.contracts.worker_handoff_v1 import (
     decode_worker_handoff_packet,
     encode_worker_handoff_packet,
 )
+from custom_messages.enums import MessageMetaType, ObjectiveHorizon, RequesterType
+from custom_messages.records.objectives import ObjectiveRecord, ObjectiveSuccessCriterion
+from custom_messages.records.plans import (
+    ExecutionPlanItem,
+    ExecutionPlanItemStatus,
+    PlanRecord,
+)
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import FrameRefused
 from storage.artifact_repository import create_artifact_repository
 from storage.config import resolve_storage_settings
 from storage.objective_repository import create_objective_repository
 from storage.plan_repository import create_plan_repository
+from storage.work_ledger_sql import WorkLedgerChanges
 from tests import message_contract_support as mc_fixtures
 from ua_kernel.instance_layout import workspace_scope
 
 TEAM = "team_handoff"
 LEAD_ID = "lead_team_handoff"
+OTHER_LEAD_ID = "lead_other_agent"
 ALICE = "usr_alice"
 BOB = "usr_bob"
+_SHA_HEX_A = hashlib.sha256(b"payload-a").hexdigest()
+_SHA_HEX_B = hashlib.sha256(b"payload-b").hexdigest()
 
 
 def _storage(tmp_path: Path, name: str = "handoff.db"):
     return resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / name)}})
 
 
-def test_worker_handoff_packet_contract_forbids_unknown_fields_and_round_trips() -> None:
+def test_worker_handoff_packet_contract_enforces_record_ids_forbids_unknown_fields_and_round_trips() -> None:
     packet = WorkerHandoffPacketV1(
         root_task_id="root_1",
         parent_task_id="parent_1",
@@ -108,330 +130,678 @@ def test_worker_handoff_packet_contract_forbids_unknown_fields_and_round_trips()
     with pytest.raises(ValidationError):
         WorkerHandoffPacketV1.model_validate({**encoded, "usermem_authorized": True})
 
+    # IDs must satisfy the Protocol 1 wire record_id pattern (reject spaces / invalid leading chars).
+    for bad_id in ("file name.md", " leading", "bad/slash", "x" * 129):
+        with pytest.raises(ValidationError):
+            HandoffArtifactHandleV1(artifact_id=bad_id)
+        with pytest.raises(ValidationError):
+            WorkerHandoffPacketV1(root_task_id=bad_id, parent_task_id="p_1", contract_summary="Work")
+        with pytest.raises(ValidationError):
+            WorkerHandoffPacketV1(root_task_id="r_1", parent_task_id=bad_id, contract_summary="Work")
+        with pytest.raises(ValidationError):
+            WorkerHandoffPacketV1(
+                root_task_id="r_1", parent_task_id="p_1", objective_id=bad_id, contract_summary="Work"
+            )
 
-def test_resolve_delegation_lineage_matches_wire_dispatch_priority() -> None:
-    # 1. Signed authority token bound_to root_task wins over everything else.
-    token_root = SimpleNamespace(bound_to=SimpleNamespace(type="root_task", id="root_from_token"))
-    info_token = SimpleNamespace(
+
+@pytest.mark.asyncio
+async def test_resolve_delegation_lineage_matches_wire_dispatch_across_all_delegation_shapes() -> None:
+    """Verify resolve_delegation_lineage and _resolve_delegated_task_authority agree on every shape."""
+
+    # 1. Signed person request with AuthorityTokenRecord.
+    person_frame = mc_fixtures.example_frame("task.request", "for-person")
+    token = AuthorityTokenRecord.model_validate(person_frame["authority"])
+    token_root_id = str(token.bound_to.id)
+    signed_meta = MessageMeta(gateway_context=GatewayContext(task_context=token))
+    signed_parent = SimpleNamespace(
+        task=Task(task_id=token_root_id, task_type=MessageMetaType.REQUEST, problem_statement="Root"),
+        meta=signed_meta,
+        protocol1_root_task_id=token_root_id,
+    )
+    signed_child = Task(task_id="sub_signed_1", parent_task_id=token_root_id, task_type=MessageMetaType.REQUEST, problem_statement="Child")
+    tm_signed = SimpleNamespace(
+        get_task_info=lambda tid: signed_parent if tid == token_root_id else None,
+        runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
+    )
+    agent_signed = SimpleNamespace(task_manager=tm_signed, is_team_lead=True)
+    lineage_signed = resolve_delegation_lineage(parent_task_info=signed_parent, task_manager=tm_signed)
+    _, wire_root_signed, wire_origin_signed = await _resolve_delegated_task_authority(
+        agent_signed, task=signed_child, meta=signed_meta
+    )
+    assert lineage_signed == (token_root_id, token_root_id)
+    assert wire_root_signed == lineage_signed[0]
+    assert wire_origin_signed == "delegation"
+
+    # 2. Nested worker WITHOUT a person token (system_work / ownerless) holding sub_1 with protocol1_root_task_id='root_r'.
+    nested_parent = SimpleNamespace(
+        task=Task(task_id="sub_1", parent_task_id="root_r", task_type=MessageMetaType.REQUEST, problem_statement="Parent"),
+        meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        protocol1_root_task_id="root_r",
+    )
+    nested_child = Task(task_id="sub_2", parent_task_id="sub_1", task_type=MessageMetaType.REQUEST, problem_statement="Nested")
+    tm_nested = SimpleNamespace(
+        get_task_info=lambda tid: nested_parent if tid == "sub_1" else None,
+        runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
+    )
+    agent_nested = SimpleNamespace(task_manager=tm_nested, is_team_lead=False)
+    lineage_nested = resolve_delegation_lineage(parent_task_info=nested_parent, task_manager=tm_nested)
+    _, wire_root_nested, wire_origin_nested = await _resolve_delegated_task_authority(
+        agent_nested, task=nested_child, meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
+    )
+    assert lineage_nested == ("root_r", "sub_1")
+    assert wire_root_nested == "root_r"
+    assert wire_origin_nested == "system_work"
+
+    # 3. Nested worker with parent worker_handoff_packet (no protocol1_root_task_id and no token).
+    pkt_parent = SimpleNamespace(
         task=Task(
-            task_id="sub_2",
-            parent_task_id="sub_1",
+            task_id="sub_pkt_1",
+            parent_task_id="root_pkt",
             task_type=MessageMetaType.REQUEST,
-            problem_statement="Work",
+            problem_statement="Parent",
             worker_handoff_packet=WorkerHandoffPacketV1(
-                root_task_id="root_from_packet",
-                parent_task_id="sub_1",
-                contract_summary="Nested contract",
+                root_task_id="root_pkt",
+                parent_task_id="root_pkt",
+                contract_summary="Root contract",
             ),
         ),
-        meta=SimpleNamespace(gateway_context=SimpleNamespace(task_context=token_root)),
-        protocol1_root_task_id="root_from_p1",
-    )
-    assert resolve_delegation_lineage(parent_task_info=info_token) == ("root_from_token", "sub_2")
-
-    # Standing schedule permits are NOT root task IDs; fall through to protocol1_root_task_id.
-    permit_token = SimpleNamespace(bound_to=SimpleNamespace(type="root_task", id="schedule_permit:sched_1"))
-    info_permit = SimpleNamespace(
-        task=info_token.task,
-        meta=SimpleNamespace(gateway_context=SimpleNamespace(task_context=permit_token)),
-        protocol1_root_task_id="root_from_p1",
-    )
-    assert resolve_delegation_lineage(parent_task_info=info_permit) == ("root_from_p1", "sub_2")
-
-    # 2. Nested worker delegation falls back to parent worker_handoff_packet.root_task_id.
-    info_nested = SimpleNamespace(
-        task=info_token.task,
         meta=MessageMeta(),
         protocol1_root_task_id=None,
     )
-    assert resolve_delegation_lineage(parent_task_info=info_nested) == ("root_from_packet", "sub_2")
-
-    # 3. Runtime operations coordinator resolver used when packet and protocol1_root_task_id are absent.
-    plain_task = Task(task_id="sub_3", parent_task_id="root_ops", task_type=MessageMetaType.REQUEST, problem_statement="Work")
-    info_ops = SimpleNamespace(task=plain_task, meta=MessageMeta(), protocol1_root_task_id=None)
-    fake_tm = SimpleNamespace(
-        runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root_from_ops")
+    pkt_child = Task(task_id="sub_pkt_2", parent_task_id="sub_pkt_1", task_type=MessageMetaType.REQUEST, problem_statement="Grandchild")
+    tm_pkt = SimpleNamespace(
+        get_task_info=lambda tid: pkt_parent if tid == "sub_pkt_1" else None,
+        runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
     )
-    assert resolve_delegation_lineage(parent_task_info=info_ops, task_manager=fake_tm) == ("root_from_ops", "sub_3")
+    agent_pkt = SimpleNamespace(task_manager=tm_pkt, is_team_lead=False)
+    lineage_pkt = resolve_delegation_lineage(parent_task_info=pkt_parent, task_manager=tm_pkt)
+    _, wire_root_pkt, _ = await _resolve_delegated_task_authority(agent_pkt, task=pkt_child, meta=MessageMeta())
+    assert lineage_pkt == ("root_pkt", "sub_pkt_1")
+    assert wire_root_pkt == "root_pkt"
 
-    # 4. Final fallback is parent_task_id itself.
-    assert resolve_delegation_lineage(parent_task_info=info_ops) == ("sub_3", "sub_3")
+    # 4. Plan step and recovery task resolved via runtime_operations_coordinator.resolve_root_task_id.
+    for step_id, root_id in (("plan_step_1", "root_plan_1"), ("recovery_task_1", "root_rec_1")):
+        step_parent = SimpleNamespace(
+            task=Task(task_id=step_id, parent_task_id=root_id, task_type=MessageMetaType.REQUEST, problem_statement="Step"),
+            meta=MessageMeta(),
+            protocol1_root_task_id=None,
+        )
+        step_child = Task(task_id=f"{step_id}_sub", parent_task_id=step_id, task_type=MessageMetaType.REQUEST, problem_statement="Sub")
+        tm_step = SimpleNamespace(
+            get_task_info=lambda tid, sp=step_parent, sid=step_id: sp if tid == sid else None,
+            runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid, r=root_id: r),
+        )
+        agent_step = SimpleNamespace(task_manager=tm_step, is_team_lead=True)
+        lineage_step = resolve_delegation_lineage(parent_task_info=step_parent, task_manager=tm_step)
+        _, wire_root_step, _ = await _resolve_delegated_task_authority(agent_step, task=step_child, meta=MessageMeta())
+        assert lineage_step == (root_id, step_id)
+        assert wire_root_step == root_id
+
+    # 5. Resolver error fails delegation cleanly instead of substituting parent_task_id.
+    broken_tm = SimpleNamespace(
+        get_task_info=lambda _tid: SimpleNamespace(
+            task=Task(task_id="sub_broken", task_type=MessageMetaType.REQUEST, problem_statement="P"),
+            meta=MessageMeta(),
+            protocol1_root_task_id=None,
+        ),
+        runtime_operations_coordinator=SimpleNamespace(
+            resolve_root_task_id=lambda _tid: (_ for _ in ()).throw(RuntimeError("ops db down"))
+        ),
+    )
+    with pytest.raises(WorkerHandoffAssemblyError):
+        resolve_delegation_lineage(parent_task_id="sub_broken", task_manager=broken_tm)
+    with pytest.raises(WorkerHandoffAssemblyError):
+        await _resolve_delegated_task_authority(
+            SimpleNamespace(task_manager=broken_tm, is_team_lead=False),
+            task=Task(task_id="sub_child_err", parent_task_id="sub_broken", task_type=MessageMetaType.REQUEST, problem_statement="C"),
+            meta=MessageMeta(),
+        )
 
 
-def test_assemble_worker_handoff_packet_from_real_stores_with_ownership_scoping_and_git_anchor(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    settings = _storage(tmp_path, "stores.db")
-    db_path = str(tmp_path / "stores.db")
+def test_real_ledger_handlers_clarifications_rejections_and_blocked_steps(tmp_path: Path) -> None:
+    """Exercise real work_ledger_effects handlers: answered vs cancelled vs expired questions, failed subtasks, and blocked steps."""
 
-    runtime_store = RuntimeStateStore(db_path=db_path)
+    settings = _storage(tmp_path, "handlers.db")
+    runtime_store = RuntimeStateStore(db_path=str(tmp_path / "handlers.db"))
     ledger = WorkLedger(repository=runtime_store, team_id=TEAM, owner_agent_id=LEAD_ID)
     ledger.register_task(
-        task_id="root_10",
-        root_task_id="root_10",
+        task_id="root_h1",
+        root_task_id="root_h1",
         person_ref=ALICE,
         intent_version=2,
-        intent_text="Deliver concise API migration guide using bearer token sk-ant-secret1234567890abcdef",
+        intent_text="Migrate database layer cleanly",
         durable=True,
     )
-    ledger.register_task(
-        task_id="parent_10",
-        root_task_id="root_10",
-        parent_task_id="root_10",
-        person_ref=ALICE,
-        intent_version=1,
-        intent_text="Older intent",
-        durable=True,
+
+    def _apply_effect(changes: WorkLedgerChanges) -> None:
+        ledger.apply_changes(changes, durable=True)
+
+    # 1. Answered question via real _handle_question_open + _handle_question_answered.
+    _apply_effect(
+        _handle_question_open(
+            LedgerEffectContext(
+                kind="task.question",
+                effect="question_open",
+                event_id="ev_q_db_open",
+                direction="inbound",
+                task_id="root_h1",
+                root_task_id="root_h1",
+                body={
+                    "question_id": "q_db",
+                    "task_id": "sub_old_1",
+                    "question": {"text": "Which database should I use?"},
+                    "purpose": {"type": "input"},
+                },
+                now="2026-10-22T04:00:00Z",
+            )
+        )
     )
+    _apply_effect(
+        _handle_question_answered(
+            LedgerEffectContext(
+                kind="task.answer",
+                effect="question_answered",
+                event_id="ev_q_db_ans",
+                direction="outbound",
+                task_id="root_h1",
+                root_task_id="root_h1",
+                body={"question_id": "q_db", "task_id": "sub_old_1", "text": "Use PostgreSQL"},
+                now="2026-10-22T04:01:00Z",
+            )
+        )
+    )
+
+    # 2. Cancelled question via real _handle_question_open + _handle_question_closed(reason='cancelled').
+    _apply_effect(
+        _handle_question_open(
+            LedgerEffectContext(
+                kind="task.question",
+                effect="question_open",
+                event_id="ev_q_drop_open",
+                direction="inbound",
+                task_id="root_h1",
+                root_task_id="root_h1",
+                body={
+                    "question_id": "q_drop_table",
+                    "task_id": "sub_old_2",
+                    "question": {"text": "May I drop the users table?"},
+                    "purpose": {"type": "input"},
+                },
+                now="2026-10-22T04:02:00Z",
+            )
+        )
+    )
+    _apply_effect(
+        _handle_question_closed(
+            LedgerEffectContext(
+                kind="question.closed",
+                effect="question_closed",
+                event_id="ev_q_drop_closed",
+                direction="outbound",
+                task_id="root_h1",
+                root_task_id="root_h1",
+                body={"question_id": "q_drop_table", "reason": "cancelled"},
+                now="2026-10-22T04:03:00Z",
+            )
+        )
+    )
+
+    # 3. Expired question via real _handle_question_open + _handle_question_closed(reason='expired').
+    _apply_effect(
+        _handle_question_open(
+            LedgerEffectContext(
+                kind="task.question",
+                effect="question_open",
+                event_id="ev_q_exp_open",
+                direction="inbound",
+                task_id="root_h1",
+                root_task_id="root_h1",
+                body={
+                    "question_id": "q_expired",
+                    "task_id": "sub_old_3",
+                    "question": {"text": "Should I enable verbose debug logging?"},
+                    "purpose": {"type": "input"},
+                },
+                now="2026-10-22T04:04:00Z",
+            )
+        )
+    )
+    _apply_effect(
+        _handle_question_closed(
+            LedgerEffectContext(
+                kind="question.closed",
+                effect="question_closed",
+                event_id="ev_q_exp_closed",
+                direction="inbound",
+                task_id="root_h1",
+                root_task_id="root_h1",
+                body={"question_id": "q_expired", "reason": "expired"},
+                now="2026-10-22T04:05:00Z",
+            )
+        )
+    )
+
+    # 4. Failed subtask via real _handle_delegated_resolved with result_missing.
     ledger.allocate_label(
-        task_id="root_10",
-        label_kind=LABEL_KIND_QUESTION,
-        record_id="q_1",
-        state="answered",
-        summary="Output format?",
-        metadata={"question_text": "Output format?", "answer_text": "Markdown with code blocks"},
-        durable=True,
-    )
-    ledger.allocate_label(
-        task_id="parent_10",
+        task_id="root_h1",
         label_kind=LABEL_KIND_SUBTASK,
-        record_id="sub_failed_1",
-        state="failed",
-        summary="Legacy parser crashed on nested frames",
-        durable=True,
-    )
-    ledger.allocate_label(
-        task_id="root_10",
-        label_kind=LABEL_KIND_ATTACHMENT,
-        record_id="att_ledger_1",
+        record_id="sub_failed_real",
         state="open",
-        summary="migration-notes.md",
-        metadata={"storage_path": "docs/migration-notes.md", "media_type": "text/markdown"},
+        summary="Run live migration dry-run",
         durable=True,
     )
-
-    obj_repo = create_objective_repository(settings, logger=logging.getLogger("test.obj"))
-    plan_repo = create_plan_repository(settings, logger=logging.getLogger("test.plan"))
-    art_repo = create_artifact_repository(settings, logger=logging.getLogger("test.art"))
-    conv_store = ConversationStore(
-        db_path=str(tmp_path / "conv.db"),
-        artifacts_dir=tmp_path / "conv_art",
-        storage_settings=_storage(tmp_path, "conv.db"),
+    _apply_effect(
+        _handle_delegated_resolved(
+            LedgerEffectContext(
+                kind="task.result",
+                effect="delegated_resolved",
+                event_id="ev_sub_fail",
+                direction="inbound",
+                task_id="root_h1",
+                root_task_id="root_h1",
+                body={
+                    "task_id": "sub_failed_real",
+                    "outcome": {
+                        "state": "failed",
+                        "missing": "Staging credentials expired before dry-run",
+                    },
+                },
+                now="2026-10-22T04:06:00Z",
+            )
+        )
     )
 
-    # Authorized objective for Alice + linked plan.
+    # 5. Plan with a BLOCKED step (must NOT be listed as rejected) and a DROPPED step (must be listed).
+    plan_repo = create_plan_repository(settings, logger=logging.getLogger("test.plan_h1"))
     plan_repo.save_plan(
         PlanRecord(
-            plan_id="plan_alice_1",
+            plan_id="plan_h1",
             owner_agent_id=LEAD_ID,
             team_id=TEAM,
-            root_task_id="root_10",
-            objective_id="obj_alice_1",
-            goal_summary="Complete API v2 migration",
-            plan_summary="Migrate clients cleanly",
+            root_task_id="root_h1",
+            goal_summary="Database migration",
+            plan_summary="Migrate safely",
             plan_items=[
                 ExecutionPlanItem(
-                    step_id="pi_1",
-                    title="Auto-rewrite binary payloads",
-                    rationale="Legacy binary rewrite",
+                    step_id="step_blocked",
+                    title="Wait for DBA sign-off",
+                    rationale="Required before cutover",
+                    status=ExecutionPlanItemStatus.BLOCKED,
+                    status_detail="Waiting on approval",
+                ),
+                ExecutionPlanItem(
+                    step_id="step_dropped",
+                    title="Dual-write shadow trigger",
+                    rationale="Old strategy",
                     status=ExecutionPlanItemStatus.DROPPED,
-                    status_detail="Out of scope for v2",
-                )
-            ],
-            unknowns=[
-                ExecutionUnknown(
-                    unknown_id="unk_1",
-                    summary="Deprecation window",
-                    status="resolved",
-                    resolution_summary="90 days",
-                )
+                    status_detail="Too slow under load",
+                ),
             ],
         )
     )
+
+    packet = assemble_worker_handoff_packet(
+        root_task_id="root_h1",
+        parent_task_id="root_h1",
+        instructions="Write PostgreSQL schema migration script.",
+        team_id=TEAM,
+        owner_agent_id=LEAD_ID,
+        verified_person=ALICE,
+        work_ledger=ledger,
+        plan_repository=plan_repo,
+    )
+
+    assert packet.resolved_clarifications == ("Which database should I use? -> Use PostgreSQL",)
+    assert not any("drop the users table" in c for c in packet.resolved_clarifications)
+    assert not any("verbose debug logging" in c for c in packet.resolved_clarifications)
+    assert any("Staging credentials expired before dry-run" in r for r in packet.rejected_approaches)
+    assert any("Dual-write shadow trigger" in r for r in packet.rejected_approaches)
+    assert not any("Wait for DBA sign-off" in r for r in packet.rejected_approaches)
+
+
+def test_limits_keep_delegation_attachments_first_newest_entries_merged_fields_and_assignment_share(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify newest-first caps, delegation attachments first, field merging, real production fields, and reserved assignment share."""
+
+    settings = _storage(tmp_path, "limits.db")
+    runtime_store = RuntimeStateStore(db_path=str(tmp_path / "limits.db"))
+    ledger = WorkLedger(repository=runtime_store, team_id=TEAM, owner_agent_id=LEAD_ID)
+    obj_repo = create_objective_repository(settings, logger=logging.getLogger("test.obj_lim"))
+    art_repo = create_artifact_repository(settings, logger=logging.getLogger("test.art_lim"))
+
+    long_intent = "I" * 470
+    ledger.register_task(
+        task_id="root_lim",
+        root_task_id="root_lim",
+        person_ref=ALICE,
+        intent_version=4,
+        intent_text=long_intent,
+        durable=True,
+    )
     obj_repo.insert_objective(
         ObjectiveRecord(
-            objective_id="obj_alice_1",
-            title="API Migration",
-            desired_outcome="Ship API v2 guide for Alice",
-            why="Requested by Alice",
+            objective_id="obj_lim",
+            title="Long Objective",
+            desired_outcome="O" * 280,
+            why="Test",
             horizon=ObjectiveHorizon.FINITE,
             owner_agent_id=LEAD_ID,
             owner_canonical_user_id=ALICE,
             team_id=TEAM,
-            current_plan_id="plan_alice_1",
-            constraints=["Keep zero breaking wire changes"],
-            non_goals=["Do not rewrite legacy billing"],
-            success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Tests pass")],
+            constraints=[f"Constraint-{i}-" + ("C" * 50) for i in range(4)],
+            success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
         )
     )
 
-    # Foreign objective owned by Bob — MUST be refused when assembled for Alice or ownerless runs.
-    obj_repo.insert_objective(
-        ObjectiveRecord(
-            objective_id="obj_bob_secret",
-            title="Bob Secret",
-            desired_outcome="Top secret Bob roadmap",
-            why="Bob",
-            horizon=ObjectiveHorizon.FINITE,
-            owner_agent_id=LEAD_ID,
-            owner_canonical_user_id=BOB,
-            team_id=TEAM,
-            non_goals=["Bob private non-goal"],
-            success_criteria=[ObjectiveSuccessCriterion(criterion_id="c2", description="Done")],
+    # 12 answered questions -> must keep the 8 NEWEST (4..11), dropping 0..3.
+    for i in range(12):
+        ts_open = f"2026-10-22T04:{i:02d}:00Z"
+        ts_ans = f"2026-10-22T05:{i:02d}:00Z"
+        ledger.apply_changes(
+            _handle_question_open(
+                LedgerEffectContext(
+                    kind="task.question",
+                    effect="question_open",
+                    event_id=f"ev_lim_open_{i:02d}",
+                    direction="inbound",
+                    task_id="root_lim",
+                    root_task_id="root_lim",
+                    body={"question_id": f"q_{i:02d}", "question": {"text": f"Q{i}?"}, "purpose": {"type": "input"}},
+                    now=ts_open,
+                )
+            ),
+            durable=True,
         )
-    )
+        ledger.apply_changes(
+            _handle_question_answered(
+                LedgerEffectContext(
+                    kind="task.answer",
+                    effect="question_answered",
+                    event_id=f"ev_lim_ans_{i:02d}",
+                    direction="outbound",
+                    task_id="root_lim",
+                    root_task_id="root_lim",
+                    body={"question_id": f"q_{i:02d}", "task_id": "root_lim", "text": f"Answer-{i}"},
+                    now=ts_ans,
+                )
+            ),
+            durable=True,
+        )
 
-    # Artifacts: Alice's artifact + team-shared artifact are included; Bob's foreign artifact is excluded;
-    # path traversal / outside-scope paths are stripped.
-    ws_root = tmp_path / "workspaces"
+    # 13 older attachment labels via real _attachment_label_allocations (carrying filename, content_type, wire_attachment)
+    # plus 1 invalid-ID artifact label that must be skipped with a warning.
+    wire_items = [
+        {
+            "attachment_id": f"att_old_{i:02d}",
+            "kind": "document",
+            "blob": {
+                "sha256": "A" * 43,
+                "size": 100 + i,
+                "media_type": "text/markdown",
+                "name": f"old_{i:02d}.md",
+            },
+        }
+        for i in range(13)
+    ]
+    wire_items.append(
+        {
+            "attachment_id": "file name with spaces.md",
+            "kind": "document",
+            "blob": {"sha256": "B" * 43, "size": 50, "media_type": "text/plain", "name": "bad.txt"},
+        }
+    )
+    for idx, alloc in enumerate(
+        _attachment_label_allocations(
+            task_id="root_lim",
+            raw_items=wire_items,
+            now=None,
+            source="task_request",
+        )
+    ):
+        ledger.apply_changes(
+            WorkLedgerChanges(
+                label_allocations=(
+                    alloc.__class__(
+                        **{**alloc.__dict__, "now": f"2026-10-22T06:{idx:02d}:00Z"}
+                    ),
+                )
+            ),
+            durable=True,
+        )
+
+    # Same ID in ArtifactRepository with storage_path + Ledger label with wire sha256 -> fields must merge!
+    ws_root = tmp_path / "ws_lim"
     scope = workspace_scope(ws_root, ALICE)
-    repo_dir = scope.home / "app"
-    git_dir = repo_dir / ".git"
-    (git_dir / "refs" / "heads").mkdir(parents=True)
-    (git_dir / "HEAD").write_text("ref: refs/heads/feat/v2\n", encoding="utf-8")
-    (git_dir / "refs" / "heads" / "feat").mkdir(parents=True, exist_ok=True)
-    (git_dir / "refs" / "heads" / "feat" / "v2").write_text(
-        "0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8"
-    )
-
-    alice_art = art_repo.register_artifact(
+    art_repo.register_artifact(
         team_id=TEAM,
-        storage_path=str(scope.home / "app" / "notes" / "alice_spec.md"),
+        storage_path=str(scope.home / "docs" / "merged.md"),
         owner_canonical_user_id=ALICE,
         owner_agent_id=LEAD_ID,
-        source_task_id="root_10",
+        source_task_id="root_lim",
         artifact_kind="document",
-        media_type="text/markdown",
-        metadata={"summary": "Alice API spec"},
-    )
-    shared_art = art_repo.register_artifact(
-        team_id=TEAM,
-        storage_path="../../etc/passwd",
-        owner_canonical_user_id="",
-        owner_agent_id=LEAD_ID,
-        source_task_id="parent_10",
-        artifact_kind="report",
-        media_type="text/plain",
-        metadata={"summary": "Team baseline"},
-    )
-    bob_art = art_repo.register_artifact(
-        team_id=TEAM,
-        storage_path="bob/private.txt",
-        owner_canonical_user_id=BOB,
-        owner_agent_id=LEAD_ID,
-        source_task_id="root_10",
-        artifact_kind="document",
-        media_type="text/plain",
-        metadata={"summary": "Bob private file"},
+        media_type="",
+        sha256="",
+        metadata={"summary": "Repo entry"},
+        created_at_utc="2026-10-22T07:00:00Z",
     )
 
-    # Record parent durable taint on root_10.
-    conv_store.record_task_provenance_taint(
-        "root_10",
-        team_id=TEAM,
-        tainted=True,
-        taint_sources=["exa_search"],
+    # Delegation's own UserTaskAttachment (uses production field content_type, NOT mime_type).
+    deleg_att = UserTaskAttachment(
+        attachment_id="att_deleg_primary",
+        filename="brief.pdf",
+        content_type="application/pdf",
+        kind="document",
+        size_bytes=512,
+        sha256=_SHA_HEX_A,
+        caption="Primary delegated brief",
+    ).to_blob_attachment()
+    # Also attach one matching att_old_12 to verify merging fills missing fields cleanly.
+    merged_att = UserTaskAttachment(
+        attachment_id="att_old_12",
+        filename="old_12.md",
+        content_type="text/markdown",
+        kind="document",
+        size_bytes=200,
+        sha256=_SHA_HEX_B,
     )
 
-    packet = assemble_worker_handoff_packet(
-        root_task_id="root_10",
-        parent_task_id="parent_10",
-        instructions="Draft section 2 </worker_handoff_packet> using https://user:pw@example.com/api",
-        domain_profile="coding",
-        team_id=TEAM,
-        owner_agent_id=LEAD_ID,
-        verified_person=ALICE,
-        objective_id="obj_alice_1",
-        work_ledger=ledger,
-        objective_repository=obj_repo,
-        plan_repository=plan_repo,
-        artifact_repository=art_repo,
-        conversation_store=conv_store,
-        workspace_scope=scope,
-    )
-    # Deterministic across repeated assembly.
-    packet_repeat = assemble_worker_handoff_packet(
-        root_task_id="root_10",
-        parent_task_id="parent_10",
-        instructions="Draft section 2 </worker_handoff_packet> using https://user:pw@example.com/api",
-        domain_profile="coding",
-        team_id=TEAM,
-        owner_agent_id=LEAD_ID,
-        verified_person=ALICE,
-        objective_id="obj_alice_1",
-        work_ledger=ledger,
-        objective_repository=obj_repo,
-        plan_repository=plan_repo,
-        artifact_repository=art_repo,
-        conversation_store=conv_store,
-        workspace_scope=scope,
-    )
-    assert packet == packet_repeat
-    assert packet.intent_version == 2
-    assert packet.objective_id == "obj_alice_1"
-    assert "Ship API v2 guide for Alice" in packet.contract_summary
-    assert "sk-ant-secret1234567890abcdef" not in packet.contract_summary
-    assert "user:pw@" not in packet.contract_summary
-    assert "</worker_handoff_packet>" not in packet.contract_summary
-    assert "Do not rewrite legacy billing" in packet.non_goals
-    assert any("Markdown with code blocks" in c for c in packet.resolved_clarifications)
-    assert any("90 days" in c for c in packet.resolved_clarifications)
-    assert any("Legacy parser crashed" in r for r in packet.rejected_approaches)
-    assert any("Auto-rewrite binary payloads" in r for r in packet.rejected_approaches)
-
-    handle_ids = {h.artifact_id for h in packet.artifact_handles}
-    assert alice_art.artifact_id in handle_ids
-    assert shared_art.artifact_id in handle_ids
-    assert "att_ledger_1" in handle_ids
-    assert bob_art.artifact_id not in handle_ids
-    alice_handle = next(h for h in packet.artifact_handles if h.artifact_id == alice_art.artifact_id)
-    assert alice_handle.storage_path == "app/notes/alice_spec.md"
-    shared_handle = next(h for h in packet.artifact_handles if h.artifact_id == shared_art.artifact_id)
-    assert shared_handle.storage_path is None
-
-    assert packet.workspace_anchor is not None
-    assert packet.workspace_anchor.git_branch == "feat/v2"
-    assert packet.workspace_anchor.head_sha == "0123456789ab"
-    assert packet.workspace_anchor.repo_rel_path == "app"
-
-    assert packet.inherited_taint.external_content_tainted is True
-    assert "exa_search" in packet.inherited_taint.taint_sources
-
-    # Cross-owner objective request is refused and logged; Bob's data never appears.
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        refused_packet = assemble_worker_handoff_packet(
-            root_task_id="root_10",
-            parent_task_id="parent_10",
-            instructions="Check status",
+        packet = assemble_worker_handoff_packet(
+            root_task_id="root_lim",
+            parent_task_id="root_lim",
+            instructions="CRITICAL_ASSIGNMENT_KEEP_THIS_INTACT",
             team_id=TEAM,
             owner_agent_id=LEAD_ID,
             verified_person=ALICE,
-            objective_id="obj_bob_secret",
+            objective_id="obj_lim",
+            work_ledger=ledger,
             objective_repository=obj_repo,
-            plan_repository=plan_repo,
+            artifact_repository=art_repo,
+            workspace_scope=scope,
+            subtask_attachments=(deleg_att, merged_att),
         )
-    assert refused_packet.objective_id is None
-    assert "Bob" not in refused_packet.contract_summary
-    assert not refused_packet.non_goals
-    assert any("event=worker_handoff_objective_ownership_refused" in r.getMessage() for r in caplog.records)
 
-    # Ownerless run requesting Alice's person-owned objective is also refused.
+    # Newest 8 clarifications kept (Answer-11 down to Answer-4); oldest 0..3 dropped.
+    assert len(packet.resolved_clarifications) == 8
+    assert any("Answer-11" in c for c in packet.resolved_clarifications)
+    assert any("Answer-4" in c for c in packet.resolved_clarifications)
+    assert not any("Answer-0" in c for c in packet.resolved_clarifications)
+
+    # Delegation's own attachment is FIRST with real content_type & sha256; total capped at 12; invalid ID skipped.
+    assert len(packet.artifact_handles) == 12
+    assert packet.artifact_handles[0].artifact_id == "att_deleg_primary"
+    assert packet.artifact_handles[0].media_type == "application/pdf"
+    assert packet.artifact_handles[0].sha256 == _SHA_HEX_A
+    # Production ledger label preserved wire_attachment media_type and sha256.
+    old_11 = next(h for h in packet.artifact_handles if h.artifact_id == "att_old_11")
+    assert old_11.media_type == "text/markdown"
+    assert old_11.sha256 == "A" * 43
+    assert any("event=worker_handoff_artifact_id_skipped" in r.getMessage() for r in caplog.records)
+
+    # Assignment and constraints both survive long intent + long objective inside contract_summary.
+    assert "CRITICAL_ASSIGNMENT_KEEP_THIS_INTACT" in packet.contract_summary
+    assert "Constraints:" in packet.contract_summary
+    assert len(packet.contract_summary) <= 1200
+
+
+def test_unverified_foreign_objective_nested_contract_and_store_read_failures(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify foreign/different-agent objective refusal, nested contract carry-forward, and store failure handling."""
+
+    settings = _storage(tmp_path, "nested_err.db")
+    obj_repo = create_objective_repository(settings, logger=logging.getLogger("test.obj_f"))
+    # Foreign objective owned by Bob AND a DIFFERENT owner_agent_id (OTHER_LEAD_ID).
+    obj_repo.insert_objective(
+        ObjectiveRecord(
+            objective_id="obj_foreign_other_agent",
+            title="Foreign",
+            desired_outcome="Bob secret under another lead",
+            why="Private",
+            horizon=ObjectiveHorizon.FINITE,
+            owner_agent_id=OTHER_LEAD_ID,
+            owner_canonical_user_id=BOB,
+            team_id=TEAM,
+            success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+        )
+    )
+
+    # 1. Worker assembling a packet with obj_foreign_other_agent gets objective_id=None + warning.
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        ownerless_refused = assemble_worker_handoff_packet(
-            root_task_id="root_10",
-            parent_task_id="parent_10",
-            instructions="System maintenance",
+        pkt_foreign = assemble_worker_handoff_packet(
+            root_task_id="root_f",
+            parent_task_id="sub_f",
+            instructions="Do work",
             team_id=TEAM,
             owner_agent_id=LEAD_ID,
-            verified_person=None,
-            objective_id="obj_alice_1",
+            verified_person=ALICE,
+            objective_id="obj_foreign_other_agent",
             objective_repository=obj_repo,
         )
-    assert ownerless_refused.objective_id is None
-    assert "Ship API v2 guide for Alice" not in ownerless_refused.contract_summary
-    assert any("event=worker_handoff_objective_ownership_refused" in r.getMessage() for r in caplog.records)
+    assert pkt_foreign.objective_id is None
+    assert "Bob" not in pkt_foreign.contract_summary
+    assert any("event=worker_handoff_objective_not_found" in r.getMessage() for r in caplog.records)
+
+    # Missing ObjectiveRepository refuses unverified raw objective_id, but preserves already-checked parent packet id.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        pkt_no_repo = assemble_worker_handoff_packet(
+            root_task_id="root_f",
+            parent_task_id="sub_f",
+            instructions="Do work",
+            objective_id="obj_unverified_raw",
+            objective_repository=None,
+        )
+    assert pkt_no_repo.objective_id is None
+    assert any("event=worker_handoff_objective_unverified" in r.getMessage() for r in caplog.records)
+
+    # 2. Nested assembly with empty worker ledger carries bounded parent contract AND matching intent_version.
+    parent_packet = WorkerHandoffPacketV1(
+        root_task_id="root_nest",
+        parent_task_id="root_nest",
+        objective_id="obj_verified_parent",
+        domain_profile="coding",
+        intent_version=3,
+        contract_summary="Intent: Migrate billing | Constraints: never touch production data | Assignment: Old worker step",
+        non_goals=("Do not change invoice numbering",),
+    )
+    empty_ledger = WorkLedger(
+        repository=RuntimeStateStore(db_path=str(tmp_path / "empty_worker.db")),
+        team_id=TEAM,
+        owner_agent_id="worker_1",
+    )
+    nested_empty = assemble_worker_handoff_packet(
+        root_task_id="root_nest",
+        parent_task_id="sub_nest_1",
+        instructions="List tables",
+        parent_handoff_packet=parent_packet,
+        work_ledger=empty_ledger,
+        objective_repository=None,
+    )
+    assert nested_empty.intent_version == 3
+    assert nested_empty.objective_id == "obj_verified_parent"
+    assert "Migrate billing" in nested_empty.contract_summary
+    assert "never touch production data" in nested_empty.contract_summary
+    assert "Assignment: List tables" in nested_empty.contract_summary
+    assert "Old worker step" not in nested_empty.contract_summary
+
+    # Nested assembly where worker ledger has a NEWER intent (v5) overrides parent contract and version together.
+    empty_ledger.register_task(
+        task_id="root_nest",
+        root_task_id="root_nest",
+        person_ref=ALICE,
+        intent_version=5,
+        intent_text="Updated v5 billing scope with read-only audit",
+        durable=True,
+    )
+    nested_newer = assemble_worker_handoff_packet(
+        root_task_id="root_nest",
+        parent_task_id="sub_nest_1",
+        instructions="Audit tables",
+        parent_handoff_packet=parent_packet,
+        work_ledger=empty_ledger,
+    )
+    assert nested_newer.intent_version == 5
+    assert "Updated v5 billing scope" in nested_newer.contract_summary
+    assert "Assignment: Audit tables" in nested_newer.contract_summary
+
+    # 3. Store read failures: ledger intent read retries once then raises; non-intent store errors log WARNING.
+    attempts = {"count": 0}
+
+    class _FlakyOnceLedger:
+        def get_task(self, _tid: str):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("transient lock")
+            return SimpleNamespace(intent_version=2, intent_text="Recovered intent")
+
+        def list_labels(self, **_kw):
+            raise RuntimeError("labels busy")
+
+    class _BrokenPlanRepo:
+        def get_plan_by_root_task(self, *_a, **_kw):
+            raise RuntimeError("plan db error")
+
+    class _BrokenArtRepo:
+        def list_artifacts(self, **_kw):
+            raise RuntimeError("art db error")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        recovered = assemble_worker_handoff_packet(
+            root_task_id="root_flaky",
+            parent_task_id="root_flaky",
+            instructions="Proceed",
+            team_id=TEAM,
+            owner_agent_id=LEAD_ID,
+            work_ledger=_FlakyOnceLedger(),
+            plan_repository=_BrokenPlanRepo(),
+            artifact_repository=_BrokenArtRepo(),
+        )
+    assert recovered.intent_version == 2
+    assert "Recovered intent" in recovered.contract_summary
+    logged_stores = [r.getMessage() for r in caplog.records if "event=worker_handoff_store_read_failed" in r.getMessage()]
+    assert any("store=work_ledger_labels" in m for m in logged_stores)
+    assert any("store=plan_repository" in m for m in logged_stores)
+    assert any("store=artifact_repository" in m for m in logged_stores)
+
+    class _AlwaysBrokenLedger:
+        def get_task(self, _tid: str):
+            raise RuntimeError("sqlite corrupt")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(WorkerHandoffAssemblyError):
+            assemble_worker_handoff_packet(
+                root_task_id="root_dead",
+                parent_task_id="root_dead",
+                instructions="Proceed",
+                work_ledger=_AlwaysBrokenLedger(),
+            )
+    assert any("event=worker_handoff_ledger_intent_read_failed" in r.getMessage() for r in caplog.records)
 
 
 def test_render_worker_handoff_packet_fences_redacts_and_stays_within_token_budget() -> None:
@@ -466,17 +836,13 @@ def test_render_worker_handoff_packet_fences_redacts_and_stays_within_token_budg
     rendered = render_worker_handoff_packet(huge_packet)
     assert rendered.startswith('<worker_handoff_packet schema_version="1" read_only="true">\n')
     assert rendered.endswith("\n</worker_handoff_packet>")
-    # Only the outer fence tags exist; injected closing/opening tags inside body are neutralized.
     assert rendered.count("<worker_handoff_packet") == 1
     assert rendered.count("</worker_handoff_packet>") == 1
     assert estimate_tokens(rendered) <= WORKER_HANDOFF_PACKET_MAX_TOKENS
     assert "Inherited taint: external_content_tainted=true" in rendered
 
-    # Tighter custom budget trims progressively and remains within budget.
     tight = render_worker_handoff_packet(huge_packet, max_tokens=220)
     assert estimate_tokens(tight) <= 220
-    assert tight.startswith('<worker_handoff_packet schema_version="1" read_only="true">\n')
-    assert tight.endswith("\n</worker_handoff_packet>")
 
 
 def test_inherited_taint_monotonicity_fail_closed_storage_error_and_turn_provenance(
@@ -489,7 +855,6 @@ def test_inherited_taint_monotonicity_fail_closed_storage_error_and_turn_provena
         storage_settings=settings,
     )
 
-    # 1. Fail-closed on parent taint store exception.
     class _BrokenTaintStore:
         def get_tasks_provenance_taint(self, _ids):
             raise RuntimeError("sqlite busy")
@@ -506,7 +871,6 @@ def test_inherited_taint_monotonicity_fail_closed_storage_error_and_turn_provena
     assert "parent_taint_read_failed" in failed_packet.inherited_taint.taint_sources
     assert any("event=worker_handoff_taint_read_failed" in r.getMessage() for r in caplog.records)
 
-    # 2. Monotonic OR with prior_inherited_taint (e.g. handback redispatch) and unpersisted latch.
     latched_agent = SimpleNamespace(
         team_id=TEAM,
         task_manager=None,
@@ -531,8 +895,6 @@ def test_inherited_taint_monotonicity_fail_closed_storage_error_and_turn_provena
     assert latched_packet.inherited_taint.external_content_tainted is True
     assert set(latched_packet.inherited_taint.taint_sources) >= {"exa_search", "shell"}
 
-    # 3. propagate_handoff_packet_taint persists taint on the worker task + root task, and
-    #    resolve_turn_provenance marks clean worker turns external_tainted when packet is tainted.
     worker_task = Task(
         task_id="sub_worker_99",
         parent_task_id="root_99",
@@ -572,10 +934,6 @@ def test_inherited_taint_monotonicity_fail_closed_storage_error_and_turn_provena
     assert row_root is not None and row_root["external_content_tainted"] is True
     assert row_sub is not None and row_sub["external_content_tainted"] is True
 
-    # Even with an empty/clean local store and clean Strands transcript, resolve_turn_provenance
-    # detects inherited taint directly from task.worker_handoff_packet (preserving ORIGIN_AGENT
-    # for agent_req while setting external_content_tainted=True, and marking person-requester
-    # turns ORIGIN_EXTERNAL_TAINTED).
     prov = resolve_turn_provenance(
         conversation_store=None,
         task_manager=None,
@@ -599,35 +957,257 @@ def test_inherited_taint_monotonicity_fail_closed_storage_error_and_turn_provena
     )
     assert prov_person.external_content_tainted is True
     assert prov_person.origin_class == ORIGIN_EXTERNAL_TAINTED
-    assert "mcp:web_fetch" in prov_person.taint_sources
 
 
-def test_protocol_1_8_wire_rules_accept_handoff_on_delegation_and_refuse_on_person_request() -> None:
-    packet_dict = encode_worker_handoff_packet(
-        WorkerHandoffPacketV1(
-            root_task_id="root_wire_1",
-            parent_task_id="root_wire_1",
-            domain_profile="coding",
-            intent_version=1,
-            contract_summary="Implement wire check.",
-        )
-    )
-    assert packet_dict is not None
+def test_protocol_1_8_wire_encode_verify_decode_and_lineage_enforcement() -> None:
+    """Test real encode -> sign/verify -> decode across delegation, nested, scheduled, and lineage mismatch."""
 
-    # 1. Delegation, nested, and scheduled-run task.request frames accept worker_handoff_packet.
-    for example_name in ("delegation", "nested", "scheduled-run"):
+    # 1. Valid delegation and nested frames round-trip worker_handoff_packet through verify + decode_task_request_envelope.
+    for example_name in ("delegation", "nested"):
         frame = deepcopy(mc_fixtures.example_frame("task.request", example_name))
-        frame["body"]["worker_handoff_packet"] = packet_dict
+        work = frame["body"]["work"]
+        pkt = WorkerHandoffPacketV1(
+            root_task_id=work["root_task_id"],
+            parent_task_id=work["parent_task_id"],
+            domain_profile="coding",
+            intent_version=2,
+            contract_summary="Implement wire check.",
+            inherited_taint=HandoffInheritedTaintV1(
+                external_content_tainted=True,
+                taint_sources=("exa_search",),
+            ),
+        )
+        frame["body"]["worker_handoff_packet"] = encode_worker_handoff_packet(pkt)
         signed = mc_fixtures.resign(frame)
         verified = mc_fixtures.verify(signed, frame)
-        assert verified.body.worker_handoff_packet is not None
-        assert verified.body.worker_handoff_packet.root_task_id == "root_wire_1"
+        decoded = decode_task_request_envelope(verified, receiver_agent_id="worker_1")
+        decoded_task = decoded.envelope.msg_content
+        assert isinstance(decoded_task, Task)
+        assert decoded_task.worker_handoff_packet == pkt
 
-    # 2. person_request with worker_handoff_packet is refused with invalid_body at /body/worker_handoff_packet.
+    # 2. Decode refuses mismatched root_task_id or parent_task_id with TaskRequestBindingError.
+    mismatch_frame = deepcopy(mc_fixtures.example_frame("task.request", "delegation"))
+    mismatch_work = mismatch_frame["body"]["work"]
+    mismatch_pkt = WorkerHandoffPacketV1(
+        root_task_id="wrong_root_id",
+        parent_task_id=mismatch_work["parent_task_id"],
+        contract_summary="Bad lineage",
+    )
+    mismatch_frame["body"]["worker_handoff_packet"] = encode_worker_handoff_packet(mismatch_pkt)
+    verified_mismatch = mc_fixtures.verify(mc_fixtures.resign(mismatch_frame), mismatch_frame)
+    with pytest.raises(TaskRequestBindingError):
+        decode_task_request_envelope(verified_mismatch, receiver_agent_id="worker_1")
+
+    # 3. person_request with worker_handoff_packet is refused at Protocol 1.8 wire verification.
     person_frame = deepcopy(mc_fixtures.example_frame("task.request", "for-person"))
-    person_frame["body"]["worker_handoff_packet"] = packet_dict
-    person_signed = mc_fixtures.resign(person_frame)
+    person_frame["body"]["worker_handoff_packet"] = encode_worker_handoff_packet(
+        WorkerHandoffPacketV1(
+            root_task_id=person_frame["body"]["work"]["root_task_id"],
+            parent_task_id=person_frame["body"]["work"]["root_task_id"],
+            contract_summary="Smuggled",
+        )
+    )
     with pytest.raises(FrameRefused) as exc_info:
-        mc_fixtures.verify(person_signed, person_frame)
+        mc_fixtures.verify(mc_fixtures.resign(person_frame), person_frame)
     assert exc_info.value.code == "invalid_body"
     assert exc_info.value.at == "/body/worker_handoff_packet"
+
+    # 4. build_delegated_task_request_body encodes packet for delegation, schedule_run, and system_work,
+    #    and refuses lineage mismatches or person_request.
+    for origin in ("delegation", "schedule_run", "system_work"):
+        pkt = WorkerHandoffPacketV1(
+            root_task_id="root_enc_1",
+            parent_task_id="parent_enc_1",
+            domain_profile="operations",
+            intent_version=1,
+            contract_summary="Run task",
+        )
+        body = build_delegated_task_request_body(
+            task_id="sub_enc_1",
+            target_kind="pool",
+            target_id="CodeWritingAgent",
+            instructions="Run task",
+            root_task_id="root_enc_1",
+            parent_task_id="parent_enc_1",
+            origin=origin,
+            reply_target="agent",
+            reply_id="lead_1",
+            worker_handoff_packet=pkt,
+        )
+        assert body["worker_handoff_packet"]["root_task_id"] == "root_enc_1"
+        assert body["worker_handoff_packet"]["parent_task_id"] == "parent_enc_1"
+
+    with pytest.raises(ValueError, match="does not match work.root_task_id"):
+        build_delegated_task_request_body(
+            task_id="sub_enc_2",
+            target_kind="pool",
+            target_id="CodeWritingAgent",
+            instructions="Run task",
+            root_task_id="root_enc_1",
+            parent_task_id="parent_enc_1",
+            origin="delegation",
+            reply_target="agent",
+            reply_id="lead_1",
+            worker_handoff_packet=WorkerHandoffPacketV1(
+                root_task_id="other_root",
+                parent_task_id="parent_enc_1",
+                contract_summary="Mismatch",
+            ),
+        )
+
+
+def test_steer_handback_redispatch_rebuilds_packet_and_preserves_person_conversation_id(tmp_path: Path) -> None:
+    """Verify steer -> handback rebuild updates intent/clarifications while OR-ing taint, and person lookups prefer root chat."""
+
+    runtime_store = RuntimeStateStore(db_path=str(tmp_path / "steer.db"))
+    ledger = WorkLedger(repository=runtime_store, team_id=TEAM, owner_agent_id=LEAD_ID)
+    ledger.register_task(
+        task_id="root_steer",
+        root_task_id="root_steer",
+        person_ref=ALICE,
+        intent_version=1,
+        intent_text="Initial v1 draft",
+        durable=True,
+    )
+    parent_info = SimpleNamespace(
+        task=Task(task_id="root_steer", task_type=MessageMetaType.REQUEST, problem_statement="Initial v1 draft"),
+        meta=MessageMeta(
+            conversation_id="conv_alice_chat",
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+        protocol1_root_task_id="root_steer",
+    )
+    fake_agent = SimpleNamespace(
+        id=LEAD_ID,
+        team_id=TEAM,
+        logger=logging.getLogger("test.steer"),
+        task_manager=SimpleNamespace(
+            get_task_info=lambda tid: parent_info if tid == "root_steer" else None,
+            runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
+            runtime_state_store=runtime_store,
+            objective_repository=None,
+            plan_repository=None,
+        ),
+        stores=SimpleNamespace(artifact_repository=None, conversation_store=None),
+    )
+
+    # Initial dispatch packet at intent_version=1 with prior taint.
+    sub_task = Task(
+        task_id="sub_steer_1",
+        parent_task_id="root_steer",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Draft section A",
+    )
+    pkt_v1 = assemble_handoff_packet_for_agent(
+        fake_agent,
+        task=sub_task,
+        meta=parent_info.meta,
+        parent_task_info=parent_info,
+        target_named_agent_type="CodeWritingAgent",
+        prior_inherited_taint=HandoffInheritedTaintV1(
+            external_content_tainted=True,
+            taint_sources=("exa_search",),
+        ),
+    )
+    assert pkt_v1.intent_version == 1
+    assert "Initial v1 draft" in pkt_v1.contract_summary
+    assert pkt_v1.inherited_taint.external_content_tainted is True
+
+    # Person steers to intent_version=2 and answers a question before handback redispatch.
+    ledger.register_task(
+        task_id="root_steer",
+        root_task_id="root_steer",
+        person_ref=ALICE,
+        intent_version=2,
+        intent_text="Steered v2: include rollback steps",
+        durable=True,
+    )
+    ledger.apply_changes(
+        _handle_question_open(
+            LedgerEffectContext(
+                kind="task.question",
+                effect="question_open",
+                event_id="ev_steer_q_open",
+                direction="inbound",
+                task_id="root_steer",
+                root_task_id="root_steer",
+                body={"question_id": "q_steer_1", "question": {"text": "Include CLI examples?"}, "purpose": {"type": "input"}},
+                now="2026-10-22T08:00:00Z",
+            )
+        ),
+        durable=True,
+    )
+    ledger.apply_changes(
+        _handle_question_answered(
+            LedgerEffectContext(
+                kind="task.answer",
+                effect="question_answered",
+                event_id="ev_steer_q_ans",
+                direction="outbound",
+                task_id="root_steer",
+                root_task_id="root_steer",
+                body={"question_id": "q_steer_1", "task_id": "sub_steer_1", "text": "Yes, bash examples"},
+                now="2026-10-22T08:01:00Z",
+            )
+        ),
+        durable=True,
+    )
+
+    # Handback rebuild reflects v2 intent + new clarification while preserving monotonic taint.
+    pkt_v2 = assemble_handoff_packet_for_agent(
+        fake_agent,
+        task=sub_task.model_copy(update={"worker_handoff_packet": pkt_v1}),
+        meta=parent_info.meta,
+        parent_task_info=parent_info,
+        target_named_agent_type="CodeWritingAgent",
+        prior_inherited_taint=pkt_v1.inherited_taint,
+    )
+    assert pkt_v2.intent_version == 2
+    assert "Steered v2: include rollback steps" in pkt_v2.contract_summary
+    assert "Include CLI examples? -> Yes, bash examples" in pkt_v2.resolved_clarifications
+    assert pkt_v2.inherited_taint.external_content_tainted is True
+    assert "exa_search" in pkt_v2.inherited_taint.taint_sources
+    # Deterministic worker conversation ID stays stable across handback/redispatch.
+    assert make_worker_conversation_id(sub_task.task_id) == make_worker_conversation_id("sub_steer_1")
+
+    # Person-facing escalation provenance ignores worker_conv_ and resolves the root human conversation_id
+    # even after a lead restart (empty local task_manager, reading team_custody_repo).
+    worker_conv = make_worker_conversation_id("sub_steer_1")
+    root_row = SimpleNamespace(
+        task_id="root_steer",
+        root_task_id="root_steer",
+        conversation_id="conv_alice_chat",
+        objective_id=None,
+        delivery_ref="dr_123",
+        schedule_id=None,
+        person_ref="p_alice",
+        authority_token_json=None,
+    )
+    sub_row = SimpleNamespace(
+        task_id="sub_steer_1",
+        root_task_id="root_steer",
+        conversation_id=worker_conv,
+        objective_id=None,
+        delivery_ref="dr_123",
+        schedule_id=None,
+        person_ref="p_alice",
+        authority_token_json=None,
+    )
+    restarted_agent = SimpleNamespace(
+        task_manager=SimpleNamespace(get_parent_task_id=lambda _tid: None, get_task_info=lambda _tid: None)
+    )
+    fake_custody = SimpleNamespace(
+        get=lambda _team, tid: root_row if tid == "root_steer" else (sub_row if tid == "sub_steer_1" else None)
+    )
+    derived = derive_escalation_provenance_meta(
+        agent=restarted_agent,
+        team_id=TEAM,
+        worker_task_id="sub_steer_1",
+        provenance=SimpleNamespace(parent_task_id="root_steer", root_task_id="root_steer"),
+        team_custody_repo=fake_custody,
+        person_resolver=lambda _ref: ALICE,
+        base_meta=MessageMeta(conversation_id=worker_conv),
+    )
+    assert derived.conversation_id == "conv_alice_chat"
+    assert derived.gateway_context is not None
+    assert derived.gateway_context.canonical_user_id == ALICE

@@ -728,6 +728,7 @@
         "artifact_id": {
           "maxLength": 128,
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
           "title": "Artifact Id",
           "type": "string"
         },
@@ -3003,6 +3004,7 @@
             {
               "maxLength": 128,
               "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
               "type": "string"
             },
             {
@@ -3015,6 +3017,7 @@
         "parent_task_id": {
           "maxLength": 128,
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
           "title": "Parent Task Id",
           "type": "string"
         },
@@ -3039,6 +3042,7 @@
         "root_task_id": {
           "maxLength": 128,
           "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
           "title": "Root Task Id",
           "type": "string"
         },

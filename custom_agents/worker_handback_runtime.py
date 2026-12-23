@@ -1213,6 +1213,30 @@ async def _publish_redispatch(
             ]
             updates["attachments"] = merged
         redispatched_task = redispatched_task.model_copy(update=updates)
+    if (
+        redispatched_task.parent_task_id
+        and getattr(handed_back.meta, "manager_escalation", None) is None
+    ):
+        from custom_agents.delegation_runtime import assemble_handoff_packet_for_agent
+
+        prior_packet = getattr(redispatched_task, "worker_handoff_packet", None)
+        prior_taint = getattr(prior_packet, "inherited_taint", None) if prior_packet is not None else None
+        parent_info = None
+        tm = getattr(agent, "task_manager", None)
+        if tm is not None and callable(getattr(tm, "get_task_info", None)):
+            parent_info = await run_tm_op(tm, tm.get_task_info, redispatched_task.parent_task_id)
+        rebuilt_packet = await asyncio.to_thread(
+            assemble_handoff_packet_for_agent,
+            agent,
+            task=redispatched_task,
+            meta=handed_back.meta,
+            parent_task_info=parent_info,
+            target_named_agent_type=agent_type,
+            prior_inherited_taint=prior_taint,
+        )
+        redispatched_task = redispatched_task.model_copy(
+            update={"worker_handoff_packet": rebuilt_packet}
+        )
     envelope = MessageEnvelope(
         msg_content=redispatched_task,
         # Keep the original sender and reply route so the result reaches the
@@ -1780,6 +1804,30 @@ async def handle_protocol1_confirmation_timeout_handback(
             ]
             updates["attachments"] = merged
         redispatched_task = redispatched_task.model_copy(update=updates)
+    if (
+        redispatched_task.parent_task_id
+        and getattr(info.meta, "manager_escalation", None) is None
+    ):
+        from custom_agents.delegation_runtime import assemble_handoff_packet_for_agent
+
+        prior_packet = getattr(redispatched_task, "worker_handoff_packet", None)
+        prior_taint = getattr(prior_packet, "inherited_taint", None) if prior_packet is not None else None
+        parent_info = None
+        tm = getattr(agent, "task_manager", None)
+        if tm is not None and callable(getattr(tm, "get_task_info", None)):
+            parent_info = await run_tm_op(tm, tm.get_task_info, redispatched_task.parent_task_id)
+        rebuilt_packet = await asyncio.to_thread(
+            assemble_handoff_packet_for_agent,
+            agent,
+            task=redispatched_task,
+            meta=info.meta,
+            parent_task_info=parent_info,
+            target_named_agent_type=target_type,
+            prior_inherited_taint=prior_taint,
+        )
+        redispatched_task = redispatched_task.model_copy(
+            update={"worker_handoff_packet": rebuilt_packet}
+        )
     envelope = MessageEnvelope(
         msg_content=redispatched_task,
         msg_header=info.header.model_copy(

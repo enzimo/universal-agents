@@ -75,6 +75,10 @@ from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
     decode_replied_message,
 )
+from custom_messages.contracts.worker_handoff_v1 import (
+    WorkerHandoffPacketV1,
+    decode_worker_handoff_packet,
+)
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
     GatewayContext,
@@ -720,6 +724,30 @@ def decode_task_request_envelope(
         body_referenced_conversations=body.referenced_conversations,
         referenced_conversations_override=referenced_conversations_override,
     )
+    raw_handoff_model = wire_optional(body.worker_handoff_packet)
+    decoded_handoff_packet: Optional[WorkerHandoffPacketV1] = None
+    if raw_handoff_model is not None:
+        if origin == "person_request":
+            raise TaskRequestBindingError(
+                "worker_handoff_packet is forbidden on person_request task.request frames"
+            )
+        try:
+            decoded_handoff_packet = decode_worker_handoff_packet(wire_dump(raw_handoff_model))
+        except Exception as exc:  # noqa: BLE001
+            raise TaskRequestBindingError(
+                f"Invalid worker_handoff_packet on task.request {task_id!r}: {exc}"
+            ) from exc
+        if decoded_handoff_packet is not None:
+            if decoded_handoff_packet.root_task_id != root_task_id:
+                raise TaskRequestBindingError(
+                    f"worker_handoff_packet.root_task_id {decoded_handoff_packet.root_task_id!r} "
+                    f"does not match work.root_task_id {root_task_id!r}"
+                )
+            if parent_task_id is None or decoded_handoff_packet.parent_task_id != parent_task_id:
+                raise TaskRequestBindingError(
+                    f"worker_handoff_packet.parent_task_id {decoded_handoff_packet.parent_task_id!r} "
+                    f"does not match work.parent_task_id {parent_task_id!r}"
+                )
     task = Task(
         task_id=task_id,
         parent_task_id=parent_task_id,
@@ -728,6 +756,7 @@ def decode_task_request_envelope(
         replied_message=decode_replied_message(raw_replied),
         knowledge_view=decoded_knowledge_view,
         referenced_conversations=decoded_referenced_conversations,
+        worker_handoff_packet=decoded_handoff_packet,
         attachments=decoded_attachments,
     )
     raw_schedule_id = getattr(task_context, "schedule_id", None) if task_context is not None else None
@@ -4472,6 +4501,7 @@ class AgentProtocol1WorkBridge:
         person_id: Optional[str] = None,
         lifetime_seconds: Optional[int] = None,
         deduplicate_unsent: bool = False,
+        worker_handoff_packet: Optional[WorkerHandoffPacketV1 | Mapping[str, Any]] = None,
     ) -> PublishAttemptResult:
         """Sign once and enqueue a delegated ``task.request`` to a named agent or worker pool.
 
@@ -4539,6 +4569,12 @@ class AgentProtocol1WorkBridge:
             inline_instructions = encoded_root.instructions
             inline_replied = encoded_root.replied_message
             effective_root_blob = encoded_root.root_request_blob
+        effective_parent_task_id = parent_task_id if parent_task_id is not None else task.parent_task_id
+        effective_handoff_packet = (
+            worker_handoff_packet
+            if worker_handoff_packet is not None
+            else (task.worker_handoff_packet if effective_parent_task_id and origin != "person_request" else None)
+        )
         body = build_delegated_task_request_body(
             task_id=task.task_id,
             target_kind=target_kind,
@@ -4548,7 +4584,7 @@ class AgentProtocol1WorkBridge:
             origin=origin,
             reply_target=reply_target,
             reply_id=resolved_reply_id,
-            parent_task_id=parent_task_id if parent_task_id is not None else task.parent_task_id,
+            parent_task_id=effective_parent_task_id,
             conversation_id=conversation_id,
             follows_task_id=follows_task_id,
             objective_id=objective_id,
@@ -4565,6 +4601,7 @@ class AgentProtocol1WorkBridge:
             deadline_at=deadline_at,
             deadline_rule=deadline_rule,
             expected_offline_until=expected_offline_until,
+            worker_handoff_packet=effective_handoff_packet,
         )
         # C03: Persist requester-set deadline and expected_offline_until onto the S<n> stand-in.
         resolved_parent_tid = parent_task_id if parent_task_id is not None else task.parent_task_id
@@ -8292,11 +8329,14 @@ async def _resolve_delegated_task_authority(
             or str(getattr(sched_run, "schedule_id", "") or getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
         )
         task_manager = getattr(agent, "task_manager", None)
-        candidate_root = (
-            task_manager.runtime_operations_coordinator.resolve_root_task_id(task.parent_task_id)
-            if task_manager is not None and task.parent_task_id
-            else task.task_id
-        ) or task.task_id
+        from custom_agents.context_engine.worker_handoff import resolve_delegation_lineage
+
+        candidate_root, _ = resolve_delegation_lineage(
+            task=task,
+            meta=meta,
+            task_manager=task_manager,
+            fail_on_resolver_error=True,
+        )
         permit_matches_schedule = not permit_schedule_id or permit_schedule_id == sched_id
         if is_owner_permit and sched_id and permit_matches_schedule and getattr(agent, "is_team_lead", False):
             from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
@@ -8324,9 +8364,14 @@ async def _resolve_delegated_task_authority(
 
     if not root_task_id:
         task_manager = getattr(agent, "task_manager", None)
-        if task_manager is not None and task.parent_task_id:
-            root_task_id = task_manager.runtime_operations_coordinator.resolve_root_task_id(task.parent_task_id)
-        root_task_id = root_task_id or task.task_id
+        from custom_agents.context_engine.worker_handoff import resolve_delegation_lineage
+
+        root_task_id, _ = resolve_delegation_lineage(
+            task=task,
+            meta=meta,
+            task_manager=task_manager,
+            fail_on_resolver_error=True,
+        )
 
     if authority is None:
         origin = "system_work"
@@ -8679,6 +8724,32 @@ async def dispatch_agent_protocol1_outbound(
             read_existing_standin=True,
             logger=_LOGGER,
         )
+        outbound_handoff_packet = content.worker_handoff_packet
+        if (
+            outbound_handoff_packet is None
+            and content.parent_task_id
+            and origin != "person_request"
+            and getattr(meta, "manager_escalation", None) is None
+        ):
+            from custom_agents.delegation_runtime import assemble_handoff_packet_for_agent
+
+            parent_info_for_pkt = (
+                get_info(content.parent_task_id)
+                if callable(get_info)
+                else None
+            )
+            outbound_handoff_packet = await asyncio.to_thread(
+                assemble_handoff_packet_for_agent,
+                agent,
+                task=content,
+                meta=meta,
+                parent_task_info=parent_info_for_pkt,
+                target_named_agent_type=getattr(meta, "to_named_agent_type", None) or (
+                    target_id if target_kind == "pool" else None
+                ),
+                resolved_root_task_id=root_task_id,
+                resolved_parent_task_id=content.parent_task_id,
+            )
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -8706,6 +8777,7 @@ async def dispatch_agent_protocol1_outbound(
             schedule_run=schedule_run,
             person_id=person_id,
             lifetime_seconds=lifetime_seconds,
+            worker_handoff_packet=outbound_handoff_packet,
         )
         return True
 

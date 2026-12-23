@@ -15,12 +15,23 @@ from functools import partial
 from typing import Any, Optional
 
 from ua_kernel.agent_request_errors import AgentUnreachable
+from custom_agents.context_engine.context_profile import resolve_domain_profile
+from custom_agents.context_engine.worker_handoff import (
+    WorkerHandoffAssemblyError,
+    assemble_worker_handoff_packet,
+    resolve_delegation_lineage,
+)
 from custom_agents.conversation_attachments import (
     AttachmentSelectionError,
     TaskAttachments,
     delegated_files,
     step_request,
 )
+from custom_messages.contracts.worker_handoff_v1 import (
+    HandoffInheritedTaintV1,
+    WorkerHandoffPacketV1,
+)
+from ua_kernel.instance_layout import workspace_scope
 from runtime_settings.message_routing import construct_header
 from storage.task_records import TaskInfo
 from custom_agents.task_transport import (
@@ -40,6 +51,107 @@ from custom_messages.enums import (
     TaskHistoryType,
 )
 from id_generation import new_id
+
+def assemble_handoff_packet_for_agent(
+    agent: Any,
+    *,
+    task: Task,
+    meta: Optional[MessageMeta] = None,
+    parent_task_info: Optional[TaskInfo] = None,
+    target_named_agent_type: Optional[str] = None,
+    prior_inherited_taint: Optional[HandoffInheritedTaintV1] = None,
+    resolved_root_task_id: Optional[str] = None,
+    resolved_parent_task_id: Optional[str] = None,
+) -> WorkerHandoffPacketV1:
+    """Assemble and lineage-validate a ``WorkerHandoffPacketV1`` from ``agent``'s authoritative stores."""
+
+    from custom_agents.label_intent import work_ledger_for_agent
+
+    tm = getattr(agent, "task_manager", None)
+    effective_meta = meta or (getattr(parent_task_info, "meta", None) if parent_task_info is not None else None)
+    if resolved_root_task_id and resolved_parent_task_id:
+        root_tid, parent_tid = resolved_root_task_id, resolved_parent_task_id
+    else:
+        root_tid, parent_tid = resolve_delegation_lineage(
+            parent_task_info=parent_task_info,
+            parent_task_id=task.parent_task_id,
+            task=task,
+            meta=effective_meta,
+            task_manager=tm,
+            fail_on_resolver_error=True,
+        )
+
+    parent_task = getattr(parent_task_info, "task", None) if parent_task_info is not None else None
+    parent_packet = getattr(parent_task, "worker_handoff_packet", None) if parent_task is not None else None
+    gw = getattr(effective_meta, "gateway_context", None) if effective_meta is not None else None
+    verified_person = str(getattr(gw, "canonical_user_id", None) or "").strip() or None
+    objective_id = (
+        getattr(effective_meta, "objective_id", None)
+        or (getattr(parent_task_info.meta, "objective_id", None) if parent_task_info is not None and parent_task_info.meta is not None else None)
+        or (parent_packet.objective_id if parent_packet is not None else None)
+    )
+    target_type = (
+        target_named_agent_type
+        or (getattr(effective_meta, "to_named_agent_type", None) if effective_meta is not None else None)
+    )
+    domain_profile = resolve_domain_profile(
+        None,
+        named_agent_type=target_type,
+        is_team_lead=False,
+        handoff_domain_profile=parent_packet.domain_profile if parent_packet is not None else None,
+        objective_id=objective_id,
+    ).value
+
+    stores = getattr(agent, "stores", None)
+    ops = getattr(tm, "operations", None) if tm is not None else None
+    durable_scope_fn = getattr(ops, "durable_manager_scope_id", None) if ops is not None else None
+    owner_agent_id = (
+        str(durable_scope_fn() or "").strip()
+        if callable(durable_scope_fn)
+        else ""
+    ) or str(getattr(agent, "id", "") or "").strip() or None
+
+    ws_dir = getattr(agent, "workspace_dir", None)
+    scope = None
+    if isinstance(ws_dir, str) and ws_dir.strip() and verified_person:
+        try:
+            scope = workspace_scope(ws_dir, verified_person)
+        except Exception as exc:  # noqa: BLE001
+            getattr(agent, "logger", None) and agent.logger.warning(
+                "Could not build WorkspaceScope while assembling worker handoff packet. "
+                "event=worker_handoff_workspace_scope_failed task_id=%s error=%s",
+                task.task_id,
+                exc,
+            )
+
+    packet = assemble_worker_handoff_packet(
+        root_task_id=root_tid,
+        parent_task_id=parent_tid,
+        instructions=str(task.problem_statement or ""),
+        domain_profile=domain_profile,
+        team_id=getattr(agent, "team_id", None),
+        owner_agent_id=owner_agent_id,
+        verified_person=verified_person,
+        objective_id=objective_id,
+        parent_task=parent_task,
+        parent_handoff_packet=parent_packet,
+        prior_inherited_taint=prior_inherited_taint,
+        work_ledger=work_ledger_for_agent(agent),
+        objective_repository=getattr(tm, "objective_repository", None) if tm is not None else None,
+        plan_repository=getattr(tm, "plan_repository", None) if tm is not None else None,
+        artifact_repository=getattr(stores, "artifact_repository", None) if stores is not None else None,
+        conversation_store=getattr(stores, "conversation_store", None) if stores is not None else None,
+        workspace_scope=scope,
+        subtask_attachments=task.attachments or (),
+        logger=getattr(agent, "logger", None),
+    )
+    if packet.root_task_id != root_tid or packet.parent_task_id != parent_tid:
+        raise WorkerHandoffAssemblyError(
+            f"Assembled WorkerHandoffPacketV1 lineage ({packet.root_task_id}, {packet.parent_task_id}) "
+            f"did not match expected ({root_tid}, {parent_tid})."
+        )
+    return packet
+
 
 def _resolve_manager_identity(self) -> tuple[Optional[str], Optional[str]]:
     if self.is_team_lead:
@@ -499,6 +611,34 @@ async def _create_subtask_request(
         if llm_meta
         else None,
     )
+
+    if subtask_meta.manager_escalation is None:
+        try:
+            sub_task_to_create.worker_handoff_packet = await asyncio.to_thread(
+                assemble_handoff_packet_for_agent,
+                self,
+                task=sub_task_to_create,
+                meta=subtask_meta,
+                parent_task_info=parent_task_info,
+                target_named_agent_type=to_named_agent_type_from_llm,
+            )
+        except (WorkerHandoffAssemblyError, ValueError) as exc:
+            self.logger.error(
+                "[%s] Failed to assemble WorkerHandoffPacketV1 for delegated subtask %s: %s",
+                self.id,
+                sub_task_to_create.task_id,
+                exc,
+            )
+            await _record_delegation_subtask_abort(
+                self,
+                failure_phase="handoff_packet_assembly_failed",
+                parent_task_id=parent_task_id,
+                candidate_task_id=sub_task_to_create.task_id,
+                target_named_agent_type=to_named_agent_type_from_llm,
+                target_agent_name=target_agent_name,
+                detail=str(exc),
+            )
+            return None
 
     # Add subtask to TaskManager
     task_info = await self.task_manager.operations_runtime.run(
