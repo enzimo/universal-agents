@@ -985,16 +985,18 @@ def select_worker_response_compression_input(
 
     raw = str(raw_text or "")
     original_chars = len(raw)
-    # Scrub full PEM private key blocks BEFORE cutting head/middle/tail chunks so a
-    # closing excerpt that lands inside a multi-line key body never leaks key material.
+    # Scrub PEM private key material BEFORE cutting head/middle/tail chunks so a
+    # closing excerpt that lands inside a multi-line key body never leaks key material,
+    # without deleting ordinary text around unpaired marker mentions.
     text = redact_system1_pem_blocks(raw)
+    pem_removed_chars = max(0, original_chars - len(text))
     budget = max(1000, int(max_input_chars))
     if len(text) <= budget:
         return WorkerCompressionInputSlice(
             text=redact_system1_excerpt_text(text),
-            input_chars_read=original_chars,
+            input_chars_read=max(0, original_chars - pem_removed_chars),
             original_chars=original_chars,
-            truncated=False,
+            truncated=pem_removed_chars > 0,
         )
 
     head_chars = int(budget * 0.44)

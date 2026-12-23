@@ -1643,6 +1643,28 @@ def test_excerpt_scrubs_common_credentials_and_github_reserved_routes_skipped() 
     assert "MIIEowIBAAKCAQEAorphanKeyLine" not in scrubbed_orphan
     assert "safe trailing note" in scrubbed_orphan
 
+    # Unquoted passwords containing ',', '}', ']' and JSON-escaped credentials must be fully scrubbed,
+    # and a long hyphen run must run in linear time (no catastrophic backtracking).
+    import time
+    from custom_agents.system1_client import redact_system1_excerpt_text
+
+    for raw_case, must_hide in (
+        ("password: p@ss}word]x next", "word]x"),
+        ("DB_PASSWORD=ab,cd-tail next", "cd-tail"),
+        ('{\\"password\\": \\"escapedHunter2\\"}', "escapedHunter2"),
+        ('{\\"Authorization\\": \\"Bearer escapedBearer99\\"}', "escapedBearer99"),
+        ("--token=dashFlagSecret99 next", "dashFlagSecret99"),
+    ):
+        red = redact_system1_excerpt_text(raw_case)
+        assert must_hide not in red, f"Leaked {must_hide!r} in {red!r}"
+        assert "[REDACTED]" in red
+
+    t0 = time.monotonic()
+    hyphen_out = redact_system1_excerpt_text("-" * 12_000)
+    elapsed = time.monotonic() - t0
+    assert len(hyphen_out) == 12_000
+    assert elapsed < 0.5, f"Expected linear time on 12k hyphens, took {elapsed:.3f}s"
+
     # 2. Reserved GitHub first path segments emit zero repo: tags while real repos/PRs extract cleanly.
     reserved_urls = [
         "https://github.com/settings/tokens",

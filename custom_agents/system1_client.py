@@ -58,36 +58,145 @@ logger = logging.getLogger(__name__)
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL | re.IGNORECASE)
-_SYSTEM1_PEM_BLOCK_RE = re.compile(
-    r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----[\s\S]*?(?:-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----|$)",
+_PEM_BEGIN_MARKER_RE = re.compile(
+    r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----",
     re.IGNORECASE,
 )
-_SYSTEM1_PEM_ORPHAN_END_RE = re.compile(
-    r"^[\s\S]*?-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----",
+_PEM_END_MARKER_RE = re.compile(
+    r"-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----",
     re.IGNORECASE,
+)
+_PEM_INLINE_BLOCK_RE = re.compile(
+    r"-----\s*BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----.*?-----\s*END\s+[A-Z0-9\s]*PRIVATE\s+KEY\s*-----",
+    re.IGNORECASE,
+)
+_PEM_HEADER_LINE_RE = re.compile(r"^(?:Proc-Type|DEK-Info)\s*:", re.IGNORECASE)
+_PEM_BASE64_LINE_RE = re.compile(r"^[A-Za-z0-9+/]{12,128}={0,2}$")
+_PEM_SHORT_TAIL_BASE64_RE = re.compile(r"^[A-Za-z0-9+/]{2,128}={0,2}$")
+
+_SECRET_KEY_WORDS = (
+    r"(?:password|passwd|passphrase|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
+    r"refresh[_-]?token|secret[_-]?access[_-]?key|client[_-]?secret|secret[_-]?key|"
+    r"private[_-]?key|secret|token)"
 )
 _SYSTEM1_EXTRA_SECRET_RE = re.compile(
     r"(?i)"
     r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
-    r'|["\']?\bauthorization["\']?\s*[:=]\s*["\']?(?:bearer|basic)\s+[^\s"\',}\]]+["\']?'
+    r'|(?:\\?["\'])authorization(?:\\?["\'])\s*[:=]\s*(?:\\?["\'])(?:bearer|basic)\s+[^\s"\'\\,}\]]+(?:\\?["\'])'
+    r"|\bauthorization\s*:\s*(?:bearer|basic)\s+\S+"
     r"|\bbearer\s+[A-Za-z0-9._~+/=-]{12,}"
-    r'|(?<![A-Za-z0-9_])["\']?[A-Za-z0-9_-]*(?:password|passwd|passphrase|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|secret[_-]?access[_-]?key|client[_-]?secret|secret[_-]?key|private[_-]?key|secret|token)["\']?\s*[:=]\s*(?:"[^"\n]*"|\'[^\'\n]*\'|[^\s,}\]]+)'
+    rf'|(?<![A-Za-z0-9_-])(?:\\?["\'])[A-Za-z0-9_-]*{_SECRET_KEY_WORDS}(?:\\?["\'])\s*[:=]\s*(?:\\?"[^"\\\n]*\\?"|\\?\'[^\'\\\n]*\\?\'|[^\s,}}\]]+)'
+    rf'|(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*{_SECRET_KEY_WORDS}\s*[:=]\s*(?:"[^"\n]*"|\'[^\'\n]*\'|\S+)'
 )
 _CACHE_LOCK = threading.Lock()
 _FALLBACK_WARN_EVERY = 5
 _MAX_CACHED_SYSTEM1_MODELS = 8
 
 
+def _is_pem_key_body_line(line: str, *, allow_short_base64: bool = False) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _PEM_HEADER_LINE_RE.match(stripped):
+        return True
+    if _PEM_BASE64_LINE_RE.match(stripped):
+        return True
+    if allow_short_base64 and _PEM_SHORT_TAIL_BASE64_RE.match(stripped):
+        return True
+    return False
+
+
 def redact_system1_pem_blocks(value: str) -> str:
-    """Scrub complete or truncated PEM private key blocks before slicing chunks."""
+    """Linearly scrub PEM private key material without deleting ordinary text around unpaired markers.
+
+    Walks lines from any ``BEGIN ... PRIVATE KEY`` marker forward and any unpaired
+    ``END ... PRIVATE KEY`` marker backward, removing only neighbouring PEM headers and
+    base64 key-body lines and stopping immediately at the first ordinary line.
+    """
 
     text = str(value or "")
     if not text or "private key" not in text.lower():
         return text
-    text = _SYSTEM1_PEM_BLOCK_RE.sub("[REDACTED]", text)
-    if "end " in text.lower() and "private key" in text.lower():
-        text = _SYSTEM1_PEM_ORPHAN_END_RE.sub("[REDACTED]", text)
-    return text
+
+    # Handle single-line inline BEGIN...END blocks first.
+    text = _PEM_INLINE_BLOCK_RE.sub("[REDACTED]", text)
+    if "private key" not in text.lower():
+        return text
+
+    lines = text.splitlines(keepends=True)
+    n = len(lines)
+    redacted = [False] * n
+    rewritten = list(lines)
+
+    for idx in range(n):
+        if redacted[idx]:
+            continue
+        if _PEM_BEGIN_MARKER_RE.search(rewritten[idx]):
+            if _PEM_BEGIN_MARKER_RE.sub("", rewritten[idx]).strip() == "":
+                redacted[idx] = True
+            else:
+                rewritten[idx] = _PEM_BEGIN_MARKER_RE.sub("[REDACTED]", rewritten[idx])
+            seen_header = False
+            seen_b64 = False
+            j = idx + 1
+            while j < n:
+                if _PEM_END_MARKER_RE.search(rewritten[j]):
+                    if _PEM_END_MARKER_RE.sub("", rewritten[j]).strip() == "":
+                        redacted[j] = True
+                    else:
+                        rewritten[j] = _PEM_END_MARKER_RE.sub("[REDACTED]", rewritten[j])
+                    break
+                cur = rewritten[j]
+                if not cur.strip() and seen_header and not seen_b64:
+                    redacted[j] = True
+                    j += 1
+                    continue
+                if _is_pem_key_body_line(cur, allow_short_base64=seen_b64):
+                    if _PEM_HEADER_LINE_RE.match(cur.strip()):
+                        seen_header = True
+                    else:
+                        seen_b64 = True
+                    redacted[j] = True
+                    j += 1
+                    continue
+                break
+
+    for idx in range(n):
+        if redacted[idx]:
+            continue
+        if _PEM_END_MARKER_RE.search(rewritten[idx]):
+            if _PEM_END_MARKER_RE.sub("", rewritten[idx]).strip() == "":
+                redacted[idx] = True
+            else:
+                rewritten[idx] = _PEM_END_MARKER_RE.sub("[REDACTED]", rewritten[idx])
+            seen_b64 = False
+            j = idx - 1
+            while j >= 0 and not redacted[j]:
+                cur = rewritten[j]
+                if _is_pem_key_body_line(cur, allow_short_base64=not seen_b64):
+                    if not _PEM_HEADER_LINE_RE.match(cur.strip()):
+                        seen_b64 = True
+                    redacted[j] = True
+                    j -= 1
+                    continue
+                if not cur.strip() and seen_b64 and j > 0 and _PEM_HEADER_LINE_RE.match(rewritten[j - 1].strip()):
+                    redacted[j] = True
+                    j -= 1
+                    continue
+                break
+
+    out: list[str] = []
+    in_redacted_run = False
+    for idx in range(n):
+        if redacted[idx]:
+            if not in_redacted_run:
+                newline = "\n" if lines[idx].endswith("\n") else ""
+                out.append(f"[REDACTED]{newline}")
+                in_redacted_run = True
+        else:
+            in_redacted_run = False
+            out.append(rewritten[idx])
+    return "".join(out)
 
 
 def redact_system1_excerpt_text(value: str) -> str:

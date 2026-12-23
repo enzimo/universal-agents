@@ -811,6 +811,45 @@ async def test_terminal_transition_race_leaves_no_answer_or_parent_taint_and_tag
         assert "[REDACTED]" in slice_res.text
         assert "The token budget for this request is 400 tokens." in slice_res.text
 
+    # 2b. Unpaired BEGIN or END private-key mentions in a long report MUST preserve blockers on the far side and accurately report coverage/truncation!
+    begin_mention_report = (
+        "# Secret Scan\n"
+        "config/dev.env:12 contains -----BEGIN RSA PRIVATE KEY----- (header only)\n"
+        + ("checked clean file line\n" * 1500)
+        + "## Blockers\nBLOCKER: prod DB is down\n"
+    )
+    begin_slice = select_worker_response_compression_input(begin_mention_report, max_input_chars=12_000)
+    assert begin_slice.truncated is True
+    assert begin_slice.input_chars_read < begin_slice.original_chars
+    assert "BLOCKER: prod DB is down" in begin_slice.text
+    assert "BEGIN RSA PRIVATE KEY" not in begin_slice.text
+
+    end_mention_report = (
+        "# Secret Scan\n"
+        "## Blockers\nBLOCKER: primary replica lag critical\n"
+        + ("checked clean file line\n" * 1500)
+        + "config/dev.env:44 mentions -----END RSA PRIVATE KEY----- in comment\n"
+    )
+    end_slice = select_worker_response_compression_input(end_mention_report, max_input_chars=12_000)
+    assert end_slice.truncated is True
+    assert end_slice.input_chars_read < end_slice.original_chars
+    assert "BLOCKER: primary replica lag critical" in end_slice.text
+    assert "END RSA PRIVATE KEY" not in end_slice.text
+
+    # When PEM removal shrinks a report under the budget, truncated=True and input_chars_read excludes removed chars.
+    pem_heavy_report = (
+        "Summary header\n"
+        "-----BEGIN PRIVATE KEY-----\n"
+        + ("\n".join(f"MIIEvQIBADANBgkqhkiG9w0secretBodyLine{i:04d}ABCD" for i in range(60)))
+        + "\n-----END PRIVATE KEY-----\n"
+        "Trailing blocker: verify rotation\n"
+    )
+    pem_heavy_slice = select_worker_response_compression_input(pem_heavy_report, max_input_chars=1200)
+    assert pem_heavy_slice.truncated is True
+    assert pem_heavy_slice.input_chars_read < pem_heavy_slice.original_chars
+    assert "Trailing blocker: verify rotation" in pem_heavy_slice.text
+    assert "secretBodyLine0010" not in pem_heavy_slice.text
+
     # 3. Concurrent terminal transition during off-lane compression must NOT write answer AND must NOT taint parent_task_id!
     lead, store, _art_repo, tm, _access = _make_lead_env(tmp_path, db_name="race_atomic.db")
     parent_task = Task(task_id="p_atomic", task_type=MessageMetaType.REQUEST, problem_statement="Audit")
