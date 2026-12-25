@@ -3049,6 +3049,53 @@ class DreamTopicRepository(DualBackendStore):
             index_version=ver,
         )
 
+    def mark_turns_dream_skipped_with_guards(
+        self,
+        *,
+        team_id: str,
+        owner_scope_key: str,
+        conversation_id: str,
+        turn_indices: Sequence[int],
+        now_utc: Optional[str] = None,
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+    ) -> tuple[bool, str]:
+        """Atomically verify and mark ephemeral chatter turns as processed without creating an episode."""
+
+        clean_team, _clean_scope, clean_owner = require_personal_scope(
+            team_id, owner_scope_key, scope_kind=scope_kind
+        )
+        clean_conv = str(conversation_id or "").strip()
+        clean_turns = sorted({int(idx) for idx in turn_indices if int(idx) > 0})
+        if not clean_conv or not clean_turns:
+            return False, "invalid_source_turns"
+        ts = now_utc or utc_now_iso()
+        with self._connect() as conn:
+            conn.begin_write()
+            ensure_dream_turn_columns_in_tx(conn, self.dialect, logger=self._logger)
+            lock_conversation_threads_for_snapshot_clear_in_tx(
+                conn,
+                self.dialect,
+                conversation_ids=[clean_conv],
+                owner_canonical_user_id=clean_owner,
+                match_any_scope=True,
+            )
+            acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
+            ok, reason = verify_and_mark_turns_dream_consolidated_in_tx(
+                conn,
+                self.dialect,
+                team_id=clean_team,
+                owner_canonical_user_id=clean_owner,
+                conversation_id=clean_conv,
+                turn_indices=clean_turns,
+                episode_id=None,
+                consolidated_at_utc=ts,
+            )
+            if not ok:
+                conn.rollback()
+                return False, reason
+            conn.commit()
+        return True, "ok"
+
     def get_episode(
         self,
         *,

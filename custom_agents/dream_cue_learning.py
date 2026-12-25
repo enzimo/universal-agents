@@ -49,7 +49,9 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|pwd|pass[_-]?phrase|bearer|auth|credential|session|private[_-]?key)\s*[:=]\s*\S+"
+    r"(?i)\b(?:api(?:[_-]|\s+)?key|access(?:[_-]|\s+)?key|private(?:[_-]|\s+)?key|"
+    r"pass(?:[_-]|\s+)?phrase|secret(?:\s+key)?|auth(?:\s+token)?|bearer(?:\s+token)?|"
+    r"token|password|passwd|pwd|credential|session)\s*[:=]\s*['\"]?\S+['\"]?"
 )
 _SECRET_PHRASE_RE = re.compile(
     r"(?i)\b(?:pass\s+phrase|passphrase|password|passwd|pwd|secret(?:\s+key)?|api\s+key|access\s+key|auth\s+token|bearer\s+token|private\s+key)\b"
@@ -218,8 +220,9 @@ def _is_secret_or_random_chunk(chunk: str) -> bool:
     # Random mixed-case chunks (e.g. AWS keys, Base64 fragments, random tokens) have >= 4 case transitions.
     if case_swaps >= 4:
         return True
-    # Base64 / AWS secret key shape with '/' or '+' or '=': drop whole chunk before splitting!
-    if any(sym in chunk for sym in ("/", "+", "=")) and _BASE64_TOKEN_RE.match(chunk):
+    # Base64 / AWS secret key shape with '/' or '+' or trailing '=' padding: drop whole chunk before splitting!
+    has_b64_symbol = ("/" in chunk) or ("+" in chunk) or chunk.endswith("=")
+    if has_b64_symbol and _BASE64_TOKEN_RE.match(chunk):
         if len(chunk) >= 16 and (
             (has_upper and has_lower)
             or (has_digit and (has_upper or has_lower))
@@ -269,6 +272,65 @@ def is_high_entropy_or_secret_like(word: str) -> bool:
     if _digit_alpha_transitions(clean) >= 3:
         return True
     return False
+
+
+def redact_dream_text(text: str) -> str:
+    """Redact credentials, secret assignments/phrases (including across line breaks), AWS keys, and JWTs.
+
+    Preserves readable structure, line breaks, and non-secret prose for Dream titles,
+    summaries, decisions, open loops, and embeddings while replacing secret values with
+    ``[REDACTED]``.
+    """
+
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned = redact_text(raw)
+    cleaned = _SECRET_PHRASE_RE.sub(
+        lambda m: f" {m.group(1)} [REDACTED] " if m.group(1) else " [REDACTED] ",
+        cleaned,
+    )
+    cleaned = _INLINE_SECRET_ASSIGN_RE.sub(" [REDACTED] ", cleaned)
+    cleaned = _SECRET_DIRECT_ADJ_RE.sub(" [REDACTED] ", cleaned)
+
+    # Also redact standalone secret-shaped chunks (AWS Base64 keys, dotted JWTs, high-entropy keys)
+    # and values on the line immediately following a secret-label header, keeping line boundaries intact.
+    redacted_lines: list[str] = []
+    carry_secret_next_line = False
+    for line in cleaned.splitlines():
+        stripped_line = line.strip()
+        if not stripped_line:
+            redacted_lines.append("")
+            continue
+        raw_tokens = line.split()
+        out_tokens: list[str] = []
+        for idx, raw_tok in enumerate(raw_tokens):
+            core = raw_tok.strip(_OUTER_PUNCT)
+            if idx == 0 and carry_secret_next_line and core and core != "[REDACTED]":
+                out_tokens.append("[REDACTED]")
+                carry_secret_next_line = False
+                continue
+            if (
+                core
+                and core != "[REDACTED]"
+                and "://" not in core
+                and "@" not in core
+                and not core.startswith(("/", "~/", "obj:", "kb:", "sched:"))
+            ):
+                if "=" in core and not core.endswith("="):
+                    _lhs, rhs = core.split("=", 1)
+                    if rhs and _is_secret_or_random_chunk(rhs.strip(_OUTER_PUNCT)):
+                        out_tokens.append("[REDACTED]")
+                        continue
+                elif _is_secret_or_random_chunk(core):
+                    out_tokens.append("[REDACTED]")
+                    continue
+            out_tokens.append(raw_tok)
+        carry_secret_next_line = bool(
+            _SECRET_CONTEXT_RE.search(stripped_line) and _LINE_ENDS_WITH_SECRET_LEAD_RE.search(stripped_line)
+        )
+        redacted_lines.append(" ".join(out_tokens))
+    return "\n".join(redacted_lines)
 
 
 def sanitize_text_for_cues(text: str) -> str:
@@ -494,6 +556,7 @@ __all__ = [
     "is_high_entropy_or_secret_like",
     "l2_normalize",
     "quantize_embedding_int8",
+    "redact_dream_text",
     "sanitize_text_for_cues",
     "shannon_entropy",
 ]

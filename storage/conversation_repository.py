@@ -2856,18 +2856,24 @@ class _RelationalConversationRepository:
         b = self._dialect.bind
         where_parts = [
             f"ctl.owner_canonical_user_id = {b}",
+            f"ct.owner_canonical_user_id = {b}",
             "ctl.task_status = 'completed'",
             "ctl.dream_consolidated_at_utc IS NULL",
             f"NOT (COALESCE(ctl.conversation_id, '') LIKE {b})",
-            f"COALESCE(ctl.owner_named_agent_type, '') != {b}",
+            f"(ct.owner_named_agent_type IS NULL OR ct.owner_named_agent_type = '' OR ct.owner_named_agent_type = {b})",
+            f"(ctl.owner_named_agent_type IS NULL OR ctl.owner_named_agent_type = '' OR ctl.owner_named_agent_type = {b})",
             f"COALESCE(ctl.delivery_mode, '') != {b}",
-            "(ctl.requester_type IS NULL OR ctl.requester_type = 'user_req')",
+            f"NOT (COALESCE(ctl.problem_text, '') LIKE {b})",
+            "(ctl.requester_type IS NULL OR ctl.requester_type = '' OR ctl.requester_type = 'user_req')",
         ]
         params: list[Any] = [
             owner,
+            owner,
             f"{WORKER_CONVERSATION_PREFIX}%",
-            MEMORY_REVIEW_AGENT_TYPE,
+            TEAM_LEAD_AGENT_TYPE,
+            TEAM_LEAD_AGENT_TYPE,
             MEMORY_REVIEW_DELIVERY_MODE,
+            f"{MEMORY_REVIEW_PROMPT_PREFIX}%",
         ]
         if team_id:
             where_parts.append(f"ct.team_id = {b}")
@@ -6470,7 +6476,7 @@ def verify_and_mark_turns_dream_consolidated_in_tx(
     owner_canonical_user_id: str,
     conversation_id: str,
     turn_indices: Sequence[int],
-    episode_id: str,
+    episode_id: Optional[str],
     consolidated_at_utc: Optional[str] = None,
 ) -> tuple[bool, str]:
     """Atomically verify source turns still exist, belong to the person, and are unconsolidated, then mark them.
@@ -6478,14 +6484,18 @@ def verify_and_mark_turns_dream_consolidated_in_tx(
     Must run inside the caller's open write transaction AFTER locking the ``conversation_threads``
     row(s) and acquiring ``DREAM_TOPIC_WRITE_LOCK_KEY``. Returns ``(False, reason)`` without
     mutating any row if any turn was deleted, departed/held, reassigned, or already consolidated.
+    Passing ``episode_id=None`` marks skipped ephemeral chatter turns as processed without
+    creating a topic or episode so they cannot starve the consolidation queue.
     """
 
     clean_team = str(team_id or "").strip()
     clean_owner = str(owner_canonical_user_id or "").strip()
     clean_conv = str(conversation_id or "").strip()
-    clean_ep = str(episode_id or "").strip()
+    clean_ep = str(episode_id).strip() if episode_id is not None else None
+    if episode_id is not None and not clean_ep:
+        return False, "invalid_arguments"
     clean_turns = sorted({int(idx) for idx in turn_indices if int(idx) > 0})
-    if not (clean_team and clean_owner and clean_conv and clean_ep and clean_turns):
+    if not (clean_team and clean_owner and clean_conv and clean_turns):
         return False, "invalid_arguments"
     if not table_exists(conn, dialect, "conversation_threads") or not table_exists(
         conn, dialect, "conversation_task_links"
