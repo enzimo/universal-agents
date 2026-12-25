@@ -327,7 +327,7 @@ a {
   padding: 0 6px;
   border-radius: 999px;
   background: var(--kb-accent);
-  color: var(--kb-surface);
+  color: var(--kb-on-accent);
   font-size: 0.74rem;
   font-weight: 700;
 }
@@ -395,6 +395,7 @@ a {
   font-size: 0.9rem;
   font-weight: 600;
   color: var(--kb-ink);
+  overflow-wrap: anywhere;
 }
 
 .kb-dir-meta {
@@ -777,9 +778,10 @@ a {
   background: var(--kb-surface-muted);
 }
 
-.kb-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+.kb-btn.is-active {
+  border-color: var(--kb-accent);
+  background: var(--kb-accent-soft);
+  color: var(--kb-accent);
 }
 
 .kb-btn-primary {
@@ -797,6 +799,16 @@ a {
   color: var(--kb-danger);
   border-color: var(--kb-danger);
   background: var(--kb-danger-bg);
+}
+
+.kb-btn:disabled,
+.kb-btn-primary:disabled,
+.kb-btn-danger:disabled {
+  opacity: 1;
+  background: var(--kb-surface);
+  border-color: var(--kb-border-strong);
+  color: var(--kb-ink-muted);
+  cursor: not-allowed;
 }
 
 .kb-btn-sm {
@@ -1272,6 +1284,10 @@ a {
   outline: none;
 }
 
+.kb-palette-alert {
+  margin: 8px 12px 4px;
+}
+
 .kb-palette-list {
   max-height: 360px;
   overflow-y: auto;
@@ -1300,9 +1316,25 @@ a {
 /* Switch (Publishing without asking) */
 .kb-switch-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.kb-editor-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.kb-health-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 0;
 }
 
 /* Responsive */
@@ -1758,6 +1790,15 @@ a {
   background: color-mix(in oklab, var(--vl-acc) 14%, var(--vl-surface));
   border-color: var(--vl-acc);
   color: var(--vl-ink);
+}
+
+.kb-canvas[data-vl-style] .kb-btn:disabled,
+.kb-canvas[data-vl-style] .kb-btn-primary:disabled,
+.kb-canvas[data-vl-style] .kb-btn-danger:disabled {
+  opacity: 1;
+  background: var(--vl-surface);
+  border-color: var(--vl-rule-strong);
+  color: var(--vl-muted);
 }
 
 /* Style-specific article personalities (11 styles, light + dark via --vl-* tokens) */

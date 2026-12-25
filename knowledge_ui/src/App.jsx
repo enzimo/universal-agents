@@ -69,6 +69,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const [dirPages, setDirPages] = useState([]);
   const [dirTotal, setDirTotal] = useState(0);
   const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState("");
   const [listTick, setListTick] = useState(0);
 
   // Active article & mode state
@@ -682,6 +683,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     const ac = new AbortController();
     const timer = setTimeout(() => {
       setLoadingList(true);
+      setListError("");
       apiClient
         .listPages({
           space,
@@ -694,8 +696,14 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           if (ac.signal.aborted) return;
           setDirPages(Array.isArray(res?.pages) ? res.pages : []);
           setDirTotal(Number(res?.total ?? 0));
+          setListError("");
         })
-        .catch(() => {})
+        .catch(err => {
+          if (ac.signal.aborted) return;
+          setDirPages([]);
+          setDirTotal(0);
+          setListError(formatFailureMessage(err, "Could not load pages."));
+        })
         .finally(() => {
           if (!ac.signal.aborted) setLoadingList(false);
         });
@@ -1190,6 +1198,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         total={dirTotal}
         offset={dirOffset}
         loadingList={loadingList}
+        listError={listError}
         selectedSlug={selectedSlug}
         pendingProposals={pendingProposals}
         exportBusy={exportBusy}
@@ -1205,6 +1214,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           setDirOffset(0);
         }}
         onChangeOffset={setDirOffset}
+        onRetryList={() => setListTick(t => t + 1)}
         onSelectPage={(s, slug) => openPage(s, slug, null)}
         onNewPage={() => openCreateMissingPage(space, "")}
         onOpenPalette={() => {
@@ -1215,7 +1225,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       />
 
       <main className="kb-main">
-        <div className="kb-topbar" aria-label="Reading controls">
+        <div className="kb-topbar" role="region" aria-label="Reading controls">
           <div className="kb-topbar-left">
             <button
               type="button"
@@ -1365,7 +1375,9 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               actionBusy={actionBusy}
             />
           ) : loadingPage ? (
-            <p className="kb-brand-sub">Loading article…</p>
+            <p className="kb-brand-sub" role="status">
+              Loading article…
+            </p>
           ) : pageError ? (
             <div className="kb-banner kb-banner-error" role="alert">
               <span>{pageError}</span>

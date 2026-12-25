@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { cleanSearchSnippet } from "../workspace/askState.mjs";
 import { formatLocalTime } from "../workspace/preferences.mjs";
 
@@ -14,6 +14,7 @@ export function Sidebar({
   total,
   offset,
   loadingList,
+  listError = "",
   selectedSlug,
   pendingProposals,
   exportBusy,
@@ -23,12 +24,14 @@ export function Sidebar({
   onChangeStatus,
   onChangeQuery,
   onChangeOffset,
+  onRetryList = null,
   onSelectPage,
   onNewPage,
   onOpenPalette,
   onDownloadExport,
 }) {
   const [exportOpen, setExportOpen] = useState(false);
+  const exportBtnRef = useRef(null);
 
   const rangeStart = total === 0 ? 0 : offset + 1;
   const rangeEnd = Math.min(total, offset + pages.length);
@@ -62,10 +65,11 @@ export function Sidebar({
           <kbd className="kb-brand-sub">Ctrl+K</kbd>
         </button>
 
-        <div className="kb-nav-tabs" role="tablist" aria-label="Workspace sections">
+        <nav className="kb-nav-tabs" aria-label="Workspace sections">
           <button
             type="button"
             className={`kb-nav-btn${view === "article" && space === "team" ? " is-active" : ""}`}
+            aria-current={view === "article" && space === "team" ? "page" : undefined}
             onClick={() => onSelectSpace("team")}
             data-testid="nav-team"
           >
@@ -74,6 +78,7 @@ export function Sidebar({
           <button
             type="button"
             className={`kb-nav-btn${view === "article" && space === "personal" ? " is-active" : ""}`}
+            aria-current={view === "article" && space === "personal" ? "page" : undefined}
             onClick={() => onSelectSpace("personal")}
             data-testid="nav-personal"
           >
@@ -82,6 +87,7 @@ export function Sidebar({
           <button
             type="button"
             className={`kb-nav-btn${view === "proposals" ? " is-active" : ""}`}
+            aria-current={view === "proposals" ? "page" : undefined}
             onClick={() => onSelectView("proposals")}
             data-testid="nav-proposals"
           >
@@ -91,12 +97,13 @@ export function Sidebar({
           <button
             type="button"
             className={`kb-nav-btn${view === "health" ? " is-active" : ""}`}
+            aria-current={view === "health" ? "page" : undefined}
             onClick={() => onSelectView("health")}
             data-testid="nav-health"
           >
             <span>Wiki Health</span>
           </button>
-        </div>
+        </nav>
       </div>
 
       <div className="kb-search-box">
@@ -123,12 +130,26 @@ export function Sidebar({
 
       <div className="kb-dir-list" role="navigation" aria-label="Page directory">
         {loadingList ? (
-          <p className="kb-brand-sub" style={{ padding: "8px 10px" }}>
+          <p className="kb-brand-sub" role="status" style={{ padding: "8px 10px" }}>
             Loading pages…
           </p>
+        ) : listError ? (
+          <div
+            className="kb-banner kb-banner-error"
+            role="alert"
+            data-testid="sidebar-list-error"
+            style={{ margin: "6px 4px" }}
+          >
+            <span>{listError}</span>
+            {onRetryList ? (
+              <button type="button" className="kb-btn kb-btn-sm" onClick={onRetryList}>
+                Retry
+              </button>
+            ) : null}
+          </div>
         ) : pages.length === 0 ? (
           <p className="kb-brand-sub" style={{ padding: "8px 10px" }}>
-            No {status} pages match this filter.
+            No {status === "active" ? "current" : "archived"} pages match this filter.
           </p>
         ) : (
           pages.map(item => {
@@ -176,12 +197,25 @@ export function Sidebar({
       </div>
 
       <div className="kb-sidebar-footer">
-        <div>
+        <div
+          onKeyDown={e => {
+            if (e.key === "Escape" && exportOpen) {
+              e.preventDefault();
+              e.stopPropagation();
+              setExportOpen(false);
+              exportBtnRef.current?.focus?.();
+            }
+          }}
+        >
           <button
+            ref={exportBtnRef}
             type="button"
             className="kb-btn"
             style={{ width: "100%", justifyContent: "space-between" }}
             disabled={exportBusy}
+            aria-expanded={exportOpen}
+            aria-controls="kb-export-menu"
+            aria-busy={exportBusy ? "true" : undefined}
             onClick={() => setExportOpen(o => !o)}
             data-testid="export-menu-btn"
           >
@@ -189,7 +223,10 @@ export function Sidebar({
             <span aria-hidden="true">{exportOpen ? "▴" : "▾"}</span>
           </button>
           {exportOpen ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+            <div
+              id="kb-export-menu"
+              style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}
+            >
               <button
                 type="button"
                 className="kb-btn kb-btn-sm"
