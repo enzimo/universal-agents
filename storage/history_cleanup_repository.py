@@ -52,7 +52,12 @@ from storage.artifact_repository import purge_person_artifacts_for_history_clean
 from storage.config import StorageSettings
 from storage.conversation_repository import (
     delete_task_provenance_taint_for_tasks_in_tx,
+    lock_conversation_threads_for_snapshot_clear_in_tx,
     prune_conversation_turns_for_cleanup_in_tx,
+)
+from storage.dream_topic_repository import (
+    acquire_dream_topic_write_lock_in_tx,
+    cleanup_dream_topics_for_turns_in_tx,
 )
 from storage.memory_review_repository import delete_memory_review_jobs_for_conversation_turns_in_tx
 from storage.repository_base import DualBackendStore
@@ -774,16 +779,29 @@ class HistoryCleanupRepository(DualBackendStore):
                 ordered_conversations = sorted(
                     plan.conversations, key=lambda item: item.conversation_id
                 )
-                if self.dialect.name == "postgres" and "conversation_threads" in tables and ordered_conversations:
+                # Canonical lock order: lock ALL owner + plan conversation_threads in one ordered
+                # ASC pass, then acquire DREAM_TOPIC_WRITE_LOCK_KEY BEFORE _delete_conversation_turns
+                # (which releases epoch artifact refs under ARTIFACT_REPOSITORY_WRITE_LOCK_KEY).
+                if ordered_conversations:
                     conv_ids = [item.conversation_id for item in ordered_conversations]
-                    marks = ", ".join(p for _ in conv_ids)
-                    conn.execute(
-                        f"SELECT conversation_id FROM conversation_threads "
-                        f"WHERE conversation_id IN ({marks}) ORDER BY conversation_id ASC FOR UPDATE",
-                        tuple(conv_ids),
-                    ).fetchall()
+                    lock_conversation_threads_for_snapshot_clear_in_tx(
+                        conn,
+                        self.dialect,
+                        conversation_ids=conv_ids,
+                        owner_canonical_user_id=plan.person_id,
+                        match_any_scope=True,
+                    )
+                    acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
                 for item in ordered_conversations:
-                    self._delete_conversation_turns(conn, item, plan.selected_at, tables, counts)
+                    self._delete_conversation_turns(
+                        conn,
+                        item,
+                        plan.selected_at,
+                        tables,
+                        counts,
+                        team_id=plan.team_id,
+                        person_id=plan.person_id,
+                    )
                 self._delete_memory_graph_rows(conn, plan, turn_tasks, tables, add)
                 self._purge_legacy_vector_tables_in_tx(conn, counts)
             if plan.deletes_tasks and "completed_tasks" in tables:
@@ -841,14 +859,24 @@ class HistoryCleanupRepository(DualBackendStore):
         return counts
 
     def _delete_conversation_turns(
-        self, conn: Any, item: ConversationSelectionV1, selected_at: str, tables: set[str], counts: dict[str, int]
+        self,
+        conn: Any,
+        item: ConversationSelectionV1,
+        selected_at: str,
+        tables: set[str],
+        counts: dict[str, int],
+        *,
+        team_id: str = "",
+        person_id: str = "",
     ) -> None:
-        """Delete one conversation's selected turns and linked review jobs inside the caller's transaction.
+        """Delete one conversation's selected turns, dream topic derivatives, and linked review jobs in-tx.
 
-        Table lock order: ``conversation_task_links`` -> ``conversation_turn_tags`` ->
-        ``conversation_context_epochs`` -> ``task_working_briefs`` -> ``conversation_artifacts`` ->
-        ``conversation_threads`` / ``conversation_thread_tags`` -> ``memory_review_jobs``
-        (with ``completed_tasks`` deleted afterward in ``delete_manager_records``).
+        Canonical lock order: ``conversation_threads`` (locked in one ordered pass before the loop) ->
+        ``DREAM_TOPIC_WRITE_LOCK_KEY`` (acquired before the loop) -> ``conversation_task_links`` ->
+        ``conversation_turn_tags`` -> ``conversation_context_epochs`` (releases epoch artifact refs
+        under ``ARTIFACT_REPOSITORY_WRITE_LOCK_KEY``) -> ``task_working_briefs`` ->
+        ``conversation_artifacts`` -> ``conversation_threads`` / ``conversation_thread_tags`` ->
+        ``dream_*`` cascade -> ``memory_review_jobs``.
         """
         matched, conv_counts = prune_conversation_turns_for_cleanup_in_tx(
             conn,
@@ -863,6 +891,41 @@ class HistoryCleanupRepository(DualBackendStore):
             return
         for table_name, deleted_count in conv_counts.items():
             counts[table_name] = counts.get(table_name, 0) + deleted_count
+        if team_id and person_id:
+            dream_stats = cleanup_dream_topics_for_turns_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                person_id=person_id,
+                conversation_id=item.conversation_id,
+                through_turn_index=item.through_turn_index,
+                dream_lock_already_held=True,
+                threads_already_locked=True,
+            )
+            if dream_stats.deleted_episodes > 0:
+                counts["dream_topic_episodes"] = (
+                    counts.get("dream_topic_episodes", 0) + dream_stats.deleted_episodes
+                )
+            if dream_stats.deleted_topics > 0:
+                counts["dream_topic_threads"] = (
+                    counts.get("dream_topic_threads", 0) + dream_stats.deleted_topics
+                )
+            if dream_stats.deleted_decisions > 0:
+                counts["dream_topic_decisions"] = (
+                    counts.get("dream_topic_decisions", 0) + dream_stats.deleted_decisions
+                )
+            if dream_stats.deleted_cues > 0:
+                counts["dream_topic_cues"] = (
+                    counts.get("dream_topic_cues", 0) + dream_stats.deleted_cues
+                )
+            if dream_stats.deleted_aliases > 0:
+                counts["dream_tag_aliases"] = (
+                    counts.get("dream_tag_aliases", 0) + dream_stats.deleted_aliases
+                )
+            if dream_stats.deleted_edges > 0:
+                counts["dream_topic_edges"] = (
+                    counts.get("dream_topic_edges", 0) + dream_stats.deleted_edges
+                )
         if "memory_review_jobs" in tables:
             deleted_jobs = delete_memory_review_jobs_for_conversation_turns_in_tx(
                 conn,

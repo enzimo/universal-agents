@@ -367,6 +367,7 @@ TURN_SELECT_COLUMNS = """
     gateway_context_json, attachments_json, attachments_recorded,
     memory_review_status, memory_review_job_id, memory_review_queued_at_utc,
     memory_reviewed_at_utc, memory_reviewed_by_agent_id,
+    dream_consolidated_at_utc, dream_episode_id,
     origin_class, external_content_tainted, taint_sources_json,
     created_at, updated_at
 """
@@ -891,6 +892,24 @@ class ConversationRepository(Protocol):
         review_job_id: str,
     ) -> int: ...
 
+    def list_dream_consolidation_candidates(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]: ...
+
+    def mark_turns_dream_consolidated(
+        self,
+        *,
+        conversation_id: str,
+        turn_indices: Sequence[int],
+        episode_id: str,
+        consolidated_at_utc: Optional[str] = None,
+    ) -> int: ...
+
     def stored_text_bytes_by_owner(self) -> dict[str, int]: ...
 
     def conversation_owners(self) -> dict[str, str]: ...
@@ -1024,6 +1043,8 @@ class _RelationalConversationRepository:
                     memory_review_queued_at_utc TEXT,
                     memory_reviewed_at_utc TEXT,
                     memory_reviewed_by_agent_id TEXT,
+                    dream_consolidated_at_utc TEXT,
+                    dream_episode_id TEXT,
                     origin_class TEXT NOT NULL DEFAULT '',
                     external_content_tainted INTEGER NOT NULL DEFAULT 0,
                     taint_sources_json TEXT NOT NULL DEFAULT '[]',
@@ -1051,6 +1072,12 @@ class _RelationalConversationRepository:
             ensure_column(conn, "conversation_task_links", "memory_review_queued_at_utc", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_task_links", "memory_reviewed_at_utc", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_task_links", "memory_reviewed_by_agent_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "dream_consolidated_at_utc", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "dream_episode_id", "TEXT", logger=self._logger)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversation_task_links_dream_unconsolidated "
+                "ON conversation_task_links(owner_canonical_user_id, dream_consolidated_at_utc, created_at)"
+            )
             ensure_column(
                 conn,
                 "conversation_task_links",
@@ -1687,6 +1714,8 @@ class _RelationalConversationRepository:
             "memory_review_queued_at_utc": row["memory_review_queued_at_utc"],
             "memory_reviewed_at_utc": row["memory_reviewed_at_utc"],
             "memory_reviewed_by_agent_id": row["memory_reviewed_by_agent_id"],
+            "dream_consolidated_at_utc": row["dream_consolidated_at_utc"],
+            "dream_episode_id": row["dream_episode_id"],
             "origin_class": origin_class,
             "external_content_tainted": bool(row["external_content_tainted"]),
             "taint_sources": taint_sources,
@@ -2815,6 +2844,110 @@ class _RelationalConversationRepository:
                     TURN_MEMORY_REVIEW_UNREVIEWED,
                     TURN_MEMORY_REVIEW_FAILED,
                 ),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0)
+
+    def list_dream_consolidation_candidates(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Return completed, unconsolidated human-lead turns for one verified person."""
+
+        owner = str(owner_canonical_user_id or "").strip()
+        if not owner:
+            return []
+        safe_limit = max(1, min(int(limit or 40), 200))
+        b = self._dialect.bind
+        where_parts = [
+            f"ctl.owner_canonical_user_id = {b}",
+            "ctl.task_status = 'completed'",
+            "ctl.dream_consolidated_at_utc IS NULL",
+            f"NOT (COALESCE(ctl.conversation_id, '') LIKE {b})",
+            f"COALESCE(ctl.owner_named_agent_type, '') != {b}",
+            f"COALESCE(ctl.delivery_mode, '') != {b}",
+            "(ctl.requester_type IS NULL OR ctl.requester_type = 'user_req')",
+        ]
+        params: list[Any] = [
+            owner,
+            f"{WORKER_CONVERSATION_PREFIX}%",
+            MEMORY_REVIEW_AGENT_TYPE,
+            MEMORY_REVIEW_DELIVERY_MODE,
+        ]
+        if team_id:
+            where_parts.append(f"ct.team_id = {b}")
+            params.append(str(team_id).strip())
+        if conversation_id:
+            where_parts.append(f"ctl.conversation_id = {b}")
+            params.append(str(conversation_id).strip())
+        sys_modes = tuple(sorted(SYSTEM_AUTOMATION_DELIVERY_MODES))
+        if sys_modes:
+            marks = ", ".join(b for _ in sys_modes)
+            where_parts.append(f"COALESCE(ctl.delivery_mode, '') NOT IN ({marks})")
+            params.extend(sys_modes)
+        where_sql = " AND ".join(where_parts)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    ctl.conversation_id, ctl.task_id, ctl.followup_to_task_id, ctl.turn_index,
+                    ctl.owner_canonical_user_id, ctl.owner_agent_id, ctl.owner_named_agent_type,
+                    ctl.requester_name, ctl.requester_id, ctl.requester_type,
+                    ctl.correlation_id, ctl.delivery_mode, ctl.delivery_state, ctl.delivery_via, ctl.delivered_at,
+                    ctl.task_status, ctl.problem_text, ctl.final_answer_text, ctl.clarification_summary_text,
+                    ctl.execution_history_text, ctl.turn_summary_text, ctl.user_request_summary,
+                    ctl.assistant_response_summary, ctl.context_summary_text, ctl.artifact_summary_json,
+                    ctl.summary_generator, ctl.summary_generated_at, ctl.tool_artifact_manifest_json,
+                    ctl.gateway_context_json, ctl.attachments_json, ctl.attachments_recorded,
+                    ctl.memory_review_status, ctl.memory_review_job_id, ctl.memory_review_queued_at_utc,
+                    ctl.memory_reviewed_at_utc, ctl.memory_reviewed_by_agent_id,
+                    ctl.dream_consolidated_at_utc, ctl.dream_episode_id,
+                    ctl.origin_class, ctl.external_content_tainted, ctl.taint_sources_json,
+                    ctl.created_at, ctl.updated_at
+                FROM conversation_task_links ctl
+                INNER JOIN conversation_threads ct ON ct.conversation_id = ctl.conversation_id
+                WHERE {where_sql}
+                ORDER BY ctl.created_at ASC, ctl.conversation_id ASC, ctl.turn_index ASC
+                LIMIT {b}
+                """,
+                (*params, safe_limit),
+            ).fetchall()
+        return [self._row_to_turn(row) for row in rows]
+
+    def mark_turns_dream_consolidated(
+        self,
+        *,
+        conversation_id: str,
+        turn_indices: Sequence[int],
+        episode_id: str,
+        consolidated_at_utc: Optional[str] = None,
+    ) -> int:
+        """Mark specific completed conversation turns as consolidated into ``episode_id``."""
+
+        clean_turns = sorted({int(idx) for idx in turn_indices if int(idx) > 0})
+        if not conversation_id or not episode_id or not clean_turns:
+            return 0
+        now_ts = consolidated_at_utc or utc_now_iso()
+        b = self._dialect.bind
+        marks = ", ".join(b for _ in clean_turns)
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""
+                UPDATE conversation_task_links
+                SET dream_consolidated_at_utc = {b},
+                    dream_episode_id = {b},
+                    updated_at = {b}
+                WHERE conversation_id = {b}
+                  AND turn_index IN ({marks})
+                  AND task_status = 'completed'
+                  AND dream_consolidated_at_utc IS NULL
+                """,
+                (now_ts, episode_id, now_ts, conversation_id, *clean_turns),
             )
             conn.commit()
         return int(cursor.rowcount or 0)
@@ -6296,6 +6429,7 @@ def lock_conversation_threads_for_snapshot_clear_in_tx(
     dialect: SqlDialect,
     *,
     conversation_id: Optional[str] = None,
+    conversation_ids: Sequence[str] = (),
     team_id: Optional[str] = None,
     owner_canonical_user_id: Optional[str] = None,
     team_ids: Sequence[str] = (),
@@ -6311,9 +6445,12 @@ def lock_conversation_threads_for_snapshot_clear_in_tx(
 
     if dialect != POSTGRES:
         return
+    resolved_conversations = tuple(
+        sorted({str(cid).strip() for cid in (conversation_id, *conversation_ids) if str(cid or "").strip()})
+    )
     resolved_teams = tuple(sorted({t for t in (team_id, *team_ids) if t}))
     resolved_owners = tuple(sorted({o for o in (owner_canonical_user_id, *owner_canonical_user_ids) if o}))
-    if not (conversation_id or resolved_teams or resolved_owners):
+    if not (resolved_conversations or resolved_teams or resolved_owners):
         return
     if not table_exists(conn, dialect, "conversation_threads"):
         return
@@ -6321,9 +6458,10 @@ def lock_conversation_threads_for_snapshot_clear_in_tx(
     has_epochs = table_exists(conn, dialect, "conversation_context_epochs")
     thread_where: list[str] = []
     thread_params: list[Any] = []
-    if conversation_id:
-        thread_where.append(f"conversation_id = {bind}")
-        thread_params.append(conversation_id)
+    if resolved_conversations:
+        marks = ", ".join(bind for _ in resolved_conversations)
+        thread_where.append(f"conversation_id IN ({marks})")
+        thread_params.extend(resolved_conversations)
     if resolved_teams:
         marks = ", ".join(bind for _ in resolved_teams)
         thread_where.append(f"team_id IN ({marks})")
@@ -6350,6 +6488,131 @@ def lock_conversation_threads_for_snapshot_clear_in_tx(
         f"ORDER BY conversation_id ASC FOR UPDATE",
         tuple(thread_params),
     ).fetchall()
+
+
+def ensure_dream_turn_columns_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    """Ensure ``dream_consolidated_at_utc`` and ``dream_episode_id`` exist on ``conversation_task_links``."""
+
+    if not table_exists(conn, dialect, "conversation_task_links"):
+        return False
+    ensure_column(conn, "conversation_task_links", "dream_consolidated_at_utc", "TEXT", logger=logger)
+    ensure_column(conn, "conversation_task_links", "dream_episode_id", "TEXT", logger=logger)
+    return True
+
+
+def verify_and_mark_turns_dream_consolidated_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_canonical_user_id: str,
+    conversation_id: str,
+    turn_indices: Sequence[int],
+    episode_id: str,
+    consolidated_at_utc: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Atomically verify source turns still exist, belong to the person, and are unconsolidated, then mark them.
+
+    Must run inside the caller's open write transaction AFTER locking the ``conversation_threads``
+    row(s) and acquiring ``DREAM_TOPIC_WRITE_LOCK_KEY``. Returns ``(False, reason)`` without
+    mutating any row if any turn was deleted, departed/held, reassigned, or already consolidated.
+    """
+
+    clean_team = str(team_id or "").strip()
+    clean_owner = str(owner_canonical_user_id or "").strip()
+    clean_conv = str(conversation_id or "").strip()
+    clean_ep = str(episode_id or "").strip()
+    clean_turns = sorted({int(idx) for idx in turn_indices if int(idx) > 0})
+    if not (clean_team and clean_owner and clean_conv and clean_ep and clean_turns):
+        return False, "invalid_arguments"
+    if not table_exists(conn, dialect, "conversation_threads") or not table_exists(
+        conn, dialect, "conversation_task_links"
+    ):
+        return False, "conversation_tables_missing"
+    b = dialect.bind
+    thread = conn.execute(
+        f"SELECT team_id, owner_canonical_user_id FROM conversation_threads WHERE conversation_id = {b}",
+        (clean_conv,),
+    ).fetchone()
+    if thread is None:
+        return False, "conversation_missing"
+    if str(thread["team_id"] or "").strip() != clean_team:
+        return False, "team_mismatch"
+    if str(thread["owner_canonical_user_id"] or "").strip() != clean_owner:
+        return False, "owner_mismatch"
+
+    marks = ", ".join(b for _ in clean_turns)
+    rows = conn.execute(
+        f"""
+        SELECT turn_index, owner_canonical_user_id, task_status, dream_consolidated_at_utc
+        FROM conversation_task_links
+        WHERE conversation_id = {b} AND turn_index IN ({marks})
+        """,
+        (clean_conv, *clean_turns),
+    ).fetchall()
+    by_idx = {int(row["turn_index"]): row for row in rows}
+    if len(by_idx) != len(clean_turns):
+        return False, "turns_missing"
+    for idx in clean_turns:
+        row = by_idx[idx]
+        row_owner = str(row["owner_canonical_user_id"] or "").strip()
+        if row_owner != clean_owner:
+            return False, "turn_owner_mismatch"
+        if str(row["task_status"] or "").strip() != "completed":
+            return False, "turn_not_completed"
+        if row["dream_consolidated_at_utc"] is not None:
+            return False, "turn_already_consolidated"
+
+    now_ts = consolidated_at_utc or utc_now_iso()
+    cur = conn.execute(
+        f"""
+        UPDATE conversation_task_links
+        SET dream_consolidated_at_utc = {b},
+            dream_episode_id = {b},
+            updated_at = {b}
+        WHERE conversation_id = {b}
+          AND turn_index IN ({marks})
+          AND dream_consolidated_at_utc IS NULL
+        """,
+        (now_ts, clean_ep, now_ts, clean_conv, *clean_turns),
+    )
+    if int(getattr(cur, "rowcount", 0) or 0) != len(clean_turns):
+        return False, "turn_update_race"
+    return True, "ok"
+
+
+def clear_dream_consolidation_marks_for_turns_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    conversation_id: str,
+    turn_indices: Sequence[int],
+) -> int:
+    """Clear Dream consolidation marks on surviving turns of a partially cleaned episode in-tx."""
+
+    clean_conv = str(conversation_id or "").strip()
+    clean_turns = sorted({int(idx) for idx in turn_indices if int(idx) > 0})
+    if not clean_conv or not clean_turns or not table_exists(conn, dialect, "conversation_task_links"):
+        return 0
+    b = dialect.bind
+    marks = ", ".join(b for _ in clean_turns)
+    cur = conn.execute(
+        f"""
+        UPDATE conversation_task_links
+        SET dream_consolidated_at_utc = NULL,
+            dream_episode_id = NULL,
+            updated_at = {b}
+        WHERE conversation_id = {b}
+          AND turn_index IN ({marks})
+        """,
+        (utc_now_iso(), clean_conv, *clean_turns),
+    )
+    return max(0, int(getattr(cur, "rowcount", 0) or 0))
 
 
 def ensure_conversation_epoch_columns(

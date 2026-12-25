@@ -698,6 +698,36 @@ class ConversationStore:
             review_job_id=review_job_id,
         )
 
+    def list_dream_consolidation_candidates(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        return self._repository.list_dream_consolidation_candidates(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            conversation_id=conversation_id,
+            limit=limit,
+        )
+
+    def mark_turns_dream_consolidated(
+        self,
+        *,
+        conversation_id: str,
+        turn_indices: Sequence[int],
+        episode_id: str,
+        consolidated_at_utc: Optional[str] = None,
+    ) -> int:
+        return self._repository.mark_turns_dream_consolidated(
+            conversation_id=conversation_id,
+            turn_indices=turn_indices,
+            episode_id=episode_id,
+            consolidated_at_utc=consolidated_at_utc,
+        )
+
     def offload_large_text(
         self,
         *,
