@@ -680,3 +680,130 @@ def test_protocol_1_10_newer_minor_is_parsed_numerically_above_1_9() -> None:
     assert verified.frame.protocol == "1.10"
     assert verified.body.target_date == "2027-03-31"
     assert not hasattr(verified.body, "future_objective_field")
+
+
+def test_protocol_1_8_and_1_9_objectives_interoperability() -> None:
+    """A5: 1.8 and 1.9 hosts interoperate cleanly; no 1.9 field became required and 1.8 ignores additive 1.9 fields."""
+
+    import copy
+    from tests import message_contract_support as fixtures
+
+    # 1. A Protocol 1.8 sender omitting all 1.9 optional fields is accepted by a 1.9 host.
+    for kind, example_name in (
+        ("objectives.list.reply", "ok"),
+        ("objectives.get.reply", "ok"),
+        ("objectives.create", "full"),
+        ("objectives.activate_plan", "full"),
+    ):
+        frame = fixtures.example_frame(kind, example_name)
+        frame["protocol"] = "1.8"
+        verified = fixtures.verify(fixtures.resign(frame), frame)
+        assert verified.frame.protocol == "1.8"
+
+    # 2. A Protocol 1.9 objectives.list.reply with every new optional field validates and signs,
+    #    and when a 1.8 receiver prunes unknown 1.9 optional fields per minor-version rules,
+    #    every 1.8 required & known field remains valid.
+    frame_19 = fixtures.example_frame("objectives.list.reply", "ok")
+    assert frame_19["protocol"] == "1.9"
+    obj_item = frame_19["body"]["objectives"][0]
+    obj_item.update(
+        {
+            "satisfied_at": "2027-03-15T12:00:00.000Z",
+            "target_date": "2027-03-31",
+            "next_scheduled_run": "2027-03-16T09:00:00.000Z",
+            "needs": [
+                {
+                    "need_id": "obj_need_1",
+                    "from_objective_id": "obj_dep_1",
+                    "what": "Schema finalized",
+                    "needed_by": "2027-03-20",
+                    "state": "open",
+                    "updated_at": "2027-03-10T10:00:00.000Z",
+                    "target_missing": True,
+                }
+            ],
+            "measurements": [
+                {
+                    "measurement_id": "obj_meas_1",
+                    "name": "Latency p95",
+                    "unit": "ms",
+                    "target": "100",
+                    "better_direction": "lower",
+                    "points": [
+                        {"date": "2027-03-01", "value": "120.5", "note": "Baseline"},
+                        {"date": "2027-03-10", "value": "98.25"},
+                    ],
+                    "updated_at": "2027-03-10T10:00:00.000Z",
+                }
+            ],
+            "proposals": [
+                {
+                    "proposal_id": "obj_prop_1",
+                    "question": "Which rollout plan?",
+                    "options": [
+                        {
+                            "option_id": "opt_a",
+                            "label": "Canary",
+                            "cost": "1 extra day",
+                            "consequence": "Lower blast radius",
+                        },
+                        {
+                            "option_id": "opt_b",
+                            "label": "All at once",
+                            "cost": "None",
+                            "consequence": "Faster",
+                        },
+                    ],
+                    "recommended_option_id": "opt_a",
+                    "state": "open",
+                    "created_at": "2027-03-10T10:00:00.000Z",
+                    "updated_at": "2027-03-10T10:00:00.000Z",
+                }
+            ],
+        }
+    )
+    if obj_item.get("subgoals"):
+        obj_item["subgoals"][0].update(
+            {
+                "order_index": 0,
+                "depends_on_step_ids": ["step_prev"],
+                "expected_start": "2027-03-01",
+                "expected_end": "2027-03-10",
+                "started_at": "2027-03-01T09:00:00.000Z",
+                "ended_at": "2027-03-09T17:00:00.000Z",
+                "created_at": "2027-02-28T12:00:00.000Z",
+                "updated_at": "2027-03-09T17:00:00.000Z",
+            }
+        )
+    verified_19 = fixtures.verify(fixtures.resign(frame_19), frame_19)
+    assert verified_19.body.objectives[0].target_date == "2027-03-31"
+    assert verified_19.body.objectives[0].measurements[0].points[0].value == "120.5"
+    assert verified_19.body.objectives[0].needs[0].target_missing is True
+
+    # Simulate a 1.8 peer pruning 1.9-only optional keys per protocol 1 additive minor-version rule.
+    pruned_18 = copy.deepcopy(frame_19)
+    pruned_18["protocol"] = "1.8"
+    pruned_obj = pruned_18["body"]["objectives"][0]
+    for added_key in (
+        "satisfied_at",
+        "target_date",
+        "next_scheduled_run",
+        "needs",
+        "measurements",
+        "proposals",
+    ):
+        pruned_obj.pop(added_key, None)
+    for sg in pruned_obj.get("subgoals") or ():
+        for added_sg_key in (
+            "order_index",
+            "depends_on_step_ids",
+            "expected_start",
+            "expected_end",
+            "started_at",
+            "ended_at",
+            "created_at",
+            "updated_at",
+        ):
+            sg.pop(added_sg_key, None)
+    verified_pruned = fixtures.verify(fixtures.resign(pruned_18), pruned_18)
+    assert verified_pruned.body.objectives[0].objective_id == obj_item["objective_id"]

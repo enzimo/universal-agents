@@ -1894,3 +1894,660 @@ def test_f22_link_switch_enforces_schedule_ownership_and_system_schedule_check(t
         )
         mem_sched = schedule_store.get_scheduled_message("sched_alice_mem")
         assert mem_sched is not None and mem_sched.enabled is True
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_protocol_1_9_objectives_list_tracking_subgoals_next_run_deleted_need_and_blob_overflow(
+    backend: str, tmp_path: Path
+) -> None:
+    """Unit 3 / C07 / C08: objectives.list encodes all Protocol 1.9 Objective & subgoal fields, next_scheduled_run, deleted need target_missing, and details_file overflow."""
+
+    from datetime import date
+    from custom_messages.contracts.task_v1 import ExecutionPlanItem
+    from custom_messages.enums import (
+        ObjectiveMeasurementDirection,
+        ObjectiveNeedState,
+        ObjectiveProposalState,
+    )
+    from custom_messages.records.objectives import (
+        MAX_OBJECTIVE_MEASUREMENT_POINTS,
+        MAX_OBJECTIVE_MEASUREMENTS,
+        MAX_OBJECTIVE_NEEDS,
+        MAX_OBJECTIVE_PROPOSALS,
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+        ObjectiveNeedRecord,
+        ObjectiveProposalOption,
+        ObjectiveProposalRecord,
+    )
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        plan_repo = env["plan_repo"]
+        work_repo = env["work_repo"]
+        schedule_store: ScheduleStore = env["schedule_store"]
+        blobs: _InMemoryBlobStore = env["blobs"]
+        scope = _durable_scope()
+
+        # Target objectives for needs: one live, one deleted.
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_dep_live",
+            owner_canonical_user_id="usr_alice",
+            title="Live Dependency",
+        )
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_dep_deleted",
+            owner_canonical_user_id="usr_alice",
+            title="Deleted Dependency",
+            status=ObjectiveStatus.DELETED,
+        )
+
+        # Schedules for next_scheduled_run derivation:
+        # - sched_disabled: earlier time, disabled -> MUST be ignored.
+        # - sched_bob: earlier time, another owner -> MUST be ignored.
+        # - sched_paused_past: fire at +30m, paused_until at +5h -> effective +5h.
+        # - sched_finishing: earlier time, remaining_count=0 (final run in progress) -> MUST be ignored.
+        # - sched_active_early: fire at +2h, enabled -> EARLIEST valid run (+2h)!
+        # - sched_active_late: fire at +4h, enabled -> later than +2h.
+        # - sched_expired: fire at +15m, expires_at_utc at +10m -> expired, MUST be ignored.
+        sched_disabled = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_disabled",
+            owner_id="usr_alice",
+            objective_id="obj_full_19",
+            enabled=False,
+        )
+        sched_disabled.next_fire_at = format_timestamp(NOW + timedelta(minutes=5))
+        schedule_store.add(sched_disabled)
+
+        sched_bob = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_bob_other",
+            owner_id="usr_bob",
+            objective_id="obj_full_19",
+            enabled=True,
+        )
+        sched_bob.next_fire_at = format_timestamp(NOW + timedelta(minutes=6))
+        schedule_store.add(sched_bob)
+
+        sched_expired = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_expired",
+            owner_id="usr_alice",
+            objective_id="obj_full_19",
+            enabled=True,
+        )
+        sched_expired.next_fire_at = format_timestamp(NOW + timedelta(minutes=15))
+        sched_expired.expires_at_utc = format_timestamp(NOW + timedelta(minutes=10))
+        schedule_store.add(sched_expired)
+
+        sched_finishing = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_finishing",
+            owner_id="usr_alice",
+            objective_id="obj_full_19",
+            enabled=True,
+        )
+        sched_finishing.next_fire_at = format_timestamp(NOW + timedelta(minutes=20))
+        schedule_store.add(sched_finishing, remaining_count_override=0)
+
+        sched_paused = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_paused_past",
+            owner_id="usr_alice",
+            objective_id="obj_full_19",
+            enabled=True,
+        )
+        sched_paused.next_fire_at = format_timestamp(NOW + timedelta(minutes=30))
+        sched_paused.paused_until = format_timestamp(NOW + timedelta(hours=5))
+        schedule_store.add(sched_paused)
+
+        expected_next_run = format_timestamp(NOW + timedelta(hours=2))
+        sched_early = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_active_early",
+            owner_id="usr_alice",
+            objective_id="obj_full_19",
+            enabled=True,
+        )
+        sched_early.next_fire_at = expected_next_run
+        schedule_store.add(sched_early)
+
+        sched_late = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_active_late",
+            owner_id="usr_alice",
+            objective_id="obj_full_19",
+            enabled=True,
+        )
+        sched_late.next_fire_at = format_timestamp(NOW + timedelta(hours=4))
+        schedule_store.add(sched_late)
+
+        # Plan with PlanStepRecord carrying order_index, depends_on_step_ids, expected/actual dates.
+        step0_created = format_timestamp(NOW - timedelta(hours=3))
+        step0_started = format_timestamp(NOW - timedelta(hours=2))
+        step0_ended = format_timestamp(NOW - timedelta(hours=1))
+        step1_created = format_timestamp(NOW - timedelta(hours=3))
+        plan_repo.save_plan(
+            PlanRecord(
+                plan_id="plan_full_19",
+                root_task_id="root_full_19",
+                owner_agent_id=scope,
+                team_id=TEAM,
+                plan_summary="Ship Protocol 1.9 tracking",
+                status=PlanStatus.ACTIVE,
+                plan_steps=[
+                    PlanStepRecord(
+                        step_id="step_a",
+                        title="Measure baseline",
+                        objective="Collect latency numbers.",
+                        status=ExecutionPlanItemStatus.COMPLETED,
+                        order_index=0,
+                        expected_start="2027-01-10",
+                        expected_end="2027-01-12",
+                        started_at=step0_started,
+                        ended_at=step0_ended,
+                        created_at=step0_created,
+                        updated_at=step0_ended,
+                    ),
+                    PlanStepRecord(
+                        step_id="step_b",
+                        title="Roll out fix",
+                        objective="Deploy optimization.",
+                        status=ExecutionPlanItemStatus.PLANNED,
+                        order_index=1,
+                        depends_on_step_ids=["step_a"],
+                        expected_start="2027-01-13",
+                        # expected_end, started_at, ended_at intentionally omitted -> never guessed!
+                        created_at=step1_created,
+                        updated_at=step1_created,
+                    ),
+                ],
+            )
+        )
+
+        # Objective 1: full 1.9 inline fields.
+        full_obj = ObjectiveRecord(
+            objective_id="obj_full_19",
+            owner_agent_id=scope,
+            owner_agent_name=LEAD_TYPE,
+            team_id=TEAM,
+            owner_named_agent_type=LEAD_TYPE,
+            owner_canonical_user_id="usr_alice",
+            title="Protocol 1.9 Tracked Objective",
+            why="Verify all tracking fields travel over objectives.list.",
+            desired_outcome="Every tracking field reaches the gateway.",
+            status=ObjectiveStatus.ACTIVE,
+            horizon=ObjectiveHorizon.LONG_HORIZON,
+            priority=ObjectivePriority.HIGH,
+            current_plan_id="plan_full_19",
+            target_date="2027-03-31",
+            needs=[
+                ObjectiveNeedRecord(
+                    need_id="need_live",
+                    from_objective_id="obj_dep_live",
+                    what="API schema finalized",
+                    needed_by="2027-02-15",
+                    state=ObjectiveNeedState.OPEN,
+                    updated_at=NOW.isoformat(),
+                ),
+                ObjectiveNeedRecord(
+                    need_id="need_gone",
+                    from_objective_id="obj_dep_deleted",
+                    what="Old migration artifact",
+                    state=ObjectiveNeedState.OPEN,
+                    updated_at=NOW.isoformat(),
+                ),
+            ],
+            measurements=[
+                ObjectiveMeasurementRecord(
+                    measurement_id="meas_p95",
+                    name="Checkout p95",
+                    unit="ms",
+                    target=100.0,
+                    better_direction=ObjectiveMeasurementDirection.LOWER,
+                    points=[
+                        ObjectiveMeasurementPoint(
+                            date="2027-01-10", value=120.5, note="Baseline"
+                        ),
+                        ObjectiveMeasurementPoint(date="2027-01-15", value=98.25),
+                    ],
+                    updated_at=NOW.isoformat(),
+                )
+            ],
+            proposals=[
+                ObjectiveProposalRecord(
+                    proposal_id="prop_cache",
+                    question="Which cache backend should we roll out?",
+                    options=[
+                        ObjectiveProposalOption(
+                            option_id="opt_a",
+                            label="Local LRU",
+                            cost="Zero ops",
+                            consequence="Per-node warm-up",
+                        ),
+                        ObjectiveProposalOption(
+                            option_id="opt_b",
+                            label="Shared Redis",
+                            cost="New cluster",
+                            consequence="Shared hit rate",
+                        ),
+                    ],
+                    recommended_option_id="opt_a",
+                    state=ObjectiveProposalState.OPEN,
+                    created_at=NOW.isoformat(),
+                    updated_at=NOW.isoformat(),
+                )
+            ],
+            schedule_links=[
+                ObjectiveScheduleLink(schedule_id="sched_disabled"),
+                ObjectiveScheduleLink(schedule_id="sched_bob_other"),
+                ObjectiveScheduleLink(schedule_id="sched_expired"),
+                ObjectiveScheduleLink(schedule_id="sched_finishing"),
+                ObjectiveScheduleLink(schedule_id="sched_paused_past"),
+                ObjectiveScheduleLink(schedule_id="sched_active_early"),
+                ObjectiveScheduleLink(schedule_id="sched_active_late"),
+            ],
+            created_at=format_timestamp(NOW - timedelta(days=5)),
+            updated_at=format_timestamp(NOW),
+        )
+        obj_repo.insert_objective(full_obj)
+
+        # Objective 2: ExecutionPlanItem fallback + satisfied_at + active policy fallback omitted because terminal.
+        sat_ts = format_timestamp(NOW - timedelta(minutes=10))
+        plan_repo.save_plan(
+            PlanRecord(
+                plan_id="plan_items_only",
+                root_task_id="root_items_only",
+                owner_agent_id=scope,
+                team_id=TEAM,
+                plan_summary="Digest-only plan",
+                status=PlanStatus.COMPLETED,
+                plan_items=[
+                    ExecutionPlanItem(
+                        step_id="item_0",
+                        title="Draft spec",
+                        rationale="Establish baseline",
+                        status=ExecutionPlanItemStatus.COMPLETED,
+                        expected_start="2027-01-01",
+                        expected_end="2027-01-05",
+                        started_at=step0_started,
+                        ended_at=step0_ended,
+                        created_at=step0_created,
+                        updated_at=step0_ended,
+                    )
+                ],
+            )
+        )
+        sat_obj = ObjectiveRecord(
+            objective_id="obj_sat_19",
+            owner_agent_id=scope,
+            owner_agent_name=LEAD_TYPE,
+            team_id=TEAM,
+            owner_named_agent_type=LEAD_TYPE,
+            owner_canonical_user_id="usr_alice",
+            title="Satisfied Objective",
+            why="Verify satisfied_at and ExecutionPlanItem subgoals.",
+            desired_outcome="Done.",
+            status=ObjectiveStatus.SATISFIED,
+            horizon=ObjectiveHorizon.FINITE,
+            current_plan_id="plan_items_only",
+            satisfied_at=sat_ts,
+            created_at=format_timestamp(NOW - timedelta(days=2)),
+            updated_at=format_timestamp(NOW - timedelta(minutes=5)),
+        )
+        obj_repo.insert_objective(sat_obj)
+        pol_sat = _seed_policy(
+            work_repo,
+            objective_id="obj_sat_19",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveWorkPolicyStatus.ACTIVE,
+        )
+        pol_sat.next_run_at = format_timestamp(NOW + timedelta(minutes=30))
+        work_repo.save_policy(pol_sat)
+
+        # Objective 3: active Objective with policy.next_run_at (no schedule_id) -> uses policy.next_run_at.
+        policy_run_ts = format_timestamp(NOW + timedelta(hours=3))
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_policy_only",
+            owner_canonical_user_id="usr_alice",
+            title="Policy Next Run Only",
+            updated_at=NOW - timedelta(minutes=1),
+        )
+        pol_only = _seed_policy(
+            work_repo,
+            objective_id="obj_policy_only",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveWorkPolicyStatus.ACTIVE,
+        )
+        pol_only.next_run_at = policy_run_ts
+        work_repo.save_policy(pol_only)
+
+        # Objective 4: full limits -> triggers details_file blob overflow!
+        base_day = date(2027, 1, 1)
+        max_measurements = [
+            ObjectiveMeasurementRecord(
+                measurement_id=f"m_max_{m_idx:02d}",
+                name=f"Metric {m_idx}",
+                unit="ms",
+                target=50.0,
+                better_direction=ObjectiveMeasurementDirection.LOWER,
+                points=[
+                    ObjectiveMeasurementPoint(
+                        date=(base_day + timedelta(days=d_idx)).isoformat(),
+                        value=float(10 + d_idx),
+                        note=f"obs {d_idx} " + ("n" * 60),
+                    )
+                    for d_idx in range(MAX_OBJECTIVE_MEASUREMENT_POINTS)
+                ],
+                updated_at=NOW.isoformat(),
+            )
+            for m_idx in range(MAX_OBJECTIVE_MEASUREMENTS)
+        ]
+        max_needs = [
+            ObjectiveNeedRecord(
+                need_id=f"n_max_{n_idx:02d}",
+                from_objective_id="obj_dep_live",
+                what=f"Deliverable {n_idx} " + ("w" * 120),
+                needed_by="2027-06-01",
+                updated_at=NOW.isoformat(),
+            )
+            for n_idx in range(MAX_OBJECTIVE_NEEDS)
+        ]
+        max_proposals = [
+            ObjectiveProposalRecord(
+                proposal_id=f"p_max_{p_idx:02d}",
+                question=f"Choice {p_idx}? " + ("q" * 120),
+                options=[
+                    ObjectiveProposalOption(
+                        option_id=f"o_{o_idx}",
+                        label=f"Option {o_idx}",
+                        cost="c" * 120,
+                        consequence="k" * 120,
+                    )
+                    for o_idx in range(4)
+                ],
+                recommended_option_id="o_0",
+                created_at=NOW.isoformat(),
+                updated_at=NOW.isoformat(),
+            )
+            for p_idx in range(MAX_OBJECTIVE_PROPOSALS)
+        ]
+        overflow_obj = ObjectiveRecord(
+            objective_id="obj_max_blob",
+            owner_agent_id=scope,
+            owner_agent_name=LEAD_TYPE,
+            team_id=TEAM,
+            owner_named_agent_type=LEAD_TYPE,
+            owner_canonical_user_id="usr_alice",
+            title="Maxed Objective Overflow",
+            why="Verify blob overflow keeps scalars inline and full tracking in details_file.",
+            desired_outcome="Preserve all bounded fields.",
+            progress_summary="x" * (INLINE_TEXT_MAX_CHARS + 50),
+            status=ObjectiveStatus.ACTIVE,
+            horizon=ObjectiveHorizon.LONG_HORIZON,
+            target_date="2027-12-31",
+            needs=max_needs,
+            measurements=max_measurements,
+            proposals=max_proposals,
+            schedule_links=[ObjectiveScheduleLink(schedule_id="sched_active_early")],
+            created_at=format_timestamp(NOW - timedelta(days=1)),
+            updated_at=format_timestamp(NOW + timedelta(seconds=5)),
+        )
+        obj_repo.insert_objective(overflow_obj)
+
+        async def _run() -> None:
+            reply = await ops.handle(
+                env["verify_cmd"](
+                    "objectives.list",
+                    {"request_id": "req_19_list", "offset": 0, "limit": 20, "include_closed": True},
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert reply["outcome"] == "ok"
+            by_id = {item["objective_id"]: item for item in reply["objectives"]}
+
+            # 1. Full inline 1.9 Objective.
+            w1 = by_id["obj_full_19"]
+            assert "details_file" not in w1
+            assert w1["target_date"] == "2027-03-31"
+            assert w1["next_scheduled_run"] == expected_next_run
+            assert "satisfied_at" not in w1
+            needs_by_id = {n["need_id"]: n for n in w1["needs"]}
+            assert needs_by_id["need_live"]["from_objective_id"] == "obj_dep_live"
+            assert needs_by_id["need_live"]["needed_by"] == "2027-02-15"
+            assert "target_missing" not in needs_by_id["need_live"]
+            assert needs_by_id["need_gone"]["from_objective_id"] == "obj_dep_deleted"
+            assert needs_by_id["need_gone"]["target_missing"] is True
+
+            assert len(w1["measurements"]) == 1
+            m0 = w1["measurements"][0]
+            assert m0["target"] == "100"
+            assert m0["points"] == [
+                {"date": "2027-01-10", "value": "120.5", "note": "Baseline"},
+                {"date": "2027-01-15", "value": "98.25"},
+            ]
+
+            assert len(w1["proposals"]) == 1
+            assert w1["proposals"][0]["recommended_option_id"] == "opt_a"
+
+            assert len(w1["subgoals"]) == 2
+            sg0, sg1 = w1["subgoals"]
+            assert sg0["order_index"] == 0
+            assert "depends_on_step_ids" not in sg0
+            assert sg0["expected_start"] == "2027-01-10"
+            assert sg0["expected_end"] == "2027-01-12"
+            assert sg0["started_at"] == step0_started
+            assert sg0["ended_at"] == step0_ended
+            assert sg0["created_at"] == step0_created
+            assert sg1["order_index"] == 1
+            assert sg1["depends_on_step_ids"] == ["step_a"]
+            assert sg1["expected_start"] == "2027-01-13"
+            assert "expected_end" not in sg1
+            assert "started_at" not in sg1
+            assert "ended_at" not in sg1
+
+            # 2. Satisfied Objective with ExecutionPlanItem fallback: satisfied_at set, next_scheduled_run omitted, no empty tracking lists.
+            w2 = by_id["obj_sat_19"]
+            assert w2["satisfied_at"] == sat_ts
+            assert "next_scheduled_run" not in w2
+            assert "target_date" not in w2
+            assert "needs" not in w2
+            assert "measurements" not in w2
+            assert "proposals" not in w2
+            assert w2["subgoals"][0]["order_index"] == 0
+            assert w2["subgoals"][0]["expected_start"] == "2027-01-01"
+            assert w2["subgoals"][0]["expected_end"] == "2027-01-05"
+            assert w2["subgoals"][0]["started_at"] == step0_started
+            assert w2["subgoals"][0]["ended_at"] == step0_ended
+
+            # 3. Active policy-only next_run_at fallback.
+            w3 = by_id["obj_policy_only"]
+            assert w3["next_scheduled_run"] == policy_run_ts
+
+            # 4. Maxed Objective overflows cleanly to details_file with scalar fields inline and complete collections in blob.
+            w4 = by_id["obj_max_blob"]
+            assert "details_file" in w4
+            assert w4["target_date"] == "2027-12-31"
+            assert w4["next_scheduled_run"] == expected_next_run
+            assert "measurements" not in w4
+            assert "needs" not in w4
+            assert "proposals" not in w4
+            blob_bytes = await blobs.get(w4["details_file"])
+            blob_payload = json.loads(blob_bytes.decode("utf-8"))
+            assert blob_payload["target_date"] == "2027-12-31"
+            assert blob_payload["next_scheduled_run"] == expected_next_run
+            assert len(blob_payload["needs"]) == MAX_OBJECTIVE_NEEDS
+            assert len(blob_payload["measurements"]) == MAX_OBJECTIVE_MEASUREMENTS
+            assert len(blob_payload["measurements"][0]["points"]) == MAX_OBJECTIVE_MEASUREMENT_POINTS
+            assert len(blob_payload["proposals"]) == MAX_OBJECTIVE_PROPOSALS
+
+        asyncio.run(_run())
+
+
+def test_c01_activate_plan_set_step_dates_flows_to_objectives_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C01 end-to-end: activate_plan_execution -> objective_tracking(set_step_dates) while running -> objectives.list returns updated step dates and order."""
+
+    import logging
+    from custom_agents.agent_runtime_state import (
+        AgentPendingWorkState,
+        AgentStoreRegistry,
+        AgentTurnExecutionState,
+    )
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader
+    from custom_messages.enums import RequesterType
+    from custom_tools.providers.objectives import (
+        activate_plan_execution,
+        create_objective,
+        objective_tracking,
+    )
+    from tests.broker_access_support import signed_task_token
+    from tests.change_approval_support import use_signed_contexts
+    from tests.task_work_support import bind_task, set_agent_ref
+    from tests.tool_result_support import tool_json
+
+    use_signed_contexts(monkeypatch)
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+
+        manager = TaskManager(
+            db_path=storage.sqlite_path,
+            logger=logging.getLogger("test_c01_e2e"),
+            storage_settings=storage,
+        )
+        manager.set_owner_identity(
+            agent_id="lead_live_1",
+            agent_name=LEAD_TYPE,
+            team_id=TEAM,
+            named_agent_type=LEAD_TYPE,
+        )
+        root_task = Task(
+            task_id="task_c01_root",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Track plan step dates end to end.",
+        )
+        root_header = MessageHeader(
+            from_agent_id="user",
+            response_routing_key="user_queue",
+            agent_signature="",
+        )
+        root_meta = MessageMeta(
+            from_agent_name="user",
+            conversation_id="conv_c01",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(
+                channel="web",
+                canonical_user_id="usr_alice",
+                session_key="web:usr_alice",
+                team_id=TEAM,
+                task_context=signed_task_token(
+                    "usr_alice", team_id=TEAM, roles=("owner",), root_task_id="task_c01_root"
+                ),
+            ),
+        )
+        assert manager.add_task(
+            root_task, root_header, root_meta, owner_person_id="usr_alice"
+        )
+        manager.task_state.current_in_progress_task_id = "task_c01_root"
+        bind_task("task_c01_root")
+        fake_agent = SimpleNamespace(
+            task_manager=manager,
+            name=LEAD_TYPE,
+            id="lead_live_1",
+            named_agent_type=LEAD_TYPE,
+            team_id=TEAM,
+            authorization_config={"enabled": False},
+            logger=logging.getLogger("test_c01_e2e"),
+            stores=AgentStoreRegistry(),
+            pending_work=AgentPendingWorkState(
+                scheduler_wake=type("FakeWake", (), {"set": lambda self: None})(),
+            ),
+            turn_execution=AgentTurnExecutionState(),
+        )
+        set_agent_ref(fake_agent)
+        try:
+            created = tool_json(
+                create_objective(
+                    title="End-to-end Step Dates",
+                    desired_outcome="Show updated step dates in objectives.list",
+                    why="Verify C01 end to end.",
+                    task_id="task_c01_root",
+                    creation_mode="promote_task",
+                    target_date="2027-04-30",
+                )
+            )
+            obj_id = created["objective_id"]
+            activated = tool_json(
+                activate_plan_execution(
+                    steps_json=json.dumps(
+                        [
+                            {
+                                "title": "Step One",
+                                "objective": "First phase.",
+                                "expected_start": "2027-04-01",
+                                "expected_end": "2027-04-10",
+                            },
+                            {
+                                "title": "Step Two",
+                                "objective": "Second phase.",
+                                "depends_on_step_indices": [0],
+                            },
+                        ]
+                    ),
+                    final_review=False,
+                )
+            )
+            assert activated["plan_execution_started"] is True
+
+            ver = compute_objective_version(
+                manager.objective_coordinator.get_objective(obj_id)
+            )
+            updated = tool_json(
+                objective_tracking(
+                    action="set_step_dates",
+                    expected_version=ver,
+                    objective_id=obj_id,
+                    data_json=json.dumps(
+                        {"step_order": 0, "expected_end": "2027-04-15"}
+                    ),
+                )
+            )
+            assert updated["step"]["expected_end"] == "2027-04-15"
+            step0_id = updated["step"]["step_id"]
+        finally:
+            bind_task(None)
+            set_agent_ref(None)
+
+        async def _run() -> None:
+            reply = await ops.handle(
+                env["verify_cmd"](
+                    "objectives.list",
+                    {"request_id": "req_c01_e2e", "offset": 0, "limit": 20, "include_closed": True},
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert reply["outcome"] == "ok"
+            listed = next(o for o in reply["objectives"] if o["objective_id"] == obj_id)
+            assert listed["target_date"] == "2027-04-30"
+            assert len(listed["subgoals"]) == 2
+            sg0, sg1 = listed["subgoals"]
+            assert sg0["step_id"] == step0_id
+            assert sg0["order_index"] == 0
+            assert sg0["expected_start"] == "2027-04-01"
+            assert sg0["expected_end"] == "2027-04-15"
+            assert "started_at" not in sg0
+            assert sg1["order_index"] == 1
+            assert sg1["depends_on_step_ids"] == [step0_id]
+            assert "expected_start" not in sg1
+            assert "expected_end" not in sg1
+
+        asyncio.run(_run())

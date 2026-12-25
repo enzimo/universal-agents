@@ -390,6 +390,20 @@ def test_needs_refuse_self_missing_other_owner_cycles_closed_and_over_100(tmp_pa
     )
     assert "circular dependency" in cycle_over_100["error"].lower()
 
+    # C33: Updating a mistyped or deleted need_id without full creation fields reports
+    # that the need was not found (instead of treating it as a brand-new need).
+    unknown_need_update = _track(
+        "upsert_need",
+        objective_id=obj_a,
+        expected_version=_ver(manager, obj_a),
+        need_id="obj_need_nope",
+        state="met",
+    )
+    assert "obj_need_nope" in unknown_need_update["error"]
+    assert "was not found on Objective" in unknown_need_update["error"]
+    assert "from_objective_id and what" in unknown_need_update["error"]
+    assert len(manager.objective_coordinator.get_objective(obj_a).needs) == 1
+
     # C27: Creating a new need without from_objective_id or what is refused.
     missing_fields_new = _track(
         "upsert_need",
@@ -514,7 +528,7 @@ def test_measurements_name_merge_c22_unit_guard_thinning_c04_and_limits(tmp_path
     assert r2["measurement"]["measurement_id"] == meas_id
     assert len(manager.objective_coordinator.get_objective(obj_id).measurements) == 1
 
-    # C28: change_unit is refused while stored points exist at other dates so older points
+    # C28 & C32: change_unit is refused while stored points exist at other dates so older points
     # and the target are never silently relabeled without conversion.
     refused_multi_pt_unit_change = _track(
         "record_measurement",
@@ -527,7 +541,7 @@ def test_measurements_name_merge_c22_unit_guard_thinning_c04_and_limits(tmp_path
         point_value=0.11,
     )
     assert "other dates" in refused_multi_pt_unit_change["error"]
-    assert "new measurement series" in refused_multi_pt_unit_change["error"]
+    assert "under a different name" in refused_multi_pt_unit_change["error"]
     unchanged_series = manager.objective_coordinator.get_objective(obj_id).measurements[0]
     assert unchanged_series.unit == "ms"
     assert unchanged_series.target == 100.0
@@ -535,6 +549,101 @@ def test_measurements_name_merge_c22_unit_guard_thinning_c04_and_limits(tmp_path
         ("2027-01-01", 120.5),
         ("2027-01-02", 112.0),
     ]
+
+    # C32: Following the advice with the SAME name still matches the existing series and is
+    # refused telling the lead to use a different name; a DIFFERENT name succeeds.
+    same_name_new_unit = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        name="Checkout p95",
+        unit="s",
+        point_date="2027-01-03",
+        point_value=0.11,
+    )
+    assert "under a different name" in same_name_new_unit["error"]
+    different_name_new_unit = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        name="Checkout p95 (s)",
+        unit="s",
+        point_date="2027-01-03",
+        point_value=0.11,
+    )
+    assert "error" not in different_name_new_unit
+    assert different_name_new_unit["measurement"]["unit"] == "s"
+    assert "error" not in _track(
+        "remove_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=different_name_new_unit["measurement"]["measurement_id"],
+    )
+
+    # C32: A previously unitless series with two points and a target can be given a missing unit
+    # label via change_unit=True without deleting points, while clearing a named unit is still refused.
+    unitless_1 = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        name="Users",
+        target=200.0,
+        point_date="2027-01-01",
+        point_value=100.0,
+    )
+    users_id = unitless_1["measurement"]["measurement_id"]
+    assert "error" not in _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=users_id,
+        point_date="2027-01-02",
+        point_value=120.0,
+    )
+    refused_without_flag = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=users_id,
+        unit="users",
+    )
+    assert "change_unit=True" in refused_without_flag["error"]
+    labeled_series = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=users_id,
+        unit="users",
+        change_unit=True,
+    )
+    assert labeled_series["measurement"]["unit"] == "users"
+    assert labeled_series["measurement"]["target"] == 200.0
+    stored_users = next(
+        m for m in manager.objective_coordinator.get_objective(obj_id).measurements
+        if m.measurement_id == users_id
+    )
+    assert stored_users.unit == "users"
+    assert stored_users.target == 200.0
+    assert [(p.date, p.value) for p in stored_users.points] == [
+        ("2027-01-01", 100.0),
+        ("2027-01-02", 120.0),
+    ]
+    refused_clear_unit = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=users_id,
+        unit="",
+        change_unit=True,
+    )
+    assert "other dates" in refused_clear_unit["error"]
+    assert "under a different name" in refused_clear_unit["error"]
+    assert "error" not in _track(
+        "remove_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=users_id,
+    )
 
     # On a single-point series with a target, change_unit replacing that same date still
     # refuses unless the converted target (or clear) is also passed (C28).
@@ -720,6 +829,18 @@ def test_proposals_lifecycle_reopen_c15_pruning_c04_and_inert_a7(tmp_path: Path)
         {"option_id": "opt_fast", "label": "Fast rollout", "cost": "Higher risk", "consequence": "Ships this week"},
         {"option_id": "opt_safe", "label": "Phased rollout", "cost": "+1 week", "consequence": "Lower blast radius"},
     ]
+
+    # C33 consistency: updating an unknown proposal_id without question/options reports not found.
+    missing_prop = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        proposal_id="obj_prop_nope",
+        state="answered",
+    )
+    assert "obj_prop_nope" in missing_prop["error"]
+    assert "was not found on Objective" in missing_prop["error"]
+    assert "question and options" in missing_prop["error"]
 
     # Open proposal with chosen_option_id is refused (C15).
     bad_open = _track(

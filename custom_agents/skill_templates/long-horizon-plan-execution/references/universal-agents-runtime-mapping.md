@@ -139,8 +139,9 @@ Treat these lifecycles independently after promotion:
   `remove_need` — cycles, missing targets, and other owners' Objectives are
   refused), bounded numeric time-series measurements (`record_measurement`,
   `remove_measurement` — pass the existing `unit` when adding points;
-  `change_unit=true` is only allowed when no points exist at other dates (and
-  requires the converted `target` if one is set), otherwise start a new series;
+  `change_unit=true` can label a unitless series, or change a named unit when
+  no points exist at other dates (and requires the converted `target` if one is
+  set), otherwise start a new series under a different name;
   points beyond 60 thin the oldest, while dates older than the 60-point window
   are refused),
   conversational choices for the person (`upsert_proposal` — 2 to 4 options,

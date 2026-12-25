@@ -2113,6 +2113,13 @@ class ObjectiveCoordinator:
                     None,
                 )
             if existing_need is None:
+                if clean_need_id is not None and (
+                    explicit_from_id is None or explicit_what is None
+                ):
+                    raise ObjectiveTrackingRefused(
+                        f"Need '{clean_need_id}' was not found on Objective {objective_id}; "
+                        "creating a new need requires both from_objective_id and what."
+                    )
                 if explicit_from_id is None:
                     raise ObjectiveTrackingRefused(
                         "from_objective_id is required when creating a new need."
@@ -2474,54 +2481,61 @@ class ObjectiveCoordinator:
                             f"Another measurement named '{other.name}' already exists on this Objective."
                         )
 
-            # C22 & C28: verify unit inside the write, and refuse change_unit whenever
-            # points exist at other dates or an existing target would be silently relabeled.
+            # C22, C28, C32: verify unit inside the write. Labeling a previously
+            # unitless series ('' -> named) adds a missing label without converting
+            # values; changing or clearing an existing named unit is refused whenever
+            # points exist at other dates or an existing target would be relabeled.
             stored_unit = existing.unit.strip()
             next_unit = stored_unit
             if change_unit:
                 if provided_unit is None:
                     raise ObjectiveTrackingRefused("Pass unit when change_unit=True.")
                 if provided_unit != stored_unit:
-                    other_points = [
-                        pt
-                        for pt in existing.points
-                        if new_point is None or pt.date != new_point.date
-                    ]
-                    if other_points:
-                        raise ObjectiveTrackingRefused(
-                            f"Cannot change unit of measurement '{existing.name}' from "
-                            f"'{stored_unit or '(none)'}' to '{provided_unit or '(none)'}' "
-                            f"while {len(other_points)} point(s) exist at other dates; "
-                            "start a new measurement series for the new unit so older points are not relabeled without conversion."
-                        )
-                    if existing.target is not None and parsed_target is _UNSET:
-                        raise ObjectiveTrackingRefused(
-                            f"Measurement '{existing.name}' has target {format_decimal_string(existing.target)} "
-                            f"in '{stored_unit or '(none)'}'; pass the converted target (or '' / null to clear target) "
-                            f"when changing unit to '{provided_unit or '(none)'}'."
-                        )
+                    if stored_unit:
+                        other_points = [
+                            pt
+                            for pt in existing.points
+                            if new_point is None or pt.date != new_point.date
+                        ]
+                        if other_points:
+                            raise ObjectiveTrackingRefused(
+                                f"Cannot change unit of measurement '{existing.name}' from "
+                                f"'{stored_unit}' to '{provided_unit or '(none)'}' "
+                                f"while {len(other_points)} point(s) exist at other dates; "
+                                "start a new measurement series under a different name for the new unit "
+                                "so older points are not relabeled without conversion."
+                            )
+                        if existing.target is not None and parsed_target is _UNSET:
+                            raise ObjectiveTrackingRefused(
+                                f"Measurement '{existing.name}' has target {format_decimal_string(existing.target)} "
+                                f"in '{stored_unit}'; pass the converted target (or '' / null to clear target) "
+                                f"when changing unit to '{provided_unit or '(none)'}'."
+                            )
                     next_unit = provided_unit
             elif new_point is not None:
                 if stored_unit:
                     if not provided_unit:
                         raise ObjectiveTrackingRefused(
                             f"Measurement '{existing.name}' records values in '{stored_unit}'; "
-                            f"pass unit='{stored_unit}' when adding a point, or start a new series for a different unit."
+                            f"pass unit='{stored_unit}' when adding a point, or start a new series "
+                            "under a different name for a different unit."
                         )
                     if provided_unit != stored_unit:
                         raise ObjectiveTrackingRefused(
                             f"Measurement '{existing.name}' currently uses unit '{stored_unit}', not '{provided_unit}'. "
-                            f"Convert the value to '{stored_unit}', or start a new series for '{provided_unit}'."
+                            f"Convert the value to '{stored_unit}', or start a new series under a different name for '{provided_unit}'."
                         )
                 elif provided_unit:
                     raise ObjectiveTrackingRefused(
                         f"Measurement '{existing.name}' currently has no unit, not '{provided_unit}'. "
-                        "Omit unit to keep it unitless, or start a new series for a unit."
+                        "Omit unit to keep it unitless, pass change_unit=True to add a unit label, "
+                        "or start a new series under a different name for a unit."
                     )
             elif provided_unit is not None and provided_unit != stored_unit:
                 raise ObjectiveTrackingRefused(
                     f"Measurement '{existing.name}' currently uses unit '{stored_unit or '(none)'}'. "
-                    "Pass change_unit=True (when no points exist at other dates) or start a new series to change units."
+                    "Pass change_unit=True (to label a unitless series or when no points exist at other dates) "
+                    "or start a new series under a different name to change units."
                 )
 
             next_name = (
@@ -2743,6 +2757,13 @@ class ObjectiveCoordinator:
                         break
 
             if existing_idx is None:
+                if clean_proposal_id is not None and (
+                    not question or not str(question).strip() or not parsed_options
+                ):
+                    raise ObjectiveTrackingRefused(
+                        f"Proposal '{clean_proposal_id}' was not found on Objective {objective_id}; "
+                        "creating a new proposal requires both question and options (2 to 4 options)."
+                    )
                 if not question or not str(question).strip():
                     raise ObjectiveTrackingRefused(
                         "question is required when creating a new proposal."

@@ -1743,19 +1743,19 @@ def objective_tracking(
     Pass action fields in `data_json` (JSON object):
     - `set_target_date`: `target_date` (required key: `YYYY-MM-DD`, or `""` to clear).
     - `upsert_need` / `remove_need`: new need requires `from_objective_id`, `what` (optional
-      `need_id`, `needed_by`, `state` `open`/`met`); existing `need_id` keeps omitted fields (clear
-      `needed_by` with `""`). Same-owner only; cycles/missing refused. `remove_need` takes `need_id`.
+      `need_id`, `needed_by`, `state` `open`/`met`); existing `need_id` keeps omitted fields (`""`
+      clears `needed_by`). Same-owner; cycles/missing refused. `remove_need`: `need_id`.
     - `record_measurement` / `remove_measurement`: `measurement_id` or `name` (id cannot end in
       `:<YYYY-MM-DD>`), optional `unit`, `change_unit`, `target`, `better_direction` (`higher`/`lower`),
       `point_date`, `point_value`, `point_note`. Pass existing `unit` when adding points; `change_unit=true`
-      requires no points at other dates (and converted `target` if set), else start a new series.
-      Max 12 series, 60 points (newer thins oldest; older than window refused).
-    - `upsert_proposal`: chat choice for the person (never access approval). `question`, `options`
-      (2-4 objects: `label`, optional `option_id`, `cost`, `consequence`), optional `proposal_id`,
-      `recommended_option_id`, `state` (`open`/`answered`/`withdrawn`), `chosen_option_id` (answered
-      only), `answer_summary`. Reopening (`open`) clears prior choice. Max 12 (prunes oldest closed).
+      labels a unitless series or changes unit with no other-date points (and converted `target`),
+      else start a new series under a different name. Max 12 series, 60 points (older refused).
+    - `upsert_proposal`: chat choice (never access approval). `question`, `options` (2-4: `label`,
+      optional `option_id`, `cost`, `consequence`), optional `proposal_id`, `recommended_option_id`,
+      `state` (`open`/`answered`/`withdrawn`), `chosen_option_id` (answered only), `answer_summary`.
+      Reopening clears choice. Max 12 (prunes oldest closed).
     - `set_step_dates`: `step_id` or 0-based `step_order`, `expected_start`/`expected_end` on the
-      current plan (including running plans), returning step ids, orders, and dates.
+      current plan (including running plans).
 
     Args:
         action: Tracking action name.
@@ -1764,7 +1764,7 @@ def objective_tracking(
         objective_id: Target Objective id (resolved from context if omitted).
         task_id: Optional linked task id.
         plan_id: Optional linked plan id.
-        user_visible: Whether the person sees the update (default true).
+        user_visible: Show update to the person (default true).
     """
 
     try:

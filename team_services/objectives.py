@@ -73,7 +73,11 @@ from storage.task_runtime_state import (
     RuntimeOwnerIdentity,
     TaskRuntimeState,
 )
-from custom_messages.contracts.common_v1 import contract_sha256
+from custom_messages.contracts.common_v1 import (
+    contract_sha256,
+    format_decimal_string,
+    validate_calendar_date,
+)
 from custom_messages.contracts.control_v1 import (
     OBJECTIVE_PART_HEARTBEAT,
     OBJECTIVE_PART_POLICY,
@@ -81,12 +85,34 @@ from custom_messages.contracts.control_v1 import (
     OBJECTIVE_PART_SCHEDULE,
     OBJECTIVE_PART_TASK,
 )
-from custom_messages.enums import ObjectiveStatus, ProgressState, SystemScheduleKind
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.enums import (
+    ObjectiveStatus,
+    ObjectiveWorkPolicyStatus,
+    ProgressState,
+    SystemScheduleKind,
+)
 from custom_messages.records.objectives import (
+    MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS,
+    MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS,
+    MAX_OBJECTIVE_MEASUREMENT_POINTS,
+    MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS,
+    MAX_OBJECTIVE_MEASUREMENTS,
+    MAX_OBJECTIVE_NEED_WHAT_CHARS,
+    MAX_OBJECTIVE_NEEDS,
+    MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTIONS,
+    MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS,
+    MAX_OBJECTIVE_PROPOSALS,
+    MIN_OBJECTIVE_PROPOSAL_OPTIONS,
     ObjectiveHeartbeatLink,
     ObjectiveRecord,
     ObjectiveScheduleLink,
     ObjectiveWorkBudget,
+    ObjectiveWorkPolicy,
     ObjectiveWorkProfile,
     objective_version as compute_objective_version,
 )
@@ -195,16 +221,34 @@ def available_objective_actions(status: ObjectiveStatus) -> list[str]:
     return ["pause", "stop", "abandon", "delete"]
 
 
+def _parse_utc_timestamp(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        parsed = _utc(datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00")))
+    except ValueError:
+        return None
+    if parsed.year < 1970 or parsed.year > 9999:
+        return None
+    return parsed
+
+
 def _wire_timestamp(raw: Optional[str], *, fallback: Optional[datetime] = None) -> Optional[str]:
-    if raw:
-        try:
-            parsed = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
-            return format_timestamp(_utc(parsed))
-        except ValueError:
-            pass
+    parsed = _parse_utc_timestamp(raw)
+    if parsed is not None:
+        return format_timestamp(parsed)
     if fallback is not None:
         return format_timestamp(_utc(fallback))
     return None
+
+
+def _valid_calendar_date(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    try:
+        return validate_calendar_date(raw, field_name="date")
+    except ValueError:
+        return None
 
 
 def _valid_pattern(value: Optional[str], pattern: re.Pattern[str]) -> Optional[str]:
@@ -271,6 +315,17 @@ class _ListCaller:
     person: Optional[CommandPerson]
     reason: str
     person_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _ListedObjectiveData:
+    """One Objective loaded on the worker thread with pre-read Plan, policy, schedule, and need-target state (C08)."""
+
+    objective: ObjectiveRecord
+    plan: Optional[PlanRecord]
+    policy_status: Optional[str]
+    next_scheduled_run: Optional[str] = None
+    missing_need_targets: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -791,9 +846,12 @@ class ObjectiveOperations:
         statuses: set[str],
         horizons: set[str],
         include_closed: bool,
-    ) -> tuple[list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]], int]:
+    ) -> tuple[list[_ListedObjectiveData], int]:
         sorted_statuses = sorted(statuses) if statuses else None
         sorted_horizons = sorted(horizons) if horizons else None
+        schedule_cache: dict[str, tuple[Optional[ScheduledMessage], bool]] = {}
+        target_cache: dict[tuple[Optional[str], str], Optional[ObjectiveRecord]] = {}
+
         if caller.from_lead_host:
             view = ObjectiveView(
                 person_id=caller.person.person_id if caller.person is not None else None
@@ -807,19 +865,13 @@ class ObjectiveOperations:
                 include_closed=include_closed,
                 view=view,
             )
-            page: list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]] = []
+            records: list[ObjectiveRecord] = []
             for entry in listed:
                 record = self._manager.objective_coordinator.get_objective(entry.objective_id)
-                if record is None:
-                    continue
-                plan = (
-                    self._manager.get_plan(record.current_plan_id)
-                    if record.current_plan_id
-                    else None
-                )
-                policy_status = self._read_work_policy_status(record)
-                page.append((record, plan, policy_status))
-            return page, total
+                if record is not None:
+                    records.append(record)
+                    target_cache[(record.owner_canonical_user_id, record.objective_id)] = record
+            return self._hydrate_page_records(records, schedule_cache, target_cache), total
 
         assert caller.person is not None
         person = caller.person
@@ -832,7 +884,7 @@ class ObjectiveOperations:
             statuses=sorted_statuses,
             horizons=sorted_horizons,
         )
-        page = []
+        records = []
         for candidate in discovered:
             decision = private_access(
                 person_id=person.person_id,
@@ -849,19 +901,49 @@ class ObjectiveOperations:
                 team_id=self._team_id,
                 adopt_live_custody=True,
             )
-            if adopted is None:
-                continue
-            plan = self._manager.get_plan(adopted.current_plan_id) if adopted.current_plan_id else None
-            policy_status = self._read_work_policy_status(adopted)
-            page.append((adopted, plan, policy_status))
-        return page, total
+            if adopted is not None:
+                records.append(adopted)
+                target_cache[(adopted.owner_canonical_user_id, adopted.objective_id)] = adopted
+        return self._hydrate_page_records(records, schedule_cache, target_cache), total
 
-    def _read_work_policy_status(self, objective: ObjectiveRecord) -> Optional[str]:
+    def _hydrate_page_records(
+        self,
+        records: Sequence[ObjectiveRecord],
+        schedule_cache: dict[str, tuple[Optional[ScheduledMessage], bool]],
+        target_cache: dict[tuple[Optional[str], str], Optional[ObjectiveRecord]],
+    ) -> list[_ListedObjectiveData]:
+        page: list[_ListedObjectiveData] = []
+        for record in records:
+            plan = (
+                self._manager.get_plan(record.current_plan_id)
+                if record.current_plan_id
+                else None
+            )
+            policy = self._read_work_policy(record)
+            policy_status = self._policy_status_str(policy)
+            next_scheduled_run = self._compute_next_scheduled_run(
+                record, policy, schedule_cache
+            )
+            missing_need_targets = self._resolve_missing_need_targets(
+                record, target_cache
+            )
+            page.append(
+                _ListedObjectiveData(
+                    objective=record,
+                    plan=plan,
+                    policy_status=policy_status,
+                    next_scheduled_run=next_scheduled_run,
+                    missing_need_targets=missing_need_targets,
+                )
+            )
+        return page
+
+    def _read_work_policy(self, objective: ObjectiveRecord) -> Optional[ObjectiveWorkPolicy]:
         if self._objective_work_repository is None:
             return None
         owner_scope = str(objective.owner_agent_id or self._manager.durable_manager_scope_id())
         try:
-            policy = self._objective_work_repository.get_policy(
+            return self._objective_work_repository.get_policy(
                 objective.objective_id,
                 owner_agent_id=owner_scope,
             )
@@ -873,15 +955,152 @@ class ObjectiveOperations:
                 objective.objective_id,
             )
             return None
+
+    @staticmethod
+    def _policy_status_str(policy: Optional[ObjectiveWorkPolicy]) -> Optional[str]:
         if policy is None:
             return None
         raw = getattr(policy.status, "value", policy.status)
         return str(raw) if raw in {"active", "paused", "disabled"} else None
 
+    def _compute_next_scheduled_run(
+        self,
+        objective: ObjectiveRecord,
+        policy: Optional[ObjectiveWorkPolicy],
+        schedule_cache: dict[str, tuple[Optional[ScheduledMessage], bool]],
+    ) -> Optional[str]:
+        """Earliest upcoming run across enabled same-owner linked schedules and active work policy (C08)."""
+        if (
+            objective.status.value in _TERMINAL_STATUS_VALUES
+            or objective.status == ObjectiveStatus.DELETING
+        ):
+            return None
+
+        policy_active = (
+            policy is not None
+            and policy.status == ObjectiveWorkPolicyStatus.ACTIVE
+        )
+        schedule_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for link in objective.schedule_links or ():
+            sid = _valid_pattern(link.schedule_id, _RECORD_ID_RE)
+            if sid is not None and sid not in seen_ids:
+                seen_ids.add(sid)
+                schedule_ids.append(sid)
+        policy_schedule_id = (
+            _valid_pattern(policy.schedule_id, _RECORD_ID_RE)
+            if policy_active and policy is not None
+            else None
+        )
+        if policy_schedule_id is not None and policy_schedule_id not in seen_ids:
+            seen_ids.add(policy_schedule_id)
+            schedule_ids.append(policy_schedule_id)
+
+        candidates: list[datetime] = []
+        policy_schedule_checked = False
+        if self._schedule_store is not None:
+            for sid in schedule_ids:
+                if sid not in schedule_cache:
+                    try:
+                        if hasattr(self._schedule_store, "read_next_fire_schedule"):
+                            schedule_cache[sid] = self._schedule_store.read_next_fire_schedule(sid)
+                        else:
+                            schedule_cache[sid] = (
+                                self._schedule_store.get_scheduled_message(sid),
+                                False,
+                            )
+                    except Exception:
+                        self._logger.exception(
+                            "Objective listing could not read linked schedule. "
+                            "event=team_objective_schedule_read_failed team=%s objective_id=%s schedule_id=%s",
+                            self._team_id,
+                            objective.objective_id,
+                            sid,
+                        )
+                        schedule_cache[sid] = (None, False)
+                if policy_schedule_id is not None and sid == policy_schedule_id:
+                    policy_schedule_checked = True
+                schedule, is_finishing = schedule_cache[sid]
+                if schedule is None or not schedule.enabled or is_finishing:
+                    continue
+                if objective.owner_canonical_user_id is not None:
+                    if not schedule_owned_by(
+                        schedule,
+                        person_id=objective.owner_canonical_user_id,
+                        action=PRIVATE_READ,
+                    ):
+                        continue
+                elif schedule.owner_canonical_user_id is not None:
+                    continue
+                fire_dt = _parse_utc_timestamp(schedule.next_fire_at)
+                if fire_dt is None:
+                    continue
+                paused_dt = _parse_utc_timestamp(schedule.paused_until)
+                effective_dt = paused_dt if (paused_dt is not None and paused_dt > fire_dt) else fire_dt
+                exp_dt = _parse_utc_timestamp(schedule.expires_at_utc)
+                if exp_dt is not None and effective_dt > exp_dt:
+                    continue
+                candidates.append(effective_dt)
+
+        if policy_active and policy is not None and not policy_schedule_checked:
+            policy_dt = _parse_utc_timestamp(policy.next_run_at)
+            if policy_dt is not None:
+                candidates.append(policy_dt)
+
+        if not candidates:
+            return None
+        return format_timestamp(min(candidates))
+
+    def _resolve_missing_need_targets(
+        self,
+        objective: ObjectiveRecord,
+        target_cache: dict[tuple[Optional[str], str], Optional[ObjectiveRecord]],
+    ) -> frozenset[str]:
+        """Identify recorded need targets that were later deleted or are missing (C07)."""
+        if not objective.needs:
+            return frozenset()
+        missing: set[str] = set()
+        owner_id = objective.owner_canonical_user_id
+        durable_scope = self._manager.durable_manager_scope_id()
+        for need in objective.needs[:MAX_OBJECTIVE_NEEDS]:
+            from_id = _valid_pattern(need.from_objective_id, _RECORD_ID_RE)
+            if from_id is None:
+                continue
+            cache_key = (owner_id, from_id)
+            if cache_key not in target_cache:
+                try:
+                    if owner_id is not None:
+                        target_cache[cache_key] = self._objective_repository.get_objective_for_user(
+                            from_id,
+                            owner_canonical_user_id=owner_id,
+                            team_id=self._team_id,
+                        )
+                    else:
+                        cand = self._objective_repository.get_objective(
+                            from_id,
+                            owner_agent_id=durable_scope,
+                        )
+                        target_cache[cache_key] = (
+                            cand if (cand is not None and cand.owner_canonical_user_id is None) else None
+                        )
+                except Exception:
+                    self._logger.exception(
+                        "Objective listing could not check need target. "
+                        "event=team_objective_need_target_read_failed team=%s objective_id=%s target_id=%s",
+                        self._team_id,
+                        objective.objective_id,
+                        from_id,
+                    )
+                    target_cache[cache_key] = None
+            target = target_cache[cache_key]
+            if target is None or target.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}:
+                missing.add(from_id)
+        return frozenset(missing)
+
     async def _build_list_reply(
         self,
         person: Optional[CommandPerson],
-        page_records: Sequence[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]],
+        page_records: Sequence[_ListedObjectiveData],
         *,
         total: int,
         offset: int,
@@ -892,9 +1111,14 @@ class ObjectiveOperations:
         current_size = base_size
         person_ref = self._people.person_ref(person.person_id) if person is not None else None
 
-        for objective, plan, policy_status in page_records:
+        for entry in page_records:
+            objective = entry.objective
             wire_item, full_payload, inline_overflowed = self._encode_objective_item(
-                objective, plan, policy_status
+                objective,
+                entry.plan,
+                entry.policy_status,
+                next_scheduled_run=entry.next_scheduled_run,
+                missing_need_targets=entry.missing_need_targets,
             )
             item_size = encoded_size(wire_item)
             needs_blob = inline_overflowed or item_size > (REPLY_BODY_MAX_BYTES - _ITEM_OVERFLOW_RESERVE_BYTES)
@@ -943,6 +1167,9 @@ class ObjectiveOperations:
         objective: ObjectiveRecord,
         plan: Optional[PlanRecord],
         policy_status: Optional[str],
+        *,
+        next_scheduled_run: Optional[str] = None,
+        missing_need_targets: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, Any], dict[str, Any], bool]:
         now = self._clock()
         seen_ver = _whole_record_digest(objective)
@@ -990,11 +1217,12 @@ class ObjectiveOperations:
                 wire[field] = encoded
 
         plan_steps = list(getattr(plan, "plan_steps", None) or ()) if plan is not None else []
+        using_plan_steps = bool(plan_steps)
         if not plan_steps and plan is not None:
             plan_steps = list(getattr(plan, "plan_items", None) or ())
         wire_subgoals: list[dict[str, Any]] = []
         full_subgoals: list[dict[str, Any]] = []
-        for step in plan_steps:
+        for idx, step in enumerate(plan_steps):
             step_id = _valid_pattern(getattr(step, "step_id", None), _RECORD_ID_RE)
             if step_id is None:
                 continue
@@ -1002,7 +1230,33 @@ class ObjectiveOperations:
             raw_title = str(getattr(step, "title", "") or "")
             raw_detail = getattr(step, "status_detail", None)
             raw_result = getattr(step, "result_summary", None) or getattr(step, "resolution_summary", None)
-            full_sg: dict[str, Any] = {"step_id": step_id, "title": raw_title, "status": str(status_val)}
+            step_extras: dict[str, Any] = {}
+            raw_order = getattr(step, "order_index", None) if using_plan_steps else idx
+            if isinstance(raw_order, int) and not isinstance(raw_order, bool) and raw_order >= 0:
+                step_extras["order_index"] = raw_order
+            if using_plan_steps:
+                deps = [
+                    dep_id
+                    for raw_dep in (getattr(step, "depends_on_step_ids", None) or ())
+                    if (dep_id := _valid_pattern(raw_dep, _RECORD_ID_RE)) is not None
+                ][:50]
+                if deps:
+                    step_extras["depends_on_step_ids"] = deps
+            for date_field in ("expected_start", "expected_end"):
+                cal = _valid_calendar_date(getattr(step, date_field, None))
+                if cal is not None:
+                    step_extras[date_field] = cal
+            for ts_field in ("started_at", "ended_at", "created_at", "updated_at"):
+                ts_val = _wire_timestamp(getattr(step, ts_field, None))
+                if ts_val is not None:
+                    step_extras[ts_field] = ts_val
+
+            full_sg: dict[str, Any] = {
+                "step_id": step_id,
+                "title": raw_title,
+                "status": str(status_val),
+                **step_extras,
+            }
             if raw_detail is not None:
                 full_sg["status_detail"] = str(raw_detail)
             if raw_result is not None:
@@ -1019,6 +1273,7 @@ class ObjectiveOperations:
                     "step_id": step_id,
                     "title": enc_title or {"type": INLINE_TEXT_TYPE, "text": ""},
                     "status": str(status_val),
+                    **step_extras,
                 }
                 if enc_detail is not None:
                     sg_entry["status_detail"] = enc_detail
@@ -1085,11 +1340,45 @@ class ObjectiveOperations:
             ("deletion_requested_at", objective.deletion_requested_at),
             ("deleted_at", objective.deleted_at),
             ("created_at", objective.created_at),
+            ("satisfied_at", objective.satisfied_at),
         ):
             formatted = _wire_timestamp(raw_ts)
             if formatted is not None:
                 wire[field] = formatted
                 full[field] = formatted
+        valid_target_date = _valid_calendar_date(objective.target_date)
+        if valid_target_date is not None:
+            wire["target_date"] = valid_target_date
+            full["target_date"] = valid_target_date
+        if next_scheduled_run is not None:
+            wire["next_scheduled_run"] = next_scheduled_run
+            full["next_scheduled_run"] = next_scheduled_run
+
+        encoded_needs = self._encode_needs(
+            objective,
+            fallback_ts=updated_at,
+            now=now,
+            missing_need_targets=missing_need_targets,
+        )
+        if encoded_needs:
+            wire["needs"] = encoded_needs
+            full["needs"] = encoded_needs
+        encoded_measurements = self._encode_measurements(
+            objective,
+            fallback_ts=updated_at,
+            now=now,
+        )
+        if encoded_measurements:
+            wire["measurements"] = encoded_measurements
+            full["measurements"] = encoded_measurements
+        encoded_proposals = self._encode_proposals(
+            objective,
+            fallback_ts=updated_at,
+            now=now,
+        )
+        if encoded_proposals:
+            wire["proposals"] = encoded_proposals
+            full["proposals"] = encoded_proposals
         for field, raw_id in (
             ("current_plan_id", objective.current_plan_id),
             ("root_conversation_id", objective.root_conversation_id),
@@ -1151,10 +1440,145 @@ class ObjectiveOperations:
             "team_id",
             "owner_named_agent_type",
             "created_at",
+            "satisfied_at",
+            "target_date",
+            "next_scheduled_run",
         )
         compact = {key: wire[key] for key in kept_keys if key in wire}
         compact["details_file"] = dict(blob_ref)
         return compact
+
+    @staticmethod
+    def _encode_needs(
+        objective: ObjectiveRecord,
+        *,
+        fallback_ts: str,
+        now: datetime,
+        missing_need_targets: frozenset[str],
+    ) -> list[dict[str, Any]]:
+        encoded: list[dict[str, Any]] = []
+        for need in (objective.needs or ())[:MAX_OBJECTIVE_NEEDS]:
+            need_id = _valid_pattern(need.need_id, _RECORD_ID_RE)
+            from_id = _valid_pattern(need.from_objective_id, _RECORD_ID_RE)
+            what = str(need.what or "").strip()[:MAX_OBJECTIVE_NEED_WHAT_CHARS]
+            state = getattr(need.state, "value", str(need.state))
+            if not need_id or not from_id or not what or state not in {"open", "met"}:
+                continue
+            item: dict[str, Any] = {
+                "need_id": need_id,
+                "from_objective_id": from_id,
+                "what": what,
+                "state": state,
+                "updated_at": _wire_timestamp(need.updated_at, fallback=now) or fallback_ts,
+            }
+            needed_by = _valid_calendar_date(need.needed_by)
+            if needed_by is not None:
+                item["needed_by"] = needed_by
+            if from_id in missing_need_targets:
+                item["target_missing"] = True
+            encoded.append(item)
+        return encoded
+
+    @staticmethod
+    def _encode_measurements(
+        objective: ObjectiveRecord,
+        *,
+        fallback_ts: str,
+        now: datetime,
+    ) -> list[dict[str, Any]]:
+        encoded: list[dict[str, Any]] = []
+        for measurement in (objective.measurements or ())[:MAX_OBJECTIVE_MEASUREMENTS]:
+            mid = _valid_pattern(measurement.measurement_id, _RECORD_ID_RE)
+            name = str(measurement.name or "").strip()[:MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS]
+            unit = str(measurement.unit or "").strip()[:MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS]
+            direction = getattr(measurement.better_direction, "value", str(measurement.better_direction))
+            if not mid or not name or direction not in {"higher", "lower"}:
+                continue
+            points: list[dict[str, Any]] = []
+            for pt in (measurement.points or ())[-MAX_OBJECTIVE_MEASUREMENT_POINTS:]:
+                pt_date = _valid_calendar_date(pt.date)
+                if pt_date is None:
+                    continue
+                try:
+                    pt_val = format_decimal_string(pt.value, field_name="value")
+                except ValueError:
+                    continue
+                pt_entry: dict[str, Any] = {"date": pt_date, "value": pt_val}
+                note = str(pt.note or "").strip()[:MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS]
+                if note:
+                    pt_entry["note"] = note
+                points.append(pt_entry)
+            item: dict[str, Any] = {
+                "measurement_id": mid,
+                "name": name,
+                "unit": unit,
+                "better_direction": direction,
+                "points": points,
+                "updated_at": _wire_timestamp(measurement.updated_at, fallback=now) or fallback_ts,
+            }
+            if measurement.target is not None:
+                try:
+                    item["target"] = format_decimal_string(measurement.target, field_name="target")
+                except ValueError:
+                    pass
+            encoded.append(item)
+        return encoded
+
+    @staticmethod
+    def _encode_proposals(
+        objective: ObjectiveRecord,
+        *,
+        fallback_ts: str,
+        now: datetime,
+    ) -> list[dict[str, Any]]:
+        encoded: list[dict[str, Any]] = []
+        for proposal in (objective.proposals or ())[:MAX_OBJECTIVE_PROPOSALS]:
+            pid = _valid_pattern(proposal.proposal_id, _RECORD_ID_RE)
+            question = str(proposal.question or "").strip()[:MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS]
+            state = getattr(proposal.state, "value", str(proposal.state))
+            if not pid or not question or state not in {"open", "answered", "withdrawn"}:
+                continue
+            options: list[dict[str, Any]] = []
+            option_ids: set[str] = set()
+            for opt in (proposal.options or ())[:MAX_OBJECTIVE_PROPOSAL_OPTIONS]:
+                oid = _valid_pattern(opt.option_id, _RECORD_ID_RE)
+                label = str(opt.label or "").strip()[:MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS]
+                if not oid or not label or oid in option_ids:
+                    continue
+                option_ids.add(oid)
+                options.append(
+                    {
+                        "option_id": oid,
+                        "label": label,
+                        "cost": str(opt.cost or "").strip()[:MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS],
+                        "consequence": str(opt.consequence or "").strip()[
+                            :MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS
+                        ],
+                    }
+                )
+            if len(options) < MIN_OBJECTIVE_PROPOSAL_OPTIONS:
+                continue
+            item: dict[str, Any] = {
+                "proposal_id": pid,
+                "question": question,
+                "options": options,
+                "state": state,
+                "created_at": _wire_timestamp(proposal.created_at, fallback=now) or fallback_ts,
+                "updated_at": _wire_timestamp(proposal.updated_at, fallback=now) or fallback_ts,
+            }
+            rec_id = _valid_pattern(proposal.recommended_option_id, _RECORD_ID_RE)
+            if rec_id is not None and rec_id in option_ids:
+                item["recommended_option_id"] = rec_id
+            chosen_id = _valid_pattern(proposal.chosen_option_id, _RECORD_ID_RE)
+            if chosen_id is not None and chosen_id in option_ids:
+                item["chosen_option_id"] = chosen_id
+            answer_summary = str(proposal.answer_summary or "").strip()[
+                :MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS
+            ]
+            if answer_summary:
+                item["answer_summary"] = answer_summary
+            encoded.append(item)
+        return encoded
 
     async def _store_details_blob(
         self,
