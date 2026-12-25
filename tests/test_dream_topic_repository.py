@@ -5,9 +5,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import itertools
 import os
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 from uuid import uuid4
 
 import pytest
@@ -54,6 +55,11 @@ ALL_DREAM_TABLES = (
 
 def _iso(offset_hours: float = 0.0) -> str:
     return (NOW + timedelta(hours=offset_hours)).isoformat()
+
+
+def _owner_ver(repo: DreamTopicRepository, owner: str) -> tuple[str, int]:
+    ver = repo.get_index_version(team_id=TEAM, owner_scope_key=owner)
+    return ver.token if ver is not None else ("", 0)
 
 
 @contextmanager
@@ -275,9 +281,20 @@ def test_dream_schema_scope_crud_redirects_decisions_cues_and_version(
 
     # Non-personal scope and empty owner fail closed.
     with pytest.raises(DreamScopeError):
-        repo.create_topic(team_id=TEAM, owner_scope_key=ALICE, title="Team Shared", scope_kind="team")
+        repo.create_topic(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            title="Team Shared",
+            expected_index_version=("", 0),
+            scope_kind="team",
+        )
     with pytest.raises(DreamScopeError):
-        repo.create_topic(team_id=TEAM, owner_scope_key="", title="Missing Owner")
+        repo.create_topic(
+            team_id=TEAM,
+            owner_scope_key="",
+            title="Missing Owner",
+            expected_index_version=("", 0),
+        )
 
     # Nullable optional int8 embedding bytes round-trip cleanly on SQLite BLOB & Postgres BYTEA.
     raw_emb = bytes([12, 240, 7, 128])
@@ -285,6 +302,7 @@ def test_dream_schema_scope_crud_redirects_decisions_cues_and_version(
         team_id=TEAM,
         owner_scope_key=ALICE,
         title="Postgres Connection Pooling",
+        expected_index_version=_owner_ver(repo, ALICE),
         tags=("postgres", "infra"),
         card_embedding=raw_emb,
         card_embedding_scale=0.125,
@@ -299,6 +317,7 @@ def test_dream_schema_scope_crud_redirects_decisions_cues_and_version(
         team_id=TEAM,
         owner_scope_key=ALICE,
         title="Pool Sizing Notes",
+        expected_index_version=_owner_ver(repo, ALICE),
         tags=("pg-pool",),
     )
     assert t2.card_embedding is None
@@ -571,13 +590,19 @@ def test_merged_topic_cleanup_and_tainted_retraction_cleanup_erase_all_deleted_t
     )
     assert r_b.committed
     before_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=r_a.topic_id)
-    assert len(before_decs) == 1
-    assert before_decs[0].status == "retracted"
-    assert before_decs[0].external_content_tainted is True
-    assert before_decs[0].retraction_external_content_tainted is True
-    assert before_decs[0].retraction_source_conversation_id == "conv_ret_b"
+    assert len(before_decs) == 2
+    assert_row = next(d for d in before_decs if d.statement_kind == "assert")
+    retract_row = next(d for d in before_decs if d.statement_kind == "retract")
+    assert assert_row.status == "retracted"
+    assert assert_row.external_content_tainted is False
+    assert retract_row.status == "retracted"
+    assert retract_row.retraction_reason == "zebramark vendor leak"
+    assert retract_row.external_content_tainted is True
+    assert retract_row.source_conversation_id == "conv_ret_b"
+    tainted_topic = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=r_a.topic_id)
+    assert tainted_topic is not None and tainted_topic.external_content_tainted is True
 
-    # Clean conversation B -> retraction reason & taint erased, decision reactivated cleanly, topic untainted!
+    # Clean conversation B -> retraction row & taint erased, original assertion reactivated cleanly, topic untainted!
     _run_cleanup_for_conversations(
         storage_settings,
         person=ALICE,
@@ -589,10 +614,11 @@ def test_merged_topic_cleanup_and_tainted_retraction_cleanup_erase_all_deleted_t
     assert _scan_all_dream_tables_for_marker(repo, "zebramark") == []
     after_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=r_a.topic_id)
     assert len(after_decs) == 1
+    assert after_decs[0].statement_kind == "assert"
     assert after_decs[0].status == "active"
     assert after_decs[0].retraction_reason is None
+    assert after_decs[0].valid_until_utc is None
     assert after_decs[0].external_content_tainted is False
-    assert after_decs[0].retraction_external_content_tainted is False
     rebuilt_topic = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=r_a.topic_id)
     assert rebuilt_topic is not None and rebuilt_topic.external_content_tainted is False
 
@@ -687,7 +713,12 @@ def test_bitemporal_out_of_order_decisions_restatements_and_supersession_cleanup
         ],
     )
     assert r_old_ret.committed
-    decs_after_ret = {d.decision_text: d for d in repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=r_new.topic_id)}
+    decs_after_ret = {
+        d.decision_text: d
+        for d in repo.list_decisions(
+            team_id=TEAM, owner_scope_key=ALICE, topic_id=r_new.topic_id, statement_kinds=("assert",)
+        )
+    }
     assert decs_after_ret["Use Postgres"].status == "active"
     assert decs_after_ret["Use MySQL"].status == "retracted"
     assert decs_after_ret["Use MySQL"].valid_until_utc == "2026-12-05T10:00:00+00:00"
@@ -841,17 +872,45 @@ def test_stale_summary_version_guard_deleted_topic_id_slug_dedup_and_guards(
     assert r3_stale.committed is False and r3_stale.reason == "topic_state_changed"
     assert _scan_all_dream_tables_for_marker(repo, "secret_c1_token") == []
 
-    # update_topic also requires and checks expected_index_version for summary_text/card_embedding.
-    with pytest.raises(ValueError):
-        repo.update_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=r1.topic_id, summary_text="no ver")
+    # update_topic requires and checks expected_index_version for EVERY text, metadata, and embedding field.
+    for field_kwargs in (
+        {"title": "stale_secret_c1_title"},
+        {"slug": "stale-secret-slug"},
+        {"summary_text": "no ver"},
+        {"open_loops": ("stale_secret_c1_loop",)},
+        {"tags": ("stale_secret_c1_tag",)},
+        {"linked_records": {"conversation_ids": ["c_1"]}},
+        {"taint_sources": ("web_fetch",)},
+        {"card_embedding": b"\x01\x02"},
+    ):
+        with pytest.raises(ValueError):
+            repo.update_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=r1.topic_id, **field_kwargs)
+        with pytest.raises(DreamTopicStateChangedError):
+            repo.update_topic(
+                team_id=TEAM,
+                owner_scope_key=ALICE,
+                topic_id=r1.topic_id,
+                expected_index_version=observed_token,
+                **field_kwargs,
+            )
+    assert _scan_all_dream_tables_for_marker(repo, "stale_secret_c1") == []
+
+    # create_topic also enforces expected_index_version.
     with pytest.raises(DreamTopicStateChangedError):
-        repo.update_topic(
-            team_id=TEAM, owner_scope_key=ALICE, topic_id=r1.topic_id, summary_text="stale",
+        repo.create_topic(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            title="Stale Create",
             expected_index_version=observed_token,
         )
 
     # 2. Refusing a topic_id that was deleted meanwhile (never recreates under deleted ID).
-    temp_topic = repo.create_topic(team_id=TEAM, owner_scope_key=ALICE, title="Temp Deleted")
+    temp_topic = repo.create_topic(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        title="Temp Deleted",
+        expected_index_version=_owner_ver(repo, ALICE),
+    )
     repo.delete_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=temp_topic.topic_id)
     r_deleted_tid = repo.commit_episode_with_turn_guards(
         team_id=TEAM, owner_scope_key=ALICE, conversation_id="c_3", turn_indices=[1], topic_id=temp_topic.topic_id,
@@ -876,7 +935,7 @@ def test_stale_summary_version_guard_deleted_topic_id_slug_dedup_and_guards(
     kafka_topics = [t for t in repo.list_topics(team_id=TEAM, owner_scope_key=ALICE) if t.slug == "kafka-ops"]
     assert len(kafka_topics) == 1
 
-    # 4. C16: add_cues rejects empty source turn and cleaned/foreign source turns.
+    # 4. Source-turn guards: add_cues rejects empty source turn and cleaned/foreign source turns.
     with pytest.raises(ValueError):
         repo.add_cues(
             team_id=TEAM, owner_scope_key=ALICE, topic_id=rk1.topic_id, episode_id=rk1.episode_id,
@@ -888,20 +947,53 @@ def test_stale_summary_version_guard_deleted_topic_id_slug_dedup_and_guards(
         cues=[DreamCueInput(cue_word="ghostcue", origin="confirmed", source_conversation_id="c_1", source_turn_index=1)],
     ) == 0
 
-    # 5. C17: Cross-person and nonexistent topic/episode IDs refused in add_edge and upsert_tag_alias.
-    bob_topic = repo.create_topic(team_id=TEAM, owner_scope_key=BOB, title="Bob Private")
+    # 5. Cross-person, missing-episode, and nonexistent topic/episode IDs refused in add_edge and upsert_tag_alias.
+    bob_topic = repo.create_topic(
+        team_id=TEAM,
+        owner_scope_key=BOB,
+        title="Bob Private",
+        expected_index_version=_owner_ver(repo, BOB),
+    )
     with pytest.raises(KeyError):
         repo.add_edge(team_id=TEAM, owner_scope_key=ALICE, src_topic_id=bob_topic.topic_id, dst_topic_id=rk1.topic_id)
     with pytest.raises(KeyError):
         repo.add_edge(team_id=TEAM, owner_scope_key=ALICE, src_topic_id=rk1.topic_id, dst_topic_id="dtopic_nonexistent")
+    with pytest.raises(ValueError):
+        repo.upsert_tag_alias(
+            team_id=TEAM, owner_scope_key=ALICE, alias_tag="noep", canonical_tag="kafka", topic_id=rk1.topic_id, episode_id=""
+        )
     with pytest.raises(KeyError):
         repo.upsert_tag_alias(
-            team_id=TEAM, owner_scope_key=ALICE, alias_tag="steal", canonical_tag="bob", topic_id=bob_topic.topic_id
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            alias_tag="steal",
+            canonical_tag="bob",
+            topic_id=bob_topic.topic_id,
+            episode_id=rk1.episode_id,
         )
     with pytest.raises(KeyError):
         repo.upsert_tag_alias(
             team_id=TEAM, owner_scope_key=ALICE, alias_tag="badep", canonical_tag="kafka", topic_id=rk1.topic_id, episode_id="dep_missing"
         )
+
+    # Alias anchored to c_k1's episode is completely erased from dream_tag_aliases AND pretokenized_text upon cleanup.
+    repo.upsert_tag_alias(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        alias_tag="obsidianaliasmarker",
+        canonical_tag="kafka",
+        topic_id=rk1.topic_id,
+        episode_id=rk1.episode_id,
+    )
+    _run_cleanup_for_conversations(
+        storage_settings,
+        person=ALICE,
+        conversation_ids=["c_k1"],
+        limit_at=_iso(1),
+        selected_at=_iso(1),
+        turn_task_ids=["c_k1_t1"],
+    )
+    assert _scan_all_dream_tables_for_marker(repo, "obsidianaliasmarker") == []
 
 
 def test_atomic_episode_commit_blocks_cleanup_departure_and_overlapping_races(
@@ -1185,12 +1277,19 @@ def test_person_departure_hold_restore_purge_zero_residual_rows(
         team_id=TEAM,
         owner_scope_key=ALICE,
         title="Alice Roadmap",
+        expected_index_version=_owner_ver(repo, ALICE),
         tags=("roadmap",),
         card_embedding=b"\x0a\x14\x1e\x28",
         card_embedding_scale=0.25,
         card_embedding_dim=4,
     )
-    alice_t2 = repo.create_topic(team_id=TEAM, owner_scope_key=ALICE, title="Alice Infra", tags=("infra",))
+    alice_t2 = repo.create_topic(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        title="Alice Infra",
+        expected_index_version=_owner_ver(repo, ALICE),
+        tags=("infra",),
+    )
     res_ep = repo.commit_episode_with_turn_guards(
         team_id=TEAM,
         owner_scope_key=ALICE,
@@ -1231,7 +1330,13 @@ def test_person_departure_hold_restore_purge_zero_residual_rows(
         topic_id=alice_t1.topic_id,
         episode_id=res_ep.episode_id,
     )
-    bob_t1 = repo.create_topic(team_id=TEAM, owner_scope_key=BOB, title="Bob Private Topic", tags=("bob",))
+    bob_t1 = repo.create_topic(
+        team_id=TEAM,
+        owner_scope_key=BOB,
+        title="Bob Private Topic",
+        expected_index_version=_owner_ver(repo, BOB),
+        tags=("bob",),
+    )
     old_alice_ver = repo.get_index_version(team_id=TEAM, owner_scope_key=ALICE)
     assert old_alice_ver is not None
 
@@ -1246,9 +1351,13 @@ def test_person_departure_hold_restore_purge_zero_residual_rows(
     restored_t1 = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=alice_t1.topic_id)
     assert restored_t1 is not None and restored_t1.card_embedding == b"\x0a\x14\x1e\x28"
     restored_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=alice_t1.topic_id)
-    assert len(restored_decs) == 1
-    assert restored_decs[0].retraction_source_conversation_id == "conv_a1"
-    assert restored_decs[0].retraction_external_content_tainted is True
+    assert len(restored_decs) == 2
+    restored_assert = next(d for d in restored_decs if d.statement_kind == "assert")
+    restored_retract = next(d for d in restored_decs if d.statement_kind == "retract")
+    assert restored_assert.status == "retracted"
+    assert restored_retract.source_conversation_id == "conv_a1"
+    assert restored_retract.external_content_tainted is True
+    assert restored_retract.retraction_reason == "Delayed to Nov"
     assert _count_rows_for_owner(repo, ALICE)["dream_topic_held_rows"] == 0
     restored_ver = repo.get_index_version(team_id=TEAM, owner_scope_key=ALICE)
     assert restored_ver is not None and restored_ver.generation_id != old_alice_ver.generation_id
@@ -1259,7 +1368,12 @@ def test_person_departure_hold_restore_purge_zero_residual_rows(
     assert all(count == 0 for count in post_purge.values()), f"Residual rows after purge: {post_purge}"
     assert repo.get_topic(team_id=TEAM, owner_scope_key=BOB, topic_id=bob_t1.topic_id) is not None
 
-    repo.create_topic(team_id=TEAM, owner_scope_key=ALICE, title="Alice Fresh Start")
+    repo.create_topic(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        title="Alice Fresh Start",
+        expected_index_version=_owner_ver(repo, ALICE),
+    )
     new_ver = repo.get_index_version(team_id=TEAM, owner_scope_key=ALICE)
     assert new_ver is not None and new_ver.generation_id != restored_ver.generation_id and new_ver.version == 1
 
@@ -1461,3 +1575,341 @@ def test_history_cleanup_lock_order_dream_before_artifact(
 
     cleanup_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=["conv_lo_t1"])
     assert events.index("conversation_threads") < events.index("dream_lock") < events.index("artifact_lock")
+
+
+def _normalized_decision_timeline(
+    repo: DreamTopicRepository,
+    *,
+    owner: str,
+    topic_id: str,
+) -> list[tuple[str, str, str, str, Any, Any]]:
+    """Return an ID-independent canonical projection of a topic's decision timeline."""
+
+    decs = repo.list_decisions(team_id=TEAM, owner_scope_key=owner, topic_id=topic_id)
+    by_id = {d.decision_id: d for d in decs}
+    return [
+        (
+            d.statement_kind,
+            d.decision_text,
+            d.status,
+            d.valid_from_utc,
+            d.valid_until_utc,
+            by_id[d.superseded_by_decision_id].decision_text if d.superseded_by_decision_id else None,
+        )
+        for d in decs
+    ]
+
+
+def test_decision_timeline_permutation_invariance_and_cleanup_equivalence(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+) -> None:
+    """Verify arrival-order invariance across all 6 scenarios, all 24 permutations, and per-turn cleanup."""
+
+    art_dir = tmp_path / "art_perm"
+    repo = create_dream_topic_repository(storage_settings)
+
+    def _run_sequence(
+        label: str,
+        events: list[tuple[str, str, str, str]],
+        *,
+        clean_conv_tags: Sequence[str] = (),
+    ) -> list[tuple[str, str, str, str, Any, Any]]:
+        """Commit (tag, action, text, valid_from_utc) events in the given order and optionally clean selected tags."""
+
+        owner = f"{ALICE}_{label}"
+        topic = repo.create_topic(
+            team_id=TEAM,
+            owner_scope_key=owner,
+            title=f"DB Choice {label}",
+            expected_index_version=_owner_ver(repo, owner),
+        )
+        conv_map: dict[str, str] = {}
+        for tag, action, text, vf in events:
+            cid = f"conv_{label}_{tag}"
+            conv_map[tag] = cid
+            _seed_conversation_with_turns(
+                storage_settings, art_dir, person=owner, conversation_id=cid, turns=[(text, "ok")], base_offset_hours=-48.0
+            )
+            res = repo.commit_episode_with_turn_guards(
+                team_id=TEAM,
+                owner_scope_key=owner,
+                conversation_id=cid,
+                turn_indices=[1],
+                topic_id=topic.topic_id,
+                episode_title=f"DB Choice {label}",
+                episode_summary=f"Turn {tag}: {text}",
+                decisions=[
+                    DreamDecisionMutation(
+                        decision_key="db",
+                        decision_text=text,
+                        action=action,
+                        retraction_reason=text if action == "retract" else None,
+                        source_conversation_id=cid,
+                        source_turn_index=1,
+                        valid_from_utc=vf,
+                    )
+                ],
+            )
+            assert res.committed is True
+        if clean_conv_tags:
+            cids = [conv_map[t] for t in clean_conv_tags]
+            tids = [f"{cid}_t1" for cid in cids]
+            _run_cleanup_for_conversations(
+                storage_settings,
+                person=owner,
+                conversation_ids=cids,
+                limit_at=_iso(1),
+                selected_at=_iso(1),
+                turn_task_ids=tids,
+            )
+        return _normalized_decision_timeline(repo, owner=owner, topic_id=topic.topic_id)
+
+    d16 = "2026-12-16T10:00:00+00:00"
+    d18 = "2026-12-18T10:00:00+00:00"
+    d18b = "2026-12-18T18:00:00+00:00"
+    d19 = "2026-12-19T10:00:00+00:00"
+
+    # Scenario 1: Postgres (16), Postgres restate (19), late MySQL (18) -> Postgres active, identical to date order.
+    s1_ooo = _run_sequence(
+        "s1_ooo",
+        [("p16", "active", "Use Postgres", d16), ("p19", "active", "Use Postgres", d19), ("m18", "supersede", "Use MySQL", d18)],
+    )
+    s1_ord = _run_sequence(
+        "s1_ord",
+        [("p16", "active", "Use Postgres", d16), ("m18", "supersede", "Use MySQL", d18), ("p19", "active", "Use Postgres", d19)],
+    )
+    assert s1_ooo == s1_ord
+    assert [row[1] for row in s1_ooo if row[2] == "active"] == ["Use Postgres"]
+
+    # Scenario 2: Postgres (16), Postgres restate (19), late retract (18) -> Postgres restated on 19 stays active.
+    s2 = _run_sequence(
+        "s2",
+        [("p16", "active", "Use Postgres", d16), ("p19", "active", "Use Postgres", d19), ("r18", "retract", "Drop DB", d18)],
+    )
+    assert [row[1] for row in s2 if row[2] == "active"] == ["Use Postgres"]
+
+    # Scenario 3: Retract (19) consolidated BEFORE Postgres (16) -> retraction kept, Postgres retracted, nothing active.
+    s3 = _run_sequence(
+        "s3",
+        [("r19", "retract", "Drop DB", d19), ("p16", "active", "Use Postgres", d16)],
+    )
+    assert [row for row in s3 if row[2] == "active"] == []
+    assert any(row[0] == "assert" and row[1] == "Use Postgres" and row[2] == "retracted" for row in s3)
+
+    # Scenario 4: Postgres (16), retract (19), late MySQL (18) -> nothing active because retraction on 19 came after 18.
+    s4 = _run_sequence(
+        "s4",
+        [("p16", "active", "Use Postgres", d16), ("r19", "retract", "Drop DB", d19), ("m18", "supersede", "Use MySQL", d18)],
+    )
+    assert [row for row in s4 if row[2] == "active"] == []
+
+    # Scenario 5: Two retractions (18 and 19); cleaning 19 leaves 18 intact so Postgres stays retracted.
+    s5 = _run_sequence(
+        "s5",
+        [("p16", "active", "Use Postgres", d16), ("r18", "retract", "Drop 18", d18), ("r19", "retract", "Drop 19", d19)],
+        clean_conv_tags=("r19",),
+    )
+    assert [row for row in s5 if row[2] == "active"] == []
+    assert any(row[0] == "assert" and row[1] == "Use Postgres" and row[2] == "retracted" and row[4] == d18 for row in s5)
+
+    # Scenario 6: Postgres (16), MySQL (18), retract (19); cleaning ONLY MySQL (18) keeps retract (19) and Postgres stays retracted.
+    s6 = _run_sequence(
+        "s6",
+        [("p16", "active", "Use Postgres", d16), ("m18", "supersede", "Use MySQL", d18), ("r19", "retract", "Drop DB", d19)],
+        clean_conv_tags=("m18",),
+    )
+    assert [row for row in s6 if row[2] == "active"] == []
+    assert any(row[0] == "assert" and row[1] == "Use Postgres" and row[2] == "retracted" and row[4] == d19 for row in s6)
+
+    # Exhaustive permutation test: all 4! = 24 arrival orders of [assert, supersede, retract, restate] yield identical state.
+    four_turns = [
+        ("t1", "active", "Use Postgres", d16),
+        ("t2", "supersede", "Use MySQL", d18),
+        ("t3", "retract", "Drop DB", d18b),
+        ("t4", "active", "Use Postgres", d19),
+    ]
+    baseline = _run_sequence("perm_base", four_turns)
+    for perm_idx, perm in enumerate(itertools.permutations(four_turns)):
+        actual = _run_sequence(f"perm_{perm_idx}", list(perm))
+        assert actual == baseline, f"Order-dependent mismatch on permutation {perm_idx}: {perm}"
+
+    # Per-turn cleanup equivalence: cleaning each turn from a full build equals a fresh build from the remaining 3 turns.
+    for drop_idx, dropped in enumerate(four_turns):
+        remaining = [ev for idx, ev in enumerate(four_turns) if idx != drop_idx]
+        after_clean = _run_sequence(f"clean_drop_{drop_idx}", four_turns, clean_conv_tags=(dropped[0],))
+        fresh_build = _run_sequence(f"fresh_drop_{drop_idx}", remaining)
+        assert after_clean == fresh_build, f"Cleanup mismatch after dropping {dropped[0]}"
+
+
+def test_same_turn_decision_ordering_is_deterministic(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+) -> None:
+    """Two decisions on the same key within one turn must always resolve in statement order, never random ID order."""
+
+    art_dir = tmp_path / "art_same_turn"
+    repo = create_dream_topic_repository(storage_settings)
+    fixed_ts = "2026-12-18T12:00:00+00:00"
+
+    # Part A: Single commit batch repeated 30 times.
+    for run in range(30):
+        owner = f"{ALICE}_st_batch_{run}"
+        cid = f"conv_stb_{run}"
+        _seed_conversation_with_turns(
+            storage_settings, art_dir, person=owner, conversation_id=cid, turns=[("Use first. Actually, use second.", "ok")]
+        )
+        res = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=owner,
+            conversation_id=cid,
+            turn_indices=[1],
+            topic_id=None,
+            create_title="Same Turn Batch",
+            episode_summary="Changed mind within one turn.",
+            decisions=[
+                DreamDecisionMutation(
+                    decision_key="choice",
+                    decision_text="first",
+                    action="active",
+                    source_conversation_id=cid,
+                    source_turn_index=1,
+                    valid_from_utc=fixed_ts,
+                ),
+                DreamDecisionMutation(
+                    decision_key="choice",
+                    decision_text="second",
+                    action="supersede",
+                    source_conversation_id=cid,
+                    source_turn_index=1,
+                    valid_from_utc=fixed_ts,
+                ),
+            ],
+            now_utc=fixed_ts,
+        )
+        assert res.committed and res.topic_id
+        decs = repo.list_decisions(team_id=TEAM, owner_scope_key=owner, topic_id=res.topic_id)
+        assert len(decs) == 2
+        assert decs[0].decision_text == "first" and decs[0].status == "superseded"
+        assert decs[0].superseded_by_decision_id == decs[1].decision_id
+        assert decs[1].decision_text == "second" and decs[1].status == "active"
+        assert decs[0].statement_order < decs[1].statement_order
+
+    # Part B: Sequential record_decision calls on the same turn repeated 15 times.
+    for run in range(15):
+        owner = f"{ALICE}_st_seq_{run}"
+        cid = f"conv_sts_{run}"
+        _seed_conversation_with_turns(
+            storage_settings, art_dir, person=owner, conversation_id=cid, turns=[("Use first. Actually, use second.", "ok")]
+        )
+        topic = repo.create_topic(
+            team_id=TEAM,
+            owner_scope_key=owner,
+            title="Same Turn Seq",
+            expected_index_version=_owner_ver(repo, owner),
+        )
+        repo.record_decision(
+            team_id=TEAM,
+            owner_scope_key=owner,
+            topic_id=topic.topic_id,
+            decision=DreamDecisionMutation(
+                decision_key="choice",
+                decision_text="first",
+                action="active",
+                source_conversation_id=cid,
+                source_turn_index=1,
+                valid_from_utc=fixed_ts,
+            ),
+            now_utc=fixed_ts,
+        )
+        repo.record_decision(
+            team_id=TEAM,
+            owner_scope_key=owner,
+            topic_id=topic.topic_id,
+            decision=DreamDecisionMutation(
+                decision_key="choice",
+                decision_text="second",
+                action="supersede",
+                source_conversation_id=cid,
+                source_turn_index=1,
+                valid_from_utc=fixed_ts,
+            ),
+            now_utc=fixed_ts,
+        )
+        decs = repo.list_decisions(team_id=TEAM, owner_scope_key=owner, topic_id=topic.topic_id)
+        assert len(decs) == 2
+        assert decs[0].decision_text == "first" and decs[0].status == "superseded"
+        assert decs[1].decision_text == "second" and decs[1].status == "active"
+        assert decs[0].statement_order < decs[1].statement_order
+
+
+def test_delete_merged_topic_by_old_id_deletes_canonical_content(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+) -> None:
+    """Calling delete_topic on a merged source topic ID resolves the redirect and removes all canonical content."""
+
+    art_dir = tmp_path / "art_del_merge"
+    repo = create_dream_topic_repository(storage_settings)
+
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_ma", turns=[("alpha_merge_marker", "ok")]
+    )
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_mb", turns=[("beta_merge_marker", "ok")]
+    )
+    ra = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_ma",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="Alpha Topic",
+        episode_title="Alpha Topic",
+        episode_summary="Contains alpha_merge_marker.",
+        decisions=[
+            DreamDecisionMutation(
+                decision_key="alpha_dec",
+                decision_text="Keep alpha_merge_marker",
+                source_conversation_id="conv_ma",
+                source_turn_index=1,
+            )
+        ],
+        cues=[DreamCueInput(cue_word="alphacue", origin="dream", source_conversation_id="conv_ma", source_turn_index=1)],
+        aliases=[("alphaalias", "alpha")],
+    )
+    rb = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_mb",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="Beta Topic",
+        episode_title="Beta Topic",
+        episode_summary="Contains beta_merge_marker.",
+        decisions=[
+            DreamDecisionMutation(
+                decision_key="beta_dec",
+                decision_text="Keep beta_merge_marker",
+                source_conversation_id="conv_mb",
+                source_turn_index=1,
+            )
+        ],
+    )
+    assert ra.committed and rb.committed and ra.topic_id and rb.topic_id
+
+    repo.merge_topics(team_id=TEAM, owner_scope_key=ALICE, source_topic_id=ra.topic_id, target_topic_id=rb.topic_id)
+
+    # Deleting via the merged source ID resolves to B and removes BOTH B, A's redirect stub, and all content.
+    assert repo.delete_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=ra.topic_id) is True
+    assert repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=ra.topic_id, resolve_redirect=False) is None
+    assert repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=rb.topic_id, resolve_redirect=False) is None
+    assert _scan_all_dream_tables_for_marker(repo, "alpha_merge_marker") == []
+    assert _scan_all_dream_tables_for_marker(repo, "beta_merge_marker") == []
+    assert _scan_all_dream_tables_for_marker(repo, "alphacue") == []
+    assert _scan_all_dream_tables_for_marker(repo, "alphaalias") == []
+    counts = _count_rows_for_owner(repo, ALICE)
+    for tbl in ("dream_topic_threads", "dream_topic_episodes", "dream_topic_decisions", "dream_topic_cues", "dream_tag_aliases", "dream_topic_edges"):
+        assert counts[tbl] == 0
+    # Second delete returns False cleanly.
+    assert repo.delete_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=ra.topic_id) is False

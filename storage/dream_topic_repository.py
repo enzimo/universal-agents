@@ -1,9 +1,10 @@
 """Dual-backend (SQLite 3 + PostgreSQL 17) repository for the bi-temporal Dream topic graph.
 
 Stores personal longitudinal topic threads, non-contiguous conversation episodes,
-bi-temporal decisions (``active`` / ``superseded`` / ``retracted``), topic edges,
-tag aliases, episode-anchored word-only cues, a generation-guarded 1-row
-``dream_index_version`` counter per owner, and departure hold rows.
+event-sourced bi-temporal decision statements (``assert`` / ``retract`` replayed into
+``active`` / ``superseded`` / ``retracted``), topic edges, episode-anchored tag aliases,
+episode-anchored word-only cues, a generation-guarded 1-row ``dream_index_version``
+counter per owner, and departure hold rows.
 
 Invariants:
 - Scope isolation: schema includes ``scope_kind`` and ``owner_scope_key`` from day one
@@ -16,11 +17,15 @@ Invariants:
 - Single-writer ownership: every SQL statement uses explicit static table names
   owned by this module, and cross-table conversation turn guards/unmarks delegate to
   ``storage.conversation_repository`` in-tx helpers.
-- Bi-temporal timeline rule: decisions for a ``(topic_id, decision_key)`` are ordered
-  chronologically by ``(valid_from_utc, source_turn_index, recorded_at_utc, decision_id)``.
-  An older decision arriving later is recorded as already superseded by the next newer
-  one with ``valid_until_utc >= valid_from_utc``. Deleting a superseding decision or a
-  retraction recomputes the timeline, reactivating the prior surviving decision cleanly.
+- Commutative bi-temporal decision replay: every assertion, restatement, supersession,
+  and retraction is stored as its own immutable statement row with ``statement_kind``
+  (``assert`` or ``retract``), ``source_conversation_id``, ``source_turn_index``,
+  ``statement_order``, ``episode_id``, ``valid_from_utc``, and its own taint. Derived
+  ``status``, ``superseded_by_decision_id``, and ``valid_until_utc`` are computed purely
+  by sorting surviving rows on ``(valid_from_utc, source_turn_index, statement_order,
+  source_conversation_id, decision_id)`` (independent of consolidation arrival order).
+  History clean-up deletes rows sourced from cleaned turns/episodes via the source
+  index and replays the remaining rows, producing the exact same state as a fresh build.
 """
 
 from __future__ import annotations
@@ -54,6 +59,7 @@ logger = logging.getLogger(__name__)
 SCOPE_KIND_PERSONAL = "personal"
 VALID_TOPIC_STATUSES = frozenset({"active", "dormant", "merged", "deleted"})
 VALID_DECISION_STATUSES = frozenset({"active", "superseded", "retracted"})
+VALID_STATEMENT_KINDS = frozenset({"assert", "retract"})
 VALID_CUE_ORIGINS = frozenset({"dream", "confirmed"})
 VALID_EDGE_RELATIONS = frozenset({"related", "depends_on", "split_from", "merged_into", "follows"})
 
@@ -213,18 +219,13 @@ class DreamDecisionRecord:
     owner_scope_key: str
     source_conversation_id: str
     source_turn_index: int
+    statement_kind: str  # assert | retract
+    statement_order: int
     decision_key: str
     decision_text: str
-    status: str
+    status: str  # active | superseded | retracted
     superseded_by_decision_id: Optional[str]
     retraction_reason: Optional[str]
-    retraction_source_conversation_id: str
-    retraction_source_turn_index: int
-    retraction_episode_id: Optional[str]
-    retraction_external_content_tainted: bool
-    retraction_taint_sources: tuple[str, ...]
-    retracted_at_utc: Optional[str]
-    restatements: tuple[dict[str, Any], ...]
     external_content_tainted: bool
     taint_sources: tuple[str, ...]
     valid_from_utc: str
@@ -271,7 +272,7 @@ class DreamTagAliasRecord:
     alias_tag: str
     canonical_tag: str
     topic_id: Optional[str]
-    episode_id: Optional[str]
+    episode_id: str
     created_at_utc: str
     updated_at_utc: str
 
@@ -289,7 +290,7 @@ class DreamOwnerRankerSnapshot:
 
 @dataclass(frozen=True)
 class DreamDecisionMutation:
-    """Decision write specification passed to atomic episode commit or record_decision."""
+    """Decision statement passed to atomic episode commit or record_decision."""
 
     decision_key: str
     decision_text: str
@@ -297,6 +298,7 @@ class DreamDecisionMutation:
     retraction_reason: Optional[str] = None
     source_conversation_id: str = ""
     source_turn_index: int = 0
+    statement_order: Optional[int] = None
     external_content_tainted: bool = False
     taint_sources: tuple[str, ...] = ()
     valid_from_utc: Optional[str] = None
@@ -489,29 +491,6 @@ def _merge_linked_records(base: Mapping[str, Any], extra: Mapping[str, Any]) -> 
     return merged
 
 
-def _compute_effective_decision_taint(
-    *,
-    origin_tainted: bool,
-    origin_sources: Sequence[str],
-    retraction_tainted: bool,
-    retraction_sources: Sequence[str],
-    restatements: Sequence[Mapping[str, Any]],
-) -> tuple[bool, list[str]]:
-    eff_tainted = bool(origin_tainted) or bool(retraction_tainted)
-    all_sources: list[str] = []
-    if origin_tainted:
-        all_sources.extend(origin_sources)
-    if retraction_tainted:
-        all_sources.extend(retraction_sources)
-    for item in restatements:
-        if bool(item.get("external_content_tainted")):
-            eff_tainted = True
-            all_sources.extend(str(s) for s in (item.get("taint_sources") or ()))
-    if not eff_tainted:
-        return False, []
-    return True, list(_clean_str_tuple(all_sources, max_items=64))
-
-
 def _row_to_topic(row: Any) -> DreamTopicRecord:
     return DreamTopicRecord(
         topic_id=str(row["topic_id"]),
@@ -576,8 +555,6 @@ def _row_to_episode(row: Any) -> DreamEpisodeRecord:
 
 
 def _row_to_decision(row: Any) -> DreamDecisionRecord:
-    raw_restatements = _json_loads(row["restatements_json"], [])
-    restatements = tuple(item for item in raw_restatements if isinstance(item, dict))
     return DreamDecisionRecord(
         decision_id=str(row["decision_id"]),
         topic_id=str(row["topic_id"]),
@@ -587,6 +564,8 @@ def _row_to_decision(row: Any) -> DreamDecisionRecord:
         owner_scope_key=str(row["owner_scope_key"]),
         source_conversation_id=str(row["source_conversation_id"] or ""),
         source_turn_index=int(row["source_turn_index"] or 0),
+        statement_kind=str(row["statement_kind"] or "assert"),
+        statement_order=int(row["statement_order"] or 0),
         decision_key=str(row["decision_key"]),
         decision_text=str(row["decision_text"]),
         status=str(row["status"]),
@@ -594,15 +573,6 @@ def _row_to_decision(row: Any) -> DreamDecisionRecord:
             str(row["superseded_by_decision_id"]) if row["superseded_by_decision_id"] else None
         ),
         retraction_reason=str(row["retraction_reason"]) if row["retraction_reason"] else None,
-        retraction_source_conversation_id=str(row["retraction_source_conversation_id"] or ""),
-        retraction_source_turn_index=int(row["retraction_source_turn_index"] or 0),
-        retraction_episode_id=str(row["retraction_episode_id"]) if row["retraction_episode_id"] else None,
-        retraction_external_content_tainted=bool(row["retraction_external_content_tainted"]),
-        retraction_taint_sources=tuple(
-            str(x) for x in (_json_loads(row["retraction_taint_sources_json"], []) or [])
-        ),
-        retracted_at_utc=str(row["retracted_at_utc"]) if row["retracted_at_utc"] else None,
-        restatements=restatements,
         external_content_tainted=bool(row["external_content_tainted"]),
         taint_sources=tuple(str(x) for x in (_json_loads(row["taint_sources_json"], []) or [])),
         valid_from_utc=str(row["valid_from_utc"]),
@@ -652,7 +622,7 @@ def _row_to_alias(row: Any) -> DreamTagAliasRecord:
         alias_tag=str(row["alias_tag"]),
         canonical_tag=str(row["canonical_tag"]),
         topic_id=str(row["topic_id"]) if row["topic_id"] else None,
-        episode_id=str(row["episode_id"]) if row["episode_id"] else None,
+        episode_id=str(row["episode_id"] or ""),
         created_at_utc=str(row["created_at_utc"]),
         updated_at_utc=str(row["updated_at_utc"]),
     )
@@ -825,21 +795,24 @@ def _recompute_decision_timeline_in_tx(
     decision_key: str,
     now_ts: str,
 ) -> None:
-    """Recompute chronological ``status``, ``superseded_by_decision_id``, and ``valid_until_utc``.
+    """Commutatively replay surviving statement rows for ``(topic_id, decision_key)``.
 
-    Guarantees ``valid_until_utc >= valid_from_utc`` on every row, prevents older
-    decisions from replacing newer ones, and cleanly reactivates a prior decision
-    when a superseding decision or retraction is deleted during history cleanup.
+    Rows are ordered purely by ``(valid_from_utc, source_turn_index, statement_order,
+    source_conversation_id, decision_id)`` — never by ``recorded_at_utc`` — so the
+    resulting active, superseded, and retracted states are invariant under any
+    consolidation arrival order and under any history clean-up.
     """
 
     b = dialect.bind
     rows = conn.execute(
         f"""
-        SELECT decision_id, valid_from_utc, source_turn_index, recorded_at_utc, retracted_at_utc
+        SELECT decision_id, statement_kind, valid_from_utc, source_turn_index,
+               statement_order, source_conversation_id
         FROM dream_topic_decisions
         WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
           AND decision_key = {b}
-        ORDER BY valid_from_utc ASC, source_turn_index ASC, recorded_at_utc ASC, decision_id ASC
+        ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
+                 source_conversation_id ASC, decision_id ASC
         """,
         (topic_id, team_id, scope_kind, owner_scope_key, decision_key),
     ).fetchall()
@@ -847,17 +820,23 @@ def _recompute_decision_timeline_in_tx(
         return
     for idx, row in enumerate(rows):
         dec_id = str(row["decision_id"])
+        kind = str(row["statement_kind"] or "assert")
         valid_from = str(row["valid_from_utc"])
-        retracted_at = str(row["retracted_at_utc"] or "").strip()
-        if retracted_at:
+        if kind == "retract":
             status = "retracted"
-            sup_by = None
-            valid_until: Optional[str] = max(valid_from, retracted_at)
+            sup_by: Optional[str] = None
+            valid_until: Optional[str] = valid_from
         elif idx + 1 < len(rows):
             nxt = rows[idx + 1]
-            status = "superseded"
-            sup_by = str(nxt["decision_id"])
-            valid_until = max(valid_from, str(nxt["valid_from_utc"]))
+            nxt_kind = str(nxt["statement_kind"] or "assert")
+            nxt_valid_from = str(nxt["valid_from_utc"])
+            valid_until = max(valid_from, nxt_valid_from)
+            if nxt_kind == "retract":
+                status = "retracted"
+                sup_by = None
+            else:
+                status = "superseded"
+                sup_by = str(nxt["decision_id"])
         else:
             status = "active"
             sup_by = None
@@ -902,7 +881,7 @@ def _refresh_topic_pretokenized_in_tx(
         SELECT decision_text
         FROM dream_topic_decisions
         WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-          AND status = 'active'
+          AND status = 'active' AND statement_kind = 'assert'
         ORDER BY valid_from_utc ASC, decision_id ASC
         """,
         (topic_id, team_id, scope_kind, owner_scope_key),
@@ -983,7 +962,6 @@ def _rebuild_topic_from_intact_episodes_in_tx(
             """,
             (team_id, scope_kind, owner_scope_key, topic_id, topic_id),
         )
-        # Delete any merged redirect rows pointing at this deleted target topic.
         conn.execute(
             f"""
             DELETE FROM dream_topic_threads
@@ -1047,10 +1025,9 @@ def _rebuild_topic_from_intact_episodes_in_tx(
     rebuilt_slug = normalize_dream_slug(rebuilt_title, fallback=normalize_dream_slug(topic_id))
 
     surviving_ep_ids = {str(ep["episode_id"]) for ep in ep_rows}
-    surviving_tag_set = {t.casefold() for t in surviving_tags}
     alias_rows = conn.execute(
         f"""
-        SELECT alias_tag, canonical_tag, episode_id
+        SELECT alias_tag, episode_id
         FROM dream_tag_aliases
         WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
         """,
@@ -1060,8 +1037,7 @@ def _rebuild_topic_from_intact_episodes_in_tx(
     kept_aliases: list[str] = []
     for arow in alias_rows:
         a_ep = str(arow["episode_id"] or "").strip()
-        a_canon = str(arow["canonical_tag"] or "").strip().casefold()
-        if (a_ep and a_ep not in surviving_ep_ids) or (a_canon and surviving_tag_set and a_canon not in surviving_tag_set):
+        if not a_ep or a_ep not in surviving_ep_ids:
             conn.execute(
                 f"""
                 DELETE FROM dream_tag_aliases
@@ -1073,10 +1049,9 @@ def _rebuild_topic_from_intact_episodes_in_tx(
         else:
             kept_aliases.append(str(arow["alias_tag"]))
 
-    # Include ALL surviving decisions when recomputing taint, and active ones in summary/pretokenized text.
     dec_rows = conn.execute(
         f"""
-        SELECT status, decision_text, external_content_tainted, taint_sources_json
+        SELECT status, statement_kind, decision_text, external_content_tainted, taint_sources_json
         FROM dream_topic_decisions
         WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
         ORDER BY valid_from_utc ASC, decision_id ASC
@@ -1085,7 +1060,7 @@ def _rebuild_topic_from_intact_episodes_in_tx(
     ).fetchall()
     active_decision_texts: list[str] = []
     for drow in dec_rows:
-        if str(drow["status"]) == "active":
+        if str(drow["status"]) == "active" and str(drow["statement_kind"] or "assert") == "assert":
             dtxt = str(drow["decision_text"] or "").strip()
             if dtxt:
                 active_decision_texts.append(dtxt)
@@ -1254,20 +1229,13 @@ class DreamTopicRepository(DualBackendStore):
                     owner_scope_key TEXT NOT NULL,
                     source_conversation_id TEXT NOT NULL DEFAULT '',
                     source_turn_index INTEGER NOT NULL DEFAULT 0,
+                    statement_kind TEXT NOT NULL DEFAULT 'assert',
+                    statement_order INTEGER NOT NULL DEFAULT 0,
                     decision_key TEXT NOT NULL,
                     decision_text TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'active',
                     superseded_by_decision_id TEXT,
                     retraction_reason TEXT,
-                    retraction_source_conversation_id TEXT NOT NULL DEFAULT '',
-                    retraction_source_turn_index INTEGER NOT NULL DEFAULT 0,
-                    retraction_episode_id TEXT,
-                    retraction_external_content_tainted INTEGER NOT NULL DEFAULT 0,
-                    retraction_taint_sources_json TEXT NOT NULL DEFAULT '[]',
-                    retracted_at_utc TEXT,
-                    restatements_json TEXT NOT NULL DEFAULT '[]',
-                    origin_external_content_tainted INTEGER NOT NULL DEFAULT 0,
-                    origin_taint_sources_json TEXT NOT NULL DEFAULT '[]',
                     external_content_tainted INTEGER NOT NULL DEFAULT 0,
                     taint_sources_json TEXT NOT NULL DEFAULT '[]',
                     valid_from_utc TEXT NOT NULL,
@@ -1282,12 +1250,16 @@ class DreamTopicRepository(DualBackendStore):
                 "ON dream_topic_decisions(topic_id, status, valid_from_utc)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dream_topic_decisions_topic_key "
+                "ON dream_topic_decisions(topic_id, decision_key, valid_from_utc)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dream_topic_decisions_source "
                 "ON dream_topic_decisions(team_id, scope_kind, owner_scope_key, source_conversation_id, source_turn_index)"
             )
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_dream_topic_decisions_retraction_source "
-                "ON dream_topic_decisions(team_id, scope_kind, owner_scope_key, retraction_source_conversation_id, retraction_source_turn_index)"
+                "CREATE INDEX IF NOT EXISTS idx_dream_topic_decisions_episode "
+                "ON dream_topic_decisions(episode_id)"
             )
             conn.execute(
                 """
@@ -1318,7 +1290,7 @@ class DreamTopicRepository(DualBackendStore):
                     alias_tag TEXT NOT NULL,
                     canonical_tag TEXT NOT NULL,
                     topic_id TEXT,
-                    episode_id TEXT,
+                    episode_id TEXT NOT NULL DEFAULT '',
                     created_at_utc TEXT NOT NULL,
                     updated_at_utc TEXT NOT NULL,
                     PRIMARY KEY (team_id, scope_kind, owner_scope_key, alias_tag)
@@ -1328,6 +1300,10 @@ class DreamTopicRepository(DualBackendStore):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dream_tag_aliases_topic "
                 "ON dream_tag_aliases(topic_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dream_tag_aliases_episode "
+                "ON dream_tag_aliases(episode_id)"
             )
             conn.execute(
                 """
@@ -1477,7 +1453,7 @@ class DreamTopicRepository(DualBackendStore):
                 SELECT *
                 FROM dream_topic_decisions
                 WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                ORDER BY valid_from_utc ASC, decision_id ASC
+                ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC, decision_id ASC
                 """,
                 (clean_team, clean_scope, clean_owner),
             ).fetchall()
@@ -1531,6 +1507,7 @@ class DreamTopicRepository(DualBackendStore):
         team_id: str,
         owner_scope_key: str,
         title: str,
+        expected_index_version: tuple[str, int],
         slug: Optional[str] = None,
         status: str = "active",
         summary_text: str = "",
@@ -1543,11 +1520,12 @@ class DreamTopicRepository(DualBackendStore):
         card_embedding: Optional[bytes] = None,
         card_embedding_scale: Optional[float] = None,
         card_embedding_dim: Optional[int] = None,
-        expected_index_version: Optional[tuple[str, int]] = None,
         now_utc: Optional[str] = None,
         topic_id: Optional[str] = None,
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> DreamTopicRecord:
+        """Create a topic under an explicit optimistic-concurrency ``expected_index_version``."""
+
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
         )
@@ -1573,19 +1551,18 @@ class DreamTopicRepository(DualBackendStore):
         with self._connect() as conn:
             conn.begin_write()
             acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
-            if expected_index_version is not None:
-                cur_ver = _current_index_version_tuple_in_tx(
-                    conn,
-                    self.dialect,
-                    team_id=clean_team,
-                    scope_kind=clean_scope,
-                    owner_scope_key=clean_owner,
+            cur_ver = _current_index_version_tuple_in_tx(
+                conn,
+                self.dialect,
+                team_id=clean_team,
+                scope_kind=clean_scope,
+                owner_scope_key=clean_owner,
+            )
+            if cur_ver != expected_index_version:
+                conn.rollback()
+                raise DreamTopicStateChangedError(
+                    f"Expected index version {expected_index_version}, saw {cur_ver}."
                 )
-                if cur_ver != expected_index_version:
-                    conn.rollback()
-                    raise DreamTopicStateChangedError(
-                        f"Expected index version {expected_index_version}, saw {cur_ver}."
-                    )
             seq = _next_epoch_inserted_seq_in_tx(
                 conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner
             )
@@ -1805,16 +1782,26 @@ class DreamTopicRepository(DualBackendStore):
         now_utc: Optional[str] = None,
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> Optional[DreamTopicRecord]:
-        """Update topic metadata with optimistic-concurrency version guard for derived text/embeddings."""
+        """Update topic metadata; requires ``expected_index_version`` for any text/derived field."""
 
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
         )
         if status is not None and status not in VALID_TOPIC_STATUSES:
             raise ValueError(f"Invalid topic status: {status!r}")
-        if (summary_text is not None or card_embedding is not ...) and expected_index_version is None:
+        writes_text_or_derived = (
+            title is not None
+            or slug is not None
+            or summary_text is not None
+            or open_loops is not None
+            or tags is not None
+            or linked_records is not None
+            or taint_sources is not None
+            or card_embedding is not ...
+        )
+        if writes_text_or_derived and expected_index_version is None:
             raise ValueError(
-                "expected_index_version=(generation_id, version) is required when updating summary_text or card_embedding."
+                "expected_index_version=(generation_id, version) is required when updating topic text, metadata, or embedding."
             )
         ts = now_utc or utc_now_iso()
         b = self.dialect.bind
@@ -2030,7 +2017,6 @@ class DreamTopicRepository(DualBackendStore):
                 conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (dst_id,)).fetchone()
             )
 
-            # Collapse any existing redirects targeting src_id so redirect depth stays 1.
             conn.execute(
                 f"""
                 UPDATE dream_topic_threads
@@ -2124,7 +2110,6 @@ class DreamTopicRepository(DualBackendStore):
             first_seen = min(dst.first_seen_at_utc, src.first_seen_at_utc)
             last_active = max(dst.last_active_at_utc, src.last_active_at_utc)
 
-            # Reduce source row to a pure blank redirect stub so zero deleted text can linger on it.
             conn.execute(
                 f"""
                 UPDATE dream_topic_threads
@@ -2210,7 +2195,7 @@ class DreamTopicRepository(DualBackendStore):
         now_utc: Optional[str] = None,
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> bool:
-        """Permanently delete a topic, its redirect stubs, and all dependent rows; rebake Layer 2."""
+        """Resolve redirects and permanently delete the canonical topic, all redirects, and dependent rows."""
 
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
@@ -2223,31 +2208,32 @@ class DreamTopicRepository(DualBackendStore):
                 conn, self.dialect, owner_canonical_user_id=clean_owner
             )
             acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
-            existing = conn.execute(
-                f"""
-                SELECT topic_id FROM dream_topic_threads
-                WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                """,
-                (topic_id, clean_team, clean_scope, clean_owner),
-            ).fetchone()
-            if existing is None:
+            resolved_id, _ = _resolve_topic_id_in_tx(
+                conn,
+                self.dialect,
+                team_id=clean_team,
+                scope_kind=clean_scope,
+                owner_scope_key=clean_owner,
+                topic_id=topic_id,
+            )
+            if not resolved_id:
                 conn.commit()
                 return False
             conn.execute(
                 f"DELETE FROM dream_topic_cues WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}",
-                (topic_id, clean_team, clean_scope, clean_owner),
+                (resolved_id, clean_team, clean_scope, clean_owner),
             )
             conn.execute(
                 f"DELETE FROM dream_topic_decisions WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}",
-                (topic_id, clean_team, clean_scope, clean_owner),
+                (resolved_id, clean_team, clean_scope, clean_owner),
             )
             conn.execute(
                 f"DELETE FROM dream_topic_episodes WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}",
-                (topic_id, clean_team, clean_scope, clean_owner),
+                (resolved_id, clean_team, clean_scope, clean_owner),
             )
             conn.execute(
                 f"DELETE FROM dream_tag_aliases WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}",
-                (topic_id, clean_team, clean_scope, clean_owner),
+                (resolved_id, clean_team, clean_scope, clean_owner),
             )
             conn.execute(
                 f"""
@@ -2255,18 +2241,18 @@ class DreamTopicRepository(DualBackendStore):
                 WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
                   AND (src_topic_id = {b} OR dst_topic_id = {b})
                 """,
-                (clean_team, clean_scope, clean_owner, topic_id, topic_id),
+                (clean_team, clean_scope, clean_owner, resolved_id, resolved_id),
             )
             conn.execute(
                 f"""
                 DELETE FROM dream_topic_threads
                 WHERE merged_into_topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
                 """,
-                (topic_id, clean_team, clean_scope, clean_owner),
+                (resolved_id, clean_team, clean_scope, clean_owner),
             )
             conn.execute(
                 f"DELETE FROM dream_topic_threads WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}",
-                (topic_id, clean_team, clean_scope, clean_owner),
+                (resolved_id, clean_team, clean_scope, clean_owner),
             )
             _bump_index_version_in_tx(
                 conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner, now_ts=ts
@@ -2296,7 +2282,7 @@ class DreamTopicRepository(DualBackendStore):
         decisions: Sequence[DreamDecisionMutation],
         now_ts: str,
     ) -> tuple[list[str], bool]:
-        """Apply chronological active/supersede/retract mutations in-tx; returns ``(decision_ids, had_retraction)``."""
+        """Insert one statement row per assert/retract mutation and replay affected timelines."""
 
         b = self.dialect.bind
         written_ids: list[str] = []
@@ -2312,173 +2298,48 @@ class DreamTopicRepository(DualBackendStore):
             src_turn = int(item.source_turn_index or 0)
             if not src_conv or src_turn <= 0:
                 raise ValueError("Decision mutation requires non-empty source_conversation_id and source_turn_index > 0.")
+            if item.statement_order is None:
+                ord_row = conn.execute(
+                    f"""
+                    SELECT COALESCE(MAX(statement_order), -1)
+                    FROM dream_topic_decisions
+                    WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                      AND decision_key = {b} AND source_conversation_id = {b} AND source_turn_index = {b}
+                    """,
+                    (topic_id, team_id, scope_kind, owner_scope_key, d_key, src_conv, src_turn),
+                ).fetchone()
+                stmt_order = int(ord_row[0]) + 1 if ord_row is not None else 0
+            else:
+                stmt_order = int(item.statement_order)
             d_tainted = bool(item.external_content_tainted)
             d_sources = list(_clean_str_tuple(item.taint_sources, max_items=32)) if d_tainted else []
 
-            existing_rows = conn.execute(
-                f"""
-                SELECT *
-                FROM dream_topic_decisions
-                WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                  AND decision_key = {b}
-                ORDER BY valid_from_utc ASC, source_turn_index ASC, recorded_at_utc ASC, decision_id ASC
-                """,
-                (topic_id, team_id, scope_kind, owner_scope_key, d_key),
-            ).fetchall()
-
             if action == "retract":
-                # Retract ONLY the decision that was actually valid at (valid_from, src_turn).
-                target_row = None
-                for idx, erow in enumerate(existing_rows):
-                    e_pos = (str(erow["valid_from_utc"]), int(erow["source_turn_index"] or 0))
-                    if e_pos > (valid_from, src_turn):
-                        break
-                    # Check whether a subsequent decision superseded this one before valid_from.
-                    if idx + 1 < len(existing_rows):
-                        nxt = existing_rows[idx + 1]
-                        nxt_pos = (str(nxt["valid_from_utc"]), int(nxt["source_turn_index"] or 0))
-                        if nxt_pos <= (valid_from, src_turn):
-                            continue
-                    target_row = erow
-                if target_row is None:
-                    continue
-                origin_tainted = bool(target_row["origin_external_content_tainted"])
-                origin_sources = [str(s) for s in (_json_loads(target_row["origin_taint_sources_json"], []) or [])]
-                restatements = [x for x in (_json_loads(target_row["restatements_json"], []) or []) if isinstance(x, dict)]
-                eff_tainted, eff_sources = _compute_effective_decision_taint(
-                    origin_tainted=origin_tainted,
-                    origin_sources=origin_sources,
-                    retraction_tainted=d_tainted,
-                    retraction_sources=d_sources,
-                    restatements=restatements,
-                )
-                conn.execute(
-                    f"""
-                    UPDATE dream_topic_decisions
-                    SET retraction_reason = {b},
-                        retraction_source_conversation_id = {b},
-                        retraction_source_turn_index = {b},
-                        retraction_episode_id = {b},
-                        retraction_external_content_tainted = {b},
-                        retraction_taint_sources_json = {b},
-                        retracted_at_utc = {b},
-                        external_content_tainted = {b},
-                        taint_sources_json = {b},
-                        updated_at_utc = {b}
-                    WHERE decision_id = {b}
-                    """,
-                    (
-                        item.retraction_reason or d_text or "retracted",
-                        src_conv,
-                        src_turn,
-                        episode_id,
-                        1 if d_tainted else 0,
-                        _json_dumps(d_sources),
-                        valid_from,
-                        1 if eff_tainted else 0,
-                        _json_dumps(eff_sources),
-                        now_ts,
-                        target_row["decision_id"],
-                    ),
-                )
-                written_ids.append(str(target_row["decision_id"]))
-                touched_keys.add(d_key)
+                stmt_kind = "retract"
+                reason_text = str(item.retraction_reason or d_text or "retracted").strip()
+                stored_text = d_text or reason_text
                 had_retraction = True
-                continue
-
-            if not d_text:
-                continue
-
-            # Check whether the decision valid immediately at/before (valid_from, src_turn) is an exact
-            # non-retracted restatement; if so, record this turn as a restatement source instead of dropping it.
-            predecessor = None
-            for erow in existing_rows:
-                e_pos = (str(erow["valid_from_utc"]), int(erow["source_turn_index"] or 0))
-                if e_pos <= (valid_from, src_turn):
-                    predecessor = erow
-                else:
-                    break
-
-            if (
-                action == "active"
-                and predecessor is not None
-                and not str(predecessor["retracted_at_utc"] or "").strip()
-                and str(predecessor["decision_text"] or "").strip().casefold() == d_text.casefold()
-            ):
-                restatements = [
-                    x for x in (_json_loads(predecessor["restatements_json"], []) or []) if isinstance(x, dict)
-                ]
-                already_present = (
-                    str(predecessor["source_conversation_id"] or "") == src_conv
-                    and int(predecessor["source_turn_index"] or 0) == src_turn
-                ) or any(
-                    str(r.get("conversation_id") or "") == src_conv and int(r.get("turn_index") or 0) == src_turn
-                    for r in restatements
-                )
-                if not already_present:
-                    restatements.append(
-                        {
-                            "conversation_id": src_conv,
-                            "turn_index": src_turn,
-                            "episode_id": episode_id,
-                            "valid_from_utc": valid_from,
-                            "external_content_tainted": d_tainted,
-                            "taint_sources": d_sources,
-                        }
-                    )
-                    eff_tainted, eff_sources = _compute_effective_decision_taint(
-                        origin_tainted=bool(predecessor["origin_external_content_tainted"]),
-                        origin_sources=[
-                            str(s) for s in (_json_loads(predecessor["origin_taint_sources_json"], []) or [])
-                        ],
-                        retraction_tainted=bool(predecessor["retraction_external_content_tainted"]),
-                        retraction_sources=[
-                            str(s) for s in (_json_loads(predecessor["retraction_taint_sources_json"], []) or [])
-                        ],
-                        restatements=restatements,
-                    )
-                    conn.execute(
-                        f"""
-                        UPDATE dream_topic_decisions
-                        SET restatements_json = {b},
-                            external_content_tainted = {b},
-                            taint_sources_json = {b},
-                            updated_at_utc = {b}
-                        WHERE decision_id = {b}
-                        """,
-                        (
-                            _json_dumps(restatements),
-                            1 if eff_tainted else 0,
-                            _json_dumps(eff_sources),
-                            now_ts,
-                            predecessor["decision_id"],
-                        ),
-                    )
-                written_ids.append(str(predecessor["decision_id"]))
-                continue
+            else:
+                if not d_text:
+                    continue
+                stmt_kind = "assert"
+                reason_text = None
+                stored_text = d_text
 
             new_dec_id = new_id("ddec")
             conn.execute(
                 f"""
                 INSERT INTO dream_topic_decisions (
                     decision_id, topic_id, episode_id, team_id, scope_kind, owner_scope_key,
-                    source_conversation_id, source_turn_index, decision_key, decision_text,
-                    status, superseded_by_decision_id, retraction_reason,
-                    retraction_source_conversation_id, retraction_source_turn_index,
-                    retraction_episode_id, retraction_external_content_tainted,
-                    retraction_taint_sources_json, retracted_at_utc, restatements_json,
-                    origin_external_content_tainted, origin_taint_sources_json,
-                    external_content_tainted, taint_sources_json,
+                    source_conversation_id, source_turn_index, statement_kind, statement_order,
+                    decision_key, decision_text, status, superseded_by_decision_id,
+                    retraction_reason, external_content_tainted, taint_sources_json,
                     valid_from_utc, valid_until_utc, recorded_at_utc, updated_at_utc
                 ) VALUES (
                     {b}, {b}, {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
-                    'active', NULL, NULL,
-                    '', 0,
-                    NULL, 0,
-                    '[]', NULL, '[]',
-                    {b}, {b},
-                    {b}, {b},
+                    {b}, {b}, 'active', NULL,
+                    {b}, {b}, {b},
                     {b}, NULL, {b}, {b}
                 )
                 """,
@@ -2491,10 +2352,11 @@ class DreamTopicRepository(DualBackendStore):
                     owner_scope_key,
                     src_conv,
                     src_turn,
+                    stmt_kind,
+                    stmt_order,
                     d_key,
-                    d_text,
-                    1 if d_tainted else 0,
-                    _json_dumps(d_sources),
+                    stored_text,
+                    reason_text,
                     1 if d_tainted else 0,
                     _json_dumps(d_sources),
                     valid_from,
@@ -2610,12 +2472,7 @@ class DreamTopicRepository(DualBackendStore):
         now_utc: Optional[str] = None,
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> DreamEpisodeCommitResult:
-        """Atomically verify source turns and version guard, attach episode, apply decisions/cues, and mark turns.
-
-        Lock order: ``conversation_threads`` (owner + all referenced source conversations, ordered ASC)
-        -> ``DREAM_TOPIC_WRITE_LOCK_KEY`` -> ``dream_*`` writes + ``conversation_task_links`` mark +
-        optional ``conversation_context_epochs`` snapshot invalidation.
-        """
+        """Atomically verify source turns and version guard, attach episode, apply decisions/cues, and mark turns."""
 
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
@@ -2629,7 +2486,6 @@ class DreamTopicRepository(DualBackendStore):
                 "expected_index_version=(generation_id, version) is required when committing a pre-built summary or embedding."
             )
 
-        # Fail-closed validation of source turn attribution on every cue and decision.
         extra_source_turns: list[tuple[str, int]] = []
         for dec in decisions:
             if not str(dec.source_conversation_id or "").strip() or int(dec.source_turn_index or 0) <= 0:
@@ -2671,7 +2527,6 @@ class DreamTopicRepository(DualBackendStore):
             )
             acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
 
-            # Optimistic concurrency guard: abort cleanly if any edit/cleanup/merge happened since read.
             if expected_index_version is not None:
                 cur_ver = _current_index_version_tuple_in_tx(
                     conn,
@@ -2684,7 +2539,6 @@ class DreamTopicRepository(DualBackendStore):
                     conn.rollback()
                     return DreamEpisodeCommitResult(committed=False, reason="topic_state_changed")
 
-            # Resolve existing target topic fail-closed if caller named a topic_id.
             resolved_topic_id: Optional[str] = None
             existing_topic: Optional[DreamTopicRecord] = None
             if topic_id is not None and str(topic_id).strip():
@@ -2708,7 +2562,6 @@ class DreamTopicRepository(DualBackendStore):
                     return DreamEpisodeCommitResult(committed=False, reason="topic_not_found")
                 existing_topic = _row_to_topic(trow)
             else:
-                # Deduplicate concurrent creators of the same slug under the dream lock.
                 init_title_probe = str(create_title or episode_title or "").strip() or "topic"
                 init_slug_probe = normalize_dream_slug(create_slug or init_title_probe)
                 slug_row = conn.execute(
@@ -2726,7 +2579,6 @@ class DreamTopicRepository(DualBackendStore):
                     existing_topic = _row_to_topic(slug_row)
                     resolved_topic_id = existing_topic.topic_id
 
-            # Verify extra cue/decision source turns (if any reference turns outside clean_turns) exist for owner.
             if extra_source_turns:
                 ext_ok, ext_reason = verify_turns_exist_for_owner_in_tx(
                     conn,
@@ -2739,7 +2591,6 @@ class DreamTopicRepository(DualBackendStore):
                     conn.rollback()
                     return DreamEpisodeCommitResult(committed=False, reason=ext_reason)
 
-            # Atomically verify and mark episode source turns consolidated.
             ok, reason = verify_and_mark_turns_dream_consolidated_in_tx(
                 conn,
                 self.dialect,
@@ -3106,7 +2957,7 @@ class DreamTopicRepository(DualBackendStore):
         now_utc: Optional[str] = None,
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> list[str]:
-        """Record a source-turn-verified active, superseding, or retracting decision."""
+        """Record a source-turn-verified assert or retract decision statement."""
 
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
@@ -3228,23 +3079,27 @@ class DreamTopicRepository(DualBackendStore):
         owner_scope_key: str,
         topic_id: Optional[str] = None,
         statuses: Sequence[str] = ("active", "superseded", "retracted"),
+        statement_kinds: Sequence[str] = ("assert", "retract"),
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> list[DreamDecisionRecord]:
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
         )
         valid_statuses = [s for s in statuses if s in VALID_DECISION_STATUSES]
-        if not valid_statuses:
+        valid_kinds = [k for k in statement_kinds if k in VALID_STATEMENT_KINDS]
+        if not valid_statuses or not valid_kinds:
             return []
         b = self.dialect.bind
-        marks = ", ".join(b for _ in valid_statuses)
+        status_marks = ", ".join(b for _ in valid_statuses)
+        kind_marks = ", ".join(b for _ in valid_kinds)
         clauses = [
             f"team_id = {b}",
             f"scope_kind = {b}",
             f"owner_scope_key = {b}",
-            f"status IN ({marks})",
+            f"status IN ({status_marks})",
+            f"statement_kind IN ({kind_marks})",
         ]
-        params: list[Any] = [clean_team, clean_scope, clean_owner, *valid_statuses]
+        params: list[Any] = [clean_team, clean_scope, clean_owner, *valid_statuses, *valid_kinds]
         if topic_id:
             clauses.append(f"topic_id = {b}")
             params.append(str(topic_id).strip())
@@ -3253,7 +3108,8 @@ class DreamTopicRepository(DualBackendStore):
                 f"""
                 SELECT * FROM dream_topic_decisions
                 WHERE {' AND '.join(clauses)}
-                ORDER BY valid_from_utc ASC, decision_id ASC
+                ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
+                         source_conversation_id ASC, decision_id ASC
                 """,
                 tuple(params),
             ).fetchall()
@@ -3294,7 +3150,7 @@ class DreamTopicRepository(DualBackendStore):
                 f"""
                 SELECT * FROM dream_topic_decisions
                 WHERE {' AND '.join(clauses)}
-                ORDER BY COALESCE(valid_until_utc, updated_at_utc) DESC, decision_id ASC
+                ORDER BY COALESCE(valid_until_utc, valid_from_utc) DESC, decision_id ASC
                 LIMIT {b}
                 """,
                 (*params, safe_limit),
@@ -3332,7 +3188,6 @@ class DreamTopicRepository(DualBackendStore):
         b = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            # Canonical lock order: conversation_threads first, then DREAM_TOPIC_WRITE_LOCK_KEY.
             lock_conversation_threads_for_snapshot_clear_in_tx(
                 conn,
                 self.dialect,
@@ -3512,20 +3367,23 @@ class DreamTopicRepository(DualBackendStore):
         owner_scope_key: str,
         alias_tag: str,
         canonical_tag: str,
+        episode_id: str,
         topic_id: Optional[str] = None,
-        episode_id: Optional[str] = None,
         now_utc: Optional[str] = None,
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> DreamTagAliasRecord:
-        """Upsert a tag alias strictly for topics/episodes owned by ``(team_id, owner_scope_key)``."""
+        """Upsert an episode-anchored tag alias strictly for topics/episodes owned by the caller."""
 
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
         )
         a_norm = normalize_dream_slug(alias_tag, fallback="")
         c_norm = normalize_dream_slug(canonical_tag, fallback="")
+        clean_ep = str(episode_id or "").strip()
         if not a_norm or not c_norm:
             raise ValueError("alias_tag and canonical_tag must be non-empty.")
+        if not clean_ep:
+            raise ValueError("upsert_tag_alias requires a non-empty episode_id for cleanup attribution.")
         ts = now_utc or utc_now_iso()
         b = self.dialect.bind
         with self._connect() as conn:
@@ -3544,24 +3402,21 @@ class DreamTopicRepository(DualBackendStore):
                 if not resolved_tid:
                     conn.rollback()
                     raise KeyError(f"Topic {topic_id!r} not found for this owner.")
-            clean_ep = str(episode_id or "").strip() or None
-            if clean_ep is not None:
-                ep_row = conn.execute(
-                    f"""
-                    SELECT topic_id FROM dream_topic_episodes
-                    WHERE episode_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                    """,
-                    (clean_ep, clean_team, clean_scope, clean_owner),
-                ).fetchone()
-                if ep_row is None:
-                    conn.rollback()
-                    raise KeyError(f"Episode {clean_ep!r} not found for this owner.")
-                ep_tid = str(ep_row["topic_id"])
-                if resolved_tid is not None and ep_tid != resolved_tid:
-                    conn.rollback()
-                    raise KeyError(f"Episode {clean_ep!r} does not belong to topic {resolved_tid!r}.")
-                if resolved_tid is None:
-                    resolved_tid = ep_tid
+            ep_row = conn.execute(
+                f"""
+                SELECT topic_id FROM dream_topic_episodes
+                WHERE episode_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                """,
+                (clean_ep, clean_team, clean_scope, clean_owner),
+            ).fetchone()
+            if ep_row is None:
+                conn.rollback()
+                raise KeyError(f"Episode {clean_ep!r} not found for this owner.")
+            ep_tid = str(ep_row["topic_id"])
+            if resolved_tid is not None and ep_tid != resolved_tid:
+                conn.rollback()
+                raise KeyError(f"Episode {clean_ep!r} does not belong to topic {resolved_tid!r}.")
+            resolved_tid = ep_tid
 
             conn.execute(
                 f"""
@@ -3577,15 +3432,14 @@ class DreamTopicRepository(DualBackendStore):
                 """,
                 (clean_team, clean_scope, clean_owner, a_norm, c_norm, resolved_tid, clean_ep, ts, ts),
             )
-            if resolved_tid:
-                _refresh_topic_pretokenized_in_tx(
-                    conn,
-                    self.dialect,
-                    topic_id=resolved_tid,
-                    team_id=clean_team,
-                    scope_kind=clean_scope,
-                    owner_scope_key=clean_owner,
-                )
+            _refresh_topic_pretokenized_in_tx(
+                conn,
+                self.dialect,
+                topic_id=resolved_tid,
+                team_id=clean_team,
+                scope_kind=clean_scope,
+                owner_scope_key=clean_owner,
+            )
             _bump_index_version_in_tx(
                 conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner, now_ts=ts
             )
@@ -3685,7 +3539,7 @@ def cleanup_dream_topics_for_turns_in_tx(
     rebuilt_topics = 0
     unmarked_turns = 0
 
-    # 1. Delete cues sourced from deleted turns in conversation_id (covers dragged-thread cues too).
+    # 1. Delete cues sourced from deleted turns in conversation_id (uses source index; covers dragged-thread cues).
     if table_exists(conn, dialect, "dream_topic_cues"):
         cue_topic_rows = conn.execute(
             f"""
@@ -3709,7 +3563,7 @@ def cleanup_dream_topics_for_turns_in_tx(
 
     # 2. Identify episodes in conversation_id touching any deleted turn (<= cutoff).
     surviving_turns_to_unmark: set[int] = set()
-    invalidated_episode_ids: set[str] = set()
+    invalidated_episode_ids: list[str] = []
     if table_exists(conn, dialect, "dream_topic_episodes"):
         ep_rows = conn.execute(
             f"""
@@ -3723,157 +3577,50 @@ def cleanup_dream_topics_for_turns_in_tx(
         for erow in ep_rows:
             turns = [int(x) for x in (_json_loads(erow["turn_indices_json"], []) or []) if isinstance(x, int)]
             if any(t <= cutoff for t in turns):
-                invalidated_episode_ids.add(str(erow["episode_id"]))
+                invalidated_episode_ids.append(str(erow["episode_id"]))
                 affected_topics.add(str(erow["topic_id"]))
                 for t in turns:
                     if t > cutoff:
                         surviving_turns_to_unmark.add(t)
 
-    # 3. Clean up decision retractions, restatements, and primary sources anchored to deleted turns/episodes.
+    # 3. Delete decision statement rows sourced from deleted turns (indexed) or invalidated episodes, then replay.
     if table_exists(conn, dialect, "dream_topic_decisions"):
-        owner_decisions = conn.execute(
+        src_dec_keys = conn.execute(
             f"""
-            SELECT * FROM dream_topic_decisions
+            SELECT DISTINCT topic_id, decision_key FROM dream_topic_decisions
             WHERE team_id = {b} AND scope_kind = 'personal' AND owner_scope_key = {b}
+              AND source_conversation_id = {b} AND source_turn_index > 0 AND source_turn_index <= {b}
             """,
-            (clean_team, clean_person),
+            (clean_team, clean_person, clean_conv, cutoff),
         ).fetchall()
-        for drow in owner_decisions:
-            dec_id = str(drow["decision_id"])
-            tid = str(drow["topic_id"])
-            dkey = str(drow["decision_key"])
-            d_src_conv = str(drow["source_conversation_id"] or "")
-            d_src_turn = int(drow["source_turn_index"] or 0)
-            d_ep = str(drow["episode_id"] or "")
-            r_src_conv = str(drow["retraction_source_conversation_id"] or "")
-            r_src_turn = int(drow["retraction_source_turn_index"] or 0)
-            r_ep = str(drow["retraction_episode_id"] or "")
-
-            primary_deleted = (
-                (d_src_conv == clean_conv and 0 < d_src_turn <= cutoff)
-                or (d_ep != "" and d_ep in invalidated_episode_ids)
-            )
-            retraction_deleted = (
-                (r_src_conv == clean_conv and 0 < r_src_turn <= cutoff)
-                or (r_ep != "" and r_ep in invalidated_episode_ids)
-            )
-            raw_restatements = [
-                x for x in (_json_loads(drow["restatements_json"], []) or []) if isinstance(x, dict)
-            ]
-            surviving_restatements = [
-                r
-                for r in raw_restatements
-                if not (
-                    (str(r.get("conversation_id") or "") == clean_conv and 0 < int(r.get("turn_index") or 0) <= cutoff)
-                    or (str(r.get("episode_id") or "") in invalidated_episode_ids)
-                )
-            ]
-            restatements_changed = len(surviving_restatements) != len(raw_restatements)
-
-            if not (primary_deleted or retraction_deleted or restatements_changed):
-                continue
-
+        for r in src_dec_keys:
+            tid = str(r["topic_id"])
             affected_topics.add(tid)
-            timelines_to_recompute.add((tid, dkey))
+            timelines_to_recompute.add((tid, str(r["decision_key"])))
+        cur = conn.execute(
+            f"""
+            DELETE FROM dream_topic_decisions
+            WHERE team_id = {b} AND scope_kind = 'personal' AND owner_scope_key = {b}
+              AND source_conversation_id = {b} AND source_turn_index > 0 AND source_turn_index <= {b}
+            """,
+            (clean_team, clean_person, clean_conv, cutoff),
+        )
+        deleted_decisions += max(0, int(cur.rowcount or 0))
 
-            if primary_deleted and not surviving_restatements:
-                cur = conn.execute(
-                    f"DELETE FROM dream_topic_decisions WHERE decision_id = {b}",
-                    (dec_id,),
-                )
-                deleted_decisions += max(0, int(cur.rowcount or 0))
-                continue
-
-            # Compute updated primary fields (promoting earliest surviving restatement if primary was deleted).
-            if primary_deleted:
-                surviving_restatements.sort(
-                    key=lambda r: (str(r.get("valid_from_utc") or ""), int(r.get("turn_index") or 0))
-                )
-                promoted = surviving_restatements.pop(0)
-                new_src_conv = str(promoted.get("conversation_id") or "")
-                new_src_turn = int(promoted.get("turn_index") or 0)
-                new_ep = str(promoted.get("episode_id") or "") or None
-                new_valid_from = str(promoted.get("valid_from_utc") or drow["valid_from_utc"])
-                new_origin_tainted = bool(promoted.get("external_content_tainted"))
-                new_origin_sources = [str(s) for s in (promoted.get("taint_sources") or ())]
-            else:
-                new_src_conv = d_src_conv
-                new_src_turn = d_src_turn
-                new_ep = d_ep or None
-                new_valid_from = str(drow["valid_from_utc"])
-                new_origin_tainted = bool(drow["origin_external_content_tainted"])
-                new_origin_sources = [str(s) for s in (_json_loads(drow["origin_taint_sources_json"], []) or [])]
-
-            if retraction_deleted:
-                new_ret_reason = None
-                new_ret_conv = ""
-                new_ret_turn = 0
-                new_ret_ep = None
-                new_ret_tainted = False
-                new_ret_sources: list[str] = []
-                new_ret_at = None
-            else:
-                new_ret_reason = drow["retraction_reason"]
-                new_ret_conv = r_src_conv
-                new_ret_turn = r_src_turn
-                new_ret_ep = r_ep or None
-                new_ret_tainted = bool(drow["retraction_external_content_tainted"])
-                new_ret_sources = [str(s) for s in (_json_loads(drow["retraction_taint_sources_json"], []) or [])]
-                new_ret_at = drow["retracted_at_utc"]
-
-            eff_tainted, eff_sources = _compute_effective_decision_taint(
-                origin_tainted=new_origin_tainted,
-                origin_sources=new_origin_sources,
-                retraction_tainted=new_ret_tainted,
-                retraction_sources=new_ret_sources,
-                restatements=surviving_restatements,
-            )
-            conn.execute(
-                f"""
-                UPDATE dream_topic_decisions
-                SET episode_id = {b},
-                    source_conversation_id = {b},
-                    source_turn_index = {b},
-                    valid_from_utc = {b},
-                    retraction_reason = {b},
-                    retraction_source_conversation_id = {b},
-                    retraction_source_turn_index = {b},
-                    retraction_episode_id = {b},
-                    retraction_external_content_tainted = {b},
-                    retraction_taint_sources_json = {b},
-                    retracted_at_utc = {b},
-                    restatements_json = {b},
-                    origin_external_content_tainted = {b},
-                    origin_taint_sources_json = {b},
-                    external_content_tainted = {b},
-                    taint_sources_json = {b},
-                    updated_at_utc = {b}
-                WHERE decision_id = {b}
-                """,
-                (
-                    new_ep,
-                    new_src_conv,
-                    new_src_turn,
-                    new_valid_from,
-                    new_ret_reason,
-                    new_ret_conv,
-                    new_ret_turn,
-                    new_ret_ep,
-                    1 if new_ret_tainted else 0,
-                    _json_dumps(new_ret_sources),
-                    new_ret_at,
-                    _json_dumps(surviving_restatements),
-                    1 if new_origin_tainted else 0,
-                    _json_dumps(new_origin_sources),
-                    1 if eff_tainted else 0,
-                    _json_dumps(eff_sources),
-                    ts,
-                    dec_id,
-                ),
-            )
+        for ep_id in invalidated_episode_ids:
+            ep_dec_keys = conn.execute(
+                f"SELECT DISTINCT topic_id, decision_key FROM dream_topic_decisions WHERE episode_id = {b}",
+                (ep_id,),
+            ).fetchall()
+            for r in ep_dec_keys:
+                tid = str(r["topic_id"])
+                affected_topics.add(tid)
+                timelines_to_recompute.add((tid, str(r["decision_key"])))
+            cur = conn.execute(f"DELETE FROM dream_topic_decisions WHERE episode_id = {b}", (ep_id,))
+            deleted_decisions += max(0, int(cur.rowcount or 0))
 
     # 4. Delete invalidated episodes and their anchored cues/aliases, and unmark surviving turns.
-    for ep_id in sorted(invalidated_episode_ids):
+    for ep_id in invalidated_episode_ids:
         if table_exists(conn, dialect, "dream_topic_cues"):
             cur = conn.execute(f"DELETE FROM dream_topic_cues WHERE episode_id = {b}", (ep_id,))
             deleted_cues += max(0, int(cur.rowcount or 0))
@@ -3891,7 +3638,7 @@ def cleanup_dream_topics_for_turns_in_tx(
             turn_indices=sorted(surviving_turns_to_unmark),
         )
 
-    # 5. Recompute affected decision timelines before rebuilding topics.
+    # 5. Replay affected decision timelines so remaining statements produce the exact order-invariant state.
     for tid, dkey in sorted(timelines_to_recompute):
         _recompute_decision_timeline_in_tx(
             conn,
@@ -4269,23 +4016,15 @@ def restore_held_person_dream_topics_in_tx(
                 f"""
                 INSERT INTO dream_topic_decisions (
                     decision_id, topic_id, episode_id, team_id, scope_kind, owner_scope_key,
-                    source_conversation_id, source_turn_index, decision_key, decision_text,
-                    status, superseded_by_decision_id, retraction_reason,
-                    retraction_source_conversation_id, retraction_source_turn_index,
-                    retraction_episode_id, retraction_external_content_tainted,
-                    retraction_taint_sources_json, retracted_at_utc, restatements_json,
-                    origin_external_content_tainted, origin_taint_sources_json,
-                    external_content_tainted, taint_sources_json,
+                    source_conversation_id, source_turn_index, statement_kind, statement_order,
+                    decision_key, decision_text, status, superseded_by_decision_id,
+                    retraction_reason, external_content_tainted, taint_sources_json,
                     valid_from_utc, valid_until_utc, recorded_at_utc, updated_at_utc
                 ) VALUES (
                     {b}, {b}, {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
+                    {b}, {b}, {b}, {b},
                     {b}, {b}, {b},
-                    {b}, {b},
-                    {b}, {b},
-                    {b}, {b}, {b},
-                    {b}, {b},
-                    {b}, {b},
                     {b}, {b}, {b}, {b}
                 ) ON CONFLICT DO NOTHING
                 """,
@@ -4293,14 +4032,9 @@ def restore_held_person_dream_topics_in_tx(
                     data.get("decision_id"), data.get("topic_id"), data.get("episode_id"),
                     data.get("team_id"), data.get("scope_kind", "personal"), data.get("owner_scope_key"),
                     data.get("source_conversation_id", ""), data.get("source_turn_index", 0),
+                    data.get("statement_kind", "assert"), data.get("statement_order", 0),
                     data.get("decision_key"), data.get("decision_text"), data.get("status", "active"),
                     data.get("superseded_by_decision_id"), data.get("retraction_reason"),
-                    data.get("retraction_source_conversation_id", ""), data.get("retraction_source_turn_index", 0),
-                    data.get("retraction_episode_id"), data.get("retraction_external_content_tainted", 0),
-                    data.get("retraction_taint_sources_json", "[]"), data.get("retracted_at_utc"),
-                    data.get("restatements_json", "[]"),
-                    data.get("origin_external_content_tainted", data.get("external_content_tainted", 0)),
-                    data.get("origin_taint_sources_json", data.get("taint_sources_json", "[]")),
                     data.get("external_content_tainted", 0), data.get("taint_sources_json", "[]"),
                     data.get("valid_from_utc"), data.get("valid_until_utc"),
                     data.get("recorded_at_utc"), data.get("updated_at_utc"),
@@ -4336,7 +4070,7 @@ def restore_held_person_dream_topics_in_tx(
                 (
                     data.get("team_id"), data.get("scope_kind", "personal"), data.get("owner_scope_key"),
                     data.get("alias_tag"), data.get("canonical_tag"), data.get("topic_id"),
-                    data.get("episode_id"), data.get("created_at_utc"), data.get("updated_at_utc"),
+                    data.get("episode_id", ""), data.get("created_at_utc"), data.get("updated_at_utc"),
                 ),
             )
             restored += max(0, int(cur.rowcount or 0))
@@ -4451,6 +4185,7 @@ __all__ = [
     "VALID_CUE_ORIGINS",
     "VALID_DECISION_STATUSES",
     "VALID_EDGE_RELATIONS",
+    "VALID_STATEMENT_KINDS",
     "VALID_TOPIC_STATUSES",
     "acquire_dream_topic_write_lock_in_tx",
     "build_pretokenized_text",
