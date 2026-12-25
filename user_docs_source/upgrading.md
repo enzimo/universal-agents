@@ -16,6 +16,12 @@ because it may not read what a newer one saved.
   or earlier data folder stops before modifying any settings or databases and
   shows an upgrade-order warning on the Web Chat login splash screen.
   Alternatively, move the team to a fresh instance with the [team transfer](team-transfer.md).
+  In unattended orchestrators or CI where you want startup to exit immediately
+  with code 2 instead of keeping the splash screen open, set
+  `TEAM_FAIL_FAST_ON_UNSUPPORTED_UPGRADE=1` in the launcher's own process
+  environment (for Docker, the service's `environment:` entry or `docker run -e`,
+  not `team.env`); note that a container with an automatic restart policy such
+  as `restart: unless-stopped` will then restart repeatedly.
 - **From 0.10.x to 0.11.x — automatic startup upgrades:**
   - **Activity collector agent query token:** on first start after upgrading,
     the launcher ensures `ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN` is set in
