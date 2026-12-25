@@ -1050,6 +1050,65 @@ def _verify_knowledge_view_body_rules(
     _verify_knowledge_view_selection_bounds(kv, kv_at)
 
 
+def _extract_referenced_conversations(
+    kind: str, body: Mapping[str, Any]
+) -> tuple[Optional[list[Any]], str]:
+    """Locate optional Protocol 1.7 ``referenced_conversations`` and its JSON pointer in ``body``."""
+
+    if kind in {"task.request", "task.answer", "tasks.steer"}:
+        refs = body.get("referenced_conversations")
+        return (refs if isinstance(refs, list) else None), "/body/referenced_conversations"
+    if kind == "task.steer":
+        action = body.get("action")
+        refs = action.get("referenced_conversations") if isinstance(action, Mapping) else None
+        return (
+            refs if isinstance(refs, list) else None
+        ), "/body/action/referenced_conversations"
+    return None, ""
+
+
+def _verify_referenced_conversations_body_rules(
+    kind: str,
+    body: Mapping[str, Any],
+    certificate: Optional[HostCertificate],
+) -> None:
+    """Validate Protocol 1.7 ``referenced_conversations`` sender and origin rules (mirrors knowledge_view)."""
+
+    refs, refs_at = _extract_referenced_conversations(kind, body)
+    if refs is None:
+        return
+    roles = certificate.roles if certificate is not None else frozenset()
+    if kind == "task.request":
+        work = body.get("work")
+        origin = work.get("origin") if isinstance(work, Mapping) else None
+        if origin != "person_request":
+            raise FrameRefused(
+                "invalid_body",
+                "referenced_conversations on task.request is allowed only when work.origin is person_request",
+                at=refs_at,
+            )
+    if kind in {"task.request", "task.answer", "tasks.steer"} and GATEWAY_ISSUER_ROLE not in roles:
+        raise FrameRefused(
+            "invalid_body",
+            f"referenced_conversations on {kind} is allowed only from a gateway host",
+            at=refs_at,
+        )
+    if kind == "task.steer":
+        if SERVICES_ROLE not in roles:
+            raise FrameRefused(
+                "invalid_body",
+                "referenced_conversations on task.steer is allowed only from a team_services host",
+                at=refs_at,
+            )
+        action = body.get("action")
+        if isinstance(action, Mapping) and action.get("source") not in _KNOWLEDGE_VIEW_STEER_SOURCES:
+            raise FrameRefused(
+                "invalid_body",
+                "referenced_conversations on task.steer is allowed only for person_as_is or person_after_timeout guidance",
+                at=refs_at,
+            )
+
+
 def _verify_renew_key_proof(raw: Mapping[str, Any], certificate: Optional[HostCertificate], trust: TrustStore) -> None:
     """A renewal that rotates keys names a new key id and proves possession of that key over the whole renewal.
 
@@ -1571,6 +1630,7 @@ def verify_frame(
         _check_body_rules(raw, spec)
         _verify_topology_body_rules(frame.kind, known)
         _verify_knowledge_view_body_rules(frame.kind, known, certificate)
+        _verify_referenced_conversations_body_rules(frame.kind, known, certificate)
     if frame.idempotency_key != expected_idempotency_key(raw, spec, is_reply, answering):
         raise FrameRefused("invalid_body", "the idempotency key is not the one the kind's key parts give",
                            at="/idempotency_key")

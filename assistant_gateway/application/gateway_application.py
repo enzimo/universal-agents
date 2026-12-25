@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Awaitable, Callable, Protocol, runtime_checkable
 
 from assistant_gateway.application.access_reviews import (
@@ -15,6 +16,7 @@ from assistant_gateway.application.transient_presentation import (
 )
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
@@ -61,6 +63,7 @@ class GatewayApplicationResponse:
     transcript_text: str | None = None
     transient_action: GatewayTransientAction | None = None
     knowledge_view_sent: bool = False
+    referenced_conversations_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,6 +229,7 @@ class GatewayApplication(Protocol):
         response_text: str,
         replied_message: RepliedMessage | None = None,
         knowledge_view: KnowledgeView | None = None,
+        referenced_conversations: Sequence[ConversationReferenceV1] | None = None,
         attachments: list[UserTaskAttachment] | None = None,
     ) -> GatewayApplicationResponse:
         """Answer the named question waiting in a chat, with the files the person sent with the answer."""
@@ -337,6 +341,7 @@ class GatewayApplication(Protocol):
         query_handler: GatewayQueryHandler | None = None,
         replied_message: RepliedMessage | None = None,
         knowledge_view: KnowledgeView | None = None,
+        referenced_conversations: Sequence[ConversationReferenceV1] | None = None,
     ) -> GatewayApplicationResponse:
         """Submit a normalized user message to the gateway application."""
 

@@ -29,6 +29,13 @@ from custom_messages.contracts.attachments_v1 import (
     AttachmentStorageRef,
     UserTaskAttachment,
 )
+from custom_messages.contracts.conversation_reference_v1 import (
+    ConversationReferenceV1,
+    ConversationReferenceValidationError,
+    decode_referenced_conversations,
+    encode_referenced_conversations,
+    parse_referenced_conversations,
+)
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeView,
     KnowledgeViewValidationError,
@@ -261,6 +268,7 @@ class EncodedRootRequest:
     replied_message: Optional[RepliedMessage]
     knowledge_view: Optional[KnowledgeView]
     root_request_blob: Optional[dict[str, Any]]
+    referenced_conversations: tuple[ConversationReferenceV1, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -270,6 +278,7 @@ class RootRequestBlobPayload:
     instructions: str
     replied_message: Optional[dict[str, Any]]
     knowledge_view: Optional[dict[str, Any]] = None
+    referenced_conversations: Optional[list[dict[str, Any]]] = None
 
 
 def needs_root_request_blob(
@@ -278,6 +287,7 @@ def needs_root_request_blob(
     *,
     attachments: Sequence[Mapping[str, Any]] = (),
     knowledge_view: Optional[KnowledgeView] = None,
+    referenced_conversations: Sequence[ConversationReferenceV1 | Mapping[str, Any]] = (),
 ) -> bool:
     """Whether a root request must offload to ``work.root_request`` (char limit or UTF-8 byte budget, F27)."""
 
@@ -290,6 +300,9 @@ def needs_root_request_blob(
     encoded_view = encode_knowledge_view(knowledge_view)
     if encoded_view is not None:
         total_bytes += _json_utf8_bytes(encoded_view)
+    encoded_refs = encode_referenced_conversations(referenced_conversations)
+    if encoded_refs:
+        total_bytes += _json_utf8_bytes(encoded_refs)
     if attachments:
         total_bytes += _json_utf8_bytes(list(attachments))
     return total_bytes > INLINE_ROOT_REQUEST_MAX_JSON_BYTES
@@ -301,6 +314,7 @@ def needs_answer_text_blob(
     replied_message: Optional[RepliedMessage] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
     knowledge_view: Optional[KnowledgeView] = None,
+    referenced_conversations: Sequence[ConversationReferenceV1 | Mapping[str, Any]] = (),
 ) -> bool:
     """Whether a ``task.answer`` body text must offload to ``text_file`` (char limit or UTF-8 byte budget, F27)."""
 
@@ -315,6 +329,9 @@ def needs_answer_text_blob(
     encoded_view = encode_knowledge_view(knowledge_view)
     if encoded_view is not None:
         total_bytes += _json_utf8_bytes(encoded_view)
+    encoded_refs = encode_referenced_conversations(referenced_conversations)
+    if encoded_refs:
+        total_bytes += _json_utf8_bytes(encoded_refs)
     if attachments:
         total_bytes += _json_utf8_bytes(list(attachments))
     return total_bytes > INLINE_ANSWER_MAX_JSON_BYTES
@@ -357,6 +374,7 @@ async def store_root_request_blob(
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
     knowledge_view: Optional[KnowledgeView] = None,
+    referenced_conversations: Sequence[ConversationReferenceV1 | Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Store ``root_request.json`` in ``UA1_BLOBS`` and return its verified ``blob_ref`` (11A.5, C21)."""
 
@@ -371,6 +389,9 @@ async def store_root_request_blob(
     encoded_view = encode_knowledge_view(knowledge_view)
     if encoded_view is not None:
         blob_payload["knowledge_view"] = encoded_view
+    encoded_refs = encode_referenced_conversations(referenced_conversations)
+    if encoded_refs:
+        blob_payload["referenced_conversations"] = encoded_refs
     encoded_bytes = json.dumps(blob_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded_bytes) > MAX_ROOT_REQUEST_BLOB_BYTES:
         raise BlobTooLarge(
@@ -392,21 +413,25 @@ async def encode_root_request_text(
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
     knowledge_view: Optional[KnowledgeView] = None,
+    referenced_conversations: Sequence[ConversationReferenceV1 | Mapping[str, Any]] = (),
     attachments: Sequence[Mapping[str, Any]] = (),
 ) -> EncodedRootRequest:
     """Keep root request inline when within char & UTF-8 byte budgets, else store full payload in ``UA1_BLOBS`` (F27)."""
 
+    parsed_refs = parse_referenced_conversations(referenced_conversations)
     if not needs_root_request_blob(
         instructions,
         replied_message,
         attachments=attachments,
         knowledge_view=knowledge_view,
+        referenced_conversations=parsed_refs,
     ):
         return EncodedRootRequest(
             instructions=instructions,
             replied_message=replied_message,
             knowledge_view=knowledge_view,
             root_request_blob=None,
+            referenced_conversations=parsed_refs,
         )
     ref = await store_root_request_blob(
         blobs,
@@ -414,6 +439,7 @@ async def encode_root_request_text(
         instructions=instructions,
         replied_message=replied_message,
         knowledge_view=knowledge_view,
+        referenced_conversations=parsed_refs,
     )
     inline_instructions = _truncate_utf8_with_suffix(
         instructions,
@@ -421,13 +447,15 @@ async def encode_root_request_text(
         max_bytes=OFFLOADED_PREVIEW_MAX_UTF8_BYTES,
         suffix=_ROOT_REQUEST_PREVIEW_SUFFIX,
     )
-    # Full replied_message and knowledge_view are stored in root_request.json and restored on decode;
-    # omit inline copies so large multi-byte payloads never push the signed frame past MAX_FRAME_BYTES.
+    # Full replied_message, knowledge_view, and referenced_conversations are stored in root_request.json
+    # and restored on decode; omit inline copies so large multi-byte payloads never push the signed frame
+    # past MAX_FRAME_BYTES.
     return EncodedRootRequest(
         instructions=inline_instructions,
         replied_message=None,
         knowledge_view=None,
         root_request_blob=ref,
+        referenced_conversations=(),
     )
 
 
@@ -440,6 +468,18 @@ def _decode_blob_knowledge_view(raw_view: Any) -> Optional[dict[str, Any]]:
         return encode_knowledge_view(decode_knowledge_view(raw_view))
     except KnowledgeViewValidationError as exc:
         raise BlobCorrupted(f"work.root_request blob knowledge_view is invalid: {exc}") from exc
+
+
+def _decode_blob_referenced_conversations(raw_refs: Any) -> Optional[list[dict[str, Any]]]:
+    if raw_refs is None:
+        return None
+    if not isinstance(raw_refs, list):
+        raise BlobCorrupted("work.root_request blob referenced_conversations must be a list or null.")
+    try:
+        decoded = decode_referenced_conversations(raw_refs)
+    except ConversationReferenceValidationError as exc:
+        raise BlobCorrupted(f"work.root_request blob referenced_conversations is invalid: {exc}") from exc
+    return encode_referenced_conversations(decoded) or None
 
 
 async def decode_root_request_blob(
@@ -467,10 +507,12 @@ async def decode_root_request_blob(
     if replied is not None and not isinstance(replied, Mapping):
         raise BlobCorrupted("work.root_request blob replied_message must be an object or null.")
     knowledge_view = _decode_blob_knowledge_view(parsed.get("knowledge_view"))
+    referenced_conversations = _decode_blob_referenced_conversations(parsed.get("referenced_conversations"))
     return RootRequestBlobPayload(
         instructions=instructions,
         replied_message=(dict(replied) if isinstance(replied, Mapping) else None),
         knowledge_view=knowledge_view,
+        referenced_conversations=referenced_conversations,
     )
 
 

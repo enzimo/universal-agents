@@ -471,6 +471,7 @@ async def send_task_steer(
     attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
     replied_message: Optional[Any] = None,
     knowledge_view: Optional[Any] = None,
+    referenced_conversations: Sequence[Any] = (),
     person_steering_id: Optional[str] = None,
 ) -> Any:
     """Send a signed protocol 1 ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``holder_agent_id`` (A2)."""
@@ -488,6 +489,7 @@ async def send_task_steer(
         attachments=attachments,
         replied_message=replied_message,
         knowledge_view=knowledge_view,
+        referenced_conversations=referenced_conversations,
         person_steering_id=person_steering_id,
     )
 
@@ -634,7 +636,20 @@ async def _take_interrupt_response(
         )
         return None
     steering = answer
+    # Never persist untrusted referenced-thread card text inside the authoritative
+    # steering recovery directive. Save only neutral reference metadata before the
+    # recovery directive / task enqueue so restart recovery re-checks access and
+    # renders cards in Layer 5 without marking the answer taken prematurely.
     response_text = _format_interrupt_responses(steering)
+    serialized_refs = [r.model_dump() for r in (steering.referenced_conversations or ())]
+    if serialized_refs:
+        count = len(serialized_refs)
+        noun = "conversation" if count == 1 else "conversations"
+        response_text = (
+            f"{response_text}\n\n"
+            f"Note: The requester attached {count} referenced {noun} "
+            "(shown separately if access is confirmed)."
+        )
     # Distinct replies can contain the same paragraphs. Keep the event
     # identity in the note so text deduplication cannot erase a correction.
     recovery_directive = (
@@ -643,10 +658,34 @@ async def _take_interrupt_response(
         "Continue the original task using this requester input as authoritative steering:\n"
         f"{response_text}"
     )
+    recovery_refs_details: dict[str, Any] = {
+        "event": "task_steering_interrupt_response_recovery_refs",
+        "steering_id": steering.steering_id,
+        "dedupe_key": dedupe_key,
+        "referenced_conversations": serialized_refs,
+    }
+    recovery_history_details: dict[str, Any] = {
+        "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
+        "steering_id": steering.steering_id,
+        "dedupe_key": dedupe_key,
+    }
+    if serialized_refs:
+        recovery_history_details["referenced_conversations"] = serialized_refs
     # Read again: the live session may have ended while the files were recorded.
     session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is not None:
         if restart_allowed:
+            # Persist neutral reference metadata BEFORE saving the recovery directive
+            # so a crash before live resume never runs the directive without its refs.
+            if serialized_refs:
+                await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.append_history_entry,
+                    task_id,
+                    "Mid-turn interrupt response reference metadata recorded for recovery.",
+                    entry_type=TaskHistoryType.TASK_EVENT,
+                    importance=TaskHistoryImportance.NORMAL,
+                    details=recovery_refs_details,
+                )
             # CON-3: Durably persist the received interrupt answer BEFORE returning
             # ANSWER_TAKEN_LIVE (and before JetStream ACK) so a crash before
             # resume_interrupted_task_turn executes recovers the answer on restart.
@@ -661,10 +700,7 @@ async def _take_interrupt_response(
                 "Mid-turn interrupt response recorded for live resume.",
                 entry_type=TaskHistoryType.TASK_EVENT,
                 importance=TaskHistoryImportance.HIGH,
-                details={
-                    "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
-                    "steering_id": steering.steering_id,
-                },
+                details=recovery_history_details,
             )
             session.pending_recovery_directive = recovery_directive
         _note_replaced_setup_answer(agent, task_id, steering)
@@ -698,6 +734,18 @@ async def _take_interrupt_response(
         _structured_answers(steering),
         answered_interrupt_ids=answered_ids,
     )
+    # Persist neutral reference metadata BEFORE appending the resume directive and
+    # enqueueing the task, using a non-answer-taken event so redelivery still completes
+    # recovery on crash while startup never runs the directive without its references.
+    if serialized_refs:
+        await agent.task_manager.operations_runtime.run(
+            agent.task_manager.append_history_entry,
+            task_id,
+            "Mid-turn interrupt response reference metadata recorded for restart-safe recovery.",
+            entry_type=TaskHistoryType.TASK_EVENT,
+            importance=TaskHistoryImportance.NORMAL,
+            details=recovery_refs_details,
+        )
     await agent.task_manager.operations_runtime.run(
         agent.task_manager.append_runtime_resume_directive, task_id, recovery_directive
     )
@@ -719,10 +767,7 @@ async def _take_interrupt_response(
         "Mid-turn interrupt response recorded for restart-safe recovery.",
         entry_type=TaskHistoryType.TASK_EVENT,
         importance=TaskHistoryImportance.HIGH,
-        details={
-            "event": INTERRUPT_RESPONSE_RECOVERY_EVENT,
-            "steering_id": steering.steering_id,
-        },
+        details=recovery_history_details,
     )
     agent.turn_execution.processed_task_steering_ids.add(dedupe_key)
     await channel.accepted(steering, "Interrupt response accepted as durable recovery guidance.")
@@ -772,7 +817,11 @@ def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering
         )
 
 
-def _format_interrupt_responses(steering: TaskSteering) -> str:
+def _format_interrupt_responses(
+    steering: TaskSteering,
+    *,
+    reference_cards_text: str = "",
+) -> str:
     if steering.guidance_text:
         text = steering.guidance_text.strip()
     else:
@@ -781,11 +830,16 @@ def _format_interrupt_responses(steering: TaskSteering) -> str:
             interrupt_id = item.get("interrupt_id") or item.get("interruptId")
             fragments.append(f"- {interrupt_id}: {item.get('response')}")
         text = "\n".join(fragments) if fragments else "(empty response)"
-    return _interrupt_reply_text(text, steering)
+    return _interrupt_reply_text(text, steering, reference_cards_text=reference_cards_text)
 
 
-def _interrupt_reply_text(text: str, steering: TaskSteering) -> str:
-    """Keep the same background label and file list in SDK resume and durable recovery notes."""
+def _interrupt_reply_text(
+    text: str,
+    steering: TaskSteering,
+    *,
+    reference_cards_text: str = "",
+) -> str:
+    """Keep the same background label, reference cards, and file list in SDK resume and durable recovery notes."""
     parts = [text]
     files = sent_file_lines(steering.attachments, subject="answer")
     if files:
@@ -794,6 +848,8 @@ def _interrupt_reply_text(text: str, steering: TaskSteering) -> str:
         parts.append("\n".join(render_replied_message_lines(steering.replied_message, subject="answer")))
     if steering.knowledge_view is not None:
         parts.append("\n".join(render_knowledge_view_lines(steering.knowledge_view, subject="answer")))
+    if reference_cards_text:
+        parts.append(reference_cards_text)
     return "\n\n".join(parts)
 
 
@@ -802,6 +858,7 @@ def _build_interrupt_response_blocks(
     steering: TaskSteering,
     *,
     shared_work_note: str = "",
+    reference_cards_text: str = "",
 ) -> List[Dict[str, Any]]:
     response_records = list(steering.interrupt_responses or [])
     if not response_records and steering.guidance_text:
@@ -822,7 +879,11 @@ def _build_interrupt_response_blocks(
             interrupt_id = session.interrupts[index].interrupt_id
         response = record.get("response", steering.guidance_text or "")
         if isinstance(response, str):
-            response = _interrupt_reply_text(response, steering)
+            response = _interrupt_reply_text(
+                response,
+                steering,
+                reference_cards_text=(reference_cards_text if index == 0 else ""),
+            )
             if shared_work_note and index == 0:
                 response = f"{response}\n\n{shared_work_note}" if response else shared_work_note
         elif isinstance(response, dict) and shared_work_note and index == 0:
@@ -907,10 +968,26 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
     from custom_agents.shared_work_context import build_shared_work_context_for_agent_async
 
     sw_ctx = await build_shared_work_context_for_agent_async(agent, session.msg_meta, task_id=task_id)
+    ref_cards_text = ""
+    if steering.referenced_conversations:
+        from custom_agents.context_engine.thread_references import (
+            render_referenced_conversations_block_for_agent,
+        )
+
+        ref_cards_text = (
+            await asyncio.to_thread(
+                render_referenced_conversations_block_for_agent,
+                agent,
+                steering.referenced_conversations,
+                identity_meta=session.msg_meta,
+                task_id=task_id,
+            )
+        ).text
     response_blocks = _build_interrupt_response_blocks(
         session,
         steering,
         shared_work_note=sw_ctx.text,
+        reference_cards_text=ref_cards_text,
     )
     if not response_blocks:
         session.resuming = False
@@ -1531,7 +1608,8 @@ async def consume_pending_proactive_guidance_message(
     rendered_view_sessions = frozenset(
         item.person_steering_id
         for item in guidance
-        if item.person_steering_id and item.knowledge_view is not None
+        if item.person_steering_id
+        and (item.knowledge_view is not None or bool(item.referenced_conversations))
     )
     if rendered_view_sessions:
         agent.turn_execution.consumed_turn_guidance_view_sessions[task_id] = rendered_view_sessions
@@ -1660,6 +1738,8 @@ async def _guidance_block(
     """
 
     lines = []
+    task_info = agent.task_manager.get_task_info(task_id) if task_id else None
+    identity_meta = getattr(task_info, "meta", None) if task_info is not None else None
     for item in guidance:
         if task_id:
             if not await record_guidance_history(agent, task_id, item, applied=True):
@@ -1679,6 +1759,20 @@ async def _guidance_block(
                 subject="guidance",
             )
         )
+        if item.referenced_conversations:
+            from custom_agents.context_engine.thread_references import (
+                render_referenced_conversations_block_for_agent,
+            )
+
+            ref_result = await asyncio.to_thread(
+                render_referenced_conversations_block_for_agent,
+                agent,
+                item.referenced_conversations,
+                identity_meta=identity_meta,
+                task_id=task_id,
+            )
+            if ref_result.text:
+                lines.append(ref_result.text)
     return "\n".join(lines)
 
 
@@ -1812,6 +1906,7 @@ async def apply_person_task_steer(
             guidance_text=text,
             replied_message=decoded.replied_message,
             knowledge_view=getattr(decoded, "knowledge_view", None),
+            referenced_conversations=list(getattr(decoded, "referenced_conversations", ()) or ()),
             idempotency_key=decoded.steer_id,
         )
         return await _take_interrupt_response(agent, task_info, answer, decoded.steer_id, channel) or "answer_refused"
@@ -1844,6 +1939,7 @@ async def apply_person_task_steer(
         guidance_text=text,
         replied_message=decoded.replied_message,
         knowledge_view=getattr(decoded, "knowledge_view", None),
+        referenced_conversations=list(getattr(decoded, "referenced_conversations", ()) or ()),
         status=TaskSteeringStatus.ACCEPTED,
         idempotency_key=decoded.steer_id,
         person_steering_id=getattr(decoded, "person_steering_id", None),

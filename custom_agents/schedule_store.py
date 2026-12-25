@@ -1900,6 +1900,29 @@ class ScheduleStore:
         rows = (row for row in self.all_rows() if row.get("claim_team_id") == team_id)
         return [_row_message(row, self._logger) for row in sorted(rows, key=lambda row: row["schedule_id"])]
 
+    def list_valid_scheduled_messages(self, *, team_id: str) -> list["ScheduledMessage"]:
+        """Read-only snapshot for one team that skips individual unreadable schedule rows with a warning."""
+
+        from pydantic import ValidationError
+
+        rows = sorted(
+            (row for row in self.all_rows() if row.get("claim_team_id") == team_id),
+            key=lambda row: str(row.get("schedule_id") or ""),
+        )
+        valid: list[ScheduledMessage] = []
+        for row in rows:
+            try:
+                valid.append(_row_message(row, self._logger))
+            except (ValidationError, ValueError, TypeError, KeyError) as exc:
+                self._logger.warning(
+                    "Skipping unreadable schedule row during ambient live-efforts scan. "
+                    "event=schedule_row_unreadable schedule_id=%s team_id=%s error=%s",
+                    row.get("schedule_id") or "-",
+                    team_id,
+                    exc,
+                )
+        return valid
+
     def _row(self, schedule_id: str) -> Optional[dict[str, Any]]:
         """One schedule row by its column names (``get_schedule_row`` returns them in ``SCHEDULE_ROW_FIELDS`` order)."""
 

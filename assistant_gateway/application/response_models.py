@@ -27,3 +27,4 @@ class GatewayResponse:
     transient_action: GatewayTransientAction | None = None
     live_applied: bool | None = None
     knowledge_view_sent: bool = False
+    referenced_conversations_sent: bool = False

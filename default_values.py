@@ -1011,6 +1011,7 @@ class AgentDefaultValues:
                 "max_preflight_attempts": 2,
                 "max_provider_retry_attempts": 1,
                 "degrade_sections": [
+                    "ambient_live_efforts",
                     "task_runtime_timing",
                     "domain_topic_recall",
                     "knowledge_recall",

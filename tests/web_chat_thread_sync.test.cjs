@@ -16,6 +16,10 @@ const threadStatus = require("../assistant_gateway/onboarding_web/assets/chat_th
 // The agent trail (chat.js imports it from agent_trail.mjs).
 const agentTrail = require("../assistant_gateway/onboarding_web/assets/agent_trail.mjs");
 const transcriptWindow = require("../assistant_gateway/onboarding_web/assets/chat_transcript_window.mjs");
+const {
+  DEFAULT_COMPOSER_PLACEHOLDER,
+  createThreadReferenceState,
+} = require("../assistant_gateway/onboarding_web/assets/chat_thread_references.mjs");
 const { FOLLOW_UP_AFTER_REVIEW } = require("../assistant_gateway/onboarding_web/assets/access_inbox.mjs");
 require("../assistant_gateway/onboarding_web/assets/chat_delivery.js");
 
@@ -26,6 +30,7 @@ const THREAD_ROW_MENU_HINT_ID = source.match(/const THREAD_ROW_MENU_HINT_ID = "(
 
 function loadFunctions(sandbox, names) {
   if (!("NEW_CHAT_TITLE" in sandbox)) sandbox.NEW_CHAT_TITLE = NEW_CHAT_TITLE;
+  if (!("DEFAULT_COMPOSER_PLACEHOLDER" in sandbox)) sandbox.DEFAULT_COMPOSER_PLACEHOLDER = DEFAULT_COMPOSER_PLACEHOLDER;
   if (!("THREAD_ROW_MENU_HINT_ID" in sandbox)) sandbox.THREAD_ROW_MENU_HINT_ID = THREAD_ROW_MENU_HINT_ID;
   if (!("THREAD_MENU_ACTION" in sandbox)) sandbox.THREAD_MENU_ACTION = THREAD_MENU_ACTION;
   for (const [name, value] of Object.entries({ ...threadList, ...threadStatus, ...agentTrail, ...transcriptWindow })) {
@@ -1236,6 +1241,7 @@ function memoryHarness() {
     "rehydrateThreadTail",
     "enforceThreadMemoryBudget",
     "touchAndEvictHydratedThreads",
+    "stripThreadReferenceFromFailedDeliveries",
     "switchActiveThread",
     "parseApiResponse",
     "historyRequestIsCurrent",
@@ -1862,6 +1868,9 @@ test("Web Chat merges archived saved Ask sessions, reacts to saved_ask_sessions 
   };
   let active = saved;
   let clearedAttachments = 0;
+  const threadRefState = createThreadReferenceState();
+  threadRefState.add({ conversationId: "conv_keep_me", title: "Keep Me" });
+  const refChipContainer = { hidden: false };
   const bannerSandbox = {
     document: {
       getElementById(id) {
@@ -1876,11 +1885,20 @@ test("Web Chat merges archived saved Ask sessions, reacts to saved_ask_sessions 
       separateRequest: parallelControl,
       chatSubmission: { isPreparing: () => false },
       pendingAttachments: [{ name: "draft.txt" }],
+      threadReferenceState: threadRefState,
+      threadReferencesContainer: refChipContainer,
+      threadPickerOpen: false,
     },
     activeThread: () => active,
     isSavedAskThread: item => Boolean(item && item.savedKnowledgePage),
+    isReadOnlyThread: item => Boolean(item && (item.savedKnowledgePage || item.archivedReadOnly)),
     safeSavedKnowledgeUrl: url => (String(url || "").trim().startsWith("/knowledge") ? String(url || "").trim() : ""),
     clearPendingAttachments() { clearedAttachments += 1; bannerSandbox.shellState.pendingAttachments = []; },
+    closeThreadReferencePicker() { bannerSandbox.shellState.threadPickerOpen = false; },
+    renderPendingThreadReferences() {
+      const ro = bannerSandbox.isReadOnlyThread(bannerSandbox.activeThread());
+      refChipContainer.hidden = ro || threadRefState.count() === 0;
+    },
   };
   loadFunctions(bannerSandbox, ["renderSavedThreadState"]);
 
@@ -1894,8 +1912,11 @@ test("Web Chat merges archived saved Ask sessions, reacts to saved_ask_sessions 
   assert.equal(sendControl.disabled, true);
   assert.equal(attachControl.disabled, true);
   assert.equal(clearedAttachments, 1);
+  // Read-only chat hides thread reference chips without clearing them!
+  assert.equal(refChipContainer.hidden, true);
+  assert.deepEqual(threadRefState.ids(), ["conv_keep_me"]);
 
-  // Switching to an ordinary thread restores composer controls and hides the banner.
+  // Switching to an ordinary thread restores composer controls, hides the banner, and reveals preserved chips.
   active = thread("beta");
   bannerSandbox.renderSavedThreadState();
   assert.equal(banner.hidden, true);
@@ -1905,7 +1926,9 @@ test("Web Chat merges archived saved Ask sessions, reacts to saved_ask_sessions 
   assert.equal(inputControl.disabled, false);
   assert.equal(sendControl.disabled, false);
   assert.equal(attachControl.disabled, false);
-  assert.equal(inputControl.placeholder, "Type your message here...");
+  assert.equal(inputControl.placeholder, DEFAULT_COMPOSER_PLACEHOLDER);
+  assert.equal(refChipContainer.hidden, false);
+  assert.deepEqual(threadRefState.ids(), ["conv_keep_me"]);
 });
 
 test("a 409 thread_saved send shows a plain refusal message instead of [object Object] and marks the thread saved (C35)", async () => {
@@ -2199,6 +2222,8 @@ test("opening an archived chat link shows it read-only outside the sidebar and e
     clearSystemError() {},
     appendSystemError() {},
     clearPendingAttachments() {},
+    closeThreadReferencePicker() {},
+    renderPendingThreadReferences() {},
     saveThreads() { savedLocalStorage.push(sharedState.threads.map(t => t.sessionKey)); },
     renderThreads() {},
     renderMessages() {
@@ -2219,6 +2244,7 @@ test("opening an archived chat link shows it read-only outside the sidebar and e
     "clearSessionLinkFromLocation",
     "exitArchivedPreviewThread",
     "openRequestedSessionLink",
+    "stripThreadReferenceFromFailedDeliveries",
     "switchActiveThread",
     "parseApiResponse",
     "hydrateThread",
@@ -2258,4 +2284,61 @@ test("opening an archived chat link shows it read-only outside the sidebar and e
   assert.equal(missing, false);
   assert.equal(sharedState.archivedPreviewThread, null);
   assert.deepEqual(announcements, ["That archived chat could not be found."]);
+});
+
+test("switchActiveThread keeps a referenced read-only thread chip intact and prunes with notice only when opening a referenced writable thread", () => {
+  const threadReferenceState = createThreadReferenceState();
+  const active = { id: "active", sessionKey: "active", conversationId: "conv_active", title: "Active" };
+  const normalRef = { id: "normal", sessionKey: "normal", conversationId: "conv_normal", title: "Normal Ref" };
+  const savedAskRef = {
+    id: "saved",
+    sessionKey: "saved",
+    conversationId: "conv_saved",
+    title: "Saved Ask Ref",
+    savedKnowledgePage: "personal/saved",
+  };
+  threadReferenceState.add(normalRef, { activeConversationId: active.conversationId });
+  threadReferenceState.add(savedAskRef, { activeConversationId: active.conversationId });
+
+  const statuses = [];
+  let renderCount = 0;
+  const sharedState = {
+    activeThreadId: active.id,
+    archivedPreviewThread: null,
+    threads: [active, normalRef, savedAskRef],
+  };
+  const sandbox = {
+    sharedState,
+    shellState: { threadReferenceState, threadPickerOpen: false },
+    isSavedAskThread: item => Boolean(item && item.savedKnowledgePage),
+    clearSessionLinkFromLocation() {},
+    enforceThreadMemoryBudget() {},
+    touchAndEvictHydratedThreads() {},
+    closeThreadReferencePicker() {},
+    setThreadReferenceStatus(msg) { statuses.push(String(msg || "")); },
+    renderPendingThreadReferences() { renderCount += 1; },
+  };
+  loadFunctions(sandbox, [
+    "activeThread",
+    "isArchivedReadOnlyThread",
+    "isReadOnlyThread",
+    "stripThreadReferenceFromFailedDeliveries",
+    "switchActiveThread",
+  ]);
+
+  // Opening the referenced read-only saved Ask thread keeps both chips intact with no prune notice.
+  sandbox.switchActiveThread(savedAskRef);
+  assert.deepEqual(threadReferenceState.ids(), ["conv_normal", "conv_saved"]);
+  assert.deepEqual(statuses, []);
+
+  // Returning to the original writable thread still has both chips.
+  sandbox.switchActiveThread(active);
+  assert.deepEqual(threadReferenceState.ids(), ["conv_normal", "conv_saved"]);
+  assert.deepEqual(statuses, []);
+
+  // Switching to the referenced writable thread prunes that chip and reports the removal.
+  sandbox.switchActiveThread(normalRef);
+  assert.deepEqual(threadReferenceState.ids(), ["conv_saved"]);
+  assert.deepEqual(statuses, ["Removed reference to the active conversation."]);
+  assert.ok(renderCount >= 3);
 });

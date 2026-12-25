@@ -1,5 +1,16 @@
 /** Keep a draft until its destination exists. Never resolve a send from the current selection later. */
-export function createChatSubmission({ readDraft, context, createThread, setParallel, takeDraft, send, preparing, failed }) {
+export function createChatSubmission({
+  readDraft,
+  context,
+  createThread,
+  setParallel,
+  takeDraft,
+  takeThreadReferences = () => [],
+  onReferencesPreserved = () => {},
+  send,
+  preparing,
+  failed,
+}) {
   let pending = null;
   // Tracks the person's chosen Run concurrently position when this submission
   // created the thread, so retrying after a failed PATCH still applies it
@@ -23,8 +34,11 @@ export function createChatSubmission({ readDraft, context, createThread, setPara
       return pending === attempt && now.authenticated && now.generation === origin.generation;
     };
     // Slash commands keep their existing routing, including /new, and never
-    // create a second empty chat.
+    // create a second empty chat. Both slash commands and "?" progress checks
+    // ignore thread references and preserve any attached chips in the composer.
     const command = draft.content.startsWith("/") && !draft.hasAttachments;
+    const progressQuery = draft.content.trim() === "?" && !draft.hasAttachments;
+    const preserveReferences = command || progressQuery;
     pending = attempt;
     preparing(true);
     let stage = "createThread";
@@ -66,7 +80,15 @@ export function createChatSubmission({ readDraft, context, createThread, setPara
       }
       if (!current() || (!thread && !command)) return;
       const attachments = takeDraft();
-      send(draft.content, { thread, attachments });
+      let threadReferences = [];
+      if (preserveReferences) {
+        if (Number(draft.threadReferenceCount || 0) > 0) {
+          onReferencesPreserved(Number(draft.threadReferenceCount || 0), command ? "command" : "progress");
+        }
+      } else {
+        threadReferences = takeThreadReferences() || [];
+      }
+      send(draft.content, { thread, attachments, threadReferences });
     } catch (error) {
       if (current()) failed(error, submit, stage);
     } finally {

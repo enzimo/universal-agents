@@ -36,6 +36,10 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from custom_messages.contracts.conversation_reference_v1 import (
+    ConversationReferenceValidationError,
+    encode_referenced_conversations,
+)
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeViewValidationError,
     encode_knowledge_view,
@@ -292,6 +296,7 @@ class PersonSteeringService:
         attachments: Sequence[Mapping[str, Any]] = (),
         replied_message: Optional[Mapping[str, Any]] = None,
         knowledge_view: Optional[Mapping[str, Any]] = None,
+        referenced_conversations: Sequence[Mapping[str, Any]] = (),
     ) -> NewDurableOutboxEntry:
         action: dict[str, Any] = {"type": GUIDANCE_ACTION, "source": source, "text": text}
         if attachments:
@@ -304,6 +309,13 @@ class PersonSteeringService:
                     f"task.steer knowledge_view is allowed only for person_as_is or person_after_timeout, not {source!r}"
                 )
             action["knowledge_view"] = dict(knowledge_view)
+        if referenced_conversations:
+            if source not in {PERSON_GUIDANCE_SOURCE, TIMEOUT_GUIDANCE_SOURCE}:
+                raise ValueError(
+                    "task.steer referenced_conversations is allowed only for person_as_is or "
+                    f"person_after_timeout, not {source!r}"
+                )
+            action["referenced_conversations"] = [dict(item) for item in referenced_conversations]
         return outbox.prepare_entry(
             kind=STEER_KIND,
             team=self._team_id,
@@ -400,6 +412,7 @@ class PersonSteeringService:
         attachments: Sequence[Mapping[str, Any]] = (),
         replied_message: Optional[Mapping[str, Any]] = None,
         knowledge_view: Optional[Mapping[str, Any]] = None,
+        referenced_conversations: Sequence[Mapping[str, Any]] = (),
     ) -> NewDurableOutboxEntry:
         """Build a signed ``task.steer(guidance)`` outbox entry."""
 
@@ -416,6 +429,7 @@ class PersonSteeringService:
             attachments=attachments,
             replied_message=replied_message,
             knowledge_view=knowledge_view,
+            referenced_conversations=referenced_conversations,
         )
 
     def build_release_entry(
@@ -471,6 +485,7 @@ class PersonSteeringService:
             attachments=session.attachments,
             replied_message=session.replied_message,
             knowledge_view=session.knowledge_view,
+            referenced_conversations=session.referenced_conversations,
         )
 
     # -- accepting tasks.steer ----------------------------------------------------------
@@ -510,6 +525,23 @@ class PersonSteeringService:
                 raise
         else:
             knowledge_view = None
+        raw_referenced = wire_optional(body.referenced_conversations)
+        if raw_referenced is not None:
+            try:
+                referenced_conversations = encode_referenced_conversations(
+                    [wire_dump(item) for item in raw_referenced]
+                )
+            except ConversationReferenceValidationError:
+                self._logger.warning(
+                    "Refusing tasks.steer with invalid referenced_conversations. "
+                    "event=tasks_steer_referenced_conversations_invalid team=%s task_id=%s steer_id=%s",
+                    self._team_id,
+                    row.task_id,
+                    steer_id,
+                )
+                raise
+        else:
+            referenced_conversations = []
         assert row.holder_agent_id is not None  # tasks.steer checked the task is claimed
         now = self._clock()
 
@@ -535,6 +567,7 @@ class PersonSteeringService:
                     attachments=attachments,
                     replied_message=replied_message,
                     knowledge_view=knowledge_view,
+                    referenced_conversations=referenced_conversations,
                 )
                 return SteeringSessionPlan(
                     create_session=False,
@@ -583,6 +616,7 @@ class PersonSteeringService:
                         attachments=attachments,
                         replied_message=replied_message,
                         knowledge_view=knowledge_view,
+                        referenced_conversations=referenced_conversations,
                     )
                     fact_entry = self._ledger_facts.prepare_entry(
                         outbox,
@@ -673,6 +707,7 @@ class PersonSteeringService:
                 attachments=attachments,
                 replied_message=replied_message,
                 knowledge_view=knowledge_view,
+                referenced_conversations=referenced_conversations,
             )
             has_unreachable = any(t.delivery_mode == TARGET_MODE_UNREACHABLE for t in targets)
             return SteeringSessionPlan(
@@ -701,6 +736,7 @@ class PersonSteeringService:
             attachments=attachments,
             replied_message=replied_message,
             knowledge_view=knowledge_view,
+            referenced_conversations=referenced_conversations,
             command_outcome=command_outcome,
             now=now,
             plan_builder=_plan,
@@ -804,6 +840,7 @@ class PersonSteeringService:
                     attachments=session.attachments,
                     replied_message=session.replied_message,
                     knowledge_view=session.knowledge_view,
+                    referenced_conversations=session.referenced_conversations,
                 )
                 return t_steer_id, entry
 

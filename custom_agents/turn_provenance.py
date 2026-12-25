@@ -42,12 +42,16 @@ CONTEXT_DELTA_TAG = "context_delta"
 KB_DELTA_TAG = "kb_delta"
 RECALLED_MEMORY_TAG = "recalled_memory"
 KNOWLEDGE_CATALOG_TAG = "knowledge_catalog"
+AMBIENT_LIVE_EFFORTS_TAG = "ambient_live_efforts"
+REFERENCED_THREAD_TAG = "referenced_thread"
 
 STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     CONTEXT_DELTA_TAG,
     KB_DELTA_TAG,
     RECALLED_MEMORY_TAG,
     KNOWLEDGE_CATALOG_TAG,
+    AMBIENT_LIVE_EFFORTS_TAG,
+    REFERENCED_THREAD_TAG,
 )
 
 _FENCE_TAG_PATTERN_CACHE: dict[tuple[str, ...], tuple[re.Pattern[str], re.Pattern[str]]] = {}
@@ -219,7 +223,6 @@ TRUSTED_INTERNAL_TOOLS: frozenset[str] = frozenset(
         "get_context_epoch",
         "list_conversations",
         "get_conversation_summary",
-        "get_conversation_turns",
         "create_focused_conversation",
         "get_conversation_context_slice",
         "list_pending_after_action_reports",
@@ -354,9 +357,14 @@ _CALL_TOOL_NAME = "call_tool"
 _RUN_TOOL_SCRIPT_NAME = "run_tool_script"
 _INSPECT_WITH_SUBAGENT_NAME = "inspect_with_subagent"
 _INSPECT_ARTIFACT_TOOL_NAME = "inspect_tool_result_artifact"
+_SEARCH_PAST_THREADS_TOOL_NAME = "search_past_threads"
+_GET_CONVERSATION_TURNS_TOOL_NAME = "get_conversation_turns"
 _OFFLOADED_SCRIPT_MARKER = "run_tool_script:offloaded"
 _OFFLOADED_SUBAGENT_MARKER = "inspect_with_subagent:offloaded"
 _OFFLOADED_INSPECT_MARKER = "inspect_tool_result_artifact:offloaded"
+_OFFLOADED_SEARCH_THREADS_MARKER = "search_past_threads:offloaded"
+_OFFLOADED_CONV_TURNS_MARKER = "get_conversation_turns:offloaded"
+_TERMINAL_TURN_STATUSES_PROVENANCE = frozenset({"completed", "failed", "cancelled", ""})
 _TAINT_WRITE_MAX_ATTEMPTS = 3
 _TAINT_WRITE_RETRY_SLEEP_SECONDS = 0.01
 _MAX_FAILED_TAINT_LATCH_ENTRIES = 4096
@@ -537,9 +545,13 @@ def _classify_readonly_subagent_tool_call(
         if call.get("tainted") is True:
             subagent_sources.add(f"readonly_subagent:{inner_name or 'external'}")
             continue
-        if inner_name == _INSPECT_ARTIFACT_TOOL_NAME:
+        if inner_name in (
+            _INSPECT_ARTIFACT_TOOL_NAME,
+            _SEARCH_PAST_THREADS_TOOL_NAME,
+            _GET_CONVERSATION_TURNS_TOOL_NAME,
+        ):
             if call.get("tainted") is not False:
-                subagent_sources.add("readonly_subagent:inspect_tool_result_artifact")
+                subagent_sources.add(f"readonly_subagent:{inner_name}")
             continue
         inner_ext, inner_sources = classify_tool_call(
             inner_name,
@@ -550,6 +562,146 @@ def _classify_readonly_subagent_tool_call(
             subagent_sources.update(f"readonly_subagent:{src}" for src in inner_sources)
     if subagent_sources:
         return True, sorted(subagent_sources)
+    return False, []
+
+
+def _is_clean_error_tool_result(
+    tool_result: Any,
+    payload: Optional[Mapping[str, Any]],
+    *,
+    data_key: str,
+) -> bool:
+    """Return True when a thread-reader call ended with an error and returned no thread/turn payload."""
+    if _is_offloaded_tool_result(tool_result):
+        return False
+    if isinstance(payload, Mapping):
+        if data_key in payload:
+            return False
+        if payload.get("error"):
+            return True
+    if isinstance(tool_result, Mapping):
+        if str(tool_result.get("status") or "").strip().lower() == "error":
+            return True
+    return False
+
+
+def _classify_search_past_threads_call(tool_result: Any) -> tuple[bool, list[str]]:
+    """Classify provenance taint for ``search_past_threads`` based on returned thread cards."""
+    payload = _extract_result_mapping(tool_result)
+    if _is_clean_error_tool_result(tool_result, payload, data_key="threads"):
+        return False, []
+    if not isinstance(payload, Mapping):
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_SEARCH_THREADS_MARKER]
+        return True, ["search_past_threads:unknown"]
+    sources: set[str] = set()
+    if payload.get("external_content_tainted") is True:
+        raw_ids = payload.get("tainted_conversation_ids")
+        if isinstance(raw_ids, list):
+            for cid in raw_ids:
+                clean = str(cid or "").strip()
+                if clean:
+                    sources.add(f"search_past_threads:{clean}")
+        if not sources:
+            sources.add("search_past_threads:tainted")
+    threads = payload.get("threads")
+    if not isinstance(threads, list):
+        if sources:
+            return True, sorted(sources)
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_SEARCH_THREADS_MARKER]
+        return True, ["search_past_threads:unknown"]
+    for item in threads:
+        if not isinstance(item, Mapping):
+            sources.add("search_past_threads:unknown")
+            continue
+        if item.get("external_content_tainted") is not False:
+            cid = str(item.get("conversation_id") or "unknown").strip() or "unknown"
+            sources.add(f"search_past_threads:{cid}")
+    if sources:
+        return True, sorted(sources)
+    return False, []
+
+
+def _classify_get_conversation_turns_call(tool_result: Any) -> tuple[bool, list[str]]:
+    """Classify provenance taint for ``get_conversation_turns`` based on returned turn rows."""
+    payload = _extract_result_mapping(tool_result)
+    if _is_clean_error_tool_result(tool_result, payload, data_key="turns"):
+        return False, []
+    if not isinstance(payload, Mapping):
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_CONV_TURNS_MARKER]
+        return True, ["get_conversation_turns:unknown"]
+    turns = payload.get("turns")
+    if not isinstance(turns, list):
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_CONV_TURNS_MARKER]
+        return True, ["get_conversation_turns:unknown"]
+    conv_id = str(payload.get("conversation_id") or "unknown").strip() or "unknown"
+    sources: set[str] = set()
+    for turn in turns:
+        if not isinstance(turn, Mapping):
+            sources.add(f"get_conversation_turns:{conv_id}")
+            continue
+        if bool(turn.get("external_content_tainted")):
+            sources.add(f"get_conversation_turns:{conv_id}")
+            continue
+        raw_status = str(turn.get("task_status") or "").strip().lower()
+        origin = normalize_origin_class(turn.get("origin_class"))
+        if raw_status in _TERMINAL_TURN_STATUSES_PROVENANCE:
+            if origin in {ORIGIN_EXTERNAL_TAINTED, ORIGIN_UNKNOWN}:
+                sources.add(f"get_conversation_turns:{conv_id}")
+        elif origin == ORIGIN_EXTERNAL_TAINTED:
+            sources.add(f"get_conversation_turns:{conv_id}")
+    if sources:
+        return True, sorted(sources)
+    return False, []
+
+
+def _classify_run_tool_script_call(
+    tool_result: Any,
+    *,
+    known_mcp_prefixes: Sequence[str] = (),
+    depth: int = 0,
+) -> tuple[bool, list[str]]:
+    """Classify provenance taint for ``run_tool_script`` using recorded per-call verdicts."""
+    calls = _extract_script_calls(tool_result)
+    if calls is None:
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_SCRIPT_MARKER]
+        return True, ["run_tool_script:unknown"]
+    sources: set[str] = set()
+    for call in calls:
+        if call.get("refused") is True:
+            continue
+        inner_name = str(call.get("tool") or call.get("name") or "").strip()
+        if call.get("tainted") is True:
+            raw_srcs = call.get("taint_sources")
+            cleaned = (
+                [str(src).strip() for src in raw_srcs if str(src or "").strip()]
+                if isinstance(raw_srcs, list)
+                else []
+            )
+            sources.update(cleaned or [f"run_tool_script:{inner_name or 'unknown'}"])
+            continue
+        if inner_name in (
+            _INSPECT_ARTIFACT_TOOL_NAME,
+            _SEARCH_PAST_THREADS_TOOL_NAME,
+            _GET_CONVERSATION_TURNS_TOOL_NAME,
+        ):
+            if call.get("tainted") is False:
+                continue
+            sources.add(f"run_tool_script:{inner_name}")
+            continue
+        inner_ext, inner_sources = classify_tool_call(
+            inner_name,
+            known_mcp_prefixes=known_mcp_prefixes,
+            _depth=depth + 1,
+        )
+        if inner_ext:
+            sources.update(inner_sources)
+    if sources:
+        return True, sorted(sources)
     return False, []
 
 
@@ -625,26 +777,11 @@ def classify_tool_call(
         )
 
     if name == _RUN_TOOL_SCRIPT_NAME:
-        calls = _extract_script_calls(tool_result)
-        if calls is None:
-            if _is_offloaded_tool_result(tool_result):
-                return True, [_OFFLOADED_SCRIPT_MARKER]
-            return True, ["run_tool_script:unknown"]
-        sources: set[str] = set()
-        for call in calls:
-            if call.get("refused") is True:
-                continue
-            inner_name = str(call.get("tool") or call.get("name") or "").strip()
-            inner_ext, inner_sources = classify_tool_call(
-                inner_name,
-                known_mcp_prefixes=known_mcp_prefixes,
-                _depth=_depth + 1,
-            )
-            if inner_ext:
-                sources.update(inner_sources)
-        if sources:
-            return True, sorted(sources)
-        return False, []
+        return _classify_run_tool_script_call(
+            tool_result,
+            known_mcp_prefixes=known_mcp_prefixes,
+            depth=_depth,
+        )
 
     if name == _INSPECT_WITH_SUBAGENT_NAME:
         return _classify_readonly_subagent_tool_call(
@@ -652,6 +789,12 @@ def classify_tool_call(
             known_mcp_prefixes=known_mcp_prefixes,
             depth=_depth,
         )
+
+    if name == _SEARCH_PAST_THREADS_TOOL_NAME:
+        return _classify_search_past_threads_call(tool_result)
+
+    if name == _GET_CONVERSATION_TURNS_TOOL_NAME:
+        return _classify_get_conversation_turns_call(tool_result)
 
     if name == _INSPECT_ARTIFACT_TOOL_NAME:
         if _depth >= 2:
@@ -677,6 +820,14 @@ def classify_tool_call(
             if _is_offloaded_tool_result(tool_result):
                 return True, [_OFFLOADED_INSPECT_MARKER]
             return True, ["inspect_tool_result_artifact:unknown"]
+        if origin_tool in (_SEARCH_PAST_THREADS_TOOL_NAME, _GET_CONVERSATION_TURNS_TOOL_NAME):
+            if (
+                isinstance(payload, Mapping)
+                and payload.get("external_content_tainted") is False
+                and payload.get("provenance_recorded_clean") is True
+            ):
+                return False, []
+            return True, [f"artifact:{origin_tool}"]
         origin_ext, origin_sources = classify_tool_call(
             origin_tool,
             known_mcp_prefixes=known_mcp_prefixes,
@@ -762,6 +913,8 @@ def inspect_strands_messages_provenance(
                 [_OFFLOADED_SCRIPT_MARKER],
                 [_OFFLOADED_SUBAGENT_MARKER],
                 [_OFFLOADED_INSPECT_MARKER],
+                [_OFFLOADED_SEARCH_THREADS_MARKER],
+                [_OFFLOADED_CONV_TURNS_MARKER],
             )
         ):
             continue
@@ -1449,6 +1602,7 @@ def has_unbacked_tainted_overlap(
 
 
 __all__ = [
+    "AMBIENT_LIVE_EFFORTS_TAG",
     "CONTEXT_DELTA_TAG",
     "KB_DELTA_TAG",
     "KNOWLEDGE_CATALOG_TAG",
@@ -1460,6 +1614,7 @@ __all__ = [
     "ORIGIN_UNKNOWN",
     "PERSON_EVIDENCE_ORIGIN_CLASSES",
     "RECALLED_MEMORY_TAG",
+    "REFERENCED_THREAD_TAG",
     "STRUCTURAL_FENCE_TAGS",
     "TAINTED_ASSISTANT_FIELDS",
     "TRUSTED_INTERNAL_TOOLS",

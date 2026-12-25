@@ -61,6 +61,7 @@ from ua_kernel.gateway_domain.request_state import (
 )
 from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE
@@ -259,10 +260,11 @@ class GatewayClarificationCore:
         conversation_id: str | None,
         replied_message: RepliedMessage | None = None,
         knowledge_view: KnowledgeView | None = None,
+        referenced_conversations: Sequence[ConversationReferenceV1] = (),
         attachments: Sequence[UserTaskAttachment] = (),
         asking_agent_id: str | None = None,
         asking_agent_role: str | None = None,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         """Send the person's answer, with the files they sent with it, to the question's task.
 
         The answer's signed context names the question's task as
@@ -287,11 +289,13 @@ class GatewayClarificationCore:
             enforce_owner_scope=False,
         )
         effective_view = knowledge_view
-        if effective_view is not None and not (
+        effective_refs = tuple(referenced_conversations)
+        is_web_chat = (
             session.channel_name == DELIVERY_CHANNEL_WEBSITE
             and session.chat_id == WEB_CHAT_CHAT_ID
             and bool(str(session.owner_canonical_user_id or "").strip())
-        ):
+        )
+        if effective_view is not None and not is_web_chat:
             self._logger.warning(
                 "Dropping knowledge_view on non-Web-Chat or unsigned clarification answer. "
                 "event=gateway_answer_knowledge_view_non_web_chat_dropped session_key=%s channel_name=%s",
@@ -299,6 +303,14 @@ class GatewayClarificationCore:
                 session.channel_name or "-",
             )
             effective_view = None
+        if effective_refs and not is_web_chat:
+            self._logger.warning(
+                "Dropping referenced_conversations on non-Web-Chat or unsigned clarification answer. "
+                "event=gateway_answer_referenced_conversations_non_web_chat_dropped session_key=%s channel_name=%s",
+                session.session_key,
+                session.channel_name or "-",
+            )
+            effective_refs = ()
         source_attachments = tuple(attachments)
         answer_attachments = [a.to_blob_attachment() for a in source_attachments]
         answer = TaskQuery(
@@ -307,6 +319,7 @@ class GatewayClarificationCore:
             message=response_text,
             replied_message=replied_message,
             knowledge_view=effective_view,
+            referenced_conversations=list(effective_refs),
             attachments=answer_attachments,
             parent_task_id=task_query.parent_task_id,
             choice_mode=task_query.choice_mode,
@@ -361,9 +374,10 @@ class GatewayClarificationCore:
                 source_attachments=source_attachments,
                 selected_choice_ids=tuple(answer.selected_choice_ids or ()),
                 replied_message=replied_message,
-                # The view travels with the person's own answer to whichever agent asked
-                # (lead or worker) and is never copied into work the lead creates.
+                # The view and thread references travel with the person's own answer to whichever
+                # agent asked (lead or worker) and are never copied into work the lead creates.
                 knowledge_view=effective_view,
+                referenced_conversations=effective_refs,
             ),
             current_lead_id=manager_id,
             is_agent_live=live_fn,
@@ -377,7 +391,7 @@ class GatewayClarificationCore:
             followup_to_task_id=task_query.parent_task_id,
             status="responded",
         )
-        return effective_view is not None
+        return (effective_view is not None), bool(effective_refs)
 
 
 class GatewayClarificationApplication:
@@ -418,6 +432,7 @@ class GatewayClarificationApplication:
         response_text: str,
         replied_message: RepliedMessage | None = None,
         knowledge_view: KnowledgeView | None = None,
+        referenced_conversations: Sequence[ConversationReferenceV1] = (),
         attachments: Sequence[UserTaskAttachment] = (),
     ) -> GatewayResponse:
         """Send ``response_text``, and the files the person sent with it, as the answer.
@@ -471,7 +486,7 @@ class GatewayClarificationApplication:
         published = False
         try:
             async with self._manager.response_channel(correlation_id, task_id=question.parent_task_id):
-                sent_view = await self._core.reply_to_task_query(
+                sent_view, sent_refs = await self._core.reply_to_task_query(
                     stored_task_query(question),
                     correlation_id=correlation_id,
                     response_text=response_text,
@@ -479,6 +494,7 @@ class GatewayClarificationApplication:
                     conversation_id=question.conversation_id,
                     replied_message=replied_message,
                     knowledge_view=knowledge_view,
+                    referenced_conversations=referenced_conversations,
                     attachments=attachments,
                     asking_agent_id=question.asking_agent_id,
                     asking_agent_role=question.asking_agent_role,
@@ -503,8 +519,12 @@ class GatewayClarificationApplication:
                     query_handler=None,
                     response_task_id=question.parent_task_id,
                 )
-                if sent_view:
-                    response = dataclasses.replace(response, knowledge_view_sent=True)
+                if sent_view or sent_refs:
+                    response = dataclasses.replace(
+                        response,
+                        knowledge_view_sent=sent_view,
+                        referenced_conversations_sent=sent_refs,
+                    )
                 return response
         except TargetWorkerEndedError:
             return not_sent(

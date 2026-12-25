@@ -194,3 +194,56 @@ test("reset cancels preparation ownership and pendingParallel even before an old
   assert.equal(h.taken(), 0);
   assert.equal(h.sends.length, 0);
 });
+
+test("thread references are forwarded on normal messages and preserved on /command, ?, and creation failure", async () => {
+  let refs = [{ conversationId: "conv_prior_1", title: "Prior Plan" }];
+  const preserved = [];
+  const sends = [];
+  const failures = [];
+  let failCreate = false;
+  const draft = { content: "Compare with prior plan", hasAttachments: false, threadReferenceCount: 1, parallel: true };
+  const state = { authenticated: true, generation: 1, thread: { id: "cur", parallelThread: true } };
+
+  const submission = createChatSubmission({
+    readDraft: () => ({ ...draft, threadReferenceCount: refs.length }),
+    context: () => ({ ...state }),
+    createThread: () => failCreate ? Promise.reject(new Error("offline")) : Promise.resolve({ id: "new", parallelThread: true }),
+    setParallel: () => Promise.resolve(),
+    takeDraft: () => { draft.content = ""; return []; },
+    takeThreadReferences: () => { const out = refs.slice(); refs = []; return out; },
+    onReferencesPreserved: (count, kind) => preserved.push({ count, kind }),
+    send: (content, options) => sends.push({ content, ...options }),
+    preparing: () => {},
+    failed: (error, retry, stage) => failures.push({ error, retry, stage }),
+  });
+
+  // 1. Slash command preserves chips and notifies without sending them
+  draft.content = "/help";
+  await submission.submit();
+  assert.equal(refs.length, 1);
+  assert.deepEqual(sends[0].threadReferences, []);
+  assert.deepEqual(preserved[0], { count: 1, kind: "command" });
+
+  // 2. Progress query "?" preserves chips and notifies without sending them
+  draft.content = "?";
+  await submission.submit();
+  assert.equal(refs.length, 1);
+  assert.deepEqual(sends[1].threadReferences, []);
+  assert.deepEqual(preserved[1], { count: 1, kind: "progress" });
+
+  // 3. Thread creation failure preserves chips untouched
+  state.thread = null;
+  failCreate = true;
+  draft.content = "Start new thread with ref";
+  await submission.submit();
+  assert.equal(refs.length, 1);
+  assert.equal(failures.length, 1);
+
+  // 4. Ordinary message consumes and forwards threadReferences
+  state.thread = { id: "cur", parallelThread: true };
+  failCreate = false;
+  draft.content = "Compare with prior plan";
+  await submission.submit();
+  assert.equal(refs.length, 0);
+  assert.deepEqual(sends[2].threadReferences, [{ conversationId: "conv_prior_1", title: "Prior Plan" }]);
+});

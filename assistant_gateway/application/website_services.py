@@ -68,6 +68,11 @@ from assistant_gateway.application.transcript_service import (
     GatewayTranscriptService,
     summarize_knowledge_view,
 )
+from access_control.ownership import (
+    PRIVATE_READ,
+    RESOURCE_CONVERSATION,
+    private_access,
+)
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from ua_kernel.gateway_domain.sessions import (
     LockSavedAskSessionOutcome,
@@ -916,6 +921,38 @@ class WebsiteSessionApplication:
             allow_missing
             if session is None
             else self._owner_allows(session, owner_canonical_user_id)
+        )
+
+    def can_reference_conversation(
+        self,
+        *,
+        conversation_id: str,
+        owner_canonical_user_id: str | None,
+    ) -> bool:
+        """Fail-closed ownership check for an explicit thread reference."""
+        clean_cid = str(conversation_id or "").strip()
+        clean_owner = str(owner_canonical_user_id or "").strip()
+        if not clean_cid or not clean_owner:
+            return False
+        session = self._session_repository.get_session_by_conversation_id(clean_cid)
+        if session is None:
+            return False
+        decision = private_access(
+            person_id=clean_owner,
+            owner_id=session.owner_canonical_user_id,
+            resource_type=RESOURCE_CONVERSATION,
+            resource_id=clean_cid,
+            action=PRIVATE_READ,
+        )
+        if not decision.allowed:
+            return False
+        return self._private_authorizer.can_access(
+            actor_canonical_user_id=clean_owner,
+            owner_canonical_user_id=session.owner_canonical_user_id,
+            resource_type=RESOURCE_CONVERSATION,
+            resource_id=clean_cid,
+            action=PRIVATE_READ,
+            team_id=self._team_id,
         )
 
     def archive_web_chat_session(

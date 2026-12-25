@@ -71,6 +71,7 @@ from assistant_gateway.inbound_attachments import attachment_debug_summary
 from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext
@@ -101,6 +102,8 @@ class GatewayInteractiveSubmissionRequest:
     replied_message: RepliedMessage | None = None
     # The /knowledge page view the signed-in person sent with this Web Chat message (knowledge_view_v1).
     knowledge_view: KnowledgeView | None = None
+    # Prior conversations explicitly referenced by the signed-in person (conversation_reference_v1).
+    referenced_conversations: tuple[ConversationReferenceV1, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -223,6 +226,17 @@ class GatewayInteractiveSubmissionService:
                 resolved_route.channel_name or "-",
             )
             request = replace(request, knowledge_view=None)
+        if request.referenced_conversations and (
+            not self._transcript.is_web_chat_route(session, resolved_route)
+            or not presentation.canonical_user_id
+        ):
+            self._logger.warning(
+                "Dropping referenced_conversations on non-Web-Chat or unsigned interactive submission. "
+                "event=gateway_referenced_conversations_non_web_chat_dropped session_key=%s channel_name=%s",
+                session.session_key,
+                resolved_route.channel_name or "-",
+            )
+            request = replace(request, referenced_conversations=())
         if self._transcript.is_web_chat_route(session, resolved_route):
             retry = self._transcript.find_retry_exchange(
                 session=session,
@@ -308,6 +322,7 @@ class GatewayInteractiveSubmissionService:
             attachments=request.attachments,
             replied_message=request.replied_message,
             knowledge_view=request.knowledge_view,
+            referenced_conversations=request.referenced_conversations,
         )
         accepted = self._accept_user_message(
             request=request,
@@ -376,6 +391,7 @@ class GatewayInteractiveSubmissionService:
             attachments=list(request.attachments),
             replied_message=request.replied_message,
             knowledge_view=request.knowledge_view,
+            referenced_conversations=list(request.referenced_conversations),
         )
         accepted = self._accept_user_message(
             request=request,
@@ -698,8 +714,12 @@ class GatewayInteractiveSubmissionService:
                 query_handler=request.query_handler,
                 response_task_id=task.task_id,
             )
-            if task.knowledge_view is not None:
-                response = replace(response, knowledge_view_sent=True)
+            if task.knowledge_view is not None or task.referenced_conversations:
+                response = replace(
+                    response,
+                    knowledge_view_sent=(task.knowledge_view is not None),
+                    referenced_conversations_sent=bool(task.referenced_conversations),
+                )
             return response
 
     async def _publish_request(
@@ -747,6 +767,7 @@ class GatewayInteractiveSubmissionService:
                     parallel_thread=parallel_thread,
                     replied_message=task.replied_message,
                     knowledge_view=task.knowledge_view,
+                    referenced_conversations=tuple(task.referenced_conversations),
                     source_attachments=source_attachments,
                 )
             )

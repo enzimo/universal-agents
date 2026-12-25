@@ -698,11 +698,22 @@ and on `/workflows/<id>`:
   frames so scrolling never clears form input) with a floating **Jump to
   latest** pill. **Web Chat guide** sits above the transcript with
   syntax-colored slash-command links.
-- **Composer:** transparent dark textarea, paperclip + drag/drop/paste
-  attachment rail, ocean-blue Send button (turning green on hover or while the
-  send modifier `Cmd/Ctrl+Enter` is held), and the thread-level **Run
-  concurrently** switch below Send (locked while a request is open in that
-  thread). Failed sends show an inline **Retry** beside the bubble.
+- **Composer:** transparent dark textarea, paperclip + `@` thread-reference
+  toolbar buttons (`#message-attach-button`, `#message-reference-button`),
+  drag/drop/paste file attachment rail, drag-and-drop thread drop zone
+  (`.is-thread-drag-over`, distinct from OS file drops via
+  `application/x-ua-thread-ref`), keyboard-accessible `@thread` listbox picker
+  (`#thread-reference-picker`, `role="listbox"` / `role="option"`, arrow-key
+  scroll-into-view, showing title, relative age/short date, and section badge),
+  removable compact Thread Reference Chips (`#message-thread-references`,
+  title + relative age/short date, capped at 5 deduplicated entries excluding
+  the active thread, hidden rather than cleared while visiting a read-only
+  chat, preserved on slash commands/`?` and failed sends, and synced with
+  failed-message **Retry** removals), ocean-blue Send button (turning green on
+  hover or while the send modifier `Cmd/Ctrl+Enter` is held), and the
+  thread-level **Run concurrently** switch below Send (locked while a request
+  is open in that thread). Failed sends show an inline **Retry** beside the
+  bubble.
 - **Markdown & copy:** escapes raw HTML, renders headings/lists/tables/code/
   autolinks cleanly (never absorbing trailing `**` into URLs), bolds slash
   commands outside code, and provides icon-only copy buttons for raw markdown.

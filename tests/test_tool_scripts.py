@@ -564,3 +564,86 @@ def test_a_turn_action_called_as_a_tool_keeps_the_guardrails_explanation(name) -
     event = SimpleNamespace(tool_use={"name": name}, selected_tool=None, cancel_tool=False, agent=SimpleNamespace(tool_registry=None))
     OnRequestToolHook(SimpleNamespace(id="a"), None)._no_such_tool(event, name)
     assert event.cancel_tool is False
+
+
+@pytest.mark.asyncio
+async def test_tool_script_answer_preserves_clean_tainted_and_failed_thread_reader_verdicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """tool_script_runtime._answer records accurate taint verdicts for clean, tainted, and failed thread reads."""
+    from custom_agents import tool_script_runtime as tsr
+
+    monkeypatch.setattr(tsr, "check_call", lambda *_a, **_kw: None)
+
+    for tool_name, clean_val, tainted_val in (
+        (
+            "search_past_threads",
+            {
+                "returned": 1,
+                "external_content_tainted": False,
+                "tainted_conversation_ids": [],
+                "threads": [{"conversation_id": "conv_ok", "external_content_tainted": False}],
+            },
+            {
+                "returned": 1,
+                "external_content_tainted": True,
+                "tainted_conversation_ids": ["conv_bad"],
+                "threads": [{"conversation_id": "conv_bad", "external_content_tainted": True}],
+            },
+        ),
+        (
+            "get_conversation_turns",
+            {
+                "conversation_id": "conv_ok",
+                "turns": [
+                    {
+                        "turn_index": 1,
+                        "task_status": "completed",
+                        "origin_class": "person",
+                        "external_content_tainted": False,
+                    }
+                ],
+            },
+            {
+                "conversation_id": "conv_bad",
+                "turns": [
+                    {
+                        "turn_index": 1,
+                        "task_status": "completed",
+                        "origin_class": "external_tainted",
+                        "external_content_tainted": True,
+                    }
+                ],
+            },
+        ),
+    ):
+        for outcome_ok, payload, expect_tainted in (
+            (True, clean_val, False),
+            (True, tainted_val, True),
+            (False, "Permission denied", False),
+        ):
+            async def _fake_exec(*_a, _ok=outcome_ok, _val=payload, **_kw):
+                return _ok, _val, []
+
+            monkeypatch.setattr(tsr, "execute_call", _fake_exec)
+            run = tsr.ScriptRun()
+            session = SimpleNamespace(
+                agent=SimpleNamespace(id="lead_1"),
+                strands_agent=SimpleNamespace(),
+                invocation_state={},
+                catalog=SimpleNamespace(mcp_prefixes=()),
+                held=frozenset(),
+                limits=tsr.ScriptLimits(),
+                run=run,
+                parent_tool_use_id="tu_script",
+                parent_tool_use={},
+                next_call_index=0,
+            )
+            reply = await tsr._answer(session, {"tool": tool_name, "input": {"query": "x"}})
+            assert reply["ok"] is outcome_ok
+            assert len(run.calls) == 1
+            assert run.calls[0]["tainted"] is expect_tainted
+            if expect_tainted:
+                assert run.calls[0].get("taint_sources")
+            else:
+                assert "taint_sources" not in run.calls[0]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from collections.abc import Sequence
 from typing import Protocol
 
 from assistant_gateway.application.clarification import GatewayClarificationApplication
@@ -52,6 +53,7 @@ from assistant_gateway.application.task_progress import (
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from ua_kernel.gateway_domain.repositories import DeliveryRepository, SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
@@ -114,6 +116,7 @@ def gateway_response_view(response: GatewayResponse) -> GatewayApplicationRespon
         transcript_text=response.transcript_text,
         transient_action=response.transient_action,
         knowledge_view_sent=response.knowledge_view_sent,
+        referenced_conversations_sent=response.referenced_conversations_sent,
     )
 
 
@@ -323,6 +326,7 @@ class GatewayRuntimeApplication:
         response_text: str,
         replied_message: RepliedMessage | None = None,
         knowledge_view: KnowledgeView | None = None,
+        referenced_conversations: Sequence[ConversationReferenceV1] | None = None,
         attachments: list[UserTaskAttachment] | None = None,
     ) -> GatewayApplicationResponse:
         return gateway_response_view(
@@ -332,6 +336,7 @@ class GatewayRuntimeApplication:
                 response_text=response_text,
                 replied_message=replied_message,
                 knowledge_view=knowledge_view,
+                referenced_conversations=tuple(referenced_conversations or ()),
                 attachments=tuple(attachments or ()),
             )
         )
@@ -547,6 +552,7 @@ class GatewayRuntimeApplication:
         query_handler: GatewayQueryHandler | None = None,
         replied_message: RepliedMessage | None = None,
         knowledge_view: KnowledgeView | None = None,
+        referenced_conversations: Sequence[ConversationReferenceV1] | None = None,
     ) -> GatewayApplicationResponse:
         response = await self._submission.submit(
             GatewayInteractiveSubmissionRequest(
@@ -565,6 +571,7 @@ class GatewayRuntimeApplication:
                 attachments=tuple(attachments or ()),
                 replied_message=replied_message,
                 knowledge_view=knowledge_view,
+                referenced_conversations=tuple(referenced_conversations or ()),
             )
         )
         return gateway_response_view(response)

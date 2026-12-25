@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SqlDialect
+from storage.sql_dialect import SqlDialect, table_exists
 
 import logging
 import sqlite3
@@ -79,6 +79,14 @@ class PlanRepository(Protocol):
         *,
         limit: int,
         owner_agent_id: str,
+    ) -> List[PlanListRecord]: ...
+
+    def list_active_plans_for_person(
+        self,
+        *,
+        limit: int,
+        owner_agent_id: str,
+        person_id: str,
     ) -> List[PlanListRecord]: ...
 
 
@@ -318,6 +326,102 @@ class _RelationalPlanRepository:
 
         with self._connect() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
+
+        return [
+            PlanListRecord(
+                plan_id=row[0],
+                owner_agent_id=row[1],
+                owner_agent_name=row[2],
+                team_id=row[3],
+                owner_named_agent_type=row[4],
+                root_task_id=row[5],
+                root_conversation_id=row[6],
+                objective_id=row[7],
+                objective_title=row[8],
+                status=row[9],
+                created_at=row[10],
+                updated_at=row[11],
+            )
+            for row in rows
+        ]
+
+    def list_active_plans_for_person(
+        self,
+        *,
+        limit: int,
+        owner_agent_id: str,
+        person_id: str,
+    ) -> List[PlanListRecord]:
+        """List active plans visible to one verified person, filtered and bounded in SQL.
+
+        Effective plan owner matches ``resolve_plan_owner_in_tx``: linked Objective's
+        ``owner_canonical_user_id`` when non-empty, else linked root conversation's
+        ``owner_canonical_user_id``, else ownerless team work.
+        """
+        owner_agent_id = self._require_owner_agent_id(owner_agent_id)
+        clean_person = str(person_id or "").strip()
+        if not clean_person:
+            return []
+        safe_limit = max(1, min(int(limit or 10), 100))
+        b = self._dialect.bind
+        with self._connect() as conn:
+            has_objectives = table_exists(conn, self._dialect, "objectives")
+            has_threads = table_exists(conn, self._dialect, "conversation_threads")
+            if has_objectives:
+                obj_owner_expr = (
+                    "NULLIF(TRIM(COALESCE("
+                    "(SELECT o.owner_canonical_user_id FROM objectives o "
+                    "WHERE o.objective_id = p.objective_id "
+                    "AND COALESCE(TRIM(o.owner_canonical_user_id), '') != '' "
+                    "ORDER BY o.updated_at DESC LIMIT 1), ''"
+                    ")), '')"
+                )
+            else:
+                obj_owner_expr = "NULL"
+            if has_threads:
+                conv_owner_expr = (
+                    "NULLIF(TRIM(COALESCE("
+                    "(SELECT ct.owner_canonical_user_id FROM conversation_threads ct "
+                    "WHERE ct.conversation_id = p.root_conversation_id LIMIT 1), ''"
+                    ")), '')"
+                )
+            else:
+                conv_owner_expr = "NULL"
+
+            extra_guards: list[str] = []
+            if not has_objectives:
+                extra_guards.append("COALESCE(TRIM(p.objective_id), '') = ''")
+            if not has_threads:
+                extra_guards.append("COALESCE(TRIM(p.root_conversation_id), '') = ''")
+            extra_sql = (" AND " + " AND ".join(extra_guards)) if extra_guards else ""
+
+            effective_owner = f"COALESCE({obj_owner_expr}, {conv_owner_expr}, '')"
+            if has_threads:
+                unowned_team_guard = (
+                    f"({effective_owner} = '' AND ("
+                    "COALESCE(TRIM(p.root_conversation_id), '') = '' "
+                    "OR EXISTS ("
+                    "SELECT 1 FROM conversation_threads ct "
+                    "WHERE ct.conversation_id = p.root_conversation_id "
+                    "AND COALESCE(TRIM(ct.owner_canonical_user_id), '') = ''"
+                    ")))"
+                )
+            else:
+                unowned_team_guard = f"({effective_owner} = '' AND COALESCE(TRIM(p.root_conversation_id), '') = '')"
+            rows = conn.execute(
+                f"""
+                SELECT p.plan_id, p.owner_agent_id, p.owner_agent_name, p.team_id,
+                       p.owner_named_agent_type, p.root_task_id, p.root_conversation_id,
+                       p.objective_id, p.objective_title, p.status, p.created_at, p.updated_at
+                FROM plans p
+                WHERE p.owner_agent_id = {b}
+                  AND LOWER(COALESCE(p.status, '')) NOT IN ('completed', 'failed', 'cancelled', 'abandoned')
+                  AND ({unowned_team_guard} OR {effective_owner} = {b}){extra_sql}
+                ORDER BY p.updated_at DESC, p.plan_id ASC
+                LIMIT {b}
+                """,
+                (owner_agent_id, clean_person, safe_limit),
+            ).fetchall()
 
         return [
             PlanListRecord(

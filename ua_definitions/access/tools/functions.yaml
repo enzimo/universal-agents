@@ -328,6 +328,7 @@ tools:
       list_conversations: read
       get_conversation_summary: read
       get_conversation_turns: read
+      search_past_threads: read
       create_focused_conversation: write
       get_conversation_context_slice: read
       list_pending_after_action_reports: read

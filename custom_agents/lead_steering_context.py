@@ -71,6 +71,9 @@ def _render_session_block(
     index: int,
     *,
     view_already_rendered: bool = False,
+    agent: Any = None,
+    identity_meta: Any = None,
+    root_task_id: Optional[str] = None,
 ) -> list[str]:
     lines = [
         f"--- Open Steering Session #{index} ---",
@@ -110,6 +113,36 @@ def _render_session_block(
                 )
             else:
                 lines.extend(render_knowledge_view_lines(decoded_view, subject="steering"))
+    persisted_refs = session.referenced_conversations
+    if persisted_refs:
+        if view_already_rendered:
+            ref_count = sum(
+                1
+                for r in persisted_refs
+                if str(
+                    r.get("conversation_id", "")
+                    if isinstance(r, Mapping)
+                    else getattr(r, "conversation_id", "")
+                ).strip()
+            )
+            if ref_count:
+                noun = "conversation" if ref_count == 1 else "conversations"
+                lines.append(
+                    f"- referenced_conversations: {ref_count} attached {noun} (see the guidance above)"
+                )
+        elif agent is not None:
+            from custom_agents.context_engine.thread_references import (
+                render_referenced_conversations_block_for_agent,
+            )
+
+            ref_result = render_referenced_conversations_block_for_agent(
+                agent,
+                persisted_refs,
+                identity_meta=identity_meta,
+                task_id=root_task_id,
+            )
+            if ref_result.text:
+                lines.append(ref_result.text)
     attachments = _loads_json_opt(session.attachments_json)
     if isinstance(attachments, list) and attachments:
         lines.append(f"- attachments ({len(attachments)}):")
@@ -461,12 +494,16 @@ def build_lead_steering_context(
         f"## 1. Open Steering Sessions ({len(open_sessions)})",
     ]
     rendered_ids = frozenset(rendered_view_session_ids or ())
+    session_identity_meta = getattr(task_info, "meta", None) if task_info is not None else None
     for idx, session in enumerate(open_sessions, start=1):
         sections.extend(
             _render_session_block(
                 session,
                 idx,
                 view_already_rendered=session.person_steering_id in rendered_ids,
+                agent=agent,
+                identity_meta=session_identity_meta,
+                root_task_id=root_task_id,
             )
         )
 

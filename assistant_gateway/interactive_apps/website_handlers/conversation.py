@@ -76,6 +76,11 @@ from custom_messages.contracts.control_v1 import (
     KnowledgeCommandAction,
     KnowledgeCommandPayload,
 )
+from custom_messages.contracts.conversation_reference_v1 import (
+    ConversationReferenceV1,
+    ConversationReferenceValidationError,
+    parse_referenced_conversations,
+)
 from custom_messages.contracts.knowledge_view_v1 import (
     KNOWLEDGE_VIEW_PAGE_PATTERN,
     KNOWLEDGE_VIEW_TITLE_MAX_CHARS,
@@ -764,14 +769,24 @@ class WebsiteConversationHandlers:
             not uploads and self.application.is_task_progress_status_request(text)
         )
         # Commands (handled above) and "?" progress checks ignore knowledge_view
-        # without reading the knowledge base (C06). All other routes validate and
-        # authorize knowledge_view BEFORE storing uploads or dispatching work (A5).
+        # and referenced_conversation_ids without reading those stores.
+        # All other routes validate and authorize BEFORE storing uploads or dispatching work.
         validated_knowledge_view: KnowledgeView | None = None
         if not is_progress_query and payload.get("knowledge_view") is not None:
             validated_knowledge_view = await self._validate_and_authorize_knowledge_view(
                 owner=owner,
                 session_key=session_key,
                 raw_view=payload["knowledge_view"],
+            )
+        validated_referenced_conversations: tuple[ConversationReferenceV1, ...] = ()
+        if not is_progress_query and payload.get("referenced_conversation_ids") is not None:
+            validated_referenced_conversations = (
+                self._validate_and_authorize_referenced_conversations(
+                    owner=owner,
+                    session_key=session_key,
+                    current_conversation_id=conversation_id,
+                    raw_ids=payload["referenced_conversation_ids"],
+                )
             )
         waiting_question_id = (
             None
@@ -814,6 +829,7 @@ class WebsiteConversationHandlers:
                 attachments=attachments,
                 waiting_question_id=waiting_question_id,
                 knowledge_view=validated_knowledge_view,
+                referenced_conversations=validated_referenced_conversations,
             )
         except SavedAskSessionLockedError as exc:
             return self._saved_ask_locked_response(
@@ -827,6 +843,9 @@ class WebsiteConversationHandlers:
             return submission
         response, messages = submission
         knowledge_view_sent = bool(getattr(response, "knowledge_view_sent", False))
+        referenced_conversations_sent = bool(
+            getattr(response, "referenced_conversations_sent", False)
+        )
         response_payload: dict[str, Any] = {
             "status": "ok",
             "session_key": session_key,
@@ -836,6 +855,7 @@ class WebsiteConversationHandlers:
             ],
             "event_cursor": self.application.transcripts.snapshot_cursor(),
             "knowledge_view_sent": knowledge_view_sent,
+            "referenced_conversations_sent": referenced_conversations_sent,
         }
         if knowledge_view_sent and validated_knowledge_view is not None:
             response_payload["knowledge_view"] = encode_knowledge_view(
@@ -1033,6 +1053,69 @@ class WebsiteConversationHandlers:
                 updates["page"] = canonical_ref
         return parse_knowledge_view(parsed.model_copy(update=updates))
 
+    def _validate_and_authorize_referenced_conversations(
+        self,
+        *,
+        owner: str,
+        session_key: str,
+        current_conversation_id: str | None,
+        raw_ids: Any,
+    ) -> tuple[ConversationReferenceV1, ...]:
+        """Strictly validate ``referenced_conversation_ids`` and fail-closed authorize ownership & standing."""
+        if not isinstance(raw_ids, list):
+            raise web.HTTPBadRequest(
+                text="referenced_conversation_ids must be a JSON array of conversation IDs."
+            )
+        if not raw_ids:
+            return ()
+        items: list[dict[str, str]] = []
+        for entry in raw_ids:
+            if not isinstance(entry, str) or not entry.strip():
+                raise web.HTTPBadRequest(
+                    text="Every entry in referenced_conversation_ids must be a non-empty string."
+                )
+            cid = entry.strip()
+            if current_conversation_id and cid == current_conversation_id:
+                raise web.HTTPBadRequest(
+                    text="Cannot reference the current conversation."
+                )
+            items.append({"conversation_id": cid})
+        try:
+            parsed = parse_referenced_conversations(items)
+        except ConversationReferenceValidationError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+        if not self.application.identity.is_web_chat_user_active(owner):
+            self._logger.warning(
+                "Refused Web Chat referenced_conversation_ids because user standing is not active. "
+                "event=referenced_conversation_access_refused owner=%s session_key=%s "
+                "count=%d reason=standing_not_active",
+                owner,
+                session_key,
+                len(parsed),
+            )
+            raise web.HTTPForbidden(
+                text="You do not have permission to reference one or more selected conversations."
+            )
+
+        for ref in parsed:
+            if not self.application.sessions.can_reference_conversation(
+                conversation_id=ref.conversation_id,
+                owner_canonical_user_id=owner,
+            ):
+                self._logger.warning(
+                    "Refused Web Chat referenced_conversation_ids due to ownership check failure. "
+                    "event=referenced_conversation_access_refused owner=%s session_key=%s "
+                    "conversation_id=%s reason=not_allowed",
+                    owner,
+                    session_key,
+                    ref.conversation_id,
+                )
+                raise web.HTTPForbidden(
+                    text="You do not have permission to reference one or more selected conversations."
+                )
+        return parsed
+
     async def _submit_web_chat_turn(
         self,
         *,
@@ -1045,6 +1128,7 @@ class WebsiteConversationHandlers:
         attachments: list[UserTaskAttachment],
         waiting_question_id: str | None,
         knowledge_view: KnowledgeView | None = None,
+        referenced_conversations: tuple[ConversationReferenceV1, ...] = (),
     ) -> (
         tuple[GatewayApplicationResponse, tuple[WebTranscriptMessageV1, ...]]
         | web.Response
@@ -1063,6 +1147,8 @@ class WebsiteConversationHandlers:
             }
             if knowledge_view is not None:
                 send_kwargs["knowledge_view"] = knowledge_view
+            if referenced_conversations:
+                send_kwargs["referenced_conversations"] = referenced_conversations
             response = await self.application.send_user_message(
                 task_text,
                 **send_kwargs,
@@ -1117,6 +1203,8 @@ class WebsiteConversationHandlers:
         }
         if knowledge_view is not None:
             reply_kwargs["knowledge_view"] = knowledge_view
+        if referenced_conversations:
+            reply_kwargs["referenced_conversations"] = referenced_conversations
         response = await self.application.reply_to_pending_query(**reply_kwargs)
         if getattr(response, "knowledge_view_sent", False) and knowledge_view is not None:
             sent_view = knowledge_view
@@ -1355,6 +1443,7 @@ class WebsiteConversationHandlers:
             ],
             "event_cursor": self.application.transcripts.snapshot_cursor(),
             "knowledge_view_sent": False,
+            "referenced_conversations_sent": False,
         }
         if response_message_type in {
             AUTH_COMMAND_MESSAGE_TYPE,
@@ -1520,6 +1609,15 @@ class WebsiteConversationHandlers:
                     except json.JSONDecodeError as exc:
                         raise web.HTTPBadRequest(
                             text="Knowledge view must be a JSON object."
+                        ) from exc
+            elif str(key) == "referenced_conversation_ids":
+                raw_text = str(value).strip()
+                if raw_text:
+                    try:
+                        payload["referenced_conversation_ids"] = json.loads(raw_text)
+                    except json.JSONDecodeError as exc:
+                        raise web.HTTPBadRequest(
+                            text="referenced_conversation_ids must be a JSON array."
                         ) from exc
             else:
                 payload[str(key)] = str(value)

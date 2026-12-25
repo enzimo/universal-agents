@@ -192,6 +192,7 @@ class _FakeGateway:
         response_text: str,
         replied_message=None,
         knowledge_view=None,
+        referenced_conversations=None,
         attachments=None,
     ):
         self.answer_attachments.append(list(attachments or []))
@@ -201,6 +202,7 @@ class _FakeGateway:
                 "task_query_id": task_query_id,
                 "response_text": response_text,
                 "knowledge_view": knowledge_view,
+                "referenced_conversations": referenced_conversations,
             }
         )
         return GatewayApplicationResponse(
@@ -209,6 +211,7 @@ class _FakeGateway:
             correlation_id="corr_pending",
             task_id="task_pending",
             knowledge_view_sent=knowledge_view is not None,
+            referenced_conversations_sent=bool(referenced_conversations),
         )
 
     async def send_user_message(self, text: str, **kwargs):
@@ -220,6 +223,7 @@ class _FakeGateway:
             task_id="task_reply",
             attachments=(),
             knowledge_view_sent=kwargs.get("knowledge_view") is not None,
+            referenced_conversations_sent=bool(kwargs.get("referenced_conversations")),
         )
 
     async def send_context_debug_dump_control(
@@ -3225,6 +3229,280 @@ async def test_web_chat_ask_knowledge_view_refusals_block_uploads_and_dispatch(
         assert secret_label not in caplog.text
         assert "event=web_chat_knowledge_view_invalid" in caplog.text
         assert "event=web_chat_knowledge_view_refused" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_web_chat_referenced_conversation_ids_routes_and_multipart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Web Chat forwards authorized referenced_conversation_ids on JSON, multipart, and answer routes, and ignores them on /help and '?'."""
+    from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    gateway = _FakeGateway()
+    gateway.delivery_repository = gateway.state_store.delivery_repository
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        headers = await _signed_in(client)
+        s1 = (await (await client.post("/api/web-chat/sessions", headers=headers)).json())["session"]
+        s2 = (await (await client.post("/api/web-chat/sessions", headers=headers)).json())["session"]
+        session_key = s1["session_key"]
+        conversation_id = s1["conversation_id"]
+        owned_prior_cid = s2["conversation_id"]
+
+        # 1. JSON new request forwards authorized referenced_conversation_ids.
+        req_body = {
+            "session_key": session_key,
+            "conversation_id": conversation_id,
+            "client_request_id": "ref-req-1",
+            "message": "Compare with the other thread",
+            "referenced_conversation_ids": [owned_prior_cid],
+        }
+        resp = await client.post("/api/web-chat/chat", headers=headers, json=req_body)
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["referenced_conversations_sent"] is True
+        assert tuple(gateway.sent_user_messages[-1]["referenced_conversations"]) == (
+            ConversationReferenceV1(conversation_id=owned_prior_cid),
+        )
+
+        # 2. Slash command ignores referenced_conversation_ids cleanly.
+        cmd_resp = await client.post(
+            "/api/web-chat/chat",
+            headers=headers,
+            json={
+                "session_key": session_key,
+                "conversation_id": conversation_id,
+                "client_request_id": "ref-cmd-1",
+                "message": "/help",
+                "referenced_conversation_ids": [owned_prior_cid],
+            },
+        )
+        assert cmd_resp.status == 200
+        assert (await cmd_resp.json())["referenced_conversations_sent"] is False
+
+        # 3. Progress query "?" ignores referenced_conversation_ids cleanly.
+        prog_resp = await client.post(
+            "/api/web-chat/chat",
+            headers=headers,
+            json={
+                "session_key": session_key,
+                "conversation_id": conversation_id,
+                "client_request_id": "ref-prog-1",
+                "message": "?",
+                "referenced_conversation_ids": [owned_prior_cid],
+            },
+        )
+        assert prog_resp.status == 200
+        assert (await prog_resp.json())["referenced_conversations_sent"] is False
+        assert not gateway.sent_user_messages[-1].get("referenced_conversations")
+
+        # 4. Waiting-question answer forwards authorized referenced_conversation_ids.
+        async def _waiting(sk: str) -> str | None:
+            return "q-pending-ref-1" if sk == session_key else None
+
+        gateway.waiting_question_id_for_session = _waiting  # type: ignore[assignment]
+        ans_resp = await client.post(
+            "/api/web-chat/chat",
+            headers=headers,
+            json={
+                "session_key": session_key,
+                "conversation_id": conversation_id,
+                "client_request_id": "ref-ans-1",
+                "message": "Use that thread",
+                "referenced_conversation_ids": [owned_prior_cid],
+            },
+        )
+        assert ans_resp.status == 200
+        assert (await ans_resp.json())["referenced_conversations_sent"] is True
+        assert tuple(gateway.replies_to_pending[-1]["referenced_conversations"]) == (
+            ConversationReferenceV1(conversation_id=owned_prior_cid),
+        )
+
+        # 5. Multipart upload + referenced_conversation_ids JSON string forwards both.
+        async def _no_waiting(_sk: str) -> str | None:
+            return None
+
+        gateway.waiting_question_id_for_session = _no_waiting  # type: ignore[assignment]
+        form = FormData()
+        form.add_field("session_key", session_key)
+        form.add_field("conversation_id", conversation_id)
+        form.add_field("client_request_id", "ref-mp-1")
+        form.add_field("message", "Compare file with prior thread")
+        form.add_field("referenced_conversation_ids", json.dumps([owned_prior_cid]))
+        form.add_field("file", b"notes", filename="notes.txt", content_type="text/plain")
+        mp_resp = await client.post("/api/web-chat/chat", headers=headers, data=form)
+        assert mp_resp.status == 200, await mp_resp.text()
+        assert (await mp_resp.json())["referenced_conversations_sent"] is True
+        assert tuple(gateway.sent_user_messages[-1]["referenced_conversations"]) == (
+            ConversationReferenceV1(conversation_id=owned_prior_cid),
+        )
+        assert len(gateway.sent_user_messages[-1]["attachments"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_web_chat_referenced_conversation_ids_refusals_block_uploads_and_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Gateway refuses invalid (400) and unauthorized/missing/inactive (uniform 403) thread references BEFORE saving uploads or dispatching."""
+    import logging
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    gateway = _FakeGateway()
+    gateway.delivery_repository = gateway.state_store.delivery_repository
+    # Seed a foreign user's session in the same gateway session store.
+    gateway.state_store.session_repository.create_session(
+        session_key="web_chat:bob-secret",
+        conversation_id="conv_bob_secret",
+        manager_agent_id=config.manager.manager_agent_id,
+        channel_name="web_chat",
+        user_id="bob_user",
+        chat_id="bob_chat",
+        owner_canonical_user_id="user_bob_other",
+    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    def _uploads_count() -> int:
+        uploads_dir = config.instance_root_path / "runtime" / "attachments"
+        if not uploads_dir.exists():
+            return 0
+        return sum(1 for p in uploads_dir.rglob("*") if p.is_file())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        # 1. Unauthenticated refused with 401.
+        unauth = await client.post(
+            "/api/web-chat/chat",
+            json={
+                "session_key": "s",
+                "client_request_id": "unauth-ref-1",
+                "message": "Hi",
+                "referenced_conversation_ids": ["conv_bob_secret"],
+            },
+        )
+        assert unauth.status == 401
+
+        headers = await _signed_in(client)
+        s1 = (await (await client.post("/api/web-chat/sessions", headers=headers)).json())["session"]
+        s2 = (await (await client.post("/api/web-chat/sessions", headers=headers)).json())["session"]
+        session_key = s1["session_key"]
+        conversation_id = s1["conversation_id"]
+        owned_prior_cid = s2["conversation_id"]
+
+        # 2. Invalid payloads (not a list, self-reference, duplicates, >5) -> HTTP 400 BEFORE storing uploads.
+        invalid_payloads = [
+            "not-a-list",
+            [conversation_id],  # self-reference
+            [owned_prior_cid, owned_prior_cid],  # duplicate
+            ["c1", "c2", "c3", "c4", "c5", "c6"],  # >5 cap
+        ]
+        for idx, bad_ids in enumerate(invalid_payloads):
+            form = FormData()
+            form.add_field("session_key", session_key)
+            form.add_field("conversation_id", conversation_id)
+            form.add_field("client_request_id", f"bad-ref-{idx}")
+            form.add_field("message", "Test invalid refs")
+            form.add_field("referenced_conversation_ids", json.dumps(bad_ids))
+            form.add_field("file", b"secret-upload", filename="evidence.txt", content_type="text/plain")
+            resp = await client.post("/api/web-chat/chat", headers=headers, data=form)
+            assert resp.status == 400, (idx, resp.status, await resp.text())
+
+        # 3. Foreign thread vs nonexistent thread -> IDENTICAL HTTP 403 body (zero existence leak) + audit log + zero uploads!
+        with caplog.at_level(logging.WARNING):
+            foreign_form = FormData()
+            foreign_form.add_field("session_key", session_key)
+            foreign_form.add_field("conversation_id", conversation_id)
+            foreign_form.add_field("client_request_id", "refused-foreign")
+            foreign_form.add_field("message", "Read Bob's thread")
+            foreign_form.add_field("referenced_conversation_ids", json.dumps(["conv_bob_secret"]))
+            foreign_form.add_field("file", b"secret-upload", filename="evidence.txt", content_type="text/plain")
+            foreign_resp = await client.post("/api/web-chat/chat", headers=headers, data=foreign_form)
+            foreign_body = await foreign_resp.text()
+
+            missing_form = FormData()
+            missing_form.add_field("session_key", session_key)
+            missing_form.add_field("conversation_id", conversation_id)
+            missing_form.add_field("client_request_id", "refused-missing")
+            missing_form.add_field("message", "Read missing thread")
+            missing_form.add_field("referenced_conversation_ids", json.dumps(["conv_does_not_exist_999"]))
+            missing_form.add_field("file", b"secret-upload", filename="evidence.txt", content_type="text/plain")
+            missing_resp = await client.post("/api/web-chat/chat", headers=headers, data=missing_form)
+            missing_body = await missing_resp.text()
+
+            assert foreign_resp.status == 403
+            assert missing_resp.status == 403
+            assert foreign_body == missing_body
+            assert "conv_bob_secret" not in foreign_body
+            assert "event=referenced_conversation_access_refused" in caplog.text
+
+            # 4. Inactive standing -> same uniform HTTP 403 BEFORE storing uploads!
+            monkeypatch.setattr(app.application.identity, "is_web_chat_user_active", lambda _owner: False)
+            inactive_form = FormData()
+            inactive_form.add_field("session_key", session_key)
+            inactive_form.add_field("conversation_id", conversation_id)
+            inactive_form.add_field("client_request_id", "refused-inactive")
+            inactive_form.add_field("message", "Read own thread while disabled")
+            inactive_form.add_field("referenced_conversation_ids", json.dumps([owned_prior_cid]))
+            inactive_form.add_field("file", b"secret-upload", filename="evidence.txt", content_type="text/plain")
+            inactive_resp = await client.post("/api/web-chat/chat", headers=headers, data=inactive_form)
+            assert inactive_resp.status == 403
+            assert await inactive_resp.text() == foreign_body
+
+        assert not gateway.sent_user_messages
+        assert _uploads_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_web_chat_module_assets_allowlist_covers_every_relative_import_from_chat_js(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every relative JS/MJS module imported transitively from chat.js is listed in WEB_CHAT_MODULE_ASSETS and served HTTP 200."""
+    from assistant_gateway.interactive_apps.website_support import (
+        ONBOARDING_ASSET_ROOT,
+        WEB_CHAT_MODULE_ASSETS,
+    )
+
+    import_re = re.compile(r"""(?:from|import)\s+["']\./([^"']+\.(?:mjs|js))["']""")
+    discovered: set[str] = set()
+    queue: list[str] = ["chat.js"]
+    visited: set[str] = set()
+
+    while queue:
+        current = queue.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        path = ONBOARDING_ASSET_ROOT / current
+        assert path.exists(), f"Missing Web Chat asset referenced by import graph: {current}"
+        content = path.read_text(encoding="utf-8")
+        for match in import_re.finditer(content):
+            imported = match.group(1)
+            discovered.add(imported)
+            if imported not in visited:
+                queue.append(imported)
+
+    assert "chat_thread_references.mjs" in discovered
+    missing_from_allowlist = sorted(discovered - set(WEB_CHAT_MODULE_ASSETS))
+    assert not missing_from_allowlist, (
+        f"Web Chat module(s) imported by chat.js missing from WEB_CHAT_MODULE_ASSETS: {missing_from_allowlist}"
+    )
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    gateway = _FakeGateway()
+    gateway.delivery_repository = gateway.state_store.delivery_repository
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+    async with TestClient(TestServer(app.build_app())) as client:
+        resp = await client.get("/chat_thread_references.mjs")
+        assert resp.status == 200
+        body = await resp.text()
+        assert "createThreadReferenceState" in body
 
 
 @pytest.mark.asyncio

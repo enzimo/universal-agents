@@ -121,6 +121,7 @@ class GatewayTaskRequestDispatch:
     parallel_thread: bool = False
     replied_message: Any = None
     knowledge_view: Any = None
+    referenced_conversations: Sequence[Any] = ()
     attachments: Sequence[Mapping[str, Any]] = ()
     source_attachments: Sequence[Any] = ()
     reply_edge: Optional[str] = None
@@ -147,6 +148,7 @@ class GatewayTaskAnswerDispatch:
     decision: Optional[str] = None
     replied_message: Any = None
     knowledge_view: Any = None
+    referenced_conversations: Sequence[Any] = ()
 
 
 @dataclass(frozen=True)

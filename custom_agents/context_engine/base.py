@@ -84,6 +84,8 @@ class AssembledContext:
     layer2_delta_rev: int = 0
     layer2_deltas_text: str = ""
     working_brief_text: str = ""
+    ambient_live_efforts_text: str = ""
+    referenced_thread_cards_text: str = ""
     manifest: Optional[ContextManifest] = None
 
 

@@ -41,6 +41,17 @@ from custom_agents.context_engine.layer2_snapshot import (
     Layer2SnapshotManager,
     render_context_deltas,
 )
+from custom_agents.context_engine.live_efforts import (
+    DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS,
+    MIN_AMBIENT_LIVE_EFFORTS_HEADROOM_TOKENS,
+)
+from custom_agents.context_engine.thread_references import (
+    DEFAULT_THREAD_REFERENCES_MAX_TOKENS,
+    MIN_THREAD_REFERENCES_HEADROOM_TOKENS,
+    format_budget_omitted_notice,
+    latest_answer_referenced_conversations,
+    latest_recovery_interrupt_referenced_conversations,
+)
 from custom_agents.context_engine.native_history import (
     NativeHistoryConfig,
     NativeHistoryProjector,
@@ -101,6 +112,14 @@ def _no_shared_work_context(_meta: MessageMeta, _task_id: Optional[str] = None) 
     return ""
 
 
+def _no_ambient_live_efforts(_request: ContextAssemblyRequest, _max_tokens: int) -> str:
+    return ""
+
+
+def _no_thread_reference_cards(_request: ContextAssemblyRequest, _max_tokens: int) -> str:
+    return ""
+
+
 def _default_verified_sender_line(
     _content: Any, _header: Any, _meta: Any, _task_id: Optional[str]
 ) -> str:
@@ -139,6 +158,12 @@ class ContextEngineAdapters:
     # Turn-start shared-work count & 2-min claim-expiry reminder (§7.2, §7.4, custom_agents.shared_work_context):
     # returns text or SharedWorkContext(text, commit).
     build_shared_work_context: Callable[[MessageMeta, Optional[str]], Any] = _no_shared_work_context
+    # Layer-4 Ambient Live-Efforts Index for verified-person human-to-TeamLead turns
+    # (custom_agents.context_engine.live_efforts.build_ambient_live_efforts_for_agent).
+    build_ambient_live_efforts: Callable[[ContextAssemblyRequest, int], str] = _no_ambient_live_efforts
+    # Layer-5 Thread Reference Cards attached after Layer-3 history projection within remaining headroom
+    # (custom_agents.context_engine.thread_references.build_thread_reference_cards_for_agent).
+    build_thread_reference_cards: Callable[[ContextAssemblyRequest, int], str] = _no_thread_reference_cards
 
 
 class DefaultContextEngine:
@@ -520,7 +545,8 @@ class DefaultContextEngine:
         if incoming_task is not None:
             if is_focused:
                 task_clarifications_text = self.task_manager.render_task_query_history_markdown(
-                    request.execution_task_id, latest_only=True
+                    request.execution_task_id,
+                    latest_only=True,
                 )
             else:
                 execution_digest = (
@@ -777,6 +803,10 @@ class DefaultContextEngine:
             pinned=True,
             source="TaskManager.render_task_runtime_timing_markdown",
         )
+        # Layer-5 Thread Reference Cards insert here AFTER Layer-3 history projection
+        # within remaining headroom so history_messages and Layers 1-3 stay byte-identical.
+        ref_cards_section_insert_idx = len(sections)
+        ref_cards_dynamic_insert_idx = len(dynamic_parts)
         self._append_prompt_section(
             sections,
             dynamic_parts,
@@ -866,6 +896,52 @@ class DefaultContextEngine:
             estimated_tokens=estimated_tokens,
             brief_dynamic_insert_idx=brief_dynamic_insert_idx,
             brief_section_insert_idx=brief_section_insert_idx,
+            current_request_context=current_request_context,
+            provider_prompt_suffix=provider_prompt_suffix,
+            sections=sections,
+        )
+        (
+            dynamic_parts,
+            dynamic_prompt,
+            estimated_tokens,
+            ambient_live_efforts_text,
+        ) = self._attach_layer4_ambient_live_efforts(
+            request=request,
+            is_memory_review_task=is_memory_review_task,
+            degraded_sections=degraded_sections,
+            hard_limit=hard_limit,
+            soft_limit=soft_limit,
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_parts=dynamic_parts,
+            dynamic_prompt=dynamic_prompt,
+            estimated_tokens=estimated_tokens,
+            insert_dynamic_idx=brief_dynamic_insert_idx + (1 if working_brief_text else 0),
+            insert_section_idx=brief_section_insert_idx + (1 if working_brief_text else 0),
+            current_request_context=current_request_context,
+            provider_prompt_suffix=provider_prompt_suffix,
+            sections=sections,
+        )
+        inserted_layer4_count = (1 if working_brief_text else 0) + (1 if ambient_live_efforts_text else 0)
+        (
+            dynamic_parts,
+            dynamic_prompt,
+            estimated_tokens,
+            referenced_thread_cards_text,
+        ) = self._attach_layer5_thread_references(
+            request=request,
+            is_memory_review_task=is_memory_review_task,
+            hard_limit=hard_limit,
+            soft_limit=soft_limit,
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_parts=dynamic_parts,
+            dynamic_prompt=dynamic_prompt,
+            estimated_tokens=estimated_tokens,
+            insert_dynamic_idx=ref_cards_dynamic_insert_idx + inserted_layer4_count,
+            insert_section_idx=ref_cards_section_insert_idx + inserted_layer4_count,
             current_request_context=current_request_context,
             provider_prompt_suffix=provider_prompt_suffix,
             sections=sections,
@@ -1027,6 +1103,8 @@ class DefaultContextEngine:
             layer2_delta_rev=layer2_delta_rev,
             layer2_deltas_text=layer2_deltas_text,
             working_brief_text=working_brief_text,
+            ambient_live_efforts_text=ambient_live_efforts_text,
+            referenced_thread_cards_text=referenced_thread_cards_text,
             manifest=manifest,
         )
         for plugin in self.plugins:
@@ -1950,6 +2028,250 @@ class DefaultContextEngine:
                     break
 
         return dynamic_parts, dynamic_prompt, estimated_tokens, working_brief_text
+
+    def _attach_layer4_ambient_live_efforts(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        is_memory_review_task: bool,
+        degraded_sections: set[str],
+        hard_limit: Optional[int],
+        soft_limit: Optional[int],
+        stable_prompt: str,
+        history_tokens: int,
+        current_user_block: str,
+        dynamic_parts: list[str],
+        dynamic_prompt: str,
+        estimated_tokens: int,
+        insert_dynamic_idx: int,
+        insert_section_idx: int,
+        current_request_context: str,
+        provider_prompt_suffix: str,
+        sections: list[ContextSection],
+    ) -> tuple[list[str], str, int, str]:
+        """Attach the optional Layer-4 Ambient Live-Efforts Index within remaining headroom."""
+        if (
+            not self.is_team_lead
+            or is_memory_review_task
+            or "ambient_live_efforts" in degraded_sections
+        ):
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        reserve_warning = 180 if (hard_limit is not None and soft_limit is not None) else 0
+        warning_headroom = (
+            reserve_warning
+            if (
+                hard_limit is not None
+                and soft_limit is not None
+                and estimated_tokens >= soft_limit
+            )
+            else 0
+        )
+        effective_budget = DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS
+        # Reserve enough headroom for a fixed Layer-5 omitted-references notice when
+        # references are attached so optional Layer-4 never crowds it out.
+        ref_notice_reserve = 48 if self._collect_turn_referenced_conversation_count(request) > 0 else 0
+        if hard_limit is not None:
+            remaining = max(0, hard_limit - estimated_tokens - warning_headroom - ref_notice_reserve)
+            effective_budget = min(effective_budget, remaining)
+            if effective_budget < MIN_AMBIENT_LIVE_EFFORTS_HEADROOM_TOKENS:
+                return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        try:
+            index_text = self.adapters.build_ambient_live_efforts(request, effective_budget)
+        except Exception as exc:  # noqa: BLE001 - optional Layer-4 index must never crash a TeamLead turn
+            self.logger.warning(
+                "Optional Layer-4 ambient live-efforts assembly failed; omitting index for this turn. "
+                "event=ambient_live_efforts_assembly_failed error=%s",
+                exc,
+                exc_info=True,
+            )
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+        if not index_text:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        candidate_dynamic_parts = [
+            *dynamic_parts[:insert_dynamic_idx],
+            index_text,
+            *dynamic_parts[insert_dynamic_idx:],
+        ]
+        candidate_dynamic_prompt = self._build_prompt(
+            candidate_dynamic_parts,
+            final_text=current_request_context,
+            suffix_text=provider_prompt_suffix,
+        )
+        candidate_estimated = self._estimate_layered_tokens(
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_prompt=candidate_dynamic_prompt,
+        )
+        effective_ceiling = hard_limit
+        if (
+            effective_ceiling is not None
+            and soft_limit is not None
+            and candidate_estimated >= soft_limit
+        ):
+            effective_ceiling = effective_ceiling - reserve_warning
+        if effective_ceiling is not None and candidate_estimated > effective_ceiling:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        sections.insert(
+            insert_section_idx,
+            self._section(
+                name="ambient_live_efforts",
+                text=index_text,
+                priority=77,
+                pinned=False,
+                source="live_efforts.build_ambient_live_efforts_for_agent",
+                volatility="turn",
+            ),
+        )
+        return candidate_dynamic_parts, candidate_dynamic_prompt, candidate_estimated, index_text
+
+    def _collect_turn_referenced_conversation_count(self, request: ContextAssemblyRequest) -> int:
+        seen: set[str] = set()
+        incoming = request.incoming_content
+        for ref in getattr(incoming, "referenced_conversations", None) or ():
+            cid = str(getattr(ref, "conversation_id", "") or "").strip()
+            if cid:
+                seen.add(cid)
+        task_id = request.execution_task_id or getattr(incoming, "task_id", None)
+        for ref in (
+            *latest_recovery_interrupt_referenced_conversations(self.task_manager, task_id),
+            *latest_answer_referenced_conversations(self.task_manager, task_id),
+        ):
+            cid = str(
+                ref.get("conversation_id", "")
+                if isinstance(ref, Mapping)
+                else getattr(ref, "conversation_id", "")
+            ).strip()
+            if cid:
+                seen.add(cid)
+        return len(seen)
+
+    def _attach_layer5_thread_references(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        is_memory_review_task: bool,
+        hard_limit: Optional[int],
+        soft_limit: Optional[int],
+        stable_prompt: str,
+        history_tokens: int,
+        current_user_block: str,
+        dynamic_parts: list[str],
+        dynamic_prompt: str,
+        estimated_tokens: int,
+        insert_dynamic_idx: int,
+        insert_section_idx: int,
+        current_request_context: str,
+        provider_prompt_suffix: str,
+        sections: list[ContextSection],
+    ) -> tuple[list[str], str, int, str]:
+        """Attach Layer-5 Thread Reference Cards AFTER Layer-3 history projection within remaining headroom."""
+        if is_memory_review_task:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        ref_count = self._collect_turn_referenced_conversation_count(request)
+        if ref_count <= 0:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        reserve_warning = 180 if (hard_limit is not None and soft_limit is not None) else 0
+        warning_headroom = (
+            reserve_warning
+            if (
+                hard_limit is not None
+                and soft_limit is not None
+                and estimated_tokens >= soft_limit
+            )
+            else 0
+        )
+        effective_budget = DEFAULT_THREAD_REFERENCES_MAX_TOKENS
+        if hard_limit is not None:
+            remaining = max(0, hard_limit - estimated_tokens - warning_headroom)
+            effective_budget = min(effective_budget, max(MIN_THREAD_REFERENCES_HEADROOM_TOKENS, remaining))
+
+        cards_text = self.adapters.build_thread_reference_cards(request, effective_budget)
+        if not cards_text:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        candidate_dynamic_parts = [
+            *dynamic_parts[:insert_dynamic_idx],
+            cards_text,
+            *dynamic_parts[insert_dynamic_idx:],
+        ]
+        candidate_dynamic_prompt = self._build_prompt(
+            candidate_dynamic_parts,
+            final_text=current_request_context,
+            suffix_text=provider_prompt_suffix,
+        )
+        candidate_estimated = self._estimate_layered_tokens(
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_prompt=candidate_dynamic_prompt,
+        )
+        effective_ceiling = hard_limit
+        if (
+            effective_ceiling is not None
+            and soft_limit is not None
+            and candidate_estimated >= soft_limit
+        ):
+            effective_ceiling = effective_ceiling - reserve_warning
+        if effective_ceiling is not None and candidate_estimated > effective_ceiling:
+            # Always keep a short fixed notice so the model knows threads were attached.
+            notice_text = format_budget_omitted_notice(ref_count)
+            fallback_text = notice_text if len(cards_text) > len(notice_text) else cards_text
+            self.logger.warning(
+                "Layer-5 thread reference cards exceeded remaining context headroom; keeping fixed notice. "
+                "event=thread_reference_cards_budget_omitted ref_count=%d estimated=%d ceiling=%d",
+                ref_count,
+                candidate_estimated,
+                effective_ceiling,
+            )
+            notice_parts = [
+                *dynamic_parts[:insert_dynamic_idx],
+                fallback_text,
+                *dynamic_parts[insert_dynamic_idx:],
+            ]
+            notice_prompt = self._build_prompt(
+                notice_parts,
+                final_text=current_request_context,
+                suffix_text=provider_prompt_suffix,
+            )
+            notice_est = self._estimate_layered_tokens(
+                stable_prompt=stable_prompt,
+                history_tokens=history_tokens,
+                current_user_block=current_user_block,
+                dynamic_prompt=notice_prompt,
+            )
+            if hard_limit is not None and notice_est > hard_limit:
+                self.logger.warning(
+                    "Layer-5 omitted-references notice also exceeded hard context limit and was dropped. "
+                    "event=thread_reference_cards_notice_dropped_hard_limit ref_count=%d notice_est=%d hard_limit=%d",
+                    ref_count,
+                    notice_est,
+                    hard_limit,
+                )
+                return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+            cards_text = fallback_text
+            candidate_dynamic_parts = notice_parts
+            candidate_dynamic_prompt = notice_prompt
+            candidate_estimated = notice_est
+
+        sections.insert(
+            insert_section_idx,
+            self._section(
+                name="referenced_thread_cards",
+                text=cards_text,
+                priority=89,
+                pinned=False,
+                source="thread_references.build_thread_reference_cards_for_agent",
+                volatility="turn",
+            ),
+        )
+        return candidate_dynamic_parts, candidate_dynamic_prompt, candidate_estimated, cards_text
 
     def _window(self) -> Optional[int]:
         """The context window of the model the current turn uses (``turn_context_window``), else the team's."""

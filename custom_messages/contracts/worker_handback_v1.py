@@ -34,6 +34,7 @@ HANDBACK_REQUEST_FIELDS: Final[frozenset[str]] = frozenset(
         "attachments",
         "replied_message",
         "knowledge_view",
+        "referenced_conversations",
     }
 )
 # Why a worker winds down and hands work back (``WorkerLeaseLossEvidenceV1.cause``).

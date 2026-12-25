@@ -5,11 +5,11 @@ from __future__ import annotations
 from custom_messages.wire import models
 from custom_messages.wire.spec import KindSpec, StateSpec, TokenBinding
 
-PROTOCOL = '1.6'
+PROTOCOL = '1.7'
 # The digest of the contract these files were generated from: informational for released
 # labels, and compared with a peer's while the label ends in -pre (README, "Versions").
 # Generated files are not contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '5d3aead6850c1b23cc85c04907e15028b603e2b6a3784f17d0d79621c3f0f463'
+CONTRACT_SHA256 = 'dbd4b6e7048bc987177809844c1da72b0f43c796af31ed488f7d054bd3eb6aff'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -3746,7 +3746,7 @@ KINDS: dict[str, KindSpec] = {
         authority='optional',
         authority_by_target={},
         authority_binding=(TokenBinding(type='root_task', at=None, senders=('gateway', 'lead_host', 'team_services', 'worker_host')),),
-        body_rules=({'unique': '/body/selected_choice_ids'}, {'unique': '/body/attachments', 'by': 'attachment_id'}, {'any_of': ['/body/text', '/body/text_file', '/body/selected_choice_ids', '/body/decision', '/body/attachments']}),
+        body_rules=({'unique': '/body/selected_choice_ids'}, {'unique': '/body/attachments', 'by': 'attachment_id'}, {'unique': '/body/referenced_conversations', 'by': 'conversation_id'}, {'any_of': ['/body/text', '/body/text_file', '/body/selected_choice_ids', '/body/decision', '/body/attachments']}),
         execution_slot=True,
         accepted_while_paused=False,
         priority='high',
@@ -3755,7 +3755,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='question_answered',
         wakes_model='always',
         rendering='full',
-        body_shape={'properties': {'question_id': None, 'task_id': None, 'text': None, 'text_file': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'selected_choice_ids': {'items': None}, 'decision': None, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'knowledge_view': {'properties': {'page': None, 'revision': None, 'title': None, 'section_heading': None, 'section_slug': None, 'section_pinned': None, 'blocks_in_view': {'items': {'properties': {'id': None, 'label': None}}}, 'selection': {'properties': {'text': None, 'block_id': None, 'char_count': None, 'shortened': None}}}}, 'passed_on': {'properties': {'from': None, 'original_message_id': None}}, 'peer_edge': {'properties': {'root_task_id': None, 'topology': None, 'sender_agent_type': None, 'target_agent_type': None, 'finding_refs': {'items': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}},
+        body_shape={'properties': {'question_id': None, 'task_id': None, 'text': None, 'text_file': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'selected_choice_ids': {'items': None}, 'decision': None, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'knowledge_view': {'properties': {'page': None, 'revision': None, 'title': None, 'section_heading': None, 'section_slug': None, 'section_pinned': None, 'blocks_in_view': {'items': {'properties': {'id': None, 'label': None}}}, 'selection': {'properties': {'text': None, 'block_id': None, 'char_count': None, 'shortened': None}}}}, 'referenced_conversations': {'items': {'properties': {'conversation_id': None}}}, 'passed_on': {'properties': {'from': None, 'original_message_id': None}}, 'peer_edge': {'properties': {'root_task_id': None, 'topology': None, 'sender_agent_type': None, 'target_agent_type': None, 'finding_refs': {'items': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}},
         reply_shape=None,
         verification='standard',
     ),
@@ -3949,7 +3949,7 @@ KINDS: dict[str, KindSpec] = {
         authority='optional',
         authority_by_target={'pool': 'none'},
         authority_binding=(TokenBinding(type='root_task', at='/body/work/root_task_id', senders=('gateway', 'lead_host', 'worker_host', 'scheduler', 'team_services')),),
-        body_rules=(),
+        body_rules=({'unique': '/body/referenced_conversations', 'by': 'conversation_id'},),
         execution_slot=True,
         accepted_while_paused=False,
         priority='normal',
@@ -3958,7 +3958,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='task_held',
         wakes_model='always',
         rendering='full',
-        body_shape={'properties': {'task_id': None, 'target': {'one_of': 'kind', 'variants': {'agent': {'properties': {'kind': None, 'id': None}}, 'pool': {'properties': {'kind': None, 'id': None}}, 'edge': {'properties': {'kind': None, 'id': None}}}}, 'work': {'properties': {'origin': None, 'reply_to': {'one_of': 'target', 'variants': {'agent': {'properties': {'target': None, 'id': None}}, 'edge': {'properties': {'target': None, 'id': None}}}}, 'root_task_id': None, 'parent_task_id': None, 'conversation_id': None, 'follows_task_id': None, 'objective_id': None, 'time_zone': None, 'delivery_ref': None, 'delivery_mode': None, 'started_on_purpose': None, 'parallel_thread': None, 'topology': None, 'intent': {'properties': {'version': None, 'text': None}}, 'root_request': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'deadline': {'properties': {'at': None, 'rule': None}}, 'expected_offline_until': None, 'decisions_ahead': {'items': {'properties': {'decision_id': None, 'kind': None}}}, 'peer_person': {'properties': {'installation': None, 'person_ref': None, 'display_name': None}}, 'outside_party': {'properties': {'adapter_id': None, 'party_id': None, 'protocol': None, 'display_name': None}}, 'delegation_limits': {'properties': {'max_depth': None, 'max_children': None, 'allowed_agent_types': {'items': None}}}, 'nested_chain': {'items': {'properties': {'task_id': None, 'agent_id': None, 'agent_type': None, 'agent_role': None}}}}}, 'instructions': None, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'knowledge_view': {'properties': {'page': None, 'revision': None, 'title': None, 'section_heading': None, 'section_slug': None, 'section_pinned': None, 'blocks_in_view': {'items': {'properties': {'id': None, 'label': None}}}, 'selection': {'properties': {'text': None, 'block_id': None, 'char_count': None, 'shortened': None}}}}, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'reassignment': {'properties': {'handback_id': None, 'prior_holder': None, 'prior_disposition': None, 'interruption_count': None, 'interrupted_at': None, 'actions': {'items': {'properties': {'action_id': None, 'action_type': None, 'summary': None, 'state': None}}}, 'checkpoint': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'ledger': {'properties': {'plan': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'checkpoint': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'history_summary': None, 'delegations': {'items': {'properties': {'task_id': None, 'number': None, 'holder': None, 'state': None}}}, 'questions': {'items': {'properties': {'question_id': None, 'number': None, 'purpose': None}}}, 'assumptions': {'items': {'properties': {'assumption_id': None, 'text': None, 'affects': {'items': None}}}}, 'held_actions': {'items': {'properties': {'action_id': None, 'action_type': None, 'summary': None, 'state': None}}}, 'counters': {'properties': {'subtask': None, 'question': None, 'attachment': None, 'report': None}}}}}}}},
+        body_shape={'properties': {'task_id': None, 'target': {'one_of': 'kind', 'variants': {'agent': {'properties': {'kind': None, 'id': None}}, 'pool': {'properties': {'kind': None, 'id': None}}, 'edge': {'properties': {'kind': None, 'id': None}}}}, 'work': {'properties': {'origin': None, 'reply_to': {'one_of': 'target', 'variants': {'agent': {'properties': {'target': None, 'id': None}}, 'edge': {'properties': {'target': None, 'id': None}}}}, 'root_task_id': None, 'parent_task_id': None, 'conversation_id': None, 'follows_task_id': None, 'objective_id': None, 'time_zone': None, 'delivery_ref': None, 'delivery_mode': None, 'started_on_purpose': None, 'parallel_thread': None, 'topology': None, 'intent': {'properties': {'version': None, 'text': None}}, 'root_request': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'deadline': {'properties': {'at': None, 'rule': None}}, 'expected_offline_until': None, 'decisions_ahead': {'items': {'properties': {'decision_id': None, 'kind': None}}}, 'peer_person': {'properties': {'installation': None, 'person_ref': None, 'display_name': None}}, 'outside_party': {'properties': {'adapter_id': None, 'party_id': None, 'protocol': None, 'display_name': None}}, 'delegation_limits': {'properties': {'max_depth': None, 'max_children': None, 'allowed_agent_types': {'items': None}}}, 'nested_chain': {'items': {'properties': {'task_id': None, 'agent_id': None, 'agent_type': None, 'agent_role': None}}}}}, 'instructions': None, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'knowledge_view': {'properties': {'page': None, 'revision': None, 'title': None, 'section_heading': None, 'section_slug': None, 'section_pinned': None, 'blocks_in_view': {'items': {'properties': {'id': None, 'label': None}}}, 'selection': {'properties': {'text': None, 'block_id': None, 'char_count': None, 'shortened': None}}}}, 'referenced_conversations': {'items': {'properties': {'conversation_id': None}}}, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'reassignment': {'properties': {'handback_id': None, 'prior_holder': None, 'prior_disposition': None, 'interruption_count': None, 'interrupted_at': None, 'actions': {'items': {'properties': {'action_id': None, 'action_type': None, 'summary': None, 'state': None}}}, 'checkpoint': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'ledger': {'properties': {'plan': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'checkpoint': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'history_summary': None, 'delegations': {'items': {'properties': {'task_id': None, 'number': None, 'holder': None, 'state': None}}}, 'questions': {'items': {'properties': {'question_id': None, 'number': None, 'purpose': None}}}, 'assumptions': {'items': {'properties': {'assumption_id': None, 'text': None, 'affects': {'items': None}}}}, 'held_actions': {'items': {'properties': {'action_id': None, 'action_type': None, 'summary': None, 'state': None}}}, 'counters': {'properties': {'subtask': None, 'question': None, 'attachment': None, 'report': None}}}}}}}},
         reply_shape=None,
         verification='standard',
     ),
@@ -4007,7 +4007,7 @@ KINDS: dict[str, KindSpec] = {
         authority='optional',
         authority_by_target={},
         authority_binding=(TokenBinding(type='root_task', at=None, senders=None),),
-        body_rules=(),
+        body_rules=({'unique': '/body/action/referenced_conversations', 'by': 'conversation_id'},),
         execution_slot=False,
         accepted_while_paused=True,
         priority='high',
@@ -4016,7 +4016,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='steering_received',
         wakes_model={'by': 'action.type', 'values': {'hold': 'never', 'guidance': 'always', 'release': 'never'}},
         rendering='full',
-        body_shape={'properties': {'task_id': None, 'steer_id': None, 'person_steering_id': None, 'action': {'one_of': 'type', 'variants': {'hold': {'properties': {'type': None}}, 'guidance': {'properties': {'type': None, 'source': None, 'text': None, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'knowledge_view': {'properties': {'page': None, 'revision': None, 'title': None, 'section_heading': None, 'section_slug': None, 'section_pinned': None, 'blocks_in_view': {'items': {'properties': {'id': None, 'label': None}}}, 'selection': {'properties': {'text': None, 'block_id': None, 'char_count': None, 'shortened': None}}}}}}, 'release': {'properties': {'type': None}}}}}},
+        body_shape={'properties': {'task_id': None, 'steer_id': None, 'person_steering_id': None, 'action': {'one_of': 'type', 'variants': {'hold': {'properties': {'type': None}}, 'guidance': {'properties': {'type': None, 'source': None, 'text': None, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'knowledge_view': {'properties': {'page': None, 'revision': None, 'title': None, 'section_heading': None, 'section_slug': None, 'section_pinned': None, 'blocks_in_view': {'items': {'properties': {'id': None, 'label': None}}}, 'selection': {'properties': {'text': None, 'block_id': None, 'char_count': None, 'shortened': None}}}}, 'referenced_conversations': {'items': {'properties': {'conversation_id': None}}}}}, 'release': {'properties': {'type': None}}}}}},
         reply_shape=None,
         verification='standard',
     ),
@@ -4297,7 +4297,7 @@ KINDS: dict[str, KindSpec] = {
         authority='required',
         authority_by_target={},
         authority_binding=(TokenBinding(type='command', at='/body/steer_id', senders=None),),
-        body_rules=(),
+        body_rules=({'unique': '/body/referenced_conversations', 'by': 'conversation_id'},),
         execution_slot=False,
         accepted_while_paused=True,
         priority='high',
@@ -4306,7 +4306,7 @@ KINDS: dict[str, KindSpec] = {
         ledger='none',
         wakes_model='never',
         rendering='none',
-        body_shape={'properties': {'steer_id': None, 'task_id': None, 'text': None, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'knowledge_view': {'properties': {'page': None, 'revision': None, 'title': None, 'section_heading': None, 'section_slug': None, 'section_pinned': None, 'blocks_in_view': {'items': {'properties': {'id': None, 'label': None}}}, 'selection': {'properties': {'text': None, 'block_id': None, 'char_count': None, 'shortened': None}}}}}},
+        body_shape={'properties': {'steer_id': None, 'task_id': None, 'text': None, 'attachments': {'items': {'properties': {'attachment_id': None, 'blob': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'kind': None, 'caption': None}}}, 'replied_message': {'properties': {'author': None, 'author_name': None, 'text': None, 'shortened': None, 'quoted_text': None, 'sent_at': None}}, 'knowledge_view': {'properties': {'page': None, 'revision': None, 'title': None, 'section_heading': None, 'section_slug': None, 'section_pinned': None, 'blocks_in_view': {'items': {'properties': {'id': None, 'label': None}}}, 'selection': {'properties': {'text': None, 'block_id': None, 'char_count': None, 'shortened': None}}}}, 'referenced_conversations': {'items': {'properties': {'conversation_id': None}}}}},
         reply_shape={'one_of': 'outcome', 'variants': {'ok': {'properties': {'outcome': None, 'state': None, 'holds_sent': None, 'duplicate': None}}, 'not_started': {'properties': {'outcome': None, 'message': None}}, 'request_finished': {'properties': {'outcome': None, 'message': None}}, 'feature_off': {'properties': {'outcome': None, 'message': None}}, 'not_allowed': {'properties': {'outcome': None, 'message': None}}}},
         verification='standard',
     ),

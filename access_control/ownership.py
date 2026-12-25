@@ -92,6 +92,10 @@ from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
 from ua_kernel.person_roles import is_administrator, normalized_roles
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.conversation_reference_v1 import (
+    ConversationReferenceV1,
+    encode_referenced_conversations,
+)
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeView,
     encode_knowledge_view,
@@ -159,6 +163,7 @@ _ALLOWED_REQUEST_FIELDS = frozenset(
         "attachments",
         "replied_message",
         "knowledge_view",
+        "referenced_conversations",
     }
 )
 REQUEST_RUNTIME_ONLY_FIELDS: tuple[str, ...] = tuple(
@@ -508,17 +513,27 @@ def _vouched_knowledge_view(view: KnowledgeView | None) -> dict[str, Any] | None
     return encode_knowledge_view(view)
 
 
+def _vouched_referenced_conversations(
+    references: Sequence[ConversationReferenceV1] | None,
+) -> list[dict[str, str]] | None:
+    """Canonical JSON list of ``references`` via ``encode_referenced_conversations`` (None when empty)."""
+
+    return encode_referenced_conversations(references)
+
+
 def request_context_id(task: Task, *, conversation_id: str | None = None) -> str:
     """The id of the signed context the gateway issues for the new request ``task`` (``task_request_access``, ``sent_files_access``).
 
     Names the request by ``task.task_id`` and digests its text
     (``problem_statement``), canonical ``replied_message`` (via the shared wire
     encode/decode pair), optional canonical ``knowledge_view`` (included only when
-    present so requests without one keep the exact pre-1.4 digest),
+    present so requests without one keep the exact pre-1.4 digest), optional
+    canonical ``referenced_conversations`` (included only when non-empty so
+    requests without references keep the exact pre-1.7 digest),
     ``conversation_id`` (``work.conversation_id``), and file records as the gateway
     sent them. A context reused on another task id or conversation, or on the same
-    task id with altered text, replied message, knowledge view, or files, never
-    matches.
+    task id with altered text, replied message, knowledge view, referenced
+    conversations, or files, never matches.
     """
 
     extra: dict[str, Any] = {
@@ -529,6 +544,9 @@ def request_context_id(task: Task, *, conversation_id: str | None = None) -> str
     vouched_view = _vouched_knowledge_view(task.knowledge_view)
     if vouched_view is not None:
         extra["knowledge_view"] = vouched_view
+    vouched_refs = _vouched_referenced_conversations(task.referenced_conversations)
+    if vouched_refs is not None:
+        extra["referenced_conversations"] = vouched_refs
     return _message_context_id(
         _REQUEST_MESSAGE,
         task.task_id,
@@ -543,12 +561,19 @@ def answer_context_id(answer: TaskQuery) -> str:
     It names the message by the question it answers (``task_query_id``): the
     gateway sends at most one answer per question
     (``GatewayPendingQuestions.claim_answer``), and a resend of that answer
-    carries the same id and files. Covers canonical ``knowledge_view`` only when
-    present so answers without one keep the exact pre-1.4 digest.
+    carries the same id and files. Covers canonical ``knowledge_view`` and
+    ``referenced_conversations`` only when present so answers without them keep
+    their exact prior digest.
     """
 
+    extra_fields: dict[str, Any] = {}
     vouched_view = _vouched_knowledge_view(answer.knowledge_view)
-    extra = {"knowledge_view": vouched_view} if vouched_view is not None else None
+    if vouched_view is not None:
+        extra_fields["knowledge_view"] = vouched_view
+    vouched_refs = _vouched_referenced_conversations(answer.referenced_conversations)
+    if vouched_refs is not None:
+        extra_fields["referenced_conversations"] = vouched_refs
+    extra = extra_fields or None
     return _message_context_id(_ANSWER_MESSAGE, answer.task_query_id, answer.attachments, extra=extra)
 
 

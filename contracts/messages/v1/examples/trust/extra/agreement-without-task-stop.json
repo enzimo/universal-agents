@@ -1,6 +1,6 @@
 {
   "record": "agreement",
-  "protocol": "1.6",
+  "protocol": "1.7",
   "key": "agreement.install_peer",
   "writer": {
     "type": "authority",
@@ -30,5 +30,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "txkLE7Sw3E2sv099vQx6wLC_stB-6NdCAtXXyigbUe0",
-  "signature": "L6MgUlQ7v1ATsSt5vkSr5CsWKhAkoZWYSwiRGB_KdZQa4HJIM11279oFBZYMrzUM-EziKTpYKUYU_SA3RhFbAA"
+  "signature": "2inWkBAGWNXmZZ4OmkyuVc0SkTKXParw85bey0pvYZCSm3YdqWeDftKEY0kUkJ6z8q7z_QDaa8aEB48TpP07CQ"
 }

@@ -73,6 +73,13 @@
     "knowledge_view": {
       "$ref": "../common.schema.json#/$defs/knowledge_view"
     },
+    "referenced_conversations": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/conversation_reference"
+      },
+      "maxItems": 5
+    },
     "attachments": {
       "type": "array",
       "items": {

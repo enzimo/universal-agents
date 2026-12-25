@@ -361,6 +361,55 @@ class ConversationStore:
             owner_canonical_user_id=owner_canonical_user_id,
         )
 
+    def search_past_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        query: str = "",
+        tags: Optional[Sequence[str]] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        return self._repository.search_past_threads(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            query=query,
+            tags=tags,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+
+    def list_recent_threads_for_person(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        exclude_conversation_id: Optional[str] = None,
+        recent_since_utc: Optional[str] = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        return self._repository.list_recent_threads_for_person(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            exclude_conversation_id=exclude_conversation_id,
+            recent_since_utc=recent_since_utc,
+            limit=limit,
+        )
+
+    def get_thread_reference_snapshot(
+        self,
+        conversation_id: str,
+        *,
+        recent_turns_limit: int = 2,
+    ) -> Optional[dict[str, Any]]:
+        return self._repository.get_thread_reference_snapshot(
+            conversation_id,
+            recent_turns_limit=recent_turns_limit,
+        )
+
     def get_conversation_turns(
         self,
         *,

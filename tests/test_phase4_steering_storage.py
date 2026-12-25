@@ -1188,6 +1188,7 @@ def test_steering_sessions_upgrade_from_v010_sqlite_adds_knowledge_view_column(
                 str(row[1]) for row in raw_conn.execute(f"PRAGMA table_info({TEAM_STEERING_SESSIONS_TABLE})")
             }
             assert "knowledge_view_json" not in cols_before
+            assert "referenced_conversations_json" not in cols_before
             raw_conn.execute(
                 f"""INSERT INTO {TEAM_STEERING_SESSIONS_TABLE} (
                         team_id, person_steering_id, root_task_id, request_id, lead_agent_id,
@@ -1217,18 +1218,27 @@ def test_steering_sessions_upgrade_from_v010_sqlite_adds_knowledge_view_column(
         and "knowledge_view_json" in rec.getMessage()
         for rec in caplog.records
     )
+    assert any(
+        "event=storage_column_added" in rec.getMessage()
+        and TEAM_STEERING_SESSIONS_TABLE in rec.getMessage()
+        and "referenced_conversations_json" in rec.getMessage()
+        for rec in caplog.records
+    )
 
     with repo._connect() as conn:
         cols_after = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({TEAM_STEERING_SESSIONS_TABLE})")}
     assert "knowledge_view_json" in cols_after
+    assert "referenced_conversations_json" in cols_after
 
     old_session = repo.get_steering_session(TEAM, "ps_old")
     assert old_session is not None
     assert old_session.text == "Old steering text"
     assert old_session.knowledge_view is None
     assert old_session.knowledge_view_json is None
+    assert old_session.referenced_conversations == ()
+    assert old_session.referenced_conversations_json is None
 
-    # A new session written after upgrade persists and reads back knowledge_view cleanly.
+    # A new session written after upgrade persists and reads back knowledge_view and referenced_conversations cleanly.
     _seed_claimed_task(repo, task_id="root_new", root_task_id="root_new", parent_task_id=None, holder_agent_id="lead_1")
     view_payload = {
         "page": "team/runbook",
@@ -1237,6 +1247,7 @@ def test_steering_sessions_upgrade_from_v010_sqlite_adds_knowledge_view_column(
         "section_heading": "Rollback",
         "section_slug": "rollback",
     }
+    refs_payload = [{"conversation_id": "conv_prior_1"}, {"conversation_id": "conv_prior_2"}]
     repo.accept_person_steering_session(
         team_id=TEAM,
         task_id="root_new",
@@ -1248,6 +1259,7 @@ def test_steering_sessions_upgrade_from_v010_sqlite_adds_knowledge_view_column(
         attachments=(),
         replied_message=None,
         knowledge_view=view_payload,
+        referenced_conversations=refs_payload,
         command_outcome=_outcome("ps_new"),
         now=T0,
         plan_builder=lambda _root, _subs: SteeringSessionPlan(
@@ -1264,6 +1276,7 @@ def test_steering_sessions_upgrade_from_v010_sqlite_adds_knowledge_view_column(
     new_session = repo.get_steering_session(TEAM, "ps_new")
     assert new_session is not None
     assert new_session.knowledge_view == view_payload
+    assert new_session.referenced_conversations == tuple(refs_payload)
 
 
 def test_ensure_team_steering_schema_postgres_adds_knowledge_view_before_indexes(
@@ -1301,6 +1314,11 @@ def test_ensure_team_steering_schema_postgres_adds_knowledge_view_before_indexes
                 return _FakeCursor(existing_cols)
             if "ALTER TABLE team_services_steering_sessions ADD COLUMN IF NOT EXISTS knowledge_view_json" in normalized:
                 existing_cols.append(("knowledge_view_json",))
+            if (
+                "ALTER TABLE team_services_steering_sessions ADD COLUMN IF NOT EXISTS referenced_conversations_json"
+                in normalized
+            ):
+                existing_cols.append(("referenced_conversations_json",))
             return _FakeCursor([])
 
     conn = _FakePgConn()
@@ -1312,16 +1330,29 @@ def test_ensure_team_steering_schema_postgres_adds_knowledge_view_before_indexes
         for i, sql in enumerate(executed_sql)
         if sql == f"ALTER TABLE {TEAM_STEERING_SESSIONS_TABLE} ADD COLUMN IF NOT EXISTS knowledge_view_json TEXT"
     )
+    alter_refs_idx = next(
+        i
+        for i, sql in enumerate(executed_sql)
+        if sql
+        == f"ALTER TABLE {TEAM_STEERING_SESSIONS_TABLE} ADD COLUMN IF NOT EXISTS referenced_conversations_json TEXT"
+    )
     first_index_idx = next(
         i
         for i, sql in enumerate(executed_sql)
         if sql.startswith(f"CREATE INDEX IF NOT EXISTS idx_{TEAM_STEERING_SESSIONS_TABLE}_")
     )
     assert alter_idx < first_index_idx
+    assert alter_refs_idx < first_index_idx
     assert any(
         "event=storage_column_added" in rec.getMessage()
         and TEAM_STEERING_SESSIONS_TABLE in rec.getMessage()
         and "knowledge_view_json" in rec.getMessage()
+        for rec in caplog.records
+    )
+    assert any(
+        "event=storage_column_added" in rec.getMessage()
+        and TEAM_STEERING_SESSIONS_TABLE in rec.getMessage()
+        and "referenced_conversations_json" in rec.getMessage()
         for rec in caplog.records
     )
 

@@ -90,6 +90,7 @@ READONLY_SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset(
         "get_conversation_turns",
         "get_conversation_summary",
         "get_conversation_context_slice",
+        "search_past_threads",
         "list_context_epochs",
         "get_context_epoch",
         "read_memory_facts",
@@ -400,6 +401,21 @@ def _classify_inner_call_taint(
             "inspect_tool_result_artifact",
             tool_input=tool_input,
             tool_result=tool_value,
+            known_mcp_prefixes=known_mcp_prefixes,
+        )
+        if is_ext:
+            return True, [f"readonly_subagent:{src}" for src in sources]
+        return False, []
+    if tool_name in ("search_past_threads", "get_conversation_turns"):
+        classified_result = (
+            tool_value
+            if ok
+            else {"status": "error", "content": [{"text": str(tool_value)}]}
+        )
+        is_ext, sources = classify_tool_call(
+            tool_name,
+            tool_input=tool_input,
+            tool_result=classified_result,
             known_mcp_prefixes=known_mcp_prefixes,
         )
         if is_ext:
