@@ -1,0 +1,683 @@
+"""Tests for custom_agents/dream_cue_learning.py and custom_agents/dream_recall_ranker.py."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import math
+import os
+from pathlib import Path
+from typing import Iterator, Sequence
+from uuid import uuid4
+
+import pytest
+
+from custom_agents.dream_cue_learning import (
+    cosine_similarity_int8,
+    dequantize_embedding_int8,
+    harvest_word_cues,
+    is_high_entropy_or_secret_like,
+    l2_normalize,
+    quantize_embedding_int8,
+)
+from custom_agents.dream_recall_ranker import (
+    BAYESIAN_PRIOR_MEAN,
+    BAYESIAN_PRIOR_STD,
+    BAYESIAN_PRIOR_STRENGTH,
+    BM25_FUSION_WEIGHT,
+    DEFAULT_MAX_CACHED_OWNERS,
+    DreamRecallRanker,
+)
+from storage.config import StorageSettings, resolve_storage_settings
+from storage.conversation_repository import create_conversation_repository
+from storage.dream_topic_repository import (
+    DreamCueInput,
+    DreamDecisionMutation,
+    DreamScopeError,
+    DreamTopicRepository,
+    create_dream_topic_repository,
+)
+from storage.history_cleanup_repository import (
+    HistoryCleanupPlanV1,
+    HistoryCleanupRepository,
+    select_conversation_turns,
+)
+from storage.person_departure_repository import PersonDepartureRepository
+
+TEAM = "team_dream_ranker"
+ALICE = "alice_ranker"
+BOB = "bob_ranker"
+NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _iso(offset_hours: float = 0.0) -> str:
+    return (NOW + timedelta(hours=offset_hours)).isoformat()
+
+
+@contextmanager
+def _postgres_storage() -> Iterator[StorageSettings]:
+    from psycopg.conninfo import make_conninfo
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is required for SQLite-vs-PostgreSQL ranker parity test")
+    schema = "dream_ranker_test_" + uuid4().hex
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        conn.commit()
+    try:
+        yield resolve_storage_settings(
+            {
+                "backend": "postgres",
+                "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")},
+            }
+        )
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+            conn.commit()
+
+
+def _sqlite_settings(tmp_path: Path, name: str = "ranker.db") -> StorageSettings:
+    return resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / name)}})
+
+
+def _seed_turn(
+    settings: StorageSettings,
+    artifacts_dir: Path,
+    *,
+    person: str,
+    conversation_id: str,
+    text: str,
+    offset_hours: float = -24.0,
+) -> None:
+    conv_repo = create_conversation_repository(settings, artifacts_dir=artifacts_dir)
+    conv_repo.ensure_thread(
+        conversation_id=conversation_id,
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        requester_name=person,
+        requester_id=person,
+        root_task_id=f"{conversation_id}_t1",
+        subject_preview=text[:80],
+        owner_canonical_user_id=person,
+    )
+    tid = f"{conversation_id}_t1"
+    conv_repo.append_turn(
+        conversation_id=conversation_id,
+        task_id=tid,
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=person,
+        requester_id=person,
+        requester_type="user_req",
+        correlation_id=f"corr_{tid}",
+        problem_text=text,
+        task_status="completed",
+        owner_canonical_user_id=person,
+    )
+    conv_repo.update_turn_completion(
+        task_id=tid,
+        task_status="completed",
+        final_answer_text="done",
+        turn_summary_text="done",
+    )
+    ts = _iso(offset_hours)
+    with conv_repo._connect() as conn:
+        conn.begin_write()
+        b = conv_repo._dialect.bind
+        conn.execute(
+            f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} "
+            f"WHERE conversation_id = {b} AND task_id = {b}",
+            (ts, ts, conversation_id, tid),
+        )
+        conn.commit()
+
+
+def _commit_topic(
+    settings: StorageSettings,
+    art_dir: Path,
+    repo: DreamTopicRepository,
+    *,
+    owner: str,
+    conv_id: str,
+    title: str,
+    summary: str,
+    tags: Sequence[str] = (),
+    decisions: Sequence[tuple[str, str]] = (),
+    cues: Sequence[tuple[str, str, float]] = (),
+    embedding_vec: Sequence[float] | None = None,
+    external_content_tainted: bool = False,
+) -> tuple[str, str]:
+    _seed_turn(settings, art_dir, person=owner, conversation_id=conv_id, text=f"{title}: {summary}")
+    kwargs: dict = {}
+    if embedding_vec is not None:
+        raw, scale, dim = quantize_embedding_int8(embedding_vec)
+        ver = repo.get_index_version(team_id=TEAM, owner_scope_key=owner)
+        kwargs["card_embedding"] = raw
+        kwargs["card_embedding_scale"] = scale
+        kwargs["card_embedding_dim"] = dim
+        kwargs["expected_index_version"] = ver.token if ver is not None else ("", 0)
+    res = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=owner,
+        conversation_id=conv_id,
+        turn_indices=[1],
+        topic_id=None,
+        create_title=title,
+        episode_title=title,
+        episode_summary=summary,
+        tags=tags,
+        external_content_tainted=external_content_tainted,
+        taint_sources=("web_fetch",) if external_content_tainted else (),
+        decisions=[
+            DreamDecisionMutation(
+                decision_key=dk,
+                decision_text=dt,
+                source_conversation_id=conv_id,
+                source_turn_index=1,
+            )
+            for dk, dt in decisions
+        ],
+        cues=[
+            DreamCueInput(
+                cue_word=word,
+                origin=origin,
+                weight=weight,
+                source_conversation_id=conv_id,
+                source_turn_index=1,
+            )
+            for word, origin, weight in cues
+        ],
+        **kwargs,
+    )
+    assert res.committed and res.topic_id and res.episode_id
+    return res.topic_id, res.episode_id
+
+
+def _seed_corpus_12(settings: StorageSettings, art_dir: Path, repo: DreamTopicRepository) -> dict[str, str]:
+    """Seed 12 realistic personal topics with embeddings, decisions, and cues."""
+
+    specs = [
+        ("Postgres Connection Pooling", "Tune pgbouncer idle connection limits for checkout latency.", ("postgres", "infra"), [("pool", "Max 8 idle connections")], [("pgbouncer", "confirmed", 1.5)], [0.95, 0.15, 0.05, 0.02]),
+        ("Postgres Backup Retention", "Keep 30 daily wal-g snapshots in object storage.", ("postgres", "ops"), [("retention", "30 daily snapshots")], [("walg", "dream", 1.0)], [0.85, 0.25, 0.10, 0.05]),
+        ("Billing Invoice Reconciliation", "Nightly ledger reconciliation with Stripe webhook replay.", ("billing", "finance"), [("currency", "Bill in USD")], [("stripe", "confirmed", 1.5)], [0.10, 0.92, 0.12, 0.04]),
+        ("Billing Tax Compliance", "Calculate VAT for EU invoice lines automatically.", ("billing", "tax"), [], [("vatcalc", "dream", 1.0)], [0.12, 0.84, 0.20, 0.08]),
+        ("Kubernetes Ingress Migration", "Move ingress controllers from nginx to envoy gateway.", ("k8s", "networking"), [("ingress", "Use Envoy Gateway")], [("envoy", "confirmed", 1.5)], [0.05, 0.12, 0.96, 0.10]),
+        ("Kubernetes Pod Autoscaling", "Scale worker deployments based on queue depth metrics.", ("k8s", "scaling"), [], [("hpa", "dream", 1.0)], [0.08, 0.15, 0.88, 0.18]),
+        ("OAuth Session Rotation", "Rotate Ed25519 JWT signing keys every 24 hours.", ("auth", "security"), [("jwt", "Ed25519 24h rotation")], [("ed25519", "confirmed", 1.5)], [0.04, 0.06, 0.14, 0.95]),
+        ("OAuth Device Flow", "Support headless CLI login via device authorization grant.", ("auth", "cli"), [], [("deviceflow", "dream", 1.0)], [0.09, 0.08, 0.18, 0.87]),
+        ("Observability Tracing Budget", "Sample 10 percent of spans in production OpenTelemetry collector.", ("otel", "observability"), [], [("opentelemetry", "dream", 1.0)], [0.35, 0.30, 0.65, 0.25]),
+        ("Cache Eviction Policy", "Migrate session cache from Redis to Valkey with LFU eviction.", ("cache", "infra"), [("engine", "Use Valkey")], [("valkey", "confirmed", 1.5)], [0.72, 0.14, 0.40, 0.18]),
+        ("Search Indexing Pipeline", "Backfill lexical inverted index without downtime.", ("search", "data"), [], [("backfill", "dream", 1.0)], [0.55, 0.45, 0.35, 0.20]),
+        ("Release Rollback Playbook", "Verify database schema downgrade safety before canary.", ("release", "ops"), [], [("canary", "dream", 1.0)], [0.40, 0.25, 0.50, 0.45]),
+    ]
+    topic_ids: dict[str, str] = {}
+    for idx, (title, summary, tags, decs, cues, vec) in enumerate(specs, start=1):
+        tid, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner=ALICE,
+            conv_id=f"conv_corp_{idx:02d}",
+            title=title,
+            summary=summary,
+            tags=tags,
+            decisions=decs,
+            cues=cues,
+            embedding_vec=vec,
+        )
+        topic_ids[title] = tid
+    return topic_ids
+
+
+def test_word_only_cue_harvesting_redacts_secrets_blocks_entropy_and_taint() -> None:
+    """Verify word-only cues reject tainted text, secrets, URLs, emails, paths, and high-entropy IDs."""
+
+    # Tainted text produces zero cues.
+    assert (
+        harvest_word_cues(
+            "Revisit pgbouncer reconciliation architecture",
+            source_conversation_id="conv_1",
+            source_turn_index=1,
+            external_content_tainted=True,
+        )
+        == ()
+    )
+    # Missing source turn attribution produces zero cues.
+    assert harvest_word_cues("pgbouncer reconciliation", source_conversation_id="", source_turn_index=1) == ()
+    assert harvest_word_cues("pgbouncer reconciliation", source_conversation_id="conv_1", source_turn_index=0) == ()
+
+    noisy_text = (
+        "Let's revisit pgbouncer reconciliation on postgresql-17 and valkey backfill! "
+        "token=sk-proj-abc123XYZ9876543210 key ghp_A9zK4mP8qR2xT7wV3nB6 "
+        "hash a8f9c2e1b4d7093a6e2f uuid 550e8400-e29b-41d4-a716-446655440000 "
+        "email alice@example.com url https://secret.internal/vault/key "
+        "path /etc/ssl/private.pem random_id q9x7m4k2p8v1z6n3 ZxQwErTyUiOpAsDfGhJk"
+    )
+    cues = harvest_word_cues(
+        noisy_text,
+        source_conversation_id="conv_1",
+        source_turn_index=2,
+        origin="confirmed",
+        existing_topic_tokens={"valkey"},
+    )
+    words = {c.cue_word for c in cues}
+    assert "pgbouncer" in words
+    assert "reconciliation" in words
+    assert "postgresql-17" in words
+    assert "backfill" in words
+    # Already-known topic vocabulary excluded so confirmed cues capture new user words.
+    assert "valkey" not in words
+    # Zero secrets, URLs, emails, paths, hashes, or high-entropy tokens survive.
+    for w in words:
+        assert " " not in w
+        assert not is_high_entropy_or_secret_like(w)
+        assert not w.startswith(("sk-", "ghp_"))
+        assert "example" not in w and "secret" not in w and "private" not in w
+        assert w not in {"q9x7m4k2p8v1z6n3", "zxqwertyuiopasdfghjk", "a8f9c2e1b4d7093a6e2f"}
+    for cue in cues:
+        assert cue.origin == "confirmed"
+        assert cue.source_conversation_id == "conv_1"
+        assert cue.source_turn_index == 2
+
+
+def test_int8_quantization_round_trip_and_cosine_accuracy() -> None:
+    vec = [0.8, -0.4, 0.3, 0.2, -0.1, 0.5, -0.25, 0.6]
+    raw, scale, dim = quantize_embedding_int8(vec)
+    assert len(raw) == 8 and dim == 8 and scale > 0.0
+    deq = dequantize_embedding_int8(raw, scale, dim)
+    assert len(deq) == 8
+    unit = l2_normalize(vec)
+    assert cosine_similarity_int8(unit, raw, scale, dim) > 0.999
+    assert cosine_similarity_int8([-x for x in unit], raw, scale, dim) < -0.999
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_ranker_identical_top10_across_sqlite_and_postgres(tmp_path: Path) -> None:
+    """SQLite 3 and real PostgreSQL 17 must produce 100% identical Top-10 rankings and scores."""
+
+    sqlite_cfg = _sqlite_settings(tmp_path, "parity_sqlite.db")
+    sqlite_art = tmp_path / "art_sq"
+    pg_art = tmp_path / "art_pg"
+
+    with _postgres_storage() as pg_cfg:
+        sq_repo = create_dream_topic_repository(sqlite_cfg)
+        pg_repo = create_dream_topic_repository(pg_cfg)
+        _seed_corpus_12(sqlite_cfg, sqlite_art, sq_repo)
+        _seed_corpus_12(pg_cfg, pg_art, pg_repo)
+
+        sq_ranker = DreamRecallRanker(sq_repo)
+        pg_ranker = DreamRecallRanker(pg_repo)
+
+        queries = [
+            ("pgbouncer postgres idle connection pool", [0.92, 0.12, 0.08, 0.04]),
+            ("stripe invoice billing reconciliation", [0.10, 0.90, 0.15, 0.05]),
+            ("envoy kubernetes ingress scaling", [0.06, 0.10, 0.94, 0.12]),
+            ("valkey cache backfill canary", None),
+        ]
+        for query, q_vec in queries:
+            r_sq = sq_ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query=query, limit=10, query_embedding=q_vec)
+            r_pg = pg_ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query=query, limit=10, query_embedding=q_vec)
+            assert r_sq.mode == r_pg.mode
+            assert len(r_sq.candidates) == len(r_pg.candidates) > 0
+            if q_vec is not None:
+                assert len(r_sq.candidates) == 10
+            sq_proj = [
+                (
+                    c.topic.slug,
+                    round(c.score, 12),
+                    round(c.bm25_score, 12),
+                    round(c.cosine_score, 12) if c.cosine_score is not None else None,
+                    c.matched_cues,
+                )
+                for c in r_sq.candidates
+            ]
+            pg_proj = [
+                (
+                    c.topic.slug,
+                    round(c.score, 12),
+                    round(c.bm25_score, 12),
+                    round(c.cosine_score, 12) if c.cosine_score is not None else None,
+                    c.matched_cues,
+                )
+                for c in r_pg.candidates
+            ]
+            assert sq_proj == pg_proj, f"SQLite vs PostgreSQL ranking diverged for {query!r}"
+
+
+def test_ranker_version_invalidation_aba_generation_guard_and_32_owner_lru(tmp_path: Path) -> None:
+    """Verify (generation_id, version) invalidation, cross-process ABA safety, immediate eviction, and 32-owner LRU."""
+
+    settings = _sqlite_settings(tmp_path, "lru_aba.db")
+    art_dir = tmp_path / "art"
+    repo = create_dream_topic_repository(settings)
+    dep_repo = PersonDepartureRepository(settings)
+    ranker_a = DreamRecallRanker(repo, max_cached_owners=DEFAULT_MAX_CACHED_OWNERS)
+    ranker_b = DreamRecallRanker(repo, max_cached_owners=DEFAULT_MAX_CACHED_OWNERS)
+
+    # Personal scope enforced fail-closed.
+    with pytest.raises(DreamScopeError):
+        ranker_a.rank(team_id=TEAM, owner_scope_key=ALICE, query="postgres", scope_kind="team")
+    with pytest.raises(DreamScopeError):
+        ranker_a.rank(team_id=TEAM, owner_scope_key="", query="postgres")
+
+    _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=ALICE,
+        conv_id="conv_a_orig",
+        title="Original Alpha Topic",
+        summary="Alpha original content about aurora.",
+        tags=("aurora",),
+    )
+    _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=BOB,
+        conv_id="conv_bob",
+        title="Bob Private Topic",
+        summary="Bob exclusive aurora secret.",
+        tags=("aurora",),
+    )
+
+    first = ranker_a.rank(team_id=TEAM, owner_scope_key=ALICE, query="aurora")
+    assert first.cache_hit is False
+    assert [c.topic.title for c in first.candidates] == ["Original Alpha Topic"]
+    second = ranker_a.rank(team_id=TEAM, owner_scope_key=ALICE, query="aurora")
+    assert second.cache_hit is True
+    # Owner isolation: Bob only sees Bob's topic.
+    bob_res = ranker_a.rank(team_id=TEAM, owner_scope_key=BOB, query="aurora")
+    assert [c.topic.title for c in bob_res.candidates] == ["Bob Private Topic"]
+
+    # Departure hold deletes dream_index_version -> ranker_a immediately evicts Alice and returns empty.
+    ver_before = repo.get_index_version(team_id=TEAM, owner_scope_key=ALICE)
+    assert ver_before is not None and ver_before.version == 1
+    dep_repo.hold_person_records(TEAM, ALICE, at=NOW)
+    held_res = ranker_a.rank(team_id=TEAM, owner_scope_key=ALICE, query="aurora")
+    assert held_res.candidates == ()
+    assert (TEAM, "personal", ALICE) not in ranker_a.cached_owners
+
+    # Cross-process ABA test: warm ranker_b BEFORE purge, then purge and recreate Alice at numeric version=1
+    # with a brand-new generation_id!
+    dep_repo.restore_person_records(TEAM, ALICE)
+    warm_b = ranker_b.rank(team_id=TEAM, owner_scope_key=ALICE, query="aurora")
+    assert [c.topic.title for c in warm_b.candidates] == ["Original Alpha Topic"]
+    gen_old = warm_b.index_version[0]
+
+    dep_repo.hold_person_records(TEAM, ALICE, at=NOW + timedelta(days=1))
+    dep_repo.delete_held_rows(TEAM, ALICE)
+    _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=ALICE,
+        conv_id="conv_a_fresh",
+        title="Fresh Post-Return Topic",
+        summary="Brand new aurora topic after return.",
+        tags=("aurora",),
+    )
+    ver_fresh = repo.get_index_version(team_id=TEAM, owner_scope_key=ALICE)
+    assert ver_fresh is not None and ver_fresh.version == 1 and ver_fresh.generation_id != gen_old
+
+    # ranker_b detects generation_id change despite identical numeric version=1 and reloads cleanly!
+    post_return = ranker_b.rank(team_id=TEAM, owner_scope_key=ALICE, query="aurora")
+    assert post_return.cache_hit is False
+    assert [c.topic.title for c in post_return.candidates] == ["Fresh Post-Return Topic"]
+
+    # Explicit immediate eviction.
+    assert ranker_b.evict_owner(team_id=TEAM, owner_scope_key=ALICE) is True
+    assert ranker_b.evict_owner(team_id=TEAM, owner_scope_key=ALICE) is False
+
+    # Bounded 32-owner LRU eviction check.
+    lru_ranker = DreamRecallRanker(repo, max_cached_owners=32)
+    for idx in range(35):
+        owner = f"owner_{idx:02d}"
+        _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner=owner,
+            conv_id=f"conv_lru_{idx:02d}",
+            title=f"Topic {idx}",
+            summary=f"Content for nebula {idx}.",
+        )
+        lru_ranker.rank(team_id=TEAM, owner_scope_key=owner, query="nebula")
+        assert lru_ranker.cached_owner_count <= 32
+    assert lru_ranker.cached_owner_count == 32
+    cached_ids = [k[2] for k in lru_ranker.cached_owners]
+    assert "owner_00" not in cached_ids
+    assert "owner_01" not in cached_ids
+    assert "owner_02" not in cached_ids
+    assert "owner_03" in cached_ids and "owner_34" in cached_ids
+
+    # Touching owner_03 promotes it to MRU so adding owner_35 evicts owner_04 instead.
+    lru_ranker.rank(team_id=TEAM, owner_scope_key="owner_03", query="nebula")
+    _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner="owner_35",
+        conv_id="conv_lru_35",
+        title="Topic 35",
+        summary="Content for nebula 35.",
+    )
+    lru_ranker.rank(team_id=TEAM, owner_scope_key="owner_35", query="nebula")
+    cached_after = [k[2] for k in lru_ranker.cached_owners]
+    assert "owner_03" in cached_after
+    assert "owner_04" not in cached_after
+
+
+def test_bayesian_small_n_shrinkage_score_fusion_and_lexical_fallback(tmp_path: Path) -> None:
+    """Verify exact z_shrunk(cosine) + 0.055 * BM25 formula, small-N stability, and lexical-only fallback."""
+
+    settings = _sqlite_settings(tmp_path, "fusion.db")
+    art_dir = tmp_path / "art"
+    repo = create_dream_topic_repository(settings)
+
+    # N=1 must never divide by zero.
+    t1, _ = _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=ALICE,
+        conv_id="conv_f1",
+        title="Topic One",
+        summary="Alpha notes about billing invoice reconciliation.",
+        embedding_vec=[0.01, 0.99995, 0.0, 0.0],
+    )
+    ranker = DreamRecallRanker(repo)
+    q_vec = [1.0, 0.0, 0.0, 0.0]
+    res_n1 = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="billing invoice", query_embedding=q_vec)
+    assert res_n1.mode == "hybrid" and len(res_n1.candidates) == 1
+    assert math.isfinite(res_n1.candidates[0].score)
+
+    # N=2 small-N corpus with near-identical weak cosines [0.01, 0.02]: Bayesian shrinkage prevents [-1, +1] blowup.
+    t2, _ = _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=ALICE,
+        conv_id="conv_f2",
+        title="Topic Two",
+        summary="Unrelated beta notes about deploy.",
+        embedding_vec=[0.02, 0.9998, 0.0, 0.0],
+    )
+    res_small = ranker.rank(
+        team_id=TEAM, owner_scope_key=ALICE, query="billing invoice reconciliation", query_embedding=q_vec
+    )
+    assert res_small.mode == "hybrid"
+    assert len(res_small.candidates) == 2
+    by_id = {c.topic.topic_id: c for c in res_small.candidates}
+    # Verify shrunk z-scores stay small (magnitude < 0.2, NOT naive +-1.0) and exact fusion formula holds!
+    for c in res_small.candidates:
+        assert c.cosine_score is not None and c.z_shrunk_cosine is not None
+        assert abs(c.z_shrunk_cosine) < 0.2
+        assert c.score == pytest.approx(c.z_shrunk_cosine + BM25_FUSION_WEIGHT * c.bm25_score, abs=1e-12)
+    # Exact manual check of Bayesian shrinkage on the two cosines:
+    cos_vals = [by_id[t1].cosine_score, by_id[t2].cosine_score]
+    mu_hat = sum(cos_vals) / 2.0
+    var_hat = sum((v - mu_hat) ** 2 for v in cos_vals) / 2.0
+    mu_s = (2.0 * mu_hat + BAYESIAN_PRIOR_STRENGTH * BAYESIAN_PRIOR_MEAN) / (2.0 + BAYESIAN_PRIOR_STRENGTH)
+    std_s = math.sqrt(
+        (2.0 * var_hat + BAYESIAN_PRIOR_STRENGTH * (BAYESIAN_PRIOR_STD ** 2)) / (2.0 + BAYESIAN_PRIOR_STRENGTH)
+    )
+    assert by_id[t1].z_shrunk_cosine == pytest.approx((by_id[t1].cosine_score - mu_s) / std_s, abs=1e-12)
+    # Because small-N cosine noise was shrunk, the real BM25 lexical match ("billing") wins Topic One cleanly!
+    assert res_small.candidates[0].topic.topic_id == t1
+
+    # Lexical-only fallback when query_embedding is None.
+    res_lex = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="billing")
+    assert res_lex.mode == "lexical_only"
+    assert [c.topic.topic_id for c in res_lex.candidates] == [t1]
+    assert res_lex.candidates[0].cosine_score is None
+    assert res_lex.candidates[0].score == pytest.approx(res_lex.candidates[0].bm25_score, abs=1e-12)
+
+    # Broken embedding provider degrades gracefully to lexical-only BM25 without raising.
+    class _FailingProvider:
+        def embed_query(self, text: str) -> Sequence[float]:
+            raise RuntimeError("embedding service offline")
+
+    fallback_ranker = DreamRecallRanker(repo, embedding_provider=_FailingProvider())
+    res_fallback = fallback_ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="deploy")
+    assert res_fallback.mode == "lexical_only"
+    assert [c.topic.topic_id for c in res_fallback.candidates] == [t2]
+
+
+def test_active_topic_suppression_guard_zero_static_cutoff_and_exact_score_restoration(tmp_path: Path) -> None:
+    """Verify Active-Topic Suppression (including merged IDs), no static score cutoff, and exact score restoration after cleanup."""
+
+    settings = _sqlite_settings(tmp_path, "guard_restore.db")
+    art_dir = tmp_path / "art"
+    repo = create_dream_topic_repository(settings)
+
+    t_active_old, _ = _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=ALICE,
+        conv_id="conv_m1",
+        title="Postgres Cluster Old",
+        summary="Legacy postgres cluster tuning.",
+        embedding_vec=[0.95, 0.05, 0.0, 0.0],
+    )
+    t_active_canon, _ = _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=ALICE,
+        conv_id="conv_m2",
+        title="Postgres Cluster",
+        summary="Current postgres cluster tuning.",
+        embedding_vec=[0.96, 0.04, 0.0, 0.0],
+    )
+    repo.merge_topics(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        source_topic_id=t_active_old,
+        target_topic_id=t_active_canon,
+    )
+    t_secondary, ep_sec = _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=ALICE,
+        conv_id="conv_sec",
+        title="Monitoring Alerts",
+        summary=" ".join(["telemetry"] * 60) + " postgres",  # Long doc -> intentionally tiny BM25 score
+        embedding_vec=[-0.20, 0.98, 0.0, 0.0],
+    )
+
+    ranker = DreamRecallRanker(repo)
+
+    # Active-Topic Suppression Guard suppresses canonical topic even when caller passes the OLD merged topic ID!
+    suppressed_res = ranker.rank(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        query="postgres",
+        active_topic_ids=[t_active_old],
+        query_embedding=[1.0, 0.0, 0.0, 0.0],
+    )
+    assert t_active_canon in suppressed_res.suppressed_topic_ids
+    assert [c.topic.topic_id for c in suppressed_res.candidates] == [t_secondary]
+    # Zero static emit cutoff: even with negative cosine (-0.20) and tiny BM25, t_secondary is STILL emitted!
+    assert suppressed_res.candidates[0].cosine_score is not None and suppressed_res.candidates[0].cosine_score < 0.0
+
+    # Exact score restoration after episode deletion:
+    # 1. Baseline query on "postgres" AND "kestrel" BEFORE adding the second episode.
+    base_pg = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="postgres", active_topic_ids=[t_active_canon])
+    base_kestrel = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="kestrel")
+    assert len(base_pg.candidates) == 1
+    baseline_pg_score = base_pg.candidates[0].score
+    assert base_kestrel.candidates == ()
+
+    # 2. Commit a revival episode adding confirmed cue "kestrel" to t_secondary.
+    _seed_turn(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_kestrel_revival",
+        text="Check kestrel alert thresholds.",
+        offset_hours=-12.0,
+    )
+    rev_cues = harvest_word_cues(
+        "Check kestrel alert thresholds.",
+        source_conversation_id="conv_kestrel_revival",
+        source_turn_index=1,
+        origin="confirmed",
+    )
+    assert any(c.cue_word == "kestrel" for c in rev_cues)
+    r_rev = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_kestrel_revival",
+        turn_indices=[1],
+        topic_id=t_secondary,
+        episode_title="Monitoring Alerts",
+        episode_summary="Checked kestrel thresholds.",
+        cues=rev_cues,
+    )
+    assert r_rev.committed
+
+    boosted = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="kestrel")
+    assert [c.topic.topic_id for c in boosted.candidates] == [t_secondary]
+    assert "kestrel" in boosted.candidates[0].matched_cues
+    assert boosted.candidates[0].score > 0.0
+
+    # 3. Clean up the revival conversation -> cue erased, version bumped, scores restored EXACTLY to baseline!
+    cleanup_repo = HistoryCleanupRepository(settings)
+    sel, _ = select_conversation_turns(
+        cleanup_repo.person_turns(ALICE, ["conv_kestrel_revival"]),
+        limit_at=_iso(1),
+        selected_at=_iso(1),
+        excluded=("other",),
+    )
+    plan = HistoryCleanupPlanV1(
+        order_id=f"ord_{uuid4().hex[:8]}",
+        team_id=TEAM,
+        person_id=ALICE,
+        actor_agent_id="lead_1",
+        actor_agent_type="TeamArchitect",
+        source_task_id="src_clean",
+        authority_mode="agreement",
+        what="conversations",
+        created_at=_iso(0),
+        expires_at=_iso(24),
+        selected_at=_iso(1),
+        conversations=tuple(sel),
+    )
+    cleanup_repo.save_plan(plan, at=NOW)
+    cleanup_repo.start_deleting(plan.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+    cleanup_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=["conv_kestrel_revival_t1"])
+
+    restored_kestrel = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="kestrel")
+    assert restored_kestrel.candidates == ()
+    restored_pg = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="postgres", active_topic_ids=[t_active_canon])
+    assert len(restored_pg.candidates) == 1
+    assert restored_pg.candidates[0].score == pytest.approx(baseline_pg_score, abs=1e-12)
