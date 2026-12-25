@@ -726,9 +726,25 @@ a {
 }
 
 .kb-pref-switch:disabled .kb-pref-switch-copy,
+.kb-pref-switch:disabled .kb-pref-switch-copy strong,
 .kb-pref-switch[aria-disabled="true"] .kb-pref-switch-copy,
-.kb-pref-switch.is-locked .kb-pref-switch-copy {
+.kb-pref-switch[aria-disabled="true"] .kb-pref-switch-copy strong,
+.kb-pref-switch.is-locked .kb-pref-switch-copy,
+.kb-pref-switch.is-locked .kb-pref-switch-copy strong {
   color: var(--kb-ink-muted);
+}
+
+.kb-pref-switch:disabled .kb-pref-switch-track,
+.kb-pref-switch[aria-disabled="true"] .kb-pref-switch-track,
+.kb-pref-switch.is-locked .kb-pref-switch-track {
+  background: var(--kb-surface);
+  box-shadow: inset 0 0 0 1.5px var(--kb-border-strong);
+}
+
+.kb-pref-switch:disabled .kb-pref-switch-track::after,
+.kb-pref-switch[aria-disabled="true"] .kb-pref-switch-track::after,
+.kb-pref-switch.is-locked .kb-pref-switch-track::after {
+  background: var(--kb-ink-muted);
 }
 
 .kb-prefs-hint {
@@ -2832,16 +2848,16 @@ a {
   border: 1px solid var(--kb-border-strong);
   background: var(--kb-surface);
   background: color-mix(in srgb, var(--kb-surface) 90%, transparent);
-  backdrop-filter: blur(18px) saturate(140%);
   -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
   box-shadow: var(--kb-shadow);
   color: var(--kb-ink);
 }
 
 :root[data-vl-contrast="high"] .kb-ask-section-info-popover {
   background: var(--kb-surface);
-  backdrop-filter: none;
   -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .kb-ask-section-info-head {

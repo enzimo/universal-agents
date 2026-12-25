@@ -6,7 +6,6 @@
   --md-default-bg-color: transparent;
   --ua-doc-link: #075985;
   --ua-doc-link-hover: #054466;
-  --md-typeset-a-color: var(--ua-doc-link);
   --ua-doc-ink: #10201c;
   --ua-doc-muted: #334942;
   --ua-doc-panel: rgba(247, 255, 252, 0.62);
@@ -28,7 +27,6 @@
   --md-default-bg-color: transparent;
   --ua-doc-link: #8bc8d7;
   --ua-doc-link-hover: #bce8f0;
-  --md-typeset-a-color: var(--ua-doc-link);
   --ua-doc-ink: #edf3f0;
   --ua-doc-muted: #a9b8b3;
   --ua-doc-panel: rgba(8, 10, 11, 0.70);
@@ -365,12 +363,20 @@ body {
 }
 
 .md-typeset a,
-.md-typeset a:visited {
+.md-typeset a:visited,
+body .md-typeset a code,
+body .md-typeset a:visited code,
+:root[data-color-mode="dark"] body .md-typeset a code,
+:root[data-color-mode="dark"] body .md-typeset a:visited code {
   color: var(--ua-doc-link);
 }
 
 .md-typeset a:hover,
-.md-typeset a:focus-visible {
+.md-typeset a:focus-visible,
+body .md-typeset a:hover code,
+body .md-typeset a:focus-visible code,
+:root[data-color-mode="dark"] body .md-typeset a:hover code,
+:root[data-color-mode="dark"] body .md-typeset a:focus-visible code {
   color: var(--ua-doc-link-hover);
 }
 

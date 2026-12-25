@@ -228,7 +228,7 @@ textarea {
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
-  color: var(--muted);
+  color: var(--ink);
   cursor: pointer;
   padding: 9px 8px;
   text-align: left;
@@ -243,8 +243,8 @@ textarea {
 
 .step-button.is-locked,
 .step-button:disabled {
-  border-color: rgba(28, 69, 60, 0.24);
-  background: rgba(244, 248, 247, 0.82);
+  border-color: transparent;
+  background: transparent;
   color: var(--muted);
   cursor: not-allowed;
   opacity: 1;
@@ -254,8 +254,8 @@ textarea {
 .step-button.is-locked:focus-visible,
 .step-button:disabled:hover,
 .step-button:disabled:focus-visible {
-  border-color: rgba(28, 69, 60, 0.24);
-  background: rgba(244, 248, 247, 0.82);
+  border-color: transparent;
+  background: transparent;
   color: var(--muted);
   outline: none;
 }
@@ -285,8 +285,8 @@ textarea {
 
 .step-button.is-locked .step-index,
 .step-button:disabled .step-index {
-  border: 1px solid rgba(28, 69, 60, 0.22);
-  background: rgba(226, 232, 240, 0.88);
+  border: 1px solid rgba(28, 69, 60, 0.24);
+  background: rgba(28, 69, 60, 0.06);
   color: var(--muted);
 }
 
@@ -1242,15 +1242,6 @@ h1 {
   color: var(--green-dark);
 }
 
-.token-icon-button:disabled {
-  border-color: rgba(28, 69, 60, 0.30);
-  background: rgba(244, 248, 247, 0.92);
-  color: var(--muted);
-  box-shadow: none;
-  cursor: not-allowed;
-  opacity: 1;
-}
-
 .token-mini-button {
   min-height: 42px;
   border: 1px solid rgba(7, 89, 133, 0.34);
@@ -1261,15 +1252,6 @@ h1 {
   font-size: 0.78rem;
   font-weight: 800;
   padding: 0 10px;
-}
-
-.token-mini-button:disabled {
-  border-color: rgba(28, 69, 60, 0.30);
-  background: rgba(244, 248, 247, 0.92);
-  color: var(--muted);
-  box-shadow: none;
-  opacity: 1;
-  cursor: not-allowed;
 }
 
 .generated-token-message {
@@ -3377,15 +3359,6 @@ body.is-theme-customizing {
   box-shadow: none;
 }
 
-.button:not(.is-refreshing):disabled {
-  opacity: 1;
-  border-color: rgba(28, 69, 60, 0.30);
-  background: rgba(244, 248, 247, 0.92);
-  color: var(--muted);
-  box-shadow: none;
-  cursor: not-allowed;
-}
-
 .button.is-action-pending,
 .runtime-control-button.is-action-pending {
   cursor: progress;
@@ -5472,15 +5445,6 @@ body.is-theme-customizing {
   border-color: rgba(185, 28, 28, 0.34);
   background: rgba(254, 242, 242, 0.76);
   color: #991b1b;
-}
-
-.runtime-control-button:disabled {
-  border-color: rgba(28, 69, 60, 0.30);
-  background: rgba(244, 248, 247, 0.92);
-  color: var(--muted);
-  box-shadow: none;
-  cursor: wait;
-  opacity: 1;
 }
 
 .runtime-pause-input {
@@ -9128,6 +9092,22 @@ body.is-theme-customizing {
   opacity: 1;
 }
 
+.thread-ref-chip-remove:disabled,
+.thread-ref-chip-remove:disabled:hover,
+.thread-ref-chip-remove:disabled:focus-visible {
+  opacity: 1;
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+:root[data-color-mode="dark"] .thread-ref-chip-remove:disabled,
+:root[data-color-mode="dark"] .thread-ref-chip-remove:disabled:hover,
+:root[data-color-mode="dark"] .thread-ref-chip-remove:disabled:focus-visible {
+  opacity: 1;
+  color: var(--dark-disabled-text);
+  cursor: not-allowed;
+}
+
 .thread-reference-picker {
   display: flex;
   flex-direction: column;
@@ -9281,52 +9261,26 @@ body.is-theme-customizing {
   cursor: pointer;
 }
 
-/* Unified outlined full-opacity disabled button styles (#381, C04, C05).
+/* Unified outlined full-opacity disabled button styles (#381, C04, C05, C17).
    Placed after all enabled variant and hover rules so disabled buttons keep
    WCAG AA contrast in light and dark modes (both at rest and hovered), while
    excluding .is-refreshing so its transparent-label spinner stays intact. */
-.button:not(.is-refreshing):disabled,
-.button:not(.is-refreshing):disabled:hover,
-.button:not(.is-refreshing):disabled:focus-visible,
-.button.primary:not(.is-refreshing):disabled,
-.button.primary:not(.is-refreshing):disabled:hover,
-.button.primary:not(.is-refreshing):disabled:focus-visible,
-.button.secondary:not(.is-refreshing):disabled,
-.button.secondary:not(.is-refreshing):disabled:hover,
-.button.secondary:not(.is-refreshing):disabled:focus-visible,
-.button.danger:not(.is-refreshing):disabled,
-.button.danger:not(.is-refreshing):disabled:hover,
-.button.danger:not(.is-refreshing):disabled:focus-visible,
-.button.launch:not(.is-refreshing):disabled,
-.button.launch:not(.is-refreshing):disabled:hover,
-.button.launch:not(.is-refreshing):disabled:focus-visible,
-.button.ghost:not(.is-refreshing):disabled,
-.button.ghost:not(.is-refreshing):disabled:hover,
-.button.ghost:not(.is-refreshing):disabled:focus-visible,
-.button.runtime-secondary:not(.is-refreshing):disabled,
-.button.runtime-secondary:not(.is-refreshing):disabled:hover,
-.button.runtime-secondary:not(.is-refreshing):disabled:focus-visible,
-.message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled,
-.message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled:hover,
-.message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled:focus-visible,
-.token-icon-button:disabled,
-.token-icon-button:disabled:hover,
-.token-icon-button:disabled:focus-visible,
-.token-mini-button:disabled,
-.token-mini-button:disabled:hover,
-.token-mini-button:disabled:focus-visible,
-.runtime-control-button:disabled,
-.runtime-control-button:disabled:hover,
-.runtime-control-button:disabled:focus-visible,
-.runtime-control-button.is-danger:disabled,
-.runtime-control-button.is-danger:disabled:hover,
-.runtime-control-button.is-danger:disabled:focus-visible,
-.composer-icon-button:disabled,
-.composer-icon-button:disabled:hover,
-.composer-icon-button:disabled:focus-visible,
-.send-icon-button:disabled,
-.send-icon-button:disabled:hover,
-.send-icon-button:disabled:focus-visible {
+:is(
+  .button:not(.is-refreshing),
+  .button.primary:not(.is-refreshing),
+  .button.secondary:not(.is-refreshing),
+  .button.danger:not(.is-refreshing),
+  .button.launch:not(.is-refreshing),
+  .button.ghost:not(.is-refreshing),
+  .button.runtime-secondary:not(.is-refreshing),
+  .token-icon-button,
+  .token-mini-button,
+  .runtime-control-button,
+  .runtime-control-button.is-danger,
+  .composer-icon-button,
+  .send-icon-button
+):disabled:is(*, :hover, :focus-visible),
+.message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled:is(*, :hover, :focus-visible) {
   opacity: 1;
   border-color: rgba(28, 69, 60, 0.30);
   background: rgba(244, 248, 247, 0.92);
@@ -9335,48 +9289,22 @@ body.is-theme-customizing {
   cursor: not-allowed;
 }
 
-:root[data-color-mode="dark"] .button:not(.is-refreshing):disabled,
-:root[data-color-mode="dark"] .button:not(.is-refreshing):disabled:hover,
-:root[data-color-mode="dark"] .button:not(.is-refreshing):disabled:focus-visible,
-:root[data-color-mode="dark"] .button.primary:not(.is-refreshing):disabled,
-:root[data-color-mode="dark"] .button.primary:not(.is-refreshing):disabled:hover,
-:root[data-color-mode="dark"] .button.primary:not(.is-refreshing):disabled:focus-visible,
-:root[data-color-mode="dark"] .button.secondary:not(.is-refreshing):disabled,
-:root[data-color-mode="dark"] .button.secondary:not(.is-refreshing):disabled:hover,
-:root[data-color-mode="dark"] .button.secondary:not(.is-refreshing):disabled:focus-visible,
-:root[data-color-mode="dark"] .button.danger:not(.is-refreshing):disabled,
-:root[data-color-mode="dark"] .button.danger:not(.is-refreshing):disabled:hover,
-:root[data-color-mode="dark"] .button.danger:not(.is-refreshing):disabled:focus-visible,
-:root[data-color-mode="dark"] .button.launch:not(.is-refreshing):disabled,
-:root[data-color-mode="dark"] .button.launch:not(.is-refreshing):disabled:hover,
-:root[data-color-mode="dark"] .button.launch:not(.is-refreshing):disabled:focus-visible,
-:root[data-color-mode="dark"] .button.ghost:not(.is-refreshing):disabled,
-:root[data-color-mode="dark"] .button.ghost:not(.is-refreshing):disabled:hover,
-:root[data-color-mode="dark"] .button.ghost:not(.is-refreshing):disabled:focus-visible,
-:root[data-color-mode="dark"] .button.runtime-secondary:not(.is-refreshing):disabled,
-:root[data-color-mode="dark"] .button.runtime-secondary:not(.is-refreshing):disabled:hover,
-:root[data-color-mode="dark"] .button.runtime-secondary:not(.is-refreshing):disabled:focus-visible,
-:root[data-color-mode="dark"] .message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled,
-:root[data-color-mode="dark"] .message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled:hover,
-:root[data-color-mode="dark"] .message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled:focus-visible,
-:root[data-color-mode="dark"] .token-icon-button:disabled,
-:root[data-color-mode="dark"] .token-icon-button:disabled:hover,
-:root[data-color-mode="dark"] .token-icon-button:disabled:focus-visible,
-:root[data-color-mode="dark"] .token-mini-button:disabled,
-:root[data-color-mode="dark"] .token-mini-button:disabled:hover,
-:root[data-color-mode="dark"] .token-mini-button:disabled:focus-visible,
-:root[data-color-mode="dark"] .runtime-control-button:disabled,
-:root[data-color-mode="dark"] .runtime-control-button:disabled:hover,
-:root[data-color-mode="dark"] .runtime-control-button:disabled:focus-visible,
-:root[data-color-mode="dark"] .runtime-control-button.is-danger:disabled,
-:root[data-color-mode="dark"] .runtime-control-button.is-danger:disabled:hover,
-:root[data-color-mode="dark"] .runtime-control-button.is-danger:disabled:focus-visible,
-:root[data-color-mode="dark"] .composer-icon-button:disabled,
-:root[data-color-mode="dark"] .composer-icon-button:disabled:hover,
-:root[data-color-mode="dark"] .composer-icon-button:disabled:focus-visible,
-:root[data-color-mode="dark"] .send-icon-button:disabled,
-:root[data-color-mode="dark"] .send-icon-button:disabled:hover,
-:root[data-color-mode="dark"] .send-icon-button:disabled:focus-visible {
+:root[data-color-mode="dark"] :is(
+  .button:not(.is-refreshing),
+  .button.primary:not(.is-refreshing),
+  .button.secondary:not(.is-refreshing),
+  .button.danger:not(.is-refreshing),
+  .button.launch:not(.is-refreshing),
+  .button.ghost:not(.is-refreshing),
+  .button.runtime-secondary:not(.is-refreshing),
+  .token-icon-button,
+  .token-mini-button,
+  .runtime-control-button,
+  .runtime-control-button.is-danger,
+  .composer-icon-button,
+  .send-icon-button
+):disabled:is(*, :hover, :focus-visible),
+:root[data-color-mode="dark"] .message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled:is(*, :hover, :focus-visible) {
   opacity: 1;
   border-color: #34434a;
   background: var(--dark-disabled);
@@ -9385,24 +9313,28 @@ body.is-theme-customizing {
   cursor: not-allowed;
 }
 
-:root[data-color-mode="dark"] .channel-item.is-unavailable .channel-title:disabled,
-:root[data-color-mode="dark"] .channel-item.is-unavailable .channel-title:disabled:hover,
-:root[data-color-mode="dark"] .channel-item.is-unavailable .channel-title:disabled:focus-visible {
+:root[data-color-mode="dark"] .channel-item.is-unavailable .channel-title:disabled:is(*, :hover, :focus-visible) {
   color: var(--dark-disabled-text);
   opacity: 1;
   cursor: not-allowed;
 }
 
-.button.is-action-pending:disabled,
-.button.primary.is-action-pending:disabled,
-.button.secondary.is-action-pending:disabled,
-.button.danger.is-action-pending:disabled,
-.runtime-control-button.is-action-pending:disabled,
-:root[data-color-mode="dark"] .button.is-action-pending:disabled,
-:root[data-color-mode="dark"] .button.primary.is-action-pending:disabled,
-:root[data-color-mode="dark"] .button.secondary.is-action-pending:disabled,
-:root[data-color-mode="dark"] .button.danger.is-action-pending:disabled,
-:root[data-color-mode="dark"] .runtime-control-button.is-action-pending:disabled {
+:is(
+  .button.primary,
+  .button.secondary,
+  .button.danger,
+  .button.ghost,
+  .button,
+  .runtime-control-button
+).is-action-pending:disabled:is(*, :hover, :focus-visible),
+:root[data-color-mode="dark"] :is(
+  .button.primary,
+  .button.secondary,
+  .button.danger,
+  .button.ghost,
+  .button,
+  .runtime-control-button
+).is-action-pending:disabled:is(*, :hover, :focus-visible) {
   cursor: progress;
 }
 

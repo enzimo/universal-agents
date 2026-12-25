@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -10,6 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from access_catalog.skill_manifest import build_skill_tree_manifest
+from tests.browser_probe import requires_chromium
 from user_docs.published_sites import (
     SITE_INDEX_FILENAME,
     PublishedSiteRecordV1,
@@ -409,4 +412,49 @@ def test_docs_links_meet_wcag_aa_in_light_and_dark_modes(tmp_path: Path) -> None
     built_extra = (site_dir / "assets" / "extra.css").read_text(encoding="utf-8")
     assert "--ua-doc-link: #8bc8d7;" in built_extra
     assert "color: var(--ua-doc-link);" in built_extra
+    assert "body .md-typeset a code" in built_extra
+
+
+@requires_chromium
+@pytest.mark.asyncio
+@pytest.mark.timeout(90)
+async def test_docs_links_contrast_in_chromium(tmp_path: Path) -> None:
+    """A5 (C14): Verify plain links, inline-code links (resting + hover), and dynamic /docs/skills/ links meet WCAG AA in real Chromium."""
+
+    site_dir = _build_docs_site(tmp_path)
+    workspace_skills = tmp_path / "workspace-skills"
+    demo_skill = workspace_skills / "demo-skill"
+    demo_skill.mkdir(parents=True)
+    (demo_skill / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Demo skill.\n---\n\n# Demo\n",
+        encoding="utf-8",
+    )
+    service = UserDocsService(docs_root=site_dir, skills_dir=workspace_skills)
+    runner = web.AppRunner(service.build_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    try:
+        port = int(site._server.sockets[0].getsockname()[1])  # type: ignore[union-attr]
+        base_url = f"http://127.0.0.1:{port}"
+        probe = Path(__file__).with_name("ui_contrast_browser_probe.mjs")
+        cmd = (
+            ["rtk", "proxy", "node", str(probe), "docs-links", base_url]
+            if shutil.which("rtk")
+            else ["node", str(probe), "docs-links", base_url]
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=70)
+        stdout = stdout_b.decode("utf-8", errors="replace")
+        stderr = stderr_b.decode("utf-8", errors="replace")
+        assert proc.returncode == 0, stdout + stderr
+        payload = json.loads(stdout.strip().splitlines()[-1])
+        assert payload["ok"] is True
+        assert payload["mode"] == "docs-links"
+    finally:
+        await runner.cleanup()
 

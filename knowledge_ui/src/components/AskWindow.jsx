@@ -760,6 +760,12 @@ export function AskWindow({
       }
       setSectionInfoOpen(false);
     }
+    function handlePopoverFocusOut(event) {
+      if (isInsidePopupOrTrigger(event.relatedTarget)) {
+        return;
+      }
+      setSectionInfoOpen(false);
+    }
     function handleDocumentKeyDown(event) {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -767,14 +773,17 @@ export function AskWindow({
       pendingFocusRef.current = "section-info-btn";
       setSectionInfoOpen(false);
     }
+    const popoverEl = sectionInfoPopoverRef.current;
     document.addEventListener("pointerdown", handleOutsideDismiss);
     document.addEventListener("mousedown", handleOutsideDismiss);
     document.addEventListener("focusin", handleFocusIn);
+    popoverEl?.addEventListener("focusout", handlePopoverFocusOut);
     document.addEventListener("keydown", handleDocumentKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", handleOutsideDismiss);
       document.removeEventListener("mousedown", handleOutsideDismiss);
       document.removeEventListener("focusin", handleFocusIn);
+      popoverEl?.removeEventListener("focusout", handlePopoverFocusOut);
       document.removeEventListener("keydown", handleDocumentKeyDown, true);
     };
   }, [sectionInfoOpen, canShowSectionInfo]);
@@ -1299,6 +1308,31 @@ export function AskWindow({
     setDragging(false);
     event.currentTarget.releasePointerCapture?.(event.pointerId);
   }
+
+  // Re-clamp dragged floating Ask window inside the viewport when the window resizes.
+  useEffect(() => {
+    if (!isOpen || docked || !floatingPos || typeof window === "undefined") return undefined;
+    function handleViewportResize() {
+      const winEl = windowRef.current;
+      if (!winEl) return;
+      const rect = winEl.getBoundingClientRect();
+      setFloatingPos(prev => {
+        if (!prev) return prev;
+        const clamped = clampFloatingWindowPosition({
+          left: prev.left,
+          top: prev.top,
+          width: rect.width,
+          height: rect.height,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        });
+        if (clamped.left === prev.left && clamped.top === prev.top) return prev;
+        return clamped;
+      });
+    }
+    window.addEventListener("resize", handleViewportResize);
+    return () => window.removeEventListener("resize", handleViewportResize);
+  }, [isOpen, docked, floatingPos]);
 
   if (mode === "closed") {
     return null;
