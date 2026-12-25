@@ -1249,6 +1249,14 @@ class WebSessionApplication(Protocol):
     ) -> bool:
         """Return whether an identity may access a Web Chat session reference."""
 
+    def can_reference_conversation(
+        self,
+        *,
+        conversation_id: str,
+        owner_canonical_user_id: str | None,
+    ) -> bool:
+        """Fail-closed check that ``owner_canonical_user_id`` may reference ``conversation_id``."""
+
     def archive_web_chat_session(
         self,
         *,

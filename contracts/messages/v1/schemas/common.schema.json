@@ -1416,6 +1416,197 @@
       ],
       "additionalProperties": false
     },
+    "conversation_reference": {
+      "type": "object",
+      "description": "One explicit prior conversation thread referenced by a person's message.",
+      "properties": {
+        "conversation_id": {
+          "$ref": "#/$defs/record_id"
+        }
+      },
+      "required": [
+        "conversation_id"
+      ],
+      "additionalProperties": false
+    },
+    "handoff_artifact_handle": {
+      "type": "object",
+      "description": "Bounded reference to one authoritative artifact passed to a delegated worker.",
+      "properties": {
+        "artifact_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "storage_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "artifact_id"
+      ],
+      "additionalProperties": false
+    },
+    "handoff_workspace_anchor": {
+      "type": "object",
+      "description": "Deterministic git and workspace scope anchor for a delegated worker task.",
+      "properties": {
+        "repo_rel_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "git_branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "head_sha": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "workspace_scope_hint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "additionalProperties": false
+    },
+    "handoff_inherited_taint": {
+      "type": "object",
+      "description": "Monotonically propagated external-content taint inherited from parent work.",
+      "properties": {
+        "external_content_tainted": {
+          "type": "boolean"
+        },
+        "taint_sources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "external_content_tainted",
+        "taint_sources"
+      ],
+      "additionalProperties": false
+    },
+    "worker_handoff_packet": {
+      "type": "object",
+      "description": "Deterministic, bounded handoff packet seeded into a delegated worker's fresh thread.",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "root_task_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "parent_task_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "objective_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "domain_profile": {
+          "type": "string",
+          "enum": [
+            "chat",
+            "coding",
+            "research",
+            "objective",
+            "operations"
+          ]
+        },
+        "intent_version": {
+          "$ref": "#/$defs/count"
+        },
+        "contract_summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "non_goals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "maxItems": 8
+        },
+        "resolved_clarifications": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "maxItems": 8
+        },
+        "rejected_approaches": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "maxItems": 8
+        },
+        "artifact_handles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/handoff_artifact_handle"
+          },
+          "maxItems": 12
+        },
+        "workspace_anchor": {
+          "$ref": "#/$defs/handoff_workspace_anchor"
+        },
+        "inherited_taint": {
+          "$ref": "#/$defs/handoff_inherited_taint"
+        }
+      },
+      "required": [
+        "schema_version",
+        "root_task_id",
+        "parent_task_id",
+        "domain_profile",
+        "intent_version",
+        "contract_summary",
+        "non_goals",
+        "resolved_clarifications",
+        "rejected_approaches",
+        "artifact_handles",
+        "inherited_taint"
+      ],
+      "additionalProperties": false
+    },
     "knowledge_view": {
       "type": "object",
       "description": "The knowledge page, revision, section, visible blocks and selection the person was looking at when they asked from /knowledge.",

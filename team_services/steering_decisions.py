@@ -442,6 +442,7 @@ class SteeringDecisionService:
                     attachments=session.attachments,
                     replied_message=session.replied_message,
                     knowledge_view=session.knowledge_view,
+                    referenced_conversations=session.referenced_conversations,
                 )
             elif action_type == "release":
                 entry = self._person_steering.build_release_entry(

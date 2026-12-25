@@ -18,6 +18,9 @@ from custom_agents.context_engine.topic_state import (
 from custom_agents.conversation_compaction.synopsis import build_manual_epoch_summary_json
 from custom_agents.conversation_compaction.watermark_policy import contiguous_completed_prefix
 from custom_agents.saved_output_retention import SavedOutputRetention, with_deleted_outputs_marked
+from custom_agents.turn_provenance import neutralize_fence_tags, peek_unpersisted_taint
+from custom_agents.verified_sender import sanitize_single_line_metadata
+from ua_kernel.redaction import redact_text
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
 from access_control.call_arg_rules.knowledge_aar import (
@@ -184,6 +187,11 @@ def get_conversation_turns(
             include_memory_review_turns=False,
         )
         turns = [turn for turn in turns if not is_memory_review_turn(turn)]
+        _overlay_running_turn_taint(
+            agent.stores.conversation_store,
+            turns,
+            conversation_id=conversation_id,
+        )
         return json.dumps(
             {
                 "conversation_id": conversation_id,
@@ -198,6 +206,212 @@ def get_conversation_turns(
         )
     except Exception as exc:
         return json.dumps({"error": str(exc)})
+
+
+_TERMINAL_TURN_STATUSES_TOOL = frozenset({"completed", "failed", "cancelled"})
+
+
+def _overlay_running_turn_taint(
+    store: Any,
+    turns: list[dict[str, Any]],
+    *,
+    conversation_id: str,
+) -> None:
+    """Propagate live durable or latched taint onto non-terminal turns returned by get_conversation_turns.
+
+    Fails closed when the provenance lookup raises: logs a structured warning with
+    conversation and task ids and marks the affected non-terminal turns tainted.
+    """
+    running_set = {
+        str(turn.get("task_id") or "").strip()
+        for turn in turns
+        if str(turn.get("task_status") or "").strip().lower() not in _TERMINAL_TURN_STATUSES_TOOL
+    }
+    running_set.discard("")
+    if not running_set:
+        return
+    running_ids = sorted(running_set)
+    lookup_failed = False
+    durable_map: dict[str, Any] = {}
+    try:
+        durable_map = dict(store.get_tasks_provenance_taint(running_ids) or {})
+    except Exception as exc:  # noqa: BLE001 - fail closed on any storage failure while logging context
+        lookup_failed = True
+        logger.warning(
+            "Failed to read durable provenance taint for running turns; marking affected turns tainted. "
+            "event=conversation_turns_provenance_lookup_failed conversation_id=%s task_ids=%s error=%s",
+            conversation_id,
+            running_ids,
+            exc,
+        )
+    for turn in turns:
+        tid = str(turn.get("task_id") or "").strip()
+        if tid not in running_set:
+            continue
+        durable_row = durable_map.get(tid) or {}
+        latched = peek_unpersisted_taint([tid])
+        if not lookup_failed and not bool(durable_row.get("external_content_tainted")) and not latched:
+            continue
+        turn["external_content_tainted"] = True
+        extra_sources = ("provenance_lookup_failed",) if lookup_failed else ()
+        merged = {
+            str(s)
+            for s in (
+                *(turn.get("taint_sources") or ()),
+                *(durable_row.get("taint_sources") or ()),
+                *latched,
+                *extra_sources,
+            )
+            if str(s or "").strip()
+        }
+        turn["taint_sources"] = sorted(merged)[:32]
+
+
+def _sanitize_search_synopsis(text: Any, *, max_chars: int = 240) -> str:
+    redacted = redact_text(str(text or ""))
+    neutralized = neutralize_fence_tags(redacted)
+    lines = [
+        sanitize_single_line_metadata(line, fallback="", max_chars=max_chars)
+        for line in neutralized.splitlines()
+        if line.strip()
+    ]
+    lines = [line for line in lines if line]
+    if not lines:
+        return ""
+    joined = "\n".join(lines[:2])
+    if len(joined) <= max_chars:
+        return joined
+    return joined[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+def _format_past_thread_card(item: dict[str, Any]) -> tuple[dict[str, Any], Optional[str]]:
+    cid = str(item.get("conversation_id") or "").strip()
+    active_task_ids = list(item.get("active_turn_task_ids") or ())
+    is_tainted = bool(item.get("external_content_tainted")) or bool(
+        active_task_ids and peek_unpersisted_taint(active_task_ids)
+    )
+    safe_title = sanitize_single_line_metadata(
+        neutralize_fence_tags(redact_text(str(item.get("title") or ""))),
+        fallback="(untitled conversation)",
+        max_chars=160,
+    )
+    safe_tags = [
+        clean
+        for tag in (item.get("matched_tags") or ())
+        if (
+            clean := sanitize_single_line_metadata(
+                neutralize_fence_tags(redact_text(str(tag))),
+                fallback="",
+                max_chars=64,
+            )
+        )
+    ][:8]
+    card = {
+        "conversation_id": cid,
+        "title": safe_title,
+        "date_range": sanitize_single_line_metadata(str(item.get("date_range") or ""), fallback="", max_chars=40),
+        "status": sanitize_single_line_metadata(str(item.get("status") or ""), fallback="", max_chars=40),
+        "matched_tags": safe_tags,
+        "synopsis": _sanitize_search_synopsis(item.get("synopsis") or ""),
+        "artifact_count": int(item.get("artifact_count") or 0),
+        "external_content_tainted": is_tainted,
+    }
+    return card, (cid if is_tainted and cid else None)
+
+
+@tool
+def search_past_threads(
+    query: str = "",
+    tags: Optional[list[str]] = None,
+    date_from: str = "",
+    date_to: str = "",
+    include_archived: bool = True,
+    limit: int = 8,
+) -> str:
+    """Search the verified person's past conversation threads by text, tags, or date range.
+
+    Searches thread titles, thread and turn topic tags, and epoch synopses/summaries
+    strictly within the verified person's own threads. The ``tags`` filter accepts both
+    free-form topic slugs and deterministic structural tags such as
+    ``repo:<owner/repo>``, ``pr:<number>``, ``issue:<number>``, ``obj:<id>``,
+    ``sched:<id>``, and ``kb:<slug>``. Returns compact metadata cards so you can
+    choose which conversation_id to inspect further with ``get_conversation_turns``
+    or ``inspect_with_subagent``.
+
+    Note: ``include_archived=False`` is accepted for forward compatibility, but archive
+    status is not yet filtered on the agent side; when ``include_archived=False`` is
+    passed, the result includes ``archive_filter_applied: false`` and a note.
+    """
+    agent = get_agent_ref()
+    if agent is None:
+        return json.dumps({"error": "Agent reference not set"})
+    store = agent.stores.conversation_store
+    if not store:
+        return json.dumps({"error": "ConversationStore not initialized"})
+
+    current_owner = _current_private_history_owner(agent)
+    if not current_owner:
+        return json.dumps(
+            {
+                "error": "conversation_history_requires_registered_user",
+                "message": "Private conversation history is available only for registered users.",
+            }
+        )
+
+    safe_limit = max(1, min(int(limit or 8), 20))
+    tag_list = [str(tag) for tag in tags] if isinstance(tags, list) else None
+    try:
+        search_result = store.search_past_threads(
+            owner_canonical_user_id=current_owner,
+            team_id=getattr(agent, "team_id", None),
+            query=str(query or ""),
+            tags=tag_list,
+            date_from=str(date_from or "").strip() or None,
+            date_to=str(date_to or "").strip() or None,
+            limit=safe_limit,
+        )
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    except Exception as exc:
+        logger.warning(
+            "search_past_threads failed. event=search_past_threads_failed agent_id=%s error=%s",
+            getattr(agent, "id", None),
+            exc,
+        )
+        return json.dumps({"error": "Could not search past threads right now."})
+
+    raw_cards = list(search_result.get("threads") or ())
+    scan_truncated = bool(search_result.get("scan_truncated"))
+    scanned_count = int(search_result.get("scanned_count") or 0)
+
+    cards: list[dict[str, Any]] = []
+    tainted_ids: list[str] = []
+    for item in raw_cards:
+        card, tainted_cid = _format_past_thread_card(item)
+        cards.append(card)
+        if tainted_cid:
+            tainted_ids.append(tainted_cid)
+
+    payload: dict[str, Any] = {
+        "returned": len(cards),
+        "external_content_tainted": bool(tainted_ids),
+        "tainted_conversation_ids": tainted_ids,
+        "threads": cards,
+    }
+    if scan_truncated:
+        payload["scan_truncated"] = True
+        payload["scanned_count"] = scanned_count
+        payload["scan_truncated_note"] = (
+            f"Search stopped after scanning the {scanned_count} most recently updated threads; "
+            "narrow by date_from, date_to, or tags to search older threads."
+        )
+    if not bool(include_archived):
+        payload["archive_filter_applied"] = False
+        payload["archive_filter_note"] = (
+            "Archive state is tracked on Web Chat sessions rather than agent conversation records, "
+            "so results may include archived threads."
+        )
+    return json.dumps(payload, default=str)
 
 
 @tool
@@ -461,6 +675,72 @@ def create_focused_conversation(
         ]
         synopsis["summary_markdown"] = summary_markdown
 
+        from storage.conversation_repository import thread_subject_preview
+
+        # Propagate external_content_tainted from the source thread, selected turns,
+        # or the current task writing the summary (durable or unpersisted in-memory taint)
+        # so focused conversations seeded from tainted context never appear clean.
+        source_tainted = False
+        source_taint_sources: list[str] = []
+        get_snap = getattr(agent.stores.conversation_store, "get_thread_reference_snapshot", None)
+        if callable(get_snap):
+            source_snap = get_snap(resolved_source_conversation_id)
+            if isinstance(source_snap, dict) and source_snap.get("external_content_tainted"):
+                source_tainted = True
+                source_taint_sources.append(f"focused_source:{resolved_source_conversation_id}")
+        for turn in selected_turns:
+            turn_origin = str(turn.get("origin_class") or "").strip().lower()
+            if (
+                bool(turn.get("external_content_tainted"))
+                or turn_origin in ("external_tainted", "unknown")
+                or bool(turn.get("taint_sources"))
+            ):
+                source_tainted = True
+                if f"focused_source:{resolved_source_conversation_id}" not in source_taint_sources:
+                    source_taint_sources.append(f"focused_source:{resolved_source_conversation_id}")
+                for raw_src in (turn.get("taint_sources") or ()):
+                    clean_src = str(raw_src or "").strip()
+                    if clean_src and clean_src not in source_taint_sources:
+                        source_taint_sources.append(clean_src)
+
+        creator_task_ids: list[str] = []
+        if current_task_id:
+            from custom_agents.turn_provenance import (
+                peek_unpersisted_taint,
+                resolve_provenance_root_task_ids,
+            )
+
+            for candidate_tid in (
+                current_task_id,
+                *resolve_provenance_root_task_ids(agent, task_id=current_task_id),
+            ):
+                clean_tid = str(candidate_tid or "").strip()
+                if clean_tid and clean_tid not in creator_task_ids:
+                    creator_task_ids.append(clean_tid)
+
+            get_taint = getattr(agent.stores.conversation_store, "get_task_provenance_taint", None)
+            for tid in creator_task_ids:
+                if callable(get_taint):
+                    durable_taint = get_taint(tid)
+                    if isinstance(durable_taint, dict) and durable_taint.get("external_content_tainted"):
+                        source_tainted = True
+                        marker = f"focused_creator_task:{tid}"
+                        if marker not in source_taint_sources:
+                            source_taint_sources.append(marker)
+                        for raw_src in (durable_taint.get("taint_sources") or ()):
+                            clean_src = str(raw_src or "").strip()
+                            if clean_src and clean_src not in source_taint_sources:
+                                source_taint_sources.append(clean_src)
+            unpersisted_creator = peek_unpersisted_taint(creator_task_ids)
+            if unpersisted_creator:
+                source_tainted = True
+                marker = f"focused_creator_task:{creator_task_ids[0]}"
+                if marker not in source_taint_sources:
+                    source_taint_sources.append(marker)
+                for raw_src in sorted(unpersisted_creator):
+                    if raw_src and raw_src not in source_taint_sources:
+                        source_taint_sources.append(raw_src)
+
         new_conversation_id = _new_conversation_id()
         seed_task_id = new_id("focus_conv_seed")
         thread = agent.stores.conversation_store.ensure_thread(
@@ -474,7 +754,7 @@ def create_focused_conversation(
             ),
             requester_id=None,
             root_task_id=seed_task_id,
-            subject_preview=resolved_title[:160],
+            subject_preview=thread_subject_preview(resolved_title),
         )
         epoch = agent.stores.conversation_store.commit_context_epoch(
             conversation_id=new_conversation_id,
@@ -492,6 +772,8 @@ def create_focused_conversation(
                 ],
                 "source_task_ids": [turn.get("task_id") for turn in selected_turns],
                 "current_task_id": current_task_id,
+                "external_content_tainted": source_tainted,
+                "taint_sources": source_taint_sources[:32],
             },
             compactor_type="focused_conversation_seed",
             created_by_agent_id=getattr(agent, "id", None),
@@ -511,6 +793,8 @@ def create_focused_conversation(
                     "source_turn_indices": [
                         turn.get("turn_index") for turn in selected_turns
                     ],
+                    "external_content_tainted": source_tainted,
+                    "taint_sources": source_taint_sources[:32],
                 },
                 "latest_task_id": seed_task_id,
             },
@@ -1231,6 +1515,7 @@ CONVERSATIONS_PROVIDER = ToolProvider(
         list_conversations,
         get_conversation_summary,
         get_conversation_turns,
+        search_past_threads,
         create_focused_conversation,
         get_conversation_context_slice,
         list_pending_after_action_reports,

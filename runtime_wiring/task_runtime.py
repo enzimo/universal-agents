@@ -107,6 +107,15 @@ class _PendingWorkRuntimeAdapter:
 
         return pending_work_runtime.wake_pending_work_after(agent, delay_seconds)
 
+    def schedule_peer_retry_wake(
+        self,
+        agent: AgentPendingWorkHost,
+        delay_seconds: float,
+    ) -> asyncio.TimerHandle | None:
+        from custom_agents import pending_work_runtime
+
+        return pending_work_runtime.schedule_peer_retry_wake(agent, delay_seconds)
+
 
 class _TaskHumanBlockersAdapter:
     def clear_answered_blocker(

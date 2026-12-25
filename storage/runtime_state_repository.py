@@ -92,6 +92,7 @@ from .thread_record_sql import (
     transfer_thread_records_on_conn,
 )
 from .work_ledger_sql import (
+    PersonSubtaskLedgerRecord as PersonSubtaskLedgerRecord,
     WorkLedgerApplyResult as WorkLedgerApplyResult,
     WorkLedgerChanges as WorkLedgerChanges,
     WorkLedgerEventRow as WorkLedgerEventRow,
@@ -113,6 +114,8 @@ from .work_ledger_sql import (
     list_ledger_events_since_on_conn,
     query_scoped_ledger_events_on_conn,
     list_ledger_labels_on_conn,
+    list_ledger_subtask_labels_for_person_on_conn,
+    list_ledger_tasks_for_person_on_conn,
     list_ledger_tasks_on_conn,
     list_ledger_waits_on_conn,
     list_visible_ledger_task_ids_on_conn,
@@ -386,6 +389,33 @@ class RuntimeStateRepository(Protocol):
         self, *, team_id: str, owner_agent_id: str, open_only: bool = False
     ) -> list[WorkLedgerTaskRow]: ...
 
+    def list_work_ledger_tasks_for_person(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: str,
+        completed_since_utc: Optional[str] = None,
+        limit: int = 12,
+    ) -> list[WorkLedgerTaskRow]: ...
+
+    def list_work_ledger_subtask_labels_for_person(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: str,
+        completed_since_utc: Optional[str] = None,
+        limit: int = 12,
+    ) -> list[PersonSubtaskLedgerRecord]: ...
+
+    def open_scheduled_run_problem_ids(
+        self,
+        *,
+        team_id: str,
+        schedule_ids: Sequence[str],
+    ) -> frozenset[str]: ...
+
     def list_work_ledger_visible_task_ids(
         self,
         *,
@@ -540,6 +570,7 @@ class RuntimeStateRepository(Protocol):
         first: bool,
         expect_existing: bool,
         replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus: ...
 
     def remove_deferred_messages(
@@ -2353,6 +2384,7 @@ class _RelationalRuntimeStateRepository:
         first: bool,
         expect_existing: bool,
         replay_admission: Optional[ReplayAdmission] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
         envelope = json.loads(envelope_json)
         try:
@@ -2379,6 +2411,14 @@ class _RelationalRuntimeStateRepository:
                             self._dialect,
                             owner_agent_id=owner_agent_id,
                             messages=[envelope, *messages] if first else [*messages, envelope],
+                        )
+                    if work_ledger_changes is not None and not work_ledger_changes.is_empty and team_id:
+                        apply_work_ledger_changes_on_conn(
+                            tx_conn,
+                            self._dialect,
+                            team_id=team_id,
+                            owner_agent_id=owner_agent_id,
+                            changes=work_ledger_changes,
                         )
 
                 if replay_admission is not None:
@@ -2437,6 +2477,7 @@ class _RelationalRuntimeStateRepository:
         first: bool,
         expect_existing: bool,
         replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
         """Atomically record a protocol 1 replay entry and persist a deferred message in one transaction (C03)."""
 
@@ -2450,6 +2491,7 @@ class _RelationalRuntimeStateRepository:
             first=first,
             expect_existing=expect_existing,
             replay_admission=replay_admission,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def remove_deferred_messages(
@@ -3398,6 +3440,60 @@ class _RelationalRuntimeStateRepository:
                 team_id=team_id,
                 owner_agent_id=owner_agent_id,
                 open_only=open_only,
+            )
+
+    def list_work_ledger_tasks_for_person(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: str,
+        completed_since_utc: Optional[str] = None,
+        limit: int = 12,
+    ) -> list[WorkLedgerTaskRow]:
+        with self._connect() as conn:
+            return list_ledger_tasks_for_person_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                person_ref=person_ref,
+                completed_since_utc=completed_since_utc,
+                limit=limit,
+            )
+
+    def list_work_ledger_subtask_labels_for_person(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: str,
+        completed_since_utc: Optional[str] = None,
+        limit: int = 12,
+    ) -> list[PersonSubtaskLedgerRecord]:
+        with self._connect() as conn:
+            return list_ledger_subtask_labels_for_person_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                person_ref=person_ref,
+                completed_since_utc=completed_since_utc,
+                limit=limit,
+            )
+
+    def open_scheduled_run_problem_ids(
+        self,
+        *,
+        team_id: str,
+        schedule_ids: Sequence[str],
+    ) -> frozenset[str]:
+        with self._connect() as conn:
+            return ScheduledRunProblems.open_problem_schedule_ids_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                schedule_ids=schedule_ids,
             )
 
     def list_work_ledger_visible_task_ids(

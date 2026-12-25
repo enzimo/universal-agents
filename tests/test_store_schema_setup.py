@@ -40,7 +40,6 @@ from storage.gateway_state_repository import create_gateway_state_repository
 from storage.heartbeat_repository import create_heartbeat_repository
 from storage.history_cleanup_repository import HistoryCleanupRepository
 from storage.knowledge_repository import create_knowledge_repository
-from storage.memory_graph_repository import create_memory_graph_repository
 from storage.memory_review_repository import create_memory_review_repository
 from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
@@ -84,7 +83,6 @@ STORES: dict[str, Callable[[StorageSettings, Path], object]] = {
     "heartbeat": lambda settings, _tmp: create_heartbeat_repository(settings),
     "history_cleanup": lambda settings, _tmp: HistoryCleanupRepository(settings),
     "knowledge": lambda settings, _tmp: create_knowledge_repository(settings),
-    "memory_graph": lambda settings, _tmp: create_memory_graph_repository(settings),
     "memory_review": lambda settings, _tmp: create_memory_review_repository(settings),
     "objective": lambda settings, _tmp: create_objective_repository(settings),
     "objective_work": lambda settings, _tmp: create_objective_work_repository(settings),
@@ -240,26 +238,24 @@ def test_processes_opening_a_store_at_once_all_start(store, postgres_settings, t
 
 @pytest.mark.live
 @pytest.mark.postgres
-def test_processes_upgrading_older_memory_graph_tables_at_once_all_start_and_log_each_column_once(
+def test_processes_upgrading_older_heartbeat_table_at_once_all_start_and_log_each_column_once(
     postgres_settings, tmp_path, caplog
 ):
-    """Indexes were created before the columns were added, and two openers deadlocked on the tables.
+    """Concurrent openers adding missing columns serialize cleanly and log each added column once."""
 
-    Openers that both found a column missing also both logged adding it.
-    """
-
-    create_memory_graph_repository(postgres_settings)
-    older = {table: ["embedding_profile_id"] for table in ("case_memories", "memory_entities", "memory_claims")}
+    create_heartbeat_repository(postgres_settings)
+    older = {"heartbeat_items": ["source_key", "objective_id"]}
     _make_older(postgres_settings, older)
 
     with caplog.at_level(logging.INFO):
-        assert _open_at_once("memory_graph", postgres_settings, tmp_path) == []
+        assert _open_at_once("heartbeat", postgres_settings, tmp_path) == []
 
     added = sorted(record.getMessage().rsplit("table=", 1)[1] for record in caplog.records if ADDED in record.getMessage())
-    assert added == [f"{table} column=embedding_profile_id" for table in sorted(older)]
+    assert added == [f"heartbeat_items column={col}" for col in sorted(older["heartbeat_items"])]
     with _connect(postgres_settings) as conn:
-        for table in older:
-            assert "embedding_profile_id" in table_column_names(conn, table)
+        cols = table_column_names(conn, "heartbeat_items")
+        for col in older["heartbeat_items"]:
+            assert col in cols
 
 
 def test_f10_ensure_replay_ledger_table_acquires_module_advisory_lock_on_postgres() -> None:

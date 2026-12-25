@@ -275,6 +275,35 @@ def wake_pending_work_after(agent: AgentPendingWorkHost, delay_seconds: float) -
     return handle
 
 
+def schedule_peer_retry_wake(agent: AgentPendingWorkHost, delay_seconds: float) -> asyncio.TimerHandle | None:
+    """Keep at most one tracked wake timer for deferred peer-question retries."""
+    if agent.should_exit.is_set():
+        return None
+    clamped = max(0.0, float(delay_seconds))
+    loop = asyncio.get_running_loop()
+    target_due = loop.time() + clamped
+    existing_pair = agent.pending_work.peer_retry
+    if existing_pair is not None:
+        existing_handle, existing_due = existing_pair
+        if not existing_handle.cancelled() and existing_due <= target_due + 0.05:
+            return existing_handle
+        existing_handle.cancel()
+        agent.pending_work.timers.discard(existing_handle)
+    timers: set[asyncio.TimerHandle] = agent.pending_work.timers
+
+    def wake() -> None:
+        timers.discard(handle)
+        current_pair = agent.pending_work.peer_retry
+        if current_pair is not None and current_pair[0] is handle:
+            agent.pending_work.peer_retry = None
+        schedule_pending_work(agent)
+
+    handle = loop.call_later(clamped, wake, context=detached_context())
+    timers.add(handle)
+    agent.pending_work.peer_retry = (handle, target_due)
+    return handle
+
+
 def start_owned_task(
     agent: AgentPendingWorkHost,
     make_coroutine: Callable[[], Coroutine[Any, Any, Any]],
@@ -366,6 +395,8 @@ async def close_pending_work(agent: AgentPendingWorkHost) -> None:
     for handle in timers:
         handle.cancel()
     timers.clear()
+    agent.pending_work.retry = None
+    agent.pending_work.peer_retry = None
     current = asyncio.current_task()
     running = [
         task

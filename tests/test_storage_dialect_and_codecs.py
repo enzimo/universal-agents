@@ -541,7 +541,6 @@ def test_adopted_twin_repositories_preserve_connection_settings_and_gateway_mro(
     )
     from storage.heartbeat_repository import PostgresHeartbeatRepository, SqliteHeartbeatRepository
     from storage.knowledge_repository import PostgresKnowledgeRepository, SqliteKnowledgeRepository
-    from storage.memory_graph_repository import PostgresMemoryGraphRepository, SqliteMemoryGraphRepository
     from storage.memory_review_repository import PostgresMemoryReviewRepository, SqliteMemoryReviewRepository
     from storage.objective_repository import PostgresObjectiveRepository, SqliteObjectiveRepository
     from storage.objective_work_repository import PostgresObjectiveWorkRepository, SqliteObjectiveWorkRepository
@@ -572,7 +571,6 @@ def test_adopted_twin_repositories_preserve_connection_settings_and_gateway_mro(
         (SqliteConversationRepository, sqlite3.Row, True),
         (SqliteObjectiveRepository, None, False),
         (SqliteKnowledgeRepository, sqlite3.Row, False),
-        (SqliteMemoryGraphRepository, None, False),  # custom _connect passes row_factory=sqlite3.Row & sqlite_module
         (SqliteGatewayStateRepository, sqlite3.Row, False),
         (SqliteRuntimeStateRepository, None, True),
         (SqliteTaskArchiveRepository, None, False),
@@ -597,7 +595,6 @@ def test_adopted_twin_repositories_preserve_connection_settings_and_gateway_mro(
         (PostgresConversationRepository, CONVERSATION_TAG_WRITE_LOCK_KEY),
         (PostgresObjectiveRepository, None),
         (PostgresKnowledgeRepository, None),
-        (PostgresMemoryGraphRepository, None),
         (PostgresGatewayStateRepository, None),
         (PostgresRuntimeStateRepository, None),
         (PostgresTaskArchiveRepository, None),
@@ -769,3 +766,579 @@ def test_collapsed_task_archive_memory_review_schedule_and_execution_postgres_sq
     PostgresExecutionControlRepository._begin_claim(pg_claim_conn)
     assert sqlite_claim_conn.begin_write_calls == 1
     assert pg_claim_conn.begin_write_calls == 0
+
+
+def test_conversation_search_and_snapshot_postgres_sql_dialect_parity(tmp_path: Path) -> None:
+    """PostgresConversationRepository executes every follow-up query with %s placeholders and zero '?' binds."""
+    from storage.conversation_repository import PostgresConversationRepository
+
+    pg_repo = object.__new__(PostgresConversationRepository)
+    pg_repo._dialect = POSTGRES
+    pg_repo._artifacts_dir = tmp_path
+
+    class _ScriptedConvConn:
+        def __init__(self, responses: list[Any]) -> None:
+            self._responses = list(responses)
+            self.statements: list[tuple[str, tuple[Any, ...]]] = []
+
+        def __enter__(self) -> "_ScriptedConvConn":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+            self.statements.append((sql, tuple(params)))
+            payload = self._responses.pop(0) if self._responses else []
+            res = MagicMock()
+            res.fetchall.return_value = payload if isinstance(payload, list) else []
+            res.fetchone.return_value = payload if not isinstance(payload, list) else (payload[0] if payload else None)
+            return res
+
+    thread_row = {
+        "conversation_id": "conv_pg_1",
+        "team_id": "team-1",
+        "owner_canonical_user_id": "alice",
+        "status": "in_progress",
+        "subject_preview": "Budget de l'école 100%_ok",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-02T00:00:00+00:00",
+        "synopsis_markdown": "Synopsis text",
+    }
+    search_conn = _ScriptedConvConn(
+        [
+            [thread_row],  # conversation_threads batch
+            [{"conversation_id": "conv_pg_1", "summary_markdown": "Epoch summary"}],  # epochs
+            [{"conversation_id": "conv_pg_1", "tag": "roadmap"}],  # thread tags
+            [{"conversation_id": "conv_pg_1", "tag": "milestone"}],  # turn tags
+            [{"conversation_id": "conv_pg_1", "cnt": 2}],  # artifacts
+            [],  # terminal taint
+            [{"conversation_id": "conv_pg_1", "task_id": "t_run_1", "origin_class": "", "external_content_tainted": 0, "taint_sources_json": "[]"}],  # running turns
+            [{"root_task_id": "t_run_1", "external_content_tainted": 1, "taint_sources_json": '["exa_search"]'}],  # task_provenance_taint
+        ]
+    )
+    pg_repo._connect = lambda: search_conn  # type: ignore[method-assign]
+    res = pg_repo.search_past_threads(
+        owner_canonical_user_id="alice",
+        team_id="team-1",
+        query="ÉCOLE 100%_ok",
+        tags=["roadmap"],
+        date_from="2026-01-01",
+        date_to="2026-12-31",
+        limit=5,
+    )
+    assert len(res["threads"]) == 1
+    assert res["threads"][0]["external_content_tainted"] is True
+    assert res["threads"][0]["artifact_count"] == 2
+    assert len(search_conn.statements) == 8
+    for sql_text, _params in search_conn.statements:
+        assert "%s" in sql_text and "?" not in sql_text
+
+    recent_conn = _ScriptedConvConn(
+        [
+            [{**thread_row, "open_task_count": 1}],
+            [{"conversation_id": "conv_pg_1", "tag": "roadmap"}],
+        ]
+    )
+    pg_repo._connect = lambda: recent_conn  # type: ignore[method-assign]
+    recent = pg_repo.list_recent_threads_for_person(
+        owner_canonical_user_id="alice",
+        team_id="team-1",
+        exclude_conversation_id="conv-cur",
+        recent_since_utc="2026-05-01T00:00:00+00:00",
+        limit=6,
+    )
+    assert len(recent) == 1
+    assert len(recent_conn.statements) == 2
+    for sql_text, _params in recent_conn.statements:
+        assert "%s" in sql_text and "?" not in sql_text
+
+    snap_conn = _ScriptedConvConn(
+        [
+            thread_row,  # thread row
+            [{"conversation_id": "conv_pg_1", "summary_markdown": "Epoch summary"}],  # epochs
+            [{"conversation_id": "conv_pg_1", "tag": "roadmap"}],  # thread tags
+            [{"conversation_id": "conv_pg_1", "cnt": 1}],  # artifacts
+            [],  # terminal taint
+            [{"conversation_id": "conv_pg_1", "task_id": "t_run_1", "origin_class": "", "external_content_tainted": 0, "taint_sources_json": "[]"}],  # running turns
+            [],  # task_provenance_taint
+            [{"conversation_id": "conv_pg_1", "cnt": 1}],  # non-memory-review turn count
+            [{"conversation_id": "conv_pg_1", "synopsis_markdown": "Synopsis text", "compaction_state_json": "{}"}],  # thread metadata
+            [],  # latest epoch manifest
+            {"cnt": 1},  # open count
+            [{"turn_index": 1, "task_id": "t_run_1", "task_status": "in_progress", "problem_text": "hi", "user_request_summary": "hi", "assistant_response_summary": "", "context_summary_text": "", "turn_summary_text": "", "final_answer_text": "", "created_at": "2026-06-01T00:00:00+00:00", "updated_at": "2026-06-01T00:00:00+00:00"}],
+        ]
+    )
+    pg_repo._connect = lambda: snap_conn  # type: ignore[method-assign]
+    snap = pg_repo.get_thread_reference_snapshot("conv_pg_1")
+    assert snap is not None and snap["external_content_tainted"] is False
+    assert len(snap_conn.statements) == 12
+    for sql_text, _params in snap_conn.statements:
+        assert "%s" in sql_text and "?" not in sql_text
+
+
+def _assert_taint_and_search_parity(repo: Any, *, team_id: str) -> None:
+    """Shared verification run against both SQLite and live PostgreSQL repositories."""
+    def _seed_thread(cid: str, title: str, task_id: str, *, status: str) -> None:
+        repo.ensure_thread(
+            conversation_id=cid,
+            team_id=team_id,
+            owner_canonical_user_id="alice",
+            owner_agent_id="lead_1",
+            owner_agent_name="Lead",
+            requester_name="Alice",
+            requester_id="alice",
+            root_task_id=task_id,
+            subject_preview=title,
+        )
+        repo.append_turn(
+            conversation_id=cid,
+            task_id=task_id,
+            followup_to_task_id=None,
+            owner_agent_id="lead_1",
+            requester_name="Alice",
+            requester_id="alice",
+            correlation_id=f"corr_{task_id}",
+            problem_text=title,
+            task_status=status,
+            owner_canonical_user_id="alice",
+        )
+
+    # 1. Legacy v0.10 terminal row: origin_class='' with external_content_tainted=0 -> fail closed tainted.
+    _seed_thread(f"{team_id}_legacy", "Legacy thread", f"{team_id}_t_legacy", status="completed")
+    b = repo._dialect.bind
+    with repo._connect() as conn:
+        conn.execute(
+            f"UPDATE conversation_task_links SET origin_class = '', external_content_tainted = 0 WHERE task_id = {b}",
+            (f"{team_id}_t_legacy",),
+        )
+        conn.commit()
+
+    # 2. Running turn with durable taint in task_provenance_taint -> tainted immediately.
+    _seed_thread(f"{team_id}_run_t", "Running web task", f"{team_id}_t_run_t", status="in_progress")
+    repo.record_task_provenance_taint(
+        f"{team_id}_t_run_t",
+        team_id=team_id,
+        tainted=True,
+        taint_sources=["exa_search"],
+    )
+
+    # 3. Running clean turn (no durable taint) -> clean.
+    _seed_thread(f"{team_id}_run_c", "Running clean task", f"{team_id}_t_run_c", status="accepted")
+
+    # 4. System-origin terminal turn with external_content_tainted=1 -> tainted.
+    _seed_thread(f"{team_id}_sys_t", "Scheduled web digest", f"{team_id}_t_sys_t", status="in_progress")
+    repo.update_turn_completion(
+        task_id=f"{team_id}_t_sys_t",
+        task_status="completed",
+        final_answer_text="Digest",
+        turn_summary_text="Digest",
+        origin_class="system",
+        external_content_tainted=True,
+        taint_sources=["brave_web_search_artifact"],
+    )
+
+    # 5. Clean completed person turn with Unicode + literal wildcards.
+    _seed_thread(f"{team_id}_clean", "Budget de l'école 100%_ready", f"{team_id}_t_clean", status="in_progress")
+    repo.update_turn_completion(
+        task_id=f"{team_id}_t_clean",
+        task_status="completed",
+        final_answer_text="Done",
+        turn_summary_text="Done",
+        origin_class="person",
+        external_content_tainted=False,
+        taint_sources=[],
+    )
+    _seed_thread(f"{team_id}_other", "Growth target 100Xready", f"{team_id}_t_other", status="in_progress")
+
+    by_id = {
+        item["conversation_id"]: item
+        for item in repo.search_past_threads(owner_canonical_user_id="alice", team_id=team_id, limit=10)["threads"]
+    }
+    assert by_id[f"{team_id}_legacy"]["external_content_tainted"] is True
+    assert by_id[f"{team_id}_run_t"]["external_content_tainted"] is True
+    assert by_id[f"{team_id}_run_c"]["external_content_tainted"] is False
+    assert by_id[f"{team_id}_sys_t"]["external_content_tainted"] is True
+    assert by_id[f"{team_id}_clean"]["external_content_tainted"] is False
+
+    assert repo.get_thread_reference_snapshot(f"{team_id}_legacy")["external_content_tainted"] is True
+    assert repo.get_thread_reference_snapshot(f"{team_id}_run_t")["external_content_tainted"] is True
+    assert repo.get_thread_reference_snapshot(f"{team_id}_run_c")["external_content_tainted"] is False
+    assert repo.get_thread_reference_snapshot(f"{team_id}_sys_t")["external_content_tainted"] is True
+    assert repo.get_thread_reference_snapshot(f"{team_id}_clean")["external_content_tainted"] is False
+
+    uni = repo.search_past_threads(owner_canonical_user_id="alice", team_id=team_id, query="ÉCOLE")["threads"]
+    assert [h["conversation_id"] for h in uni] == [f"{team_id}_clean"]
+    lit = repo.search_past_threads(owner_canonical_user_id="alice", team_id=team_id, query="100%_")["threads"]
+    assert [h["conversation_id"] for h in lit] == [f"{team_id}_clean"]
+
+
+def test_conversation_taint_aggregation_and_unicode_search_sqlite(tmp_path: Path) -> None:
+    """SQLite backend passes full taint aggregation and Unicode/wildcard search parity checks."""
+    from storage.conversation_repository import SqliteConversationRepository
+
+    repo = SqliteConversationRepository(
+        str(tmp_path / "conv_taint.db"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    _assert_taint_and_search_parity(repo, team_id="team_sqlite")
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_conversation_taint_aggregation_and_unicode_search_postgres_live(tmp_path: Path) -> None:
+    """Live PostgreSQL backend passes identical taint aggregation and Unicode/wildcard search parity checks."""
+    import uuid
+    from storage.conversation_repository import PostgresConversationRepository
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is not set")
+    repo = PostgresConversationRepository(dsn, artifacts_dir=tmp_path / "pg_artifacts")
+    _assert_taint_and_search_parity(repo, team_id=f"team_pg_{uuid.uuid4().hex[:8]}")
+
+
+def test_search_past_threads_redacts_before_truncation_prioritizes_tags_and_reports_scan_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Credentials straddling truncation limits are redacted first, matched tags appear first, and scan caps surface explicitly."""
+    import storage.conversation_repository as conv_mod
+    from storage.conversation_repository import SqliteConversationRepository
+
+    repo = SqliteConversationRepository(
+        str(tmp_path / "conv_edges.db"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    # 1. Credential straddling 200-char (user_summary) and 240-char (synopsis / assistant_summary) boundaries.
+    secret_a = "sk-proj-A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+    secret_b = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+    long_synopsis = ("x" * 230) + " " + secret_a + " tail"
+    long_user = ("u" * 192) + " " + secret_a + " tail"
+    long_asst = ("a" * 232) + " " + secret_b + " tail"
+
+    repo.ensure_thread(
+        conversation_id="conv_redact",
+        team_id="team_e",
+        owner_canonical_user_id="alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id="alice",
+        root_task_id="t_red",
+        subject_preview=f"Rotate {secret_a}",
+    )
+    with repo._connect() as conn:
+        conn.execute(
+            "UPDATE conversation_threads SET synopsis_markdown = ? WHERE conversation_id = 'conv_redact'",
+            (long_synopsis,),
+        )
+        conn.commit()
+    repo.append_turn(
+        conversation_id="conv_redact",
+        task_id="t_red",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="Alice",
+        requester_id="alice",
+        correlation_id="c_red",
+        problem_text=long_user,
+        task_status="in_progress",
+        owner_canonical_user_id="alice",
+    )
+    repo.update_turn_completion(
+        task_id="t_red",
+        task_status="completed",
+        final_answer_text=long_asst,
+        turn_summary_text=long_asst,
+        origin_class="person",
+        external_content_tainted=False,
+        taint_sources=[],
+    )
+    # Seed 12 tags and verify filtering by the oldest tag-00 keeps it in matched_tags[:8].
+    for idx in range(12):
+        repo.tag_thread(
+            conversation_id="conv_redact",
+            tag=f"tag-{idx:02d}",
+            team_id="team_e",
+            canonical_user_id="alice",
+        )
+
+    res = repo.search_past_threads(
+        owner_canonical_user_id="alice",
+        team_id="team_e",
+        tags=["tag-00"],
+        limit=5,
+    )
+    card = res["threads"][0]
+    assert "sk-proj-" not in card["synopsis"]
+    assert "sk-proj-" not in card["title"]
+    assert "[REDACTED]" in card["title"]
+    assert card["matched_tags"][0] == "tag-00"
+
+    snap = repo.get_thread_reference_snapshot("conv_redact")
+    assert snap is not None
+    assert "sk-proj-" not in snap["recent_turns"][0]["user_summary"]
+    assert "ghp_" not in snap["recent_turns"][0]["assistant_summary"]
+
+    # 2. Scan cap surfaced explicitly when candidate scan reaches _SEARCH_CANDIDATE_MAX_SCAN.
+    for idx in range(5):
+        cid = f"conv_cap_{idx}"
+        repo.ensure_thread(
+            conversation_id=cid,
+            team_id="team_cap",
+            owner_canonical_user_id="alice",
+            owner_agent_id="lead_1",
+            owner_agent_name="Lead",
+            requester_name="Alice",
+            requester_id="alice",
+            root_task_id=f"t_cap_{idx}",
+            subject_preview="needle-old" if idx == 0 else f"newer-{idx}",
+        )
+        with repo._connect() as conn:
+            conn.execute(
+                "UPDATE conversation_threads SET updated_at = ? WHERE conversation_id = ?",
+                (f"2026-06-0{idx + 1}T00:00:00+00:00", cid),
+            )
+            conn.commit()
+    monkeypatch.setattr(conv_mod, "_SEARCH_CANDIDATE_MAX_SCAN", 3)
+    monkeypatch.setattr(conv_mod, "_SEARCH_CANDIDATE_BATCH_SIZE", 2)
+    capped = repo.search_past_threads(
+        owner_canonical_user_id="alice",
+        team_id="team_cap",
+        query="needle-old",
+        limit=5,
+    )
+    assert capped["threads"] == []
+    assert capped["scan_truncated"] is True
+    assert capped["scanned_count"] == 3
+
+
+def test_postgres_sql_parity_for_person_scoped_plans_and_work_ledger() -> None:
+    """PostgreSQL SQL for person-scoped active plans and work-ledger tasks uses %s binds and SQL LIMIT."""
+    from contextlib import contextmanager
+    from storage.plan_repository import PostgresPlanRepository
+    from storage.work_ledger_sql import (
+        list_ledger_subtask_labels_for_person_on_conn,
+        list_ledger_tasks_for_person_on_conn,
+    )
+
+    # 1. PostgresPlanRepository.list_active_plans_for_person
+    plan_conn = _ScriptedPgConn(
+        [
+            (1,),  # table_exists(objectives)
+            (1,),  # table_exists(conversation_threads)
+            [
+                (
+                    "plan_1",
+                    "lead_1",
+                    "Lead",
+                    "team_1",
+                    "TeamArchitect",
+                    "root_1",
+                    "conv_1",
+                    "obj_1",
+                    "Ship release",
+                    "executing",
+                    "2026-12-20T00:00:00Z",
+                    "2026-12-22T00:00:00Z",
+                )
+            ],
+        ]
+    )
+    pg_plan_repo = object.__new__(PostgresPlanRepository)
+
+    @contextmanager
+    def _connect_plan():
+        yield plan_conn
+
+    pg_plan_repo._connect = _connect_plan  # type: ignore[method-assign]
+    plans = pg_plan_repo.list_active_plans_for_person(limit=5, owner_agent_id="lead_1", person_id="alice")
+    assert len(plans) == 1 and plans[0].plan_id == "plan_1"
+    plan_sql, plan_params = plan_conn.statements[-1]
+    assert "%s" in plan_sql and "?" not in plan_sql
+    assert "LIMIT %s" in plan_sql
+    assert "objectives" in plan_sql and "conversation_threads" in plan_sql
+    assert "EXISTS (SELECT 1 FROM conversation_threads ct" in plan_sql
+    assert plan_params == ("lead_1", "alice", 5)
+
+    # 2. list_ledger_tasks_for_person_on_conn & list_ledger_subtask_labels_for_person_on_conn on POSTGRES
+    # Use a real DatabaseRow to ensure PostgreSQL row conversion handles non-empty subtask rows cleanly.
+    from storage.postgres_connection import DatabaseRow
+
+    subtask_columns = [
+        "task_number",
+        "team_id",
+        "owner_agent_id",
+        "task_id",
+        "label_kind",
+        "label_number",
+        "record_id",
+        "idempotency_key",
+        "state",
+        "summary",
+        "metadata_json",
+        "created_at",
+        "updated_at",
+        "last_event_seq",
+    ]
+    pg_subtask_row = DatabaseRow(
+        subtask_columns,
+        (
+            7,
+            "team_1",
+            "lead_1",
+            "task_root_7",
+            "subtask",
+            2,
+            "sub_pg_1",
+            None,
+            "open",
+            "worker note",
+            '{"target": "WebResearchAgent"}',
+            "2026-12-22T10:00:00Z",
+            "2026-12-22T12:00:00Z",
+            4,
+        ),
+    )
+    assert pg_subtask_row[1:4] == ("team_1", "lead_1", "task_root_7")
+    ledger_conn = _ScriptedPgConn([[], [pg_subtask_row]])
+    assert (
+        list_ledger_tasks_for_person_on_conn(
+            ledger_conn,
+            POSTGRES,
+            team_id="team_1",
+            owner_agent_id="lead_1",
+            person_ref="alice",
+            completed_since_utc="2026-12-21T00:00:00Z",
+            limit=6,
+        )
+        == []
+    )
+    pg_subtasks = list_ledger_subtask_labels_for_person_on_conn(
+        ledger_conn,
+        POSTGRES,
+        team_id="team_1",
+        owner_agent_id="lead_1",
+        person_ref="alice",
+        completed_since_utc="2026-12-21T00:00:00Z",
+        limit=6,
+    )
+    assert len(pg_subtasks) == 1
+    assert pg_subtasks[0].task_number == 7
+    assert pg_subtasks[0].task_id == "task_root_7"
+    assert pg_subtasks[0].label.record_id == "sub_pg_1"
+    assert pg_subtasks[0].label.metadata == {"target": "WebResearchAgent"}
+    for sql, params in ledger_conn.statements:
+        assert "%s" in sql and "?" not in sql
+        assert "LIMIT %s" in sql
+        assert "alice" in params and 6 in params
+
+    # 3. ScheduledRunProblems.open_problem_schedule_ids_on_conn on POSTGRES
+    from storage.scheduled_run_problems import ScheduledRunProblems
+
+    prob_conn = _ScriptedPgConn([(1,), [("sched_fail_1",)]])
+    failed = ScheduledRunProblems.open_problem_schedule_ids_on_conn(
+        prob_conn,
+        POSTGRES,
+        team_id="team_1",
+        schedule_ids=("sched_fail_1", "sched_ok_2"),
+    )
+    assert failed == frozenset({"sched_fail_1"})
+    prob_sql, prob_params = prob_conn.statements[-1]
+    assert "%s" in prob_sql and "?" not in prob_sql
+    assert "recovered_json IS NULL" in prob_sql
+    assert prob_params == ("team_1", "sched_fail_1", "sched_ok_2")
+
+
+def test_search_past_threads_deduplicates_across_offset_batches_and_filters_team(tmp_path: Path, monkeypatch) -> None:
+    """OFFSET pagination deduplicates repeated conversation_ids and team_id isolates threads across teams."""
+    import storage.conversation_repository as conv_repo_mod
+    from storage.conversation_repository import SqliteConversationRepository
+
+    repo = SqliteConversationRepository(
+        tmp_path / "search_dedupe.db",
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    for idx, (cid, team, updated_at) in enumerate(
+        (
+            ("conv_t1_a", "team_alpha", "2026-12-20T00:00:00Z"),
+            ("conv_t1_b", "team_alpha", "2026-12-21T00:00:00Z"),
+            ("conv_t1_c", "team_alpha", "2026-12-22T00:00:00Z"),
+            ("conv_t2_a", "team_beta", "2026-12-23T00:00:00Z"),
+        ),
+        start=1,
+    ):
+        repo.ensure_thread(
+            conversation_id=cid,
+            team_id=team,
+            owner_canonical_user_id="alice",
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamLead",
+            requester_name="Alice",
+            requester_id="alice",
+            root_task_id=f"root_{idx}",
+            subject_preview=f"Quarterly roadmap review {cid}",
+        )
+        with repo._connect() as conn:
+            conn.execute(
+                "UPDATE conversation_threads SET updated_at = ? WHERE conversation_id = ?",
+                (updated_at, cid),
+            )
+            conn.commit()
+
+    # Team filter returns only team_alpha threads for alice.
+    alpha_only = repo.search_past_threads(
+        owner_canonical_user_id="alice",
+        team_id="team_alpha",
+        query="roadmap",
+        limit=10,
+    )
+    assert {t["conversation_id"] for t in alpha_only["threads"]} == {"conv_t1_a", "conv_t1_b", "conv_t1_c"}
+
+    # Force batch_size=2 and simulate concurrent update bumping the OLDEST row (conv_t1_a)
+    # to the top between page 1 and page 2 so conv_t1_b shifts from OFFSET 1 into OFFSET 2.
+    monkeypatch.setattr(conv_repo_mod, "_SEARCH_CANDIDATE_BATCH_SIZE", 2)
+    orig_connect = repo._connect
+    batch_num = {"n": 0}
+    page2_raw_cids: list[str] = []
+
+    class _ShiftingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=()):
+            if "OFFSET" in sql:
+                batch_num["n"] += 1
+                if batch_num["n"] == 2:
+                    self._inner.execute(
+                        "UPDATE conversation_threads SET updated_at = '2099-01-01T00:00:00Z' WHERE conversation_id = 'conv_t1_a'"
+                    )
+                    cur = self._inner.execute(sql, params)
+                    rows = cur.fetchall()
+                    page2_raw_cids.extend(str(r["conversation_id"]) for r in rows)
+
+                    class _ReplayCur:
+                        def fetchall(self):
+                            return rows
+
+                    return _ReplayCur()
+            return self._inner.execute(sql, params)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    monkeypatch.setattr(repo, "_connect", lambda: _ShiftingConn(orig_connect()))
+    deduped = repo.search_past_threads(
+        owner_canonical_user_id="alice",
+        team_id="team_alpha",
+        query="roadmap",
+        limit=10,
+    )
+    assert "conv_t1_b" in page2_raw_cids  # confirms conv_t1_b genuinely reappeared on page 2
+    returned_ids = [t["conversation_id"] for t in deduped["threads"]]
+    assert returned_ids == ["conv_t1_c", "conv_t1_b"]
+    assert len(returned_ids) == len(set(returned_ids))

@@ -11,25 +11,8 @@ from ua_kernel.storage_backends import (
 from default_values import STORAGE_DEFAULTS
 
 
-class SqliteVectorStorageSettings(BaseModel):
-    enabled: bool = STORAGE_DEFAULTS.sqlite_vector_enabled.value
-    provider: str = STORAGE_DEFAULTS.sqlite_vector_provider.value
-    require_extension: bool = STORAGE_DEFAULTS.sqlite_vector_require_extension.value
-
-    @field_validator("provider")
-    @classmethod
-    def _validate_provider(cls, value: str) -> str:
-        normalized = str(value or STORAGE_DEFAULTS.sqlite_vector_provider.value).strip()
-        if normalized != STORAGE_DEFAULTS.sqlite_vector_provider.value:
-            raise ValueError("storage.sqlite.vector.provider must be 'sqlite_vec'.")
-        return normalized
-
-
 class ManagerSqliteStorageSettings(BaseModel):
     path: Optional[str] = STORAGE_DEFAULTS.task_history_db_path.value
-    vector: SqliteVectorStorageSettings = Field(
-        default_factory=SqliteVectorStorageSettings
-    )
 
 
 class ManagerPostgresStorageSettings(BaseModel):

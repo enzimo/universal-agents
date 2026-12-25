@@ -149,9 +149,16 @@ def derive_escalation_provenance_meta(
                 continue
             src_meta = info.meta
             if getattr(src_meta, "gateway_context", None) is not None:
+                from ua_kernel.context_profile_constants import WORKER_CONVERSATION_PREFIX
+
                 meta.gateway_context = src_meta.gateway_context.model_copy(deep=True)
-                if not meta.conversation_id:
-                    meta.conversation_id = getattr(src_meta, "conversation_id", None)
+                src_conv = getattr(src_meta, "conversation_id", None)
+                if (
+                    (not meta.conversation_id or str(meta.conversation_id).startswith(WORKER_CONVERSATION_PREFIX))
+                    and src_conv
+                    and not str(src_conv).startswith(WORKER_CONVERSATION_PREFIX)
+                ):
+                    meta.conversation_id = src_conv
                 if not meta.objective_id:
                     meta.objective_id = getattr(src_meta, "objective_id", None)
                 if not meta.request_timezone:
@@ -159,11 +166,36 @@ def derive_escalation_provenance_meta(
                 return meta
 
     # 2. Fall back to team_services_task_custody provenance (including terminal rows after scrubbing).
+    from ua_kernel.context_profile_constants import WORKER_CONVERSATION_PREFIX
+
     gw_ctx = meta.gateway_context.model_copy(deep=True) if meta.gateway_context is not None else GatewayContext()
     custody_row = team_custody_repo.get(team_id, worker_task_id)
+    root_tid = (
+        getattr(provenance, "root_task_id", None)
+        or (getattr(custody_row, "root_task_id", None) if custody_row is not None else None)
+    )
+    root_row = (
+        team_custody_repo.get(team_id, str(root_tid))
+        if root_tid and str(root_tid) != worker_task_id
+        else None
+    )
+    if custody_row is not None or root_row is not None:
+        preferred_conv = (
+            (root_row.conversation_id if root_row is not None else None)
+            or (
+                custody_row.conversation_id
+                if custody_row is not None
+                and custody_row.conversation_id
+                and not str(custody_row.conversation_id).startswith(WORKER_CONVERSATION_PREFIX)
+                else None
+            )
+        )
+        if (
+            (not meta.conversation_id or str(meta.conversation_id).startswith(WORKER_CONVERSATION_PREFIX))
+            and preferred_conv
+        ):
+            meta.conversation_id = preferred_conv
     if custody_row is not None:
-        if not meta.conversation_id and custody_row.conversation_id:
-            meta.conversation_id = custody_row.conversation_id
         if not meta.objective_id and custody_row.objective_id:
             meta.objective_id = custody_row.objective_id
         if custody_row.delivery_ref and not gw_ctx.delivery_ref:

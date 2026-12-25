@@ -78,7 +78,6 @@ class AgentStores(Protocol):
     memory_review_store: Any
     pinned_memory_repository: Any
     knowledge_repository: Any
-    memory_graph_repository: Any
 
 
 class PendingWorkState(Protocol):
@@ -88,6 +87,7 @@ class PendingWorkState(Protocol):
     requested: bool
     failures: int
     retry: asyncio.TimerHandle | None
+    peer_retry: tuple[asyncio.TimerHandle, float] | None
     timers: set[asyncio.TimerHandle]
     owned_tasks: set[asyncio.Task[None]]
     scheduler_wake: asyncio.Event | None

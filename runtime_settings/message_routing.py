@@ -252,6 +252,14 @@ async def build_outgoing_meta(
             and incoming_meta.requester_type
         ):
             outgoing_meta.requester_type = incoming_meta.requester_type
+        if (
+            isinstance(content, TaskQuery)
+            and content.query_type == MessageMetaType.RESPONSE
+            and outgoing_meta.peer_edge is None
+            and incoming_meta is not None
+            and isinstance(incoming_meta.peer_edge, dict)
+        ):
+            outgoing_meta.peer_edge = dict(incoming_meta.peer_edge)
         outgoing_meta.is_response_requested = False
         outgoing_meta.to_named_agent_type = None
         outgoing_meta.to_agent_name = None

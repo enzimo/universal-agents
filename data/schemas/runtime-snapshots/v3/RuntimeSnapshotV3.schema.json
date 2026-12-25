@@ -271,6 +271,23 @@
       "title": "AuthorityTokenRecord",
       "type": "object"
     },
+    "ConversationReferenceV1": {
+      "additionalProperties": false,
+      "description": "One explicit conversation thread referenced by a person's message.",
+      "properties": {
+        "conversation_id": {
+          "description": "Identifier of the referenced conversation thread owned by the verified person.",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
+          "title": "Conversation Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversation_id"
+      ],
+      "title": "ConversationReferenceV1",
+      "type": "object"
+    },
     "DispatchedActionNoteV1": {
       "additionalProperties": false,
       "description": "One action an interrupted run had already sent before it was stopped.",
@@ -702,6 +719,180 @@
         }
       },
       "title": "GatewayContext",
+      "type": "object"
+    },
+    "HandoffArtifactHandleV1": {
+      "additionalProperties": false,
+      "description": "Authoritative, bounded reference to one artifact available to the worker.",
+      "properties": {
+        "artifact_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
+          "title": "Artifact Id",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "media_type": {
+          "anyOf": [
+            {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Media Type"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sha256"
+        },
+        "storage_path": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Storage Path"
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Summary"
+        }
+      },
+      "required": [
+        "artifact_id"
+      ],
+      "title": "HandoffArtifactHandleV1",
+      "type": "object"
+    },
+    "HandoffInheritedTaintV1": {
+      "additionalProperties": false,
+      "description": "Monotonically propagated external-content taint inherited from parent work.",
+      "properties": {
+        "external_content_tainted": {
+          "default": false,
+          "title": "External Content Tainted",
+          "type": "boolean"
+        },
+        "taint_sources": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Taint Sources",
+          "type": "array"
+        }
+      },
+      "title": "HandoffInheritedTaintV1",
+      "type": "object"
+    },
+    "HandoffWorkspaceAnchorV1": {
+      "additionalProperties": false,
+      "description": "Deterministic git/workspace anchor within the verified WorkspaceScope.",
+      "properties": {
+        "git_branch": {
+          "anyOf": [
+            {
+              "maxLength": 120,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Git Branch"
+        },
+        "head_sha": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Head Sha"
+        },
+        "repo_rel_path": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Repo Rel Path"
+        },
+        "workspace_scope_hint": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workspace Scope Hint"
+        }
+      },
+      "title": "HandoffWorkspaceAnchorV1",
       "type": "object"
     },
     "KnowledgeView": {
@@ -2266,6 +2457,15 @@
           "description": "Clearly defined problem statement and execution instructions for the agent (required for requests)",
           "title": "Problem Statement"
         },
+        "referenced_conversations": {
+          "description": "Optional explicit conversation thread references attached by the person (custom_messages.contracts.conversation_reference_v1). Re-verified fail-closed at TeamLead before rendering Layer-5 Thread Reference Cards.",
+          "items": {
+            "$ref": "#/$defs/ConversationReferenceV1"
+          },
+          "maxItems": 5,
+          "title": "Referenced Conversations",
+          "type": "array"
+        },
         "replied_message": {
           "anyOf": [
             {
@@ -2334,6 +2534,18 @@
           "default": null,
           "description": "Optional list of thoughts generated by agents during task execution. Agents should **NOT** add freeform text outside of generated JSON and instead use this field to output their thoughts or any additional information they deem relevant to the task.",
           "title": "Thoughts Info"
+        },
+        "worker_handoff_packet": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerHandoffPacketV1"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional deterministic handoff packet seeded into a delegated worker's fresh isolated thread (custom_messages.contracts.worker_handoff_v1). Runtime-only at gateway admission (forbidden on person requests)."
         }
       },
       "required": [
@@ -2799,6 +3011,15 @@
           ],
           "default": null,
           "description": "Recoverable runtime pause trigger, when this query asks the requester how to proceed after a runtime budget limit."
+        },
+        "referenced_conversations": {
+          "description": "Optional explicit conversation thread references attached by the person when answering this clarification query (custom_messages.contracts.conversation_reference_v1).",
+          "items": {
+            "$ref": "#/$defs/ConversationReferenceV1"
+          },
+          "maxItems": 5,
+          "title": "Referenced Conversations",
+          "type": "array"
         },
         "relay_question_label": {
           "anyOf": [
@@ -3931,6 +4152,129 @@
         "sha256"
       ],
       "title": "UserTaskAttachment",
+      "type": "object"
+    },
+    "WorkerHandoffPacketV1": {
+      "additionalProperties": false,
+      "description": "Deterministic, bounded handoff packet seeded into a fresh delegated worker thread.",
+      "properties": {
+        "artifact_handles": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HandoffArtifactHandleV1"
+          },
+          "maxItems": 12,
+          "title": "Artifact Handles",
+          "type": "array"
+        },
+        "contract_summary": {
+          "maxLength": 1200,
+          "minLength": 1,
+          "title": "Contract Summary",
+          "type": "string"
+        },
+        "domain_profile": {
+          "default": "chat",
+          "enum": [
+            "chat",
+            "coding",
+            "research",
+            "objective",
+            "operations"
+          ],
+          "title": "Domain Profile",
+          "type": "string"
+        },
+        "inherited_taint": {
+          "$ref": "#/$defs/HandoffInheritedTaintV1"
+        },
+        "intent_version": {
+          "default": 0,
+          "maximum": 1000000000,
+          "minimum": 0,
+          "title": "Intent Version",
+          "type": "integer"
+        },
+        "non_goals": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "title": "Non Goals",
+          "type": "array"
+        },
+        "objective_id": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Objective Id"
+        },
+        "parent_task_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
+          "title": "Parent Task Id",
+          "type": "string"
+        },
+        "rejected_approaches": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "title": "Rejected Approaches",
+          "type": "array"
+        },
+        "resolved_clarifications": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "title": "Resolved Clarifications",
+          "type": "array"
+        },
+        "root_task_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$",
+          "title": "Root Task Id",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "workspace_anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HandoffWorkspaceAnchorV1"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "root_task_id",
+        "parent_task_id",
+        "contract_summary"
+      ],
+      "title": "WorkerHandoffPacketV1",
       "type": "object"
     }
   },

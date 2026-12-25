@@ -7,8 +7,8 @@ findings, and its own configuration into findings,
 problems first; a broker that does not answer is a problem, not silence; a
 configured endpoint with no key from anywhere is a problem, one with an
 environment key is not; a fixed rejection disappears; administrators get one
-notice per set of problems; agents report MCP servers that do not load and
-degraded memory search; agents without a session, from their hosts' records, are
+notice per set of problems; agents report MCP servers that do not load;
+agents without a session, from their hosts' records, are
 a problem until their session opens; only administrators read the page.
 """
 

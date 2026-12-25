@@ -43,6 +43,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from custom_agents.structured_llm_messages import is_worker_result_escalation
 from access_catalog.tool_use_unwrap import NameResolver, unwrap_tool_use
@@ -63,6 +64,7 @@ ENDED_BY_ANSWER_HELD = "answer_held"
 # Bounds that keep notes and their prompt section small.
 MAX_TOOL_CALLS_PER_NOTE = 40
 MAX_INPUT_PREVIEW_CHARS = 160
+MAX_EXACT_ARTIFACT_PATH_CHARS = 1024
 MAX_SENT_PREVIEW_CHARS = 600
 MAX_NOTES_SHOWN = 6
 # The whole section stays under this; the newest turns are kept. The section is
@@ -108,6 +110,75 @@ _INLINE_SECRET_ENV_RE = re.compile(
 )
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _URL_CREDENTIAL_RE = re.compile(r"(?i)(https?://[^/\s:@]+):([^/\s@]+)@")
+_CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+_PARAM_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SENSITIVE_PARAM_TOKENS = frozenset(
+    {
+        "token",
+        "key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "auth",
+        "sig",
+        "signature",
+        "session",
+        "sessionid",
+        "cookie",
+        "credential",
+        "credentials",
+        "bearer",
+        "jwt",
+        "code",
+        "sas",
+    }
+)
+_SENSITIVE_PARAM_SUFFIXES = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "signature",
+    "apikey",
+    "sessionid",
+    "authkey",
+    "accesskey",
+    "privatekey",
+    "key",
+)
+# Exact fn:web_research function names from ua_definitions/access/tools/functions.yaml.
+RESEARCH_TOOL_NAMES = frozenset(
+    {
+        "exa_search",
+        "exa_get_contents",
+        "brave_web_search_artifact",
+        "brave_llm_context_artifact",
+        "capture_web_screenshot",
+        "searxng",
+        "web_artifact_inspect",
+    }
+)
+RESEARCH_TOOL_PREFIXES = ("crawl4ai_",)
+
+
+def is_research_tool_name(name: str) -> bool:
+    """Whether ``name`` is a real web-research catalog tool or Crawl4AI MCP tool."""
+    clean = str(name or "").strip()
+    return clean in RESEARCH_TOOL_NAMES or clean.startswith(RESEARCH_TOOL_PREFIXES)
+
+
+def _is_sensitive_query_param(name: str) -> bool:
+    raw = str(name or "").strip()
+    if not raw:
+        return False
+    split_camel = _CAMEL_SPLIT_RE.sub(r"\1_\2", raw).lower()
+    tokens = [tok for tok in _PARAM_TOKEN_SPLIT_RE.split(split_camel) if tok]
+    if any(tok in _SENSITIVE_PARAM_TOKENS for tok in tokens):
+        return True
+    compact = "".join(tokens)
+    return any(compact.endswith(suffix) for suffix in _SENSITIVE_PARAM_SUFFIXES)
 
 
 def redact_coding_text(value: str) -> str:
@@ -117,6 +188,53 @@ def redact_coding_text(value: str) -> str:
     text = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", text)
     text = _URL_CREDENTIAL_RE.sub(r"\1:[REDACTED]@", text)
     return text
+
+
+def sanitize_research_url(raw_url: str, *, max_chars: int = 180) -> Optional[str]:
+    """Validate and sanitize an http(s) research URL, stripping credentials and redacting secret query params."""
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_part}:{port}" if port is not None else host_part
+
+    safe_path = redact_text(parsed.path or "")
+    redacted_query = ""
+    if parsed.query:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        safe_pairs: list[tuple[str, str]] = []
+        for key, val in pairs:
+            if _is_sensitive_query_param(key) or redact_coding_text(val) != val:
+                safe_pairs.append((key, "REDACTED"))
+            else:
+                safe_pairs.append((key, val))
+        redacted_query = urlencode(safe_pairs, doseq=True)
+
+    fragment = parsed.fragment
+    if fragment and (redact_coding_text(fragment) != fragment or "=" in fragment):
+        fragment = ""
+
+    rebuilt = urlunsplit((scheme, netloc, safe_path, redacted_query, fragment))
+    rebuilt = redact_text(rebuilt)
+    if len(rebuilt) > max_chars:
+        rebuilt = rebuilt[: max_chars - 1] + "…"
+    return rebuilt
 
 
 def classify_python_env_path(
@@ -262,7 +380,69 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
             meta["commands"] = commands
         if work_dirs:
             meta["work_dirs"] = work_dirs
+    elif is_research_tool_name(name):
+        urls: list[str] = []
+        raw_url = tool_input.get("url") or tool_input.get("target_url")
+        if isinstance(raw_url, str):
+            safe_u = sanitize_research_url(raw_url)
+            if safe_u:
+                urls.append(safe_u)
+        raw_urls = tool_input.get("urls")
+        if isinstance(raw_urls, list):
+            for item in raw_urls:
+                if isinstance(item, str) and len(urls) < 4:
+                    safe_u = sanitize_research_url(item)
+                    if safe_u and safe_u not in urls:
+                        urls.append(safe_u)
+        if urls:
+            meta["urls"] = urls
+        raw_query = tool_input.get("query") or tool_input.get("q") or tool_input.get("search_query")
+        if isinstance(raw_query, str) and raw_query.strip():
+            meta["query"] = _sanitize_short(redact_coding_text(raw_query), MAX_INPUT_PREVIEW_CHARS)
+        artifact_ids: list[str] = []
+        raw_aid = tool_input.get("artifact_id")
+        if isinstance(raw_aid, str) and raw_aid.strip():
+            artifact_ids.append(_sanitize_short(raw_aid, 120))
+        if artifact_ids:
+            meta["artifact_ids"] = artifact_ids
     return meta
+
+
+def _exact_printable_path(raw: str) -> Optional[str]:
+    """Return a single-line printable path up to MAX_EXACT_ARTIFACT_PATH_CHARS, or None (never truncating)."""
+    cleaned = str(raw or "").strip()
+    if not cleaned or len(cleaned) > MAX_EXACT_ARTIFACT_PATH_CHARS or not cleaned.isprintable():
+        return None
+    if any(ch in cleaned for ch in ("\r", "\n", "\t", "\x85", "\u2028", "\u2029")):
+        return None
+    return cleaned
+
+
+def _sanitize_research_tool_input(value: Any) -> Any:
+    """Recursively sanitize URL strings inside research tool inputs before previewing."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.lower().startswith(("http://", "https://")):
+            return sanitize_research_url(stripped, max_chars=240) or "[REDACTED_URL]"
+        return value
+    if isinstance(value, Mapping):
+        sanitized: dict[Any, Any] = {}
+        for key, item in value.items():
+            if str(key or "").strip().lower() in {"url", "target_url"} and isinstance(item, str):
+                sanitized[key] = sanitize_research_url(item, max_chars=240) or "[REDACTED_URL]"
+            elif str(key or "").strip().lower() == "urls" and isinstance(item, list):
+                sanitized[key] = [
+                    (sanitize_research_url(u, max_chars=240) or "[REDACTED_URL]")
+                    if isinstance(u, str)
+                    else _sanitize_research_tool_input(u)
+                    for u in item
+                ]
+            else:
+                sanitized[key] = _sanitize_research_tool_input(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_research_tool_input(item) for item in value]
+    return value
 
 
 def _tool_call(
@@ -280,9 +460,10 @@ def _tool_call(
         tool_input = tool_use.get("input")
     if not name or name in excluded:
         return None
+    preview_input = _sanitize_research_tool_input(tool_input) if is_research_tool_name(name) else tool_input
     call: dict[str, Any] = {
         "tool": name,
-        "input": _preview(tool_input, MAX_INPUT_PREVIEW_CHARS),
+        "input": _preview(preview_input, MAX_INPUT_PREVIEW_CHARS),
         "status": "no_result",
     }
     call.update(_capture_call_metadata(name, tool_input))
@@ -300,6 +481,70 @@ def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
             preview = _extract_shell_result_preview(tool_result, tool_name=tool_name)
             if preview:
                 call["result_preview"] = preview
+        elif is_research_tool_name(tool_name):
+            extracted_aids, extracted_paths = _extract_research_result_metadata(tool_result)
+            if extracted_aids:
+                existing_aids = list(call.get("artifact_ids") or [])
+                for aid in extracted_aids:
+                    if aid not in existing_aids and len(existing_aids) < 4:
+                        existing_aids.append(aid)
+                call["artifact_ids"] = existing_aids
+            if extracted_paths:
+                existing_paths = list(call.get("artifact_paths") or [])
+                for path_item in extracted_paths:
+                    if path_item not in existing_paths and len(existing_paths) < 4:
+                        existing_paths.append(path_item)
+                call["artifact_paths"] = existing_paths
+
+
+def _extract_research_result_metadata(tool_result: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Extract bounded artifact IDs and inspectable paths returned by web/research artifact tools."""
+    found_ids: list[str] = []
+    found_paths: list[str] = []
+    content = tool_result.get("content")
+    if not isinstance(content, list):
+        return found_ids, found_paths
+    for item in content:
+        if not isinstance(item, Mapping):
+            continue
+        parsed: Optional[Mapping[str, Any]] = None
+        if isinstance(item.get("json"), Mapping):
+            parsed = item["json"]
+        elif isinstance(item.get("text"), str):
+            raw_text = item["text"].strip()
+            if raw_text.startswith("{"):
+                try:
+                    loaded = json.loads(raw_text)
+                except (json.JSONDecodeError, ValueError):
+                    loaded = None
+                if isinstance(loaded, Mapping):
+                    parsed = loaded
+        if parsed is None:
+            continue
+        raw_aid = parsed.get("artifact_id")
+        if isinstance(raw_aid, str) and raw_aid.strip():
+            clean_aid = _sanitize_short(raw_aid, 120)
+            if clean_aid and clean_aid not in found_ids and len(found_ids) < 4:
+                found_ids.append(clean_aid)
+        files = parsed.get("files") if isinstance(parsed.get("files"), Mapping) else None
+        candidate_path: Optional[str] = None
+        if files is not None:
+            for key in ("markdown", "manifest", "normalized_json"):
+                val = files.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidate_path = val.strip()
+                    break
+        if not candidate_path:
+            for key in ("path", "artifact_dir"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidate_path = val.strip()
+                    break
+        if candidate_path:
+            clean_path = _exact_printable_path(candidate_path)
+            if clean_path and clean_path not in found_paths and len(found_paths) < 4:
+                found_paths.append(clean_path)
+    return found_ids, found_paths
 
 
 def _last_non_empty_line(text: str) -> str:

@@ -2218,6 +2218,7 @@ def test_async_off_lane_compaction_timeout_and_failure_preserve_finalized_turn(t
             agent_id="agent_1",
             team_id="team_1",
             named_agent_type="TeamArchitect",
+            agent=None,
         )
     )
     saved_turn = store.get_turn_by_task_id("task_timeout")
@@ -2917,6 +2918,7 @@ def test_finalize_conversation_turn_enforces_fail_closed_memory_ids_flat_list_ga
                 agent_id="lead",
                 team_id="team_1",
                 named_agent_type="TeamArchitect",
+                agent=None,
             )
         )
 
@@ -3189,6 +3191,7 @@ def test_single_flight_compaction_skips_overlapping_calls_and_llm_timeout_falls_
                 agent_id="agent_1",
                 team_id="team_1",
                 named_agent_type="TeamArchitect",
+                agent=None,
             )
         # Release the slow in-flight compaction before the event loop shuts down its executor.
         release.set()
@@ -3703,6 +3706,7 @@ def test_real_llm_compactor_cancels_slow_async_calls_shares_deadline_and_never_p
                 agent_id="agent_1",
                 team_id="team_1",
                 named_agent_type="TeamArchitect",
+                agent=None,
             )
 
     asyncio.run(_run_three())
@@ -5571,6 +5575,7 @@ async def test_background_post_turn_compaction_decouples_reply_and_never_leaks_i
         agent_id="lead",
         team_id="team_bg",
         named_agent_type="TeamLead",
+        agent=None,
         schedule_background=_schedule,
     )
     # Turn completion is already persisted synchronously, while compaction is still running in background.
@@ -5594,6 +5599,7 @@ async def test_background_post_turn_compaction_decouples_reply_and_never_leaks_i
         agent_id="lead",
         team_id="team_bg",
         named_agent_type="TeamLead",
+        agent=None,
         schedule_background=_schedule,
     )
     release_evt.set()
@@ -5636,6 +5642,7 @@ async def test_background_post_turn_compaction_decouples_reply_and_never_leaks_i
             agent_id="lead",
             team_id="team_bg",
             named_agent_type="TeamLead",
+            agent=None,
         )
     assert conv_id not in conversation_runtime._IN_FLIGHT_COMPACTIONS
 
@@ -5668,6 +5675,7 @@ async def test_background_post_turn_compaction_decouples_reply_and_never_leaks_i
             agent_id="lead",
             team_id="team_bg",
             named_agent_type="TeamLead",
+            agent=None,
             schedule_background=_schedule,
         )
         await asyncio.sleep(0)
@@ -5817,6 +5825,7 @@ async def test_recovery_and_compactor_reconcile_stale_unfinished_turns_for_close
             agent_id="agent_A",
             team_id="team_rec",
             named_agent_type="TeamArchitect",
+            agent=None,
         )
 
     agent = SimpleNamespace(

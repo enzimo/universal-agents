@@ -265,6 +265,21 @@ def _apply_env_overrides(
         config["llm"]["compaction_model_provider"] = env_value
     if env_value := os.getenv("LLM_COMPACTION_MODEL_ID"):
         config["llm"]["compaction_model_id"] = env_value
+    system1 = dict(config["llm"].get("system1") or {})
+    if env_value := os.getenv("LLM_SYSTEM1_ENABLED"):
+        system1["enabled"] = env_value
+    if env_value := os.getenv("LLM_SYSTEM1_PROVIDER"):
+        system1["provider"] = env_value
+    if env_value := os.getenv("LLM_SYSTEM1_MODEL_ID"):
+        system1["model_id"] = env_value
+    if env_value := os.getenv("LLM_SYSTEM1_TIMEOUT_MS"):
+        system1["timeout_ms"] = int(env_value)
+    if env_value := os.getenv("LLM_SYSTEM1_POST_TURN_TIMEOUT_MS"):
+        system1["post_turn_timeout_ms"] = int(env_value)
+    if env_value := os.getenv("LLM_SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS"):
+        system1["worker_compression_timeout_ms"] = int(env_value)
+    if system1:
+        config["llm"]["system1"] = system1
     openai_codex = dict(config["llm"].get("openai_codex") or {})
     if env_value := os.getenv("OPENAI_CODEX_BASE_URL"):
         openai_codex["base_url"] = env_value
@@ -494,10 +509,22 @@ def _apply_env_overrides(
         _set_compactor_option(
             "trigger_message_count", "context_compaction_trigger_message_count", int(env_value)
         )
-    if env_value := os.getenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE"):
+    env_workload = os.getenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE")
+    env_domain = os.getenv("CONTEXT_DOMAIN_PROFILE")
+    if env_workload and env_domain and env_workload.strip().lower() != env_domain.strip().lower():
+        logger.warning(
+            "Both CONTEXT_COMPACTION_WORKLOAD_PROFILE (%s) and CONTEXT_DOMAIN_PROFILE (%s) are set; "
+            "CONTEXT_COMPACTION_WORKLOAD_PROFILE takes precedence.",
+            env_workload.strip().lower(),
+            env_domain.strip().lower(),
+        )
+    if env_value := (env_workload or env_domain):
         _set_compactor_option(
             "workload_profile", "context_compaction_workload_profile", env_value.strip().lower()
         )
+        comp_opts = config.get("agent", {}).get("conversation_compactor", {}).get("options")
+        if isinstance(comp_opts, dict):
+            comp_opts.pop("domain_profile", None)
         config["agent"]["context_compaction_workload_profile_explicit"] = True
     if env_value := os.getenv("CONTEXT_COMPACTION_MAX_ACTIVE_HISTORY_TOKENS"):
         _set_compactor_option(

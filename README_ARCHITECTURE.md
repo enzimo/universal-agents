@@ -244,11 +244,11 @@ Key ownership boundaries and guarded exceptions enforced by
     companion schema module such as `storage.change_ledger_schema`), plus
     `storage.db_locks` lease tables (`storage.change_ledger`, `storage.db_locks`,
     `storage.execution_control_repository`, `storage.gateway_state_repository`,
-    `storage.knowledge_repository`, `storage.memory_graph_repository`,
+    `storage.knowledge_repository`,
     `storage.thread_record_sql`, `storage.work_ledger_sql`). Own-table helpers that
-    accept a table parameter (`_put_immutable`, `_rename_or_copy_column`,
-    `import_rows`) must validate the parameter against an allowlist constant before
-    executing SQL and must not reassign the parameter.
+    accept a table parameter (`_put_immutable`, `import_rows`) must validate the
+    parameter against an allowlist constant before executing SQL and must not
+    reassign the parameter.
 
 Shared storage infrastructure under `storage/` eliminates duplicated SQLite/PostgreSQL
 boilerplate while keeping both backends, every `ensure_*_schema` and `ADD COLUMN`
@@ -1717,9 +1717,9 @@ paused or being deleted keeps that status. Objective changes from the host
 command line were removed, because they wrote the record from another process
 while the team lead ran.
 
-The memory system has the five stores the README lists, which agents recall
-from (conversation history, user memory, team memory, the memory graph and the
-knowledge base), plus task history:
+The memory system has the four stores the README lists, which agents recall
+from (conversation history, user memory, team memory, and the knowledge base),
+plus task history:
 
 - Conversation history stores durable threads and compaction boundaries. Each
   rolling conversation synopsis caps every summary list (`goals`, `decisions`,
@@ -1870,8 +1870,8 @@ knowledge base), plus task history:
     `summary_attempt_job_id` matches the resolving job) are not queued again
     until their text changes; only ended unsuccessful jobs count toward the 3-attempt
     retry cap per exact fact text version. Derived summaries are intentionally
-    omitted from `pinned_memory` team transfers (like the learned memory graph;
-    regenerated on the destination instance), while team transfer `settings`
+    omitted from `pinned_memory` team transfers (regenerated on the destination
+    instance), while team transfer `settings`
     schema version 24 carries `fact_summary_min_chars` and
     `fact_summary_max_chars`.
   Several requests can change the same memory, and a model's change can arrive
@@ -1902,8 +1902,6 @@ knowledge base), plus task history:
     it reads (`BEGIN IMMEDIATE`, or a transaction advisory lock in PostgreSQL),
     so simultaneous creates get different numbers. Removing expired facts on a
     read takes the lock only when there is something to remove.
-- The memory graph stores episodes, entities, claims, evidence, handoffs, and
-  semantic retrieval data.
 - The knowledge base (`knowledge_base/`, `storage/knowledge_repository.py`) stores
   pages agents and people write together: how-tos, decisions, lessons and
   references, in the team space or one person's own space, with every revision,
@@ -4122,13 +4120,16 @@ gateway's database, so the clean-up is an order in the manager's database
 (`storage/history_cleanup_repository.py`), which both processes already open.
 TeamLead's process deletes the manager's records in one transaction (turns,
 summaries and tags, conversation artifacts and their files, memory-review jobs,
-memory-graph rows, finished tasks and the tasks delegated from them) and leaves
+any residual legacy 0.10.x memory-graph and SQLite vector rows, finished tasks
+and the tasks delegated from them) and leaves
 the order for the gateway; a gateway loop in both authorization modes
 (`assistant_gateway/history_cleanup.py`) deletes the chat transcripts and their
 copies, sends the person an Inbox notice with what was deleted and how it was
 approved, and closes the order. Each side logs a `history_cleanup` access
-event. The manager commits the deleted-row counts and pending vector ids with
-the deletion, so a retry only finishes file and vector removal. It never
+event. The manager commits the deleted-row counts (and empties any retired
+SQLite vector tables) with the deletion, so a retry only finishes remaining
+file or saved-Ask-page removal (and, for an order journaled by an earlier
+release with `case_memory_ids`, empties the retired SQLite vector tables). It never
 replays SQL against a conversation that has started afresh and reused turn
 indexes. The gateway similarly journals its original counts and upload paths
 in `gateway_history_cleanups` in the same transaction as record deletion;
@@ -6122,8 +6123,8 @@ be reported; an already stale snapshot remains visible after a restart. The noti
 stay in the Inbox like all notices (decision D3); only stuck work is also sent
 to a chat, by a separate owner's decision.
 
-Team-owned data (team knowledge pages and revisions, `memory_*` graph tables,
-`workspaces/team`, and `workspaces/agents`, walked without following links via
+Team-owned data (team knowledge pages and revisions, `workspaces/team`, and
+`workspaces/agents`, walked without following links via
 `safe_open.folder_bytes`) follows the same daily split in a sibling
 `team_storage_usage` table (`storage/person_storage_usage_repository.py`): the
 manager measures those team totals once a day alongside per-person usage (and
@@ -6899,8 +6900,8 @@ is never sent to another.
   (`lookup_handler` answers `team_keys_allowed: false`), and the runtime asks
   the broker before using any environment variable for a person's task,
   because an environment key is the team's too. Embedding lookups carry
-  `purpose: embedding` and keep the team's key: memory search is the team's
-  service.
+  `purpose: embedding` and keep the team's key: the optional embedding service
+  is shared at the team level.
 - **A person's own model.** On `/auth model me` a person may save their own
   model (`PersonModelProfileV1`: any provider and address, tested first,
   with the address form that answered). Every agent's work for them uses it,
@@ -6996,7 +6997,7 @@ each read from the launcher's list of environment overrides (names only,
 `docker/settings_environment.py`), the broker's model key status and the
 configured endpoints, every agent's own findings carried in its status
 heartbeat (`AgentStatus.status_findings`, `custom_agents/status_findings.py`:
-MCP servers that do not load, degraded memory search, skill refresh errors,
+MCP servers that do not load, skill refresh errors,
 schedules for administrators, and receive loops that stopped), whether TeamLead
 reports, its own configuration and receive loops, storage filling up
 (`assistant_gateway/storage_capacity.py`), and the team's message streams
@@ -7719,9 +7720,7 @@ the desktop app never offers an older version.
   carry every column, so it logs no additions. Without the lock, a caller
   still does not fail on a column added after its read (`ADD COLUMN IF NOT
   EXISTS` on PostgreSQL, a re-read after "duplicate column" on SQLite). SQLite
-  catches the connection's own `OperationalError`, because the `pysqlite3`
-  driver used by memory graphs on macOS has a separate exception class from
-  the standard-library driver. Columns come before the indexes, which may name
+  catches the connection's `OperationalError`. Columns come before the indexes, which may name
   them. PostgreSQL finds the table through the search path, as the store's own
   statements do, so an instance kept in its own schema works. The default
   keeps older rows correct, as the change ledger's `*` does (see "Upgrading in
@@ -7769,14 +7768,14 @@ the desktop app never offers an older version.
   release changes in those tables, comparing indexes and triggers by their
   whole statements, and exits with status 1 when an older database differs in
   a way `CREATE ... IF NOT EXISTS` does not fix. Replay runs tables first,
-  then added columns, then indexes and triggers; it loads sqlite-vec and
-  rejects errors other than duplicate definitions, columns a table already
-  has and indexes on later-added columns. The
-  fixture also retains the dimension-specific `memory_graph_vectors` table:
-  a dedicated test loads the complete fixture with a stored embedding and
-  proves it remains searchable without recreating that table. It is separate
-  because other tests use different embedding dimensions. Both SQLite drivers
-  (`sqlite3` and macOS's `pysqlite3`) are intercepted, and a test helper that
+  then added columns, then indexes and triggers; it skips retired `vec0`
+  virtual tables from 0.10 fixtures and rejects errors other than duplicate
+  definitions, columns a table already has and indexes on later-added columns.
+  A dedicated upgrade test constructs an upgraded 0.10 SQLite database holding
+  an unloadable `vec0` entry and its shadow tables and proves active stores,
+  storage-growth inspection, manager retention, and history cleanup (including
+  legacy vector table purging) work cleanly without `sqlite-vec`. Standard-library
+  `sqlite3` is intercepted, and a test helper that
   wraps `connect` leaves the decision to the store that called it. A failure to
   create the older tables fails the run even when product code catches the
   error. In upgrade and capture runs, tests that spawn worker processes
@@ -10546,6 +10545,272 @@ direct database connections or widening trust boundaries:
   `tests/test_step8_people_set_standing.py`, `knowledge_ui/tests/*.test.mjs`,
   and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).
 
+### Protocol 1.8 Dual-Topology Context Profiles, Fresh Seeded Worker Handoff Packets, Peer Exchange Ledger, and Research Sources Brief
+
+- **Two-axis context profile resolution and personal memory-review gating (`custom_agents/context_engine/context_profile.py`, `custom_agents/coding_workload_profile.py`, `custom_agents/conversation_compaction/watermark_policy.py`, `custom_agents/agent_catalog.py`, `runtime_settings/`, `custom_agents/memory_review_runtime.py`, `custom_agents/memory_plugins/maintenance.py`):**
+  - *Orthogonal axes:* `DefaultContextEngine` resolves every turn along two
+    independent axes: `InteractionClass` (`human_lead`, `lead_worker`,
+    `worker_peer`, `system_automation`) derived strictly from verified
+    agent/task/message metadata, and `DomainProfile` (`chat`, `coding`,
+    `research`, `objective`, `operations`) resolved with full forward-only
+    compatibility for existing `workload_profile` settings and optional
+    `domain_profile` / `CONTEXT_DOMAIN_PROFILE` aliases.
+  - *Layer boundaries:* `human_lead` retains personal `usermem`, frozen
+    Layer-2 snapshots, Layer-3 conversation history, Active Working Brief,
+    Ambient Live-Efforts Index, Thread Reference Cards, and personal
+    `MemReviewAgent` eligibility. `lead_worker` always omits personal `usermem`
+    (no message or handoff-packet field can enable it), omits human chat
+    history, ordinary Working Brief, and Ambient Live-Efforts, and renders its
+    immutable `<worker_handoff_packet>` inside Layer 2 so worker prompt
+    prefixes stay byte-stable across inner-loop tool calls and pause/resume
+    cycles. `worker_peer` renders only shared `root_task_id`
+    contract/constraints and `<peer_exchange_ledger>` (zero `usermem`,
+    `coremem`, `kb_catalog`, or human history). `system_automation` splits into
+    two cases: internal or ownerless runs keep team policy baseline (`coremem`,
+    `kb_catalog`), omit personal `usermem` and human chat transcripts, and
+    render structured `<system_run_deltas>`
+    (`custom_agents/context_engine/system_run_deltas.py`); person-owned
+    schedules keep personal `usermem`, the schedule's own conversation history,
+    and the Active Working Brief (without `<system_run_deltas>`,
+    `<ambient_live_efforts>`, or `<thread_references>`). Neither
+    `system_automation` case enters personal `MemReviewAgent`.
+  - *Prompt-cache one-shot flag:* `ContextAssemblyRequest.one_shot_flag` is
+    supported through `DefaultContextEngine`,
+    `custom_agents/sdk/strands/turn.py` (`is_one_shot`), and
+    `custom_agents/context_cache_diagnostics.py` and is available for
+    single-call `system_automation` runs (`one_shot_flag=True` passes
+    `cache_config=None`; no production caller sets `one_shot_flag=True` yet,
+    and multi-call scheduled runs keep 5-minute prompt caching).
+  - *Personal memory-review boundary:* `is_eligible_for_personal_memory_review`
+    permits personal `MemReviewAgent` enqueueing strictly for `human_lead`
+    turns; all `lead_worker`, `worker_peer`, `system_automation`, and isolated
+    `worker_conv_*` threads are skipped without consuming stale-conversation
+    review quota.
+- **Fresh isolated worker threads and additive Protocol `1.8` `WorkerHandoffPacketV1` (`custom_messages/contracts/worker_handoff_v1.py`, `custom_agents/context_engine/worker_handoff.py`, `custom_agents/delegation_runtime.py`, `custom_agents/protocol1_delegation.py`, `custom_agents/protocol1_work.py`, `custom_agents/task_message_runtime.py`, `custom_agents/worker_handback_runtime.py`, `custom_agents/turn_provenance.py`, `contracts/messages/v1/`, `team_transfer/schedules.py`):**
+  - *Fresh per-task worker threads:* Each delegated `lead_worker` task derives
+    a deterministic isolated thread ID `worker_conv_<sha256(task_id)[:24]>` at
+    context assembly (`DefaultContextEngine`), keeping worker prompts,
+    Layer-2 snapshots, and context epochs isolated from human chat transcripts
+    and sibling worker threads across retries and restarts while wire frames
+    and custody records preserve the person's `conversation_id` for audit and
+    person-facing review flows.
+  - *Authoritative deterministic assembly & wire contract:*
+    `assemble_worker_handoff_packet` builds a bounded frozen
+    `WorkerHandoffPacketV1` (`schema_version=1`, ~300–900 tokens) from
+    authoritative parent `WorkLedger` state (excluding colleague peer-question
+    answers from `resolved_clarifications`), ownership-verified
+    `ObjectiveRepository`/`PlanRepository` records, owner-scoped active
+    `ArtifactRepository` handles, pure-Python `_git_workspace` anchors, and
+    monotonic `inherited_taint` (failing closed on storage errors). Protocol
+    `1.8` carries `worker_handoff_packet` as an optional field on
+    `task.request` (forbidden on `work.origin == "person_request"`),
+    `decode_task_request_envelope` enforces `root_task_id`/`parent_task_id`
+    lineage equality, `HANDBACK_REQUEST_FIELDS` preserves it across worker
+    handback/redispatch, `team_transfer/schedules.py` bumps to schema v14 with
+    forward-only upgrades, and worker admission + `resolve_turn_provenance`
+    durably and monotonically OR `inherited_taint` before any model turn runs.
+- **Minimal `worker_peer` exchange ledger and Protocol `1.3` receive/reply path (`custom_agents/context_engine/peer_exchange_ledger.py`, `custom_agents/protocol1_routing.py`, `custom_agents/protocol1_work.py`, `custom_agents/protocol1_work_bridge/setup_escalation.py`, `custom_agents/turn_action_outbox_runtime.py`, `custom_agents/sdk/strands/turn.py`):**
+  - *Receive, reply, and Layer-2/Layer-3 verification:* Verified Protocol 1.3
+    sideways peer `task.question` and `task.answer` frames populate a
+    runtime-only `MessageMeta.peer_edge` (excluded from JSON serialization and
+    restored from durable `WorkLedger` metadata across restarts), resolve the
+    agent's own open/active thread record for `peer_edge.root_task_id` through
+    shared `resolve_open_peer_root_thread_record` on both Layer-3 inbound
+    admission and Layer-2 outbound publish, keep one durable question label
+    under the responder's own local task ID without writing ledger rows for
+    the asker's task, and record bounded Q->A pairs in `PeerExchangeLedger`
+    keyed strictly by `root_task_id` (cleared when the last open task for that
+    root closes on the agent, while `team_services.peer_exchanges.PeerExchangeRecorder`
+    keeps emitting metadata-only `colleague_exchange` ledger facts).
+  - *Local task isolation:* Peer-question turns and outbox retries never modify
+    the responder's own local task state, queue order, intent, or resume
+    directives (skipping pause queries, tool-call limit pauses, and
+    `requeue_task_after_failover` on peer-answer turns; retaining transient
+    provider outages and `AgentStopping`/`RuntimeCustodyLost` in
+    `DeferredMessageInbox` with backoff respecting `next_turn_retry_at` so
+    early wakes do not burn attempts; and closing permanent or exhausted
+    failures cleanly). Outbound peer-question initiation from a worker via a
+    new worker tool is a follow-up outside this change; notifying the asking
+    peer on permanent responder-turn failure belongs to that outbound
+    peer-question sender follow-up.
+- **Pure-Python Layer-4 Research Sources Brief (`custom_agents/context_engine/research_brief.py`, `custom_agents/turn_work_notes.py`, `custom_agents/context_engine/default.py`):**
+  - For `domain_profile=research` turns (`WebResearchAgent`, definitions
+    declaring `workload_profile: research`, or handoff packets selecting
+    `research`), `DefaultContextEngine._attach_layer4_research_brief` attaches
+    a bounded `<research_sources_brief read_only="true">` block (up to 280
+    tokens within remaining Layer-4 headroom below `hard_limit -
+    warning_headroom`) without modifying Layers 1–3 (`diverged_at=none`).
+  - Tracks real `fn:web_research` catalog tools (`exa_search`,
+    `exa_get_contents`, `brave_web_search_artifact`,
+    `brave_llm_context_artifact`, `capture_web_screenshot`, `searxng`,
+    `web_artifact_inspect`) and `crawl4ai_*` MCP tools, sanitizes http(s) URLs
+    (rejecting unsafe schemes/control chars, stripping userinfo, and redacting
+    camelCase/delimited/suffix secret query parameters in both structured URL
+    fields and saved turn-work input previews), preserves the newest
+    owner-scoped active `ArtifactRepository` rows labeled by `source_tool_name`
+    with tool-matched inspectable paths (`inspect_tool_result_artifact`
+    manifest paths for offloaded results under `state/tool_results`, and
+    `web_artifact_inspect` workspace-relative paths for workspace research
+    artifacts), separates `Current focus` from resolved findings and open
+    unknowns on `ExecutionDigest`, and neutralizes structural fence tags.
+
+### Protocol 1.7 Explicit Thread References (`referenced_conversations`), Layer-4 Ambient Live-Efforts Index, and `search_past_threads`
+
+- **Additive Protocol `1.7` wire contract (`contracts/messages/v1/`, `custom_messages/contracts/conversation_reference_v1.py`, `storage/team_steering_sql.py`, `team_transfer/schedules.py`):**
+  Adds optional `referenced_conversations` (array of 1–5 deduplicated
+  `{"conversation_id": "<record_id>"}` items) to `task.request`, `task.answer`,
+  `tasks.steer`, and `task.steer` (with corresponding `work_blobs` offload and
+  restore support, `referenced_conversations_json` persistence on
+  `team_services_steering_sessions`, and `team_transfer/schedules.py` schema
+  v13 forward-upgrade steps). Ownership vouching (`access_control/ownership.py`)
+  binds `referenced_conversations` into `request_context_id` and
+  `answer_context_id` so references cannot be tampered with in flight.
+- **Dual fail-closed authorization and Web Chat UI (`assistant_gateway/interactive_apps/website_handlers/conversation.py`, `assistant_gateway/application/website_services.py`, `assistant_gateway/onboarding_web/assets/chat_thread_references.mjs`, `custom_agents/context_engine/thread_references.py`):**
+  - *Web Chat composer:* Sidebar thread rows across all sections (Needs you,
+    Pinned, Recent, Snoozed, Dismissed, Archived/saved Ask) are draggable onto
+    the composer using MIME `application/x-ua-thread-ref` (distinct from OS
+    file drops); keyboard and touch users can open the accessible `@thread`
+    listbox picker (typing `@` or pressing the `@` composer button, with
+    `ArrowUp`/`ArrowDown` scroll-into-view, `Enter`/`Tab`, and `Escape`).
+    Attached Thread Reference Chips show title + relative age/short date, cap
+    at 5 deduplicated entries excluding the active conversation, survive
+    read-only thread visits (hidden rather than cleared), preserve across slash
+    commands and `?` with a plain notice, and synchronize removals with failed
+    deliveries so **Retry** never re-sends a removed reference.
+  - *Gateway edge gate:* Validates bounds, deduplication, and self-reference
+    (HTTP 400) plus active standing (`is_web_chat_user_active`) and
+    `private_access(..., RESOURCE_CONVERSATION, PRIVATE_READ)` (uniform HTTP
+    403 with `event=referenced_conversation_access_refused` and identical body
+    for foreign, missing, and inactive-standing references) BEFORE saving any
+    uploads or dispatching work. Forwards verified references on new requests,
+    running-request guidance (including `ThreadRequestRunning` races), and
+    waiting-question answers, while ignoring them on slash commands and `?`.
+  - *TeamLead independent verification & Layer-5 Thread Reference Cards:*
+    TeamLead independently verifies active person standing via
+    `task_context_runtime.people_directory(agent)` (failing closed on missing
+    directory or storage errors) and conversation ownership + team match via
+    `private_access(..., RESOURCE_CONVERSATION, PRIVATE_READ)`. Authorized
+    cards render in Layer 5 (`DefaultContextEngine._attach_layer5_thread_references`)
+    **after** Layer-3 history projection within remaining headroom (progressive
+    shrinking across detail levels 2 -> 1 -> 0 -> compact ID notice -> fixed
+    budget-omitted notice, keeping Layers 1–3 byte-identical and
+    `diverged_at=none`). When both a request and its latest clarification
+    answer carry references, answer references take precedence and any overflow
+    beyond 5 emits a neutral count notice and `event=thread_reference_cards_merged_cap_exceeded`.
+    Attached thread references are scoped strictly to the turn (message,
+    guidance, or clarification answer) they accompany and do not stay pinned on
+    later turns. Task history and already-rendered steering summaries record
+    only neutral reference counts (never raw unverified or refused IDs), and
+    interrupt-response recovery directives persist only neutral reference
+    metadata so restart recovery re-checks access and renders cards in Layer 5
+    outside authoritative steering prose. Refusals and worker deliveries emit
+    neutral count-only notices (zero IDs, titles, or reasons).
+  - *Monotonic taint & structural fencing:* Summary and recent-turn sections
+    render inside `render_fenced_message_content` at every detail level with
+    forged closing-tag neutralization and secret redaction; tainted cards carry
+    an explicit untrusted-historical-data warning line and durably OR taint
+    (`referenced_thread:<conversation_id>`) via `record_durable_task_taint`
+    **before** the model is invoked.
+- **Layer-4 Ambient Live-Efforts Index (`custom_agents/context_engine/live_efforts.py`, `custom_agents/runtime_state_store.py`, `storage/plan_repository.py`, `storage/work_ledger_sql.py`, `storage/scheduled_run_problems.py`):**
+  Emitted strictly on verified-person human-to-TeamLead top-level turns
+  (omitted on worker, scheduled/system, unverified, focused, memory-review, or
+  empty turns) as a compact (~250–450 tokens), structurally fenced
+  `<ambient_live_efforts read_only="true">` index attached after Layer-3
+  history projection without mutating Layers 1–3. Pulls bounded, person-scoped
+  SQL views across four sources: active/recent (24h) delegated subtasks
+  (`subtask_target_agent_type` reading `target` first, no raw worker outputs),
+  other recent or open-task threads (14d), active Objectives & Plans visible to
+  the person, and strictly person-owned user schedules (flagging unrecovered
+  crashes from `ScheduledRunProblems` as `last run failed` without error text,
+  consecutive failures, and overdue unclaimed schedules via
+  `stuck_schedules.not_running` with batched row lookup and fail-soft storage
+  guards). Balanced budget trimming trims from the longest section while
+  preserving anomalous schedules until last and annotating trimmed headings
+  with `(+N more)`.
+- **Read-only person-scoped `search_past_threads` tool (`custom_tools/providers/context_memory.py`, `storage/conversation_repository.py`, `custom_agents/turn_provenance.py`):**
+  TeamLead-only `fn:conversations` read tool (also permitted inside
+  `inspect_with_subagent` via `READONLY_SUBAGENT_ALLOWED_TOOLS`) with SQLite
+  and PostgreSQL parity, bounded candidate scan, person/team ownership
+  filtering, `query`, `tags`, `date_from`, `date_to`, `include_archived`, and
+  `limit` filters (with `include_archived=False` not yet applied at the
+  repository layer; the tool reports `archive_filter_applied: false` with a
+  note),
+  redact-before-truncation previews, and per-turn taint propagation when any
+  matched thread is tainted (keeping the consuming turn clean on empty,
+  clean-only, or error outcomes).
+- **Optional System 1 Reflex Tier, Structural/Post-Turn Tagging, and Layer-4 Ambiguity Routing (`custom_agents/system1_client.py`, `custom_agents/structural_turn_tagging.py`, `custom_agents/system1_post_turn_tagger.py`, `custom_agents/context_engine/ambiguity_router.py`, `storage/conversation_repository.py`, `custom_agents/conversation_runtime.py`, `custom_agents/sdk/strands/turn.py`):**
+  - *Fail-open reflex client (`llm.system1`):* Strictly optional non-reasoning
+    model tier (`enabled: auto|on|off`, `provider`, `model_id`,
+    `timeout_ms=500`, `post_turn_timeout_ms=2500`,
+    `worker_compression_timeout_ms=2500`). Never required at startup or for
+    turn completion, always sets `cache_config=None`, refuses
+    mandatory-reasoning model families (`o1`/`o3`/`o4`, `deepseek-r1`, `qwq`)
+    and unexpected streamed reasoning chunks fail-open, logs fallback-rate
+    warnings, and skips System 1 completely whenever a person uses `/auth model
+    me`, a personal model bundle, or personal-key isolation
+    (`may_use_team_keys=False`) so user data never leaves to a team-configured
+    reflex model.
+  - *Additive `conversation_turn_tags` metadata and zero-LLM structural tagging:*
+    Adds backward-compatible columns `scope_kind` (`'personal'`, `'task'`, or
+    `'team'`), `tag_kind` (`'structural'`, `'semantic'`, or `'manual'`),
+    `from_tainted_turn`, and `signal_flags_json` with SQLite and PostgreSQL
+    parity (upgraded in place on store open, cleaned up by history cleanup and
+    retention, and held/restored/deleted on person departure). Turn tagging is
+    scoped by interaction class: `human_lead` turns receive deterministic
+    catalog-backed structural tags (`scope_kind='personal'`) across the eight
+    prefixes `repo:*`, `pr:*`, `issue:*`, `obj:*`, `sched:*`, `kb:*`,
+    `worker:*`, and `tool:*` plus async semantic tagging; `lead_worker` turns
+    receive deterministic structural tags (`scope_kind='task'`) on terminal
+    delegated task outcomes only (linked onto the parent conversation turn);
+    and `worker_peer` and `system_automation` turns skip personal tagging
+    completely. Turn-signal flags from System 1 triage persist on the reserved
+    `__turn_signals__` carrier row (`tag_kind='semantic'`,
+    `status='signal_meta'`, absent when System 1 does not run, and excluded
+    from user-facing tag listings and topic searches), ranking
+    `manual > structural > semantic` and treating `ORIGIN_UNKNOWN` as tainted.
+  - *Off-critical-path async System 1 post-turn tagging and inline fallback:*
+    After durable `human_lead` turn finalization returns without blocking
+    delivery, a bounded per-agent worker (`System1PostTurnTagger`, bounded by
+    `llm.system1.post_turn_timeout_ms`, default 2,500 ms) asynchronously runs
+    System 1 semantic tagging and chatter triage (scrubbing secrets on bounded
+    excerpts before any model call and cancelling cleanly on shutdown). On
+    substantive turns it writes active semantic tags and carrier triage flags;
+    when System 1 marks a turn `is_ephemeral_chatter=true` with `tags=[]`, no
+    active semantic tags are written and only the `__turn_signals__` carrier
+    row (`status='signal_meta'`) records the triage flags. When System 1 is
+    off, skipped for personal-model isolation, or fails/times out, the runtime
+    falls back seamlessly to optional `lead_inline` semantic tags from
+    `AgentTurnDecision.turn_tags` (workers always coerce `turn_tags` to `None`).
+  - *Conditional off-lane Layer-4 ambiguity router:* Before TeamLead invokes
+    the main model on a verified-person top-level turn, `ambiguity_router`
+    bypasses System 1 in 0 ms when explicit thread reference chips are
+    attached, the turn answers a pending clarification question, the task is a
+    resumed turn, the message matches the active topic deterministically, no
+    background effort/thread/dormant-topic candidates exist, or System 1 is
+    disabled/isolated. Any other verified-person first-turn message with
+    background candidates (including standalone messages that do not match the
+    active topic) gathers bounded post-epoch turns, active topic checkpoint
+    (`TopicState.goals` / `TopicDecision.value`), and person-scoped effort
+    labels (`WorkLedger` / `ScheduleStore`) off the task storage lane and calls
+    System 1 within `llm.system1.timeout_ms` (default 500 ms, failing open on
+    timeout). When matched, it emits an advisory
+    `<ambiguity_router_hint read_only="true">` block solely in Layer 4 (keeping
+    Layers 1–3 byte-identical with `diverged_at=none`, degradable via
+    `overflow_recovery.degrade_sections`, and durably propagating monotonic
+    taint only when the rendered hint incorporates tainted context).
+- **Verification:** `tests/test_message_contract.py`,
+  `tests/test_system1_client.py`, `tests/test_conversation_turn_tags_schema.py`,
+  `tests/test_structural_and_post_turn_tagging.py`,
+  `tests/test_ambiguity_router.py`,
+  `tests/test_worker_response_system1_compression.py`,
+  `tests/test_ambient_live_efforts.py` (including real `UniversalAgent`
+  TeamLead verification), `tests/test_thread_reference_cards.py`,
+  `tests/test_tool_presentation_budget.py`, `tests/test_turn_provenance.py`,
+  `tests/test_storage_dialect_and_codecs.py`, `tests/test_gateway_website_app.py`,
+  `tests/chat_thread_references.test.mjs`, `tests/chat_submission.test.mjs`,
+  `tests/chat_send_retry.test.cjs`, `tests/web_chat_thread_sync.test.cjs`, and
+  `tests/test_web_chat_thread_references_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+
 ### Volatility-Tiered Context Assembly and Cache-Stable Memory Hydration
 
 - **Volatility-ordered prompt assembly (`custom_agents/context_engine/default.py`, `custom_agents/sdk/strands/turn.py`):**
@@ -10680,7 +10945,7 @@ direct database connections or widening trust boundaries:
   `watermark_policy.py` replaces 1-turn sliding compaction with batch compaction
   triggered when active conversation history crosses a clarity ceiling (24K–32K
   tokens for smaller/local models, 40K–48K tokens for frontier models, adjusted
-  by `workload_profile`: `chat`, `objective`, or `coding`). The default
+  by `workload_profile`: `chat`, `objective`, `coding`, `research`, or `operations`). The default
   compactor (`llm_summarizing`) produces structured topic-keyed checkpoints
   (`topic_states_json` via `custom_agents/context_engine/topic_state.py`) and
   falls back automatically to a conservative deterministic heuristic merger
@@ -10728,14 +10993,17 @@ direct database connections or widening trust boundaries:
   which are excluded from the catalog). Configured under
   `agent.knowledge.catalog` (`enabled`, `token_budget` 2000–6000 scaled down
   on <=64K windows, `max_expanded_pages`, `max_summary_chars`).
-- **Structural recall-loop fences and retired eager `memory_graph` startup:**
+- **Structural recall-loop fences and retired legacy `memory_graph` subsystem:**
   Memory hydration and KB catalog sections are wrapped in explicit read-only
   XML fences (`<recalled_memory read_only="true">`,
   `<knowledge_catalog read_only="true">`) with inner closing-tag neutralization
   so recalled text can never escape its fence or feed back into memory writes.
-  Unused `memory_graph` startup initialization is retired from agent boot
-  (retaining lazy opening only when a legacy history-cleanup order still lists
-  non-empty `case_memory_ids`).
+  The legacy `memory_graph` subsystem and `sqlite-vec` extension plumbing are
+  retired; `storage/history_cleanup_repository.py` and `storage/manager_retention.py`
+  retain conditional `table_exists` cleanup guards for upgraded 0.10.x databases,
+  and SQLite history cleanup empties any residual `memory_graph_vector*` metadata
+  and shadow tables directly in-transaction (and when finishing pre-upgrade orders
+  that journaled `case_memory_ids`) without loading `sqlite-vec`.
 
 ### Per-Turn External-Content Provenance and Memory Review Anti-Poisoning
 
@@ -10780,13 +11048,33 @@ direct database connections or widening trust boundaries:
   into `state/tool_results` and registered in `ArtifactRepository` with owner,
   team, task, and durable taint provenance metadata (with objective references
   transferred on `release_task_artifacts` when an active Objective links the
-  parent task via `related_task_ids`); TeamLead
-  receives a compact summary plus the artifact handle readable via
-  `inspect_tool_result_artifact` (including across tasks within the same
-  objective for the verified person). `WorkLedger.result_answer` retains the
-  verbatim answer so `forward_subtask` delivers the full worker output to the
-  person without loss even after artifact retention cleanup, while
-  `inspect_work_ledger` bounds its returned text view.
+  parent task via `related_task_ids`); TeamLead receives a compact summary
+  plus the artifact handle readable via `inspect_tool_result_artifact`
+  (including across tasks within the same objective for the verified person).
+  When `llm.system1` is active and the parent owner is verified (or confirmed
+  ownerless system work with no person named in metadata, never bypassing
+  `/auth model me` or personal-key isolation), `_maybe_offload_subtask_answer`
+  runs off-lane System 1 executive compression
+  (`compress_offloaded_worker_response_async`, bounded by
+  `llm.system1.worker_compression_timeout_ms`, default 2,500 ms) **after** the
+  raw artifact is already saved, and `_handle_task_response` commits the
+  digest, parent task taint, and subtask terminal transition
+  (`try_transition_task_state`) in one serialized task-lane operation (checking
+  terminal/cancellation eligibility before writing, and writing answer and
+  taint before the terminal transition so a failed write leaves the subtask
+  redeliverable while concurrent writers cannot interleave). The formatted digest
+  (`summary_mode: "system1_executive_digest"`, structurally fenced with
+  `<worker_response_digest>` and monotonic `untrusted_external_content="true"`
+  plus parent task taint propagation whenever the worker response was tainted)
+  preserves `Outcome`, `Blockers`, and `Open questions` ahead of `Key findings`
+  and `Files/artifacts`, trims lowest-priority items first within its token
+  budget with explicit `Omitted for length` counts (including shortened-item
+  ellipsis and counts) and coverage notes, and falls back seamlessly to the
+  deterministic head+tail preview on timeout, invalid output, disabled System
+  1, or personal-model isolation. `WorkLedger.result_answer`
+  retains the verbatim answer so `forward_subtask` delivers the full worker
+  output to the person without loss even after artifact retention cleanup,
+  while `inspect_work_ledger` bounds its returned text view.
 - **Coding workload profile (`custom_agents/coding_workload_profile.py`, `custom_agents/context_engine/_git_workspace.py`, `custom_agents/context_engine/coding_brief.py`, `custom_agents/context_engine/default.py`, `custom_agents/filtered_tool_result_context.py`):**
   - *Definition-driven selection:* Coding-specialist detection keys on an agent
     definition declaring `workload_profile: "coding"` (as the built-in
@@ -10847,9 +11135,11 @@ direct database connections or widening trust boundaries:
   caller's default model and disabling prompt caching with
   `clone_model_without_cache_config`), invokes Strands through
   `invoke_with_tool_stop` on a child `ToolStopHandle` linked to the caller's
-  stop signal, enforces hard step/tool-call/token/timeout/summary caps from
-  real Strands per-step usage metadata (reserving the final step for a compact
-  cited summary or returning `status="partial"`), refuses recursion via a
+  stop signal, enforces hard step/tool-call/timeout/summary caps and a token
+  budget with an 85% wrap-up threshold from real Strands per-step usage
+  metadata (reserving ~15% and the final step for a compact cited summary, so
+  the final summary step can exceed the nominal token budget by up to one step,
+  or returning `status="partial"`), refuses recursion via a
   `ContextVar` guard, surfaces `readonly_subagent_usage` in turn telemetry
   metadata, and classifies inner calls consistently with `run_tool_script`
   while flushing durable external-content taint in `finally:` via

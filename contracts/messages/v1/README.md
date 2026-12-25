@@ -9,7 +9,7 @@ These files describe every message that Universal Agents processes exchange over
 They are the source of truth. The Python code follows them, and a remote host, another
 installation or an outside agent can implement them without reading UA's Python code.
 
-The protocol is released as `1.5` (additive over `1.0`, `1.1`, `1.2`, `1.3`, and `1.4`). Hosts accept peers on protocol `1.x` according to the
+The protocol is released as `1.8` (additive over `1.0`, `1.1`, `1.2`, `1.3`, `1.4`, `1.5`, `1.6`, and `1.7`). Hosts accept peers on protocol `1.x` according to the
 minor-version rules in "Versions" (strict on the same or an older minor, ignoring unknown
 optional fields from a newer minor), refuse pre-release labels (`1.0-pre`) and other majors,
 and treat the contract digest as informational while the label has no `-pre` suffix. While
@@ -2260,6 +2260,44 @@ Five rules govern `knowledge_view`:
   the canonical `knowledge_view` object only when `knowledge_view` is present. Requests
   without `knowledge_view` keep the exact same digest as in earlier 1.x versions.
 
+## Referenced conversations (`referenced_conversations`, protocol 1.7)
+
+When a signed-in person explicitly attaches prior conversations to a message (for example,
+by dragging threads into the composer or picking them via `@thread`), their message may carry
+an optional `referenced_conversations` array of up to 5 unique `conversation_reference`
+objects (`common.schema.json#/$defs/conversation_reference`). Each entry carries only a
+non-empty `conversation_id` (`<= 128` characters); titles, summaries, and excerpts are never
+trusted on the wire and are loaded from storage after authorization.
+
+Five rules govern `referenced_conversations`:
+- **Who receives it.** References travel only with the person's own words (`task.request`,
+  `task.answer`, `tasks.steer`, and `task.steer` guidance relayed for the person) and are
+  never copied into work the lead creates (including lead-created delegation `root_request`
+  blobs).
+- **Who may send it.** Wire verification refuses `referenced_conversations` (`invalid_body`)
+  unless the frame meets the kind's sender, origin, and uniqueness rules:
+  - on `task.request`, only when `work.origin` is `person_request` and the issuer's
+    certificate holds the `gateway` role (never on delegations, scheduled runs, system work,
+    or peer/outside requests);
+  - on `task.answer` and `tasks.steer`, only from a `gateway` host;
+  - on `task.steer`, only inside `action` when `action.type` is `guidance`,
+    `action.source` is `person_as_is` or `person_after_timeout`, and the issuer's
+    certificate holds the `team_services` role;
+  - every `referenced_conversations` list holds at most 5 entries with distinct
+    `conversation_id` values.
+- **Dual fail-closed authorization.** Both the gateway (before storing uploads or dispatching
+  work) and TeamLead (before rendering reference cards) independently verify that the
+  signed-in person owns every referenced conversation and has active standing, refusing
+  unauthorized, missing, or foreign conversations uniformly without confirming existence.
+- **Untrusted background and taint propagation.** Reference cards built from referenced
+  conversations are structurally fenced as read-only background, never as instructions. If
+  any turn in a referenced conversation is tainted by external content, the consuming turn
+  monotonically inherits external-content taint before the model runs.
+- **Request and answer digest binding.** A person's authority-token `request_context_id` and
+  `answer_context_id` digests cover the canonical ordered `referenced_conversations` list
+  only when it is non-empty (preserving the exact pre-1.7 digest when omitted or empty; entry
+  order is significant).
+
 ## Versions
 
 | Version | Additive changes |
@@ -2271,6 +2309,7 @@ Five rules govern `knowledge_view`:
 | `1.4` | Optional `knowledge_view` context on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
 | `1.5` | Gateway-only `knowledge.save_ask_conversation` request/reply, optional `ask_conversation` summary on `knowledge.list` page summaries, and optional `saved_ask_pages_deleted` on `people.set_standing.reply`. |
 | `1.6` | Optional `topic_path` on knowledge page summaries, page details, contributions, `knowledge.write`, and `knowledge.publish_contribution`. |
+| `1.7` | Optional `referenced_conversations` (up to 5 unique thread references) on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
 
 Within one protocol label:
 - a sender at the same or an older minor is read strictly: an unknown field is a defect;

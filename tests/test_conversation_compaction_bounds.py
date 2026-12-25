@@ -811,6 +811,7 @@ def test_finalize_conversation_turn_emits_one_time_inline_notice_for_heuristic_a
             agent_id="lead",
             team_id="team_1",
             named_agent_type="TeamLead",
+            agent=None,
             publish=fake_publish,
             agent_name="Nova",
         )
@@ -844,6 +845,7 @@ def test_finalize_conversation_turn_emits_one_time_inline_notice_for_heuristic_a
             agent_id="lead",
             team_id="team_1",
             named_agent_type="TeamLead",
+            agent=None,
             publish=fake_publish,
             agent_name="Nova",
         )
@@ -866,6 +868,7 @@ def test_finalize_conversation_turn_emits_one_time_inline_notice_for_heuristic_a
             agent_id="lead",
             team_id="team_1",
             named_agent_type="TeamLead",
+            agent=None,
             publish=fake_publish,
             agent_name="Nova",
         )
@@ -918,6 +921,7 @@ def test_finalize_conversation_turn_emits_one_time_inline_notice_for_heuristic_a
             agent_id="lead",
             team_id="team_1",
             named_agent_type="TeamLead",
+            agent=None,
             publish=fake_publish,
             agent_name="Nova",
         )
@@ -941,6 +945,7 @@ def test_finalize_conversation_turn_emits_one_time_inline_notice_for_heuristic_a
             agent_id="lead",
             team_id="team_1",
             named_agent_type="TeamLead",
+            agent=None,
             publish=fake_publish,
             agent_name="Nova",
         )

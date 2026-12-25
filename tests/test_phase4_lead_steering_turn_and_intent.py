@@ -329,6 +329,7 @@ async def test_a4_c32_c06_delegation_intent_propagation_durable_admission_prompt
         team_id=TEAM,
         is_team_lead=True,
         named_agent_type="TeamArchitect",
+        logger=logging.getLogger("test.phase4.intent"),
         task_manager=lead_tm,
         protocol1=AgentProtocol1Collaborators(work_bridge=_RecordingBridge()),
         stores=AgentStoreRegistry(team_custody_repository=custody),
@@ -356,6 +357,10 @@ async def test_a4_c32_c06_delegation_intent_propagation_durable_admission_prompt
     assert len(captured_delegations) == 1
     assert captured_delegations[0]["intent_version"] == 1
     assert captured_delegations[0]["intent_text"] == "Focus strictly on Q4 US SaaS revenue; drop EMEA."
+    sent_pkt = captured_delegations[0]["worker_handoff_packet"]
+    assert sent_pkt is not None
+    assert sent_pkt.intent_version == 1
+    assert "Focus strictly on Q4 US SaaS revenue; drop EMEA." in sent_pkt.contract_summary
 
     # 2. Build real wire task.request body with work.intent and admit durably on worker (C32).
     from custom_agents.protocol1_delegation import build_delegated_task_request_body

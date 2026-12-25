@@ -91,7 +91,7 @@
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "d1697773e6dff6e421f93711d559cb06f848c0d86a5d6de0e86c2fe1f5ed65bb"
+      "sha256": "e28d1d1f61acd6dc3ab540c7e7d32c4691680ca6c5dd6d2c0f5d887e9057dfd8"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -156,7 +156,7 @@
     {
       "filename": "ScheduledMessage.schema.json",
       "model": "ScheduledMessage",
-      "sha256": "2e0271c61d89b9fc630041b628d31da44ee5f18bb0560fc54d50bf00f3b0c797"
+      "sha256": "07ea8c49464cc232749f5097149214ad46cedbf8b160241d915bf72e3725c79b"
     },
     {
       "filename": "ScheduleWorkerBindingV1.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 39
+      "schema_version": 41
     },
     {
       "name": "operator_secrets",
@@ -302,7 +302,7 @@
         "WorkerPoolLimitV1"
       ],
       "record_model": "ScheduleTransferRecordV2",
-      "schema_version": 12
+      "schema_version": 14
     },
     {
       "name": "pinned_memory",

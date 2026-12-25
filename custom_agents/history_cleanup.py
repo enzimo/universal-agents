@@ -899,9 +899,10 @@ def carry_out_manager_part(agent: Any, order: HistoryCleanupOrder) -> dict[str, 
     """Delete the manager's records an approved order covers, and hand the order to the gateway.
 
     Runs again safely after a failure (``finish_unfinished_history_cleanups``):
-    one transaction deletes the records and journals their result and pending
-    vector ids; retries only finish file/vector effects, never replay the
-    deletion against a conversation that has started afresh.
+    one transaction deletes the records (including any legacy SQLite vector index
+    tables) and journals their result; retries only finish remaining file/page
+    effects and never replay the deletion against a conversation that has
+    started afresh.
     """
 
     store = cleanup_store(agent)
@@ -937,7 +938,8 @@ def carry_out_manager_part(agent: Any, order: HistoryCleanupOrder) -> dict[str, 
     if failed:
         raise OSError(f"{failed} conversation artifact files could not be removed; the clean-up will retry.")
     saved_ask_counts = _delete_saved_ask_pages(agent, store, plan, saved)
-    _forget_vectors(agent, saved.manager_result.get("case_memory_ids", []))
+    if saved.manager_result.get("case_memory_ids"):
+        agent.task_manager.operations_runtime.run_sync(store.purge_legacy_memory_graph_vectors)
     _end_task_grants(agent, set(saved.manager_result.get("task_grant_ids", [])))
     result = {
         "conversations": sum(1 for item in plan.conversations if item.whole) if plan.deletes_conversations else 0,
@@ -1018,28 +1020,6 @@ def _delete_saved_ask_pages(
             "notes": deleted.notes_deleted,
         },
     )
-
-
-def _forget_vectors(agent: Any, case_memory_ids: list[str]) -> None:
-    if not case_memory_ids:
-        return
-    repository = agent.stores.memory_graph_repository
-    if repository is None:
-        storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
-        if storage_settings is not None:
-            from storage.memory_graph_repository import create_memory_graph_repository
-
-            repository = create_memory_graph_repository(storage_settings, logger=logger)
-            agent.stores.memory_graph_repository = repository
-    forget = getattr(repository, "forget_case_memory_vectors", None)
-    if not callable(forget):
-        logger.warning(
-            "Case memories of a cleaned-up history have vectors this process cannot open; the clean-up will "
-            "retry. event=history_cleanup_vectors_skipped count=%d",
-            len(case_memory_ids),
-        )
-        raise RuntimeError("The memory graph is unavailable; the clean-up will retry its pending vector deletion.")
-    forget(case_memory_ids)
 
 
 def _end_task_grants(agent: Any, task_ids: set[str]) -> None:

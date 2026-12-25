@@ -649,9 +649,9 @@ removing a notice kind — changes take effect immediately without a restart).
 Security-critical notices (`hand_down`, `credential_captured`,
 `credential_expired`, and `account_link_needed`) cannot be muted.
 
-Team-owned data — team knowledge pages and all their revisions, the team memory
-graph (`memory_*` tables), `workspaces/team/`, and `workspaces/agents/`
-(measured without following symbolic links) — is also measured once a day.
+Team-owned data — team knowledge pages and all their revisions,
+`workspaces/team/`, and `workspaces/agents/` (measured without following
+symbolic links) — is also measured once a day.
 Each time the team total passes another multiple of `team_step_gb` (5 GB by
 default, 0 off), administrators receive one silent Inbox notice with the
 category breakdown, and the **Status** page shows the latest breakdown as a
@@ -1101,9 +1101,9 @@ only pinned memories, and also read instances older than the team transfer.
 
 `assistant_cli.py memory export` and `memory import` copy pinned memories from
 an old instance to a new one: the team's memory (`coremem`, the facts every
-agent sees) and each person's memory (`usermem`). The learned memory graph and
-derived summaries of long facts are not included; the new instance builds its
-own. Both work on SQLite or PostgreSQL.
+agent sees) and each person's memory (`usermem`). Derived summaries of long
+facts are not included; the new instance builds its own. Both work on SQLite
+or PostgreSQL.
 
 You run both commands with the new version. The export only reads the old
 instance, and the old instance may run an earlier version:
@@ -1570,9 +1570,6 @@ the instance-owned auth store. `XAI_OAUTH_ACCESS_TOKEN` and its `_FILE` form
 are ephemeral overrides; `XAI_API_KEY` belongs to API-key workflows and is not
 accepted by the OAuth provider.
 
-If graph memory is enabled, startup fails closed when the configured embedding
-profile drifts from the active persisted graph profile.
-
 ### Prompt caching
 
 Provider prompt caching is enabled by default under `llm.prompt_caching` and
@@ -1611,6 +1608,51 @@ type intentionally share the same pseudonymous routing key so provider caches
 stay warm; set `llm.prompt_caching.enabled: false` if you do not want a provider
 to link turns by a pseudonymous cache key.
 
+### Optional System 1 reflex tier (`llm.system1`)
+
+Universal Agents can optionally use a fast, non-reasoning reflex model under
+`llm.system1` for low-latency background and helper tasks without changing the
+main reasoning model. This tier is strictly optional and fail-open: startup and
+normal turns never require it, every call runs without prompt caching, and any
+timeout or model error falls back cleanly to deterministic behavior.
+
+- `llm.system1.enabled` (default `"auto"`): `"auto"` activates System 1 only
+  when `provider` and `model_id` are configured, `"on"` enables it when
+  configured, and `"off"` disables it completely.
+- `llm.system1.provider` and `llm.system1.model_id` (default `null`): choose a
+  fast non-reasoning model such as `gpt-4o-mini`, `gpt-4.1-mini`,
+  `claude-haiku-4-5`, or `gemini-2.5-flash-lite`. Mandatory-reasoning model
+  families (`o1`, `o3`, `o4`, `deepseek-r1`, `qwq`) are automatically disabled
+  fail-open so reflex calls stay fast and predictable.
+- `llm.system1.timeout_ms` (default `500`, range `50`–`30000`): hard timeout in
+  milliseconds for pre-turn ambiguity routing hints (attached only in Layer 4
+  so prompt-cache prefixes stay stable). The router skips the call in 0 ms when
+  explicit thread reference chips are attached, the turn answers a pending
+  clarification question, the task is a resumed turn, the message matches the
+  active topic, no background efforts or candidate threads exist, or System 1
+  is off or bypassed for personal-model isolation; other messages with
+  background candidates can wait up to `timeout_ms` before failing open.
+- `llm.system1.post_turn_timeout_ms` (default `2500`, range `100`–`60000`): hard
+  timeout in milliseconds for off-critical-path post-turn semantic tagging and
+  chatter triage after a reply has already been finalized.
+- `llm.system1.worker_compression_timeout_ms` (default `2500`, range
+  `100`–`60000`): hard timeout in milliseconds for summarizing oversized
+  offloaded worker responses into a compact executive digest with coverage and
+  omission notes. If it times out or fails, the runtime keeps the deterministic
+  head+tail preview and the full saved artifact remains readable via
+  `inspect_tool_result_artifact` and `forward_subtask`.
+
+When configured, System 1 also enriches person-to-TeamLead (`human_lead`) turns
+asynchronously after reply delivery with semantic topic tags and chatter triage,
+alongside deterministic zero-LLM structural turn tags written for `human_lead`
+turns and terminal delegated worker outcomes (`lead_worker` turns linked to the
+parent turn; `worker_peer` and `system_automation` turns skip personal tagging).
+
+**Personal-model and key isolation:** turns belonging to a person who configured
+their own model (`/auth model me`) or who uses a personal key without team-key
+access (`may_use_team_keys: false`) automatically bypass the team's
+`llm.system1` model and use deterministic local paths instead.
+
 ### Conversation history and batch compaction
 
 Conversation history is projected from durable storage as native alternating
@@ -1630,18 +1672,29 @@ conversation history crosses a clarity ceiling:
   strictly deterministic local compaction with no extra model calls, or
   `"noop"` to disable compaction.
 - `agent.conversation_compactor.options.workload_profile` (default `"chat"`):
-  selects the clarity watermark profile (`"chat"`, `"objective"`, or
-  `"coding"`). Smaller/local models compact around 24K–32K active history
-  tokens and frontier models around 40K–48K tokens unless overridden.
-  - **Automatic `"coding"` selection and override order:** `CodeWritingAgent`
-    and any non-lead agent definition declaring `workload_profile: coding`
-    automatically use `"coding"` when the team-wide setting stays at its
-    default `"chat"`. Explicit overrides take precedence in this order:
-    (1) per-agent `agent_types.<Type>.agent.conversation_compactor.options.workload_profile`
+  selects the domain clarity watermark profile (`"chat"`, `"objective"`,
+  `"coding"`, `"research"`, or `"operations"`). An optional `domain_profile`
+  key (and `CONTEXT_DOMAIN_PROFILE` environment variable) is accepted as a
+  forward-compatible alias and normalized into `workload_profile`. Smaller/local
+  models compact around 24K–32K active history tokens and frontier models
+  around 40K–48K tokens unless overridden.
+  - **Automatic specialist selection and override order:** Built-in specialists
+    and non-lead agent definitions declaring a `workload_profile` (or
+    `domain_profile`) automatically select their profile when the team-wide
+    setting stays at its default `"chat"`: `CodeWritingAgent` -> `"coding"`,
+    `WebResearchAgent` -> `"research"`, and `InternalImprovementAgent`,
+    `MemReviewAgent`, and `KnowledgeCuratorAgent` -> `"operations"`. Conversation
+    compactors use the agent's startup-resolved `workload_profile`, while
+    per-turn context assembly (`DefaultContextEngine`) dynamically selects
+    `"objective"` for unoverridden `"chat"` turns bound to an Objective and
+    inherits a handoff packet's `domain_profile` for delegated workers without
+    an explicit or definition profile. Explicit overrides take precedence in this
+    order: (1) per-agent
+    `agent_types.<Type>.agent.conversation_compactor.options.workload_profile`
     (for example setting `"chat"` under `agent_types.CodeWritingAgent` to opt
-    out), (2) the `CONTEXT_COMPACTION_WORKLOAD_PROFILE` environment variable,
+    out), (2) `CONTEXT_COMPACTION_WORKLOAD_PROFILE` / `CONTEXT_DOMAIN_PROFILE`,
     and (3) a non-default team-wide setting such as `"objective"`. Leaving the
-    team-wide setting at `"chat"` does not opt coding specialists out.
+    team-wide setting at `"chat"` does not opt specialists out.
   - **What `"coding"` enables:** In addition to coding compaction watermarks,
     coding turns append a bounded, pure-Python workspace/git and recent
     verification brief to Layer 4 (`CODING WORKSPACE STATE`, strictly within
@@ -1651,16 +1704,26 @@ conversation history crosses a clarity ceiling:
     `32000` tokens for models with windows above `64000`, and `30000` ->
     `18000` tokens for models at or below `64000`, leaving unseen tool results
     untouched and prompt-cache prefixes unchanged between batches).
-  - **Memory review scope for coding specialists:** `MemReviewAgent` post-turn,
-    pre-compaction, and stale-conversation enqueueing skip turns belonging to
-    non-lead coding specialists (`CodeWritingAgent` and definitions declaring
-    `workload_profile: coding`, including direct person-to-coder turns, without
-    consuming stale-conversation quota). This
-    skip follows the agent's specialist identity rather than the compactor
-    setting, so setting the team-wide compactor to `"coding"` does not silence
-    memory review for non-coding workers or TeamLead, and a per-agent
-    compaction opt-out changes compaction and clearing without re-enabling
-    memory review on coding specialists.
+  - **What `"research"` enables:** In addition to research compaction
+    watermarks, research turns append a bounded, pure-Python Layer-4 Research
+    Sources Brief (`<research_sources_brief read_only="true">`, up to 280
+    tokens within remaining headroom) summarizing sanitized URLs and queries
+    from `fn:web_research` and `crawl4ai_*` tools, the newest owner-scoped
+    active research artifacts with tool-matched inspectable paths
+    (`inspect_tool_result_artifact` manifest paths for offloaded tool results
+    under `state/tool_results` and `web_artifact_inspect` workspace-relative
+    paths for workspace research artifacts), current focus, resolved findings,
+    open unknowns, pending clarifications, and runtime budget pressure while
+    keeping Layers 1–3 byte-identical for prompt caching.
+  - **Interaction classes and personal memory review scope:** Runtime context
+    assembly separates interaction topology (`human_lead`, `lead_worker`,
+    `worker_peer`, `system_automation`) from the domain profile above. Only
+    verified interactive `human_lead` turns enter personal `MemReviewAgent`
+    review; `lead_worker` tasks (each running in an isolated `worker_conv_*`
+    thread seeded with a bounded `WorkerHandoffPacketV1`), `worker_peer`
+    exchanges, `system_automation` runs, and non-lead coding specialists skip
+    personal `MemReviewAgent` enqueueing without consuming stale-conversation
+    review quota.
 - `agent.conversation_compactor.options.max_active_history_tokens` /
   `target_active_history_tokens` (default `null`): optional explicit token
   ceiling and post-batch target; `null` derives both from the active model tier
@@ -2036,12 +2099,13 @@ Validate definitions before restart:
 
 Agent YAML lists the tools a type works with under `default_tools`, as tool
 catalog ids or tool set ids (`ua_definitions/agent_definitions/builtins.yaml`
-has examples); it cannot import arbitrary Python tools. Specialist definitions
-may also set an optional `workload_profile` field (`"chat"`, `"objective"`, or
-`"coding"`); setting `workload_profile: coding` on a team-defined coding
-specialist enables automatic `"coding"` profile selection (Layer-4 workspace
-state, batched stale tool-result clearing, and coding-worker memory review
-exclusion) unless an operator explicitly overrides that type under
+has examples); it cannot import arbitrary Python tools. Specialist definitions may also set an optional `workload_profile` field
+(`"chat"`, `"objective"`, `"coding"`, `"research"`, or `"operations"`; an
+optional `domain_profile` alias is accepted if it does not conflict with
+`workload_profile`). Declaring a specialist profile enables its automatic
+domain policy (for example `"coding"` Layer-4 workspace state and batched
+stale tool-result clearing, or `"research"` Layer-4 research sources brief)
+unless an operator explicitly overrides that type under
 `agent_types.<AgentType>`. With authorization on,
 `default_tools` only tell TeamLead what to give a new type, and the agent's
 tools follow the access it holds; with it off, they are the agent's tools. The

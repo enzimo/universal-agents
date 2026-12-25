@@ -2403,3 +2403,197 @@ async def test_a4_knowledge_view_root_request_blob_answer_takeover_and_corruptio
         parent_task_id="task_kv_inline_1",
     )
     assert answer_context_id(admitted_answer) == answer_context_id(expected_query)
+
+
+@pytest.mark.asyncio
+async def test_protocol1_referenced_conversations_round_trip_inline_blob_answer_and_steer(tmp_path: Path) -> None:
+    """Protocol 1.7: referenced_conversations round-trips across task.request (inline/blob), task.answer, and task.steer."""
+    from custom_agents.protocol1_control_work import build_task_steer_body, decode_task_steer
+    from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
+    from custom_transport.protocol1.blobs import BlobCorrupted, BlobOwner
+    from custom_transport.protocol1.work_blobs import (
+        APPLICATION_JSON_MEDIA_TYPE,
+        decode_root_request_blob,
+        store_root_request_blob,
+    )
+
+    h = _make_harness(tmp_path)
+    refs = [
+        ConversationReferenceV1(conversation_id="conv_ref_alpha"),
+        ConversationReferenceV1(conversation_id="conv_ref_beta"),
+    ]
+
+    # 1. Inline task.request with referenced_conversations.
+    inline_res = await h["gw_bridge"].send_task_request(
+        GatewayTaskRequestDispatch(
+            task_id="task_rc_inline",
+            correlation_id="corr_rc_inline",
+            manager_id=LEAD_ID,
+            instructions="Compare the earlier rollout threads.",
+            delivery_ref=h["alice_delivery_ref"],
+            delivery_mode="interactive",
+            origin="person_request",
+            person_ref=ALICE_REF,
+            request_id="req_rc_inline",
+            conversation_id="conv_rc_cur",
+            referenced_conversations=refs,
+        )
+    )
+    assert inline_res.published is True
+    inline_delivery = _verify_published(
+        h["gw_outbox_js"].published[-1],
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"lead:{TEAM}",
+        now=h["clock"](),
+    )
+    assert await h["agent_bridge"].handle_inbox_delivery(inline_delivery) is ReplayStatus.NEW
+    admitted_inline = h["admitted_requests"][-1].envelope.msg_content
+    assert isinstance(admitted_inline, Task)
+    assert admitted_inline.referenced_conversations == refs
+
+    # 2. Oversized task.request offloads referenced_conversations into root_request.json and restores on decode.
+    long_instructions = "L" * 40_000
+    blob_res = await h["gw_bridge"].send_task_request(
+        GatewayTaskRequestDispatch(
+            task_id="task_rc_blob",
+            correlation_id="corr_rc_blob",
+            manager_id=LEAD_ID,
+            instructions=long_instructions,
+            delivery_ref=h["alice_delivery_ref"],
+            delivery_mode="interactive",
+            origin="person_request",
+            person_ref=ALICE_REF,
+            request_id="req_rc_blob",
+            conversation_id="conv_rc_cur",
+            referenced_conversations=refs,
+        )
+    )
+    assert blob_res.published is True
+    blob_wire = json.loads(h["gw_outbox_js"].published[-1].payload.decode("utf-8"))
+    assert "referenced_conversations" not in blob_wire["body"]
+    assert "root_request" in blob_wire["body"]["work"]
+    blob_delivery = _verify_published(
+        h["gw_outbox_js"].published[-1],
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"lead:{TEAM}",
+        now=h["clock"](),
+    )
+    assert await h["agent_bridge"].handle_inbox_delivery(blob_delivery) is ReplayStatus.NEW
+    admitted_blob = h["admitted_requests"][-1].envelope.msg_content
+    assert isinstance(admitted_blob, Task)
+    assert admitted_blob.problem_statement == long_instructions
+    assert admitted_blob.referenced_conversations == refs
+
+    # 3. Tampered referenced_conversations inside root_request.json raises BlobCorrupted.
+    owner = BlobOwner(request_id="req_rc_bad", person_ref=ALICE_REF)
+    for bad_refs in ("not-a-list", [{"conversation_id": "dup"}, {"conversation_id": "dup"}]):
+        bad_bytes = json.dumps(
+            {"instructions": "Hello", "replied_message": None, "referenced_conversations": bad_refs},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        bad_ref = await h["blob_store"].put(
+            bad_bytes,
+            media_type=APPLICATION_JSON_MEDIA_TYPE,
+            owner=owner,
+            name="root_request.json",
+        )
+        with pytest.raises(BlobCorrupted, match="referenced_conversations"):
+            await decode_root_request_blob(h["blob_store"], bad_ref)
+
+    # Empty referenced_conversations omits the key from root_request.json.
+    empty_ref = await store_root_request_blob(
+        h["blob_store"],
+        owner=owner,
+        instructions="Plain request",
+    )
+    raw_empty = json.loads((await h["blob_store"].get(empty_ref, max_bytes=1024 * 1024)).decode("utf-8"))
+    assert "referenced_conversations" not in raw_empty
+
+    # 4. task.answer carries referenced_conversations.
+    ans_res = await h["gw_bridge"].send_task_answer(
+        GatewayTaskAnswerDispatch(
+            question_id="q_rc_1",
+            task_id="task_rc_inline",
+            root_task_id="task_rc_inline",
+            correlation_id="corr_rc_ans",
+            request_id="req_rc_ans",
+            person_ref=ALICE_REF,
+            asking_agent_role="lead",
+            asking_agent_id=LEAD_ID,
+            text="Use the beta thread approach.",
+            referenced_conversations=refs,
+        ),
+        current_lead_id=LEAD_ID,
+        is_agent_live=lambda _aid: True,
+    )
+    assert ans_res.published is True
+    ans_delivery = _verify_published(
+        h["gw_outbox_js"].published[-1],
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"lead:{TEAM}",
+        now=h["clock"](),
+    )
+    assert await h["agent_bridge"].handle_inbox_delivery(ans_delivery) is ReplayStatus.NEW
+    admitted_answer = h["admitted_answers"][-1].envelope.msg_content
+    assert isinstance(admitted_answer, TaskQuery)
+    assert admitted_answer.referenced_conversations == refs
+
+    # 5. task.steer allows referenced_conversations only for person_as_is/person_after_timeout, rejects lead source.
+    body_ok = build_task_steer_body(
+        task_id="task_rc_inline",
+        steer_id="steer_rc_1",
+        action_type="guidance",
+        guidance_source="person_as_is",
+        guidance_text="Also look at these threads.",
+        referenced_conversations=refs,
+    )
+    assert body_ok["action"]["referenced_conversations"] == [
+        {"conversation_id": "conv_ref_alpha"},
+        {"conversation_id": "conv_ref_beta"},
+    ]
+    with pytest.raises(ValueError, match="referenced_conversations"):
+        build_task_steer_body(
+            task_id="task_rc_inline",
+            steer_id="steer_rc_bad",
+            action_type="guidance",
+            guidance_source="lead",
+            guidance_text="Lead guidance",
+            referenced_conversations=refs,
+        )
+
+    # Decode check: team_services + person_as_is preserves referenced_conversations.
+    from custom_messages.wire.frame import body_model
+    from custom_messages.wire.models import TaskSteerBody
+
+    steer_model, _ = body_model("task.steer")
+    typed_steer = steer_model.validate_python(body_ok)
+    assert isinstance(typed_steer, TaskSteerBody)
+    fake_ts_frame = SimpleNamespace(
+        require_body=lambda cls: typed_steer,
+        certificate=SimpleNamespace(roles=("team_services",)),
+        session=None,
+        frame=SimpleNamespace(
+            issuer=SimpleNamespace(agent=None, runtime="team-services-1"),
+            expires_at="2026-10-23T04:30:00.000Z",
+            issued_at="2026-10-22T04:30:00.000Z",
+        ),
+    )
+    decoded_steer = decode_task_steer(fake_ts_frame)  # type: ignore[arg-type]
+    assert decoded_steer.referenced_conversations == tuple(refs)
+
+    # Non-team_services sender drops referenced_conversations safely.
+    fake_lead_frame = SimpleNamespace(
+        require_body=lambda cls: typed_steer,
+        certificate=SimpleNamespace(roles=("lead_host",)),
+        session=SimpleNamespace(agent_role="lead"),
+        frame=SimpleNamespace(
+            issuer=SimpleNamespace(agent=LEAD_ID, runtime="lead-host-1"),
+            expires_at="2026-10-23T04:30:00.000Z",
+            issued_at="2026-10-22T04:30:00.000Z",
+        ),
+    )
+    decoded_dropped = decode_task_steer(fake_lead_frame)  # type: ignore[arg-type]
+    assert decoded_dropped.referenced_conversations == ()

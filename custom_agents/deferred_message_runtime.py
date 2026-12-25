@@ -25,6 +25,7 @@ from custom_messages.contracts.task_v1 import (
 from custom_messages.enums import MessageMetaType
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
+from ua_kernel.turn_errors import PeerQuestionRetryDeferred
 from storage.runtime_state_repository import DeferredMessageSnapshotRow, RuntimeStateRepository
 from default_values import AGENT_DEFAULTS
 from runtime_hosting.blocking_io import BlockingIOLane
@@ -222,6 +223,7 @@ class DeferredMessageInbox:
         envelope: MessageEnvelope,
         *,
         replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[Any] = None,
     ) -> ReplayStatus:
         """Atomically record ``replay_admission`` and persist ``envelope`` in ``agent_deferred_messages`` (C03)."""
 
@@ -244,6 +246,9 @@ class DeferredMessageInbox:
                     self._holds_row = bool(candidate)
                     self._adopt(candidate)
 
+            extra_kwargs: dict[str, Any] = {}
+            if work_ledger_changes is not None:
+                extra_kwargs["work_ledger_changes"] = work_ledger_changes
             try:
                 return await self._io.run(
                     self.repository.admit_protocol1_deferred_message,
@@ -257,6 +262,7 @@ class DeferredMessageInbox:
                     envelope_json=json.dumps(envelope.model_dump(mode="json")),
                     first=first,
                     replay_admission=replay_admission,
+                    **extra_kwargs,
                 )
             except RuntimeCustodyLost as lost:
                 self._release_lost_custody(lost)
@@ -429,9 +435,15 @@ class DeferredMessageInbox:
         a tight retry loop. If the row turns out to belong to another agent,
         every message is dropped here and the pass ends (``RuntimeCustodyLost``).
         """
+        deferred_ids: set[str] = set()
         while self._messages and available():
             envelope = next(
-                (item for item in self._messages if select is None or select(item)),
+                (
+                    item
+                    for item in self._messages
+                    if item.msg_header.message_id not in deferred_ids
+                    and (select is None or select(item))
+                ),
                 None,
             )
             if envelope is None:
@@ -459,6 +471,9 @@ class DeferredMessageInbox:
                 # No later save may take this message, whatever ended the dispatch.
                 handoff.closed = True
                 _CURRENT_HANDOFF.reset(token)
+            if not handoff.committed and isinstance(error, PeerQuestionRetryDeferred):
+                deferred_ids.add(message_id)
+                continue
             if not await self._settle_dispatched(envelope, handoff, error):
                 return False
         return True

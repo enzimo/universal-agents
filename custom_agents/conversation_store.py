@@ -361,6 +361,55 @@ class ConversationStore:
             owner_canonical_user_id=owner_canonical_user_id,
         )
 
+    def search_past_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        query: str = "",
+        tags: Optional[Sequence[str]] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        return self._repository.search_past_threads(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            query=query,
+            tags=tags,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+
+    def list_recent_threads_for_person(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        exclude_conversation_id: Optional[str] = None,
+        recent_since_utc: Optional[str] = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        return self._repository.list_recent_threads_for_person(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            exclude_conversation_id=exclude_conversation_id,
+            recent_since_utc=recent_since_utc,
+            limit=limit,
+        )
+
+    def get_thread_reference_snapshot(
+        self,
+        conversation_id: str,
+        *,
+        recent_turns_limit: int = 2,
+    ) -> Optional[dict[str, Any]]:
+        return self._repository.get_thread_reference_snapshot(
+            conversation_id,
+            recent_turns_limit=recent_turns_limit,
+        )
+
     def get_conversation_turns(
         self,
         *,
@@ -489,6 +538,10 @@ class ConversationStore:
         canonical_user_id: Optional[str] = None,
         source: str = "manual",
         created_by_agent_id: Optional[str] = None,
+        scope_kind: str = "personal",
+        tag_kind: str = "semantic",
+        from_tainted_turn: bool = False,
+        signal_flags: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         return self._repository.tag_turn(
             conversation_id=conversation_id,
@@ -498,10 +551,72 @@ class ConversationStore:
             canonical_user_id=canonical_user_id,
             source=source,
             created_by_agent_id=created_by_agent_id,
+            scope_kind=scope_kind,
+            tag_kind=tag_kind,
+            from_tainted_turn=from_tainted_turn,
+            signal_flags=signal_flags,
+        )
+
+    def persist_turn_tags_if_turn_alive(
+        self,
+        *,
+        conversation_id: str,
+        turn_index: int,
+        expected_owner_canonical_user_id: str,
+        expected_task_id: Optional[str] = None,
+        tags: list[str] | tuple[str, ...] = (),
+        team_id: Optional[str] = None,
+        canonical_user_id: Optional[str] = None,
+        source: str = "system1_semantic",
+        created_by_agent_id: Optional[str] = None,
+        scope_kind: str = "personal",
+        tag_kind: str = "semantic",
+        from_tainted_turn: bool = False,
+        signal_flags: Optional[dict[str, Any]] = None,
+        max_tags: int = 10,
+    ) -> dict[str, Any]:
+        return self._repository.persist_turn_tags_if_turn_alive(
+            conversation_id=conversation_id,
+            turn_index=turn_index,
+            expected_owner_canonical_user_id=expected_owner_canonical_user_id,
+            expected_task_id=expected_task_id,
+            tags=tags,
+            team_id=team_id,
+            canonical_user_id=canonical_user_id,
+            source=source,
+            created_by_agent_id=created_by_agent_id,
+            scope_kind=scope_kind,
+            tag_kind=tag_kind,
+            from_tainted_turn=from_tainted_turn,
+            signal_flags=signal_flags,
+            max_tags=max_tags,
+        )
+
+    def get_turn_signal_flags(
+        self, *, conversation_id: str, turn_index: int
+    ) -> Optional[dict[str, Any]]:
+        return self._repository.get_turn_signal_flags(
+            conversation_id=conversation_id,
+            turn_index=turn_index,
         )
 
     def list_turn_tags(self, *, conversation_id: str, turn_index: int) -> list[dict[str, Any]]:
         return self._repository.list_turn_tags(conversation_id=conversation_id, turn_index=turn_index)
+
+    def list_recent_person_turn_tags(
+        self,
+        *,
+        team_id: Optional[str] = None,
+        canonical_user_id: str,
+        limit: int = 20,
+        include_tainted: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self._repository.list_recent_person_turn_tags(
+            team_id=team_id,
+            canonical_user_id=canonical_user_id,
+            limit=limit,
+            include_tainted=include_tainted,
+        )
 
     def get_memory_review_window(
         self,

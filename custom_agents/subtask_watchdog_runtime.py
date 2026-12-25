@@ -687,6 +687,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
                     schedule_background=background_compaction_scheduler_for_agent(self),
+                    agent=self,
                 )
                 await self.notify_context_after_turn(
                     task_info=parent_task_info,
@@ -892,6 +893,7 @@ async def _fail_subtask_and_reconcile_parent(
         named_agent_type=self.named_agent_type,
         summary_generator=self.stores.conversation_summary_generator,
         schedule_background=background_compaction_scheduler_for_agent(self),
+        agent=self,
     )
     await self.notify_context_after_turn(
         task_info=parent_task_info,
@@ -994,6 +996,7 @@ async def _prepare_local_task_finalization_before_dispatch(
         publish=getattr(self, "_publish_turn_outbound", None),
         agent_name=getattr(self, "name", None),
         schedule_background=background_compaction_scheduler_for_agent(self),
+        agent=self,
     )
     await self.notify_context_after_turn(
         task_info=task_info,
@@ -1867,6 +1870,7 @@ async def _recover_stalled_subtasks(self) -> None:
                 named_agent_type=self.named_agent_type,
                 summary_generator=self.stores.conversation_summary_generator,
                 schedule_background=background_compaction_scheduler_for_agent(self),
+                agent=self,
             )
             await self.notify_context_after_turn(
                 task_info=task_info,

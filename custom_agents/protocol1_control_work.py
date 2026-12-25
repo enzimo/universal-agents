@@ -79,6 +79,12 @@ from runtime_settings.requester_waits import (
 )
 from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.conversation_reference_v1 import (
+    ConversationReferenceV1,
+    ConversationReferenceValidationError,
+    decode_referenced_conversations,
+    encode_referenced_conversations,
+)
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeView,
     KnowledgeViewValidationError,
@@ -266,6 +272,7 @@ class DecodedTaskSteer:
     expires_at: datetime
     issued_at: Optional[datetime] = None
     knowledge_view: Optional[KnowledgeView] = None
+    referenced_conversations: tuple[ConversationReferenceV1, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -391,6 +398,7 @@ def build_task_steer_body(
     attachments: Sequence[Mapping[str, Any]] = (),
     replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
     knowledge_view: Optional[KnowledgeView | Mapping[str, Any]] = None,
+    referenced_conversations: Sequence[ConversationReferenceV1 | Mapping[str, Any]] = (),
     person_steering_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.steer`` body for ``hold``, ``guidance``, or ``release``."""
@@ -434,6 +442,14 @@ def build_task_steer_body(
                     f"task.steer knowledge_view is allowed only for person_as_is or person_after_timeout, not {source!r}"
                 )
             action_obj["knowledge_view"] = encoded_view
+        encoded_refs = encode_referenced_conversations(referenced_conversations)
+        if encoded_refs:
+            if source not in SESSION_GUIDANCE_SOURCES:
+                raise ValueError(
+                    "task.steer referenced_conversations is allowed only for person_as_is or "
+                    f"person_after_timeout, not {source!r}"
+                )
+            action_obj["referenced_conversations"] = encoded_refs
 
     body: dict[str, Any] = {
         "task_id": cleaned_task_id,
@@ -466,6 +482,7 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
     attachments: tuple[dict[str, Any], ...] = ()
     replied_message: Optional[RepliedMessage] = None
     knowledge_view: Optional[KnowledgeView] = None
+    referenced_conversations: tuple[ConversationReferenceV1, ...] = ()
     sender_agent_id, sender_runtime, is_ts, is_lead = _verified_sender_flags(verified)
     if action_type == "guidance":
         raw_source = wire_optional(getattr(action, "source", MISSING))
@@ -499,6 +516,32 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
                     sender_runtime or "-",
                     is_ts,
                 )
+        raw_refs = wire_optional(getattr(action, "referenced_conversations", MISSING))
+        if raw_refs is not None:
+            if is_ts and guidance_source in SESSION_GUIDANCE_SOURCES:
+                try:
+                    referenced_conversations = tuple(
+                        decode_referenced_conversations(
+                            [wire_dump(item) for item in raw_refs]
+                        )
+                    )
+                except ConversationReferenceValidationError as exc:
+                    raise FrameRefused(
+                        "invalid_body",
+                        str(exc),
+                        at="/body/action/referenced_conversations",
+                    ) from exc
+            else:
+                _LOGGER.warning(
+                    "Ignoring unauthorized referenced_conversations on task.steer. "
+                    "event=task_steer_referenced_conversations_dropped task_id=%s steer_id=%s "
+                    "source=%s sender_runtime=%s sender_is_team_services=%s",
+                    task_id,
+                    steer_id,
+                    guidance_source or "-",
+                    sender_runtime or "-",
+                    is_ts,
+                )
 
     expires_at = parse_timestamp(str(verified.frame.expires_at))
     raw_issued = getattr(verified.frame, "issued_at", None)
@@ -519,6 +562,7 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
         expires_at=expires_at,
         issued_at=issued_at,
         knowledge_view=knowledge_view,
+        referenced_conversations=referenced_conversations,
     )
 
 
@@ -1725,6 +1769,7 @@ async def apply_protocol1_task_steer(
         attachments=verified_attachments,
         replied_message=decoded.replied_message,
         knowledge_view=decoded.knowledge_view,
+        referenced_conversations=list(decoded.referenced_conversations),
         status=TaskSteeringStatus.ACCEPTED,
         idempotency_key=decoded.steer_id,
         person_steering_id=decoded.person_steering_id,
@@ -2731,6 +2776,7 @@ async def send_protocol1_task_steer(
     attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
     replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
     knowledge_view: Optional[KnowledgeView | Mapping[str, Any]] = None,
+    referenced_conversations: Sequence[ConversationReferenceV1 | Mapping[str, Any]] = (),
     person_steering_id: Optional[str] = None,
 ) -> PublishAttemptResult:
     """Send a signed protocol 1 ``task.steer`` without an authority token (C20(1))."""
@@ -2746,6 +2792,7 @@ async def send_protocol1_task_steer(
         attachments=attachments,
         replied_message=replied_message,
         knowledge_view=knowledge_view,
+        referenced_conversations=referenced_conversations,
         person_steering_id=person_steering_id,
     )
     return result

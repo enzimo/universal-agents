@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 18                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 20                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -133,7 +133,7 @@ gateway:
     removed_data_retention_days: 7              # Days a removed person's folder, personal memory and conversations are held for /user restore; then a maintenance run deletes them.
   storage_warnings:                         # When people hear that the data the team stores for them has grown, and when administrators hear that storage is filling up. Administrators can also change these in Settings > Team.
     person_step_gb: 5                           # One Inbox notice to a person each time their stored data (chats, completed tasks, their files and folder) passes another multiple of this many GB (1 GB = 1,000,000,000 bytes); 0 turns these notices off.
-    team_step_gb: 5                             # One silent Inbox notice to administrators each time team-owned data (team knowledge pages and revisions, memory graph, workspaces/team, workspaces/agents) passes another multiple of this many GB; 0 turns these notices off.
+    team_step_gb: 5                             # One silent Inbox notice to administrators each time team-owned data (team knowledge pages and revisions, workspaces/team, workspaces/agents) passes another multiple of this many GB; 0 turns these notices off.
     nearing_limit_percent: 80                   # The Status page warns, and administrators get one Inbox notice, when a disk the instance uses or the message server's storage is this full.
     nearly_full_percent: 95                     # At this percent full the Status page reports a problem and administrators get another notice; above nearing_limit_percent.
   inbox_muted_notice_kinds: []                  # Operational Inbox notice kinds to hide from the Inbox and unread badge (e.g. queued_message_expiring, storage_usage, work_stuck); logs and Status page stay active. Security-critical notices cannot be muted.
@@ -203,6 +203,19 @@ llm:
     strategy: "auto"                            # Strands cache-point strategy: "auto" or "anthropic".
     ttl: "auto"                                 # Cache lifetime (applies to Anthropic, Bedrock, and LiteLLM Claude routes; OpenAI/xAI use cache routing keys only): "auto" (1h for interactive team-lead turns, 5m for workers and scheduled runs), "5m", or "1h".
     upkeep_reasoning_effort: "low"              # Cap reasoning effort on background maintenance calls (compaction, turn summaries, memory review): "low", "medium", or "off" for no cap.
+
+  # Optional non-reasoning System 1 reflex tier.
+  # Strictly optional, fail-open, cache-free, and isolated from /auth model me
+  # personal-model turns. Use fast non-reasoning models (for example gpt-4o-mini,
+  # gpt-4.1-mini, claude-haiku-4-5, or gemini-2.5-flash-lite); mandatory-reasoning
+  # models (o1/o3/o4, deepseek-r1, qwq) are disabled fail-open.
+  system1:
+    enabled: "auto"                             # "auto" (active only when configured), "on", or "off".
+    provider: null                              # Optional provider for System 1 calls (e.g. "openai", "anthropic", "gemini", "litellm").
+    model_id: null                              # Optional fast non-reasoning model id for System 1 calls.
+    timeout_ms: 500                             # Hard timeout (ms) for pre-turn Layer-4 ambiguity routing (50..30000).
+    post_turn_timeout_ms: 2500                  # Hard timeout (ms) for off-critical-path post-turn semantic tagging and chatter triage (100..60000).
+    worker_compression_timeout_ms: 2500         # Hard timeout (ms) for oversized worker-response executive compression (100..60000).
 
   # Runtime-owned model-provider failover policy.
   # Strands first performs bounded same-provider retry. If the provider remains
@@ -451,6 +464,8 @@ agent:
       max_preflight_attempts: 2                 # Maximum prompt preflight recovery attempts.
       max_provider_retry_attempts: 1            # Maximum provider-overflow retry attempts after provider rejects context.
       degrade_sections:                         # Lower-priority sections that may be omitted during recovery only.
+        - ambient_live_efforts
+        - ambiguity_router_hint
         - task_runtime_timing
         - domain_topic_recall
         - knowledge_recall
@@ -549,7 +564,6 @@ agent:
   agent_definition_paths: []                    # Additional YAML agent-definition files, catalog directories, or bundle directories. Relative paths resolve under control/. control/agent_definitions/ and control/agent_bundles/ are always scanned at startup.
   prompt_skill_description_exclusions: []       # Skill names hidden from AgentSkills menu/XML prompt content.
   prompt_skill_description_limit: 50            # Maximum deduplicated skill descriptions shown in the prompt menu; omitted skills remain activatable.
-  memory_graph_enabled: false                   # Enable graph-backed memory infrastructure.
   memory:
     plugin_manager:
       enabled: true                             # Coordinate memory hydration before conversation-thread budgeting.
@@ -686,7 +700,7 @@ agent:
       target_ratio: 0.50                        # Target context-window fraction after compaction.
       min_recent_turns: 3                       # Minimum recent raw turns preserved during compaction.
       max_recent_turns: null                    # Optional explicit raw-turn cap; null lets clarity-capped watermark batch compaction decide.
-      workload_profile: "chat"                  # Workload clarity profile: chat, objective, or coding. CodeWritingAgent and definitions declaring workload_profile: coding auto-select coding unless overridden per agent (agent_types.<Type>.agent.conversation_compactor.options.workload_profile) or via CONTEXT_COMPACTION_WORKLOAD_PROFILE.
+      workload_profile: "chat"                  # Domain/workload clarity profile: chat, objective, coding, research, or operations (optional domain_profile alias also accepted). Built-in specialists auto-select their profile (CodeWritingAgent -> coding, WebResearchAgent -> research, InternalImprovementAgent/MemReviewAgent/KnowledgeCuratorAgent -> operations) unless overridden per agent (agent_types.<Type>.agent.conversation_compactor.options.workload_profile) or via CONTEXT_COMPACTION_WORKLOAD_PROFILE / CONTEXT_DOMAIN_PROFILE.
       max_active_history_tokens: null           # Optional explicit active-history token ceiling; null uses the model-tier and workload-profile cap.
       target_active_history_tokens: null        # Optional target active-history token budget after a compaction batch; null uses the workload-profile target.
       target_recent_turns: null                 # Optional target raw turns kept after a compaction batch; null uses the workload-profile target.
@@ -707,10 +721,6 @@ storage:
   # SQLite backend settings.
   sqlite:
     path: "dbs/task_history.db"                 # Manager/task-history/schedule SQLite DB. Relative paths resolve under agent.instance_root; connections use WAL, synchronous=FULL (an agent's own records flush before it sends), busy_timeout=2500ms.
-    vector:
-      enabled: true                             # Enable sqlite-vec indexes in the manager/task-history store for memory graph vector search.
-      provider: "sqlite_vec"                    # SQLite vector provider; only the non-alpha sqlite-vec package is supported.
-      require_extension: true                   # Fail memory graph startup if sqlite-vec cannot load.
 
   # Postgres backend settings. Keep DSN in POSTGRES_DSN / POSTGRES_DSN_FILE.
   postgres: {}                                  # Manager/task-history/schedule Postgres settings. DSNs are env-owned and not persisted into instance_config.yaml.
@@ -807,7 +817,7 @@ security_layer:
     extra_read_paths: []                        # Extra absolute paths sandboxed code may read (for example a mounted reference-data directory). Never list the instance root.
     extra_write_paths: []                       # Extra absolute paths sandboxed code may read and write.
 
-# Embedding service settings for memory graph ingestion/retrieval.
+# Optional embedding service settings.
 embedding:
   provider: "openai_compatible"                 # Embedding backend: "local" or "openai_compatible".
   model_id: "harrier-oss-v1-0.6b"               # Embedding model id. Required for openai_compatible.

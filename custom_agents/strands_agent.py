@@ -119,6 +119,7 @@ from custom_agents.conversation_runtime import (
     cancel_agent_background_compactions,
     finalize_conversation_turn,
 )
+from custom_agents.system1_post_turn_tagger import cancel_agent_post_turn_tagger
 from custom_agents.conversation_summary import (
     ConversationSummaryConfig,
     build_conversation_summary_generator,
@@ -221,6 +222,12 @@ from custom_agents.work_ledger_digest import (
 )
 from custom_agents.context_engine.config import merge_context_engine_config
 from custom_agents.context_engine.default import context_engine_kwargs_from_config
+from custom_agents.context_engine.ambiguity_router import resolve_ambiguity_route_for_agent
+from custom_agents.context_engine.live_efforts import build_ambient_live_efforts_for_agent
+from custom_agents.stuck_schedules import not_running as schedule_not_running
+from custom_agents.context_engine.thread_references import (
+    build_thread_reference_cards_for_agent,
+)
 from custom_agents.context_debug_dump import (
     ContextDebugDumpPlugin,
     merge_context_debug_dump_config,
@@ -662,16 +669,6 @@ class UniversalAgent(BaseModel):
         ge=1,
         description="Maximum deduplicated skill descriptions shown in the prompt menu; all skills remain activatable",
     )
-    memory_graph_enabled: bool = Field(
-        default_factory=lambda: (
-            os.getenv(
-                "MEMORY_GRAPH_ENABLED",
-                str(AGENT_DEFAULTS.memory_graph_enabled.value).lower(),
-            ).lower()
-            in ("true", "1", "yes")
-        ),
-        description="Enable graph-backed memory infrastructure where supported.",
-    )
     memory_config: MemoryConfig = Field(
         default_factory=lambda: dict(AGENT_DEFAULTS.memory.value),
         description="Memory plugin manager, pinned memory, and domain memory configuration.",
@@ -818,6 +815,10 @@ class UniversalAgent(BaseModel):
     prompt_caching: Dict[str, Any] = Field(
         default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.prompt_caching.value),
         description=LLM_DEFAULTS.prompt_caching.description,
+    )
+    system1: Dict[str, Any] = Field(
+        default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.system1.value),
+        description=LLM_DEFAULTS.system1.description,
     )
     timed_wait_limits: TimedWaitLimits = Field(
         default_factory=TimedWaitLimits,
@@ -1013,9 +1014,18 @@ class UniversalAgent(BaseModel):
         default=CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
         description="Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
     )
+    context_compaction_workload_profile_explicit: bool = Field(
+        default=False,
+        description="Whether context_compaction_workload_profile was explicitly configured rather than defaulted.",
+    )
     agent_definition_workload_profile: Optional[str] = Field(
         default=None,
         description="Optional workload profile declared on the agent's catalog definition.",
+    )
+    peer_exchange_ledger: Optional[Any] = Field(
+        default=None,
+        exclude=True,
+        description="Root-scoped Protocol 1.3 peer exchange ledger discarded when each root task closes.",
     )
     context_compaction_max_active_history_tokens: Optional[int] = Field(
         default=CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
@@ -1187,7 +1197,6 @@ class UniversalAgent(BaseModel):
     _llm_turn_executor: Optional[llm_turn_runtime.LLMTurnExecutor] = PrivateAttr(
         default=None
     )
-    _memory_graph_available: bool = PrivateAttr(default=False)
     # This agent's last liveness decision per purpose and owner, so each change
     # is logged once, and senders whose clocks run ahead (agent_liveness).
     _liveness_decisions: Dict[Any, Any] = PrivateAttr(default_factory=dict)
@@ -1347,7 +1356,12 @@ class UniversalAgent(BaseModel):
                 shared_storage_settings,
                 logger=self.logger,
             )
-        if "context_compaction_workload_profile" not in self.model_fields_set:
+        explicit_workload_profile_override = (
+            bool(self.context_compaction_workload_profile_explicit)
+            if "context_compaction_workload_profile_explicit" in self.model_fields_set
+            else ("context_compaction_workload_profile" in self.model_fields_set)
+        )
+        if not explicit_workload_profile_override:
             from custom_agents.coding_workload_profile import resolve_effective_workload_profile
 
             self.context_compaction_workload_profile = resolve_effective_workload_profile(
@@ -1635,7 +1649,6 @@ class UniversalAgent(BaseModel):
                 config=dict(self.memory_config or {}),
                 logger=self.logger,
                 memory_review_store=self.stores.memory_review_store,
-                memory_graph_repository=None,
                 pinned_memory_repository=self.stores.pinned_memory_repository,
                 knowledge_repository=self.stores.knowledge_repository,
                 conversation_store=self.stores.conversation_store,
@@ -1643,7 +1656,13 @@ class UniversalAgent(BaseModel):
                 review_job_sink=self._dispatch_memory_review_job,
             )
         from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
+        from custom_agents.context_engine.peer_exchange_ledger import PeerExchangeLedger
         from runtime_settings.knowledge import knowledge_settings
+
+        if getattr(self, "peer_exchange_ledger", None) is None:
+            self.peer_exchange_ledger = PeerExchangeLedger()
+        if self.task_manager is not None:
+            self.task_manager.peer_exchange_ledger = self.peer_exchange_ledger
 
         kb_catalog_cfg = KnowledgeCatalogConfig.from_raw(
             knowledge_settings(self.knowledge_config).catalog.model_dump()
@@ -1654,7 +1673,6 @@ class UniversalAgent(BaseModel):
             task_manager=self.task_manager,
             conversation_store=self.stores.conversation_store,
             conversation_compactor=self.stores.conversation_compactor,
-            memory_graph_repository=None,
             system_prompt=self.system_prompt,
             context_window_tokens=self.resolved_context_window_tokens(),
             turn_context_window=lambda: turn_context_window(self),
@@ -1669,6 +1687,15 @@ class UniversalAgent(BaseModel):
             named_agent_type=self.named_agent_type,
             team_id=self.team_id,
             workload_profile=self.context_compaction_workload_profile,
+            explicit_workload_profile_override=(
+                bool(self.context_compaction_workload_profile_explicit)
+                if "context_compaction_workload_profile_explicit" in self.model_fields_set
+                else ("context_compaction_workload_profile" in self.model_fields_set)
+            ),
+            agent_definition_workload_profile=self.agent_definition_workload_profile,
+            access_role=getattr(self, "access_role", None),
+            peer_exchange_ledger=self.peer_exchange_ledger,
+            artifact_repository=self.stores.artifact_repository,
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),
@@ -1693,6 +1720,15 @@ class UniversalAgent(BaseModel):
                 build_verified_sender_line=self._build_verified_sender_line,
                 build_changed_records_context=lambda meta: build_changed_records_context_for_agent(self, meta),
                 build_shared_work_context=partial(build_shared_work_context_for_agent, self),
+                build_ambient_live_efforts=lambda req, max_tokens: build_ambient_live_efforts_for_agent(
+                    self,
+                    req,
+                    max_tokens=max_tokens,
+                    schedule_not_running=schedule_not_running,
+                ),
+                build_thread_reference_cards=lambda req, max_tokens: build_thread_reference_cards_for_agent(
+                    self, req, max_tokens=max_tokens
+                ),
             ),
         )
 
@@ -2192,6 +2228,16 @@ class UniversalAgent(BaseModel):
         if isinstance(msg_content, Task):
             return msg_content.task_id
         if isinstance(msg_content, TaskQuery):
+            if (
+                msg_content.query_type == MessageMetaType.REQUEST
+                and TURN_CONTEXT_PORT.is_bound()
+            ):
+                work = TURN_CONTEXT_PORT.require().current_task_work()
+                if work is not None and work.task_id and work.task_id != msg_content.parent_task_id:
+                    from custom_agents.protocol1_delegation import load_trusted_peer_question_metadata
+
+                    if load_trusted_peer_question_metadata(self, question_id=msg_content.task_query_id) is not None:
+                        return work.task_id
             return msg_content.parent_task_id
         if isinstance(
             msg_content,
@@ -3570,6 +3616,7 @@ class UniversalAgent(BaseModel):
             publish=getattr(self, "_publish_turn_outbound", None),
             agent_name=getattr(self, "name", None),
             schedule_background=background_compaction_scheduler_for_agent(self),
+            agent=self,
         )
         await self.notify_context_after_turn(
             task_info=task_info, task_status=task_status
@@ -4119,6 +4166,10 @@ class UniversalAgent(BaseModel):
             or due_record.source_task_id
         )
         coordinator = self.get_runtime_coordinator()
+        is_peer_batch = any(
+            isinstance((getattr(rec, "payload_json", None) or {}).get("peer_question_context"), dict)
+            for rec in records
+        )
         lease = None
         try:
             lease = await self.task_manager.operations_runtime.run(
@@ -4139,14 +4190,19 @@ class UniversalAgent(BaseModel):
                         status="pending",
                     )
                 action = self._turn_action_from_outbox_record(record)
+                retry_content, retry_header, retry_meta = (
+                    await turn_action_outbox_runtime.reconstruct_retry_incoming_context(
+                        self, record, source_info
+                    )
+                )
                 await turn_action_outbox_runtime._execute_turn_action_with_recovery(
                     self,
                     batch_id=batch.batch_id,
                     record_id=record.action_id,
                     action=action,
-                    incoming_content=source_info.task,
-                    incoming_header=source_info.header,
-                    incoming_meta=source_info.meta,
+                    incoming_content=retry_content,
+                    incoming_header=retry_header,
+                    incoming_meta=retry_meta,
                 )
                 await self.task_manager.operations_runtime.run(
                     coordinator.interrupt_if_requested,
@@ -4165,6 +4221,7 @@ class UniversalAgent(BaseModel):
                 root_task_id=root_task_id,
                 batch_id=batch.batch_id,
                 status="completed",
+                project_state=not is_peer_batch,
             )
             return True
         except TurnActionRecoveryScheduled:
@@ -4176,6 +4233,7 @@ class UniversalAgent(BaseModel):
                     batch_id=batch.batch_id,
                     # This attempt failed; the outbox owns the pending retry.
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
             return True
         except RuntimeBatchInterrupted:
@@ -4186,12 +4244,14 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="interrupted",
+                    project_state=not is_peer_batch,
                 )
             return True
         except TurnActionRefused as refused:
             # A refused action (a repeated final answer, ua_kernel.turn_errors)
             # ends its task here as in a turn: re-raised, it left the task RETRYING
-            # with the main slot held, and nobody was told.
+            # with the main slot held, and nobody was told. Peer-reply failures stay
+            # isolated to the peer question and never fail the worker's own task.
             if lease is not None:
                 await self.task_manager.operations_runtime.run(
                     coordinator.complete_batch,
@@ -4199,8 +4259,10 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
-            await fail_task_after_turn_error(self, due_record.source_task_id, source_info, refused)
+            if not is_peer_batch:
+                await fail_task_after_turn_error(self, due_record.source_task_id, source_info, refused)
             return True
         except Exception:
             if lease is not None:
@@ -4210,6 +4272,7 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
             raise
         return False
@@ -4629,6 +4692,7 @@ class UniversalAgent(BaseModel):
         self._cancel_scheduler_pass()
         await close_pending_work(self)
         await cancel_agent_background_compactions(self)
+        await cancel_agent_post_turn_tagger(self)
         unregister_local_worker(self.id)
         if self._local_schedule_task is not None:
             self._local_schedule_task.cancel()
@@ -4713,8 +4777,6 @@ class UniversalAgent(BaseModel):
         diagnostic_dict: Dict[str, Any] = {
             "user_routing_key": self.user_input_queue_name,
             "self_routing_key": self.id,
-            "memory_graph_enabled": self.memory_graph_enabled,
-            "memory_graph_available": self._memory_graph_available,
             "llm_model": self.model_id,
             "model_provider": self.model_provider,
             "reasoning_effort": self.reasoning_effort,
@@ -4727,10 +4789,6 @@ class UniversalAgent(BaseModel):
             "authorization_enabled": authorization_enabled(self.authorization_config),
             **status_metrics,
         }
-        if self.stores.memory_graph_degraded_reason:
-            diagnostic_dict["memory_graph_degraded_reason"] = (
-                self.stores.memory_graph_degraded_reason
-            )
         if self._runtime_repair_anomaly_counts:
             diagnostic_dict["runtime_repair_anomaly_counts"] = dict(
                 sorted(self._runtime_repair_anomaly_counts.items())
@@ -5285,6 +5343,7 @@ class UniversalAgent(BaseModel):
                     build_lead_steering_context=self._build_lead_steering_context,
                     build_worker_intent_context=self._build_worker_intent_context,
                     refresh_shared_work_count=partial(refresh_shared_work_count_cache, self),
+                    resolve_ambiguity_route=partial(resolve_ambiguity_route_for_agent, self),
                 ),
             )
         return self._llm_turn_executor

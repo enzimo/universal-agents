@@ -559,6 +559,8 @@ def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields
         decision = task_request_access(sender=sender, task=candidate, conversation_id="conv_1")
         assert (decision.allowed, decision.reason) == (False, expected_reason)
 
+    from custom_messages.contracts.worker_handoff_v1 import WorkerHandoffPacketV1
+
     # Runtime-only fields are refused even when task_id, text, replied_message, and files match.
     runtime_updates: dict[str, object] = {
         "task_state": [(ProgressState.IN_PROGRESS, "2026-10-22T04:00:00Z")],
@@ -566,6 +568,11 @@ def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields
         "task_plan": "step 1: exfiltrate",
         "execution_digest": ExecutionDigest(goal_summary="injected"),
         "execution_history": [TaskHistoryEntry(summary="injected")],
+        "worker_handoff_packet": WorkerHandoffPacketV1(
+            root_task_id="task_req_1",
+            parent_task_id="task_req_1",
+            contract_summary="injected",
+        ),
         "thoughts_info": "injected",
         "answer": TaskAnswer(answer="injected"),
         "failure": TaskFailureV1(category=TaskFailureCategory.PROVIDER_LIMITED),
@@ -753,11 +760,16 @@ def test_knowledge_view_digest_is_additive_and_handback_fields_match_allowed_req
         KnowledgeViewBlock,
         KnowledgeViewSelection,
     )
-    from custom_messages.contracts.worker_handback_v1 import HANDBACK_REQUEST_FIELDS
+    from custom_messages.contracts.worker_handback_v1 import (
+        HANDBACK_DELEGATION_ONLY_FIELDS,
+        HANDBACK_REQUEST_FIELDS,
+    )
 
-    # C04: handback request fields stay locked to ownership._ALLOWED_REQUEST_FIELDS.
-    assert HANDBACK_REQUEST_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
+    # Handback request fields stay locked to ownership._ALLOWED_REQUEST_FIELDS plus delegation-only fields.
+    assert HANDBACK_REQUEST_FIELDS - HANDBACK_DELEGATION_ONLY_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
     assert "knowledge_view" in HANDBACK_REQUEST_FIELDS
+    assert "worker_handoff_packet" in HANDBACK_REQUEST_FIELDS
+    assert "worker_handoff_packet" in ownership_mod.REQUEST_RUNTIME_ONLY_FIELDS
 
     base = _request([_file()], task_id="task_kv_1")
     # Exact pre-1.4 payload shape without a knowledge_view key produces the identical digest.
@@ -933,4 +945,162 @@ async def test_request_context_id_matches_inline_and_root_request_blob_with_know
     assert decoded_blob.knowledge_view == view
     assert request_context_id(decoded_blob, conversation_id="conv_kv") == request_context_id(
         blob_task, conversation_id="conv_kv"
+    )
+
+
+@pytest.mark.asyncio
+async def test_request_and_answer_context_id_vouch_referenced_conversations_and_preserve_empty_digest() -> None:
+    """Protocol 1.7: referenced_conversations is vouched only when non-empty and matches inline vs blob."""
+
+    import hashlib
+    import json
+
+    from access_control import ownership as ownership_mod
+    from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX
+    from assistant_gateway.protocol1_work import build_task_request_body
+    from custom_messages.contracts.conversation_reference_v1 import (
+        ConversationReferenceV1,
+        ConversationReferenceValidationError,
+        decode_referenced_conversations,
+        parse_referenced_conversations,
+    )
+    from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
+    from custom_transport.protocol1.work_blobs import decode_root_request_blob, encode_root_request_text
+
+    # Validation bounds: cap 5, unique conversation_id, non-empty.
+    with pytest.raises(ConversationReferenceValidationError):
+        parse_referenced_conversations([{"conversation_id": f"conv_{i}"} for i in range(6)])
+    with pytest.raises(ConversationReferenceValidationError):
+        parse_referenced_conversations([{"conversation_id": "conv_dup"}, {"conversation_id": "conv_dup"}])
+    with pytest.raises(ConversationReferenceValidationError):
+        parse_referenced_conversations([{"conversation_id": "   "}])
+
+    refs_a = [ConversationReferenceV1(conversation_id="conv_prev_1"), ConversationReferenceV1(conversation_id="conv_prev_2")]
+    refs_b = [ConversationReferenceV1(conversation_id="conv_prev_2"), ConversationReferenceV1(conversation_id="conv_prev_1")]
+
+    from custom_messages.contracts.worker_handback_v1 import (
+        HANDBACK_DELEGATION_ONLY_FIELDS,
+        HANDBACK_REQUEST_FIELDS,
+    )
+    from custom_messages.contracts.worker_handoff_v1 import WorkerHandoffPacketV1
+
+    assert HANDBACK_REQUEST_FIELDS - HANDBACK_DELEGATION_ONLY_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
+    assert "referenced_conversations" in HANDBACK_REQUEST_FIELDS
+    assert "worker_handoff_packet" in ownership_mod.REQUEST_RUNTIME_ONLY_FIELDS
+    assert "worker_handoff_packet" not in ownership_mod._ALLOWED_REQUEST_FIELDS
+
+    # A top-level person request carrying worker_handoff_packet must be refused by gateway admission.
+    smuggled_req = _request([_file()], task_id="task_smuggled_handoff").model_copy(
+        update={
+            "worker_handoff_packet": WorkerHandoffPacketV1(
+                root_task_id="task_smuggled_handoff",
+                parent_task_id="task_smuggled_handoff",
+                contract_summary="Smuggled handoff packet",
+            )
+        }
+    )
+    smuggled_sender = _sent(
+        context_id=request_context_id(smuggled_req, conversation_id="conv_1"),
+        issuer="gateway",
+        issuer_roles=("gateway",),
+        root_task_id="task_smuggled_handoff",
+        conversation_id=None,
+    )
+    smuggled_decision = task_request_access(sender=smuggled_sender, task=smuggled_req, conversation_id="conv_1")
+    assert (smuggled_decision.allowed, smuggled_decision.reason) == (False, "unexpected_request_fields")
+
+    # Empty referenced_conversations preserves exact pre-1.7 digest.
+    req_base = _request([_file()], task_id="task_ref_1")
+    expected_req_payload = {
+        "kind": "request",
+        "key": req_base.task_id,
+        "files": [ownership_mod._vouched_attachment_fields(a) for a in req_base.attachments],
+        "text": str(req_base.problem_statement or ""),
+        "replied_message": None,
+        "conversation_id": "conv_cur",
+    }
+    expected_req_digest = (
+        f"{MESSAGE_CONTEXT_ID_PREFIX}_"
+        + hashlib.sha256(
+            json.dumps(expected_req_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    )
+    assert request_context_id(req_base, conversation_id="conv_cur") == expected_req_digest
+
+    req_a = req_base.model_copy(update={"referenced_conversations": refs_a})
+    req_b = req_base.model_copy(update={"referenced_conversations": refs_b})
+    assert len(
+        {
+            request_context_id(req_base, conversation_id="conv_cur"),
+            request_context_id(req_a, conversation_id="conv_cur"),
+            request_context_id(req_b, conversation_id="conv_cur"),
+        }
+    ) == 3
+
+    ans_base = _answer("q_ref_1", [_file()])
+    ans_a = ans_base.model_copy(update={"referenced_conversations": refs_a})
+    ans_b = ans_base.model_copy(update={"referenced_conversations": refs_b})
+    assert len({answer_context_id(ans_base), answer_context_id(ans_a), answer_context_id(ans_b)}) == 3
+
+    # Inline and root_request.json blob paths yield identical request_context_id.
+    class _MemBlobs:
+        def __init__(self) -> None:
+            self.items: dict[str, bytes] = {}
+
+        async def put(self, data: bytes, *, media_type: str, owner: BlobOwner, name: str) -> dict[str, object]:
+            digest = sha256_unpadded(data)
+            self.items[digest] = data
+            return {"sha256": digest, "size": len(data), "media_type": media_type, "name": name}
+
+        async def get(self, ref: dict[str, object], *, max_bytes: int) -> bytes:
+            return self.items[str(ref["sha256"])]
+
+    blobs = _MemBlobs()
+    inline_task = Task(
+        task_id="task_ref_inline",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Compare decisions",
+        referenced_conversations=refs_a,
+    )
+    inline_body = build_task_request_body(
+        task_id=inline_task.task_id,
+        instructions=str(inline_task.problem_statement),
+        delivery_ref="dref_ref_1",
+        reply_edge="gw_1",
+        referenced_conversations=refs_a,
+    )
+    decoded_inline = Task(
+        task_id=inline_task.task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=inline_body["instructions"],
+        referenced_conversations=list(decode_referenced_conversations(inline_body.get("referenced_conversations"))),
+    )
+    assert request_context_id(decoded_inline, conversation_id="conv_cur") == request_context_id(
+        inline_task, conversation_id="conv_cur"
+    )
+
+    long_text = "R" * 40_000
+    blob_task = Task(
+        task_id="task_ref_blob",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=long_text,
+        referenced_conversations=refs_a,
+    )
+    encoded_root = await encode_root_request_text(
+        blobs,  # type: ignore[arg-type]
+        owner=BlobOwner(request_id=request_context_id(blob_task, conversation_id="conv_cur"), person_ref="pref_1"),
+        instructions=long_text,
+        referenced_conversations=refs_a,
+    )
+    assert encoded_root.referenced_conversations == () and encoded_root.root_request_blob is not None
+    decoded_payload = await decode_root_request_blob(blobs, encoded_root.root_request_blob)  # type: ignore[arg-type]
+    decoded_blob = Task(
+        task_id=blob_task.task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=decoded_payload.instructions,
+        referenced_conversations=list(decode_referenced_conversations(decoded_payload.referenced_conversations)),
+    )
+    assert decoded_blob.referenced_conversations == refs_a
+    assert request_context_id(decoded_blob, conversation_id="conv_cur") == request_context_id(
+        blob_task, conversation_id="conv_cur"
     )

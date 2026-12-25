@@ -8,6 +8,7 @@ from scripts.upgrade_schema_fixture import RELEASE, build, diff, merge, read_sta
 from tests.upgrade_schemas import read_schema_statements
 
 VECTOR = "CREATE VIRTUAL TABLE memory_graph_vectors USING vec0(record_id TEXT, embedding float[3])"
+FTS_VIRTUAL = "CREATE VIRTUAL TABLE notes_fts USING fts5(title, body)"
 
 
 def _capture(path, statements: str, release: str = "0.9.4"):
@@ -17,19 +18,19 @@ def _capture(path, statements: str, release: str = "0.9.4"):
     return path
 
 
-def test_merge_retains_vector_schema_and_diff_reports_it(tmp_path, capsys):
-    capture = _capture(tmp_path / "capture.sql", "CREATE TABLE ordinary (value TEXT);\n" + VECTOR + ";\n")
+def test_merge_skips_retired_vec0_and_retains_active_virtual_table_schema(tmp_path, capsys):
+    capture = _capture(
+        tmp_path / "capture.sql",
+        "CREATE TABLE ordinary (value TEXT);\n" + VECTOR + ";\n" + FTS_VIRTUAL + ";\n",
+    )
     fixture = tmp_path / "fixture.sql"
     merge(fixture, [capture], "test")
     with closing(build(read_statements(fixture))) as conn:
-        assert set(tables(conn)) == {"ordinary", "memory_graph_vectors"}
+        assert set(tables(conn)) == {"ordinary", "notes_fts"}
     old = tmp_path / "old.sql"
     old.write_text("CREATE TABLE ordinary (value TEXT);\n")
     diff(old, capture)
-    assert "new tables: memory_graph_vectors" in capsys.readouterr().out
-    old.write_text(capture.read_text().replace("float[3]", "float[2]"))
-    diff(old, capture)
-    assert "memory_graph_vectors: ~ virtual table definition" in capsys.readouterr().out
+    assert "new tables: notes_fts" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("statement", "message"), [

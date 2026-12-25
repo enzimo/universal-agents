@@ -567,11 +567,13 @@ class TeamChangeReviewService:
             or (root_row.schedule_id if root_row is not None else None)
             or ""
         )
-        conversation_id = (
-            (custody_row.conversation_id if custody_row is not None else None)
-            or (root_row.conversation_id if root_row is not None else None)
-            or ""
-        )
+        from ua_kernel.context_profile_constants import WORKER_CONVERSATION_PREFIX
+
+        root_conv = root_row.conversation_id if root_row is not None else None
+        custody_conv = custody_row.conversation_id if custody_row is not None else None
+        if isinstance(custody_conv, str) and custody_conv.startswith(WORKER_CONVERSATION_PREFIX):
+            custody_conv = None
+        conversation_id = root_conv or custody_conv or ""
         delivery_ref = _valid_delivery_ref(
             (root_row.delivery_ref if root_row is not None else None)
             or (custody_row.delivery_ref if custody_row is not None else None)

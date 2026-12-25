@@ -1,5 +1,5 @@
 {
-  "protocol": "1.6",
+  "protocol": "1.8",
   "kind": "task.request",
   "message_id": "01928f3a-7b2c-732a-8000-00000000032a",
   "idempotency_key": "task.request:IjxDrDsDXyz91p77rWh8tVuYeY8U4uteXm3soPKaA2I",
@@ -40,7 +40,7 @@
     "instructions": "Send me this morning's three most important unread emails."
   },
   "body_digest": "QIUVxiqlbDrw5oFlbopvGoJUnrJCnS4-LT02MsLHMU8",
-  "signature": "aa7DD_jyFImEOZNGQVzJcMFI1OG32HWSNnk6Qebc0Z57X59X2qzd262qN-elo75N2XWM238xexr_E1BtIE91Cw",
+  "signature": "5QY35RwesGBXa4H05B0MtVQZRAlOYMTweKt5e_IEtD2gFQSxiCsbOFxsJ-tgUwEDPqzmBDiiVf0PbuiZ7-IJDA",
   "authority": {
     "token_id": "01928f3a-7b2c-7211-8000-000000000211",
     "issuer": {

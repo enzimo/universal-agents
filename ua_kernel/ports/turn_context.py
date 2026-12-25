@@ -61,6 +61,7 @@ class TaskWork:
     context_assembly: Any = None
     handling_finished: bool = False
     request_task_id: str | None = None
+    peer_answer_turn: bool = False
 
 
 @dataclass(frozen=True)

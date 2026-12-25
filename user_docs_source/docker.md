@@ -122,8 +122,7 @@ a matching standalone archive.
 When SQLite tooling is selected, both images install `sqlite3`, `libsqlite3-0`
 and `libsqlite3-dev` from the configured Debian Trixie repositories. Debian
 replaces older package revisions on its live mirrors, so the default does not
-pin a revision such as `3.46.1-7+deb13u1`. Python and sqlite-vec still undergo
-the image's extension-loading smoke check.
+pin a revision such as `3.46.1-7+deb13u1`.
 
 `SQLITE_VERSION` remains an optional exact build argument, also forwarded by
 `build_docker_image.sh`. Use it only when that revision is available for the
@@ -716,7 +715,7 @@ ending in `*` covers every variable that starts with the text before it.
 | `GEMINI_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for Google Gemini; the team lead and agents. |
 | `ANTHROPIC_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for Anthropic (api.anthropic.com); the team lead and agents. |
 | `LITELLM_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for the OpenAI-compatible model endpoint; the team lead and agents. |
-| `EMBEDDING_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for the embedding service used by memory search; the team lead and agents. |
+| `EMBEDDING_API_KEY` | `manager`, `agent` | contents | Overrides the key saved with /auth model for the optional embedding service; the team lead and agents. |
 
 #### Web Chat and chat channels
 

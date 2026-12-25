@@ -67,7 +67,7 @@
 #
 # Edit by hand, then run scripts/export_message_contract.py.
 
-protocol: "1.6"
+protocol: "1.8"
 signing_domain: universal-agents/message-frame/v1
 renew_key_proof_domain: universal-agents/host-renew-key-proof/v1
 state_signing_domain: universal-agents/state-record/v1
@@ -353,6 +353,9 @@ kinds:
     address: ["work.agent.{agent}", "work.pool.{pool}", "work.edge.{edge}"]
     copy_to: [work.team]
     body: bodies/task.request.schema.json
+    body_rules:
+      - {unique: /body/referenced_conversations, by: conversation_id}
+      - {forbids: /body/worker_handoff_packet, when: [{at: /body/work/origin, is: person_request}]}
     senders: [gateway, lead_host, worker_host, scheduler, edge_adapter, team_services]
     senders_by_address:
       work.pool.{pool}: [gateway, lead_host, worker_host, scheduler, team_services]
@@ -436,6 +439,7 @@ kinds:
     body_rules:
       - {unique: /body/selected_choice_ids}
       - {unique: /body/attachments, by: attachment_id}
+      - {unique: /body/referenced_conversations, by: conversation_id}
       - {any_of: [/body/text, /body/text_file, /body/selected_choice_ids, /body/decision, /body/attachments]}
     senders: [gateway, lead_host, team_services, worker_host, edge_adapter]
     senders_by_address:
@@ -476,6 +480,8 @@ kinds:
     class: durable
     address: ["work.control.{agent}", "work.edge.{edge}"]
     body: bodies/task.steer.schema.json
+    body_rules:
+      - {unique: /body/action/referenced_conversations, by: conversation_id}
     senders: [lead_host, worker_host, team_services]
     senders_by_address:
       work.edge.{edge}: [lead_host, team_services]
@@ -2183,6 +2189,8 @@ kinds:
     class: request_reply
     address: svc.team
     body: bodies/tasks.steer.schema.json
+    body_rules:
+      - {unique: /body/referenced_conversations, by: conversation_id}
     reply:
       body: bodies/tasks.steer.reply.schema.json
       errors: [not_started, request_finished, feature_off, not_allowed]

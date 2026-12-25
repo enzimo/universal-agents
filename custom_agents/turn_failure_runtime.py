@@ -244,6 +244,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             agent_id=agent.id,
             team_id=agent.team_id,
             named_agent_type=agent.named_agent_type,
+            agent=agent,
             summary_generator=agent.stores.conversation_summary_generator,
         )
         await agent.notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)

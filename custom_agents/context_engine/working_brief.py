@@ -36,6 +36,7 @@ from custom_agents.context_engine.layer2_snapshot import (
     consolidate_active_deltas,
     neutralize_context_delta_tags,
 )
+from custom_agents.context_engine.native_history import load_post_epoch_turns
 from custom_agents.context_engine.topic_state import (
     DEFAULT_TOPIC_KEY,
     StructuredTopicCheckpoint,
@@ -367,6 +368,194 @@ def render_working_brief_markdown(
     return rendered, estimate_tokens_fn(rendered)
 
 
+def _load_owned_persisted_brief_row(
+    *,
+    store: Any,
+    lineage_key: str,
+    owner_agent_id: str,
+    conversation_id: Optional[str],
+    team_id: Optional[str],
+    owner_canonical_user_id: Optional[str],
+    logger: logging.Logger,
+) -> Optional[dict[str, Any]]:
+    getter = getattr(store, "get_working_brief", None)
+    if not callable(getter) or not lineage_key or not owner_agent_id:
+        return None
+    try:
+        row = getter(lineage_key=lineage_key, owner_agent_id=owner_agent_id)
+    except Exception as exc:
+        logger.warning(
+            "Failed to load persisted working brief. event=working_brief_load_failed "
+            "lineage_key=%s owner_agent_id=%s error=%s",
+            lineage_key,
+            owner_agent_id,
+            exc,
+        )
+        return None
+    if not isinstance(row, Mapping):
+        return None
+    if _norm_opt_str(row.get("owner_canonical_user_id")) != _norm_opt_str(owner_canonical_user_id):
+        logger.warning(
+            "Ignoring persisted working brief due to owner mismatch. "
+            "event=working_brief_owner_mismatch lineage_key=%s owner_agent_id=%s",
+            lineage_key,
+            owner_agent_id,
+        )
+        return None
+    if _norm_opt_str(conversation_id) and _norm_opt_str(row.get("conversation_id")) != _norm_opt_str(conversation_id):
+        return None
+    if _norm_opt_str(team_id) and _norm_opt_str(row.get("team_id")) not in (None, _norm_opt_str(team_id)):
+        return None
+    return dict(row)
+
+
+def _resolve_topic_checkpoint_from_inputs(
+    *,
+    latest_epoch: Optional[Mapping[str, Any]],
+    persisted_row: Optional[Mapping[str, Any]],
+    post_epoch_turns: Sequence[Mapping[str, Any]],
+    context_epoch_id: Optional[str] = None,
+    saved_outputs: Optional[SavedOutputRetention] = None,
+) -> tuple[StructuredTopicCheckpoint, Optional[Mapping[str, Any]], Optional[Mapping[str, Any]]]:
+    """Shared topic-checkpoint builder used by WorkingBriefManager and the pre-turn ambiguity router."""
+
+    raw_epoch_topics = (
+        latest_epoch.get("topic_states")
+        if isinstance(latest_epoch, Mapping) and isinstance(latest_epoch.get("topic_states"), Mapping)
+        else None
+    )
+    epoch_topic_seed = (
+        raw_epoch_topics
+        if isinstance(raw_epoch_topics, Mapping) and bool(raw_epoch_topics.get("topics"))
+        else None
+    )
+    persisted_seed = None
+    if persisted_row is not None:
+        same_epoch = (
+            not context_epoch_id
+            or _norm_opt_str(persisted_row.get("context_epoch_id")) == _norm_opt_str(context_epoch_id)
+        )
+        brief_payload = persisted_row.get("brief_json")
+        if same_epoch and isinstance(brief_payload, Mapping) and isinstance(brief_payload.get("checkpoint"), Mapping):
+            persisted_seed = brief_payload.get("checkpoint")
+
+    seed_checkpoint = coerce_topic_checkpoint(epoch_topic_seed or persisted_seed)
+    if post_epoch_turns:
+        checkpoint, _trimmed = merge_topic_states_heuristic(
+            seed_checkpoint,
+            post_epoch_turns,
+            saved_outputs=saved_outputs,
+        )
+    else:
+        checkpoint = seed_checkpoint
+    return checkpoint, epoch_topic_seed, persisted_seed
+
+
+def resolve_conversation_topic_checkpoint(
+    *,
+    store: Any,
+    conversation_id: Optional[str],
+    owner_agent_id: str,
+    owner_canonical_user_id: Optional[str],
+    team_id: Optional[str],
+    lineage_key: Optional[str] = None,
+    exclude_task_id: Optional[str] = None,
+    saved_outputs: Optional[SavedOutputRetention] = None,
+    logger: Optional[logging.Logger] = None,
+) -> StructuredTopicCheckpoint:
+    """Read-only topic checkpoint from durable conversation epoch + post-epoch terminal turns.
+
+    Enforces thread owner and team checks fail-closed so callers running before
+    ``WorkingBriefManager.build_and_persist`` observe the exact same active and
+    dormant topic state as Layer-4 working-brief assembly.
+    """
+
+    log = logger or _LOGGER
+    clean_cid = _norm_opt_str(conversation_id)
+    if store is None or not clean_cid:
+        return coerce_topic_checkpoint(None)
+
+    # Verify thread ownership and team fail-closed before reading epochs or turns.
+    get_thread = getattr(store, "get_thread", None)
+    if callable(get_thread):
+        try:
+            thread_row = get_thread(clean_cid)
+        except Exception as exc:
+            log.warning(
+                "Failed to load thread for topic checkpoint; failing closed. "
+                "event=topic_checkpoint_thread_load_failed conversation_id=%s error=%s",
+                clean_cid,
+                exc,
+            )
+            return coerce_topic_checkpoint(None)
+        if not isinstance(thread_row, Mapping):
+            return coerce_topic_checkpoint(None)
+        if _norm_opt_str(owner_canonical_user_id) and (
+            _norm_opt_str(thread_row.get("owner_canonical_user_id")) != _norm_opt_str(owner_canonical_user_id)
+        ):
+            return coerce_topic_checkpoint(None)
+        if _norm_opt_str(team_id) and (
+            _norm_opt_str(thread_row.get("team_id")) not in (None, _norm_opt_str(team_id))
+        ):
+            return coerce_topic_checkpoint(None)
+
+    latest_epoch: Optional[Mapping[str, Any]] = None
+    get_epoch = getattr(store, "get_latest_context_epoch", None)
+    if callable(get_epoch):
+        try:
+            raw_epoch = get_epoch(clean_cid)
+            if isinstance(raw_epoch, Mapping):
+                latest_epoch = raw_epoch
+        except Exception as exc:
+            log.warning(
+                "Failed to load latest context epoch for topic checkpoint. "
+                "event=topic_checkpoint_epoch_load_failed conversation_id=%s error=%s",
+                clean_cid,
+                exc,
+            )
+
+    through_turn = int((latest_epoch or {}).get("through_turn_index") or 0)
+    post_epoch_turns: list[Mapping[str, Any]] = []
+    try:
+        terminal_turns, _unfinished, _dupes = load_post_epoch_turns(
+            store,
+            conversation_id=clean_cid,
+            epoch_through_turn=through_turn,
+            exclude_task_id=exclude_task_id,
+        )
+        post_epoch_turns = list(terminal_turns)
+    except Exception as exc:
+        log.warning(
+            "Failed to load post-epoch turns for topic checkpoint. "
+            "event=topic_checkpoint_turns_load_failed conversation_id=%s error=%s",
+            clean_cid,
+            exc,
+        )
+
+    persisted_row = (
+        _load_owned_persisted_brief_row(
+            store=store,
+            lineage_key=lineage_key,
+            owner_agent_id=owner_agent_id,
+            conversation_id=clean_cid,
+            team_id=team_id,
+            owner_canonical_user_id=owner_canonical_user_id,
+            logger=log,
+        )
+        if lineage_key
+        else None
+    )
+    epoch_id = _norm_opt_str((latest_epoch or {}).get("context_epoch_id"))
+    checkpoint, _, _ = _resolve_topic_checkpoint_from_inputs(
+        latest_epoch=latest_epoch,
+        persisted_row=persisted_row,
+        post_epoch_turns=post_epoch_turns,
+        context_epoch_id=epoch_id,
+        saved_outputs=saved_outputs,
+    )
+    return checkpoint
+
+
 class WorkingBriefManager:
     """Build, gate, and persist compact Layer-4 Active Working Briefs."""
 
@@ -391,35 +580,15 @@ class WorkingBriefManager:
         team_id: Optional[str],
         owner_canonical_user_id: Optional[str],
     ) -> Optional[dict[str, Any]]:
-        getter = getattr(store, "get_working_brief", None)
-        if not callable(getter) or not lineage_key or not owner_agent_id:
-            return None
-        try:
-            row = getter(lineage_key=lineage_key, owner_agent_id=owner_agent_id)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to load persisted working brief. event=working_brief_load_failed "
-                "lineage_key=%s owner_agent_id=%s error=%s",
-                lineage_key,
-                owner_agent_id,
-                exc,
-            )
-            return None
-        if not isinstance(row, Mapping):
-            return None
-        if _norm_opt_str(row.get("owner_canonical_user_id")) != _norm_opt_str(owner_canonical_user_id):
-            self.logger.warning(
-                "Ignoring persisted working brief due to owner mismatch. "
-                "event=working_brief_owner_mismatch lineage_key=%s owner_agent_id=%s",
-                lineage_key,
-                owner_agent_id,
-            )
-            return None
-        if _norm_opt_str(conversation_id) and _norm_opt_str(row.get("conversation_id")) != _norm_opt_str(conversation_id):
-            return None
-        if _norm_opt_str(team_id) and _norm_opt_str(row.get("team_id")) not in (None, _norm_opt_str(team_id)):
-            return None
-        return dict(row)
+        return _load_owned_persisted_brief_row(
+            store=store,
+            lineage_key=lineage_key,
+            owner_agent_id=owner_agent_id,
+            conversation_id=conversation_id,
+            team_id=team_id,
+            owner_canonical_user_id=owner_canonical_user_id,
+            logger=self.logger,
+        )
 
     def _delete_stale_persisted_brief(
         self,
@@ -475,37 +644,13 @@ class WorkingBriefManager:
             owner_canonical_user_id=owner_canonical_user_id,
         )
 
-        # Seed topic checkpoint from latest epoch's topic_states (only when non-empty topics exist
-        # so empty snapshot_init rows still fall back to same-epoch persisted checkpoint state).
-        raw_epoch_topics = (
-            latest_epoch.get("topic_states")
-            if isinstance(latest_epoch, Mapping) and isinstance(latest_epoch.get("topic_states"), Mapping)
-            else None
+        checkpoint, epoch_topic_seed, persisted_seed = _resolve_topic_checkpoint_from_inputs(
+            latest_epoch=latest_epoch,
+            persisted_row=persisted_row,
+            post_epoch_turns=post_epoch_turns,
+            context_epoch_id=context_epoch_id,
+            saved_outputs=saved_outputs,
         )
-        epoch_topic_seed = (
-            raw_epoch_topics
-            if isinstance(raw_epoch_topics, Mapping) and bool(raw_epoch_topics.get("topics"))
-            else None
-        )
-        persisted_seed = None
-        if persisted_row is not None:
-            same_epoch = (
-                not context_epoch_id
-                or _norm_opt_str(persisted_row.get("context_epoch_id")) == _norm_opt_str(context_epoch_id)
-            )
-            brief_payload = persisted_row.get("brief_json")
-            if same_epoch and isinstance(brief_payload, Mapping) and isinstance(brief_payload.get("checkpoint"), Mapping):
-                persisted_seed = brief_payload.get("checkpoint")
-
-        seed_checkpoint = coerce_topic_checkpoint(epoch_topic_seed or persisted_seed)
-        if post_epoch_turns:
-            checkpoint, _trimmed = merge_topic_states_heuristic(
-                seed_checkpoint,
-                post_epoch_turns,
-                saved_outputs=saved_outputs,
-            )
-        else:
-            checkpoint = seed_checkpoint
 
         consolidated_deltas = consolidate_active_deltas(reconciled_deltas)
         epoch_has_compacted_context = bool(
@@ -620,4 +765,5 @@ __all__ = [
     "WorkingBriefManager",
     "WorkingBriefResult",
     "render_working_brief_markdown",
+    "resolve_conversation_topic_checkpoint",
 ]

@@ -1,0 +1,21 @@
+{
+  "description": "referenced_conversations on task.request is refused when it lists the same conversation_id twice.",
+  "refusal": "invalid_body",
+  "at": "/body/referenced_conversations",
+  "base": "task.request/for-person-with-referenced-conversations.json",
+  "changes": [
+    {
+      "set": "/body/referenced_conversations",
+      "to": [
+        {
+          "conversation_id": "conv_prev_1"
+        },
+        {
+          "conversation_id": "conv_prev_1"
+        }
+      ]
+    }
+  ],
+  "context": {},
+  "frame_text": "{\"protocol\": \"1.8\", \"kind\": \"task.request\", \"message_id\": \"01928f3a-7b2c-7170-8000-000000000170\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"runtime\": \"gateway-1\", \"membership_epoch\": 1, \"revocation_epoch\": 1, \"key_id\": \"test-gateway-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"target\": \"agent\", \"id\": \"lead\"}, \"subject\": \"ua.v1.team_example.gateway-1.work.agent.lead\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-23T04:30:00.000Z\", \"authority\": {\"token_id\": \"01928f3a-7b2c-7270-8000-000000000270\", \"issuer\": {\"installation\": \"install_example\", \"runtime\": \"gateway-1\", \"membership_epoch\": 1, \"key_id\": \"test-gateway-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"team_example\"}, \"person\": \"person_7c1\", \"bound_to\": {\"type\": \"root_task\", \"id\": \"task_root_ref_1\", \"request_id\": \"message_context_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}, \"issued_at\": \"2026-10-22T04:29:00.000Z\", \"expires_at\": \"2026-10-23T04:29:00.000Z\", \"algorithm\": \"ed25519\", \"signature\": \"2_uZ_1c8t-6fJ6xMFcRHO6UypY2RUxqPVMoJLsHRgIlCzi6bR13WWt21ELNyy0ge3iLUXel7wn_MPZO_C8jzDg\"}, \"algorithm\": \"ed25519\", \"body\": {\"task_id\": \"task_root_ref_1\", \"work\": {\"origin\": \"person_request\", \"reply_to\": {\"target\": \"edge\", \"id\": \"web\"}, \"root_task_id\": \"task_root_ref_1\", \"conversation_id\": \"conv_ref_cur\", \"time_zone\": \"Europe/Berlin\", \"delivery_ref\": \"dr_UmVmZXJlbmNlZFRocmVhZHMx\", \"delivery_mode\": \"interactive\", \"topology\": \"hub_and_spoke\"}, \"instructions\": \"Compare the rollout plan with our earlier decisions.\", \"referenced_conversations\": [{\"conversation_id\": \"conv_prev_1\"}, {\"conversation_id\": \"conv_prev_1\"}]}, \"idempotency_key\": \"task.request:Yk4lmFIM36gt_qHCZ2EriFePJu5OKMMitKgiCwSXZWY\", \"body_digest\": \"2zM5QMI9Q2rActtPEXR6N5R8SDjxWkTsD_qRPY8lXhw\", \"signature\": \"xBbRcBtgEv3mG5DmOLI2h5B1EthGkTSVPu0K7LxMHQGL4fZGgebCD0f-vnZYzRuziKtZcgTDneTwpJKcNr2NDA\"}"
+}

@@ -142,11 +142,26 @@ async def drain_lane_messages(agent: Any, lane: str, *, available: Callable[[], 
     waiting = await messages_in_lane(agent, lane)
     if not waiting:
         return None
+    before_ids = {
+        envelope.msg_header.message_id
+        for envelope in agent.deferred_inbox.messages
+        if envelope.msg_header.message_id in waiting
+    }
     result: bool = await agent.deferred_inbox.drain(
         dispatch=agent.dispatch_deferred_envelope,
         available=available,
         select=lambda envelope: envelope.msg_header.message_id in waiting,
     )
+    if result is True and before_ids:
+        remaining_ids = {
+            envelope.msg_header.message_id
+            for envelope in agent.deferred_inbox.messages
+            if envelope.msg_header.message_id in before_ids
+        }
+        if remaining_ids == before_ids:
+            # Every waiting message in this lane yielded for a future peer-question retry;
+            # return None so continue_main_lane proceeds to outbox retries and queued tasks.
+            return None
     return result
 
 

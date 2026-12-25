@@ -243,6 +243,9 @@ class ContextManifest:
     degraded_sections: tuple[str, ...]
     degraded_count: int
     offloaded_count: int = 0
+    interaction_class: str = "human_lead"
+    domain_profile: str = "chat"
+    disable_cache_for_run: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -262,6 +265,9 @@ class ContextManifest:
             "degraded_sections": list(self.degraded_sections),
             "degraded_count": self.degraded_count,
             "offloaded_count": self.offloaded_count,
+            "interaction_class": self.interaction_class,
+            "domain_profile": self.domain_profile,
+            "disable_cache_for_run": self.disable_cache_for_run,
         }
 
 
@@ -280,6 +286,9 @@ def build_context_manifest(
     omitted_count: int = 0,
     degraded_sections: Sequence[str] = (),
     offloaded_count: int = 0,
+    interaction_class: str = "human_lead",
+    domain_profile: str = "chat",
+    disable_cache_for_run: bool = False,
 ) -> ContextManifest:
     """Build a privacy-safe ``ContextManifest`` from assembled sections."""
 
@@ -324,6 +333,9 @@ def build_context_manifest(
         degraded_sections=normalized_degraded,
         degraded_count=len(normalized_degraded),
         offloaded_count=max(0, int(offloaded_count or 0)),
+        interaction_class=str(interaction_class or "human_lead"),
+        domain_profile=str(domain_profile or "chat"),
+        disable_cache_for_run=bool(disable_cache_for_run),
     )
 
 
@@ -365,7 +377,8 @@ def log_context_manifest(
     layers = manifest.layer_tokens
     log.info(
         "[%s] Context manifest recorded: event=context_manifest assembly_token=%s "
-        "context_epoch_id=%s recovery_attempt=%s estimated_total_tokens=%s "
+        "context_epoch_id=%s recovery_attempt=%s interaction_class=%s domain_profile=%s "
+        "disable_cache_for_run=%s estimated_total_tokens=%s "
         "max_context_tokens=%s soft_limit_tokens=%s hard_limit_tokens=%s "
         "agent_static=%s stable_context=%s history=%s "
         "dynamic_tail=%s stable_block_tokens=%s dynamic_block_tokens=%s "
@@ -374,6 +387,9 @@ def log_context_manifest(
         manifest.assembly_token or "-",
         manifest.context_epoch_id or "-",
         manifest.recovery_attempt,
+        manifest.interaction_class,
+        manifest.domain_profile,
+        manifest.disable_cache_for_run,
         manifest.estimated_total_tokens,
         manifest.max_context_tokens,
         manifest.soft_limit_tokens,

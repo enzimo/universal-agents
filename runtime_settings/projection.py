@@ -13,11 +13,10 @@ from default_values import (
     EMBEDDING_DEFAULTS,
     LLM_DEFAULTS,
     OTEL_DEFAULTS,
-    STORAGE_DEFAULTS,
     TRANSPORT_DEFAULTS,
 )
 from runtime_settings.governance import RowRetentionSettings, ToolPolicySettings
-from runtime_settings.models import PromptCachingSettings
+from runtime_settings.models import PromptCachingSettings, System1Settings
 from runtime_settings.telemetry import (
     DEBUG_PREVIEW_MAX_CHARS_MAX,
     DEBUG_PREVIEW_MAX_CHARS_MIN,
@@ -147,6 +146,12 @@ def _project_model(
                 dict(llm_cfg.get("prompt_caching", {}) or {}),
             )
         ).model_dump(mode="json"),
+        "system1": System1Settings.model_validate(
+            deep_merge_dicts(
+                copy.deepcopy(LLM_DEFAULTS.system1.value),
+                dict(llm_cfg.get("system1", {}) or {}),
+            )
+        ).model_dump(mode="json"),
         "openai_codex": deep_merge_dicts(
             copy.deepcopy(LLM_DEFAULTS.openai_codex.value),
             dict(llm_cfg.get("openai_codex", {}) or {}),
@@ -198,15 +203,6 @@ def _project_agent(
         ),
         "storage_backend": resolved_storage.backend,
         "storage_sqlite_path": resolved_storage.sqlite_path,
-        "storage_sqlite_vector_enabled": resolved_storage.sqlite_vector.enabled
-        if resolved_storage.sqlite_vector is not None
-        else STORAGE_DEFAULTS.sqlite_vector_enabled.value,
-        "storage_sqlite_vector_provider": resolved_storage.sqlite_vector.provider
-        if resolved_storage.sqlite_vector is not None
-        else STORAGE_DEFAULTS.sqlite_vector_provider.value,
-        "storage_sqlite_vector_require_extension": resolved_storage.sqlite_vector.require_extension
-        if resolved_storage.sqlite_vector is not None
-        else STORAGE_DEFAULTS.sqlite_vector_require_extension.value,
         "storage_postgres_dsn": resolved_storage.postgres_dsn,
         "task_history_db_path": task_history_db_path,
         "default_request_timezone": agent_cfg.get(
@@ -254,9 +250,6 @@ def _project_agent(
         "internal_website_docs_root": internal_website_cfg.get("docs_root"),
         "internal_website_skills_dir": internal_website_cfg.get("skills_dir"),
         "agent_result_transformer_spec": agent_cfg.get("result_transformer"),
-        "memory_graph_enabled": agent_cfg.get(
-            "memory_graph_enabled", AGENT_DEFAULTS.memory_graph_enabled.value
-        ),
         "memory_config": memory_config,
         "knowledge_config": KnowledgeSettings.model_validate(
             dict(agent_cfg.get("knowledge") or {})

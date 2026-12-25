@@ -1,0 +1,18 @@
+{
+  "description": "referenced_conversations on task.answer is refused when sent by an agent host rather than a gateway host.",
+  "refusal": "invalid_body",
+  "at": "/body/referenced_conversations",
+  "base": "task.answer/peer.json",
+  "changes": [
+    {
+      "set": "/body/referenced_conversations",
+      "to": [
+        {
+          "conversation_id": "conv_prev_1"
+        }
+      ]
+    }
+  ],
+  "context": {},
+  "frame_text": "{\"protocol\": \"1.8\", \"kind\": \"task.answer\", \"message_id\": \"01928f3a-7b2c-7132-8000-000000000132\", \"idempotency_key\": \"task.answer:4lk77PGENa4MBAmwqDQltB3wTvhcgmA9XbQnrfsx9QU\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"runtime\": \"worker-host-1\", \"agent\": \"researcher-2\", \"session\": \"s-researcher-2-1\", \"membership_epoch\": 3, \"revocation_epoch\": 1, \"key_id\": \"test-worker-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"target\": \"agent\", \"id\": \"surveyor-1\"}, \"subject\": \"ua.v1.team_example.worker-host-1.work.agent.surveyor-1\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-23T04:30:00.000Z\", \"algorithm\": \"ed25519\", \"body\": {\"question_id\": \"q_peer_1\", \"task_id\": \"task_sub_1\", \"text\": \"Yes, EMEA totals are attached in the finding reference.\", \"peer_edge\": {\"root_task_id\": \"task_root_1\", \"topology\": \"all_peers\", \"sender_agent_type\": \"researcher\", \"target_agent_type\": \"surveyor\", \"finding_refs\": [{\"sha256\": \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\", \"size\": 768, \"media_type\": \"application/json\"}]}, \"passed_on\": {\"from\": \"peer\", \"original_message_id\": \"01928f3a-7b2c-7131-8000-000000000131\"}, \"referenced_conversations\": [{\"conversation_id\": \"conv_prev_1\"}]}, \"body_digest\": \"GfyO4w_fqEa4PMbU3oRtJ7OTLpuHuPUsTLG6YI7ec_I\", \"signature\": \"gDjlcw5nb6rtRJZo2ealR6At6sHx9o-GcqauCTzhs0pZV3paMLIWg-4eLBBGGO5biDTz9MHCnXCPmUvGq6HtBg\"}"
+}

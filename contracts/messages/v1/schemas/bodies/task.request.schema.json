@@ -73,6 +73,17 @@
     "knowledge_view": {
       "$ref": "../common.schema.json#/$defs/knowledge_view"
     },
+    "referenced_conversations": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/conversation_reference"
+      },
+      "maxItems": 5
+    },
+    "worker_handoff_packet": {
+      "description": "Optional deterministic handoff packet seeded into a delegated worker's fresh isolated thread; forbidden on person_request.",
+      "$ref": "../common.schema.json#/$defs/worker_handoff_packet"
+    },
     "attachments": {
       "type": "array",
       "items": {

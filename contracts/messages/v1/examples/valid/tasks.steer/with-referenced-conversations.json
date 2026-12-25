@@ -1,0 +1,58 @@
+{
+  "protocol": "1.8",
+  "kind": "tasks.steer",
+  "message_id": "01928f3a-7b2c-7173-8000-000000000173",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "gateway-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-gateway-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.gateway-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7271-9000-000000000271",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "command",
+      "id": "steer_ref_1"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-22T04:34:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "wId24i_VsE5sT_2sydcIO04ySCghc4oaIAUqTrBTAY3pBQi9VZYFFl8awcLlBa8O9G6gSM997LM8pxKtLNdaAQ"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "steer_id": "steer_ref_1",
+    "task_id": "task_root_ref_1",
+    "text": "Align this with our earlier decision.",
+    "referenced_conversations": [
+      {
+        "conversation_id": "conv_prev_1"
+      }
+    ]
+  },
+  "idempotency_key": "tasks.steer:_ynyNfj2thGIFvBF6aFTqQLZ35w0NnBZG1hTeeNhue0",
+  "body_digest": "oX2WUgs0Pgftag90oO7gNgp5EeSoYRVpdpWuiEm8Rqs",
+  "signature": "s7pVXpDOUKhnwosf32x243-jwlBZ_26DgK_FIdiFg-NtlbS3vNksCjywefYj81ifQKiVvlha9abqILTyGACUCA"
+}

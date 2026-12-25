@@ -230,7 +230,7 @@ def test_the_compatibility_record_names_the_contract_by_its_digest() -> None:
         digest.update(path.relative_to(CONTRACT).as_posix().encode("utf-8") + b"\0" + str(len(data)).encode() + b"\0" + data)
     record = json.loads((CONTRACT / "generated" / "compatibility.json").read_text(encoding="utf-8"))
     assert record["contract_sha256"] == digest.hexdigest()
-    assert record["protocol"] == "1.6"
+    assert record["protocol"] == "1.8"
     assert record["accepts"]["label"] is None
     assert "informational" in record["accepts"]["contract_sha256"]
     assert "-pre" in record["accepts"]["contract_sha256"]
@@ -2689,7 +2689,7 @@ def test_a_host_record_of_another_contract_still_names_the_host_that_signed_it(
 def test_a_released_label_reads_every_host_record_strictly() -> None:
     """A released label (1.0) compares only the label and its minor, so the digest no longer decides how a record is read."""
 
-    assert wire_trust.PROTOCOL == "1.6"
+    assert wire_trust.PROTOCOL == "1.8"
     with pytest.raises(FrameRefused) as refused:
         fixtures.verify_state(signed_state(host_record_of_another_contract()))
     assert refused.value.code == "invalid_body"
@@ -2698,7 +2698,7 @@ def test_a_released_label_reads_every_host_record_strictly() -> None:
 def test_a_released_label_accepts_valid_host_record_with_another_contract_digest() -> None:
     """Under Protocol 1.0, a valid host record carrying another contract_sha256 is accepted normally."""
 
-    assert wire_trust.PROTOCOL == "1.6"
+    assert wire_trust.PROTOCOL == "1.8"
     document = state_example("host/lead-host.json")
     document["body"]["contract_sha256"] = OTHER_CONTRACT
     record = fixtures.verify_state(signed_state(document))
@@ -2756,7 +2756,7 @@ def test_a_join_or_renewal_of_this_contract_is_still_read_strictly(kind: str, pr
 
 @pytest.mark.parametrize("kind", ["host.join", "host.renew"])
 def test_a_released_label_reads_every_join_and_renewal_strictly(kind: str) -> None:
-    assert wire_trust.PROTOCOL == "1.6"
+    assert wire_trust.PROTOCOL == "1.8"
     frame = join_or_renewal_of_another_contract(kind)
     assert refusal(fixtures.resign(frame), frame).code == "wrong_issuer"
 
@@ -2765,7 +2765,7 @@ def test_a_released_label_reads_every_join_and_renewal_strictly(kind: str) -> No
 def test_a_released_label_accepts_valid_join_and_renewal_with_another_contract_digest(kind: str) -> None:
     """Under Protocol 1.0, a valid join or renewal with another contract_sha256 is accepted normally."""
 
-    assert wire_trust.PROTOCOL == "1.6"
+    assert wire_trust.PROTOCOL == "1.8"
     frame = fixtures.example_frame(kind, "full")
     frame["body"]["contract_sha256"] = OTHER_CONTRACT
     verified = fixtures.verify(fixtures.resign(frame), frame)
@@ -3537,15 +3537,20 @@ RECEIVER_CHECKED = re.compile(r"/body/certificate/(signature|expires_at|body/[a-
                               r"|/body/work/nested_chain(/\d+/(agent_role|task_id|agent_id))?"
                               r"|/body/peer_edge(/(target_agent_type|finding_refs))?"
                               r"|/body/can_answer|/body/purpose/type"
-                              r"|/body(/action)?/knowledge_view(/selection/char_count)?")
+                              r"|/body(/action)?/knowledge_view(/selection/char_count)?"
+                              r"|/body(/action)?/referenced_conversations")
 ROTATION_PROOF_AT = "/body/application_key_rotation/proof"
 
 
 def receiver_compares_body(case: dict) -> bool:
-    """A missing proof fails the schema; a present proof still needs signature verification."""
+    """A missing proof or oversized referenced_conversations fails the schema; receiver rules check the rest."""
 
     if case["at"] == ROTATION_PROOF_AT and pointed(json.loads(case["frame_text"]), ROTATION_PROOF_AT) is None:
         return False
+    if case["at"] in {"/body/referenced_conversations", "/body/action/referenced_conversations"}:
+        refs = pointed(json.loads(case["frame_text"]), case["at"])
+        if not isinstance(refs, list) or len(refs) > 5:
+            return False
     return RECEIVER_CHECKED.fullmatch(case["at"]) is not None
 
 

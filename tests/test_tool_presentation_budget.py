@@ -254,6 +254,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
             "resolve_memory_review_job",
             "restrict_access",
             "revoke_access",
+            "search_past_threads",
             "searxng",
             "send_control_instruction",
             "set_execution_plan",

@@ -9025,9 +9025,153 @@ body.is-theme-customizing {
   opacity: 1;
 }
 
-.message-form.is-drag-over {
+.message-form.is-drag-over,
+.message-form.is-thread-drag-over {
   border-color: rgba(7, 89, 133, 0.58);
   background: rgba(255, 255, 255, 0.42);
+}
+
+.message-form.is-thread-drag-over {
+  box-shadow: 0 0 0 2px rgba(7, 89, 133, 0.28);
+}
+
+.thread-row.is-dragging {
+  opacity: 0.55;
+}
+
+.composer-leading-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.message-thread-references {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.thread-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(260px, 100%);
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(7, 89, 133, 0.28);
+  background: rgba(7, 89, 133, 0.12);
+  color: inherit;
+  font-size: 0.82rem;
+  line-height: 1.25;
+}
+
+.thread-ref-chip-icon {
+  font-weight: 700;
+  opacity: 0.78;
+}
+
+.thread-ref-chip-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.thread-ref-chip-date {
+  flex-shrink: 0;
+  font-size: 0.74rem;
+  opacity: 0.75;
+}
+
+.thread-ref-chip-remove {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 0.95rem;
+  line-height: 1;
+  opacity: 0.75;
+}
+
+.thread-ref-chip-remove:hover,
+.thread-ref-chip-remove:focus-visible {
+  opacity: 1;
+}
+
+.thread-reference-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+  margin-bottom: 6px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid rgba(7, 89, 133, 0.28);
+  background: var(--surface, rgba(20, 28, 36, 0.96));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+.thread-reference-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-radius: 7px;
+  padding: 7px 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.86rem;
+}
+
+.thread-reference-option:hover,
+.thread-reference-option.is-active {
+  background: rgba(7, 89, 133, 0.22);
+}
+
+.thread-reference-option-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.thread-reference-option-meta {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thread-reference-option-date {
+  font-size: 0.75rem;
+  opacity: 0.72;
+}
+
+.thread-reference-option-badge {
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  opacity: 0.72;
+}
+
+.thread-reference-empty {
+  padding: 8px 10px;
+  font-size: 0.84rem;
+  opacity: 0.72;
+}
+
+.thread-reference-status {
+  margin-top: 4px;
 }
 
 .message-input-row {

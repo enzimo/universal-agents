@@ -109,16 +109,24 @@
         <form id="message-form" class="message-form">
           <label class="sr-only" for="message-input">Message</label>
           <input id="message-attachment-input" type="file" multiple hidden>
+          <div id="thread-reference-picker" class="thread-reference-picker" role="listbox" aria-label="Select a conversation to reference" hidden></div>
+          <div id="message-thread-references" class="message-thread-references" role="list" aria-label="Referenced conversations" hidden></div>
           <div id="message-attachment-preview" class="message-attachment-preview" hidden></div>
           <div class="message-input-row">
-            <button id="message-attach-button" class="composer-icon-button" type="button" title="Attach files" aria-label="Attach files">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.4 11.6-9.7 9.7a6 6 0 0 1-8.5-8.5l9.7-9.7a4 4 0 0 1 5.7 5.7l-9.8 9.7a2 2 0 0 1-2.8-2.8l9.1-9.1"></path></svg>
-            </button>
-            <textarea id="message-input" class="message-input" rows="3" placeholder="Type your message here..."></textarea>
+            <div class="composer-leading-actions">
+              <button id="message-attach-button" class="composer-icon-button" type="button" title="Attach files" aria-label="Attach files">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.4 11.6-9.7 9.7a6 6 0 0 1-8.5-8.5l9.7-9.7a4 4 0 0 1 5.7 5.7l-9.8 9.7a2 2 0 0 1-2.8-2.8l9.1-9.1"></path></svg>
+              </button>
+              <button id="message-reference-button" class="composer-icon-button" type="button" title="Reference a prior conversation (or type @)" aria-label="Reference a prior conversation" aria-haspopup="listbox" aria-expanded="false" aria-controls="thread-reference-picker">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"></path></svg>
+              </button>
+            </div>
+            <textarea id="message-input" class="message-input" rows="3" placeholder="Type your message here... (drag a chat or type @ to reference a thread)" aria-controls="thread-reference-picker" aria-autocomplete="list"></textarea>
             <button class="button primary send-icon-button" type="submit" aria-label="Send message">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-7 14-2-5-5-2Z"></path><path d="m12 14 7-9"></path></svg>
             </button>
           </div>
+          <p id="thread-reference-status" class="composer-help thread-reference-status" role="status" aria-live="polite" hidden></p>
           <div class="composer-options">
             <div class="composer-separate-request">
               <span id="separate-request-label">Run concurrently</span>

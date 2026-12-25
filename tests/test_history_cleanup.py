@@ -401,34 +401,139 @@ def test_running_the_manager_part_again_deletes_nothing_more(tmp_path: Path) -> 
     assert {"conv_later_t1", "conv_later_t1_sub"} <= _task_ids(agent)
 
 
-def test_retry_after_manager_commit_keeps_restarted_turn_and_finishes_original_vectors(
+def _seed_legacy_case_memories_and_vector_tables(
+    db_path: str,
+    *,
+    case_rows: list[tuple[str, str, str, str]] = (),
+    vector_record_id: str | None = None,
+) -> None:
+    """Create 0.10.x legacy case_memories and SQLite vec0 shadow tables without loading sqlite-vec."""
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS case_memories (
+                case_memory_id TEXT PRIMARY KEY,
+                task_id TEXT,
+                conversation_id TEXT,
+                case_type TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_graph_vector_index_state (
+                singleton_key TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                dimensions INTEGER,
+                sqlite_vec_version TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memory_graph_vector_records (
+                vec_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_kind TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                subject_id TEXT NOT NULL,
+                embedding_profile_id TEXT,
+                embedding_dimension INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        for tbl in (
+            "memory_graph_vectors_rowids",
+            "memory_graph_vectors_chunks",
+            "memory_graph_vectors_vector_chunks00",
+            "memory_graph_vectors_metadatachunks00",
+            "memory_graph_vectors_metadatachunks01",
+            "memory_graph_vectors_metadatachunks02",
+            "memory_graph_vectors_metadatachunks03",
+            "memory_graph_vectors_metadatatext00",
+            "memory_graph_vectors_metadatatext01",
+            "memory_graph_vectors_metadatatext02",
+            "memory_graph_vectors_metadatatext03",
+            "memory_graph_vectors_info",
+        ):
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {tbl} (id INTEGER PRIMARY KEY, payload BLOB)")
+        for case_id, task_id, conv_id, created_at in case_rows:
+            conn.execute(
+                "INSERT INTO case_memories (case_memory_id, task_id, conversation_id, case_type, created_at) "
+                "VALUES (?, ?, ?, 'task', ?)",
+                (case_id, task_id, conv_id, created_at),
+            )
+        if vector_record_id is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_graph_vector_index_state "
+                "VALUES ('default', 'sqlite_vec', 2, '0.1.9', 'old', 'old')"
+            )
+            conn.execute(
+                "INSERT INTO memory_graph_vector_records "
+                "(record_kind, record_id, subject_id, embedding_profile_id, embedding_dimension, updated_at) "
+                "VALUES ('case_memory', ?, 'subj_1', '', 2, 'old')",
+                (vector_record_id,),
+            )
+            payload = vector_record_id.encode("utf-8")
+            for tbl in (
+                "memory_graph_vectors_rowids",
+                "memory_graph_vectors_chunks",
+                "memory_graph_vectors_vector_chunks00",
+                "memory_graph_vectors_metadatachunks00",
+                "memory_graph_vectors_metadatachunks01",
+                "memory_graph_vectors_metadatachunks02",
+                "memory_graph_vectors_metadatachunks03",
+                "memory_graph_vectors_metadatatext00",
+                "memory_graph_vectors_metadatatext01",
+                "memory_graph_vectors_metadatatext02",
+                "memory_graph_vectors_metadatatext03",
+                "memory_graph_vectors_info",
+            ):
+                conn.execute(f"INSERT INTO {tbl} (payload) VALUES (?)", (payload,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_retry_after_manager_commit_keeps_restarted_turn_and_finishes_original_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from custom_agents import history_cleanup
-    from storage.memory_graph_repository import SqliteMemoryGraphRepository
     from storage.memory_review_repository import create_memory_review_repository
 
     agent = _agent(tmp_path, authorization_enabled=False)
     person = _person(agent)
     old_tasks = _seed(agent, person, "conv_restart", "Old", [400])
-    graph = SqliteMemoryGraphRepository(str(agent.storage.sqlite_path), vector_enabled=False)
-    _sql(agent, "INSERT INTO case_memories (case_memory_id, task_id, conversation_id, case_type, created_at) "
-         "VALUES ('case_old', ?, 'conv_restart', 'task', ?)", (old_tasks[0], _days(400)))
+    _seed_legacy_case_memories_and_vector_tables(
+        str(agent.storage.sqlite_path),
+        case_rows=[("case_old", old_tasks[0], "conv_restart", _days(400))],
+        vector_record_id="case_old",
+    )
     staged = _stage(agent, what="both", conversation_ids=["conv_restart"])
     store = HistoryCleanupRepository(agent.storage)
     assert store.start_deleting(staged["change_id"], approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
     order = store.get(staged["change_id"])
-    forgotten = []
+    attempts = {"count": 0}
+    real_remove = history_cleanup.remove_recorded_files
 
-    def forget_vectors(_agent: Any, case_ids: list[str]) -> None:
-        forgotten.append(list(case_ids))
-        if len(forgotten) == 1:
-            raise OSError("temporary vector-store failure after the manager transaction")
+    def flaky_remove(root: Any, paths: Any) -> tuple[int, int, int]:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return 0, 0, 1  # Simulate transient file-removal failure after DB commit.
+        return real_remove(root, paths)
 
-    monkeypatch.setattr(history_cleanup, "_forget_vectors", forget_vectors)
-    with pytest.raises(OSError, match="temporary vector-store failure"):
+    monkeypatch.setattr(history_cleanup, "remove_recorded_files", flaky_remove)
+    with pytest.raises(OSError, match="conversation artifact files could not be removed"):
         history_cleanup.carry_out_manager_part(agent, order)
     assert store.get(staged["change_id"]).status is OrderStatus.DELETING
+    assert _sql(agent, "SELECT * FROM memory_graph_vector_records") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_vector_chunks00") == []
     repo = agent.stores.conversation_store
     repo.ensure_thread(
         conversation_id="conv_restart", team_id=agent.team_id, owner_agent_id=agent.id, owner_agent_name=LEAD,
@@ -455,11 +560,10 @@ def test_retry_after_manager_commit_keeps_restarted_turn_and_finishes_original_v
     assert len(_sql(agent, "SELECT * FROM conversation_context_epochs WHERE conversation_id='conv_restart'")) == 1
     assert len(_sql(agent, "SELECT * FROM memory_review_jobs WHERE task_id='task_after_cleanup'")) == 1
     assert [row["case_memory_id"] for row in _sql(agent, "SELECT case_memory_id FROM case_memories")] == ["case_new"]
-    assert forgotten == [["case_old"], ["case_old"]]
+    assert attempts["count"] == 2
     finished = store.get(staged["change_id"])
     assert finished.status is OrderStatus.WAITING_FOR_GATEWAY
     assert finished.manager_result["turns"] == 1 and finished.manager_result["finished_tasks"] == 2
-    del graph
 
 
 def test_age_plan_protects_gateway_questions_of_conversations_with_no_selected_turns(tmp_path: Path) -> None:
@@ -1100,39 +1204,93 @@ def test_f19_age_based_cleanup_deletes_saved_ask_pages_spanning_cutoff_and_keeps
     assert [page.page_id for page in remaining] == [p_newer.page_id]
 
 
-def test_forget_vectors_skips_opening_memory_graph_when_empty_and_opens_lazily_when_needed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_history_cleanup_purges_legacy_sqlite_vectors_without_sqlite_vec_for_new_and_journaled_orders(
+    tmp_path: Path,
 ) -> None:
-    """History cleanup avoids opening MemoryGraphRepository when no legacy case vectors exist and opens it lazily when they do."""
+    """History cleanup purges legacy SQLite vec0 shadow/metadata rows without sqlite-vec for both fresh orders and unfinished pre-upgrade orders."""
+    import sqlite3
     from custom_agents import history_cleanup
-    import storage.memory_graph_repository as mg_mod
 
-    agent = _agent(tmp_path, authorization_enabled=False)
-    agent.stores.memory_graph_repository = None
+    # 1. Newly approved cleanup on an upgraded 0.10.x database containing an unloadable vec0 entry + shadow rows.
+    agent = _agent(tmp_path / "fresh_order", authorization_enabled=False)
+    person = _person(agent)
+    old_tasks = _seed(agent, person, "conv_vec_clean", "Old vector turn", [200])
+    db_path = str(agent.storage.sqlite_path)
+    sentinel_id = "case_secret_vec_9f8a7b6c"
+    _seed_legacy_case_memories_and_vector_tables(
+        db_path,
+        case_rows=[(sentinel_id, old_tasks[0], "conv_vec_clean", _days(200))],
+        vector_record_id=sentinel_id,
+    )
+    # Also insert the unloadable vec0 virtual table entry into sqlite_master (as on real 0.10.x DBs).
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA writable_schema = ON")
+        conn.execute(
+            "INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ("
+            "'table', 'memory_graph_vectors', 'memory_graph_vectors', 0, "
+            "'CREATE VIRTUAL TABLE memory_graph_vectors USING vec0("
+            "record_kind TEXT, record_id TEXT, subject_id TEXT, embedding_profile_id TEXT, embedding float[2])')"
+        )
+        conn.execute("PRAGMA writable_schema = OFF")
+        conn.commit()
 
-    opened: list[object] = []
-    forgotten: list[list[str]] = []
+    staged = _stage(agent, what="conversations", conversation_ids=["conv_vec_clean"])
+    store = HistoryCleanupRepository(agent.storage)
+    assert store.start_deleting(staged["change_id"], approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+    order = store.get(staged["change_id"])
+    assert order is not None
+    history_cleanup.carry_out_manager_part(agent, order)
 
-    class _FakeGraphRepo:
-        def forget_case_memory_vectors(self, case_ids: list[str]) -> None:
-            forgotten.append(list(case_ids))
+    assert _sql(agent, "SELECT * FROM case_memories") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vector_records") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vector_index_state") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_rowids") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_vector_chunks00") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatatext01") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatachunks02") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatachunks03") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatatext02") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_metadatatext03") == []
+    assert _sql(agent, "SELECT * FROM memory_graph_vectors_info") == []
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("VACUUM")
+    assert sentinel_id.encode("utf-8") not in Path(db_path).read_bytes()
 
-    def _fake_create(storage_settings: Any, logger: Any = None) -> _FakeGraphRepo:
-        opened.append(storage_settings)
-        return _FakeGraphRepo()
-
-    monkeypatch.setattr(mg_mod, "create_memory_graph_repository", _fake_create)
-
-    # Empty list -> never opens MemoryGraphRepository.
-    history_cleanup._forget_vectors(agent, [])
-    assert opened == []
-    assert agent.stores.memory_graph_repository is None
-
-    # Non-empty legacy case_memory_ids -> lazily opens and forgets vectors.
-    history_cleanup._forget_vectors(agent, ["case_legacy_1", "case_legacy_2"])
-    assert len(opened) == 1
-    assert forgotten == [["case_legacy_1", "case_legacy_2"]]
-    assert agent.stores.memory_graph_repository is not None
+    # 2. Unfinished pre-upgrade order already committed with journaled case_memory_ids still purges legacy vectors.
+    agent2 = _agent(tmp_path / "journaled_order", authorization_enabled=False)
+    person2 = _person(agent2)
+    _seed(agent2, person2, "conv_journaled", "Journaled turn", [200])
+    db_path2 = str(agent2.storage.sqlite_path)
+    journaled_id = "case_journaled_vec_1a2b3c"
+    _seed_legacy_case_memories_and_vector_tables(db_path2, vector_record_id=journaled_id)
+    staged2 = _stage(agent2, what="conversations", conversation_ids=["conv_journaled"])
+    store2 = HistoryCleanupRepository(agent2.storage)
+    assert store2.start_deleting(staged2["change_id"], approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+    with sqlite3.connect(db_path2) as conn:
+        conn.execute(
+            "UPDATE history_cleanup_orders SET manager_result_json = ? WHERE order_id = ?",
+            (
+                json.dumps(
+                    {
+                        "rows": {"conversation_task_links": 1},
+                        "finished_task_chars": 0,
+                        "case_memory_ids": [journaled_id],
+                        "task_grant_ids": [],
+                        "purged_artifact_files": [],
+                    }
+                ),
+                staged2["change_id"],
+            ),
+        )
+        conn.commit()
+    order2 = store2.get(staged2["change_id"])
+    assert order2 is not None
+    history_cleanup.carry_out_manager_part(agent2, order2)
+    assert store2.get(staged2["change_id"]).status is OrderStatus.WAITING_FOR_GATEWAY
+    assert _sql(agent2, "SELECT * FROM memory_graph_vector_records") == []
+    assert _sql(agent2, "SELECT * FROM memory_graph_vectors_rowids") == []
+    assert _sql(agent2, "SELECT * FROM memory_graph_vectors_vector_chunks00") == []
+    assert _sql(agent2, "SELECT * FROM memory_graph_vectors_metadatatext01") == []
 
 
 def test_history_cleanup_deletes_task_provenance_taint_rows(tmp_path: Path) -> None:

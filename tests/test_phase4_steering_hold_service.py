@@ -1124,3 +1124,228 @@ def test_f4_team_view_writer_is_agent_reachable_consults_live_team_agents() -> N
     writer._team_agents = None
     assert writer.is_agent_reachable("worker_cached_off") is False
     assert writer.is_agent_reachable("worker_live") is True
+
+
+@pytest.mark.asyncio
+async def test_tasks_steer_and_lead_apply_preserve_referenced_conversations_across_timeout_guidance_restart_and_live_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """referenced_conversations survives team_services hold/account-wait/timeout and lead guidance/restart/answer."""
+    from datetime import timezone
+    import logging
+    from custom_agents import task_steering_runtime as tsr
+    from custom_agents.protocol1_control_work import DecodedTaskSteer
+    from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
+    from custom_messages.contracts.routing_v1 import MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteering
+    from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+    from custom_messages.enums import ProgressState
+
+    refs_wire = [{"conversation_id": "conv_ref_1"}, {"conversation_id": "conv_ref_2"}]
+    refs_models = tuple(ConversationReferenceV1(**r) for r in refs_wire)
+
+    # 1. End-to-end team_services tasks.steer -> hold -> account-wait lead wake -> hold timeout release.
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(
+            repo,
+            task_id="root_c19",
+            root_task_id="root_c19",
+            parent_task_id=None,
+            person_ref=env["alice_ref"],
+            now=now,
+            conversation_id="conv_c19",
+            target_id="lead_1",
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo,
+            task_id="sub_c19",
+            root_task_id="root_c19",
+            parent_task_id="root_c19",
+            person_ref=env["alice_ref"],
+            now=now,
+            conversation_id="conv_c19",
+            target_id="worker_1",
+            claim_by=("worker_1", "Worker", "worker"),
+        )
+
+        stack = _build_service_stack(env, account_wait_seconds=5, hold_seconds=60)
+        reply = await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {
+                    "steer_id": "ps_c19",
+                    "task_id": "root_c19",
+                    "text": "Compare with the two prior threads",
+                    "referenced_conversations": refs_wire,
+                },
+                person_ref=env["alice_ref"],
+                command_id="ps_c19",
+            )
+        )
+        assert reply["holds_sent"] == 1
+        sess = repo.get_steering_session(TEAM, "ps_c19")
+        assert sess is not None
+        assert sess.referenced_conversations == tuple(refs_wire)
+
+        # Advance past account_wait_seconds -> lead wakes with person_as_is guidance carrying both references.
+        env["clock"].now = now + timedelta(seconds=6)
+        woken, expired = await stack["steering"].scan_due_sessions()
+        assert woken == 1 and expired == 0
+        lead_frames = [
+            msg
+            for _subj, msg in stack["js"].published
+            if msg.get("kind") == "task.steer"
+            and msg.get("body", {}).get("action", {}).get("source") == "person_as_is"
+        ]
+        assert len(lead_frames) == 1
+        assert lead_frames[0]["body"]["action"]["referenced_conversations"] == refs_wire
+
+        # Advance past hold_seconds -> worker receives person_after_timeout guidance carrying both references.
+        env["clock"].now = now + timedelta(seconds=65)
+        woken2, expired2 = await stack["steering"].scan_due_sessions()
+        assert woken2 == 0 and expired2 == 1
+        timeout_frames = [
+            msg
+            for _subj, msg in stack["js"].published
+            if msg.get("kind") == "task.steer"
+            and msg.get("body", {}).get("action", {}).get("source") == "person_after_timeout"
+        ]
+        assert len(timeout_frames) == 1
+        assert timeout_frames[0]["body"]["action"]["referenced_conversations"] == refs_wire
+
+    # 2. Lead apply_person_task_steer preserves referenced_conversations in proactive guidance + restart history.
+    history_entries: list[TaskHistoryEntry] = []
+    task_info = SimpleNamespace(
+        task=Task(task_id="root_lead_1", task_type=MessageMetaType.REQUEST, problem_statement="Run analysis"),
+        meta=MessageMeta(conversation_id="conv_lead_1"),
+        state=ProgressState.IN_PROGRESS,
+        history=history_entries,
+    )
+
+    class _LeadTM:
+        task_state = SimpleNamespace(human_interaction_blockers={})
+
+        class _Ops:
+            async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+                return fn(*args, **kwargs)
+
+        operations_runtime = _Ops()
+
+        def get_task_info(self, tid: str) -> Any:
+            return task_info if tid == "root_lead_1" else None
+
+        def append_history_entry(
+            self,
+            tid: str,
+            summary: str,
+            *,
+            entry_type: TaskHistoryType,
+            importance: TaskHistoryImportance,
+            details: dict[str, Any],
+        ) -> TaskHistoryEntry:
+            entry = TaskHistoryEntry(
+                entry_id=f"h_{len(history_entries) + 1}",
+                task_id=tid,
+                entry_type=entry_type,
+                importance=importance,
+                summary=summary,
+                details=details,
+            )
+            history_entries.append(entry)
+            task_info.task.execution_history.append(entry)
+            return entry
+
+    lead = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        is_team_lead=True,
+        mid_turn_steering_enabled=True,
+        task_manager=_LeadTM(),
+        turn_execution=AgentTurnExecutionState(),
+        logger=logging.getLogger("test.c19_lead"),
+    )
+    decoded_guidance = DecodedTaskSteer(
+        task_id="root_lead_1",
+        steer_id="steer_c19_g",
+        person_steering_id="ps_c19_g",
+        action_type="guidance",
+        guidance_source="person_as_is",
+        guidance_text="Check both linked threads.",
+        attachments=(),
+        replied_message=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc),
+        referenced_conversations=refs_models,
+    )
+
+    async def _noop_keep(_agent: Any, _ti: Any, _atts: Any, *, steer_id: str) -> list[Any]:
+        _ = steer_id
+        return []
+
+    monkeypatch.setattr(
+        tsr,
+        "PENDING_WORK_RUNTIME_PORT",
+        SimpleNamespace(require=lambda: SimpleNamespace(schedule_pending_work=lambda _a: None)),
+    )
+    outcome_g = await tsr.apply_person_task_steer(
+        lead,
+        task_info=task_info,
+        decoded=decoded_guidance,
+        keep_files=_noop_keep,
+    )
+    assert outcome_g == "guidance_applied"
+    queued = lead.turn_execution.pending_proactive_task_steering["root_lead_1"]
+    assert len(queued) == 1
+    assert queued[0].referenced_conversations == list(refs_models)
+
+    # Simulate restart recovery by reading saved_proactive_guidance from persisted task history.
+    saved, saved_keys = tsr.saved_proactive_guidance(task_info)
+    assert "steer_c19_g" in saved_keys
+    assert "steer_c19_g" in saved
+    assert saved["steer_c19_g"].referenced_conversations == list(refs_models)
+
+    # 3. Lead apply_person_task_steer as a live answer to a waiting question preserves referenced_conversations.
+    captured_answers: list[TaskSteering] = []
+
+    async def _capture_interrupt(_agent: Any, _ti: Any, answer: TaskSteering, _key: str, _ch: Any) -> str:
+        captured_answers.append(answer)
+        return "answer_taken"
+
+    monkeypatch.setattr(tsr, "answers_waiting_question", lambda _a, _ti: True)
+    monkeypatch.setattr(tsr, "_take_interrupt_response", _capture_interrupt)
+    decoded_answer = DecodedTaskSteer(
+        task_id="root_lead_1",
+        steer_id="steer_c19_a",
+        person_steering_id="ps_c19_a",
+        action_type="guidance",
+        guidance_source="person_as_is",
+        guidance_text="Use the second thread's spec.",
+        attachments=(),
+        replied_message=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc),
+        referenced_conversations=refs_models,
+    )
+    outcome_a = await tsr.apply_person_task_steer(
+        lead,
+        task_info=task_info,
+        decoded=decoded_answer,
+        keep_files=_noop_keep,
+    )
+    assert outcome_a == "answer_taken"
+    assert len(captured_answers) == 1
+    assert captured_answers[0].referenced_conversations == list(refs_models)

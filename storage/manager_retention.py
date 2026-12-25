@@ -350,10 +350,10 @@ def _prune_quiet_scheduled_runs(
 def _prune_task_state_snapshots_cap(
     settings: StorageSettings, ctx: RetentionRuleContext
 ) -> RetentionRuleOutcome:
-    """Keep only the newest ``keep_newest`` (1) snapshot per ``task_id``.
+    """Keep only the newest ``keep_newest`` (1) legacy snapshot per ``task_id``.
 
     Orders by ``COALESCE(through_turn_index, -1) DESC, created_at DESC, snapshot_id DESC``
-    to match ``MemoryGraphRepository.get_latest_task_state_snapshot`` (C13).
+    for upgraded 0.10.x databases that still hold ``task_state_snapshots``.
     """
 
     keep = max(1, int(ctx.rule.keep_newest or 1))

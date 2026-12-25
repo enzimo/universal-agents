@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
+import asyncio
 import random
 from functools import partial
 from datetime import datetime, timedelta, timezone
@@ -995,6 +996,56 @@ async def _end_unpublished_delegation(self: Any, record: Any, exc: Exception) ->
     return False
 
 
+async def reconstruct_retry_incoming_context(
+    self: Any,
+    record: Any,
+    source_info: Any,
+) -> tuple[ContentType, MessageHeader, MessageMeta]:
+    """Return the original incoming message context for an outbox retry (preserving peer questions)."""
+
+    payload_json = getattr(record, "payload_json", None)
+    peer_ctx = payload_json.get("peer_question_context") if isinstance(payload_json, dict) else None
+    if not isinstance(peer_ctx, dict):
+        return source_info.task, source_info.header, source_info.meta
+    retry_content = TaskQuery(
+        task_query_id=str(peer_ctx.get("question_id") or ""),
+        query_type=MessageMetaType.REQUEST,
+        parent_task_id=str(peer_ctx.get("asking_task_id") or ""),
+        message=str(peer_ctx.get("question_text") or ""),
+    )
+    raw_hdr = (record.payload_json or {}).get("incoming_header")
+    retry_header = (
+        MessageHeader.model_validate(raw_hdr)
+        if isinstance(raw_hdr, dict)
+        else source_info.header
+    )
+    raw_meta = (record.payload_json or {}).get("incoming_meta")
+    base_meta = (
+        MessageMeta.model_validate(raw_meta)
+        if isinstance(raw_meta, dict)
+        else MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
+    )
+    peer_edge_payload = peer_ctx.get("peer_edge")
+    if not isinstance(peer_edge_payload, dict):
+        from custom_agents.protocol1_delegation import load_trusted_peer_question_metadata
+
+        stored_peer = await asyncio.to_thread(
+            load_trusted_peer_question_metadata,
+            self,
+            question_id=retry_content.task_query_id,
+        )
+        if isinstance(stored_peer, dict) and isinstance(stored_peer.get("peer_edge"), dict):
+            peer_edge_payload = {
+                **stored_peer["peer_edge"],
+                "answering_peer_question": True,
+            }
+    retry_meta = base_meta.model_copy(
+        update={"peer_edge": dict(peer_edge_payload)} if isinstance(peer_edge_payload, dict) else {},
+        deep=True,
+    )
+    return retry_content, retry_header, retry_meta
+
+
 async def _schedule_turn_action_recovery(
     self,
     *,
@@ -1046,6 +1097,9 @@ async def _schedule_turn_action_recovery(
         failure_report["error_code"] = exc.code
         failure_report["valid_labels"] = list(exc.valid_labels)
 
+    payload_json = getattr(record, "payload_json", None)
+    peer_ctx = payload_json.get("peer_question_context") if isinstance(payload_json, dict) else None
+    is_peer_reply_record = isinstance(peer_ctx, dict)
     refused = isinstance(exc, (TurnActionRefused, TopologyEdgeNotAllowedError))
     automatic_retry_phases = {"persist", "publish", "post_publish_finalize"}
     if (
@@ -1082,17 +1136,54 @@ async def _schedule_turn_action_recovery(
             agent_id=self.id,
             details={**failure_report, "next_retry_at": retry_at.isoformat()},
         )
-        await self.task_manager.operations_runtime.run(
-            self.task_manager.update_main_task_state,
-            source_task_id,
-            ProgressState.RETRYING,
-            now_ts,
-        )
+        if not is_peer_reply_record:
+            await self.task_manager.operations_runtime.run(
+                self.task_manager.update_main_task_state,
+                source_task_id,
+                ProgressState.RETRYING,
+                now_ts,
+            )
         # The retry is saved above; a timer wakes the retained drain at the
         # retry time, and shutdown cancels the timer.
         PENDING_WORK_RUNTIME_PORT.require().wake_pending_work_after(self, retry_delay)
         raise TurnActionRecoveryScheduled(
             f"Runtime action {action_id} scheduled automatic retry after {type(exc).__name__}: {exc}"
+        ) from exc
+
+    if is_peer_reply_record:
+        from custom_agents.protocol1_delegation import mark_trusted_peer_question_closed
+
+        peer_qid = str((peer_ctx or {}).get("question_id") or "").strip()
+        await _record_terminal_action_failure(
+            self,
+            record=record,
+            status="failed_terminal",
+            exc=exc,
+            failure_report=failure_report,
+            timestamp=now_ts,
+            summary=f"Peer question reply action {action_id} failed terminally; local task unchanged.",
+        )
+        if peer_qid:
+            await asyncio.to_thread(
+                mark_trusted_peer_question_closed,
+                self,
+                question_id=peer_qid,
+                reason=f"{type(exc).__name__}: {exc}",
+            )
+        self.logger.warning(
+            "Peer question reply failed and was closed without changing local task state. "
+            "event=peer_question_reply_failed_closed agent_id=%s source_task_id=%s question_id=%s "
+            "action_id=%s attempts=%s error_type=%s error=%s",
+            self.id,
+            source_task_id,
+            peer_qid or "-",
+            action_id,
+            record.attempt_count,
+            type(exc).__name__,
+            exc,
+        )
+        raise TurnActionRefused(
+            f"Peer question reply {peer_qid or action_id} failed terminally: {exc}"
         ) from exc
 
     # Automatic retries are over: a delegation that never reached NATS ends
@@ -2675,6 +2766,21 @@ async def _execute_turn_decision_outbox(
         incoming_meta=incoming_meta,
     )
 
+    peer_question_context: Optional[dict[str, Any]] = None
+    raw_peer_edge = getattr(incoming_meta, "peer_edge", None)
+    if (
+        isinstance(incoming_content, TaskQuery)
+        and incoming_content.query_type == MessageMetaType.REQUEST
+        and isinstance(raw_peer_edge, dict)
+        and bool(raw_peer_edge.get("answering_peer_question"))
+    ):
+        peer_question_context = {
+            "question_id": incoming_content.task_query_id,
+            "asking_task_id": str(incoming_content.parent_task_id or ""),
+            "question_text": str(incoming_content.message or ""),
+            "peer_edge": dict(raw_peer_edge),
+        }
+
     action_payloads = []
     for action in decision.actions:
         await _supply_reply_linkage(
@@ -2689,16 +2795,17 @@ async def _execute_turn_decision_outbox(
         task_id = None
         if isinstance(action, (DelegateTaskAction, TaskResponseAction)):
             task_id = action.task.task_id
-        action_payloads.append(
-            {
-                "action_type": action_payload.get("action_type"),
-                "action": action_payload,
-                "task_id": task_id,
-                "incoming_header": incoming_header.model_dump(mode="json"),
-                "incoming_meta": incoming_meta.model_dump(mode="json"),
-                "recoverability": "automatic_retry",
-            }
-        )
+        payload_item: dict[str, Any] = {
+            "action_type": action_payload.get("action_type"),
+            "action": action_payload,
+            "task_id": task_id,
+            "incoming_header": incoming_header.model_dump(mode="json"),
+            "incoming_meta": incoming_meta.model_dump(mode="json"),
+            "recoverability": "automatic_retry",
+        }
+        if peer_question_context is not None:
+            payload_item["peer_question_context"] = dict(peer_question_context)
+        action_payloads.append(payload_item)
     batch = await self.task_manager.operations_runtime.run(
         self.task_manager.runtime_operations_coordinator.create_turn_action_batch,
         source_task_id,
@@ -2706,7 +2813,8 @@ async def _execute_turn_decision_outbox(
         plan_id=await self.task_manager.operations_runtime.run(
             self.task_manager.plan_coordinator.get_task_plan_id, source_task_id
         ),
-        release_notes=start_notes,
+        release_notes=None if peer_question_context is not None else start_notes,
+        peer_reply=peer_question_context is not None,
     )
     if batch is None:
         raise RuntimeError("Failed to create durable runtime action batch.")
@@ -2724,6 +2832,10 @@ async def _execute_turn_decision_outbox(
         batch_id=batch.batch_id,
     )
     lease_id = lease.lease_id if lease is not None else None
+
+    from custom_agents.system1_post_turn_tagger import record_pending_inline_turn_tags
+
+    record_pending_inline_turn_tags(self, source_task_id, decision.turn_tags)
 
     if decision.summary_for_history:
         await self.task_manager.operations_runtime.run(
@@ -2822,11 +2934,18 @@ async def _execute_turn_decision_outbox(
         batch_final_status = "failed"
         raise
     finally:
+        is_peer_question_reply = bool(
+            isinstance(incoming_content, TaskQuery)
+            and incoming_content.query_type == MessageMetaType.REQUEST
+            and isinstance(getattr(incoming_meta, "peer_edge", None), dict)
+            and bool(getattr(incoming_meta, "peer_edge", {}).get("answering_peer_question"))
+        )
         await self.task_manager.operations_runtime.run(
             coordinator.complete_batch,
             lease_id=lease_id,
             root_task_id=root_task_id,
             batch_id=batch.batch_id,
             status=batch_final_status,
+            project_state=not is_peer_question_reply,
         )
     return result_content

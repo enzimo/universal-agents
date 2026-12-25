@@ -18,9 +18,6 @@ from ua_kernel.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
 from ua_kernel.secrets_source import SECRETS_SOURCE_ENV_FILE
 from ua_kernel.storage_backends import (
     DEFAULT_SQLITE_STORAGE_PATH,
-    DEFAULT_SQLITE_VECTOR_ENABLED,
-    DEFAULT_SQLITE_VECTOR_PROVIDER,
-    DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
     STORAGE_BACKEND_SQLITE,
 )
 from ua_kernel.schedule_worker_defaults import (
@@ -480,6 +477,23 @@ class LlmDefaultValues:
         ),
         onboarding_overridable=False,
     )
+    system1: DefaultValue[dict[str, Any]] = default_value(
+        {
+            "enabled": "auto",
+            "provider": None,
+            "model_id": None,
+            "timeout_ms": 500,
+            "post_turn_timeout_ms": 2500,
+            "worker_compression_timeout_ms": 2500,
+        },
+        (
+            "Optional non-reasoning System 1 reflex tier used for off-path semantic turn "
+            "tagging, conditional Layer-4 ambiguity routing, and oversized worker-response "
+            "executive compression. Strictly optional, fail-open, cache-free, and isolated "
+            "from personal /auth model me turns."
+        ),
+        onboarding_overridable=False,
+    )
     failover: DefaultValue[dict[str, Any]] = default_value(
         {
             "enabled": False,
@@ -561,21 +575,6 @@ class StorageDefaultValues:
         "Instance-root-relative SQLite database path for activity collector events.",
         onboarding_overridable=False,
     )
-    sqlite_vector_enabled: DefaultValue[bool] = default_value(
-        DEFAULT_SQLITE_VECTOR_ENABLED,
-        "Whether SQLite memory-graph storage should load sqlite-vec and maintain a vector index.",
-        onboarding_overridable=False,
-    )
-    sqlite_vector_provider: DefaultValue[str] = default_value(
-        DEFAULT_SQLITE_VECTOR_PROVIDER,
-        "SQLite vector extension provider for memory-graph vector search.",
-        onboarding_overridable=False,
-    )
-    sqlite_vector_require_extension: DefaultValue[bool] = default_value(
-        DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
-        "Whether SQLite memory-graph storage should fail startup if sqlite-vec cannot load.",
-        onboarding_overridable=False,
-    )
 
 
 @dataclass(frozen=True)
@@ -619,11 +618,6 @@ class AgentDefaultValues:
         50,
         "Maximum deduplicated skill descriptions shown in the AgentSkills system-prompt menu; all skills remain activatable.",
         onboarding_overridable=False,
-    )
-    memory_graph_enabled: DefaultValue[bool] = default_value(
-        False,
-        "Whether graph-backed memory infrastructure is enabled.",
-        onboarding_overridable=True,
     )
     memory: DefaultValue[dict[str, Any]] = default_value(
         {
@@ -1034,6 +1028,8 @@ class AgentDefaultValues:
                 "max_preflight_attempts": 2,
                 "max_provider_retry_attempts": 1,
                 "degrade_sections": [
+                    "ambient_live_efforts",
+                    "ambiguity_router_hint",
                     "task_runtime_timing",
                     "domain_topic_recall",
                     "knowledge_recall",
@@ -1127,7 +1123,7 @@ class AgentDefaultValues:
 class EmbeddingDefaultValues:
     provider: DefaultValue[str] = default_value(
         "openai_compatible",
-        "Default embedding provider used when memory graph retrieval is not service-backed.",
+        "Default embedding provider for service-backed embedding requests.",
         onboarding_overridable=True,
     )
     model_id: DefaultValue[Optional[str]] = default_value(
@@ -1300,7 +1296,7 @@ class GatewayDefaultValues:
     )
     storage_warnings_team_step_gb: DefaultValue[int] = default_value(
         5,
-        "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, the memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
+        "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, workspaces/team, and workspaces/agents) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
         onboarding_overridable=False,
     )
     storage_warnings_nearing_limit_percent: DefaultValue[int] = default_value(

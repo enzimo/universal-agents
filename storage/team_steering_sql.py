@@ -76,7 +76,8 @@ _SESSION_COLUMNS = (
     "team_id, person_steering_id, root_task_id, request_id, lead_agent_id, person_ref, "
     "text, attachments_json, replied_message_json, state, holds_sent, direct_forwarded_count, "
     "account_wait_until, hold_until, extension_used, lead_notified_at, lead_message_id, "
-    "decided_at, decided_note, timed_out_at, created_at, updated_at, knowledge_view_json"
+    "decided_at, decided_note, timed_out_at, created_at, updated_at, knowledge_view_json, "
+    "referenced_conversations_json"
 )
 
 _TARGET_COLUMNS = (
@@ -173,6 +174,7 @@ class SteeringSessionRecord:
     created_at: datetime
     updated_at: datetime
     knowledge_view_json: Optional[str] = None
+    referenced_conversations_json: Optional[str] = None
 
     @property
     def attachments(self) -> tuple[dict[str, Any], ...]:
@@ -190,6 +192,13 @@ class SteeringSessionRecord:
     def knowledge_view(self) -> Optional[dict[str, Any]]:
         parsed = _json_loads(self.knowledge_view_json)
         return dict(parsed) if isinstance(parsed, Mapping) else None
+
+    @property
+    def referenced_conversations(self) -> tuple[dict[str, Any], ...]:
+        parsed = _json_loads(self.referenced_conversations_json)
+        if not isinstance(parsed, list):
+            return ()
+        return tuple(dict(item) for item in parsed if isinstance(item, Mapping))
 
     @property
     def has_active_hold(self) -> bool:
@@ -333,6 +342,7 @@ def _row_to_session(row: Any) -> SteeringSessionRecord:
         created_at=_parse_utc(str(row[20])),
         updated_at=_parse_utc(str(row[21])),
         knowledge_view_json=row[22],
+        referenced_conversations_json=row[23] if len(row) > 23 else None,
     )
 
 
@@ -402,10 +412,14 @@ def ensure_team_steering_schema(conn: Any, dialect: SqlDialect) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             knowledge_view_json TEXT,
+            referenced_conversations_json TEXT,
             PRIMARY KEY (team_id, person_steering_id)
         )"""
     )
     ensure_column(conn, TEAM_STEERING_SESSIONS_TABLE, "knowledge_view_json", "TEXT", logger=_LOGGER)
+    ensure_column(
+        conn, TEAM_STEERING_SESSIONS_TABLE, "referenced_conversations_json", "TEXT", logger=_LOGGER
+    )
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_STEERING_SESSIONS_TABLE}_root "
         f"ON {TEAM_STEERING_SESSIONS_TABLE}(team_id, root_task_id, created_at)"
@@ -739,6 +753,7 @@ def insert_steering_session_in_tx(
     attachments: Sequence[Mapping[str, Any]],
     replied_message: Optional[Mapping[str, Any]],
     knowledge_view: Optional[Mapping[str, Any]] = None,
+    referenced_conversations: Sequence[Mapping[str, Any]] = (),
     plan: SteeringSessionPlan,
     now: datetime,
 ) -> tuple[Optional[DurableOutboxEntry], list[DurableOutboxEntry]]:
@@ -758,6 +773,11 @@ def insert_steering_session_in_tx(
     attachments_json = _json_dumps([dict(item) for item in attachments]) if attachments else None
     replied_json = _json_dumps(dict(replied_message)) if replied_message is not None else None
     knowledge_view_json = _json_dumps(dict(knowledge_view)) if knowledge_view is not None else None
+    referenced_conversations_json = (
+        _json_dumps([dict(item) for item in referenced_conversations])
+        if referenced_conversations
+        else None
+    )
     lead_notified_text = now_text if lead_entry is not None else None
     lead_msg_id = lead_entry.message_id if lead_entry is not None else None
 
@@ -767,7 +787,7 @@ def insert_steering_session_in_tx(
                 {p}, {p}, {p}, {p}, {p}, {p},
                 {p}, {p}, {p}, {p}, {p}, {p},
                 {p}, {p}, 0, {p}, {p},
-                NULL, NULL, NULL, {p}, {p}, {p}
+                NULL, NULL, NULL, {p}, {p}, {p}, {p}
             )""",
         (
             team_id,
@@ -789,6 +809,7 @@ def insert_steering_session_in_tx(
             now_text,
             now_text,
             knowledge_view_json,
+            referenced_conversations_json,
         ),
     )
 

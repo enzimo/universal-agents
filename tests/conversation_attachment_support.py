@@ -211,6 +211,7 @@ async def _answer(agent, task_id: str, answer: str) -> None:
         agent_id=agent.id,
         team_id=TEAM,
         named_agent_type="TeamArchitect",
+        agent=agent,
     )
 
 

@@ -594,6 +594,24 @@ each failed message keeps its own Retry. Retry retains the original files and
 destination until that message is accepted, you sign out, delete its chat,
 or close the page.
 
+**Referencing earlier conversations and searching past threads:** in Web Chat,
+you can attach up to five of your own earlier conversations (including pinned,
+snoozed, dismissed, or archived saved-Ask threads) as read-only background for
+a single turn (one message, guidance note, or clarification answer; attached
+threads are sent with that submission and do not stay pinned on later turns). Drag any thread row from
+the left sidebar onto the message box, or type `@` (or click the **@** button
+beside the paperclip) to pick a thread with the keyboard (`ArrowUp`/`ArrowDown`,
+`Enter`/`Tab`, `Escape`). Each attached thread appears above the message box as
+a removable chip showing its title and date. If you open a read-only chat to
+double-check a thread, your chips stay saved and reappear when you return to an
+active chat; slash commands and `?` progress checks leave your chips in the
+composer with a short notice instead of sending them. If a send fails, your
+chips return to the composer, and removing a chip also removes it from **Retry**.
+Each person can only reference their own conversations, and TeamLead also
+maintains an automatic overview of your active delegated work, recent threads,
+Objectives, plans, and schedule issues—and can search across your past
+conversations on demand when you ask about earlier work.
+
 It loads the active thread's newest 50 messages; other threads load when selected. Scroll
 up to load earlier pages, or use **Load earlier messages**. Loading older history
 keeps your reading position, and background replies do not scroll you away.
@@ -1615,8 +1633,7 @@ disappears once it is fixed:
   more than that room) until the whole instance restarts with enough room.
 - **Warning**: something works, but not as configured, for example a
   variable in `team.env` or the container environment that overrides a saved
-  setting or a key saved with `/auth model`, memory search that stopped
-  working, schedules an administrator needs to check, people who may not
+  setting or a key saved with `/auth model`, schedules an administrator needs to check, people who may not
   use the team's model keys and have no model of their own yet, a disk the
   instance uses, or the message server's storage, nearing its limit (80% by
   default), the bundled message server's disk having too little free space

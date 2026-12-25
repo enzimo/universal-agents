@@ -17,7 +17,7 @@ When something behaves differently than its saved setting suggests, or a
 person asks what is wrong with the setup, point administrators to the Status
 page (Settings → Status). It lists, among others, environment variables
 that override saved settings or saved model keys, endpoints without a model
-key, rejected keys, MCP servers that do not load, degraded memory search, and
+key, rejected keys, MCP servers that do not load, and
 message stream size warnings (when any team work or dead-letter stream —
 `UA1_PART_*`, `UA1_POOL_WORK_*`, `UA1_EDGE_WORK_*`, `UA1_TEAM_WORK_*`,
 `UA1_DLQ_*` — or the temporary blob store `OBJ_UA1_BLOBS` reaches
@@ -387,11 +387,16 @@ model before retrying once.
 A model call that stops sending output ends after
 `llm.stream_idle_timeout_seconds` (default 300) without output, or after
 `llm.model_call_timeout_seconds` (default 1800) in total; the task then fails
-over to a fallback model or ends with the model-timeout message. These limits
-and `llm.request_timeout_seconds` are operator settings in the instance
-config (per type under `agent_types.<AgentType>.llm`), not runtime settings.
-If a high reasoning effort keeps hitting the idle limit, tell the person an
-operator can raise it.
+over to a fallback model or ends with the model-timeout message. These limits,
+`llm.request_timeout_seconds`, and the optional `llm.system1.*` reflex-tier
+settings (`enabled`, `provider`, `model_id`, `timeout_ms`,
+`post_turn_timeout_ms`, `worker_compression_timeout_ms`, which fail open when
+unset or slow and are automatically bypassed for people using `/auth model me`
+or personal-only keys)
+are operator settings in the instance config (per type under
+`agent_types.<AgentType>.llm` for request/stream/call timeouts), not runtime
+settings. If a high reasoning effort keeps hitting the idle limit, tell the
+person an operator can raise it.
 
 Do not use runtime settings tools to alter operator-owned security, storage,
 transport, listener/bind, instance-root, or credential settings. If the

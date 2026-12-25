@@ -1451,6 +1451,7 @@ def test_unresolved_fact_summary_and_conversation_window_jobs_fail_at_pickup_cap
         task_status="completed",
         memory_config={},
         trigger="explicit_cue",
+        is_team_lead=True,
         allow_partial=True,
     )
     assert cw_job is not None
@@ -1593,6 +1594,7 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
         task_status="completed",
         memory_config={},
         trigger="explicit_cue",
+        is_team_lead=True,
         allow_partial=True,
     )
     assert fs_ref is not None and cw_ref is not None
@@ -2403,6 +2405,7 @@ def test_expired_claimed_review_jobs_fail_at_pickup_cap_over_ticks(
         task_status="completed",
         memory_config={},
         trigger="explicit_cue",
+        is_team_lead=True,
         allow_partial=True,
     )
     assert cw_job is not None

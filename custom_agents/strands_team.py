@@ -711,20 +711,6 @@ def create_strands_agent(config: dict):
             "backend": config.get("storage_backend", STORAGE_DEFAULTS.backend.value),
             STORAGE_BACKEND_SQLITE: {
                 "path": config.get("storage_sqlite_path") or task_history_db_path,
-                "vector": {
-                    "enabled": config.get(
-                        "storage_sqlite_vector_enabled",
-                        STORAGE_DEFAULTS.sqlite_vector_enabled.value,
-                    ),
-                    "provider": config.get(
-                        "storage_sqlite_vector_provider",
-                        STORAGE_DEFAULTS.sqlite_vector_provider.value,
-                    ),
-                    "require_extension": config.get(
-                        "storage_sqlite_vector_require_extension",
-                        STORAGE_DEFAULTS.sqlite_vector_require_extension.value,
-                    ),
-                },
             },
             STORAGE_BACKEND_POSTGRES: {"dsn": config.get("storage_postgres_dsn")},
         },
@@ -826,15 +812,15 @@ def create_strands_agent(config: dict):
         "prompt_caching": dict(
             config.get("prompt_caching", LLM_DEFAULTS.prompt_caching.value) or {}
         ),
+        "system1": dict(
+            config.get("system1", LLM_DEFAULTS.system1.value) or {}
+        ),
         "llm_failover": dict(
             config.get("llm_failover", LLM_DEFAULTS.failover.value) or {}
         ),
         "conversation_compactor_type": config.get(
             "conversation_compactor_type",
             CONVERSATION_COMPACTION_DEFAULTS.compactor_type.value,
-        ),
-        "memory_graph_enabled": config.get(
-            "memory_graph_enabled", AGENT_DEFAULTS.memory_graph_enabled.value
         ),
         "memory_config": dict(
             config.get("memory_config", AGENT_DEFAULTS.memory.value) or {}
@@ -989,6 +975,9 @@ def create_strands_agent(config: dict):
             "context_compaction_trigger_message_count"
         ),
         "context_compaction_workload_profile": _resolve_agent_workload_profile(config),
+        "context_compaction_workload_profile_explicit": bool(
+            config.get("context_compaction_workload_profile_explicit", False)
+        ),
         "agent_definition_workload_profile": config.get("agent_definition_workload_profile"),
         "context_compaction_max_active_history_tokens": config.get(
             "context_compaction_max_active_history_tokens",

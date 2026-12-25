@@ -34,6 +34,7 @@ from custom_agents.work_ledger import (
     WorkLedgerTaskRow,
     WorkLedgerWaitRow,
     is_task_visible,
+    subtask_target_agent_type,
 )
 from storage.work_ledger_sql import WorkLedgerLabelRow
 from storage.work_ledger_types import LedgerVisibilityScope
@@ -268,9 +269,9 @@ def _format_label_line(
     holder = label_row.metadata.get("holder")
     if isinstance(holder, str) and holder.strip():
         meta_bits.append(f"holder={holder.strip()}")
-    target = label_row.metadata.get("target") or label_row.metadata.get("target_agent_type")
-    if isinstance(target, str) and target.strip():
-        meta_bits.append(f"target={target.strip()}")
+    target = subtask_target_agent_type(label_row.metadata)
+    if target:
+        meta_bits.append(f"target={target}")
     summary = _sanitize_inline(label_row.summary, max_len=100)
     desc = f": {summary}" if summary else ""
     return f"- {prefix}{label_row.label} [{', '.join(meta_bits)}]{desc}"

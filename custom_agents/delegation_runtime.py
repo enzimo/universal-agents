@@ -15,12 +15,23 @@ from functools import partial
 from typing import Any, Optional
 
 from ua_kernel.agent_request_errors import AgentUnreachable
+from custom_agents.context_engine.context_profile import resolve_domain_profile
+from custom_agents.context_engine.worker_handoff import (
+    WorkerHandoffAssemblyError,
+    assemble_worker_handoff_packet,
+    resolve_delegation_lineage,
+)
 from custom_agents.conversation_attachments import (
     AttachmentSelectionError,
     TaskAttachments,
     delegated_files,
     step_request,
 )
+from custom_messages.contracts.worker_handoff_v1 import (
+    HandoffInheritedTaintV1,
+    WorkerHandoffPacketV1,
+)
+from ua_kernel.instance_layout import workspace_scope
 from runtime_settings.message_routing import construct_header
 from storage.task_records import TaskInfo
 from custom_agents.task_transport import (
@@ -40,6 +51,232 @@ from custom_messages.enums import (
     TaskHistoryType,
 )
 from id_generation import new_id
+
+def resolve_request_intent_for_agent(
+    agent: Any,
+    *,
+    root_task_id: str,
+    parent_task_id: Optional[str] = None,
+    work_ledger: Any = None,
+    team_custody_repo: Any = None,
+    fail_on_ledger_error: bool = False,
+) -> tuple[Optional[int], Optional[str]]:
+    """Single shared authoritative intent resolver for both wire ``work.intent`` and ``WorkerHandoffPacketV1``.
+
+    Priority:
+    1. ``team_custody_repo.get_request_intent(team_id, root_task_id)``
+    2. ``work_ledger.get_task(...)`` (checking ``root_task_id`` and ``parent_task_id``)
+    3. Root task's ``problem_statement`` in ``agent.task_manager`` (at version 0)
+    """
+
+    from custom_messages.contracts.routing_v1 import normalize_intent_text
+
+    clean_root = str(root_task_id or "").strip()
+    if not clean_root:
+        return None, None
+    log = getattr(agent, "logger", None)
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    stores = getattr(agent, "stores", None)
+    bridge = getattr(getattr(agent, "protocol1", None), "work_bridge", None)
+    custody_repo = (
+        team_custody_repo
+        or getattr(bridge, "team_custody_repo", None)
+        or (getattr(stores, "team_custody_repository", None) if stores is not None else None)
+    )
+
+    intent_version: Optional[int] = None
+    intent_text: Optional[str] = None
+
+    if custody_repo is not None and team_id and hasattr(custody_repo, "get_request_intent"):
+        try:
+            intent_rec = custody_repo.get_request_intent(team_id, clean_root)
+            if intent_rec is not None:
+                intent_version = max(0, int(intent_rec.version))
+                intent_text = normalize_intent_text(intent_rec.text)
+        except Exception as exc:  # noqa: BLE001
+            if log is not None:
+                log.warning(
+                    "Failed to read custody request intent; falling back to WorkLedger. "
+                    "event=request_intent_custody_read_failed root_task_id=%s error=%s",
+                    clean_root,
+                    exc,
+                )
+
+    if intent_text is None:
+        ledger = work_ledger
+        if ledger is None and bridge is not None and hasattr(bridge, "_work_ledger"):
+            ledger = bridge._work_ledger()
+        if ledger is None:
+            from custom_agents.label_intent import work_ledger_for_agent
+
+            ledger = work_ledger_for_agent(agent)
+        if ledger is not None and callable(getattr(ledger, "get_task", None)):
+            lookup_ids = tuple(dict.fromkeys([clean_root, *( [str(parent_task_id).strip()] if parent_task_id and str(parent_task_id).strip() else [] )]))
+            for tid in lookup_ids:
+                last_exc: Optional[Exception] = None
+                row = None
+                for attempt in range(2):
+                    try:
+                        row = ledger.get_task(tid)
+                        last_exc = None
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                        if attempt == 0:
+                            continue
+                if last_exc is not None:
+                    if log is not None:
+                        log.warning(
+                            "Failed to read WorkLedger intent row. "
+                            "event=worker_handoff_ledger_intent_read_failed store=work_ledger task_id=%s error=%s",
+                            tid,
+                            last_exc,
+                        )
+                    if fail_on_ledger_error:
+                        raise WorkerHandoffAssemblyError(
+                            f"Failed to read WorkLedger task row for {tid}: {last_exc}"
+                        ) from last_exc
+                    continue
+                if row is not None:
+                    row_ver = max(0, int(getattr(row, "intent_version", 0) or 0))
+                    row_text = normalize_intent_text(getattr(row, "intent_text", None) or "")
+                    if row_text and (intent_version is None or row_ver > intent_version or (row_ver == intent_version and intent_text is None)):
+                        intent_version = row_ver
+                        intent_text = row_text
+
+    if intent_text is None:
+        tm = getattr(agent, "task_manager", None)
+        get_info = getattr(tm, "get_task_info", None) if tm is not None else None
+        root_info = get_info(clean_root) if callable(get_info) else None
+        root_stmt = getattr(getattr(root_info, "task", None), "problem_statement", None)
+        if isinstance(root_stmt, str) and root_stmt.strip():
+            intent_version = intent_version if intent_version is not None else 0
+            intent_text = normalize_intent_text(root_stmt)
+
+    return intent_version, intent_text
+
+
+def assemble_handoff_packet_for_agent(
+    agent: Any,
+    *,
+    task: Task,
+    meta: Optional[MessageMeta] = None,
+    parent_task_info: Optional[TaskInfo] = None,
+    target_named_agent_type: Optional[str] = None,
+    prior_handoff_packet: Optional[WorkerHandoffPacketV1] = None,
+    prior_inherited_taint: Optional[HandoffInheritedTaintV1] = None,
+    resolved_root_task_id: Optional[str] = None,
+    resolved_parent_task_id: Optional[str] = None,
+    resolved_intent_version: Optional[int] = None,
+    resolved_intent_text: Optional[str] = None,
+) -> WorkerHandoffPacketV1:
+    """Assemble and lineage-validate a ``WorkerHandoffPacketV1`` from ``agent``'s authoritative stores."""
+
+    from custom_agents.access_runtime import verified_meta_person_id
+    from custom_agents.label_intent import work_ledger_for_agent
+
+    tm = getattr(agent, "task_manager", None)
+    effective_meta = meta or (getattr(parent_task_info, "meta", None) if parent_task_info is not None else None)
+    if resolved_root_task_id and resolved_parent_task_id:
+        root_tid, parent_tid = resolved_root_task_id, resolved_parent_task_id
+    else:
+        root_tid, parent_tid = resolve_delegation_lineage(
+            parent_task_info=parent_task_info,
+            parent_task_id=task.parent_task_id,
+            task=task,
+            meta=effective_meta,
+            task_manager=tm,
+            fail_on_resolver_error=True,
+        )
+
+    parent_task = getattr(parent_task_info, "task", None) if parent_task_info is not None else None
+    parent_packet = getattr(parent_task, "worker_handoff_packet", None) if parent_task is not None else None
+    # Derive verified_person strictly from the verified authority token or schedule run identity
+    # (never trusting unverified gateway_context.canonical_user_id).
+    verified_person = verified_meta_person_id(agent, effective_meta)
+    fallback_packet = parent_packet or prior_handoff_packet
+    objective_id = (
+        getattr(effective_meta, "objective_id", None)
+        or (getattr(parent_task_info.meta, "objective_id", None) if parent_task_info is not None and parent_task_info.meta is not None else None)
+        or (fallback_packet.objective_id if fallback_packet is not None else None)
+    )
+    target_type = (
+        target_named_agent_type
+        or (getattr(effective_meta, "to_named_agent_type", None) if effective_meta is not None else None)
+    )
+    domain_profile = resolve_domain_profile(
+        None,
+        named_agent_type=target_type,
+        is_team_lead=False,
+        handoff_domain_profile=fallback_packet.domain_profile if fallback_packet is not None else None,
+        objective_id=objective_id,
+    ).value
+
+    stores = getattr(agent, "stores", None)
+    durable_scope_fn = getattr(tm, "durable_manager_scope_id", None) if tm is not None else None
+    owner_agent_id = (
+        str(durable_scope_fn() or "").strip()
+        if callable(durable_scope_fn)
+        else ""
+    ) or str(getattr(agent, "id", "") or "").strip() or None
+
+    ledger = work_ledger_for_agent(agent)
+    eff_intent_ver, eff_intent_text = resolved_intent_version, resolved_intent_text
+    if eff_intent_text is None:
+        eff_intent_ver, eff_intent_text = resolve_request_intent_for_agent(
+            agent,
+            root_task_id=root_tid,
+            parent_task_id=parent_tid,
+            work_ledger=ledger,
+            fail_on_ledger_error=True,
+        )
+
+    ws_dir = getattr(agent, "workspace_dir", None)
+    scope = None
+    if isinstance(ws_dir, str) and ws_dir.strip() and verified_person:
+        try:
+            scope = workspace_scope(ws_dir, verified_person)
+        except Exception as exc:  # noqa: BLE001
+            log = getattr(agent, "logger", None)
+            if log is not None:
+                log.warning(
+                    "Could not build WorkspaceScope while assembling worker handoff packet. "
+                    "event=worker_handoff_workspace_scope_failed task_id=%s error=%s",
+                    task.task_id,
+                    exc,
+                )
+
+    packet = assemble_worker_handoff_packet(
+        root_task_id=root_tid,
+        parent_task_id=parent_tid,
+        instructions=str(task.problem_statement or ""),
+        domain_profile=domain_profile,
+        team_id=getattr(agent, "team_id", None),
+        owner_agent_id=owner_agent_id,
+        verified_person=verified_person,
+        objective_id=objective_id,
+        parent_task=parent_task,
+        parent_handoff_packet=parent_packet,
+        prior_handoff_packet=prior_handoff_packet,
+        prior_inherited_taint=prior_inherited_taint,
+        resolved_intent_version=eff_intent_ver,
+        resolved_intent_text=eff_intent_text,
+        work_ledger=ledger,
+        objective_repository=getattr(tm, "objective_repository", None) if tm is not None else None,
+        plan_repository=getattr(tm, "plan_repository", None) if tm is not None else None,
+        artifact_repository=getattr(stores, "artifact_repository", None) if stores is not None else None,
+        conversation_store=getattr(stores, "conversation_store", None) if stores is not None else None,
+        workspace_scope=scope,
+        subtask_attachments=task.attachments or (),
+        logger=getattr(agent, "logger", None),
+    )
+    if packet.root_task_id != root_tid or packet.parent_task_id != parent_tid:
+        raise WorkerHandoffAssemblyError(
+            f"Assembled WorkerHandoffPacketV1 lineage ({packet.root_task_id}, {packet.parent_task_id}) "
+            f"did not match expected ({root_tid}, {parent_tid})."
+        )
+    return packet
+
 
 def _resolve_manager_identity(self) -> tuple[Optional[str], Optional[str]]:
     if self.is_team_lead:
@@ -499,6 +736,34 @@ async def _create_subtask_request(
         if llm_meta
         else None,
     )
+
+    if subtask_meta.manager_escalation is None:
+        try:
+            sub_task_to_create.worker_handoff_packet = await asyncio.to_thread(
+                assemble_handoff_packet_for_agent,
+                self,
+                task=sub_task_to_create,
+                meta=subtask_meta,
+                parent_task_info=parent_task_info,
+                target_named_agent_type=to_named_agent_type_from_llm,
+            )
+        except (WorkerHandoffAssemblyError, ValueError) as exc:
+            self.logger.error(
+                "[%s] Failed to assemble WorkerHandoffPacketV1 for delegated subtask %s: %s",
+                self.id,
+                sub_task_to_create.task_id,
+                exc,
+            )
+            await _record_delegation_subtask_abort(
+                self,
+                failure_phase="handoff_packet_assembly_failed",
+                parent_task_id=parent_task_id,
+                candidate_task_id=sub_task_to_create.task_id,
+                target_named_agent_type=to_named_agent_type_from_llm,
+                target_agent_name=target_agent_name,
+                detail=str(exc),
+            )
+            return None
 
     # Add subtask to TaskManager
     task_info = await self.task_manager.operations_runtime.run(

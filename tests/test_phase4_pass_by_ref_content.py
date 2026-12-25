@@ -824,6 +824,7 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
     assert sent_delegations[1]["root_request_blob_ref"] == ref1
 
     # C03/C38: materializing a short root task for delegation omits knowledge_view from root_request.json.
+    from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
     from custom_messages.contracts.knowledge_view_v1 import KnowledgeView, KnowledgeViewSelection
 
     kv = KnowledgeView(
@@ -841,6 +842,7 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
             task_type=MessageMetaType.REQUEST,
             problem_statement="Check EU Q4 revenue.",
             knowledge_view=kv,
+            referenced_conversations=[ConversationReferenceV1(conversation_id="conv_private_ref")],
         ),
         meta=root_kv_meta,
     )
@@ -870,9 +872,11 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
     assert ref_kv is not None
     raw_kv_blob = json.loads((await blobs.get(ref_kv, max_bytes=1024 * 1024)).decode("utf-8"))
     assert "knowledge_view" not in raw_kv_blob
+    assert "referenced_conversations" not in raw_kv_blob
     decoded_kv_root = await decode_root_request_blob(blobs, ref_kv)  # type: ignore[arg-type]
     assert decoded_kv_root.instructions == "Check EU Q4 revenue."
     assert decoded_kv_root.knowledge_view is None
+    assert decoded_kv_root.referenced_conversations is None
 
 
 def test_c22_oversized_delegation_and_open_forward_subtask_fail_during_turn_validation(

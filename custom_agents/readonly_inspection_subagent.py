@@ -90,6 +90,7 @@ READONLY_SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset(
         "get_conversation_turns",
         "get_conversation_summary",
         "get_conversation_context_slice",
+        "search_past_threads",
         "list_context_epochs",
         "get_context_epoch",
         "read_memory_facts",
@@ -405,6 +406,21 @@ def _classify_inner_call_taint(
         if is_ext:
             return True, [f"readonly_subagent:{src}" for src in sources]
         return False, []
+    if tool_name in ("search_past_threads", "get_conversation_turns"):
+        classified_result = (
+            tool_value
+            if ok
+            else {"status": "error", "content": [{"text": str(tool_value)}]}
+        )
+        is_ext, sources = classify_tool_call(
+            tool_name,
+            tool_input=tool_input,
+            tool_result=classified_result,
+            known_mcp_prefixes=known_mcp_prefixes,
+        )
+        if is_ext:
+            return True, [f"readonly_subagent:{src}" for src in sources]
+        return False, []
     is_ext, sources = classify_tool_call(
         tool_name,
         tool_input=tool_input,
@@ -594,9 +610,10 @@ class _ReadonlyProxyTool(AgentTool):
             + session.last_step_input_tokens
             + session.pending_step_result_tokens
         )
+        token_wrapup_threshold = int(session.limits.max_total_tokens * _TOKEN_WRAPUP_RATIO)
         if (
             session.run.steps >= session.limits.max_steps - 1
-            or projected_after_result >= session.limits.max_total_tokens
+            or projected_after_result >= token_wrapup_threshold
         ):
             rendered_text = (
                 rendered_text

@@ -39,6 +39,7 @@ from runtime_settings.appearance import OnboardingAppearanceSettings, UISettings
 from runtime_settings.models import (
     OpenAICodexSettings,
     PromptCachingSettings,
+    System1Settings,
     XAIOAuthSettings,
 )
 from runtime_settings.security import SecurityLayerSettings, normalize_security_layer_mode
@@ -84,7 +85,6 @@ from ua_kernel.model_request_options import (
 LOGGER = logging.getLogger(__name__)
 
 AGENT_RUNTIME_TEMPLATE_KEYS = {
-    "memory_graph_enabled",
     "max_queued_top_level_tasks",
     "task_queue_warning_threshold",
     "subtask_timeout_seconds",
@@ -240,6 +240,9 @@ class OnboardingTemplate:
     llm_prompt_caching: dict[str, Any] = field(
         default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.prompt_caching.value)
     )
+    llm_system1: dict[str, Any] = field(
+        default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.system1.value)
+    )
     llm_failover: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.failover.value))
     embedding_provider: Optional[str] = EMBEDDING_DEFAULTS.provider.value
     embedding_model_id: Optional[str] = EMBEDDING_DEFAULTS.model_id.value
@@ -348,6 +351,12 @@ def load_base_onboarding_template(base_config_path: str | None) -> OnboardingTem
             _deep_merge_dict(
                 LLM_DEFAULTS.prompt_caching.value,
                 cfg.get("llm.prompt_caching", {}) or {},
+            )
+        ).model_dump(mode="json"),
+        llm_system1=System1Settings.model_validate(
+            _deep_merge_dict(
+                LLM_DEFAULTS.system1.value,
+                cfg.get("llm.system1", {}) or {},
             )
         ).model_dump(mode="json"),
         llm_failover=copy.deepcopy(cfg.get("llm.failover", LLM_DEFAULTS.failover.value) or {}),
@@ -568,7 +577,6 @@ def normalize_onboarding_answers(raw_answers: Mapping[str, Any], template: Any) 
     )
     activity_collector = ActivityCollectorSettings.model_validate(activity_collector_payload)
     startup_agents = _normalize_startup_agents(raw_answers)
-    template_agent = getattr(template, "agent", None)
     model_id = resolve_onboarding_model_id(
         model_provider,
         raw_answers.get("model_id") or raw_answers.get("runtime_model"),
@@ -648,7 +656,10 @@ def normalize_onboarding_answers(raw_answers: Mapping[str, Any], template: Any) 
         "llm_failover": llm_failover,
         "embedding_enabled": _bool_value(
             raw_answers.get("embedding_enabled"),
-            bool(getattr(template_agent, "memory_graph_enabled", False)),
+            embedding_is_configured(
+                template.embedding_api_base,
+                template.embedding_provider,
+            ),
         ),
         "embedding_provider": str(answer_or_template("embedding_provider", template, "embedding_provider", "") or "").strip(),
         "embedding_model_id": str(answer_or_template("embedding_model_id", template, "embedding_model_id", "") or "").strip(),
@@ -1190,6 +1201,9 @@ def _apply_template_llm(config: GatewayInstanceConfig, template: OnboardingTempl
     config.llm.prompt_caching = PromptCachingSettings.model_validate(
         copy.deepcopy(template.llm_prompt_caching or LLM_DEFAULTS.prompt_caching.value)
     )
+    config.llm.system1 = System1Settings.model_validate(
+        copy.deepcopy(template.llm_system1 or LLM_DEFAULTS.system1.value)
+    )
     config.llm.failover = copy.deepcopy(template.llm_failover or LLM_DEFAULTS.failover.value)
 
 
@@ -1259,8 +1273,8 @@ def _apply_answers_to_config(config: GatewayInstanceConfig, answers: Mapping[str
             copy.deepcopy(answers["llm_prompt_caching"])
         )
     config.llm.failover = copy.deepcopy(answers.get("llm_failover") or LLM_DEFAULTS.failover.value)
-    config.agent.memory_graph_enabled = bool(answers.get("embedding_enabled", False))
-    if config.agent.memory_graph_enabled:
+    embedding_enabled = bool(answers.get("embedding_enabled", False))
+    if embedding_enabled:
         config.embedding.provider = str(answers.get("embedding_provider") or "").strip() or None
         config.embedding.model_id = str(answers.get("embedding_model_id") or "").strip() or None
         config.embedding.api_base = str(answers.get("embedding_api_base") or "").strip() or None
@@ -1468,6 +1482,14 @@ def _optional_float_value(value: Any, default: float | None = None) -> float | N
 
 def _value_or_default(raw: Any, default: Any) -> Any:
     return default if raw is None else raw
+
+
+def embedding_is_configured(api_base: Any, provider: Any = None) -> bool:
+    """Return True when an embedding endpoint or local embedding provider is configured."""
+
+    if bool(str(api_base or "").strip()):
+        return True
+    return str(provider or "").strip().lower() == "local"
 
 
 def _bool_value(value: Any, default: bool) -> bool:

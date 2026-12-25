@@ -31,6 +31,7 @@ from storage.thread_record_sql import (
     ThreadRoutingContext,
 )
 from storage.work_ledger_sql import (
+    PersonSubtaskLedgerRecord,
     WorkLedgerApplyResult,
     WorkLedgerChanges,
     WorkLedgerEventRow,
@@ -280,6 +281,7 @@ class RuntimeStateStore:
         first: bool,
         expect_existing: bool,
         replay_admission: ReplayAdmission,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
         """Atomically record a protocol 1 replay entry and persist a deferred message (C03, C41)."""
 
@@ -293,6 +295,7 @@ class RuntimeStateStore:
             first=first,
             expect_existing=expect_existing,
             replay_admission=replay_admission,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def remove_deferred_messages(
@@ -620,6 +623,51 @@ class RuntimeStateStore:
     ) -> List[WorkLedgerTaskRow]:
         return self._repository.list_work_ledger_tasks(
             team_id=team_id, owner_agent_id=owner_agent_id, open_only=open_only
+        )
+
+    def list_work_ledger_tasks_for_person(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: str,
+        completed_since_utc: str,
+        limit: int = 8,
+    ) -> List[WorkLedgerTaskRow]:
+        return self._repository.list_work_ledger_tasks_for_person(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            person_ref=person_ref,
+            completed_since_utc=completed_since_utc,
+            limit=limit,
+        )
+
+    def list_work_ledger_subtask_labels_for_person(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: str,
+        completed_since_utc: str,
+        limit: int = 8,
+    ) -> List[PersonSubtaskLedgerRecord]:
+        return self._repository.list_work_ledger_subtask_labels_for_person(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            person_ref=person_ref,
+            completed_since_utc=completed_since_utc,
+            limit=limit,
+        )
+
+    def open_scheduled_run_problem_ids(
+        self,
+        *,
+        team_id: str,
+        schedule_ids: Sequence[str],
+    ) -> frozenset[str]:
+        return self._repository.open_scheduled_run_problem_ids(
+            team_id=team_id,
+            schedule_ids=schedule_ids,
         )
 
     def list_work_ledger_visible_task_ids(

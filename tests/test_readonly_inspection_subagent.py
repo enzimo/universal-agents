@@ -499,6 +499,47 @@ def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
     assert all(not c.get("refused") for c in growing_run.inner_calls)
     assert len(growing_run.inner_calls) == 2
 
+    # 4c2. Near-miss projected usage (5K, 7K, 9K, 11K input tokens with ~1.5K-token reads under 32K budget)
+    #      triggers wrap-up at 85% (27.2K) instead of waiting until 100% and stalling with an empty summary.
+    (alice_scope.home / "medium.txt").write_text("M" * 6_000, encoding="utf-8")
+    near_miss_model = _WrapupAwareModel(
+        [
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "medium.txt"}}],
+                "usage": {"inputTokens": 5_000, "outputTokens": 100, "totalTokens": 5_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "medium.txt"}}],
+                "usage": {"inputTokens": 7_000, "outputTokens": 100, "totalTokens": 7_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "medium.txt"}}],
+                "usage": {"inputTokens": 9_000, "outputTokens": 100, "totalTokens": 9_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "medium.txt"}}],
+                "usage": {"inputTokens": 11_000, "outputTokens": 100, "totalTokens": 11_100},
+            },
+        ]
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        near_miss_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Scan medium file near token cap",
+                allowed_tools=["file_read"],
+                caller_tool_stop=caller_stop,
+                model_override=near_miss_model,
+            )
+        )
+    assert near_miss_run.status == "success"
+    assert near_miss_run.stopped is None
+    assert "Cited summary from notes.txt" in near_miss_run.summary
+    assert all(not c.get("refused") for c in near_miss_run.inner_calls)
+    assert len(near_miss_run.inner_calls) == 3
+
     # 4d. If a model ignores wrap-up and still hits max_steps after emitting text, return status='partial'.
     partial_model = _ScriptedSubagentModel(
         [
@@ -1244,6 +1285,90 @@ def test_select_subagent_model_caches_team_upkeep_model_and_invalidates_on_gener
         fourth = _select_subagent_model(agent, caller_sa)
         assert fourth is third
         assert len(built_instances) == 2
+
+
+def test_search_past_threads_allowed_in_readonly_subagent_and_propagates_taint() -> None:
+    """search_past_threads is in READONLY_SUBAGENT_ALLOWED_TOOLS and subagent taint classification tracks clean vs tainted results."""
+    from custom_agents.readonly_inspection_subagent import (
+        READONLY_SUBAGENT_ALLOWED_TOOLS,
+        _classify_inner_call_taint,
+    )
+    from custom_agents.turn_provenance import classify_tool_call
+
+    assert "search_past_threads" in READONLY_SUBAGENT_ALLOWED_TOOLS
+    assert "get_conversation_turns" in READONLY_SUBAGENT_ALLOWED_TOOLS
+
+    clean_res = json.dumps(
+        {
+            "returned": 1,
+            "external_content_tainted": False,
+            "tainted_conversation_ids": [],
+            "threads": [{"conversation_id": "conv_a", "external_content_tainted": False}],
+        }
+    )
+    assert _classify_inner_call_taint(
+        "search_past_threads", tool_input={"query": "a"}, tool_value=clean_res, ok=True, known_mcp_prefixes=()
+    ) == (False, [])
+
+    tainted_res = json.dumps(
+        {
+            "returned": 1,
+            "external_content_tainted": True,
+            "tainted_conversation_ids": ["conv_b"],
+            "threads": [{"conversation_id": "conv_b", "external_content_tainted": True}],
+        }
+    )
+    is_tainted, srcs = _classify_inner_call_taint(
+        "search_past_threads", tool_input={"query": "b"}, tool_value=tainted_res, ok=True, known_mcp_prefixes=()
+    )
+    assert is_tainted is True
+    assert any("conv_b" in s for s in srcs)
+
+    # Outer inspect_with_subagent classification trusts clean inner search_past_threads / get_conversation_turns
+    # and propagates taint when inner call is tainted.
+    clean_outer = {
+        "status": "success",
+        "external_content_tainted": False,
+        "taint_sources": [],
+        "inner_calls": [
+            {"tool": "search_past_threads", "ok": True, "refused": False, "tainted": False},
+            {"tool": "get_conversation_turns", "ok": True, "refused": False, "tainted": False},
+        ],
+    }
+    assert classify_tool_call("inspect_with_subagent", tool_result=clean_outer) == (False, [])
+
+    tainted_outer = {
+        "status": "success",
+        "external_content_tainted": True,
+        "taint_sources": ["readonly_subagent:search_past_threads:conv_b"],
+        "inner_calls": [
+            {"tool": "search_past_threads", "ok": True, "refused": False, "tainted": True},
+        ],
+    }
+    outer_tainted, outer_srcs = classify_tool_call("inspect_with_subagent", tool_result=tainted_outer)
+    assert outer_tainted is True
+    assert "readonly_subagent:search_past_threads:conv_b" in outer_srcs
+
+    # Failed search_past_threads / get_conversation_turns reads stay clean,
+    # while failed inspect_tool_result_artifact calls remain fail-closed.
+    assert _classify_inner_call_taint(
+        "search_past_threads", tool_input={"query": "x"}, tool_value="Permission denied", ok=False, known_mcp_prefixes=()
+    ) == (False, [])
+    assert _classify_inner_call_taint(
+        "get_conversation_turns",
+        tool_input={"conversation_id": "conv_x"},
+        tool_value="Conversation not found",
+        ok=False,
+        known_mcp_prefixes=(),
+    ) == (False, [])
+    art_tainted, art_srcs = _classify_inner_call_taint(
+        "inspect_tool_result_artifact",
+        tool_input={"manifest_path": "/tmp/m.json"},
+        tool_value="Read failed",
+        ok=False,
+        known_mcp_prefixes=(),
+    )
+    assert art_tainted is True and art_srcs
 
 
 

@@ -597,10 +597,13 @@ class TeamAccessRequestService:
             raw_sched = getattr(verified.authority.token, "schedule_id", None)
             if isinstance(raw_sched, str) and raw_sched.strip():
                 schedule_id = raw_sched.strip()
-        conversation_id = (
-            (custody_row.conversation_id if custody_row is not None else None)
-            or (root_row.conversation_id if root_row is not None else None)
-        )
+        from ua_kernel.context_profile_constants import WORKER_CONVERSATION_PREFIX
+
+        root_conv = root_row.conversation_id if root_row is not None else None
+        custody_conv = custody_row.conversation_id if custody_row is not None else None
+        if isinstance(custody_conv, str) and custody_conv.startswith(WORKER_CONVERSATION_PREFIX):
+            custody_conv = None
+        conversation_id = root_conv or custody_conv
 
         # C31: Crash-retry recovery. If replay was NOT yet recorded but submit() already persisted
         # AccessRequestV1 before an outbox commit failure, rebuild and enqueue the exact replies

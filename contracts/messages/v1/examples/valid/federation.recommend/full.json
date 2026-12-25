@@ -1,5 +1,5 @@
 {
-  "protocol": "1.6",
+  "protocol": "1.8",
   "kind": "federation.recommend",
   "message_id": "01928f3a-7b2c-7820-8000-000000000820",
   "idempotency_key": "federation.recommend:37xOjRmIT7HViXsbx8x2ijd2lwMaf-1XblrGPLm0bTs",
@@ -28,5 +28,5 @@
     "summary": "Partner installation matches expected team scope"
   },
   "body_digest": "CKGepiUX7U094_Hz2rGXJgYCa32V9FQYloyWg4VubXA",
-  "signature": "x6pZ4DVC1unyS98-7KNDTb4Y_eGSaeFA-vi87YXkr9i07FAnOaSjzHDWGBh6WsSDw0iGyJkXsKuKmcdRJoGOBQ"
+  "signature": "T28wJw1cVJ06SaMZ7sXmH5l1nJDO9ofdm1az8i30y0nlvUrRz9EQLmiI-UskLfKVSj6UuA5RVVbl8VmrbwMIBw"
 }

@@ -5106,6 +5106,7 @@ class TeamCustodyRepository:
         attachments: Sequence[Mapping[str, Any]],
         replied_message: Optional[Mapping[str, Any]],
         knowledge_view: Optional[Mapping[str, Any]] = None,
+        referenced_conversations: Sequence[Mapping[str, Any]] = (),
         command_outcome: CommandOutcome,
         now: datetime,
         plan_builder: Callable[[TeamTaskCustodyRecord, Sequence[TeamTaskCustodyRecord]], SteeringSessionPlan],
@@ -5145,6 +5146,7 @@ class TeamCustodyRepository:
                     attachments=attachments,
                     replied_message=replied_message,
                     knowledge_view=knowledge_view,
+                    referenced_conversations=referenced_conversations,
                     plan=plan,
                     now=now,
                 )

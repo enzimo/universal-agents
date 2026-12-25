@@ -1024,7 +1024,13 @@ class SchedulesSection:
     #     ScheduleKindDefaultV1) carrying team-wide schedule_kind -> target_agent_type defaults.
     # 12: Protocol 1.4 adds optional Task.knowledge_view (custom_messages.contracts.knowledge_view_v1)
     #     on ScheduledMessage's payload Task; v11 exports omit it and default to None.
-    schema_version: ClassVar[int] = 12
+    # 13: Protocol 1.7 adds optional Task.referenced_conversations
+    #     (custom_messages.contracts.conversation_reference_v1) on ScheduledMessage's payload Task;
+    #     v11 and v12 exports omit it and default to [].
+    # 14: Protocol 1.8 adds optional Task.worker_handoff_packet
+    #     (custom_messages.contracts.worker_handoff_v1) on ScheduledMessage's payload Task;
+    #     v11, v12, and v13 exports omit it and default to None.
+    schema_version: ClassVar[int] = 14
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = ScheduleTransferRecordV2
@@ -1074,16 +1080,39 @@ class SchedulesSection:
 __all__ = ["SchedulesSection"]
 
 
-def _upgrade_schedules_v11_to_v12(records: SectionRecords) -> SectionRecords:
-    """Convert version 11 schedule records (v0.10.0) to version 12.
+def _upgrade_schedules_v11_to_v14(records: SectionRecords) -> SectionRecords:
+    """Convert version 11 schedule records (v0.10.0) to version 14.
 
-    V12 added optional ``Task.knowledge_view`` (omitted in v11 exports, defaulting to ``None``).
+    V12 added optional ``Task.knowledge_view`` (defaulting to ``None``), V13 added
+    optional ``Task.referenced_conversations`` (defaulting to ``[]``), and V14 added
+    optional ``Task.worker_handoff_packet`` (defaulting to ``None``).
     """
 
     return list(records)
 
 
-SECTION_UPGRADES[(SchedulesSection.name, 11, SchedulesSection.schema_version)] = _upgrade_schedules_v11_to_v12
+def _upgrade_schedules_v12_to_v14(records: SectionRecords) -> SectionRecords:
+    """Convert version 12 schedule records (v0.11.0) to version 14.
+
+    V13 added optional ``Task.referenced_conversations`` (defaulting to ``[]``) and V14 added
+    optional ``Task.worker_handoff_packet`` (defaulting to ``None``).
+    """
+
+    return list(records)
+
+
+def _upgrade_schedules_v13_to_v14(records: SectionRecords) -> SectionRecords:
+    """Convert version 13 schedule records to version 14.
+
+    V14 added optional ``Task.worker_handoff_packet`` (omitted in v13 exports, defaulting to ``None``).
+    """
+
+    return list(records)
+
+
+SECTION_UPGRADES[(SchedulesSection.name, 11, SchedulesSection.schema_version)] = _upgrade_schedules_v11_to_v14
+SECTION_UPGRADES[(SchedulesSection.name, 12, SchedulesSection.schema_version)] = _upgrade_schedules_v12_to_v14
+SECTION_UPGRADES[(SchedulesSection.name, 13, SchedulesSection.schema_version)] = _upgrade_schedules_v13_to_v14
 
 # Under a new team id (team_transfer.schedule_team_ids).
 TEAM_ID_RENAMES[SchedulesSection.name] = renamed_schedules

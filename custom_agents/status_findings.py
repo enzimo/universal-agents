@@ -27,7 +27,6 @@ def agent_status_findings(agent: Any) -> list[StatusFindingV1]:
     agent_type = str(getattr(agent, "named_agent_type", "") or "agent")
     findings: list[StatusFindingV1] = []
     for check in (
-        _memory_graph,
         _skill_catalog,
         _mcp_servers,
         _stale_schedules,
@@ -62,23 +61,6 @@ def _stopped_receivers(agent: Any, agent_type: str) -> list[StatusFindingV1]:
     return [
         stopped_receiver_finding(receiver, source=f"{agent_type} ({name})")
         for receiver in adapter.stopped_receivers()
-    ]
-
-
-def _memory_graph(agent: Any, agent_type: str) -> list[StatusFindingV1]:
-    reason = str((agent.stores.memory_graph_degraded_reason if agent.stores.memory_graph_degraded_reason is not None else "") or "")
-    if not reason:
-        return []
-    return [
-        StatusFindingV1(
-            finding_id=f"memory_graph_degraded:{agent_type}",
-            severity=StatusSeverity.WARNING,
-            title=f"Memory search is not working for {agent_type}",
-            summary="The agent works, but cannot search or add to its long-term memory until this is fixed.",
-            action="Check the embedding service settings (embedding.*) and its key on /auth model.",
-            source=agent_type,
-            details=reason,
-        )
     ]
 
 

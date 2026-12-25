@@ -21,6 +21,7 @@ from custom_messages.records.task_results import TaskResultUpdate
 import asyncio
 import inspect
 import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Awaitable, Callable, Optional, Union
@@ -557,6 +558,11 @@ def _history_has_credential_event(
     )
 
 
+PEER_QUESTION_RETRY_INITIAL_DELAY_SECONDS = 15.0
+PEER_QUESTION_RETRY_MAX_DELAY_SECONDS = 60.0
+PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS = 4
+
+
 def _fetch_archived_task_history(get_entries: Any, parent_task_id: str) -> Any:
     try:
         sig = inspect.signature(get_entries)
@@ -918,6 +924,7 @@ async def handle_secure_credential_collection_result(
                 publish=getattr(self, "_publish_turn_outbound", None),
                 agent_name=getattr(self, "name", None),
                 schedule_background=background_compaction_scheduler_for_agent(self),
+                agent=self,
             )
             await self.notify_context_after_turn(
                 task_info=parent_task_info,
@@ -960,6 +967,7 @@ async def handle_secure_credential_collection_result(
                 named_agent_type=self.named_agent_type,
                 summary_generator=self.stores.conversation_summary_generator,
                 schedule_background=background_compaction_scheduler_for_agent(self),
+                agent=self,
             )
             await self.notify_context_after_turn(
                 task_info=parent_task_info,
@@ -1019,6 +1027,131 @@ async def handle_secure_credential_collection_result(
     )
 
 
+async def _resolve_inbound_peer_query_context(
+    self: Any,
+    task_query_msg: TaskQuery,
+    incoming_msg_header: MessageHeader,
+    incoming_msg_meta: MessageMeta,
+) -> tuple[bool, MessageMeta, Optional[str]]:
+    """Resolve verified inbound peer-question metadata and this worker's own active local task id."""
+
+    if task_query_msg.query_type != MessageMetaType.REQUEST:
+        return False, incoming_msg_meta, None
+    from custom_agents.protocol1_delegation import (
+        load_trusted_peer_question_metadata,
+        sanitize_wire_peer_edge,
+    )
+
+    peer_edge_meta = getattr(incoming_msg_meta, "peer_edge", None)
+    trusted_peer = await asyncio.to_thread(
+        load_trusted_peer_question_metadata,
+        self,
+        question_id=task_query_msg.task_query_id,
+    )
+    is_peer_req = isinstance(peer_edge_meta, dict) and bool(peer_edge_meta.get("answering_peer_question"))
+    effective_meta = incoming_msg_meta
+    preferred_local_id = (
+        str(trusted_peer.get("local_task_id") or "").strip() or None
+        if isinstance(trusted_peer, dict)
+        else None
+    )
+    if not is_peer_req and isinstance(trusted_peer, dict) and isinstance(trusted_peer.get("peer_edge"), dict):
+        restored_edge = {
+            **sanitize_wire_peer_edge(trusted_peer["peer_edge"], swap_endpoints=False),
+            "answering_peer_question": True,
+            "sender_agent_id": str(
+                trusted_peer.get("sender_agent_id")
+                or getattr(incoming_msg_header, "from_agent_id", "")
+                or ""
+            ),
+            "asking_task_id": str(
+                trusted_peer.get("asking_task_id") or task_query_msg.parent_task_id or ""
+            ),
+            "purpose_type": str(trusted_peer.get("purpose_type") or "input"),
+        }
+        effective_meta = incoming_msg_meta.model_copy(update={"peer_edge": restored_edge}, deep=True)
+        peer_edge_meta = restored_edge
+        is_peer_req = True
+    if not is_peer_req:
+        return False, incoming_msg_meta, None
+
+    root_id = str((peer_edge_meta or {}).get("root_task_id") or "").strip()
+    local_task_id: Optional[str] = None
+    if root_id:
+        active_local = await self.task_manager.operations_runtime.run(
+            self.task_manager.list_tasks_for_root,
+            root_id,
+            active_only=True,
+        )
+        if preferred_local_id:
+            for info in active_local or ():
+                if info.task.task_id == preferred_local_id:
+                    local_task_id = preferred_local_id
+                    break
+        if local_task_id is None and active_local:
+            local_task_id = active_local[0].task.task_id
+    return True, effective_meta, local_task_id
+
+
+def _has_existing_peer_reply_outbox_action(task_manager: Any, question_id: str) -> bool:
+    """Return True if an active or completed peer-reply outbox action already exists for ``question_id``."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid or task_manager is None:
+        return False
+    exec_state = getattr(task_manager, "execution_state", None)
+    outbox = getattr(exec_state, "turn_action_outbox", None) if exec_state is not None else None
+    if not isinstance(outbox, Mapping):
+        return False
+    for record in outbox.values():
+        payload = getattr(record, "payload_json", None)
+        peer_ctx = payload.get("peer_question_context") if isinstance(payload, Mapping) else None
+        if not isinstance(peer_ctx, Mapping):
+            continue
+        if str(peer_ctx.get("question_id") or "").strip() != clean_qid:
+            continue
+        status = str(getattr(record, "status", "") or "").strip().lower()
+        if status != "failed":
+            return True
+    return False
+
+
+async def _peer_question_already_handled(self: Any, question_id: str) -> bool:
+    """Return True when a saved peer question is already answered/closed or owns a reply outbox batch."""
+
+    from custom_agents.protocol1_delegation import load_trusted_peer_question_metadata
+
+    stored = await asyncio.to_thread(
+        load_trusted_peer_question_metadata,
+        self,
+        question_id=question_id,
+    )
+    if isinstance(stored, Mapping):
+        state = str(stored.get("state") or "").strip().lower()
+        if state in {"answered", "closed"}:
+            self.logger.info(
+                "Skipped already-settled peer TaskQuery replay. "
+                "event=peer_question_already_settled agent_id=%s question_id=%s state=%s",
+                self.id,
+                question_id,
+                state,
+            )
+            return True
+    has_batch = await self.task_manager.operations_runtime.run(
+        partial(_has_existing_peer_reply_outbox_action, self.task_manager),
+        question_id,
+    )
+    if has_batch:
+        self.logger.info(
+            "Skipped peer TaskQuery replay because a peer-reply outbox batch already exists. "
+            "event=peer_question_reply_batch_exists agent_id=%s question_id=%s",
+            self.id,
+            question_id,
+        )
+        return True
+    return False
+
+
 async def _handle_task_query_message(
     self: Any,
     task_query_msg: TaskQuery,
@@ -1028,7 +1161,37 @@ async def _handle_task_query_message(
     from_runtime_mailbox: bool = False,
     message_stored_at: Optional[datetime] = None,
 ) -> None:
-    """Handle a TaskQuery as the handling of its parent task (``runtime_context.task_work``)."""
+    """Handle a TaskQuery as the handling of its parent task (or local root task for peer questions)."""
+
+    is_peer_req, resolved_meta, local_task_id = await _resolve_inbound_peer_query_context(
+        self,
+        task_query_msg,
+        incoming_msg_header,
+        incoming_msg_meta,
+    )
+    if is_peer_req:
+        if await _peer_question_already_handled(self, task_query_msg.task_query_id):
+            return
+        if not local_task_id:
+            self.logger.warning(
+                "[%s] Discarded inbound peer TaskQuery %s because no active local task remains for root_task_id=%s.",
+                self.id,
+                task_query_msg.task_query_id,
+                (getattr(resolved_meta, "peer_edge", None) or {}).get("root_task_id", "-"),
+            )
+            return
+        with TURN_CONTEXT_PORT.require().task_work(local_task_id) as work:
+            work.peer_answer_turn = True
+            await _handle_task_query_for_parent(
+                self,
+                task_query_msg,
+                incoming_msg_header,
+                resolved_meta,
+                from_runtime_mailbox=from_runtime_mailbox,
+                message_stored_at=message_stored_at,
+                peer_local_task_id=local_task_id,
+            )
+        return
 
     with TURN_CONTEXT_PORT.require().task_work(task_query_msg.parent_task_id):
         await _handle_task_query_for_parent(
@@ -1049,6 +1212,7 @@ async def _handle_task_query_for_parent(
     *,
     from_runtime_mailbox: bool = False,
     message_stored_at: Optional[datetime] = None,
+    peer_local_task_id: Optional[str] = None,
 ):
     """
     Receives and handles a TaskQuery message.
@@ -1095,6 +1259,225 @@ async def _handle_task_query_for_parent(
     parent_task_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, parent_task_id
     )
+    if task_query_msg.query_type == MessageMetaType.REQUEST:
+        is_peer_req, resolved_meta, resolved_local_id = await _resolve_inbound_peer_query_context(
+            self,
+            task_query_msg,
+            incoming_msg_header,
+            incoming_msg_meta,
+        )
+        if is_peer_req:
+            if await _peer_question_already_handled(self, task_query_msg.task_query_id):
+                return
+            effective_local_id = peer_local_task_id or resolved_local_id
+            peer_edge_meta = getattr(resolved_meta, "peer_edge", None) or {}
+            root_id = str(peer_edge_meta.get("root_task_id") or "").strip()
+            if not effective_local_id:
+                self.logger.warning(
+                    "[%s] Discarded inbound peer TaskQuery %s because no active local task remains for root_task_id=%s.",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    root_id or "-",
+                )
+                return
+            from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+            from custom_agents.protocol1_delegation import peer_question_retry_remaining_seconds
+            from ua_kernel.turn_errors import PeerQuestionRetryDeferred
+
+            remaining_delay = await asyncio.to_thread(
+                peer_question_retry_remaining_seconds,
+                self,
+                question_id=task_query_msg.task_query_id,
+            )
+            if remaining_delay > 0.0:
+                try:
+                    PENDING_WORK_RUNTIME_PORT.require().schedule_peer_retry_wake(
+                        self, remaining_delay
+                    )
+                except Exception as wake_exc:  # noqa: BLE001
+                    self.logger.debug(
+                        "Skipped scheduling deferred wake for peer question backoff: %s",
+                        wake_exc,
+                    )
+                raise PeerQuestionRetryDeferred(
+                    delay_seconds=remaining_delay,
+                    message=f"Peer question {task_query_msg.task_query_id} waiting for retry deadline",
+                )
+            peer_ledger = getattr(self, "peer_exchange_ledger", None)
+            if peer_ledger is not None and root_id:
+                peer_ledger.record_question(
+                    root_task_id=root_id,
+                    question_id=task_query_msg.task_query_id,
+                    sender_agent_id=str(
+                        peer_edge_meta.get("sender_agent_id")
+                        or getattr(incoming_msg_header, "from_agent_id", "")
+                        or ""
+                    ),
+                    sender_agent_type=str(peer_edge_meta.get("sender_agent_type") or ""),
+                    target_agent_id=str(getattr(self, "id", "") or ""),
+                    target_agent_type=str(
+                        peer_edge_meta.get("target_agent_type")
+                        or getattr(self, "named_agent_type", "")
+                        or ""
+                    ),
+                    question_text=str(task_query_msg.message or ""),
+                    purpose=str(peer_edge_meta.get("purpose_type") or "input"),
+                    topology=str(peer_edge_meta.get("topology") or "all_peers"),
+                    finding_refs=peer_edge_meta.get("finding_refs") or (),
+                )
+            self.logger.info(
+                "[%s] Processing verified peer TaskQuery REQUEST %s under worker_peer profile "
+                "(root_task_id=%s local_task_id=%s).",
+                self.id,
+                task_query_msg.task_query_id,
+                root_id or "-",
+                effective_local_id,
+            )
+            try:
+                peer_return_query: TaskQuery = await self.process_llm_interaction(
+                    msg_content=task_query_msg,
+                    msg_header=incoming_msg_header,
+                    msg_meta=resolved_meta,
+                )
+            except TurnActionRecoveryScheduled:
+                self.logger.info(
+                    "Peer question reply failed transiently and was scheduled for automatic outbox retry. "
+                    "event=peer_question_reply_retry_scheduled agent_id=%s question_id=%s local_task_id=%s",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    effective_local_id,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - classify peer-turn failure without altering local task
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+                from custom_agents.protocol1_delegation import (
+                    load_trusted_peer_question_metadata,
+                    mark_trusted_peer_question_closed,
+                    record_trusted_peer_question_retry_attempt,
+                )
+                from storage.runtime_custody import RuntimeCustodyLost
+                from ua_kernel.provider_errors import (
+                    ModelStreamTimeoutError,
+                    ProviderConnectivityError,
+                    ProviderTimeoutError,
+                    classify_provider_error,
+                )
+                from ua_kernel.task_errors import AgentStopping
+                from ua_kernel.turn_errors import TurnActionRefused
+
+                if isinstance(exc, (AgentStopping, RuntimeCustodyLost)):
+                    raise
+
+                classified = classify_provider_error(exc)
+                is_transient_provider_error = (
+                    not isinstance(exc, TurnActionRefused)
+                    and (
+                        isinstance(
+                            exc,
+                            (
+                                ProviderConnectivityError,
+                                ProviderTimeoutError,
+                                ModelStreamTimeoutError,
+                                ConnectionError,
+                                TimeoutError,
+                            ),
+                        )
+                        or classified.connectivity
+                        or classified.overload
+                        or classified.timeout
+                    )
+                )
+                if is_transient_provider_error:
+                    outbox_cfg = getattr(self, "turn_action_outbox", None)
+                    raw_max_attempts = (
+                        outbox_cfg.get("max_auto_attempts", PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS)
+                        if isinstance(outbox_cfg, dict)
+                        else PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS
+                    )
+                    try:
+                        max_peer_attempts = max(1, int(raw_max_attempts))
+                    except (TypeError, ValueError):
+                        max_peer_attempts = PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS
+                    prior_meta = await asyncio.to_thread(
+                        load_trusted_peer_question_metadata,
+                        self,
+                        question_id=task_query_msg.task_query_id,
+                    )
+                    prior_count = (
+                        int(prior_meta.get("turn_retry_attempts") or 0)
+                        if isinstance(prior_meta, dict)
+                        else 0
+                    )
+                    # Fixed 15s -> 30s -> 60s peer-turn retry schedule (105s total wait
+                    # across 4 attempts before closing on the 4th failure) so a 1-minute
+                    # provider rate limit does not close a colleague's question prematurely.
+                    planned_delay = float(
+                        min(
+                            PEER_QUESTION_RETRY_MAX_DELAY_SECONDS,
+                            PEER_QUESTION_RETRY_INITIAL_DELAY_SECONDS * (2 ** max(0, prior_count)),
+                        )
+                    )
+                    attempts, should_retry, retry_delay = await asyncio.to_thread(
+                        record_trusted_peer_question_retry_attempt,
+                        self,
+                        question_id=task_query_msg.task_query_id,
+                        max_attempts=max_peer_attempts,
+                        retry_delay_seconds=planned_delay,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    if should_retry:
+                        self.logger.warning(
+                            "Peer question turn failed transiently; retaining in deferred inbox for retry. "
+                            "event=peer_question_turn_retry_retained agent_id=%s question_id=%s "
+                            "local_task_id=%s attempt=%s max_attempts=%s delay_seconds=%.2f "
+                            "error_type=%s error=%s",
+                            self.id,
+                            task_query_msg.task_query_id,
+                            effective_local_id,
+                            attempts,
+                            max_peer_attempts,
+                            retry_delay,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        try:
+                            PENDING_WORK_RUNTIME_PORT.require().schedule_peer_retry_wake(
+                                self, retry_delay
+                            )
+                        except Exception as wake_exc:  # noqa: BLE001
+                            self.logger.debug(
+                                "Skipped scheduling deferred wake for peer question retry: %s",
+                                wake_exc,
+                            )
+                        raise PeerQuestionRetryDeferred(
+                            delay_seconds=retry_delay,
+                            message=f"Peer question {task_query_msg.task_query_id} deferred after transient error",
+                        ) from exc
+
+                self.logger.warning(
+                    "Peer question turn failed permanently; closing peer question without modifying local task. "
+                    "event=peer_question_turn_failed_closed agent_id=%s question_id=%s local_task_id=%s "
+                    "error_type=%s error=%s",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    effective_local_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                await asyncio.to_thread(
+                    mark_trusted_peer_question_closed,
+                    self,
+                    question_id=task_query_msg.task_query_id,
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+                return
+            self.logger.info(
+                "[%s] Generated peer TaskQuery RESPONSE: [%s]",
+                self.id,
+                peer_return_query.task_query_id,
+            )
+            return
+
     if not parent_task_info:
         from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 
@@ -2055,6 +2438,18 @@ async def handle_task_request(
             self, task_request, msg_header, normalized_meta, conversation_admitted=not defer_pool_root_turn_admission,
         )
         return await _record_standalone_replay(replay_ledger, replay_admission)
+    if (
+        task_request.worker_handoff_packet is not None
+        and task_request.worker_handoff_packet.inherited_taint.external_content_tainted
+    ):
+        from custom_agents.context_engine.worker_handoff import propagate_handoff_packet_taint
+
+        await asyncio.to_thread(
+            propagate_handoff_packet_taint,
+            self,
+            packet=task_request.worker_handoff_packet,
+            task_id=task_request.task_id,
+        )
     defer_takeover = bool(protocol1_custody and awaiting_custody)
     redispatch_ok = (
         await apply_redispatch_notice(
@@ -2427,6 +2822,7 @@ async def apply_task_processing_result(
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
                     schedule_background=background_compaction_scheduler_for_agent(self),
+                    agent=self,
                 )
                 await self.notify_context_after_turn(
                     task_info=task_info,
@@ -2576,6 +2972,7 @@ async def _maybe_offload_subtask_answer(
 
     from custom_agents.worker_response_offloader import (
         bounded_worker_response_fallback,
+        compress_offloaded_worker_response_async,
         maybe_offload_worker_response,
         resolve_worker_response_max_inline_tokens,
     )
@@ -2624,7 +3021,21 @@ async def _maybe_offload_subtask_answer(
         logger_=self.logger,
     )
     if offloaded is not None:
-        return offloaded.replacement_answer_text, offloaded.handle_dict()
+        # Artifact is already durably saved and registered; attempt optional System 1
+        # executive compression off the storage lane (seamless fallback to head+tail preview).
+        replacement_text = await compress_offloaded_worker_response_async(
+            self,
+            offloaded=offloaded,
+            raw_answer=normalized_answer,
+            subtask_id=subtask_id,
+            owner_person_id=getattr(parent_info, "owner_person_id", None) if parent_info is not None else None,
+            parent_meta=parent_meta,
+            parent_found=(parent_info is not None),
+            is_team_lead=is_lead,
+            model=active_model,
+            logger_=self.logger,
+        )
+        return replacement_text, offloaded.handle_dict()
     if exceeded_limit:
         fallback = await asyncio.to_thread(
             bounded_worker_response_fallback,
@@ -2680,6 +3091,86 @@ async def _attach_offloaded_worker_handle(
             "Failed to attach offloaded worker-response handle to WorkLedger label. "
             "event=worker_response_ledger_handle_attach_failed parent_task_id=%s "
             "subtask_id=%s error=%s",
+            parent_task_id,
+            subtask_id,
+            exc,
+        )
+
+
+async def _record_lead_worker_outcome_structural_tags(
+    self: Any,
+    *,
+    parent_task_id: str,
+    subtask_id: str,
+    subtask_info: Any,
+    sub_task_response: Task,
+    msg_meta: MessageMeta,
+) -> None:
+    """Persist zero-LLM lead_worker structural outcome tags onto the parent conversation turn."""
+
+    stores = getattr(self, "stores", None)
+    conv_store = getattr(stores, "conversation_store", None) if stores is not None else None
+    if conv_store is None:
+        return
+
+    from custom_agents.structural_turn_tagging import (
+        INTERACTION_CLASS_LEAD_WORKER,
+        persist_structural_tags_for_turn,
+    )
+    from custom_agents.worker_response_offloader import resolve_subtask_provenance
+
+    def _write_outcome_tags() -> None:
+        parent_info = self.task_manager.get_task_info(parent_task_id)
+        turn_getter = getattr(conv_store, "get_turn_by_task_id", None)
+        parent_turn = turn_getter(parent_task_id) if callable(turn_getter) else None
+        if not isinstance(parent_turn, Mapping) or not parent_turn.get("conversation_id") or parent_turn.get("turn_index") is None:
+            self.logger.debug(
+                "Skipped lead_worker outcome structural tags because parent task has no conversation turn. "
+                "event=lead_worker_outcome_tags_skipped_no_parent_turn parent_task_id=%s subtask_id=%s",
+                parent_task_id,
+                subtask_id,
+            )
+            return
+        parent_owner = str(
+            getattr(parent_info, "owner_person_id", None)
+            or parent_turn.get("owner_canonical_user_id")
+            or ""
+        ).strip()
+        root_tid = getattr(parent_info, "protocol1_root_task_id", None) if parent_info is not None else None
+        prov = resolve_subtask_provenance(
+            conv_store,
+            subtask_id=subtask_id,
+            parent_task_id=parent_task_id,
+            root_task_id=root_tid,
+            logger_=self.logger,
+        )
+        worker_type = (
+            getattr(msg_meta, "from_named_agent_type", None)
+            or getattr(getattr(subtask_info, "meta", None), "to_named_agent_type", None)
+            or getattr(msg_meta, "from_agent_name", None)
+        )
+        persist_structural_tags_for_turn(
+            conversation_store=conv_store,
+            conversation_id=str(parent_turn["conversation_id"]),
+            turn_index=int(parent_turn["turn_index"]),
+            expected_owner_canonical_user_id=parent_owner,
+            interaction_class=INTERACTION_CLASS_LEAD_WORKER,
+            team_id=getattr(self, "team_id", None),
+            agent_id=getattr(self, "id", None),
+            from_tainted_turn=prov.external_content_tainted,
+            task_info=subtask_info,
+            subtask_response=sub_task_response,
+            extra_worker_agent_type=str(worker_type or "").strip() or None,
+            is_terminal_outcome=True,
+            expected_task_id=parent_task_id,
+        )
+
+    try:
+        await self.task_manager.operations_runtime.run(_write_outcome_tags)
+    except Exception as exc:  # noqa: BLE001 - outcome tagging must never break subtask handling
+        self.logger.warning(
+            "Failed to record lead_worker outcome structural tags. "
+            "event=lead_worker_outcome_tags_failed parent_task_id=%s subtask_id=%s error=%s",
             parent_task_id,
             subtask_id,
             exc,
@@ -2816,26 +3307,16 @@ async def _handle_task_response(
         msg_header=msg_header,
         msg_meta=msg_meta,
     )
-    subtask_info = await self.task_manager.operations_runtime.run(
-        self.task_manager.update_task_result,
-        subtask_info.task.task_id,
-        TaskResultUpdate(
-            answer=normalized_answer,
-            errors=sub_task_response.errors,
-            failure=sub_task_response.failure,
-        ),
-    )
-    if subtask_info is None:
-        return
     from ua_kernel.shared_work_text import (
         SUBTASK_COORDINATION_SUMMARY_EVENT,
         extract_coordination_events_from_task,
         render_coordination_events_line,
     )
 
+    non_coord_history: list[Any] = []
     if sub_task_response.execution_history:
-        # C54: Protocol 1 decoded coordination entries are appended (never passed to
-        # update_task_result) so lead-side subtask history (e.g. redispatch counters) is preserved!
+        # Protocol 1 decoded coordination entries are appended (never passed to
+        # update_task_result) so lead-side subtask history (e.g. redispatch counters) is preserved.
         non_coord_history = [
             entry
             for entry in sub_task_response.execution_history
@@ -2844,60 +3325,125 @@ async def _handle_task_response(
                 and entry.details.get("event") == SUBTASK_COORDINATION_SUMMARY_EVENT
             )
         ]
+
+    # Commit answer, history/plan, parent taint, and terminal state inside ONE serialized
+    # task-lane operation so no concurrent writer can interleave between the terminal check
+    # and the transition, while writing answer and taint BEFORE the terminal transition so
+    # a failed write or process stop leaves the subtask non-terminal and safely redeliverable.
+    allowed_from_states = {
+        ProgressState.ACCEPTED,
+        ProgressState.IN_PROGRESS,
+        ProgressState.WAITING,
+        ProgressState.PAUSED,
+        ProgressState.PARTIAL,
+        ProgressState.RETRYING,
+        ProgressState.UNDEFINED,
+    }
+
+    def _commit_subtask_response_atomically() -> tuple[str, Any]:
+        current = self.task_manager.get_task_info(subtask_id)
+        if current is None or current.state in {
+            ProgressState.COMPLETED,
+            ProgressState.FAILED,
+            ProgressState.CANCELLED,
+            ProgressState.ABANDONED,
+        }:
+            return ("already_terminal", None)
+        if self.task_manager.is_execution_cancelled(subtask_id):
+            return ("cancelled", None)
+
+        will_terminalize = self.task_manager.is_terminal_state(next_state)
+        if will_terminalize and current.state not in allowed_from_states:
+            return ("transition_rejected", None)
+
+        updated = self.task_manager.update_task_result(
+            subtask_id,
+            TaskResultUpdate(
+                answer=normalized_answer,
+                errors=sub_task_response.errors,
+                failure=sub_task_response.failure,
+            ),
+        )
+        if updated is None:
+            return ("result_rejected", None)
+
         if non_coord_history:
-            history_source = sub_task_response.model_copy(update={"execution_history": non_coord_history})
+            history_source = sub_task_response.model_copy(
+                update={"execution_history": non_coord_history}
+            )
             from custom_agents import delegation_runtime
 
-            subtask_info = await self.task_manager.operations_runtime.run(
-                self.task_manager.update_task_result,
-                subtask_info.task.task_id,
+            updated_with_history = self.task_manager.update_task_result(
+                updated.task.task_id,
                 TaskResultUpdate(
                     execution_history=delegation_runtime._task_response_history_transport_copy(
                         history_source
                     )
                 ),
             )
-            if subtask_info is None:
-                return
-    if sub_task_response.task_plan:
-        await self.task_manager.operations_runtime.run(
-            self.task_manager.set_task_plan,
+            if updated_with_history is None:
+                return ("history_rejected", None)
+            updated = updated_with_history
+
+        if sub_task_response.task_plan:
+            self.task_manager.set_task_plan(
+                subtask_id,
+                sub_task_response.task_plan,
+                agent_name=msg_meta.from_agent_name,
+                agent_id=msg_header.from_agent_id,
+                rationale="Updated from delegated subtask response.",
+            )
+
+        if (
+            isinstance(offloaded_handle, Mapping)
+            and bool(offloaded_handle.get("external_content_tainted"))
+        ):
+            from custom_agents.turn_provenance import record_durable_task_taint
+
+            taint_sources = tuple(offloaded_handle.get("taint_sources") or ()) or (
+                f"worker_response:{subtask_id}",
+            )
+            record_durable_task_taint(
+                self,
+                tainted=True,
+                taint_sources=taint_sources,
+                task_id=parent_task_id,
+            )
+
+        if will_terminalize:
+            transitioned = self.task_manager.runtime_operations_coordinator.try_transition_task_state(
+                subtask_id,
+                allowed_from=allowed_from_states,
+                to_state=next_state,
+                timestamp=next_state_timestamp,
+                reason="Delegated subtask response arrived.",
+                event_id=self.get_runtime_coordinator().replay_event_id,
+                source="coordinator",
+            )
+            if not transitioned:
+                return ("transition_rejected", None)
+        else:
+            self.task_manager.update_main_task_state(
+                subtask_id,
+                next_state,
+                next_state_timestamp,
+            )
+
+        return ("committed", updated)
+
+    commit_status, subtask_info = await self.task_manager.operations_runtime.run(
+        _commit_subtask_response_atomically
+    )
+    if commit_status != "committed" or subtask_info is None:
+        self.logger.warning(
+            "[%s] Dropped subtask response commit without terminalizing subtask. "
+            "event=subtask_response_commit_dropped subtask_id=%s parent_task_id=%s reason=%s",
+            self.id,
             subtask_id,
-            sub_task_response.task_plan,
-            agent_name=msg_meta.from_agent_name,
-            agent_id=msg_header.from_agent_id,
-            rationale="Updated from delegated subtask response.",
+            parent_task_id,
+            commit_status,
         )
-    if await self.task_manager.operations_runtime.run(
-        self.task_manager.is_terminal_state, next_state
-    ):
-        transitioned = await self.task_manager.operations_runtime.run(
-            self.task_manager.runtime_operations_coordinator.try_transition_task_state,
-            subtask_id,
-            allowed_from={
-                ProgressState.ACCEPTED,
-                ProgressState.IN_PROGRESS,
-                ProgressState.WAITING,
-                ProgressState.PAUSED,
-                ProgressState.PARTIAL,
-                ProgressState.RETRYING,
-                ProgressState.UNDEFINED,
-            },
-            to_state=next_state,
-            timestamp=next_state_timestamp,
-            reason="Delegated subtask response arrived.",
-            event_id=self.get_runtime_coordinator().replay_event_id,
-            source="coordinator",
-        )
-        if not transitioned:
-            return
-    else:
-        await self.task_manager.operations_runtime.run(
-            self.task_manager.update_main_task_state,
-            subtask_id,
-            next_state,
-            next_state_timestamp,
-        )
+        return
     await _attach_offloaded_worker_handle(
         self,
         parent_task_id=parent_task_id,
@@ -2910,6 +3456,15 @@ async def _handle_task_response(
         parent_task_id,
         subtask_info.task.task_id,
     )
+    if next_state in (ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED):
+        await _record_lead_worker_outcome_structural_tags(
+            self,
+            parent_task_id=parent_task_id,
+            subtask_id=subtask_id,
+            subtask_info=subtask_info,
+            sub_task_response=sub_task_response,
+            msg_meta=msg_meta,
+        )
     subtask_coordination = extract_coordination_events_from_task(sub_task_response)
     if subtask_coordination:
         coord_line = render_coordination_events_line(subtask_coordination)

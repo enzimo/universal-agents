@@ -1,5 +1,5 @@
 {
-  "protocol": "1.6",
+  "protocol": "1.8",
   "kind": "task.request",
   "message_id": "01928f3a-7b2c-7130-8000-000000000130",
   "idempotency_key": "task.request:V6i3ifcDPZblX2G3Xe4_nFKQcaU3nNQ-noydVrrC1sA",
@@ -64,5 +64,5 @@
     "instructions": "Collect regional breakdowns for Q3."
   },
   "body_digest": "zVHuE3A-7DBA5x_OTi7tpGsuSvg5UOsWw8S-_NnNChc",
-  "signature": "ivzvTMrL-HfK_47L1eM0ChkA33uqSDRcdu7Et6IM179qfi9ig2Fc6GSkiK8SSYxvrliqALhaHoCAQhCzZhpvBQ"
+  "signature": "kTBZgeZJgPFg6WllypXDuBNIXwyrbh94ebcFbZ2WMLzbCKIc05kFKqVkuC-QeTR_CfvYJVEXvhAJQmUQBt09DA"
 }

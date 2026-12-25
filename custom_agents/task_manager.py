@@ -204,6 +204,7 @@ class TaskManager(
             storage_settings=self._storage_settings,
             authority_verifier=authority_verifier,
         )
+        self.peer_exchange_ledger: Optional[Any] = None
         self.task_archive_repository = create_task_archive_repository(
             self._storage_settings,
             logger=self.logger,
@@ -2125,7 +2126,11 @@ class TaskManager(
         return self.task_state.task_to_taskquery_list.get(parent_task_id, [])
 
     def render_task_query_history_markdown(
-        self, task_id: str, task_query_list: Optional[list] = None, *, latest_only: bool = False
+        self,
+        task_id: str,
+        task_query_list: Optional[list] = None,
+        *,
+        latest_only: bool = False,
     ) -> str:
         """Clarifications for this task, separate from its general execution history.
 
@@ -2133,7 +2138,9 @@ class TaskManager(
         need the person's answers to questions this exact task asked. Files
         a person sent with an answer are named by id under it (the stored
         answer holds only the files that were kept,
-        ``task_message_runtime._accept_answer_files``).
+        ``task_message_runtime._accept_answer_files``). Referenced thread IDs
+        are listed concisely here; full Layer-5 cards render once after Layer-3
+        history projection within the single Layer-5 budget.
         """
         queries = self.get_task_queries(task_id) if task_query_list is None else task_query_list
         if latest_only:
@@ -2154,6 +2161,19 @@ class TaskManager(
                     subject="clarification answer",
                 )
             )
+            refs = getattr(query, "referenced_conversations", None) or ()
+            if refs:
+                ref_count = sum(
+                    1
+                    for r in refs
+                    if str(getattr(r, "conversation_id", "") or "").strip()
+                )
+                if ref_count:
+                    noun = "conversation" if ref_count == 1 else "conversations"
+                    lines.append(
+                        f"  - Attached {ref_count} referenced {noun} to clarification answer "
+                        "(rendered separately if authorized)."
+                    )
             lines.extend(f"  {line}" for line in sent_file_lines(getattr(query, "attachments", None) or [], subject="answer"))
         return "\n".join(lines) + "\n"
 
@@ -3022,7 +3042,10 @@ class TaskManager(
         )
         md += "\n"
 
-        md += self.render_task_query_history_markdown(task_id, task_query_list)
+        md += self.render_task_query_history_markdown(
+            task_id,
+            task_query_list,
+        )
 
         if subtasks:
             md += "\n## Subtasks\n"
