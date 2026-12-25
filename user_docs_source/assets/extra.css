@@ -13,6 +13,7 @@
   --ua-doc-active: rgba(8, 145, 178, 0.22);
   --ua-doc-active-border: rgba(8, 145, 178, 0.34);
   --ua-doc-shadow: 0 34px 120px rgba(3, 28, 42, 0.26);
+  --ua-doc-link: #075985;
   --ua-doc-layout-width: 112rem;
 }
 
@@ -32,6 +33,7 @@
   --ua-doc-active: rgba(89, 185, 209, 0.18);
   --ua-doc-active-border: rgba(139, 200, 215, 0.34);
   --ua-doc-shadow: 0 34px 120px rgba(0, 0, 0, 0.64);
+  --ua-doc-link: #8fc7e8;
 }
 
 :root[data-color-mode="dark"],
@@ -359,7 +361,7 @@ body {
 }
 
 .md-typeset a {
-  color: #075985;
+  color: var(--ua-doc-link);
 }
 
 .md-typeset .grid.cards > ul > li,

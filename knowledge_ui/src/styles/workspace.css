@@ -1189,11 +1189,14 @@ a {
 
 .kb-diff-word-add {
   background: var(--kb-diff-add-word);
+  /* <mark> is black by default, which can't be read on the dark theme. */
+  color: inherit;
   border-radius: 2px;
 }
 
 .kb-diff-word-del {
   background: var(--kb-diff-del-word);
+  color: inherit;
   border-radius: 2px;
   text-decoration: line-through;
 }
