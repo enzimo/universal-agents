@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import stat
+import subprocess
 import sys
 from typing import Any
 
 import pytest
+import yaml
 
 from scripts.verify_skillspector_smoke import (
     evaluate_skillspector_output,
@@ -291,3 +293,191 @@ def test_run_skillspector_smoke_handles_missing_binary_and_timeout(tmp_path: Pat
     assert timed_out.passed is False
     assert "timed out" in timed_out.diagnostics
     assert format_issue(1, "raw-entry") == "  [1] 'raw-entry'"
+
+
+def test_run_skillspector_smoke_handles_non_utf8_output_without_traceback(tmp_path: Path) -> None:
+    binary_scanner = _write_fake_scanner(
+        tmp_path,
+        "import sys\nsys.stdout.buffer.write(b'bad\\xffout\\n')\nsys.stderr.buffer.write(b'crash\\xfferr\\n')\nsys.exit(3)",
+    )
+    result = run_skillspector_smoke(scanner=str(binary_scanner), target="example-skill")
+    assert result.passed is False
+    assert result.returncode == 3
+    assert "exit_code: 3" in result.diagnostics
+    assert "crash\ufffderr" in result.diagnostics
+    assert "bad\ufffdout" in result.diagnostics
+
+
+def test_run_skillspector_smoke_preserves_diagnostics_when_report_write_fails(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    report_dir = tmp_path / "existing-dir"
+    report_dir.mkdir()
+
+    caution_payload = _safe_report(
+        risk_assessment={"score": 21, "severity": "MEDIUM", "recommendation": "CAUTION"},
+        issues=[
+            {
+                "id": "EA2",
+                "severity": "MEDIUM",
+                "location": {"file": "SKILL.md", "start_line": 10},
+                "pattern": "Autonomous Decision Making",
+                "finding": "without asking",
+                "explanation": "Needs confirmation.",
+            }
+        ],
+    )
+    caution_scanner = _write_fake_scanner(
+        tmp_path,
+        f"import json\nprint(json.dumps({caution_payload!r}))",
+    )
+    fail_code = skillspector_smoke_main(
+        ["--scanner", str(caution_scanner), "--target", "bad-skill", "--report-output", str(report_dir)]
+    )
+    captured = capsys.readouterr()
+    assert fail_code == 1
+    assert "id=EA2 severity=MEDIUM location=SKILL.md:10" in captured.err
+    assert "report_output_error:" in captured.err
+
+    safe_scanner = _write_fake_scanner(
+        tmp_path,
+        f"import json\nprint(json.dumps({_safe_report()!r}))",
+    )
+    safe_fail_code = skillspector_smoke_main(
+        ["--scanner", str(safe_scanner), "--target", "good-skill", "--report-output", str(report_dir)]
+    )
+    captured_safe = capsys.readouterr()
+    assert safe_fail_code == 1
+    assert captured_safe.out == ""
+    assert "report_output_error:" in captured_safe.err
+
+
+def test_evaluate_safe_prints_findings_and_rejects_malformed_issues(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    safe_with_finding = _safe_report(
+        risk_assessment={"score": 7, "severity": "LOW", "recommendation": "SAFE"},
+        issues=[
+            {
+                "id": "EA2",
+                "severity": "LOW",
+                "location": {"file": "SKILL.md", "start_line": 3},
+                "pattern": "Minor note",
+                "finding": "example phrase",
+                "explanation": "Informational finding.",
+            }
+        ],
+        suppressed_count=1,
+        suppressed=[{"id": "EA9", "reason": "meta_filter"}],
+    )
+    scanner = _write_fake_scanner(
+        tmp_path,
+        f"import json\nprint(json.dumps({safe_with_finding!r}))",
+    )
+    code = skillspector_smoke_main(["--scanner", str(scanner), "--target", "safe-skill"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "recommendation=SAFE" in captured.out
+    assert "id=EA2 severity=LOW location=SKILL.md:3" in captured.out
+    assert "suppressed_count: 1" in captured.out
+    assert "EA9" in captured.out
+
+    missing_issues = _safe_report()
+    del missing_issues["issues"]
+    res_missing = evaluate_skillspector_output(json.dumps(missing_issues), "", 0, target="s")
+    assert res_missing.passed is False
+    assert "missing or non-list issues" in res_missing.diagnostics
+
+    non_list_issues = _safe_report(issues="not-a-list")
+    res_non_list = evaluate_skillspector_output(json.dumps(non_list_issues), "", 0, target="s")
+    assert res_non_list.passed is False
+    assert "missing or non-list issues" in res_non_list.diagnostics
+
+
+def _load_tests_workflow() -> dict[str, Any]:
+    repo_root = Path(__file__).resolve().parents[1]
+    workflow_path = repo_root / ".github" / "workflows" / "tests.yml"
+    parsed = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _step_by_name(steps: list[dict[str, Any]], name: str) -> dict[str, Any]:
+    matches = [step for step in steps if step.get("name") == name]
+    assert len(matches) == 1, f"Expected exactly one step named {name!r}, found {len(matches)}"
+    return matches[0]
+
+
+def test_tests_workflow_enforces_cedar_on_all_jobs_that_build_authorizer() -> None:
+    workflow = _load_tests_workflow()
+    jobs = workflow["jobs"]
+    for job_name in ("fast", "nats-live", "postgres-live"):
+        job = jobs[job_name]
+        assert str(job.get("env", {}).get("UA_REQUIRE_CEDAR")) == "1", (
+            f"{job_name} must set UA_REQUIRE_CEDAR='1'"
+        )
+
+
+def test_tests_workflow_fast_uses_skillspector_smoke_verifier_without_ld_library_path() -> None:
+    workflow = _load_tests_workflow()
+    fast_steps = workflow["jobs"]["fast"]["steps"]
+    step = _step_by_name(fast_steps, "Install and smoke-test isolated SkillSpector")
+    run_script = str(step.get("run") or "")
+    assert "env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector --version" in run_script
+    assert "env -u LD_LIBRARY_PATH python scripts/verify_skillspector_smoke.py" in run_script
+    assert "--scanner .ci-skillspector/bin/skillspector" in run_script
+    assert "--target custom_agents/skill_templates/convert-documents-to-markdown" in run_script
+
+
+def test_tests_workflow_postgres_live_runs_test_steps_independently_with_final_gate() -> None:
+    workflow = _load_tests_workflow()
+    steps = workflow["jobs"]["postgres-live"]["steps"]
+
+    wait_step = _step_by_name(steps, "Wait for PostgreSQL")
+    assert wait_step.get("id") == "wait-postgres"
+
+    expected_condition = "!cancelled() && steps.wait-postgres.outcome == 'success'"
+    test_step_specs = (
+        ("Run ua-telemetry live PostgreSQL tests", "ua-telemetry-postgres"),
+        ("Run live PostgreSQL validation", "postgres-storage-validation"),
+        ("Run every PostgreSQL test", "postgres-pytest"),
+    )
+    for step_name, expected_id in test_step_specs:
+        step = _step_by_name(steps, step_name)
+        assert step.get("id") == expected_id
+        assert step.get("if") == expected_condition
+        assert "continue-on-error" not in step
+
+    gate_step = steps[-1]
+    assert gate_step.get("name") == "Verify all PostgreSQL test steps succeeded"
+    assert gate_step.get("if") == expected_condition
+    gate_env = gate_step.get("env") or {}
+    env_values = set(gate_env.values())
+    for _, step_id in test_step_specs:
+        assert f"${{{{ steps.{step_id}.outcome }}}}" in env_values
+
+    gate_run = str(gate_step.get("run") or "")
+    for outcomes, expected_rc in (
+        (("success", "success", "success"), 0),
+        (("failure", "success", "success"), 1),
+        (("success", "failure", "success"), 1),
+        (("success", "success", "failure"), 1),
+        (("success", "skipped", "success"), 1),
+    ):
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", gate_run],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "OUTCOME_UA_TELEMETRY": outcomes[0],
+                "OUTCOME_STORAGE_VALIDATION": outcomes[1],
+                "OUTCOME_PYTEST_POSTGRES": outcomes[2],
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == expected_rc, (outcomes, proc.stdout, proc.stderr)
+        for value in outcomes:
+            assert value in proc.stdout

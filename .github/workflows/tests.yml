@@ -85,6 +85,8 @@ jobs:
   fast:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
+    env:
+      UA_REQUIRE_CEDAR: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -129,8 +131,9 @@ jobs:
           "$UA_CI_PYTHON" -m venv .ci-skillspector
           .ci-skillspector/bin/python -m pip install --require-hashes -r requirements.skillspector.lock.txt
           env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector --version
-          env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector scan custom_agents/skill_templates/convert-documents-to-markdown --no-llm --format json \
-            | python -c 'import json, sys; report = json.load(sys.stdin); assert report["risk_assessment"]["recommendation"] == "SAFE", report["risk_assessment"]'
+          env -u LD_LIBRARY_PATH python scripts/verify_skillspector_smoke.py \
+            --scanner .ci-skillspector/bin/skillspector \
+            --target custom_agents/skill_templates/convert-documents-to-markdown
       - name: Run reviewed GitHub skill-installation canary
         if: matrix.profile == 'fast'
         run: >-
@@ -210,6 +213,8 @@ jobs:
   nats-live:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
+    env:
+      UA_REQUIRE_CEDAR: "1"
     timeout-minutes: 30
     steps:
       - name: Require managed local runner
@@ -272,6 +277,8 @@ jobs:
   postgres-live:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
+    env:
+      UA_REQUIRE_CEDAR: "1"
     # Shared-disk contention can push the full profile past the old 30-minute
     # total budget. Include dependency setup and mandatory runner cleanup.
     timeout-minutes: 45
@@ -391,6 +398,7 @@ jobs:
           PY
           python .github/runner/start_service.py postgres --ssl-dir "$RUNNER_TEMP/pg-ssl"
       - name: Wait for PostgreSQL
+        id: wait-postgres
         run: |
           # The official postgres image starts a temporary local-socket-only server
           # (listen_addresses='') to run /docker-entrypoint-initdb.d scripts and then
@@ -409,6 +417,8 @@ jobs:
           echo "PostgreSQL did not become ready over TCP with SSL within 60 seconds." >&2
           exit 1
       - name: Run ua-telemetry live PostgreSQL tests
+        id: ua-telemetry-postgres
+        if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
         run: |
           for attempt in $(seq 1 5); do
             if docker exec -e PGPASSWORD=postgres "$UA_CI_POSTGRES" \
@@ -425,11 +435,33 @@ jobs:
           UA_TEST_POSTGRES_ROOT_CERT="$RUNNER_TEMP/pg-ssl/ca.crt" \
             cargo test --locked -p ua-telemetry -- --ignored --test-threads=1
       - name: Run live PostgreSQL validation
+        id: postgres-storage-validation
+        if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
         env:
           STORAGE_BACKEND: postgres
         run: python tests/live_postgres_storage_validation.py
       - name: Run every PostgreSQL test
+        id: postgres-pytest
+        if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
         # Every test marked postgres: the Postgres variants of the storage,
         # runtime recovery, snapshot and schedule-worker transaction tests,
         # and the knowledge store and curation tests.
         run: python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+      - name: Verify all PostgreSQL test steps succeeded
+        id: verify-postgres-tests
+        if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
+        env:
+          OUTCOME_UA_TELEMETRY: ${{ steps.ua-telemetry-postgres.outcome }}
+          OUTCOME_STORAGE_VALIDATION: ${{ steps.postgres-storage-validation.outcome }}
+          OUTCOME_PYTEST_POSTGRES: ${{ steps.postgres-pytest.outcome }}
+        run: |
+          echo "PostgreSQL test step outcomes:"
+          echo "  ua-telemetry live PostgreSQL tests: ${OUTCOME_UA_TELEMETRY}"
+          echo "  live PostgreSQL storage validation: ${OUTCOME_STORAGE_VALIDATION}"
+          echo "  pytest -m postgres:                 ${OUTCOME_PYTEST_POSTGRES}"
+          if [ "${OUTCOME_UA_TELEMETRY}" != "success" ] \
+            || [ "${OUTCOME_STORAGE_VALIDATION}" != "success" ] \
+            || [ "${OUTCOME_PYTEST_POSTGRES}" != "success" ]; then
+            echo "One or more PostgreSQL test steps did not succeed." >&2
+            exit 1
+          fi

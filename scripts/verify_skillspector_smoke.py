@@ -172,6 +172,10 @@ def _collect_failure_reasons(
         reasons.append(
             f"SkillSpector recommendation was {recommendation!r}, expected 'SAFE'."
         )
+    if not isinstance(report.get("issues"), list):
+        reasons.append(
+            f"SkillSpector report has a missing or non-list issues field (got {type(report.get('issues')).__name__})."
+        )
     return reasons
 
 
@@ -204,9 +208,7 @@ def _format_failure_diagnostics(
             lines.append(f"findings ({len(issues)}):")
             for idx, issue in enumerate(issues, start=1):
                 lines.append(format_issue(idx, issue))
-            if not issues and not isinstance(assessment, dict):
-                show_raw_stdout = True
-            elif not issues:
+            if not issues:
                 show_raw_stdout = True
         else:
             lines.append(f"findings (malformed issues field): {issues!r}")
@@ -235,18 +237,24 @@ def evaluate_skillspector_output(
     if not reasons:
         assert report is not None
         assessment = report["risk_assessment"]
-        issues = report.get("issues")
-        issue_count = len(issues) if isinstance(issues, list) else 0
-        summary = (
-            f"SkillSpector smoke check PASSED for {target}: "
-            f"recommendation={assessment.get('recommendation')} "
-            f"severity={assessment.get('severity')} "
-            f"score={assessment.get('score')} "
-            f"issues={issue_count}"
-        )
+        issues = report["issues"]
+        summary_lines = [
+            (
+                f"SkillSpector smoke check PASSED for {target}: "
+                f"recommendation={assessment.get('recommendation')} "
+                f"severity={assessment.get('severity')} "
+                f"score={assessment.get('score')} "
+                f"issues={len(issues)}"
+            )
+        ]
+        if issues:
+            summary_lines.append(f"findings ({len(issues)}):")
+            for idx, issue in enumerate(issues, start=1):
+                summary_lines.append(format_issue(idx, issue))
+        summary_lines.extend(_format_suppressed_lines(report))
         return SmokeCheckResult(
             passed=True,
-            summary=summary,
+            summary="\n".join(summary_lines),
             diagnostics="",
             returncode=returncode,
             report=report,
@@ -270,12 +278,15 @@ def evaluate_skillspector_output(
 
 
 def _write_report_output(report_output: Path, report: dict[str, Any] | None) -> str | None:
-    """Write parsed JSON report when available; return a note if nothing could be written."""
+    """Write parsed JSON report when available; return a note if writing could not complete."""
 
     if report is None:
         return f"report_output_note: did not write {report_output} because SkillSpector stdout was not valid JSON."
-    report_output.parent.mkdir(parents=True, exist_ok=True)
-    report_output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        report_output.parent.mkdir(parents=True, exist_ok=True)
+        report_output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as exc:
+        return f"report_output_error: could not write report to {report_output}: {exc}"
     return None
 
 
@@ -306,6 +317,8 @@ def run_skillspector_smoke(
             command,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             env=child_env,
             timeout=timeout_seconds,
@@ -351,14 +364,24 @@ def run_skillspector_smoke(
     )
     if report_output is not None:
         note = _write_report_output(report_output, result.report)
-        if note is not None and not result.passed:
-            result = SmokeCheckResult(
-                passed=result.passed,
-                summary=result.summary,
-                diagnostics=f"{result.diagnostics}\n{note}",
-                returncode=result.returncode,
-                report=result.report,
-            )
+        if note is not None:
+            if result.passed:
+                diagnostics = f"{result.summary}\n{note}"
+                result = SmokeCheckResult(
+                    passed=False,
+                    summary=f"SkillSpector smoke check FAILED for {target_str}: {note}",
+                    diagnostics=diagnostics,
+                    returncode=result.returncode,
+                    report=result.report,
+                )
+            else:
+                result = SmokeCheckResult(
+                    passed=result.passed,
+                    summary=result.summary,
+                    diagnostics=f"{result.diagnostics}\n{note}",
+                    returncode=result.returncode,
+                    report=result.report,
+                )
     return result
 
 
