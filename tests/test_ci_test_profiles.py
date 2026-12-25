@@ -364,6 +364,7 @@ def test_run_skillspector_smoke_handles_missing_binary_and_timeout(tmp_path: Pat
 
 def test_run_skillspector_smoke_removes_stale_report_on_failed_non_json_oserror_and_timeout(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     report_out = tmp_path / "reused-report.json"
 
@@ -389,6 +390,21 @@ def test_run_skillspector_smoke_removes_stale_report_on_failed_non_json_oserror_
         scanner=str(slow_scanner), target="skill", report_output=report_out, timeout_seconds=0.1
     )
     assert res_timeout.passed is False
+    assert not report_out.exists()
+
+    # 4. Write failure (e.g. os.replace ENOSPC) removes stale prior SAFE report and cleans temp files.
+    report_out.write_text(json.dumps(_safe_report()), encoding="utf-8")
+    safe_scanner = _write_fake_scanner(tmp_path, f"import json\nprint(json.dumps({_safe_report()!r}))")
+
+    def _fail_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr("scripts.verify_skillspector_smoke.os.replace", _fail_replace)
+    res_write_fail = run_skillspector_smoke(
+        scanner=str(safe_scanner), target="skill", report_output=report_out
+    )
+    assert res_write_fail.passed is False
+    assert "No space left on device" in res_write_fail.diagnostics
     assert not report_out.exists()
     assert not list(tmp_path.glob("*.tmp"))
 
@@ -785,6 +801,28 @@ def test_postgres_marker_guard_scopes_nested_helpers_classes_module_reads_and_us
                 "class TestClassUsefixtures:",
                 "    def test_inherits_class_usefixtures(self):",
                 "        return True",
+                "",
+                "if True:",
+                "    def _conditional_helper():",
+                "        return os.environ.get('LIVE_TEST_POSTGRES_DSN')",
+                "",
+                "def test_calls_conditional_helper():",
+                "    return _conditional_helper()",
+                "",
+                "class _BasePgClass:",
+                "    @pytest.fixture",
+                "    def base_pg_fix(self):",
+                "        return os.environ.get('LIVE_TEST_POSTGRES_DSN')",
+                "",
+                "    def _base_helper(self):",
+                "        return os.environ.get('LIVE_TEST_POSTGRES_DSN')",
+                "",
+                "class TestSubPgClass(_BasePgClass):",
+                "    def test_uses_base_fixture(self, base_pg_fix):",
+                "        return base_pg_fix",
+                "",
+                "    def test_calls_base_helper(self):",
+                "        return self._base_helper()",
             ]
         )
         + "\n",
@@ -798,6 +836,9 @@ def test_postgres_marker_guard_scopes_nested_helpers_classes_module_reads_and_us
             "test_via_usefixtures_and_renamed_fixture",
             "TestPgClass::test_calls_self_helper",
             "TestClassUsefixtures::test_inherits_class_usefixtures",
+            "test_calls_conditional_helper",
+            "TestSubPgClass::test_uses_base_fixture",
+            "TestSubPgClass::test_calls_base_helper",
         }
     )
 
@@ -822,10 +863,16 @@ def test_postgres_marker_guard_scopes_nested_helpers_classes_module_reads_and_us
         _cls_item("TestPgClass", "test_calls_self_helper", set()),
         _cls_item("TestPgClass", "test_clean_method", set()),
         _cls_item("TestClassUsefixtures", "test_inherits_class_usefixtures", set()),
+        _cls_item(None, "test_calls_conditional_helper", set()),
+        _cls_item("TestSubPgClass", "test_uses_base_fixture", set()),
+        _cls_item("TestSubPgClass", "test_calls_base_helper", set()),
     ]
     assert unmarked_postgres_cases(items) == [
         f"{sample.name}::test_nested_run_reads_dsn",
         f"{sample.name}::test_reads_module_level_dsn",
         f"{sample.name}::TestPgClass::test_calls_self_helper",
         f"{sample.name}::TestClassUsefixtures::test_inherits_class_usefixtures",
+        f"{sample.name}::test_calls_conditional_helper",
+        f"{sample.name}::TestSubPgClass::test_uses_base_fixture",
+        f"{sample.name}::TestSubPgClass::test_calls_base_helper",
     ]

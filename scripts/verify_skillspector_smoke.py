@@ -383,7 +383,12 @@ def _write_report_output(report_output: Path, report: dict[str, Any] | None) -> 
                 tmp_path.unlink()
             except OSError:
                 pass
-        return f"report_output_error: could not write report to {report_output}: {exc}"
+        notes = [f"report_output_error: could not write report to {report_output}: {exc}"]
+        if report_output.is_file() or report_output.is_symlink():
+            stale_error = _remove_stale_report(report_output)
+            if stale_error is not None:
+                notes.append(stale_error)
+        return "\n".join(notes)
     return None
 
 

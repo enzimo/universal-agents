@@ -1286,7 +1286,7 @@ def test_c18_postgres_real_server_work_ledger_lifecycle() -> None:
             "Set LIVE_TEST_POSTGRES_DSN (or UA_TEST_POSTGRES_DSN/POSTGRES_TEST_DSN) "
             "to run live PostgreSQL WorkLedger test."
         )
-    schema = f"pg_work_ledger_{uuid4().hex[:12]}"
+    schema = f"ua_work_ledger_{uuid4().hex[:12]}"
     with connect_postgres(base_dsn) as conn:
         conn.execute(f"CREATE SCHEMA {schema}")
     try:

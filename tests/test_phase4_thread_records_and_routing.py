@@ -1240,7 +1240,7 @@ def test_postgres_real_server_thread_record_lifecycle() -> None:
             "to run real PostgreSQL thread-record tests."
         )
 
-    schema = f"pg_thread_rec_{uuid4().hex[:12]}"
+    schema = f"ua_thread_rec_{uuid4().hex[:12]}"
     with connect_postgres(base_dsn) as conn:
         conn.execute(f"CREATE SCHEMA {schema}")
     scoped_dsn = make_conninfo(base_dsn, options=f"-csearch_path={schema}")

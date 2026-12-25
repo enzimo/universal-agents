@@ -6,12 +6,15 @@ Two checks run at pytest collection time through ``tests/conftest.py``:
 2. A test function or class method that reads a PostgreSQL test DSN environment
    variable (``LIVE_TEST_POSTGRES_DSN``, ``UA_TEST_POSTGRES_DSN``,
    ``POSTGRES_TEST_DSN``, or ``TEST_POSTGRES_DSN``) directly, via a module-level
-   variable, or via same-file helpers, ``self``/``cls`` methods, or pytest
-   fixtures (including ``fixture(name=...)`` and ``usefixtures``) must carry
-   both ``live`` and ``postgres`` markers so hermetic profiles never execute it
-   when a DSN is set and ``postgres-live`` always selects it. Tests that only
-   set or clear the variable via ``monkeypatch`` and SQLite-parametrized cases
-   of dual-backend tests are exempt.
+   variable, or via same-file helpers (including helpers inside module-level
+   ``if``/``try`` blocks), ``self``/``cls`` methods (including same-file base
+   classes), or pytest fixtures (including ``fixture(name=...)`` and
+   ``usefixtures``) must carry both ``live`` and ``postgres`` markers so
+   hermetic profiles never execute it when a DSN is set and ``postgres-live``
+   always selects it. Tests that only set or clear the variable via
+   ``monkeypatch`` and SQLite-parametrized cases of dual-backend tests are
+   exempt. Cross-file shared support modules and ``autouse=True`` fixtures are
+   outside this same-file static guard.
 """
 
 from __future__ import annotations
@@ -164,9 +167,27 @@ def _usefixtures_on_decorators(decorators: list[ast.expr]) -> set[str]:
     return names
 
 
+def _iter_module_statements(stmts: list[ast.stmt]) -> Iterable[ast.stmt]:
+    """Yield module-level statements, descending into ``if``/``try``/``with`` blocks (never into defs/classes)."""
+
+    for stmt in stmts:
+        yield stmt
+        if isinstance(stmt, ast.If):
+            yield from _iter_module_statements(stmt.body)
+            yield from _iter_module_statements(stmt.orelse)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            yield from _iter_module_statements(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_module_statements(handler.body)
+            yield from _iter_module_statements(stmt.orelse)
+            yield from _iter_module_statements(stmt.finalbody)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_module_statements(stmt.body)
+
+
 def _module_usefixtures(tree: ast.Module) -> set[str]:
     names: set[str] = set()
-    for stmt in tree.body:
+    for stmt in _iter_module_statements(tree.body):
         if isinstance(stmt, ast.Assign):
             if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in stmt.targets):
                 names.update(_extract_usefixtures_from_expr(stmt.value))
@@ -185,7 +206,7 @@ def _module_dsn_bindings(tree: ast.Module) -> tuple[frozenset[str], frozenset[st
 
     const_names: set[str] = set()
     value_names: set[str] = set()
-    for stmt in tree.body:
+    for stmt in _iter_module_statements(tree.body):
         targets: list[str] = []
         value: ast.expr | None = None
         if isinstance(stmt, ast.Assign):
@@ -232,11 +253,36 @@ def _node_reads_module_dsn_value(
     )
 
 
+def _ancestor_classes(
+    class_name: str | None,
+    class_bases: dict[str, tuple[str, ...]],
+) -> tuple[str, ...]:
+    """Return ``class_name`` followed by all same-file transitive base class names."""
+
+    if class_name is None:
+        return ()
+    ordered: list[str] = []
+    seen: set[str] = set()
+    stack = [class_name]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        ordered.append(current)
+        for base in reversed(class_bases.get(current, ())):
+            if base in class_bases and base not in seen:
+                stack.append(base)
+    return tuple(ordered)
+
+
 def _called_symbol_keys(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     class_name: str | None,
+    class_bases: dict[str, tuple[str, ...]],
 ) -> set[SymbolKey]:
     called: set[SymbolKey] = set()
+    ancestors = _ancestor_classes(class_name, class_bases)
     for child in ast.walk(node):
         if not isinstance(child, ast.Call):
             continue
@@ -245,7 +291,8 @@ def _called_symbol_keys(
             called.add((None, func.id))
         elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             if class_name is not None and func.value.id in {"self", "cls", class_name}:
-                called.add((class_name, func.attr))
+                for anc in ancestors:
+                    called.add((anc, func.attr))
             else:
                 called.add((func.value.id, func.attr))
     return called
@@ -257,15 +304,17 @@ def _collect_scoped_symbols(
     dict[SymbolKey, ast.FunctionDef | ast.AsyncFunctionDef],
     dict[SymbolKey, str],
     dict[SymbolKey, set[str]],
+    dict[str, tuple[str, ...]],
 ]:
-    """Collect module-level functions and class methods (excluding nested closures from the shared graph)."""
+    """Collect module-level functions (including inside if/try/with) and class methods."""
 
     symbols: dict[SymbolKey, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     fixtures: dict[SymbolKey, str] = {}
     usefixtures: dict[SymbolKey, set[str]] = {}
+    class_bases: dict[str, tuple[str, ...]] = {}
     mod_usefixtures = _module_usefixtures(tree)
 
-    for stmt in tree.body:
+    for stmt in _iter_module_statements(tree.body):
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             key: SymbolKey = (None, stmt.name)
             symbols[key] = stmt
@@ -274,6 +323,9 @@ def _collect_scoped_symbols(
                 fixtures[key] = exposed
             usefixtures[key] = mod_usefixtures | _usefixtures_on_decorators(stmt.decorator_list)
         elif isinstance(stmt, ast.ClassDef):
+            class_bases[stmt.name] = tuple(
+                base.id for base in stmt.bases if isinstance(base, ast.Name)
+            )
             cls_usefixtures = mod_usefixtures | _usefixtures_on_decorators(stmt.decorator_list)
             for member in stmt.body:
                 if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -285,7 +337,7 @@ def _collect_scoped_symbols(
                     fixtures[key] = exposed
                 usefixtures[key] = cls_usefixtures | _usefixtures_on_decorators(member.decorator_list)
 
-    return symbols, fixtures, usefixtures
+    return symbols, fixtures, usefixtures, class_bases
 
 
 def test_keys_reading_live_postgres_dsn(source: str) -> frozenset[SymbolKey]:
@@ -295,7 +347,7 @@ def test_keys_reading_live_postgres_dsn(source: str) -> frozenset[SymbolKey]:
         return frozenset()
     tree = ast.parse(source)
     dsn_consts, dsn_values = _module_dsn_bindings(tree)
-    symbols, fixtures, usefixtures = _collect_scoped_symbols(tree)
+    symbols, fixtures, usefixtures, class_bases = _collect_scoped_symbols(tree)
 
     readers: set[SymbolKey] = set()
     for key, node in symbols.items():
@@ -306,7 +358,7 @@ def test_keys_reading_live_postgres_dsn(source: str) -> frozenset[SymbolKey]:
     if not readers:
         return frozenset()
 
-    called_by_key = {key: _called_symbol_keys(node, key[0]) for key, node in symbols.items()}
+    called_by_key = {key: _called_symbol_keys(node, key[0], class_bases) for key, node in symbols.items()}
     params_by_key = {key: _function_param_names(node) for key, node in symbols.items()}
     changed = True
     while changed:
@@ -321,7 +373,9 @@ def test_keys_reading_live_postgres_dsn(source: str) -> frozenset[SymbolKey]:
                 continue
             cls_name, func_name = key
             is_test_or_fixture = func_name.startswith("test_") or key in fixtures
-            visible_dsn_fixtures = module_dsn_fixtures | class_dsn_fixtures.get(cls_name or "", set())
+            visible_dsn_fixtures = set(module_dsn_fixtures)
+            for anc in _ancestor_classes(cls_name, class_bases):
+                visible_dsn_fixtures.update(class_dsn_fixtures.get(anc, ()))
             uses_dsn_fixture = is_test_or_fixture and bool(
                 (params_by_key[key] | usefixtures[key]) & visible_dsn_fixtures
             )
