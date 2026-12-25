@@ -239,6 +239,7 @@ export function AskWindow({
   const [historyTotal, setHistoryTotal] = useState(0);
   const [showSentPreview, setShowSentPreview] = useState(false);
   const [sectionInfoOpen, setSectionInfoOpen] = useState(false);
+  const [sectionInfoLayout, setSectionInfoLayout] = useState(null);
   const [liveProgress, setLiveProgress] = useState(null);
   const [pageVisible, setPageVisible] = useState(getDocumentVisible);
   const [floatingPos, setFloatingPos] = useState(null);
@@ -670,46 +671,111 @@ export function AskWindow({
     }
   }, [isOpen, startingNewConversation, historyOpen, sectionInfoOpen]);
 
-  // Manage section-context info popup focus, outside dismissal, and teardown (#382, C03).
+  // Manage section-context info popup focus, layout, Escape, outside/focus dismissal, and teardown (#382, C03, C09, C10).
   const canShowSectionInfo = Boolean(
     isOpen && !historyOpen && activeArticleRead && page && activeSectionTitle,
   );
 
+  // Position the popup below the i trigger when there is room so the i button stays uncovered
+  // for a second click/tap, clamping inside the Ask window so it never clips at 380px height (C03, C09).
+  const syncSectionInfoLayout = useCallback(() => {
+    const winEl = windowRef.current;
+    const btnEl = sectionInfoBtnRef.current;
+    if (!winEl || !btnEl) {
+      setSectionInfoLayout(null);
+      return;
+    }
+    const winRect = winEl.getBoundingClientRect?.();
+    const btnRect = btnEl.getBoundingClientRect?.();
+    if (!winRect || !btnRect || winRect.height <= 0 || btnRect.height <= 0) {
+      setSectionInfoLayout(null);
+      return;
+    }
+    const margin = 12;
+    const preferredTop = Math.round(btnRect.bottom - winRect.top + 8);
+    const remainingBelow = winRect.height - preferredTop - margin;
+    if (remainingBelow >= 160) {
+      setSectionInfoLayout({ top: preferredTop, maxHeight: Math.floor(remainingBelow) });
+      return;
+    }
+    const clampedTop = Math.max(margin, Math.round(winRect.height - Math.min(200, winRect.height - margin * 2) - margin));
+    setSectionInfoLayout({
+      top: clampedTop,
+      maxHeight: Math.max(120, Math.floor(winRect.height - clampedTop - margin)),
+    });
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!sectionInfoOpen || !canShowSectionInfo) {
+      setSectionInfoLayout(null);
+      return undefined;
+    }
+    syncSectionInfoLayout();
+    if (typeof window === "undefined") return undefined;
+    window.addEventListener("resize", syncSectionInfoLayout);
+    return () => window.removeEventListener("resize", syncSectionInfoLayout);
+  }, [sectionInfoOpen, canShowSectionInfo, docked, showSentPreview, shareView, syncSectionInfoLayout]);
+
   useEffect(() => {
-    if (!sectionInfoOpen) return;
+    if (!sectionInfoOpen) {
+      if (!isOpen && pendingFocusRef.current === "section-info-btn") {
+        pendingFocusRef.current = null;
+      }
+      return;
+    }
     if (!canShowSectionInfo) {
-      const shouldRestore = canMoveFocusFrom([
-        sectionInfoPopoverRef.current,
-        sectionInfoBtnRef.current,
-      ]);
+      const shouldRestore =
+        isOpen &&
+        canMoveFocusFrom([sectionInfoPopoverRef.current, sectionInfoBtnRef.current]);
       setSectionInfoOpen(false);
       if (shouldRestore) {
         pendingFocusRef.current = "section-info-btn";
+      } else if (!isOpen && pendingFocusRef.current === "section-info-btn") {
+        pendingFocusRef.current = null;
       }
       return;
     }
     sectionInfoCloseBtnRef.current?.focus?.();
-  }, [sectionInfoOpen, canShowSectionInfo]);
+  }, [sectionInfoOpen, canShowSectionInfo, isOpen]);
 
   useEffect(() => {
     if (!sectionInfoOpen || !canShowSectionInfo || typeof document === "undefined") {
       return undefined;
     }
-    function handleOutsideDismiss(event) {
-      const target = event.target;
-      if (
+    function isInsidePopupOrTrigger(target) {
+      return Boolean(
         sectionInfoPopoverRef.current?.contains(target) ||
-        sectionInfoBtnRef.current?.contains(target)
-      ) {
+          sectionInfoBtnRef.current?.contains(target),
+      );
+    }
+    function handleOutsideDismiss(event) {
+      if (isInsidePopupOrTrigger(event.target)) {
         return;
       }
       setSectionInfoOpen(false);
     }
+    function handleFocusIn(event) {
+      if (isInsidePopupOrTrigger(event.target)) {
+        return;
+      }
+      setSectionInfoOpen(false);
+    }
+    function handleDocumentKeyDown(event) {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      pendingFocusRef.current = "section-info-btn";
+      setSectionInfoOpen(false);
+    }
     document.addEventListener("pointerdown", handleOutsideDismiss);
     document.addEventListener("mousedown", handleOutsideDismiss);
+    document.addEventListener("focusin", handleFocusIn);
+    document.addEventListener("keydown", handleDocumentKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", handleOutsideDismiss);
       document.removeEventListener("mousedown", handleOutsideDismiss);
+      document.removeEventListener("focusin", handleFocusIn);
+      document.removeEventListener("keydown", handleDocumentKeyDown, true);
     };
   }, [sectionInfoOpen, canShowSectionInfo]);
 
@@ -1859,6 +1925,12 @@ export function AskWindow({
           ref={sectionInfoPopoverRef}
           id="kb-ask-section-info-popover"
           className="kb-ask-section-info-popover"
+          style={
+            sectionInfoLayout
+              ? { top: `${sectionInfoLayout.top}px`, maxHeight: `${sectionInfoLayout.maxHeight}px` }
+              : undefined
+          }
+          tabIndex={-1}
           role="dialog"
           aria-modal="false"
           aria-labelledby="kb-ask-section-info-title"

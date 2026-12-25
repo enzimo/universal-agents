@@ -377,7 +377,8 @@ and supports every page, history, note, and proposal workflow from the classic v
   (**Ask · Knowledge · <your name>**, also visible in Web Chat's thread list) and sends your
   question when you press `Cmd+Enter` (macOS) or `Ctrl+Enter` (Windows and Linux) — plain `Enter`
   adds a new line — along with what you are looking at (page, revision, the section chip showing
-  whether it **Follows scrolling**, is **From your selection**, or is **Locked** after clicking it,
+  whether it **Follows scrolling**, is **From your selection**, or is **Locked** after activating it,
+  with a circular **i** button beside the chip that opens an explanation popup,
   visible blocks, and any highlighted passage—inspectable in **What's sent** and toggleable with
   **Share my view**; each sent message keeps its **Sent with** page summary across reloads). Replies stream
   live with progress steps, turn citations into clickable chips that scroll

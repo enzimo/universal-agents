@@ -205,11 +205,10 @@ pages, `/knowledge`, and generated sites:
   crimson (`#b91c1c` / `#b94850`) destructive actions; green reserved for final
   launch or resume actions. Ember (`#f0a35a`) marks active states, slider
   thumbs, and dark-mode hover/focus edges.
-- **Disabled buttons:** for new and changed controls, disabled buttons stay
-  outlined with readable muted text at full opacity (meeting WCAG AA contrast
-  against their surface, and AAA in high-contrast mode) rather than fading a
-  solid accent fill with lowered opacity; older opacity-faded `:disabled` rules
-  in existing stylesheets are being moved over incrementally.
+- **Disabled buttons:** disabled buttons stay outlined with readable muted text
+  at full opacity (meeting WCAG AA contrast against their surface, and AAA in
+  high-contrast mode where supported) rather than fading a solid accent fill
+  with lowered opacity.
 - **Scrollbars and native controls:** root styles set `color-scheme` (`light`
   or `dark`, resolving system mode from `prefers-color-scheme`) so browser
   scrollbars and native form controls match the active theme.

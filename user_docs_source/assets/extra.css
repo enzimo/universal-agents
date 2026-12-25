@@ -4,6 +4,9 @@
   --md-default-fg-color: #10201c;
   --md-default-fg-color--light: #334942;
   --md-default-bg-color: transparent;
+  --ua-doc-link: #075985;
+  --ua-doc-link-hover: #054466;
+  --md-typeset-a-color: var(--ua-doc-link);
   --ua-doc-ink: #10201c;
   --ua-doc-muted: #334942;
   --ua-doc-panel: rgba(247, 255, 252, 0.62);
@@ -23,6 +26,9 @@
   --md-default-fg-color: #edf3f0;
   --md-default-fg-color--light: #a9b8b3;
   --md-default-bg-color: transparent;
+  --ua-doc-link: #8bc8d7;
+  --ua-doc-link-hover: #bce8f0;
+  --md-typeset-a-color: var(--ua-doc-link);
   --ua-doc-ink: #edf3f0;
   --ua-doc-muted: #a9b8b3;
   --ua-doc-panel: rgba(8, 10, 11, 0.70);
@@ -358,8 +364,14 @@ body {
   color: var(--ua-doc-muted);
 }
 
-.md-typeset a {
-  color: #075985;
+.md-typeset a,
+.md-typeset a:visited {
+  color: var(--ua-doc-link);
+}
+
+.md-typeset a:hover,
+.md-typeset a:focus-visible {
+  color: var(--ua-doc-link-hover);
 }
 
 .md-typeset .grid.cards > ul > li,

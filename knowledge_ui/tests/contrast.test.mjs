@@ -9,6 +9,13 @@ const UI_DIR = path.resolve(TESTS_DIR, "..");
 const REPO_ROOT = path.resolve(UI_DIR, "..");
 
 const WORKSPACE_CSS_PATH = path.join(UI_DIR, "src", "styles", "workspace.css");
+const ONBOARDING_CSS_PATH = path.join(
+  REPO_ROOT,
+  "assistant_gateway",
+  "onboarding_web",
+  "assets",
+  "styles.css",
+);
 const VL_CSS_PATH = path.join(REPO_ROOT, "visual_language", "visual_language.css");
 const REGISTRY_PATH = path.join(REPO_ROOT, "visual_language", "registry.json");
 
@@ -775,4 +782,115 @@ test("visual_language.css passes WCAG AA (4.5:1) across all 11 styles x 13 accen
       }
     }
   }
+});
+
+test("#381 (C04/C05): zero disabled button styles rely on lowered opacity (< 1) and all disabled button token pairs meet WCAG AA/AAA", () => {
+  const wsBlocks = parseRuleBlocks(fs.readFileSync(WORKSPACE_CSS_PATH, "utf8"));
+  const obBlocks = parseRuleBlocks(fs.readFileSync(ONBOARDING_CSS_PATH, "utf8"));
+  const vlBlocks = parseRuleBlocks(fs.readFileSync(VL_CSS_PATH, "utf8"));
+
+  // Non-button disabled/locked rules explicitly audited and out of scope for disabled buttons.
+  const ALLOWED_NON_BUTTON_DISABLED_SELECTORS = [
+    ".single-range:disabled",
+    ".toggle input:disabled + span",
+  ];
+
+  function assertNoFadedDisabledButtons(blocks, fileLabel) {
+    for (const block of blocks) {
+      const sel = block.selector;
+      if (!sel.includes(":disabled") && !sel.includes("is-action-pending") && !sel.includes("channel-item.is-unavailable")) {
+        continue;
+      }
+      if (ALLOWED_NON_BUTTON_DISABLED_SELECTORS.some(allowed => sel.includes(allowed))) {
+        continue;
+      }
+      const decls = extractDeclarations(block.body);
+      if (decls.opacity !== undefined) {
+        const num = Number(decls.opacity);
+        assert.ok(
+          Number.isFinite(num) && num >= 1,
+          `${fileLabel} disabled button rule '${sel}' must not lower opacity (got opacity: ${decls.opacity})`,
+        );
+      }
+    }
+  }
+
+  assertNoFadedDisabledButtons(wsBlocks, "workspace.css");
+  assertNoFadedDisabledButtons(obBlocks, "onboarding styles.css");
+  assertNoFadedDisabledButtons(vlBlocks, "visual_language.css");
+
+  // workspace.css disabled buttons use full-opacity outlined tokens (AA in light/dark, AAA in HC).
+  const kbBtnDisabled = extractDeclarations(
+    findBlock(
+      wsBlocks,
+      b =>
+        b.selector.includes(".kb-btn:disabled") &&
+        b.selector.includes(".kb-btn-primary:disabled") &&
+        b.selector.includes(".kb-btn-danger:disabled") &&
+        !b.selector.includes("[data-vl-style]"),
+      "workspace.css .kb-btn:disabled",
+    ).body,
+  );
+  assert.equal(kbBtnDisabled.opacity, "1");
+  assert.equal(kbBtnDisabled.background, "var(--kb-surface)");
+  assert.equal(kbBtnDisabled.color, "var(--kb-ink-muted)");
+  assert.equal(kbBtnDisabled["border-color"], "var(--kb-border-strong)");
+
+  const vlCanvasBtnDisabled = extractDeclarations(
+    findBlock(
+      wsBlocks,
+      b => b.selector.includes(".kb-canvas[data-vl-style] .kb-btn-primary:disabled"),
+      "workspace.css [data-vl-style] .kb-btn-primary:disabled",
+    ).body,
+  );
+  assert.equal(vlCanvasBtnDisabled.opacity, "1");
+  assert.equal(vlCanvasBtnDisabled.background, "var(--vl-surface)");
+  assert.equal(vlCanvasBtnDisabled.color, "var(--vl-muted)");
+
+  // visual_language.css button:disabled uses full opacity with --vl-muted on --vl-surface.
+  const vlBtnDisabled = extractDeclarations(
+    findBlock(vlBlocks, b => b.selector === "html[data-vl-style] button:disabled", "visual_language button:disabled").body,
+  );
+  assert.equal(vlBtnDisabled.opacity, "1");
+  assert.equal(vlBtnDisabled.background, "var(--vl-surface)");
+  assert.equal(vlBtnDisabled.color, "var(--vl-muted)");
+
+  // onboarding styles.css: verify light and dark disabled button token pairs meet WCAG AA (>= 4.5:1),
+  // .channel-item.is-unavailable uses opacity: 1, and .button.is-refreshing:disabled stays transparent.
+  const obLightRoot = extractCustomProps(
+    findBlock(obBlocks, b => b.media === null && b.selector === ":root", "onboarding styles.css :root").body,
+  );
+  const obDarkRoot = extractCustomProps(
+    findBlock(obBlocks, b => b.media === null && b.selector === ':root[data-color-mode="dark"]', "onboarding styles.css dark :root").body,
+  );
+  const lightDisabledBg = parseCssColor("rgba(244, 248, 247, 0.92)", [255, 255, 255]);
+  const lightDisabledFg = parseCssColor(obLightRoot["--muted"]);
+  const lightRatio = contrastRatio(lightDisabledFg, lightDisabledBg);
+  assert.ok(
+    lightRatio >= WCAG_AA_TEXT,
+    `onboarding styles.css light disabled button contrast ${lightRatio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+  );
+
+  const darkDisabledBg = parseCssColor(obDarkRoot["--dark-disabled"]);
+  const darkDisabledFg = parseCssColor(obDarkRoot["--dark-disabled-text"]);
+  const darkRatio = contrastRatio(darkDisabledFg, darkDisabledBg);
+  assert.ok(
+    darkRatio >= WCAG_AA_TEXT,
+    `onboarding styles.css dark disabled button contrast ${darkRatio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+  );
+
+  const channelUnavailable = extractDeclarations(
+    findBlock(obBlocks, b => b.selector === ".channel-item.is-unavailable", ".channel-item.is-unavailable").body,
+  );
+  assert.equal(channelUnavailable.opacity, "1");
+
+  const refreshingRule = extractDeclarations(
+    findBlock(
+      obBlocks,
+      b => b.selector.includes(".button.is-refreshing:disabled"),
+      ".button.is-refreshing:disabled",
+    ).body,
+  );
+  assert.equal(refreshingRule.color, "transparent");
+  assert.equal(refreshingRule.opacity, "1");
 });

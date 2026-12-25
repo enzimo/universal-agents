@@ -126,6 +126,7 @@ export function KnowledgeApp({
   const canvasRef = useRef(null);
   const articleBodyRef = useRef(null);
   const articleTitleRef = useRef(null);
+  const missingPageTitleRef = useRef(null);
   const pageErrorRetryRef = useRef(null);
   const loadInFlightRef = useRef(false);
   const skipNextArticleLoadKeyRef = useRef("");
@@ -791,7 +792,14 @@ export function KnowledgeApp({
     if (loadInFlightRef.current || loadingPage) {
       return;
     }
-    if (pageError || pageNotFound || view !== "article" || subMode !== "read") {
+    if (pageNotFound) {
+      pendingTitleFocusTargetRef.current = null;
+      if (pending.focusMissingOnNotFound && canMoveFocusFrom(pending.allowedOrigins)) {
+        missingPageTitleRef.current?.focus?.();
+      }
+      return;
+    }
+    if (pageError || view !== "article" || subMode !== "read") {
       pendingTitleFocusTargetRef.current = null;
       return;
     }
@@ -1525,6 +1533,7 @@ export function KnowledgeApp({
                     slug: selectedSlug,
                     revision: selectedRevision,
                     navId,
+                    focusMissingOnNotFound: true,
                     allowedOrigins: pageErrorRetryRef.current ? [pageErrorRetryRef.current] : [],
                   };
                   pendingStatusErrorFocusRef.current = { actionId: navId };
@@ -1536,7 +1545,12 @@ export function KnowledgeApp({
             </div>
           ) : pageNotFound ? (
             <div className="kb-card" data-testid="missing-page-card">
-              <h1 style={{ marginTop: 0, fontSize: "1.45rem" }}>
+              <h1
+                ref={missingPageTitleRef}
+                tabIndex={-1}
+                data-testid="missing-page-title"
+                style={{ marginTop: 0, fontSize: "1.45rem" }}
+              >
                 {selectedSlug === "home"
                   ? `No ${space === "personal" ? "Personal" : "Team"} Home page yet`
                   : `Page "${selectedSlug}" does not exist yet`}

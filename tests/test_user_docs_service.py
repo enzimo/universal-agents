@@ -323,3 +323,90 @@ async def test_user_docs_service_serves_visual_language_stylesheet_and_local_fon
             bad_resp = await client.get(bad_path)
             assert bad_resp.status == 404, bad_path
 
+
+def _parse_css_color(raw: str, backdrop: tuple[int, int, int] = (255, 255, 255)) -> tuple[int, int, int]:
+    import re
+
+    val = raw.strip().lower()
+    if val.startswith("#"):
+        hex_str = val[1:]
+        if len(hex_str) == 3:
+            hex_str = "".join(ch * 2 for ch in hex_str)
+        return (int(hex_str[0:2], 16), int(hex_str[2:4], 16), int(hex_str[4:6], 16))
+    m = re.match(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)", val)
+    assert m is not None, f"Unsupported CSS color: {raw}"
+    r, g, b = float(m.group(1)), float(m.group(2)), float(m.group(3))
+    a = 1.0 if m.group(4) is None else float(m.group(4))
+    return (
+        round(r * a + backdrop[0] * (1.0 - a)),
+        round(g * a + backdrop[1] * (1.0 - a)),
+        round(b * a + backdrop[2] * (1.0 - a)),
+    )
+
+
+def _contrast_ratio(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float:
+    def _lum(rgb: tuple[int, int, int]) -> float:
+        lin = [
+            (c / 255.0) / 12.92 if (c / 255.0) <= 0.03928 else (((c / 255.0) + 0.055) / 1.055) ** 2.4
+            for c in rgb
+        ]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    l1, l2 = _lum(fg), _lum(bg)
+    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+
+
+def _extract_root_vars(css_text: str, selector: str) -> dict[str, str]:
+    import re
+
+    pattern = re.compile(re.escape(selector) + r"\s*\{([^{}]*)\}")
+    match = pattern.search(css_text)
+    assert match is not None, f"Missing CSS block for {selector}"
+    return {k: v.strip() for k, v in re.findall(r"(--[a-z0-9-]+)\s*:\s*([^;]+);", match.group(1))}
+
+
+def test_docs_links_meet_wcag_aa_in_light_and_dark_modes(tmp_path: Path) -> None:
+    """A5: MkDocs extra.css and dynamic user_docs styles.css links meet WCAG AA (>= 4.5:1) in light and dark modes."""
+
+    repo_root = Path(__file__).resolve().parents[1]
+    extra_css = (repo_root / "user_docs_source" / "assets" / "extra.css").read_text(encoding="utf-8")
+    dynamic_css = (repo_root / "user_docs" / "assets" / "styles.css").read_text(encoding="utf-8")
+
+    # 1. MkDocs extra.css (.md-typeset a) in light and dark modes.
+    assert ".md-typeset a," in extra_css and "color: var(--ua-doc-link);" in extra_css
+    assert ".md-typeset a:hover," in extra_css and "color: var(--ua-doc-link-hover);" in extra_css
+    extra_light = _extract_root_vars(extra_css, ":root")
+    extra_dark = _extract_root_vars(extra_css, ':root[data-color-mode="dark"]')
+
+    light_surface = _parse_css_color(extra_light["--ua-doc-panel-strong"], _parse_css_color("#f8faf7"))
+    dark_surface = _parse_css_color(extra_dark["--ua-doc-panel-strong"], _parse_css_color("#007007"))
+
+    for label, fg_hex, bg_rgb in (
+        ("extra.css light resting link", extra_light["--ua-doc-link"], light_surface),
+        ("extra.css light hover link", extra_light["--ua-doc-link-hover"], light_surface),
+        ("extra.css dark resting link", extra_dark["--ua-doc-link"], dark_surface),
+        ("extra.css dark hover link", extra_dark["--ua-doc-link-hover"], dark_surface),
+    ):
+        ratio = _contrast_ratio(_parse_css_color(fg_hex), bg_rgb)
+        assert ratio >= 4.5, f"{label} contrast {ratio:.2f}:1 < 4.5:1"
+
+    # 2. Dynamic user_docs/assets/styles.css links in light and dark modes.
+    dyn_light = _extract_root_vars(dynamic_css, ":root")
+    dyn_dark = _extract_root_vars(dynamic_css, ':root[data-color-mode="dark"]')
+    dyn_light_surface = _parse_css_color(dyn_light["--surface"], _parse_css_color(dyn_light["--bg"]))
+    dyn_dark_surface = _parse_css_color(dyn_dark["--surface"], _parse_css_color("#007007"))
+    for label, fg_hex, bg_rgb in (
+        ("styles.css light link", dyn_light["--accent-high"], dyn_light_surface),
+        ("styles.css light hover", dyn_light["--text-strong"], dyn_light_surface),
+        ("styles.css dark link", dyn_dark["--accent-high"], dyn_dark_surface),
+        ("styles.css dark hover", dyn_dark["--text-strong"], dyn_dark_surface),
+    ):
+        ratio = _contrast_ratio(_parse_css_color(fg_hex), bg_rgb)
+        assert ratio >= 4.5, f"{label} contrast {ratio:.2f}:1 < 4.5:1"
+
+    # 3. Verify built MkDocs site ships the updated extra.css.
+    site_dir = _build_docs_site(tmp_path)
+    built_extra = (site_dir / "assets" / "extra.css").read_text(encoding="utf-8")
+    assert "--ua-doc-link: #8bc8d7;" in built_extra
+    assert "color: var(--ua-doc-link);" in built_extra
+

@@ -722,7 +722,13 @@ a {
 .kb-pref-switch[aria-disabled="true"],
 .kb-pref-switch.is-locked {
   cursor: default;
-  opacity: 0.85;
+  opacity: 1;
+}
+
+.kb-pref-switch:disabled .kb-pref-switch-copy,
+.kb-pref-switch[aria-disabled="true"] .kb-pref-switch-copy,
+.kb-pref-switch.is-locked .kb-pref-switch-copy {
+  color: var(--kb-ink-muted);
 }
 
 .kb-prefs-hint {
@@ -777,11 +783,6 @@ a {
   background: var(--kb-surface-muted);
 }
 
-.kb-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
 .kb-btn-primary {
   background: var(--kb-accent);
   border-color: var(--kb-accent);
@@ -797,6 +798,16 @@ a {
   color: var(--kb-danger);
   border-color: var(--kb-danger);
   background: var(--kb-danger-bg);
+}
+
+.kb-btn:disabled,
+.kb-btn-primary:disabled,
+.kb-btn-danger:disabled {
+  opacity: 1;
+  background: var(--kb-surface);
+  color: var(--kb-ink-muted);
+  border-color: var(--kb-border-strong);
+  cursor: not-allowed;
 }
 
 .kb-btn-sm {
@@ -1757,6 +1768,16 @@ a {
   color: var(--vl-ink);
 }
 
+.kb-canvas[data-vl-style] .kb-btn:disabled,
+.kb-canvas[data-vl-style] .kb-btn-primary:disabled,
+.kb-canvas[data-vl-style] .kb-btn-danger:disabled {
+  opacity: 1;
+  background: var(--vl-surface);
+  border-color: var(--vl-rule-strong);
+  color: var(--vl-muted);
+  cursor: not-allowed;
+}
+
 /* Style-specific article personalities (11 styles, light + dark via --vl-* tokens) */
 .kb-canvas[data-vl-style="editorial"] .kb-article-header {
   border-bottom: 2px solid var(--vl-rule-strong);
@@ -2534,8 +2555,9 @@ a {
 }
 
 .kb-ask-header-btn:disabled {
+  opacity: 1;
   background: var(--kb-surface);
-  border-color: var(--kb-border);
+  border-color: var(--kb-border-strong);
   color: var(--kb-ink-muted);
   cursor: not-allowed;
 }
@@ -3386,6 +3408,14 @@ a {
 .kb-ask-quick-btn:hover:not(:disabled) {
   border-color: var(--kb-accent);
   background: var(--kb-accent-soft);
+}
+
+.kb-ask-quick-btn:disabled {
+  opacity: 1;
+  background: var(--kb-surface);
+  border-color: var(--kb-border-strong);
+  color: var(--kb-ink-muted);
+  cursor: not-allowed;
 }
 
 .kb-ask-form {

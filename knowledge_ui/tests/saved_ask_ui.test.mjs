@@ -1158,6 +1158,57 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
         doc.querySelector('[data-testid="ask-input"]'),
         "C03: losing section trigger while popover is open must fall back focus to ask-input",
       );
+
+      // C09: Popover has tabIndex=-1; Escape on document closes popover without minimizing Ask; focus moving outside closes popover without stealing focus.
+      await linux.renderWith({ activeSectionSlug: "overview", sectionTitles: { overview: "Overview" }, shareView: true });
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      const focusablePopover = doc.querySelector('[data-testid="ask-section-info-popover"]');
+      assert.equal(focusablePopover.getAttribute("tabindex"), "-1", "C09: popover must have tabIndex=-1");
+      focusablePopover.focus();
+      assert.equal(doc.activeElement, focusablePopover);
+      const docEsc = new KeyEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      await act(async () => {
+        doc.body.dispatchEvent(docEsc);
+      });
+      assert.equal(docEsc.defaultPrevented, true, "C09: document-level Escape must intercept while popover is open");
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
+      assert.equal(
+        doc.activeElement,
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]'),
+        "C09: document-level Escape must return focus to i trigger",
+      );
+
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      assert.ok(doc.querySelector('[data-testid="ask-section-info-popover"]'));
+      const inputEl = doc.querySelector('[data-testid="ask-input"]');
+      await act(async () => {
+        inputEl.focus();
+        inputEl.dispatchEvent(new env.dom.window.FocusEvent("focusin", { bubbles: true }));
+      });
+      assert.equal(
+        doc.querySelector('[data-testid="ask-section-info-popover"]'),
+        null,
+        "C09: moving focus outside popover + trigger must dismiss popover",
+      );
+      assert.equal(doc.activeElement, inputEl, "C09: dismissing on focus leave must not steal focus back");
+
+      // C10: Closing Ask while popover is open must NOT queue focus back to i on next reopen.
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      assert.ok(doc.querySelector('[data-testid="ask-section-info-popover"]'));
+      await linux.renderWith({ mode: "closed" });
+      await linux.renderWith({ mode: "open" });
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
+      assert.equal(
+        doc.activeElement,
+        doc.querySelector('[data-testid="ask-input"]'),
+        "C10: reopening Ask after closing it with popover open must focus ask-input, not i button",
+      );
     } finally {
       await linux.unmount();
       globalThis.ResizeObserver = origResizeObserver;
@@ -1637,9 +1688,37 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       "C07: failed Retry reload must restore focus to Retry button",
     );
 
-    // C07: Pressing Retry when reload succeeds moves focus to article-title.
+    // C11: Pressing Retry when reload returns 404 focuses missing-page-title instead of body.
+    failNextRead = "not_found";
     await act(async () => {
       retryBtnAgain.click();
+    });
+    const missingTitle = doc.querySelector('[data-testid="missing-page-title"]');
+    assert.ok(missingTitle, "Expected missing-page-title on 404 retry reload");
+    assert.equal(
+      doc.activeElement,
+      missingTitle,
+      "C11: 404 Retry reload must move focus to missing-page-title instead of body",
+    );
+
+    // Re-trigger failed Archive and verify successful Retry focuses article-title (C07).
+    await act(async () => {
+      doc.querySelector('[data-testid="nav-personal"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="nav-team"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    failNextArchive = true;
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    const retryBtnForSuccess = doc.querySelector('[data-testid="page-error-retry-btn"]');
+    assert.equal(doc.activeElement, retryBtnForSuccess);
+    await act(async () => {
+      retryBtnForSuccess.click();
     });
     assert.equal(
       doc.activeElement,
