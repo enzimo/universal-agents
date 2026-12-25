@@ -281,6 +281,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.delegated_work_runtime": "DP3",
     "custom_agents.delegation_runtime": "DP3",
     "custom_agents.delegation_wake": "DP3",
+    "custom_agents.dream_consolidation_runtime": "DP8",
     "custom_agents.dream_cue_learning": "DP2t",
     "custom_agents.dream_recall_ranker": "DP2t",
     "custom_agents.embedding_service": "DP8",

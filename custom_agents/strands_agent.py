@@ -352,6 +352,9 @@ from custom_agents.artifact_references import (
     release_task_artifacts,
 )
 from storage.artifact_repository import create_artifact_repository
+from custom_agents.dream_consolidation_runtime import make_post_compaction_dream_hook
+from custom_agents.dream_recall_ranker import DreamRecallRanker
+from storage.dream_topic_repository import create_dream_topic_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.knowledge_repository import create_knowledge_repository
 from runtime_settings.knowledge import KnowledgeSettings, knowledge_settings
@@ -1348,6 +1351,14 @@ class UniversalAgent(BaseModel):
             shared_storage_settings,
             logger=self.logger,
         )
+        self.stores.dream_topic_repository = create_dream_topic_repository(
+            shared_storage_settings,
+            logger_=self.logger,
+        )
+        self.stores.dream_recall_ranker = DreamRecallRanker(
+            self.stores.dream_topic_repository,
+            logger_=self.logger,
+        )
         # The knowledge base shares the manager database with pinned memory;
         # with agent.knowledge.enabled false no store is opened and the tools
         # say the knowledge base is not available.
@@ -1403,6 +1414,11 @@ class UniversalAgent(BaseModel):
                 saved_outputs=SavedOutputRetention.for_agent(self),
                 load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
                 pre_compaction_review_hook=self._enqueue_pre_compaction_memory_review,
+                post_compaction_dream_hook=make_post_compaction_dream_hook(
+                    self.stores.dream_topic_repository,
+                    self.stores.dream_recall_ranker,
+                    logger_=self.logger,
+                ),
             ),
             logger=self.logger,
         )
@@ -3355,6 +3371,11 @@ class UniversalAgent(BaseModel):
                 saved_outputs=SavedOutputRetention.for_agent(self),
                 load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
                 pre_compaction_review_hook=self._enqueue_pre_compaction_memory_review,
+                post_compaction_dream_hook=make_post_compaction_dream_hook(
+                    self.stores.dream_topic_repository,
+                    self.stores.dream_recall_ranker,
+                    logger_=self.logger,
+                ),
             ),
             logger=self.logger,
         )

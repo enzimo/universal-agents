@@ -771,6 +771,17 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
                 summary_trim_already_warned=bool(thread.get("summary_trim_warned_at")),
             )
 
+        if callable(self.config.post_compaction_dream_hook) and turns_to_compact:
+            try:
+                self.config.post_compaction_dream_hook(store, thread, turns_to_compact, epoch)
+            except Exception as exc:
+                self.logger.warning(
+                    "Post-compaction Dream consolidation hook failed; compaction result preserved. "
+                    "event=post_compaction_dream_failed conversation_id=%s error=%s",
+                    conversation_id,
+                    exc,
+                )
+
         return CompactionResult(
             compacted=True,
             token_estimate=refreshed_tokens,
