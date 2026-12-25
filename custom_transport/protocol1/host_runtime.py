@@ -83,7 +83,7 @@ from custom_transport.nats_adapter import (
     bootstrap_join_connection,
 )
 from custom_transport.protocol1.bootstrap import read_bundle
-from custom_transport.protocol1.bucket_reads import reraise_if_cancelling, task_is_cancelling
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_transport.protocol1.host_keys import (
     KeyFileError,
     discard_pending_nats_key,
@@ -1180,8 +1180,6 @@ class MessageHost:
                 self.logger.warning("Watching the team services' host record failed; watching again. "
                                     "event=protocol1_contract_watch_failed runtime=%s error=%s: %s",
                                     self.profile.runtime, type(error).__name__, error)
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             await asyncio.sleep(_FOLLOW_RETRY_SECONDS)
 
     async def _contract_record(self, key: str, raw: bytes, runtime: str) -> None:

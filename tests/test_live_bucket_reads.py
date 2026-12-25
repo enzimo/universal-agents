@@ -250,3 +250,96 @@ async def test_a_listing_reads_a_key_list_longer_than_one_reply_deleted_keys_inc
         listed = await records.keys(RECORD, f"{TEAM}.")
         elapsed = time.monotonic() - started
         assert sorted(listed) == sorted(held), f"listed {len(listed)} keys in {elapsed:.1f} s"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_live_state_watchers_after_nats_close_or_unsubscribe_error_preserves_cancellation(
+    broker: str,  # noqa: F811
+) -> None:
+    """#117 live regression: closing NATS or failing unsubscribe with OSError preserves CancelledError without hanging."""
+
+    async with AsyncExitStack() as stack:
+        owner = await connect(stack, broker, "owner")
+        js = owner.jetstream()
+        settings = bucket_stream(TRANSPORT, BUCKET)
+        await js.add_stream(config=StreamConfig(**{**settings, "storage": STORAGE[settings["storage"]]}))
+        bucket = await js.key_value(BUCKET)
+        await bucket.put(f"{TEAM}.seed", b"initial")
+
+        # 1. Close the reader's NATS connection while live watch and watch_revisions are active, then cancel both.
+        reader1 = await connect(stack, broker, "reader-close")
+        records1 = StateRecords(reader1.jetstream(), lambda: None, None)
+        caught1_w, caught1_r = asyncio.Event(), asyncio.Event()
+
+        async def _consume_watch(records: StateRecords, caught: asyncio.Event) -> None:
+            async with aclosing(records.watch(RECORD, f"{TEAM}.>", team=TEAM, caught_up=caught)) as changes:
+                async for _ in changes:
+                    pass
+
+        async def _consume_revisions(records: StateRecords, caught: asyncio.Event) -> None:
+            async with aclosing(records.watch_revisions(RECORD, f"{TEAM}.>", team=TEAM, caught_up=caught)) as changes:
+                async for _ in changes:
+                    pass
+
+        t_w1 = asyncio.create_task(_consume_watch(records1, caught1_w))
+        t_r1 = asyncio.create_task(_consume_revisions(records1, caught1_r))
+        try:
+            await asyncio.wait_for(asyncio.gather(caught1_w.wait(), caught1_r.wait()), timeout=10.0)
+            await reader1.close()
+            t_w1.cancel()
+            t_r1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(t_w1, timeout=3.0)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(t_r1, timeout=3.0)
+        finally:
+            for task in (t_w1, t_r1):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(t_w1, t_r1, return_exceptions=True)
+
+        # 2. Live unsubscribe raising OSError (outside ConnectionClosed/Draining/BadSubscription) must preserve CancelledError.
+        reader2 = await connect(stack, broker, "reader-oserror")
+        records2 = StateRecords(reader2.jetstream(), lambda: None, None)
+        caught2_w, caught2_r = asyncio.Event(), asyncio.Event()
+        handling_live = asyncio.Event()
+        unsub_calls = 0
+
+        async def _fail_send_unsubscribe(*_args, **_kwargs) -> None:
+            nonlocal unsub_calls
+            unsub_calls += 1
+            raise OSError("simulated transport error on unsubscribe")
+
+        async def _consume_and_block_on_update() -> None:
+            async with aclosing(records2.watch(RECORD, f"{TEAM}.>", team=TEAM, caught_up=caught2_w)) as changes:
+                async for key, _raw in changes:
+                    if key == f"{TEAM}.live-update":
+                        handling_live.set()
+                        await asyncio.Event().wait()
+
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict] = []
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+        t_w2 = asyncio.create_task(_consume_and_block_on_update())
+        t_r2 = asyncio.create_task(_consume_revisions(records2, caught2_r))
+        try:
+            await asyncio.wait_for(asyncio.gather(caught2_w.wait(), caught2_r.wait()), timeout=10.0)
+            await bucket.put(f"{TEAM}.live-update", b"updated")
+            await asyncio.wait_for(handling_live.wait(), timeout=5.0)
+            reader2._send_unsubscribe = _fail_send_unsubscribe  # type: ignore[method-assign]
+            t_w2.cancel()
+            t_r2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(t_w2, timeout=3.0)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(t_r2, timeout=3.0)
+            assert unsub_calls >= 2
+            await asyncio.sleep(0)
+            assert loop_errors == []
+        finally:
+            loop.set_exception_handler(previous_handler)
+            for task in (t_w2, t_r2):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(t_w2, t_r2, return_exceptions=True)

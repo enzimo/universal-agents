@@ -347,7 +347,7 @@ def _build_anthropic_model(
         known_limit,
     )
     if resolved_max_tokens != initial_max_tokens:
-        model.update_config(max_tokens=resolved_max_tokens)
+        model.update_config(model_id=config.model_id, max_tokens=resolved_max_tokens)
     return bind_model_keys(model, endpoint, _model_keys(config), provider=_provider, model_id=config.model_id)
 
 

@@ -112,7 +112,7 @@ from custom_messages.wire.partitions import agent_record_key
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AgentSession, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
-from custom_transport.protocol1.bucket_reads import reraise_if_cancelling, task_is_cancelling
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_transport.protocol1.state_records import require_record_key
 
 # How soon after a host's liveness record expires the view notices: an expired record gives
@@ -382,8 +382,6 @@ class TeamAgents:
                         self._pending.pop(slot, None)
             finally:
                 taking_over.cancel()
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self._recheck_seconds)
             except asyncio.TimeoutError:

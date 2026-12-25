@@ -54,7 +54,6 @@ from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.bucket_reads import (
     is_transient_kv_timeout,
     reraise_if_cancelling,
-    task_is_cancelling,
 )
 from custom_transport.protocol1.contract_files import max_credential_bytes as contract_max_credential_bytes
 from custom_transport.protocol1.contract_files import transport as contract_transport
@@ -355,8 +354,6 @@ class PartitionService:
                     exc_info=True,
                 )
                 seen.clear()
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             if await _stopped_within(stop, WATCH_RETRY_SECONDS):
                 return
 
@@ -424,8 +421,6 @@ class PartitionService:
                     self.team,
                     exc_info=True,
                 )
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             if await _stopped_within(stop, WATCH_RETRY_SECONDS):
                 return
 
@@ -453,8 +448,6 @@ class PartitionService:
                     self.team,
                     exc_info=True,
                 )
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             if await _stopped_within(stop, WATCH_RETRY_SECONDS):
                 return
 

@@ -44,7 +44,7 @@ from custom_messages.wire.partitions import (
     partition_owner_key,
 )
 from custom_messages.wire.refusals import FrameRefused
-from custom_transport.protocol1.bucket_reads import reraise_if_cancelling, task_is_cancelling
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_messages.wire.trust import VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.state_records import require_record_key
@@ -375,8 +375,6 @@ class HostPartitionTracker:
             finally:
                 ready_task.cancel()
                 await asyncio.gather(ready_task, return_exceptions=True)
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self._watch_retry_seconds)
             except asyncio.TimeoutError:

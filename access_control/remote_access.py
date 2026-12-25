@@ -37,7 +37,7 @@ from custom_messages.contracts.access_v2 import AccessLevel
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import VerifiedRecord, fresh as record_is_fresh
 from custom_messages.wire.values import parse_timestamp
-from custom_transport.protocol1.bucket_reads import reraise_if_cancelling, task_is_cancelling
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.schema_setup import begin_schema_setup
@@ -829,8 +829,6 @@ class RemoteBlockListWatcher:
                     self._team_id,
                     error,
                 )
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=self._retry_delay)
 

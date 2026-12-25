@@ -37,7 +37,7 @@ from custom_transport.nats_adapter import (
     nats_transport_config_from_settings,
 )
 from custom_transport.protocol1.bootstrap import read_bundle
-from custom_transport.protocol1.bucket_reads import reraise_if_cancelling, task_is_cancelling
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_transport.protocol1.host_runtime import FORGET_INTERVAL, TRUST_REFRESH_INTERVAL
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import utc_now
@@ -520,8 +520,6 @@ class TrustReader:
                     type(error).__name__,
                     error,
                 )
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             if self._is_connection_closed():
                 self.detach_connection()
                 connection_lost.set()

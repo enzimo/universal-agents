@@ -48,13 +48,13 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional, Protocol
+from typing import Any, AsyncGenerator, Awaitable, Callable, Iterable, Optional, Protocol
 
 from pydantic import TypeAdapter, ValidationError
 
 from custom_messages.wire.models import AgentId
 from custom_messages.wire.partitions import RELEASED
-from custom_transport.protocol1.bucket_reads import reraise_if_cancelling, task_is_cancelling
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import PARTITION_OWNER, PLACEMENT, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
@@ -99,7 +99,7 @@ class PlacementRecords(Protocol):
     """The placement records as ``custom_transport.protocol1.state_records.StateRecords`` reads them."""
 
     def watch(self, record: str, keys: str = ">", *, team: Optional[str] = None,
-              caught_up: Optional[asyncio.Event] = None) -> AsyncIterator[tuple[str, Optional[bytes]]]: ...
+              caught_up: Optional[asyncio.Event] = None) -> AsyncGenerator[tuple[str, Optional[bytes]], None]: ...
 
     async def raw(self, record: str, key: str) -> Optional[tuple[int, bytes]]: ...
 
@@ -203,8 +203,6 @@ class PlacedConsumers:
             finally:
                 sweep.cancel()
                 await asyncio.gather(sweep, return_exceptions=True)
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             if await _stopped_within(stop, self._retry_seconds):
                 return
 
@@ -231,7 +229,7 @@ class PlacedConsumers:
 
     async def _watch_events(
         self, team: str, caught_up: asyncio.Event
-    ) -> AsyncIterator[tuple[str, int, Optional[bytes]]]:
+    ) -> AsyncGenerator[tuple[str, int, Optional[bytes]], None]:
         watch_revisions = getattr(self._records, "watch_revisions", None)
         if watch_revisions is not None:
             async with contextlib.aclosing(
@@ -521,8 +519,6 @@ class ReleasedPartitionWatcher:
                     team,
                     exc_info=True,
                 )
-            if task_is_cancelling():
-                raise asyncio.CancelledError
             if await _stopped_within(stop, self._retry_seconds):
                 return
 
