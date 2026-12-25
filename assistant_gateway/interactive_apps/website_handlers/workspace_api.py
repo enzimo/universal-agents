@@ -637,7 +637,9 @@ class WebsiteWorkspaceApiHandlers:
     async def handle_sessions_list(self, request: web.Request) -> web.Response:
         view = str(request.query.get("view") or "").strip().lower()
         if view == "archived":
-            return await self.conversation._handle_web_chat_archived_sessions(request)
+            return await self.conversation._handle_web_chat_archived_sessions(
+                request, include_truncated=True
+            )
         if view not in {"", "active"}:
             raise WorkspaceApiError(
                 400,

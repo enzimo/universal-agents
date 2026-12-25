@@ -318,8 +318,8 @@ class WebsiteConversationHandlers:
                 listed, saved_ask_refs=saved_ask_refs
             ),
         }
-        if include_truncated and truncated:
-            payload["truncated"] = True
+        if include_truncated:
+            payload["truncated"] = bool(truncated)
         return web.json_response(payload)
 
     def _read_web_chat_sessions_sync(
@@ -358,18 +358,22 @@ class WebsiteConversationHandlers:
         return owner, event_cursor, listed, archived_listed, truncated
 
     async def _handle_web_chat_archived_sessions(
-        self, request: web.Request
+        self,
+        request: web.Request,
+        *,
+        include_truncated: bool = False,
     ) -> web.Response:
         listed, next_before = await asyncio.to_thread(
             self._read_web_chat_archived_sessions_sync, request
         )
-        return web.json_response(
-            {
-                "status": "ok",
-                "sessions": [thread_list_payload(thread) for thread in listed],
-                "next_before": next_before,
-            }
-        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "sessions": [thread_list_payload(thread) for thread in listed],
+            "next_before": next_before,
+        }
+        if include_truncated:
+            payload["truncated"] = next_before is not None
+        return web.json_response(payload)
 
     def _read_web_chat_archived_sessions_sync(
         self, request: web.Request

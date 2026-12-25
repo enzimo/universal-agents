@@ -9,6 +9,7 @@ from storage.task_runtime_state import PlanRuntimeState
 from storage.task_runtime_state import TaskRuntimeState
 import logging
 from custom_agents.objective_work_sessions import ObjectiveWorkSessionCoordinator
+from storage.objective_repository import ObjectiveLifecycleLockTimeout
 from storage.plan_repository import PlanRepository
 
 from collections import deque
@@ -748,228 +749,254 @@ class PlanCoordinator:
             )
             return None
 
-        with self.plan_step_lock(task_id=task_id):
-            now_ts = datetime.now(timezone.utc).isoformat()
-            task = task_info.task
-            digest = self.operations.ensure_execution_digest(task)
-            clean_rationale = rationale.strip()
-            resolved_step_id = step_id or ("plan_step_" + title.lower().replace(" ", "_")[:24])
+        now_ts = datetime.now(timezone.utc).isoformat()
+        task = task_info.task
+        digest = self.operations.ensure_execution_digest(task)
+        clean_rationale = rationale.strip()
+        resolved_step_id = step_id or ("plan_step_" + title.lower().replace(" ", "_")[:24])
 
-            if self.operations.plans_enabled():
+        # C54: Only tasks that materialize shared plan state use the plan-store
+        # path and acquire plan_step_lock. Plan-step tasks, recovery tasks, and
+        # subtasks keep their own task-local plan_items without mutating the
+        # shared plan or waiting on the Objective lifecycle lock.
+        use_plan_store_path = self.operations.plans_enabled()
+        if use_plan_store_path:
+            pre_plan_id = self._ensure_task_plan_link(task_info, create=False)
+            pre_plan = self.get_plan(pre_plan_id) if pre_plan_id else None
+            if pre_plan is not None and not self._task_materializes_plan_state(
+                task_id, task_info, pre_plan
+            ):
+                use_plan_store_path = False
+
+        if use_plan_store_path:
+            with self.plan_step_lock(task_id=task_id):
                 plan_id = self._ensure_task_plan_link(task_info, create=True)
                 existing_plan = self.get_plan(plan_id) if plan_id else None
-                # Authoritative existing step comes from the plan store first so
-                # omitting dates can never read stale dates from a task digest
-                # (including when step_id is omitted and derived from title).
-                existing_item: Optional[ExecutionPlanItem] = None
-                if existing_plan is not None:
-                    existing_item = next(
-                        (it for it in existing_plan.plan_items if it.step_id == resolved_step_id),
-                        None,
-                    )
-                if existing_item is None:
-                    existing_item = next(
-                        (it for it in digest.plan_items if it.step_id == resolved_step_id),
-                        None,
-                    )
-                previous: Dict[str, Any] = (
-                    existing_item.model_dump(mode="json") if existing_item is not None else {}
-                )
-                new_expected_start, new_expected_end, started_at, ended_at, now_ts = (
-                    resolve_execution_plan_item_dates_and_timing(
-                        existing_item,
-                        status=status,
-                        expected_start=expected_start,
-                        expected_end=expected_end,
-                        now_ts=now_ts,
-                    )
-                )
-                if existing_item is None:
-                    item = ExecutionPlanItem(
-                        step_id=resolved_step_id,
-                        title=title,
-                        rationale=clean_rationale,
-                        status=status,
-                        status_detail=status_detail or None,
-                        resolution_summary=resolution_summary or None,
-                        expected_start=new_expected_start,
-                        expected_end=new_expected_end,
-                        started_at=started_at,
-                        ended_at=ended_at,
-                        created_at=now_ts,
-                        updated_at=now_ts,
-                    )
-                else:
-                    item = existing_item.model_copy(deep=True)
-                    item.title = title
-                    item.rationale = clean_rationale
-                    item.status = status
-                    item.status_detail = status_detail or None
-                    item.resolution_summary = resolution_summary or None
-                    item.expected_start, item.expected_end = new_expected_start, new_expected_end
-                    item.started_at, item.ended_at, item.updated_at = started_at, ended_at, now_ts
-
-                assert plan_id is not None
-                objective = self.operations.get_objective_for_plan_id(plan_id)
-                if objective is None:
-                    objective = self.operations.get_task_objective_record(task_id)
-                if objective is not None:
-                    self.objective_state.plan_to_objective_id[plan_id] = objective.objective_id
-
-                plan = (
-                    existing_plan.model_copy(deep=True)
-                    if existing_plan is not None
-                    else PlanRecord(
-                        plan_id=plan_id,
-                        root_task_id=self.operations.get_top_level_task_id(task_id),
-                        root_conversation_id=getattr(task_info.meta, "conversation_id", None),
-                        created_at=now_ts,
-                        updated_at=now_ts,
-                    )
-                )
-                plan.owner_agent_id = self.operations.durable_manager_scope_id()
-                plan.owner_agent_name = self.identity.owner_agent_name
-                plan.team_id = self.identity.team_id
-                plan.owner_named_agent_type = self.identity.owner_named_agent_type
-                if not plan.root_task_id:
-                    plan.root_task_id = self.operations.get_top_level_task_id(task_id)
-                if not plan.root_conversation_id:
-                    plan.root_conversation_id = getattr(task_info.meta, "conversation_id", None)
-                plan.source_task_id = task_id
-                plan.related_task_ids = self._related_task_ids_for_plan(plan_id, existing_plan)
-                if objective is not None:
-                    plan.objective_id = objective.objective_id
-                    plan.objective_title = objective.title
-                plan.status = self._status_for_plan_sync(
-                    task_id,
-                    task_info,
-                    plan,
-                    objective_owned=objective is not None or bool(plan.objective_id),
-                )
                 if self._task_materializes_plan_state(task_id, task_info, existing_plan):
+                    # Authoritative existing step comes from the plan store first so
+                    # omitting dates can never read stale dates from a task digest
+                    # (including when step_id is omitted and derived from title).
+                    existing_item: Optional[ExecutionPlanItem] = None
+                    if existing_plan is not None:
+                        existing_item = next(
+                            (it for it in existing_plan.plan_items if it.step_id == resolved_step_id),
+                            None,
+                        )
+                    if existing_item is None:
+                        existing_item = next(
+                            (it for it in digest.plan_items if it.step_id == resolved_step_id),
+                            None,
+                        )
+                    previous: Dict[str, Any] = (
+                        existing_item.model_dump(mode="json") if existing_item is not None else {}
+                    )
+                    new_expected_start, new_expected_end, started_at, ended_at, now_ts = (
+                        resolve_execution_plan_item_dates_and_timing(
+                            existing_item,
+                            status=status,
+                            expected_start=expected_start,
+                            expected_end=expected_end,
+                            now_ts=now_ts,
+                        )
+                    )
+                    if existing_item is None:
+                        item = ExecutionPlanItem(
+                            step_id=resolved_step_id,
+                            title=title,
+                            rationale=clean_rationale,
+                            status=status,
+                            status_detail=status_detail or None,
+                            resolution_summary=resolution_summary or None,
+                            expected_start=new_expected_start,
+                            expected_end=new_expected_end,
+                            started_at=started_at,
+                            ended_at=ended_at,
+                            created_at=now_ts,
+                            updated_at=now_ts,
+                        )
+                    else:
+                        item = existing_item.model_copy(deep=True)
+                        item.title = title
+                        item.rationale = clean_rationale
+                        item.status = status
+                        item.status_detail = status_detail or None
+                        item.resolution_summary = resolution_summary or None
+                        item.expected_start, item.expected_end = new_expected_start, new_expected_end
+                        item.started_at, item.ended_at, item.updated_at = started_at, ended_at, now_ts
+
+                    assert plan_id is not None
+                    objective = self.operations.get_objective_for_plan_id(plan_id)
+                    if objective is None:
+                        objective = self.operations.get_task_objective_record(task_id)
+                    if objective is not None:
+                        self.objective_state.plan_to_objective_id[plan_id] = objective.objective_id
+
+                    plan = (
+                        existing_plan.model_copy(deep=True)
+                        if existing_plan is not None
+                        else PlanRecord(
+                            plan_id=plan_id,
+                            root_task_id=self.operations.get_top_level_task_id(task_id),
+                            root_conversation_id=getattr(task_info.meta, "conversation_id", None),
+                            created_at=now_ts,
+                            updated_at=now_ts,
+                        )
+                    )
+                    plan.owner_agent_id = self.operations.durable_manager_scope_id()
+                    plan.owner_agent_name = self.identity.owner_agent_name
+                    plan.team_id = self.identity.team_id
+                    plan.owner_named_agent_type = self.identity.owner_named_agent_type
+                    if not plan.root_task_id:
+                        plan.root_task_id = self.operations.get_top_level_task_id(task_id)
+                    if not plan.root_conversation_id:
+                        plan.root_conversation_id = getattr(task_info.meta, "conversation_id", None)
+                    plan.source_task_id = task_id
+                    plan.related_task_ids = self._related_task_ids_for_plan(plan_id, existing_plan)
+                    if objective is not None:
+                        plan.objective_id = objective.objective_id
+                        plan.objective_title = objective.title
+                    plan.status = self._status_for_plan_sync(
+                        task_id,
+                        task_info,
+                        plan,
+                        objective_owned=objective is not None or bool(plan.objective_id),
+                    )
                     plan.goal_summary = digest.goal_summary
                     plan.plan_summary = digest.plan_summary
                     plan.current_focus = digest.current_focus
                     plan.unknowns = list(digest.unknowns)
-                base_items = (
-                    [it.model_copy(deep=True) for it in existing_plan.plan_items]
-                    if existing_plan is not None and existing_plan.plan_items
-                    else [it.model_copy(deep=True) for it in digest.plan_items]
-                )
-                replaced = False
-                for idx, existing_entry in enumerate(base_items):
-                    if existing_entry.step_id == item.step_id:
-                        base_items[idx] = item.model_copy(deep=True)
-                        replaced = True
-                        break
-                if not replaced:
-                    base_items.append(item.model_copy(deep=True))
-                plan.plan_items = base_items
-                plan.updated_at = now_ts
-                self.plan_repository.save_plan(plan)
-
-                # Copy the saved plan-store state into the task digest copy.
-                digest.plan_items = [it.model_copy(deep=True) for it in plan.plan_items]
-                digest.last_updated_at = now_ts
-                if digest.plan_summary:
-                    task.task_plan = digest.plan_summary
-                self._refresh_other_live_digests_from_plan(plan, skip_task_id=task_id)
-                self.operations.append_history_entry(
-                    task_id,
-                    f"Updated plan item `{item.step_id}` ({item.status.value}).",
-                    source=source,
-                    entry_type=TaskHistoryType.PLAN_EVENT,
-                    importance=TaskHistoryImportance.HIGH,
-                    timestamp=now_ts,
-                    agent_name=agent_name,
-                    agent_id=agent_id,
-                    plan_step_id=item.step_id,
-                    tracks_to_plan=True,
-                    details={
-                        "action": "upsert_plan_item",
-                        "step_id": item.step_id,
-                        "title": item.title,
-                        "status": item.status.value,
-                        "rationale": item.rationale,
-                        "status_detail": item.status_detail,
-                        "resolution_summary": item.resolution_summary,
-                        "previous": previous,
-                    },
-                )
-                if objective is not None:
-                    self._follow_plan_on_objective(
-                        objective=objective, plan_id=plan_id, plan=plan, task_id=task_id
+                    base_items = (
+                        [it.model_copy(deep=True) for it in existing_plan.plan_items]
+                        if existing_plan is not None and existing_plan.plan_items
+                        else [it.model_copy(deep=True) for it in digest.plan_items]
                     )
-                return item
+                    replaced = False
+                    for idx, existing_entry in enumerate(base_items):
+                        if existing_entry.step_id == item.step_id:
+                            base_items[idx] = item.model_copy(deep=True)
+                            replaced = True
+                            break
+                    if not replaced:
+                        base_items.append(item.model_copy(deep=True))
+                    plan.plan_items = base_items
+                    plan.updated_at = now_ts
+                    try:
+                        self.plan_repository.save_plan(plan)
+                    except Exception as exc:
+                        self._logger.error(
+                            "Failed to persist plan %s while updating step %s for task %s: %s",
+                            plan_id,
+                            item.step_id,
+                            task_id,
+                            exc,
+                        )
+                        raise RuntimeError(
+                            f"Failed to persist plan '{plan_id}' for task '{task_id}'."
+                        ) from exc
 
-            # Non-plan mode (workers): update task-local digest directly.
-            existing_local: Optional[ExecutionPlanItem] = None
-            previous_local: Dict[str, Any] = {}
-            for candidate in digest.plan_items:
-                if candidate.step_id == resolved_step_id:
-                    existing_local = candidate
-                    previous_local = candidate.model_dump(mode="json")
-                    break
-            new_expected_start, new_expected_end, started_at, ended_at, now_ts = (
-                resolve_execution_plan_item_dates_and_timing(
-                    existing_local,
-                    status=status,
-                    expected_start=expected_start,
-                    expected_end=expected_end,
-                    now_ts=now_ts,
-                )
+                    # Copy the saved plan-store state into the task digest copy.
+                    digest.plan_items = [it.model_copy(deep=True) for it in plan.plan_items]
+                    digest.last_updated_at = now_ts
+                    if digest.plan_summary:
+                        task.task_plan = digest.plan_summary
+                    self._refresh_other_live_digests_from_plan(plan, skip_task_id=task_id)
+                    self.operations.append_history_entry(
+                        task_id,
+                        f"Updated plan item `{item.step_id}` ({item.status.value}).",
+                        source=source,
+                        entry_type=TaskHistoryType.PLAN_EVENT,
+                        importance=TaskHistoryImportance.HIGH,
+                        timestamp=now_ts,
+                        agent_name=agent_name,
+                        agent_id=agent_id,
+                        plan_step_id=item.step_id,
+                        tracks_to_plan=True,
+                        details={
+                            "action": "upsert_plan_item",
+                            "step_id": item.step_id,
+                            "title": item.title,
+                            "status": item.status.value,
+                            "rationale": item.rationale,
+                            "status_detail": item.status_detail,
+                            "resolution_summary": item.resolution_summary,
+                            "previous": previous,
+                        },
+                    )
+                    if objective is not None:
+                        self._follow_plan_on_objective(
+                            objective=objective, plan_id=plan_id, plan=plan, task_id=task_id
+                        )
+                    return item
+
+        # Task-local path (workers, plan-step tasks, recovery tasks, subtasks):
+        # update this task's own digest directly without modifying any shared plan.
+        existing_local: Optional[ExecutionPlanItem] = None
+        previous_local: Dict[str, Any] = {}
+        for candidate in digest.plan_items:
+            if candidate.step_id == resolved_step_id:
+                existing_local = candidate
+                previous_local = candidate.model_dump(mode="json")
+                break
+        new_expected_start, new_expected_end, started_at, ended_at, now_ts = (
+            resolve_execution_plan_item_dates_and_timing(
+                existing_local,
+                status=status,
+                expected_start=expected_start,
+                expected_end=expected_end,
+                now_ts=now_ts,
             )
-            if existing_local is None:
-                item = ExecutionPlanItem(
-                    step_id=resolved_step_id,
-                    title=title,
-                    rationale=clean_rationale,
-                    status=status,
-                    status_detail=status_detail or None,
-                    resolution_summary=resolution_summary or None,
-                    expected_start=new_expected_start,
-                    expected_end=new_expected_end,
-                    started_at=started_at,
-                    ended_at=ended_at,
-                    created_at=now_ts,
-                    updated_at=now_ts,
-                )
-                digest.plan_items.append(item)
-            else:
-                item = existing_local
-                item.title = title
-                item.rationale = clean_rationale
-                item.status = status
-                item.status_detail = status_detail or None
-                item.resolution_summary = resolution_summary or None
-                item.expected_start, item.expected_end = new_expected_start, new_expected_end
-                item.started_at, item.ended_at, item.updated_at = started_at, ended_at, now_ts
-            digest.last_updated_at = now_ts
-            if digest.plan_summary:
-                task.task_plan = digest.plan_summary
-            self.operations.append_history_entry(
-                task_id,
-                f"Updated plan item `{item.step_id}` ({item.status.value}).",
-                source=source,
-                entry_type=TaskHistoryType.PLAN_EVENT,
-                importance=TaskHistoryImportance.HIGH,
-                timestamp=now_ts,
-                agent_name=agent_name,
-                agent_id=agent_id,
-                plan_step_id=item.step_id,
-                tracks_to_plan=True,
-                details={
-                    "action": "upsert_plan_item",
-                    "step_id": item.step_id,
-                    "title": item.title,
-                    "status": item.status.value,
-                    "rationale": item.rationale,
-                    "status_detail": item.status_detail,
-                    "resolution_summary": item.resolution_summary,
-                    "previous": previous_local,
-                },
+        )
+        if existing_local is None:
+            item = ExecutionPlanItem(
+                step_id=resolved_step_id,
+                title=title,
+                rationale=clean_rationale,
+                status=status,
+                status_detail=status_detail or None,
+                resolution_summary=resolution_summary or None,
+                expected_start=new_expected_start,
+                expected_end=new_expected_end,
+                started_at=started_at,
+                ended_at=ended_at,
+                created_at=now_ts,
+                updated_at=now_ts,
             )
-            return item
+            digest.plan_items.append(item)
+        else:
+            item = existing_local
+            item.title = title
+            item.rationale = clean_rationale
+            item.status = status
+            item.status_detail = status_detail or None
+            item.resolution_summary = resolution_summary or None
+            item.expected_start, item.expected_end = new_expected_start, new_expected_end
+            item.started_at, item.ended_at, item.updated_at = started_at, ended_at, now_ts
+        digest.last_updated_at = now_ts
+        if digest.plan_summary:
+            task.task_plan = digest.plan_summary
+        self.operations.append_history_entry(
+            task_id,
+            f"Updated plan item `{item.step_id}` ({item.status.value}).",
+            source=source,
+            entry_type=TaskHistoryType.PLAN_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            timestamp=now_ts,
+            agent_name=agent_name,
+            agent_id=agent_id,
+            plan_step_id=item.step_id,
+            tracks_to_plan=True,
+            details={
+                "action": "upsert_plan_item",
+                "step_id": item.step_id,
+                "title": item.title,
+                "status": item.status.value,
+                "rationale": item.rationale,
+                "status_detail": item.status_detail,
+                "resolution_summary": item.resolution_summary,
+                "previous": previous_local,
+            },
+        )
+        return item
 
     def _refresh_other_live_digests_from_plan(
         self,
@@ -989,7 +1016,9 @@ class PlanCoordinator:
             if tid == skip_task_id:
                 continue
             info = self.operations.get_task_info(tid)
-            digest = getattr(info.task, "execution_digest", None) if info is not None else None
+            if info is None or not self._task_materializes_plan_state(tid, info, plan):
+                continue
+            digest = getattr(info.task, "execution_digest", None)
             if digest is None or not digest.plan_items:
                 continue
             updated_any = False
@@ -1010,65 +1039,77 @@ class PlanCoordinator:
         if not task_info:
             return None
 
-        with self.plan_step_lock(task_id=task_id):
-            plan_id = self._ensure_task_plan_link(task_info, create=create)
-            if not plan_id:
-                return None
-            now_ts = datetime.now(timezone.utc).isoformat()
+        try:
+            with self.plan_step_lock(task_id=task_id):
+                plan_id = self._ensure_task_plan_link(task_info, create=create)
+                if not plan_id:
+                    return None
+                now_ts = datetime.now(timezone.utc).isoformat()
 
-            existing: Optional[PlanRecord] = None
-            try:
-                existing = self.plan_repository.get_plan(
-                    plan_id,
-                    owner_agent_id=self.operations.durable_manager_scope_id(),
-                )
-            except Exception as exc:
-                self._logger.error("Failed to load plan %s before sync: %s", plan_id, exc)
-
-            objective = self.operations.get_objective_for_plan_id(plan_id)
-            if objective is None:
-                objective = self.operations.get_task_objective_record(task_id)
-            if objective is not None:
-                self.objective_state.plan_to_objective_id[plan_id] = objective.objective_id
-            healed_step_ids: List[str] = []
-            plan = self._build_plan_for_task_sync(
-                plan_id=plan_id,
-                task_id=task_id,
-                task_info=task_info,
-                existing=existing,
-                objective=objective,
-                now_ts=now_ts,
-                healed_step_ids=healed_step_ids,
-            )
-
-            try:
-                self.plan_repository.save_plan(plan)
-            except Exception as exc:
-                self._logger.error("Failed to persist plan %s for task %s: %s", plan_id, task_id, exc)
-                return None
-            if healed_step_ids:
-                self._logger.warning(
-                    "Reconciled stale task execution digest step dates from plan store record. "
-                    "event=plan_item_dates_reconciled_from_plan_store plan_id=%s task_id=%s step_ids=%s",
-                    plan_id,
-                    task_id,
-                    ",".join(healed_step_ids),
-                )
+                existing: Optional[PlanRecord] = None
                 try:
-                    self.operations.persist_runtime_state(task_id=task_id)
+                    existing = self.plan_repository.get_plan(
+                        plan_id,
+                        owner_agent_id=self.operations.durable_manager_scope_id(),
+                    )
                 except Exception as exc:
+                    self._logger.error("Failed to load plan %s before sync: %s", plan_id, exc)
+
+                objective = self.operations.get_objective_for_plan_id(plan_id)
+                if objective is None:
+                    objective = self.operations.get_task_objective_record(task_id)
+                if objective is not None:
+                    self.objective_state.plan_to_objective_id[plan_id] = objective.objective_id
+                healed_step_ids: List[str] = []
+                plan = self._build_plan_for_task_sync(
+                    plan_id=plan_id,
+                    task_id=task_id,
+                    task_info=task_info,
+                    existing=existing,
+                    objective=objective,
+                    now_ts=now_ts,
+                    healed_step_ids=healed_step_ids,
+                )
+
+                try:
+                    self.plan_repository.save_plan(plan)
+                except Exception as exc:
+                    self._logger.error("Failed to persist plan %s for task %s: %s", plan_id, task_id, exc)
+                    return None
+                if healed_step_ids:
                     self._logger.warning(
-                        "Failed to persist task snapshot after reconciling step dates from plan store. "
-                        "event=plan_item_dates_reconcile_snapshot_failed plan_id=%s task_id=%s error=%s",
+                        "Reconciled stale task execution digest step dates from plan store record. "
+                        "event=plan_item_dates_reconciled_from_plan_store plan_id=%s task_id=%s step_ids=%s",
                         plan_id,
                         task_id,
-                        exc,
+                        ",".join(healed_step_ids),
                     )
-            if objective is not None:
-                self._follow_plan_on_objective(
-                    objective=objective, plan_id=plan_id, plan=plan, task_id=task_id
-                )
-            return plan
+                    try:
+                        self.operations.persist_runtime_state(task_id=task_id)
+                    except Exception as exc:
+                        self._logger.warning(
+                            "Failed to persist task snapshot after reconciling step dates from plan store. "
+                            "event=plan_item_dates_reconcile_snapshot_failed plan_id=%s task_id=%s error=%s",
+                            plan_id,
+                            task_id,
+                            exc,
+                        )
+                if objective is not None:
+                    self._follow_plan_on_objective(
+                        objective=objective, plan_id=plan_id, plan=plan, task_id=task_id
+                    )
+                return plan
+        except ObjectiveLifecycleLockTimeout as exc:
+            plan_id = self.plan_state.task_to_plan_id.get(task_id)
+            self._logger.warning(
+                "Skipped plan sync because the Objective lifecycle lock timed out; "
+                "the next sync will reconcile from the plan store. "
+                "event=plan_sync_lock_timeout task_id=%s plan_id=%s error=%s",
+                task_id,
+                plan_id,
+                exc,
+            )
+            return None
 
     def get_plan(self, plan_id: str) -> Optional[PlanRecord]:
         if not self.operations.plans_enabled():
@@ -1092,6 +1133,7 @@ class PlanCoordinator:
         agent_name: Optional[str] = None,
         agent_id: Optional[str] = None,
         timestamp: Optional[str] = None,
+        raise_on_lock_timeout: bool = False,
     ) -> Optional[PlanRecord]:
         """Apply an explicit Plan lifecycle transition; Task terminal state is never used here."""
         if not self.operations.plans_enabled():
@@ -1099,26 +1141,39 @@ class PlanCoordinator:
         if not summary or not summary.strip():
             raise ValueError("Plan status transitions require a summary.")
         target_status = status if isinstance(status, PlanStatus) else PlanStatus(str(status))
-        with self.plan_step_lock(plan_id=plan_id, task_id=task_id):
-            plan = self.get_plan(plan_id)
-            if plan is None:
-                return None
-            terminal_statuses = {
-                PlanStatus.COMPLETED,
-                PlanStatus.FAILED,
-                PlanStatus.CANCELLED,
-                PlanStatus.ABANDONED,
-            }
-            if plan.status in terminal_statuses and plan.status != target_status:
-                raise ValueError("A terminal Plan cannot be reactivated or changed to another terminal state.")
-            previous_status = plan.status
-            now_ts = timestamp or datetime.now(timezone.utc).isoformat()
-            plan.status = target_status
-            if target_status in terminal_statuses:
-                plan.active_execution_task_id = None
-            plan.updated_at = now_ts
-            if not self._save_plan(plan):
-                return None
+        try:
+            with self.plan_step_lock(plan_id=plan_id, task_id=task_id):
+                plan = self.get_plan(plan_id)
+                if plan is None:
+                    return None
+                terminal_statuses = {
+                    PlanStatus.COMPLETED,
+                    PlanStatus.FAILED,
+                    PlanStatus.CANCELLED,
+                    PlanStatus.ABANDONED,
+                }
+                if plan.status in terminal_statuses and plan.status != target_status:
+                    raise ValueError("A terminal Plan cannot be reactivated or changed to another terminal state.")
+                previous_status = plan.status
+                now_ts = timestamp or datetime.now(timezone.utc).isoformat()
+                plan.status = target_status
+                if target_status in terminal_statuses:
+                    plan.active_execution_task_id = None
+                plan.updated_at = now_ts
+                if not self._save_plan(plan):
+                    return None
+        except ObjectiveLifecycleLockTimeout as exc:
+            if raise_on_lock_timeout:
+                raise
+            self._logger.warning(
+                "Skipped plan status update because the Objective lifecycle lock timed out. "
+                "event=update_plan_status_lock_timeout plan_id=%s task_id=%s target_status=%s error=%s",
+                plan_id,
+                task_id,
+                target_status.value,
+                exc,
+            )
+            return None
 
         history_task_id = task_id or plan.source_task_id or plan.root_task_id
         if history_task_id and self.operations.get_task_info(history_task_id) is not None:
@@ -1229,6 +1284,7 @@ class PlanCoordinator:
         agent_name: Optional[str] = None,
         agent_id: Optional[str] = None,
         timestamp: Optional[str] = None,
+        raise_on_lock_timeout: bool = False,
     ) -> Optional[PlanActionRecord]:
         if not self.operations.plans_enabled():
             self._logger.info("Ignoring plan action for task %s because first-class plans are manager-only.", task_id)
@@ -1245,42 +1301,56 @@ class PlanCoordinator:
                 self._logger.warning("Cannot record plan action for unknown task %s.", task_id)
                 return None
 
-        with self.plan_step_lock(task_id=task_id):
-            plan = self._sync_plan_from_task(task_id, create=True) if task_info is not None else None
-            if plan is None:
-                plan_id = self.get_task_plan_id(task_id)
-                plan = self.get_plan(plan_id) if plan_id else None
-            if plan is None:
-                self._logger.warning("Cannot record plan action for task %s without a manager plan.", task_id)
-                return None
+        try:
+            with self.plan_step_lock(task_id=task_id):
+                plan = self._sync_plan_from_task(task_id, create=True) if task_info is not None else None
+                if plan is None:
+                    plan_id = self.get_task_plan_id(task_id)
+                    plan = self.get_plan(plan_id) if plan_id else None
+                if plan is None:
+                    self._logger.warning("Cannot record plan action for task %s without a manager plan.", task_id)
+                    return None
 
-            now_ts = timestamp or datetime.now(timezone.utc).isoformat()
-            action = PlanActionRecord(
-                action_type=action_type,
-                status=status,
-                summary=summary.strip(),
-                reason=reason or None,
-                task_id=task_id,
-                related_task_id=related_task_id or None,
-                recovery_task_id=recovery_task_id or None,
-                plan_step_id=plan_step_id or None,
-                branch_id=branch_id or None,
-                user_visible=bool(user_visible),
-                details=details or {},
-                created_at=now_ts,
-                updated_at=now_ts,
+                now_ts = timestamp or datetime.now(timezone.utc).isoformat()
+                action = PlanActionRecord(
+                    action_type=action_type,
+                    status=status,
+                    summary=summary.strip(),
+                    reason=reason or None,
+                    task_id=task_id,
+                    related_task_id=related_task_id or None,
+                    recovery_task_id=recovery_task_id or None,
+                    plan_step_id=plan_step_id or None,
+                    branch_id=branch_id or None,
+                    user_visible=bool(user_visible),
+                    details=details or {},
+                    created_at=now_ts,
+                    updated_at=now_ts,
+                )
+
+                plan.plan_actions.append(action)
+                if recovery_task_id and recovery_task_id not in plan.recovery_task_ids:
+                    plan.recovery_task_ids.append(recovery_task_id)
+                plan.source_task_id = task_id
+                plan.updated_at = now_ts
+                try:
+                    self.plan_repository.save_plan(plan)
+                except Exception as exc:
+                    self._logger.error("Failed to persist plan action %s for task %s: %s", action.action_id, task_id, exc)
+                    return None
+        except ObjectiveLifecycleLockTimeout as exc:
+            if raise_on_lock_timeout:
+                raise
+            plan_id = self.plan_state.task_to_plan_id.get(task_id)
+            self._logger.warning(
+                "Skipped recording plan action because the Objective lifecycle lock timed out. "
+                "event=record_plan_action_lock_timeout task_id=%s plan_id=%s action_type=%s error=%s",
+                task_id,
+                plan_id,
+                action_type.value,
+                exc,
             )
-
-            plan.plan_actions.append(action)
-            if recovery_task_id and recovery_task_id not in plan.recovery_task_ids:
-                plan.recovery_task_ids.append(recovery_task_id)
-            plan.source_task_id = task_id
-            plan.updated_at = now_ts
-            try:
-                self.plan_repository.save_plan(plan)
-            except Exception as exc:
-                self._logger.error("Failed to persist plan action %s for task %s: %s", action.action_id, task_id, exc)
-                return None
+            return None
 
         history_summary = f"Plan action `{action.action_type.value}` recorded: {action.summary}"
         history_details = {
@@ -1542,24 +1612,35 @@ class PlanCoordinator:
         link = self.plan_state.plan_step_task_links.get(task_id)
         if link is None:
             return False
-        with self.plan_step_lock(task_id=task_id, plan_id=link.plan_id):
-            plan = self.get_plan(link.plan_id)
-            if plan is None:
-                return False
-            target_step = next(
-                (step for step in plan.plan_steps if step.step_id == link.step_id),
-                None,
+        try:
+            with self.plan_step_lock(task_id=task_id, plan_id=link.plan_id):
+                plan = self.get_plan(link.plan_id)
+                if plan is None:
+                    return False
+                target_step = next(
+                    (step for step in plan.plan_steps if step.step_id == link.step_id),
+                    None,
+                )
+                if target_step is None or target_step.started_at is not None:
+                    return False
+                started_at = self._first_in_progress_timestamp(task_id) or timestamp
+                if not started_at:
+                    return False
+                effective_ts = advance_step_timestamp(timestamp or started_at, target_step.updated_at)
+                target_step.started_at = started_at
+                target_step.updated_at = effective_ts
+                plan.updated_at = effective_ts
+                return self._save_plan(plan)
+        except ObjectiveLifecycleLockTimeout as exc:
+            self._logger.warning(
+                "Skipped recording plan step started_at because the Objective lifecycle lock timed out. "
+                "event=record_plan_step_started_lock_timeout task_id=%s plan_id=%s step_id=%s error=%s",
+                task_id,
+                link.plan_id,
+                link.step_id,
+                exc,
             )
-            if target_step is None or target_step.started_at is not None:
-                return False
-            started_at = self._first_in_progress_timestamp(task_id) or timestamp
-            if not started_at:
-                return False
-            effective_ts = advance_step_timestamp(timestamp or started_at, target_step.updated_at)
-            target_step.started_at = started_at
-            target_step.updated_at = effective_ts
-            plan.updated_at = effective_ts
-            return self._save_plan(plan)
+            return False
 
     def sync_live_digests_and_persist_after_step_date_save(
         self,
@@ -1581,7 +1662,9 @@ class PlanCoordinator:
             matched_task_ids: list[str] = []
             for tid in candidate_task_ids:
                 info = self.operations.get_task_info(tid)
-                digest = getattr(info.task, "execution_digest", None) if info is not None else None
+                if info is None or not self._task_materializes_plan_state(tid, info, plan):
+                    continue
+                digest = getattr(info.task, "execution_digest", None)
                 if digest is None:
                     continue
                 step_matched = False
@@ -1674,115 +1757,129 @@ class PlanCoordinator:
         timestamp: Optional[str] = None,
     ) -> Optional[TaskInfo]:
         now_ts = timestamp or datetime.now(timezone.utc).isoformat()
-        step_task_id = new_id("plan_step_task")
-        step_task = Task(
-            task_id=step_task_id,
-            task_type=MessageMetaType.REQUEST,
-            problem_statement=self.operations.build_plan_step_problem_statement(
-                root_problem_statement=root_task_info.task.problem_statement,
-                step=next_step,
-                plan_steps=plan.plan_steps,
-            ),
-        )
-        requester_route = (
-            root_task_info.header.response_routing_key
-            or root_task_info.header.from_agent_id
-        )
-        step_header = root_task_info.header.model_copy(deep=True)
-        step_header.from_agent_id = self.identity.owner_agent_id or step_header.from_agent_id
-        step_header.to_routing_path = self.identity.owner_agent_id or step_header.to_routing_path
-        # Plan-step execution stays local, but requester-bound actions created by
-        # the step must still reach the root task's requester.
-        step_header.response_routing_key = requester_route
-        step_meta = root_task_info.meta.model_copy(deep=True)
-        step_meta.msg_correlation_id = f"plan_step_corr_{step_task_id}"
-        step_meta.conversation_id = new_id("plan_step_conv")
-        step_meta.followup_to_task_id = None
-        step_meta.is_response_requested = False
-        step_meta.to_agent_name = self.identity.owner_agent_name
-        step_meta.to_named_agent_type = self.identity.owner_named_agent_type
-        step_meta.objective_id = plan.objective_id or self.operations.get_task_objective_id(root_task_info.task.task_id)
-
-        link = PlanStepTaskLink(
-            root_task_id=root_task_info.task.task_id,
-            plan_id=plan.plan_id,
-            step_id=next_step.step_id,
-            step_task_id=step_task_id,
-            created_at=now_ts,
-        )
-        self.plan_state.task_to_plan_id[step_task_id] = plan.plan_id
-        if step_meta.objective_id:
-            self.objective_state.task_to_objective_id[step_task_id] = step_meta.objective_id
-        self.plan_state.plan_step_task_links[step_task_id] = link
-        # A plan step works for its root task's person (TaskInfo.owner_person_id).
         try:
-            added = bool(
-                self.operations.add_task(
-                    step_task,
-                    step_header,
-                    step_meta,
-                    owner_person_id=root_task_info.owner_person_id,
-                )
-            )
-        except Exception:
-            self.plan_state.task_to_plan_id.pop(step_task_id, None)
-            self.objective_state.task_to_objective_id.pop(step_task_id, None)
-            self.plan_state.plan_step_task_links.pop(step_task_id, None)
-            raise
-        if not added:
-            self.plan_state.task_to_plan_id.pop(step_task_id, None)
-            self.objective_state.task_to_objective_id.pop(step_task_id, None)
-            self.plan_state.plan_step_task_links.pop(step_task_id, None)
-            return None
+            lock_cm = self.plan_step_lock(plan_id=plan.plan_id, objective_id=plan.objective_id)
+            with lock_cm:
+                # Reload from the plan store inside the lock before creating any
+                # step task so a concurrent set_step_dates edit is preserved and
+                # a lock timeout never leaves an orphaned step task behind.
+                fresh_plan = self.get_plan(plan.plan_id)
+                if fresh_plan is not None:
+                    plan = fresh_plan
+                    fresh_step = next(
+                        (step for step in plan.plan_steps if step.step_id == next_step.step_id),
+                        None,
+                    )
+                    if fresh_step is not None:
+                        next_step = fresh_step
 
-        with self.plan_step_lock(plan_id=plan.plan_id, objective_id=plan.objective_id):
-            # Reload from the plan store inside the lock so a concurrent
-            # set_step_dates edit on this step is never overwritten.
-            fresh_plan = self.get_plan(plan.plan_id)
-            if fresh_plan is not None:
-                plan = fresh_plan
-                fresh_step = next(
-                    (step for step in plan.plan_steps if step.step_id == next_step.step_id),
-                    None,
+                step_task_id = new_id("plan_step_task")
+                step_task = Task(
+                    task_id=step_task_id,
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement=self.operations.build_plan_step_problem_statement(
+                        root_problem_statement=root_task_info.task.problem_statement,
+                        step=next_step,
+                        plan_steps=plan.plan_steps,
+                    ),
                 )
-                if fresh_step is not None:
-                    next_step = fresh_step
-            next_step.status = ExecutionPlanItemStatus.IN_PROGRESS
-            next_step.status_detail = "Internal manager step task is queued."
-            next_step.current_step_task_id = step_task_id
-            next_step.step_task_ids.append(step_task_id)
-            next_step.attempt_count = max(int(next_step.attempt_count or 0), 0) + 1
-            effective_ts = advance_step_timestamp(now_ts, next_step.updated_at)
-            next_step.updated_at = effective_ts
-            plan.updated_at = effective_ts
-            plan.related_task_ids = self._related_task_ids_for_plan(plan.plan_id, plan)
-            self._require_save_plan(plan, context="enqueue_plan_step_task")
-        started_action = self.record_plan_action(
-            root_task_info.task.task_id,
-            PlanActionType.PLAN_STEP_STARTED,
-            f"Started plan step: {next_step.title}",
-            status=PlanActionStatus.ACTIVE,
-            plan_step_id=next_step.step_id,
-            related_task_id=step_task_id,
-            user_visible=False,
-            details={"step_order": next_step.order_index},
-            agent_name=self.identity.owner_agent_name,
-            agent_id=self.identity.owner_agent_id,
-            timestamp=now_ts,
-        )
-        self._require_plan_action(plan, started_action, context="enqueue_plan_step_task_started")
-        self.operations.append_history_entry(
-            step_task_id,
-            "Internal plan-step task linked to root plan execution by runtime metadata.",
-            entry_type=TaskHistoryType.PLAN_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            related_task_id=root_task_info.task.task_id,
-            plan_step_id=next_step.step_id,
-            tracks_to_plan=True,
-            details={"action": "plan_step_task_created"},
-        )
-        self.operations.persist_runtime_state()
-        return self.operations.get_task_info(step_task_id)
+                requester_route = (
+                    root_task_info.header.response_routing_key
+                    or root_task_info.header.from_agent_id
+                )
+                step_header = root_task_info.header.model_copy(deep=True)
+                step_header.from_agent_id = self.identity.owner_agent_id or step_header.from_agent_id
+                step_header.to_routing_path = self.identity.owner_agent_id or step_header.to_routing_path
+                # Plan-step execution stays local, but requester-bound actions created by
+                # the step must still reach the root task's requester.
+                step_header.response_routing_key = requester_route
+                step_meta = root_task_info.meta.model_copy(deep=True)
+                step_meta.msg_correlation_id = f"plan_step_corr_{step_task_id}"
+                step_meta.conversation_id = new_id("plan_step_conv")
+                step_meta.followup_to_task_id = None
+                step_meta.is_response_requested = False
+                step_meta.to_agent_name = self.identity.owner_agent_name
+                step_meta.to_named_agent_type = self.identity.owner_named_agent_type
+                step_meta.objective_id = plan.objective_id or self.operations.get_task_objective_id(root_task_info.task.task_id)
+
+                link = PlanStepTaskLink(
+                    root_task_id=root_task_info.task.task_id,
+                    plan_id=plan.plan_id,
+                    step_id=next_step.step_id,
+                    step_task_id=step_task_id,
+                    created_at=now_ts,
+                )
+                self.plan_state.task_to_plan_id[step_task_id] = plan.plan_id
+                if step_meta.objective_id:
+                    self.objective_state.task_to_objective_id[step_task_id] = step_meta.objective_id
+                self.plan_state.plan_step_task_links[step_task_id] = link
+                # A plan step works for its root task's person (TaskInfo.owner_person_id).
+                try:
+                    added = bool(
+                        self.operations.add_task(
+                            step_task,
+                            step_header,
+                            step_meta,
+                            owner_person_id=root_task_info.owner_person_id,
+                        )
+                    )
+                except Exception:
+                    self.plan_state.task_to_plan_id.pop(step_task_id, None)
+                    self.objective_state.task_to_objective_id.pop(step_task_id, None)
+                    self.plan_state.plan_step_task_links.pop(step_task_id, None)
+                    raise
+                if not added:
+                    self.plan_state.task_to_plan_id.pop(step_task_id, None)
+                    self.objective_state.task_to_objective_id.pop(step_task_id, None)
+                    self.plan_state.plan_step_task_links.pop(step_task_id, None)
+                    return None
+
+                next_step.status = ExecutionPlanItemStatus.IN_PROGRESS
+                next_step.status_detail = "Internal manager step task is queued."
+                next_step.current_step_task_id = step_task_id
+                next_step.step_task_ids.append(step_task_id)
+                next_step.attempt_count = max(int(next_step.attempt_count or 0), 0) + 1
+                effective_ts = advance_step_timestamp(now_ts, next_step.updated_at)
+                next_step.updated_at = effective_ts
+                plan.updated_at = effective_ts
+                plan.related_task_ids = self._related_task_ids_for_plan(plan.plan_id, plan)
+                self._require_save_plan(plan, context="enqueue_plan_step_task")
+                started_action = self.record_plan_action(
+                    root_task_info.task.task_id,
+                    PlanActionType.PLAN_STEP_STARTED,
+                    f"Started plan step: {next_step.title}",
+                    status=PlanActionStatus.ACTIVE,
+                    plan_step_id=next_step.step_id,
+                    related_task_id=step_task_id,
+                    user_visible=False,
+                    details={"step_order": next_step.order_index},
+                    agent_name=self.identity.owner_agent_name,
+                    agent_id=self.identity.owner_agent_id,
+                    timestamp=now_ts,
+                )
+                self._require_plan_action(plan, started_action, context="enqueue_plan_step_task_started")
+                self.operations.append_history_entry(
+                    step_task_id,
+                    "Internal plan-step task linked to root plan execution by runtime metadata.",
+                    entry_type=TaskHistoryType.PLAN_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    related_task_id=root_task_info.task.task_id,
+                    plan_step_id=next_step.step_id,
+                    tracks_to_plan=True,
+                    details={"action": "plan_step_task_created"},
+                )
+                self.operations.persist_runtime_state()
+                return self.operations.get_task_info(step_task_id)
+        except ObjectiveLifecycleLockTimeout as exc:
+            self._logger.warning(
+                "Skipped enqueueing plan step task because the Objective lifecycle lock timed out. "
+                "event=enqueue_plan_step_task_lock_timeout plan_id=%s step_id=%s root_task_id=%s error=%s",
+                plan.plan_id,
+                next_step.step_id,
+                root_task_info.task.task_id,
+                exc,
+            )
+            return None
 
     def _enqueue_next_plan_step_task(
         self,

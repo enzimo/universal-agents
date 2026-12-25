@@ -734,9 +734,9 @@ Telegram or Discord channel histories.
     return `400 bad_request`.
   - Default (`view=active` or omitted): returns up to `100` active Web Chat
     threads under `sessions` and archived saved Knowledge Ask threads under
-    `archived_sessions`. When more active Web Chat threads exist beyond the
-    100-row cap, the reply includes `"truncated": true` (omitted when not
-    truncated) so a display does not mistake an unreturned thread for a deleted
+    `archived_sessions`. The reply always includes `"truncated"` (`true` when
+    more active Web Chat threads exist beyond the 100-row cap, `false`
+    otherwise) so a display does not mistake an unreturned thread for a deleted
     one.
   - Complete example reply (`GET /api/workspace/sessions`, `200`):
     ```json
@@ -790,7 +790,8 @@ Telegram or Discord channel histories.
         }
       ],
       "event_cursor": "eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0",
-      "threads_revision": "a044eb687184fa18ddf771e30e60fab6"
+      "threads_revision": "a044eb687184fa18ddf771e30e60fab6",
+      "truncated": false
     }
     ```
 - `GET /api/workspace/sessions?view=archived`
@@ -799,7 +800,9 @@ Telegram or Discord channel histories.
     Invalid `limit` or malformed `before` returns `400 bad_request`.
   - Lists the signed-in user's ordinary archived Web Chat threads **newest
     first** under `sessions` using the exact same row shape as the active list,
-    with `next_before` (`string` or `null`) for keyset pagination. Excludes
+    with `next_before` (`string` or `null`) for keyset pagination and
+    `"truncated"` (`true` when more archived threads exist beyond this page,
+    `false` otherwise). Excludes
     saved Knowledge Ask threads, empty delivery threads, other users' threads,
     and non-Web-Chat channels.
   - Complete example reply (`GET /api/workspace/sessions?view=archived&limit=1`, `200`):
@@ -835,7 +838,8 @@ Telegram or Discord channel histories.
           "claims_total": 0
         }
       ],
-      "next_before": null
+      "next_before": null,
+      "truncated": false
     }
     ```
 - `POST /api/workspace/sessions`

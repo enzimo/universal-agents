@@ -2901,16 +2901,21 @@ class ObjectiveCoordinator:
                     else ObjectiveProposalState(str(state).strip().lower())
                 )
             parsed_options: Optional[List[ObjectiveProposalOption]] = None
+            explicit_option_ids: Optional[List[Optional[str]]] = None
             if options is not None:
                 parsed_options = []
+                explicit_option_ids = []
                 seen_opt_ids: set[str] = set()
                 for idx, raw_opt in enumerate(options):
                     if isinstance(raw_opt, ObjectiveProposalOption):
                         parsed_options.append(raw_opt)
+                        explicit_option_ids.append(raw_opt.option_id)
                         seen_opt_ids.add(raw_opt.option_id)
                     elif isinstance(raw_opt, dict):
                         opt_dict = dict(raw_opt)
-                        if opt_dict.get("option_id") in (None, ""):
+                        raw_opt_id = opt_dict.get("option_id")
+                        has_explicit_id = raw_opt_id not in (None, "")
+                        if not has_explicit_id:
                             opt_dict["option_id"] = _deterministic_tracking_id(
                                 "obj_opt",
                                 writer=writer,
@@ -2927,6 +2932,9 @@ class ObjectiveCoordinator:
                             )
                         validated_opt = ObjectiveProposalOption.model_validate(opt_dict)
                         parsed_options.append(validated_opt)
+                        explicit_option_ids.append(
+                            validated_opt.option_id if has_explicit_id else None
+                        )
                         seen_opt_ids.add(validated_opt.option_id)
                     else:
                         raise ObjectiveTrackingRefused(
@@ -2986,17 +2994,6 @@ class ObjectiveCoordinator:
                         "options are required when creating a new proposal (2 to 4 options)."
                     )
                 next_state = parsed_state or ObjectiveProposalState.OPEN
-                # F8: Repeating an open new-proposal call with the same question
-                # returns the existing open proposal instead of storing a duplicate.
-                if clean_proposal_id is None and next_state == ObjectiveProposalState.OPEN:
-                    norm_q = " ".join(str(question).strip().lower().split())
-                    for existing_prop in objective.proposals:
-                        if (
-                            existing_prop.state == ObjectiveProposalState.OPEN
-                            and " ".join(str(existing_prop.question).strip().lower().split()) == norm_q
-                        ):
-                            result_box["proposal"] = existing_prop
-                            return False
                 next_rec = (
                     None
                     if recommended_option_id is _UNSET or recommended_option_id in (None, "")
@@ -3043,6 +3040,42 @@ class ObjectiveCoordinator:
                     )
                 except ValueError as exc:
                     raise ObjectiveTrackingRefused(str(exc)) from exc
+                # F8 + C55: Repeating an open new-proposal call with the same
+                # question returns the existing open proposal silently only when
+                # its options and recommendation also match. Otherwise refuse
+                # and name the open proposal_id so callers pass it to edit it.
+                if clean_proposal_id is None and next_state == ObjectiveProposalState.OPEN:
+                    norm_q = " ".join(str(created.question).strip().lower().split())
+                    for existing_prop in objective.proposals:
+                        if (
+                            existing_prop.state == ObjectiveProposalState.OPEN
+                            and " ".join(str(existing_prop.question).strip().lower().split()) == norm_q
+                        ):
+                            same_options = (
+                                len(existing_prop.options) == len(created.options)
+                                and all(
+                                    (old.label, old.cost, old.consequence)
+                                    == (new.label, new.cost, new.consequence)
+                                    and (
+                                        exp_id is None
+                                        or old.option_id == exp_id
+                                    )
+                                    for old, new, exp_id in zip(
+                                        existing_prop.options,
+                                        created.options,
+                                        explicit_option_ids or [None] * len(created.options),
+                                    )
+                                )
+                            )
+                            same_rec = existing_prop.recommended_option_id == created.recommended_option_id
+                            if same_options and same_rec:
+                                result_box["proposal"] = existing_prop
+                                return False
+                            raise ObjectiveTrackingRefused(
+                                f"An open proposal '{existing_prop.proposal_id}' already asks this question "
+                                "with different options or recommendation. Pass "
+                                f"proposal_id='{existing_prop.proposal_id}' to change that choice."
+                            )
                 if len(objective.proposals) >= MAX_OBJECTIVE_PROPOSALS:
                     closed = [
                         p

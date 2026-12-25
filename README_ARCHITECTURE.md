@@ -10576,7 +10576,8 @@ direct database connections or widening trust boundaries:
   Adds `objective_tracking` under `fn:objectives` (`write` level) with actions
   `set_target_date`, `upsert_need`, `remove_need`, `record_measurement`,
   `remove_measurement` (whole series or one `point_date`), `upsert_proposal`
-  (deduplicating repeated open questions and allowing withdrawing or answering
+  (deduplicating identical repeated open questions, refusing mismatched edits
+  without `proposal_id`, and allowing withdrawing or answering
   open proposals on closed Objectives), and `set_step_dates`, plus optional
   `target_date` on `create_objective` and `expected_start`/`expected_end` on
   `activate_plan_execution` and `update_execution_plan_step`. `objectives` tool
@@ -10584,10 +10585,12 @@ direct database connections or widening trust boundaries:
   one named series via `objectives(action="get", measurement=...)`), and
   tracking activity events carry only the changed fields. The durable
   `PlanRecord` in `PlanRepository` is the single owner of step dates and timing
-  (`Task.execution_digest.plan_items` is a derived copy); every step edit takes
-  `PlanCoordinator.plan_step_lock` and reads existing dates from the plan store
-  inside it. Tracking mutations never alter `ObjectiveStatus`, never decide
-  access, and never start or stop work.
+  (`Task.execution_digest.plan_items` is a derived copy for tasks that
+  materialize plan state); shared plan step edits take
+  `PlanCoordinator.plan_step_lock` and read existing dates from the plan store
+  inside it, while bookkeeping syncs skip writes on lock timeout instead of
+  failing task lifecycle transitions or restarts. Tracking mutations never alter
+  `ObjectiveStatus`, never decide access, and never start or stop work.
 - **Additive Protocol `1.9` wire contract and Gateway hydration (`contracts/messages/v1/`, `team_services/objectives.py`, `assistant_gateway/application/operational_control.py`, `assistant_gateway/application/website_services.py`):**
   Bumps Protocol 1 to `1.9` with optional fields only (keeping `1.8` and `1.9`
   mutually compatible; decimal measurement values/targets travel as canonical
@@ -10603,8 +10606,9 @@ direct database connections or widening trust boundaries:
 - **External Workspace API thread controls and SSE journal (`assistant_gateway/interactive_apps/website_handlers/workspace_api.py`, `workspace_auth.py`, `workspace_events.py`, `conversation.py`, `docs/workspace-api.md`):**
   Adds informational `capabilities` to `/api/workspace/auth` and
   `/api/workspace/session`; `GET /api/workspace/sessions?view=archived`
-  (newest-first keyset-paginated ordinary archived Web Chat threads) and
-  `truncated: true` on the active list when >100 threads exist; thread
+  (newest-first keyset-paginated ordinary archived Web Chat threads) with
+  `truncated` always returned (`true` or `false`) on both active and archived
+  session lists; thread
   `PATCH /api/workspace/sessions/{session_id}`, `POST .../archive`,
   `POST .../restore`, `GET .../live-progress`, and Web-Chat-scoped
   `GET /api/workspace/attachments/{attachment_id}`; `default_session_key`

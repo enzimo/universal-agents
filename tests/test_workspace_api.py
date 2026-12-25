@@ -6094,7 +6094,7 @@ async def test_workspace_thread_rename_pin_archive_restore_and_archived_list_htt
         default_body = await default_resp.json()
         assert [s["session_key"] for s in default_body["sessions"]] == [alpha_keys[3]]
         assert [s["session_key"] for s in default_body["archived_sessions"]] == [saved_ask_key]
-        assert "truncated" not in default_body
+        assert default_body["truncated"] is False
         active_row_keys = set(default_body["sessions"][0].keys())
 
         # 4. GET /api/workspace/sessions?view=archived returns ordinary archived threads newest first,
@@ -6107,6 +6107,7 @@ async def test_workspace_thread_rename_pin_archive_restore_and_archived_list_htt
         page1_body = await page1.json()
         assert len(page1_body["sessions"]) == 2
         assert page1_body["next_before"] is not None
+        assert page1_body["truncated"] is True
         assert set(page1_body["sessions"][0].keys()) == active_row_keys
 
         page2 = await client.get(
@@ -6117,6 +6118,7 @@ async def test_workspace_thread_rename_pin_archive_restore_and_archived_list_htt
         page2_body = await page2.json()
         assert len(page2_body["sessions"]) == 1
         assert page2_body["next_before"] is None
+        assert page2_body["truncated"] is False
 
         all_archived_keys = [
             s["session_key"] for s in page1_body["sessions"] + page2_body["sessions"]
@@ -6135,6 +6137,7 @@ async def test_workspace_thread_rename_pin_archive_restore_and_archived_list_htt
         ).json()
         assert [s["session_key"] for s in beta_arch["sessions"]] == [beta_key]
         assert beta_arch["next_before"] is None
+        assert beta_arch["truncated"] is False
 
         # Invalid view / before (including lone surrogates) / limit return 400 bad_request.
         import base64
@@ -6237,7 +6240,7 @@ async def test_workspace_sessions_default_list_sets_truncated_when_over_limit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Lead 0004: default GET /api/workspace/sessions adds truncated: true only when more threads exist past 100."""
+    """Verify GET /api/workspace/sessions always sends truncated (true when more threads exist past 100, false otherwise)."""
 
     from aiohttp.test_utils import TestClient, TestServer
     from assistant_gateway.application.person_maintenance import (
@@ -6284,7 +6287,7 @@ async def test_workspace_sessions_default_list_sets_truncated_when_over_limit(
         assert len(over_body["sessions"]) == WEB_CHAT_THREAD_LIST_LIMIT
         assert over_body.get("truncated") is True
 
-        # Archive 1 thread -> exactly 100 active threads -> truncated is omitted.
+        # Archive 1 thread -> exactly 100 active threads -> truncated is false.
         assert (
             await client.post(f"/api/workspace/sessions/{keys[-1]}/archive", headers=headers_a)
         ).status == 200
@@ -6292,7 +6295,7 @@ async def test_workspace_sessions_default_list_sets_truncated_when_over_limit(
             await client.get("/api/workspace/sessions", headers=headers_a)
         ).json()
         assert len(exact_body["sessions"]) == WEB_CHAT_THREAD_LIST_LIMIT
-        assert "truncated" not in exact_body
+        assert exact_body["truncated"] is False
 
         # Adding 2 empty pinned delivery threads pushes 2 visible threads past SQL LIMIT 100 -> truncated: true.
         for dkey in (

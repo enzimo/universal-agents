@@ -3165,6 +3165,39 @@ def test_f7_f8_f9_f10_f11_closed_proposals_dedup_single_point_remove_and_compact
     assert p1_dup["proposal"]["proposal_id"] == p1_id
     assert len(manager.objective_coordinator.get_objective(obj_id).proposals) == 1
 
+    # C55: Repeating the same open question with different options or recommendation
+    # is refused and names the open proposal_id so the lead passes it to update.
+    other_options = [
+        {"option_id": "opt_c", "label": "Region C", "cost": "High", "consequence": "Fastest"},
+        {"option_id": "opt_d", "label": "Region D", "cost": "Lowest", "consequence": "Batch"},
+    ]
+    p1_diff_opts = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        question="Which region should we deploy to?",
+        options=other_options,
+        recommended_option_id="opt_c",
+    )
+    assert "error" in p1_diff_opts
+    assert p1_id in p1_diff_opts["error"]
+    assert "proposal_id" in p1_diff_opts["error"]
+    stored_after_refusal = manager.objective_coordinator.get_objective(obj_id)
+    assert stored_after_refusal is not None
+    assert [o.option_id for o in stored_after_refusal.proposals[0].options] == ["opt_a", "opt_b"]
+
+    p1_diff_rec = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        question="Which region should we deploy to?",
+        options=options,
+        recommended_option_id="opt_a",
+    )
+    assert "error" in p1_diff_rec
+    assert p1_id in p1_diff_rec["error"]
+    assert stored_after_refusal.proposals[0].recommended_option_id == "opt_b"
+
     # F9: Record a bad point (2072) and a good point (2027), then remove only 2072 by point_date.
     m1 = _track(
         "record_measurement",
@@ -3312,3 +3345,332 @@ def test_f7_f8_f9_f10_f11_closed_proposals_dedup_single_point_remove_and_compact
         state="open",
     )
     assert "is satisfied and cannot update tracking fields" in refused_reopen["error"]
+
+
+def test_c53_lock_timeout_never_breaks_task_completion_restore_or_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C53: Held Objective lifecycle lock never breaks task completion callbacks, restore, or lead tools."""
+    import storage.objective_repository as obj_repo_mod
+    from custom_messages.enums import PlanActionType
+    from custom_tools.providers.objectives import (
+        record_plan_action,
+        update_execution_plan_status,
+    )
+
+    real_lock = obj_repo_mod.SqliteObjectiveRepository.objective_lifecycle_lock
+
+    def _fast_lock(
+        self: Any,
+        team_id: str,
+        objective_id: str,
+        *,
+        timeout_seconds: float = 0.05,
+        lease_seconds: float = 30.0,
+    ) -> Any:
+        return real_lock(
+            self,
+            team_id,
+            objective_id,
+            timeout_seconds=min(timeout_seconds, 0.05),
+            lease_seconds=lease_seconds,
+        )
+
+    monkeypatch.setattr(obj_repo_mod.SqliteObjectiveRepository, "objective_lifecycle_lock", _fast_lock)
+    monkeypatch.setattr(obj_repo_mod, "_LIFECYCLE_LOCK_POLL_SECONDS", 0.01)
+
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    obj_id = _create_obj("Lock Timeout Resilience", creation_mode="promote_task")["objective_id"]
+    plan_id = manager.plan_coordinator.get_task_plan_id("task_root")
+    assert plan_id is not None
+    manager.upsert_execution_plan_item(
+        "task_root",
+        step_id="step_1",
+        title="Initial step",
+        rationale="Track work",
+        expected_start="2027-02-01",
+        expected_end="2027-02-10",
+    )
+    manager.runtime_snapshot_coordinator._persist_runtime_state()
+
+    # Hold the SQLite Objective lifecycle lock as another process via objective_lifecycle_locks.
+    lock_key = obj_repo_mod._lifecycle_lock_token(manager.identity.team_id, obj_id)
+    now_utc = datetime.now(timezone.utc)
+    expires_at = (now_utc + timedelta(seconds=60)).isoformat()
+    db_path = tmp_path / "runtime" / "task_history.db"
+
+    def _insert_foreign_lock() -> None:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO objective_lifecycle_locks "
+                "(lock_key, owner_token, acquired_at, expires_at) VALUES (?, ?, ?, ?)",
+                (lock_key, "foreign_holder", now_utc.isoformat(), expires_at),
+            )
+            conn.commit()
+
+    def _clear_foreign_lock() -> None:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("DELETE FROM objective_lifecycle_locks WHERE lock_key = ?", (lock_key,))
+            conn.commit()
+
+    _insert_foreign_lock()
+
+    # 1. Restart restore succeeds even while the lock row is held (SQLite lease > wait timeout).
+    restored = _task_manager(tmp_path)
+    assert restored.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    assert restored.get_task_info("task_root") is not None
+
+    # 2. Task state transitions and completion callbacks run once even while the lock is held.
+    callback_calls: list[tuple[str, ProgressState]] = []
+    restored.lifecycle_callbacks.add_terminal_callback(
+        lambda tid, state, _ts: callback_calls.append((tid, state)),
+    )
+    ts_in_prog = "2027-02-02T10:00:00+00:00"
+    assert restored.update_main_task_state("task_root", ProgressState.IN_PROGRESS, ts_in_prog) is True
+    ts_done = "2027-02-02T11:00:00+00:00"
+    assert restored.update_main_task_state("task_root", ProgressState.COMPLETED, ts_done) is True
+    assert callback_calls == [("task_root", ProgressState.COMPLETED)]
+    # Repeating the terminal transition does not double-fire callbacks.
+    assert restored.update_main_task_state("task_root", ProgressState.COMPLETED, ts_done) is True
+    assert callback_calls == [("task_root", ProgressState.COMPLETED)]
+
+    # 3. Internal record_plan_action and update_plan_status return None without raising on lock timeout.
+    assert (
+        restored.plan_coordinator.record_plan_action(
+            "task_root",
+            PlanActionType.RECORD_FAILURE,
+            "Bookkeeping action during lock contention",
+        )
+        is None
+    )
+    assert (
+        restored.plan_coordinator.update_plan_status(
+            plan_id,
+            PlanStatus.COMPLETED,
+            summary="Bookkeeping status transition during lock contention",
+            task_id="task_root",
+        )
+        is None
+    )
+
+    # 4. Lead tools return retryable lock_timeout errors instead of raising raw exceptions.
+    set_agent_ref(_FakeAgent(restored))
+    bind_task("task_root")
+    step_timeout = tool_json(
+        update_execution_plan_step(
+            title="Initial step",
+            rationale="Edit during contention",
+            step_id="step_1",
+            status="in_progress",
+        )
+    )
+    assert step_timeout["error_code"] == "lock_timeout"
+    assert step_timeout["retryable"] is True
+
+    status_timeout = tool_json(
+        update_execution_plan_status(
+            status="completed",
+            summary="Try closing plan during lock contention",
+            plan_id=plan_id,
+        )
+    )
+    assert status_timeout["error_code"] == "lock_timeout"
+    assert status_timeout["retryable"] is True
+
+    action_timeout = tool_json(
+        record_plan_action(
+            action_type="record_failure",
+            summary="Try recording action during lock contention",
+        )
+    )
+    assert action_timeout["error_code"] == "lock_timeout"
+    assert action_timeout["retryable"] is True
+
+    activate_timeout = tool_json(
+        activate_plan_execution(
+            steps_json=json.dumps(
+                [{"title": "Step A", "objective": "Run step A"}]
+            ),
+        )
+    )
+    assert activate_timeout["error_code"] == "lock_timeout"
+    assert activate_timeout["retryable"] is True
+
+    # 5. Release the lock -> next sync works cleanly, and save_plan error on update_execution_plan_step
+    # returns a retryable save_failed error without mutating the task digest.
+    _clear_foreign_lock()
+    synced = restored.plan_coordinator._sync_plan_from_task("task_root", create=False)
+    assert synced is not None
+
+    real_save_plan = restored.plan_coordinator.plan_repository.save_plan
+
+    def _boom_save_plan(_plan: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(restored.plan_coordinator.plan_repository, "save_plan", _boom_save_plan)
+    save_err = tool_json(
+        update_execution_plan_step(
+            title="Should not mutate digest",
+            rationale="Simulate save failure",
+            step_id="step_1",
+            status="completed",
+        )
+    )
+    assert save_err["error_code"] == "save_failed"
+    assert save_err["retryable"] is True
+    assert restored.get_task_info("task_root").task.execution_digest.plan_items[0].title == "Initial step"
+    monkeypatch.setattr(restored.plan_coordinator.plan_repository, "save_plan", real_save_plan)
+
+
+def test_c53_record_plan_step_started_does_not_raise_on_lock_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C53: record_plan_step_started skips writing on lock timeout without blocking task IN_PROGRESS."""
+    import storage.objective_repository as obj_repo_mod
+
+    real_lock = obj_repo_mod.SqliteObjectiveRepository.objective_lifecycle_lock
+
+    def _fast_lock(
+        self: Any,
+        team_id: str,
+        objective_id: str,
+        *,
+        timeout_seconds: float = 0.05,
+        lease_seconds: float = 30.0,
+    ) -> Any:
+        return real_lock(
+            self,
+            team_id,
+            objective_id,
+            timeout_seconds=min(timeout_seconds, 0.05),
+            lease_seconds=lease_seconds,
+        )
+
+    monkeypatch.setattr(obj_repo_mod.SqliteObjectiveRepository, "objective_lifecycle_lock", _fast_lock)
+    monkeypatch.setattr(obj_repo_mod, "_LIFECYCLE_LOCK_POLL_SECONDS", 0.01)
+
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    obj_id = _create_obj("Step Start Contention", creation_mode="promote_task")["objective_id"]
+    plan = manager.plan_coordinator.activate_plan_execution(
+        "task_root",
+        steps=[{"title": "Build", "objective": "Build artifact"}],
+        final_review=False,
+    )
+    assert plan is not None
+    step_task_id = plan.plan_steps[0].current_step_task_id
+    assert step_task_id is not None
+
+    lock_key = obj_repo_mod._lifecycle_lock_token(manager.identity.team_id, obj_id)
+    now_utc = datetime.now(timezone.utc)
+    expires_at = (now_utc + timedelta(seconds=60)).isoformat()
+    with sqlite3.connect(tmp_path / "runtime" / "task_history.db") as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO objective_lifecycle_locks "
+            "(lock_key, owner_token, acquired_at, expires_at) VALUES (?, ?, ?, ?)",
+            (lock_key, "foreign_holder", now_utc.isoformat(), expires_at),
+        )
+        conn.commit()
+
+    # Transitioning the step task to IN_PROGRESS must succeed without raising.
+    assert (
+        manager.update_main_task_state(
+            step_task_id, ProgressState.IN_PROGRESS, "2027-02-03T09:00:00+00:00"
+        )
+        is True
+    )
+    assert manager.get_task_info(step_task_id).state == ProgressState.IN_PROGRESS
+    assert manager.plan_coordinator.get_plan(plan.plan_id).plan_steps[0].started_at is None
+
+
+def test_c54_plan_step_task_and_subtask_keep_local_steps_without_polluting_shared_plan(
+    tmp_path: Path,
+) -> None:
+    """C54: Plan-step tasks and subtasks use the task-local path; main-task syncs never drop their steps."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    _create_obj("C54 Plan Isolation", creation_mode="promote_task")
+    manager.upsert_execution_plan_item(
+        "task_root",
+        step_id="root1",
+        title="Root milestone",
+        rationale="Main task step",
+    )
+    plan = manager.plan_coordinator.activate_plan_execution(
+        "task_root",
+        steps=[{"title": "Execute phase 1", "objective": "Do phase 1"}],
+        final_review=False,
+    )
+    assert plan is not None
+    plan_id = plan.plan_id
+    step_task_id = plan.plan_steps[0].current_step_task_id
+    assert step_task_id is not None
+
+    # 1. Plan-step task records n1, main task syncs, plan-step task records n2.
+    manager.upsert_execution_plan_item(
+        step_task_id,
+        step_id="n1",
+        title="Step task note 1",
+        rationale="Local progress 1",
+    )
+    assert [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items] == ["root1"]
+
+    manager.plan_coordinator._sync_plan_from_task("task_root", create=False)
+
+    manager.upsert_execution_plan_item(
+        step_task_id,
+        step_id="n2",
+        title="Step task note 2",
+        rationale="Local progress 2",
+    )
+    step_task_items = [
+        it.step_id for it in manager.get_task_info(step_task_id).task.execution_digest.plan_items
+    ]
+    assert step_task_items == ["root1", "n1", "n2"]
+    assert [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items] == ["root1"]
+
+    # 2. Ordinary subtask records s1, main task syncs, subtask records s2.
+    subtask = Task(
+        task_id="subtask_1",
+        parent_task_id="task_root",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Child work",
+    )
+    root_info = manager.get_task_info("task_root")
+    assert root_info is not None
+    assert manager.add_subtask(
+        "task_root",
+        subtask,
+        root_info.header.model_copy(deep=True),
+        root_info.meta.model_copy(deep=True),
+    )
+    manager.upsert_execution_plan_item(
+        "subtask_1",
+        step_id="s1",
+        title="Subtask local 1",
+        rationale="Subtask step 1",
+    )
+    assert [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items] == ["root1"]
+
+    manager.plan_coordinator._sync_plan_from_task("task_root", create=False)
+
+    manager.upsert_execution_plan_item(
+        "subtask_1",
+        step_id="s2",
+        title="Subtask local 2",
+        rationale="Subtask step 2",
+    )
+    subtask_items = [
+        it.step_id for it in manager.get_task_info("subtask_1").task.execution_digest.plan_items
+    ]
+    assert subtask_items == ["s1", "s2"]
+    assert [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items] == ["root1"]
