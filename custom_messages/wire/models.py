@@ -7,7 +7,7 @@ from typing import Annotated, Any, Callable, Literal, Self, Union
 
 from pydantic import MISSING, AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, TypeAdapter
 
-from custom_messages.wire.values import exact_type, validate_timestamp
+from custom_messages.wire.values import exact_type, validate_calendar_date, validate_timestamp
 
 
 _WIRE_BUILD_LOCK = threading.RLock()
@@ -104,7 +104,7 @@ Kind = Annotated[str, StringConstraints(pattern='^[a-z][a-z0-9_]*(\\.[a-z][a-z0-
 Timestamp = Annotated[Annotated[str, StringConstraints(pattern='^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z$')], AfterValidator(validate_timestamp)]
 
 
-CalendarDate = Annotated[str, StringConstraints(pattern='^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')]
+CalendarDate = Annotated[Annotated[str, StringConstraints(pattern='^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')], AfterValidator(validate_calendar_date)]
 
 
 DecimalString = Annotated[str, StringConstraints(pattern='^-?(?:0|[1-9][0-9]{0,15})(?:\\.[0-9]{1,8})?$')]

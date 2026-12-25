@@ -1,6 +1,6 @@
 """Semantic validation shared by generated protocol models and frame checks."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Callable
 
 
@@ -14,6 +14,19 @@ def validate_timestamp(text: str) -> str:
     """Keep timestamps as wire strings while refusing impossible dates and times."""
 
     parse_timestamp(text)
+    return text
+
+
+def parse_calendar_date(text: str) -> date:
+    """Read a real ISO calendar date (YYYY-MM-DD) after the schema has checked its text form."""
+
+    return datetime.strptime(text, "%Y-%m-%d").date()
+
+
+def validate_calendar_date(text: str) -> str:
+    """Keep calendar dates as wire strings while refusing impossible dates such as 2026-02-30."""
+
+    parse_calendar_date(text)
     return text
 
 

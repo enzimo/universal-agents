@@ -2245,7 +2245,7 @@
     "contracts/messages/v1/team-topologies.yaml": "4139ee37792d767fc7cdd2f1c35e7ceab0550d737dfbae37d4ddf6f29926d6f7",
     "contracts/messages/v1/transport.yaml": "522a2543abc34aca358ef4cd356c8ca85ca9b214c086ed4527120d0e2449874b",
     "custom_messages/wire/kinds.py": "0eb2210ed46273cd868b3273e9e50c5d3889175341855715fabeac3c673222a5",
-    "custom_messages/wire/models.py": "37fe98c82057f51f960c43152b4adea3a25391083d70a797316c1628dcd0e4f8"
+    "custom_messages/wire/models.py": "301d5c9e64c948e958ac2e16df4b70fd644c3a80b264323db578029438dd588c"
   },
   "protocol": "1.9"
 }

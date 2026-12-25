@@ -40,9 +40,14 @@ Rule (b), for a writer that is a person's request (the coordination plan's
 
 - A stopped or ended request may not write (``request_closed``): a worker
   still running after its request ended is refused and logged.
-- Creating a record and adding a note are recorded and never refused by rule
-  (b): nothing is overwritten, as two requests that each add a memory fact
-  do not stop each other.
+- Creating a record and fieldless additions (such as a knowledge note) are
+  recorded and never refused by rule (b), and never count against later
+  changes: two requests that each add a memory fact or note do not stop each
+  other. Field-scoped additions (such as appending an Objective measurement
+  point) are also never refused against each other, but they do count against
+  a later ``CHANGE`` that sets an overlapping field (including removing or
+  altering the enclosing series), so a request cannot silently overwrite or
+  delete a point another open request just recorded.
 - Changes that count against a request are those made after it started by
   another request, by scheduled work or by a person in the gateway. System
   upkeep never counts, and neither do the request's own tasks (the store's
@@ -371,6 +376,7 @@ class _CountedChange:
     person_id: str
     fields: frozenset[str]
     changed_at: str
+    change_type: ChangeType = ChangeType.CHANGE
 
 
 def current_position(conn: Any, dialect: SqlDialect, team_id: str) -> int:
@@ -1204,7 +1210,15 @@ def check_change(
         raise _closed(writer, record, state)
     if change.change_type is not ChangeType.CHANGE or skip_conflict:
         return
-    others = _counted_changes(conn, dialect, team_id=team_id, writer=writer, record=record, after=start)
+    all_others = _counted_changes(conn, dialect, team_id=team_id, writer=writer, record=record, after=start)
+    # Field-scoped APPEND rows (e.g. Objective measurement point appends) never conflict
+    # with unrelated CHANGE writes, but do count against a CHANGE that overlaps their fields
+    # (such as overwriting that date, removing the series, or changing its metadata).
+    others = [
+        counted
+        for counted in all_others
+        if counted.change_type is not ChangeType.APPEND or bool(_overlapping_fields(change.fields, [counted]))
+    ]
     if _consume_use_change_approval(
         conn, dialect, team_id=team_id, writer=writer, change=change, others=others, now=now
     ):
@@ -1553,15 +1567,21 @@ def _request_row(
 def _counted_changes(
     conn: Any, dialect: SqlDialect, *, team_id: str, writer: ChangeWriter, record: RecordRef, after: int
 ) -> list[_CountedChange]:
-    """Changes to the record after ``after`` that count against this request, oldest first."""
+    """Changes to the record after ``after`` that may count against this request, oldest first.
+
+    Excludes fieldless ``APPEND`` rows (knowledge notes); field-scoped ``APPEND`` rows are
+    returned with ``change_type=ChangeType.APPEND`` so ``check_change`` counts them only
+    against an overlapping ``CHANGE``.
+    """
 
     p = dialect.bind
     writers = ", ".join([p] * len(COUNTED_WRITERS))
     rows = conn.execute(
         f"""
-        SELECT position, writer_kind, person_id, changed_fields, changed_at_utc FROM change_ledger
+        SELECT position, writer_kind, person_id, changed_fields, changed_at_utc, change_type FROM change_ledger
         WHERE team_id={p} AND record_kind={p} AND record_key={p} AND position > {p}
-          AND writer_kind IN ({writers}) AND request_id <> {p} AND change_type <> {p} AND checked = 1
+          AND writer_kind IN ({writers}) AND request_id <> {p}
+          AND (change_type <> {p} OR changed_fields <> '[]') AND checked = 1
         ORDER BY position
         """,
         (
@@ -1581,6 +1601,7 @@ def _counted_changes(
             person_id=str(row[2]),
             fields=frozenset(json.loads(str(row[3]))),
             changed_at=str(row[4]),
+            change_type=ChangeType(str(row[5])),
         )
         for row in rows
     ]
@@ -1753,7 +1774,7 @@ def unnoticed_changes(
             WHERE l.position > {floor_fn}({p}, COALESCE(r.reviewed_position, 0), COALESCE(r.noticed_position, 0))
               AND l.writer_kind IN ({writers})
               AND l.request_id <> {p}
-              AND l.change_type <> {p}
+              AND (l.change_type <> {p} OR l.changed_fields <> '[]')
               AND l.checked = 1
         )
         SELECT record_kind, record_key, position, writer_kind, person_id,
@@ -1831,8 +1852,16 @@ def advance_noticed_positions(
         )
 
 
+def _field_overlaps(left: str, right: str) -> bool:
+    """True when two ledger field keys refer to the same field or a parent/child scope (``a`` and ``a:...``)."""
+
+    if left == right or left == ALL_FIELDS or right == ALL_FIELDS:
+        return True
+    return right.startswith(f"{left}:") or left.startswith(f"{right}:")
+
+
 def _overlapping_fields(planned: frozenset[str], others: list[_CountedChange]) -> frozenset[str]:
-    """The fields both this change and the counted changes set (``ALL_FIELDS`` overlaps everything)."""
+    """The fields both this change and the counted changes set (``ALL_FIELDS`` and parent scopes overlap children)."""
 
     other_fields: frozenset[str] = frozenset().union(*(counted.fields for counted in others))
     if not planned or not other_fields:
@@ -1841,7 +1870,9 @@ def _overlapping_fields(planned: frozenset[str], others: list[_CountedChange]) -
         return other_fields
     if ALL_FIELDS in other_fields:
         return planned
-    return planned & other_fields
+    return frozenset(
+        name for name in planned if any(_field_overlaps(name, other) for other in other_fields)
+    )
 
 
 def _stored_fields(change: PlannedChange) -> list[str]:
@@ -1878,12 +1909,29 @@ def _record_label(change: PlannedChange) -> str:
     return change.label or change.record.key
 
 
+def _lookup_current_value(current: Mapping[str, str], name: str) -> str | None:
+    """Look up ``name`` in ``current``, falling back to its parent scope key (e.g. ``measurements:<id>``)."""
+
+    if name in current:
+        return current[name]
+    if ":" in name:
+        parent = name.rsplit(":", 1)[0]
+        if parent in current:
+            return current[parent]
+    return None
+
+
 def _brief(writer: ChangeWriter, change: PlannedChange, shown: list[_CountedChange], case_id: str) -> dict[str, Any]:
     """What a refused request is shown: who changed which fields, the values now, and its own plan."""
 
     fields: frozenset[str] = frozenset().union(*(counted.fields for counted in shown))
     names = sorted(change.current) if ALL_FIELDS in fields else sorted(fields)
     listed = shown[-BRIEF_CHANGES_LIMIT:]
+    now_values: dict[str, str] = {}
+    for name in names:
+        resolved = _lookup_current_value(change.current, name)
+        if resolved is not None:
+            now_values[name] = _shown_value(resolved)
     return {
         "record": _record_label(change),
         "case_id": case_id,
@@ -1896,7 +1944,7 @@ def _brief(writer: ChangeWriter, change: PlannedChange, shown: list[_CountedChan
             for counted in listed
         ],
         "earlier_changes_not_listed": len(shown) - len(listed),
-        "now": {name: _shown_value(change.current[name]) for name in names if name in change.current},
+        "now": now_values,
         "you_planned": {name: _shown_value(value) for name, value in sorted(change.planned.items())},
     }
 

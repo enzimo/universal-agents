@@ -216,3 +216,39 @@ def test_two_unsaved_retries_share_one_case(db):
             save_review(conn, SQLITE, review)
         assert conn.execute("SELECT COUNT(*) FROM change_cases").fetchone()[0] == 1
         conn.commit()
+
+
+def test_field_scoped_append_counts_against_overlapping_change_only(db):
+    """C16: Fieldless APPENDs (notes) stay ignored; field-scoped APPENDs count against overlapping CHANGEs only."""
+
+    from storage.change_ledger import unnoticed_changes
+
+    other = ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_other", person_id=ALICE)
+    # Alice touches the record first so unnoticed_changes tracks it for her request.
+    write(db, ALICE_REQUEST, {"title"})
+    # Fieldless note append: ignored by both check_change and unnoticed_changes.
+    write(db, other, set(), ChangeType.APPEND)
+    check(db, {"text"})
+    with connect_sqlite(db) as conn:
+        assert unnoticed_changes(conn, SQLITE, team_id=TEAM, request_id=ALICE_REQUEST.request_id, person_id=ALICE) == []
+
+    # Field-scoped append (e.g. Objective measurement point).
+    write(db, other, {"measurements:m1:2027-01-02"}, ChangeType.APPEND)
+    # Unrelated fields and other dates stay unblocked.
+    check(db, {"title"})
+    check(db, {"measurements:m1:2027-01-01"})
+    # Same point and enclosing series scope are both refused (conflict then needs_person_decision).
+    assert refused(db, {"measurements:m1:2027-01-02"}).reason is ChangeRefusal.CHANGE_CONFLICT
+    assert refused(db, {"measurements:m1:2027-01-02"}).reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    assert refused(db, {"measurements:m1"}).reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    # And another request that touched the record sees the field-scoped append in unnoticed_changes.
+    with connect_sqlite(db) as conn:
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_watcher", person_id=ALICE, now=NOW)
+        conn.commit()
+    watcher = ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_watcher", person_id=ALICE)
+    write(db, watcher, {"title"})
+    write(db, other, {"measurements:m1:2027-01-03"}, ChangeType.APPEND)
+    with connect_sqlite(db) as conn:
+        noticed = unnoticed_changes(conn, SQLITE, team_id=TEAM, request_id="req_watcher", person_id=ALICE)
+    assert len(noticed) == 1
+    assert noticed[0].fields == ("measurements:m1:2027-01-03",)

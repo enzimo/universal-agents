@@ -485,20 +485,39 @@ def test_objective_and_plan_step_tracking_bounds_and_validation() -> None:
     )
     assert leap.target_date == "2028-02-29"
 
-    # Booleans, NaN, infinities, >1e15, OverflowError ints (10**400), and underscore strings are refused (C14).
+    # Booleans, NaN, infinities, >1e15, OverflowError ints (10**400), underscore strings, and >8 decimals are refused (C14, C18).
     from custom_messages.contracts.common_v1 import format_decimal_string
 
-    for bad_value in (True, False, float("nan"), float("inf"), float("-inf"), 2e15, 10**400, "1_000", "12_34.5"):
+    for bad_value in (
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        2e15,
+        10**400,
+        "1_000",
+        "12_34.5",
+        3e-9,
+        1e-10,
+        -1e-9,
+        0.123456789,
+        "3e-9",
+        "0.000000003",
+    ):
         with pytest.raises(ValidationError):
             ObjectiveMeasurementPoint(date="2027-01-01", value=bad_value)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         ObjectiveMeasurementRecord(name="Overflow", target=10**400)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        ObjectiveMeasurementRecord(name="TooPrecise", target=3e-9)
     assert format_decimal_string(100.0) == "100"
     assert format_decimal_string(-0.0) == "0"
     assert format_decimal_string(118.25) == "118.25"
-    assert format_decimal_string(1e-10) == "0"
+    assert format_decimal_string(1e-8) == "0.00000001"
+    assert format_decimal_string(-1e-8) == "-0.00000001"
     assert format_decimal_string(1e15) == "1000000000000000"
-    for bad_dec in (10**400, "1_000", float("inf")):
+    for bad_dec in (10**400, "1_000", float("inf"), 3e-9, 1e-10, 0.123456789):
         with pytest.raises(ValueError):
             format_decimal_string(bad_dec)
 
@@ -765,8 +784,9 @@ def test_change_ledger_per_entry_measurement_and_proposal_conflict_isolation(set
     with pytest.raises(ChangeRefused) as overlap_corr:
         repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_correct_last_to_125, writer=corr_2)
     assert overlap_corr.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
-    assert "measurements:meas_0" in overlap_corr.value.details["brief"]["now"]
-    assert "measurements:meas_0" in overlap_corr.value.details["brief"]["you_planned"]
+    last_point_key = f"measurements:meas_0:{thinned.measurements[0].points[-1].date}"
+    assert last_point_key in overlap_corr.value.details["brief"]["now"]
+    assert last_point_key in overlap_corr.value.details["brief"]["you_planned"]
 
     # 3. Same-proposal concurrent edit still escalates to needs_person_decision.
     opts = [
@@ -995,7 +1015,7 @@ def test_measurement_conflict_inbox_card_shows_differing_point_and_readable_name
         with pytest.raises(ChangeRefused) as refused:
             repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_edit_b, writer=wb)
         brief = refused.value.details["brief"]
-        key = "measurements:obj_meas_p95"
+        key = f"measurements:obj_meas_p95:{target_date}"
         assert "message_class" not in brief["now"][key]
         assert brief["now"][key] != brief["you_planned"][key]
         assert f"{target_date}: {int(val_a)} ms" in brief["now"][key]
@@ -1025,3 +1045,302 @@ def test_measurement_conflict_inbox_card_shows_differing_point_and_readable_name
         assert f"{target_date}: {int(val_b)} ms" in effects_by_prefix["Planned change"]
         assert "P95 Latency (ms)" in effects_by_prefix["Fields affected"]
         assert "measurements:obj_meas_p95" not in "\n".join(card["effect"])
+
+
+def test_measurement_append_conflicts_with_same_date_removal_and_metadata_not_other_dates(settings) -> None:
+    """C16: An APPEND row for a measurement point stays conflict-free against appends to other dates or
+    series and against corrections to older points, but blocks another open request from silently
+    overwriting that same date, removing the series, or changing its name/unit/target."""
+
+    from datetime import datetime, timezone
+
+    from custom_messages.records.objectives import ObjectiveMeasurementPoint, ObjectiveMeasurementRecord
+    from storage.change_ledger import (
+        ChangeRequestStore,
+        ChangeWriter,
+        ChangeWriterKind,
+        unnoticed_changes,
+    )
+    from storage.objective_changes import ObjectiveWriter
+    from storage.sql_dialect import POSTGRES, SQLITE
+
+    repo = _repository(settings)
+    requests = ChangeRequestStore(settings)
+    now = datetime.now(timezone.utc)
+    _stored(repo, owner_canonical_user_id="usr_ana")
+
+    def _seed(obj: ObjectiveRecord) -> bool:
+        obj.measurements.append(
+            ObjectiveMeasurementRecord(
+                measurement_id="meas_lat",
+                name="Latency",
+                unit="ms",
+                target=100.0,
+                points=[ObjectiveMeasurementPoint(date="2027-01-01", value=100.0)],
+            )
+        )
+        obj.measurements.append(
+            ObjectiveMeasurementRecord(
+                measurement_id="meas_err",
+                name="Error Rate",
+                unit="%",
+                points=[ObjectiveMeasurementPoint(date="2027-01-01", value=1.0)],
+            )
+        )
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_seed)
+
+    def _open_writer(req_id: str, kind: ChangeWriterKind = ChangeWriterKind.REQUEST) -> ObjectiveWriter:
+        requests.open(team_id="team_1", request_id=req_id, person_id="usr_ana", now=now)
+        return ObjectiveWriter(team_id="team_1", writer=ChangeWriter(kind, request_id=req_id, person_id="usr_ana"))
+
+    req_a = _open_writer("req_c16_a")
+    req_b_overwrite = _open_writer("req_c16_b_overwrite", ChangeWriterKind.SCHEDULED)
+    req_c_remove = _open_writer("req_c16_c_remove")
+    req_d_meta = _open_writer("req_c16_d_meta")
+    req_e_old_point = _open_writer("req_c16_e_old_point")
+    req_f_other_series = _open_writer("req_c16_f_other_series")
+
+    # Request A appends 2027-01-02: 118 (stored as APPEND on measurements:meas_lat:2027-01-02).
+    def _append_118(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].points.append(ObjectiveMeasurementPoint(date="2027-01-02", value=118.0))
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_append_118, writer=req_a)
+
+    # 1. Request E corrects an OLD point (2027-01-01) -> succeeds (distinct date from A's append).
+    def _correct_old_point(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].points[0].value = 95.0
+        return True
+
+    updated_old = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_correct_old_point, writer=req_e_old_point)
+    assert updated_old is not None
+    assert [(p.date, p.value) for p in updated_old.measurements[0].points] == [
+        ("2027-01-01", 95.0),
+        ("2027-01-02", 118.0),
+    ]
+
+    # 2. Request F appends to a different series -> succeeds without refusal.
+    def _append_other_series(obj: ObjectiveRecord) -> bool:
+        obj.measurements[1].points.append(ObjectiveMeasurementPoint(date="2027-01-02", value=0.8))
+        return True
+
+    updated_other = repo.change_objective(
+        "objective_1", owner_agent_id=SCOPE, change=_append_other_series, writer=req_f_other_series
+    )
+    assert updated_other is not None
+    assert len(updated_other.measurements[1].points) == 2
+
+    # 3. Request B tries to overwrite the SAME date 2027-01-02 with 125 -> refused! 118 is preserved.
+    def _overwrite_125(obj: ObjectiveRecord) -> bool:
+        for pt in obj.measurements[0].points:
+            if pt.date == "2027-01-02":
+                pt.value = 125.0
+                return True
+        obj.measurements[0].points.append(ObjectiveMeasurementPoint(date="2027-01-02", value=125.0))
+        return True
+
+    with pytest.raises(ChangeRefused) as unseen_ow:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_overwrite_125, writer=req_b_overwrite)
+    assert unseen_ow.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    with pytest.raises(ChangeRefused) as overlap_ow:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_overwrite_125, writer=req_b_overwrite)
+    assert overlap_ow.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    stored_after_ow = _get(repo)
+    assert [p.value for p in stored_after_ow.measurements[0].points if p.date == "2027-01-02"] == [118.0]
+
+    # 4. Request C tries to remove the whole series meas_lat -> refused!
+    def _remove_series(obj: ObjectiveRecord) -> bool:
+        obj.measurements = [m for m in obj.measurements if m.measurement_id != "meas_lat"]
+        return True
+
+    with pytest.raises(ChangeRefused) as unseen_rm:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_remove_series, writer=req_c_remove)
+    assert unseen_rm.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    with pytest.raises(ChangeRefused) as overlap_rm:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_remove_series, writer=req_c_remove)
+    assert overlap_rm.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    assert any(m.measurement_id == "meas_lat" for m in _get(repo).measurements)
+
+    # 5. Request D tries to change meas_lat's unit/target -> refused!
+    def _change_unit(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].unit = "s"
+        return True
+
+    with pytest.raises(ChangeRefused) as unseen_meta:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_change_unit, writer=req_d_meta)
+    assert unseen_meta.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    with pytest.raises(ChangeRefused) as overlap_meta:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_change_unit, writer=req_d_meta)
+    assert overlap_meta.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    assert _get(repo).measurements[0].unit == "ms"
+
+    # 6. unnoticed_changes surfaces field-scoped measurement APPENDs to another request that touched the Objective.
+    dialect = POSTGRES if settings.postgres_dsn else SQLITE
+    with repo._connect() as conn:
+        noticed = unnoticed_changes(
+            conn, dialect, team_id="team_1", request_id="req_c16_a", person_id="usr_ana"
+        )
+    assert len(noticed) == 1
+    assert noticed[0].fields == ("measurements:meas_err:2027-01-02",)
+
+
+def test_review_card_distinguishes_proposal_question_fourth_option_and_renamed_measurement(tmp_path) -> None:
+    """C17: The Inbox review card labels Current values from 'now' and Planned change from 'you_planned',
+    and surfaces differing proposal parts first so changed questions, 4th-option edits, renamed
+    measurements, and changed units always render distinct lines."""
+
+    import threading
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from assistant_gateway.access_inbox import GatewayAccessInbox
+    from custom_messages.enums import ChangeRecordKind, ObjectiveProposalState
+    from custom_messages.records.objectives import (
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+        ObjectiveProposalOption,
+        ObjectiveProposalRecord,
+    )
+    from storage.change_cases import ChangeCaseRecord
+    from storage.change_ledger import CaseState, ChangeRequestStore, ChangeWriter, ChangeWriterKind
+    from storage.objective_changes import ObjectiveWriter
+
+    sqlite_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c17_cards.db")}}
+    )
+    repo = _repository(sqlite_settings)
+    requests = ChangeRequestStore(sqlite_settings)
+    now = datetime.now(timezone.utc)
+    _stored(repo, owner_canonical_user_id="usr_ana")
+
+    def _seed(obj: ObjectiveRecord) -> bool:
+        obj.measurements.append(
+            ObjectiveMeasurementRecord(
+                measurement_id="meas_lat",
+                name="Lat",
+                unit="s",
+                target=2.0,
+                points=[ObjectiveMeasurementPoint(date="2027-01-01", value=1.0)],
+            )
+        )
+        obj.proposals.append(
+            ObjectiveProposalRecord(
+                proposal_id="prop_vendor",
+                question="Original question?",
+                options=[
+                    ObjectiveProposalOption(
+                        option_id="opt_1",
+                        label="Alpha",
+                        cost="1 week of engineering effort",
+                        consequence="Keeps the existing regional pipeline without downtime",
+                    ),
+                    ObjectiveProposalOption(
+                        option_id="opt_2",
+                        label="Beta",
+                        cost="2 weeks of engineering effort",
+                        consequence="Adds dual-write verification across two storage nodes",
+                    ),
+                    ObjectiveProposalOption(
+                        option_id="opt_3",
+                        label="Gamma",
+                        cost="3 weeks of engineering effort",
+                        consequence="Moves the whole pipeline to a dedicated worker pool",
+                    ),
+                    ObjectiveProposalOption(
+                        option_id="opt_4",
+                        label="Delta",
+                        cost="$500",
+                        consequence="Fastest rollout",
+                    ),
+                ],
+                recommended_option_id="opt_1",
+                state=ObjectiveProposalState.OPEN,
+            )
+        )
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_seed)
+
+    inbox = GatewayAccessInbox.__new__(GatewayAccessInbox)
+    inbox._change_resolution_lock = threading.Lock()
+    inbox._claimed_change_resolutions = {}
+    inbox._queued_change_resolutions = set()
+    inbox._memberships = SimpleNamespace(display_name=lambda _pid: "Ana")
+    inbox._settings = SimpleNamespace(lead_agent_type="TeamArchitect")
+
+    def _run_conflict_card(tag: str, edit_a, edit_b, field_key: str) -> dict[str, str]:
+        req_a, req_b = f"req_c17_{tag}_a", f"req_c17_{tag}_b"
+        requests.open(team_id="team_1", request_id=req_a, person_id="usr_ana", now=now)
+        requests.open(team_id="team_1", request_id=req_b, person_id="usr_ana", now=now)
+        wa = ObjectiveWriter(
+            team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id=req_a, person_id="usr_ana")
+        )
+        wb = ObjectiveWriter(
+            team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id=req_b, person_id="usr_ana")
+        )
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=edit_a, writer=wa)
+        with pytest.raises(ChangeRefused) as refused:
+            repo.change_objective("objective_1", owner_agent_id=SCOPE, change=edit_b, writer=wb)
+        brief = refused.value.details["brief"]
+        case = ChangeCaseRecord(
+            team_id="team_1",
+            case_id=brief["case_id"],
+            request_id=req_b,
+            person_id="usr_ana",
+            record_kind=ChangeRecordKind.OBJECTIVE,
+            record_key="objective_1",
+            shown_position=1,
+            state=CaseState.ASKED,
+            opened_at_utc=now.isoformat(),
+            updated_at_utc=now.isoformat(),
+            record_label="Old title",
+            planned_fields=(field_key,),
+            brief_json=json.dumps(brief),
+            review_request_id=f"cr_c17_{tag}",
+            question="Which edit should we keep?",
+        )
+        card = inbox.change_review_view(case, viewer_id="usr_ana")
+        return {line.split(": ", 1)[0]: line for line in card["effect"] if ": " in line}
+
+    # (1) Different proposal questions: each side takes its own question as label.
+    q_lines = _run_conflict_card(
+        "question",
+        lambda o: (setattr(o.proposals[0], "question", "Should we pick Redis?") or True),
+        lambda o: (setattr(o.proposals[0], "question", "Should we pick Memcached?") or True),
+        "proposals:prop_vendor",
+    )
+    assert q_lines["Current values"] != q_lines["Planned change"]
+    assert "proposal (Should we pick Redis?)" in q_lines["Current values"]
+    assert "Memcached" not in q_lines["Current values"]
+    assert "proposal (Should we pick Memcached?)" in q_lines["Planned change"]
+
+    # (2) Different cost on the fourth option: differing option comes first, visible inside 180 chars.
+    opt4_lines = _run_conflict_card(
+        "opt4",
+        lambda o: (setattr(o.proposals[0].options[3], "cost", "$1200") or True),
+        lambda o: (setattr(o.proposals[0].options[3], "cost", "$4900") or True),
+        "proposals:prop_vendor",
+    )
+    assert opt4_lines["Current values"] != opt4_lines["Planned change"]
+    assert "Delta (cost: $1200)" in opt4_lines["Current values"]
+    assert "Delta (cost: $4900)" in opt4_lines["Planned change"]
+
+    # (3) Renamed measurement and changed unit: Current values keeps its own name/unit, Planned keeps its own.
+    rename_lines = _run_conflict_card(
+        "rename",
+        lambda o: (setattr(o.measurements[0], "name", "Request Latency") or True),
+        lambda o: (
+            setattr(o.measurements[0], "name", "API P95 Latency")
+            or setattr(o.measurements[0], "unit", "us")
+            or True
+        ),
+        "measurements:meas_lat",
+    )
+    assert rename_lines["Current values"] != rename_lines["Planned change"]
+    assert "measurement (Request Latency (s))" in rename_lines["Current values"]
+    assert "1 s" in rename_lines["Current values"]
+    assert "(us)" not in rename_lines["Current values"]
+    assert "measurement (API P95 Latency (us))" in rename_lines["Planned change"]
+    assert "1 us" in rename_lines["Planned change"]

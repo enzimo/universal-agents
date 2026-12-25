@@ -389,6 +389,111 @@ def test_objective_tracking_fields_survive_get_reply_with_decimal_strings(
     assert wire_obj["proposals"][1]["chosen_option_id"] == "opt_b"
 
 
+def test_record_ids_and_numbers_match_contract_1_9_at_limits() -> None:
+    """C18: Every id and decimal number accepted by Objective tracking records passes Protocol 1.9
+    wire models and JSON schemas at the limits, while invalid ids (spaces, >128 chars) and values
+    with >8 decimals (like 3e-9) are refused at record validation time."""
+
+    from pydantic import TypeAdapter, ValidationError
+
+    from custom_messages.contracts.common_v1 import format_decimal_string
+    from custom_messages.wire.models import CalendarDate, DecimalString, RecordId
+
+    record_id_adapter = TypeAdapter(RecordId)
+    decimal_adapter = TypeAdapter(DecimalString)
+    date_adapter = TypeAdapter(CalendarDate)
+    record_id_validator = validator("common.schema.json#/$defs/record_id")
+    decimal_validator = validator("common.schema.json#/$defs/decimal_string")
+
+    # Invalid ids (spaces, over 128 chars, leading punctuation) are refused before storage.
+    for bad_id in ("Option A", "a" * 129, "_leading", "-leading", "has/slash", "tab\tid"):
+        with pytest.raises(ValidationError):
+            ObjectiveProposalOption(option_id=bad_id, label="A")
+        with pytest.raises(ValidationError):
+            ObjectiveNeedRecord(need_id=bad_id, from_objective_id="obj_1", what="need")
+        with pytest.raises(ValidationError):
+            ObjectiveNeedRecord(need_id="need_1", from_objective_id=bad_id, what="need")
+        with pytest.raises(ValidationError):
+            ObjectiveMeasurementRecord(measurement_id=bad_id, name="Latency")
+        with pytest.raises(ValidationError):
+            ObjectiveProposalRecord(
+                proposal_id=bad_id,
+                question="Pick?",
+                options=[
+                    ObjectiveProposalOption(option_id="opt_a", label="A"),
+                    ObjectiveProposalOption(option_id="opt_b", label="B"),
+                ],
+            )
+
+    # Boundary valid ids (1 char and exact 128 chars with allowed punctuation) pass both record & 1.9 wire.
+    max_id = "A" + ("0._:@-azAZ" * 13)[:127]
+    assert len(max_id) == 128
+    for valid_id in ("a", "9", max_id, "obj_opt:v1.2@team-1"):
+        opt = ObjectiveProposalOption(option_id=valid_id, label="Valid")
+        need = ObjectiveNeedRecord(need_id=valid_id, from_objective_id=valid_id, what="Valid")
+        meas = ObjectiveMeasurementRecord(measurement_id=valid_id, name="Valid")
+        prop = ObjectiveProposalRecord(
+            proposal_id=valid_id,
+            question="Pick?",
+            options=[opt, ObjectiveProposalOption(option_id="other_opt", label="Other")],
+            recommended_option_id=valid_id,
+        )
+        for stored_id in (opt.option_id, need.need_id, need.from_objective_id, meas.measurement_id, prop.proposal_id):
+            assert record_id_adapter.validate_python(stored_id) == stored_id
+            record_id_validator.validate(stored_id)
+
+    # Tiny values with >8 decimals (like 3e-9) and 9-decimal values are refused instead of collapsing to 0.
+    for bad_num in (3e-9, -3e-9, 1e-9, 0.123456789, "3e-9", "1.123456789"):
+        with pytest.raises(ValidationError):
+            ObjectiveMeasurementPoint(date="2027-01-01", value=bad_num)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            ObjectiveMeasurementRecord(name="Small", target=bad_num)  # type: ignore[arg-type]
+
+    # Boundary valid numbers pass both record & 1.9 decimal_string with exact float round-trip.
+    for valid_num in (0, 0.0, -0.0, 1e-8, -1e-8, 0.12345678, -999999.87654321, 1e15, -1e15, 999999999999999.9):
+        pt = ObjectiveMeasurementPoint(date="2028-02-29", value=valid_num)
+        meas = ObjectiveMeasurementRecord(name="Metric", target=valid_num, points=[pt])
+        wire_val = format_decimal_string(pt.value)
+        wire_target = format_decimal_string(meas.target)
+        assert decimal_adapter.validate_python(wire_val) == wire_val
+        assert decimal_adapter.validate_python(wire_target) == wire_target
+        decimal_validator.validate(wire_val)
+        decimal_validator.validate(wire_target)
+        assert float(wire_val) == pt.value
+        assert float(wire_target) == meas.target
+        assert date_adapter.validate_python(pt.date) == "2028-02-29"
+
+
+def test_wire_calendar_date_refuses_impossible_dates_and_accepts_leap_day() -> None:
+    """C19: Generated CalendarDate and full signed wire frames refuse impossible dates like 2026-02-30
+    and accept real leap-day dates like 2028-02-29."""
+
+    from pydantic import TypeAdapter, ValidationError
+
+    from custom_messages.wire.models import CalendarDate
+
+    adapter = TypeAdapter(CalendarDate)
+    for bad_date in ("2026-02-30", "2026-02-29", "2026-04-31", "2027-11-31"):
+        with pytest.raises(ValidationError):
+            adapter.validate_python(bad_date)
+    assert adapter.validate_python("2028-02-29") == "2028-02-29"
+
+    # Full signed objectives.create frame checked through fixtures.verify.
+    bad_frame = fixtures.example_frame("objectives.create", "full")
+    key = fixtures.private_key(bad_frame["issuer"]["key_id"])
+    bad_frame["protocol"] = "1.9"
+    bad_frame["body"] = {**bad_frame["body"], "target_date": "2026-02-30"}
+    bad_signed = sign_frame(bad_frame, key)
+    with pytest.raises(FrameRefused, match="invalid_body"):
+        fixtures.verify(rfc8785.dumps(bad_signed), bad_signed)
+
+    good_frame = fixtures.example_frame("objectives.create", "full")
+    good_frame["protocol"] = "1.9"
+    good_frame["body"] = {**good_frame["body"], "target_date": "2028-02-29"}
+    good_signed = sign_frame(good_frame, key)
+    fixtures.verify(rfc8785.dumps(good_signed), good_signed)
+
+
 def test_profile_propose_catalog_remove_keep_persisted_records_and_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

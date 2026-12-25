@@ -238,7 +238,7 @@
         },
         "measurement_id": {
           "description": "Stable identifier for this measurement series.",
-          "maxLength": 200,
+          "maxLength": 128,
           "minLength": 1,
           "title": "Measurement Id",
           "type": "string"
@@ -303,7 +303,7 @@
       "properties": {
         "from_objective_id": {
           "description": "Objective id that provides what this objective needs.",
-          "maxLength": 200,
+          "maxLength": 128,
           "minLength": 1,
           "title": "From Objective Id",
           "type": "string"
@@ -317,7 +317,7 @@
         },
         "need_id": {
           "description": "Stable identifier for this objective dependency.",
-          "maxLength": 200,
+          "maxLength": 128,
           "minLength": 1,
           "title": "Need Id",
           "type": "string"
@@ -404,7 +404,7 @@
         },
         "option_id": {
           "description": "Stable identifier for this option within its proposal.",
-          "maxLength": 200,
+          "maxLength": 128,
           "minLength": 1,
           "title": "Option Id",
           "type": "string"
@@ -470,7 +470,7 @@
         },
         "proposal_id": {
           "description": "Stable identifier for this proposal.",
-          "maxLength": 200,
+          "maxLength": 128,
           "minLength": 1,
           "title": "Proposal Id",
           "type": "string"

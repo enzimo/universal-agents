@@ -6,9 +6,12 @@ definition fields (``title``, ``desired_outcome``, ``why``, ``horizon``,
 ``priority``, ``completion_policy``, ``success_criteria``, ``constraints``,
 ``non_goals``, ``requires_user_confirmation``, ``target_date``, ``needs``),
 lifecycle ``status``, ``progress_summary`` / ``current_focus``, and per-entry
-``measurements:<measurement_id>`` / ``proposals:<proposal_id>`` keys so
-concurrent writes to unrelated measurements or proposals do not collide while
-edits to the same entry still require a person's decision (C03). Runtime
+``measurements:<measurement_id>`` (for new series, removals, and metadata edits),
+``measurements:<measurement_id>:<date>`` (for individual point appends and
+corrections), and ``proposals:<proposal_id>`` keys so concurrent writes to
+unrelated measurements, dates, or proposals do not collide while edits to the
+same entry (or a series-level change overlapping a recent point append) still
+require a person's decision (C03, C16). Runtime
 bookkeeping (task links, plan links, event log, timestamps, custody owners) is
 left out so background progress never triggers false change conflicts.
 """
@@ -32,7 +35,9 @@ from storage.change_ledger import (
 
 if TYPE_CHECKING:
     from custom_messages.records.objectives import (
+        ObjectiveMeasurementPoint,
         ObjectiveMeasurementRecord,
+        ObjectiveProposalOption,
         ObjectiveProposalRecord,
         ObjectiveRecord,
     )
@@ -98,6 +103,10 @@ def _measurement_canonical_value(measurement: "ObjectiveMeasurementRecord") -> s
     return json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
 
+def _measurement_point_canonical_value(point: "ObjectiveMeasurementPoint") -> str:
+    return json.dumps(point.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+
+
 def _proposal_canonical_value(proposal: "ObjectiveProposalRecord") -> str:
     payload = {
         key: value
@@ -107,13 +116,7 @@ def _proposal_canonical_value(proposal: "ObjectiveProposalRecord") -> str:
     return json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
 
-def _format_measurement_value(
-    measurement: "ObjectiveMeasurementRecord",
-    *,
-    highlight_dates: frozenset[str] = frozenset(),
-) -> str:
-    """Format a measurement with name, target, and newest/changed points first for briefs and Inbox cards."""
-
+def _measurement_header_and_meta(measurement: "ObjectiveMeasurementRecord") -> tuple[str, str, str]:
     unit = str(measurement.unit or "").strip()
     header = f"{measurement.name} ({unit})" if unit else str(measurement.name)
     unit_suffix = f" {unit}" if unit else ""
@@ -123,6 +126,34 @@ def _format_measurement_value(
         meta = f"target {comparator} {format_decimal_string(measurement.target)}{unit_suffix}"
     else:
         meta = "higher is better" if higher else "lower is better"
+    return header, meta, unit_suffix
+
+
+def _format_measurement_point(point: "ObjectiveMeasurementPoint", unit_suffix: str) -> str:
+    return f"{point.date}: {format_decimal_string(point.value)}{unit_suffix}" + (
+        f" ({point.note})" if point.note else ""
+    )
+
+
+def _format_measurement_point_value(
+    measurement: "ObjectiveMeasurementRecord", point_date: str
+) -> str:
+    """Format one dated point with its series header and metadata for briefs and Inbox cards."""
+
+    header, meta, unit_suffix = _measurement_header_and_meta(measurement)
+    point = next((p for p in (measurement.points or ()) if p.date == point_date), None)
+    point_text = _format_measurement_point(point, unit_suffix) if point is not None else f"{point_date}: (missing)"
+    return f"{header} | {meta} | {point_text}"
+
+
+def _format_measurement_value(
+    measurement: "ObjectiveMeasurementRecord",
+    *,
+    highlight_dates: frozenset[str] = frozenset(),
+) -> str:
+    """Format a measurement with name, target, and newest/changed points first for briefs and Inbox cards."""
+
+    header, meta, unit_suffix = _measurement_header_and_meta(measurement)
     points = list(measurement.points or ())
     if highlight_dates:
         highlighted = [p for p in reversed(points) if p.date in highlight_dates]
@@ -131,37 +162,111 @@ def _format_measurement_value(
     else:
         ordered = list(reversed(points))
     if ordered:
-        point_parts = [
-            f"{p.date}: {format_decimal_string(p.value)}{unit_suffix}"
-            + (f" ({p.note})" if p.note else "")
-            for p in ordered
-        ]
+        point_parts = [_format_measurement_point(p, unit_suffix) for p in ordered]
         points_text = "; ".join(point_parts)
     else:
         points_text = "no points"
     return f"{header} | {meta} | {points_text}"
 
 
-def _format_proposal_value(proposal: "ObjectiveProposalRecord") -> str:
-    """Format a proposal with its question, state, choice, and options first for briefs and Inbox cards."""
+def _format_proposal_option(opt: "ObjectiveProposalOption") -> str:
+    detail = opt.label
+    if opt.cost:
+        detail += f" (cost: {opt.cost})"
+    if opt.consequence:
+        detail += f" -> {opt.consequence}"
+    return detail
+
+
+def _format_proposal_value(
+    proposal: "ObjectiveProposalRecord",
+    *,
+    compare_to: "ObjectiveProposalRecord | None" = None,
+) -> str:
+    """Format a proposal with its question header and differing parts first for briefs and Inbox cards."""
 
     labels = {opt.option_id: opt.label for opt in (proposal.options or ())}
-    state_parts = [str(getattr(proposal.state, "value", proposal.state) or "")]
-    if proposal.chosen_option_id:
-        state_parts.append(f"chosen: {labels.get(proposal.chosen_option_id, proposal.chosen_option_id)}")
-    if proposal.answer_summary:
-        state_parts.append(f"answer: {proposal.answer_summary}")
-    if proposal.recommended_option_id:
-        state_parts.append(f"rec: {labels.get(proposal.recommended_option_id, proposal.recommended_option_id)}")
-    option_parts = []
-    for opt in proposal.options or ():
-        detail = opt.label
-        if opt.cost:
-            detail += f" (cost: {opt.cost})"
-        if opt.consequence:
-            detail += f" -> {opt.consequence}"
-        option_parts.append(detail)
-    return f"{proposal.question} | {', '.join(state_parts)} | options: {'; '.join(option_parts)}"
+    state_val = str(getattr(proposal.state, "value", proposal.state) or "")
+    chosen_text = (
+        f"chosen: {labels.get(proposal.chosen_option_id, proposal.chosen_option_id)}"
+        if proposal.chosen_option_id
+        else None
+    )
+    answer_text = f"answer: {proposal.answer_summary}" if proposal.answer_summary else None
+    rec_text = (
+        f"rec: {labels.get(proposal.recommended_option_id, proposal.recommended_option_id)}"
+        if proposal.recommended_option_id
+        else None
+    )
+    options = list(proposal.options or ())
+
+    if compare_to is None:
+        state_parts = [state_val]
+        if chosen_text:
+            state_parts.append(chosen_text)
+        if answer_text:
+            state_parts.append(answer_text)
+        if rec_text:
+            state_parts.append(rec_text)
+        option_parts = [_format_proposal_option(opt) for opt in options]
+        return f"{proposal.question} | {', '.join(state_parts)} | options: {'; '.join(option_parts)}"
+
+    other_state_val = str(getattr(compare_to.state, "value", compare_to.state) or "")
+    other_opts_by_id = {opt.option_id: opt for opt in (compare_to.options or ())}
+
+    diff_meta: list[str] = []
+    same_meta: list[str] = []
+
+    if state_val != other_state_val:
+        diff_meta.append(state_val)
+    else:
+        same_meta.append(state_val)
+
+    if proposal.chosen_option_id != compare_to.chosen_option_id:
+        diff_meta.append(chosen_text or "chosen: (none)")
+    elif chosen_text:
+        same_meta.append(chosen_text)
+
+    if proposal.answer_summary != compare_to.answer_summary:
+        diff_meta.append(answer_text or "answer: (none)")
+    elif answer_text:
+        same_meta.append(answer_text)
+
+    if proposal.recommended_option_id != compare_to.recommended_option_id:
+        diff_meta.append(rec_text or "rec: (none)")
+    elif rec_text:
+        same_meta.append(rec_text)
+
+    diff_opts: list[str] = []
+    same_opts: list[str] = []
+    for opt in options:
+        other_opt = other_opts_by_id.get(opt.option_id)
+        formatted = _format_proposal_option(opt)
+        if (
+            other_opt is None
+            or opt.label != other_opt.label
+            or opt.cost != other_opt.cost
+            or opt.consequence != other_opt.consequence
+        ):
+            diff_opts.append(formatted)
+        else:
+            same_opts.append(formatted)
+    # Also surface options present only on compare_to so deletions show as a diff.
+    ordered_opts = diff_opts + same_opts
+    opts_changed = bool(diff_opts) or set(other_opts_by_id) != {opt.option_id for opt in options}
+
+    sections: list[str] = []
+    if proposal.question != compare_to.question and len(proposal.question) > 60:
+        sections.append(f"question: {proposal.question}")
+    if diff_meta:
+        sections.append(", ".join(diff_meta))
+    if opts_changed and ordered_opts:
+        sections.append(f"options: {'; '.join(ordered_opts)}")
+    if same_meta:
+        sections.append(", ".join(same_meta))
+    if not opts_changed and ordered_opts:
+        sections.append(f"options: {'; '.join(ordered_opts)}")
+    return f"{proposal.question} | {' | '.join(sections)}"
 
 
 def _scalar_objective_values(objective: "ObjectiveRecord") -> dict[str, str]:
@@ -228,91 +333,135 @@ def planned_objective_creation(objective: "ObjectiveRecord") -> PlannedChange:
     )
 
 
-def _is_measurement_append_only(
-    before: "ObjectiveRecord",
-    after: "ObjectiveRecord",
-    changed: frozenset[str],
-) -> bool:
-    """True when an update only adds new measurement series or new dated points (plus oldest-point thinning)."""
-
-    from custom_messages.records.objectives import MAX_OBJECTIVE_MEASUREMENT_POINTS
-
-    if not changed or not all(name.startswith(MEASUREMENT_FIELD_PREFIX) for name in changed):
-        return False
-    before_by_id = {m.measurement_id: m for m in (before.measurements or ())}
-    after_by_id = {m.measurement_id: m for m in (after.measurements or ())}
-    if not set(before_by_id).issubset(after_by_id):
-        return False
-    for name in changed:
-        measurement_id = name[len(MEASUREMENT_FIELD_PREFIX) :]
-        after_m = after_by_id.get(measurement_id)
-        if after_m is None:
-            return False
-        before_m = before_by_id.get(measurement_id)
-        if before_m is None:
-            continue
-        if (
-            before_m.name != after_m.name
-            or before_m.unit != after_m.unit
-            or before_m.target != after_m.target
-            or before_m.better_direction != after_m.better_direction
-        ):
-            return False
-        before_pts = {p.date: (p.value, p.note) for p in (before_m.points or ())}
-        after_pts = {p.date: (p.value, p.note) for p in (after_m.points or ())}
-        added_dates = set(after_pts) - set(before_pts)
-        if not added_dates:
-            return False
-        for shared_date in set(before_pts) & set(after_pts):
-            if before_pts[shared_date] != after_pts[shared_date]:
-                return False
-        dropped_dates = set(before_pts) - set(after_pts)
-        if dropped_dates:
-            if len(after_pts) != MAX_OBJECTIVE_MEASUREMENT_POINTS:
-                return False
-            if max(dropped_dates) >= min(after_pts):
-                return False
-    return True
-
-
 def planned_objective_update(
     before: "ObjectiveRecord",
     after: "ObjectiveRecord",
     *,
     current_version: str,
 ) -> PlannedChange:
-    now_canonical = _objective_canonical_values(before)
-    next_canonical = _objective_canonical_values(after)
-    all_keys = set(now_canonical) | set(next_canonical)
-    changed = frozenset(
-        name for name in all_keys if next_canonical.get(name, "") != now_canonical.get(name, "")
-    )
+    from custom_messages.records.objectives import MAX_OBJECTIVE_MEASUREMENT_POINTS
+
+    now_scalars = _scalar_objective_values(before)
+    next_scalars = _scalar_objective_values(after)
     current = objective_values(before)
     next_display = objective_values(after)
+
+    changed_keys: set[str] = set()
+    planned_display: dict[str, str] = {}
+    planned_canonical: dict[str, str] = {}
+    append_only = True
+
+    # 1. Scalar fields.
+    for name in sorted(set(now_scalars) | set(next_scalars)):
+        if next_scalars.get(name, "") != now_scalars.get(name, ""):
+            changed_keys.add(name)
+            current.setdefault(name, "")
+            planned_display[name] = next_scalars.get(name, "")
+            planned_canonical[name] = next_scalars.get(name, "")
+            append_only = False
+
+    # 2. Proposals (per-proposal key, with differing fields surfaced first).
+    before_props = {p.proposal_id: p for p in (before.proposals or ())}
+    after_props = {p.proposal_id: p for p in (after.proposals or ())}
+    for pid in sorted(set(before_props) | set(after_props)):
+        bp = before_props.get(pid)
+        ap = after_props.get(pid)
+        b_canon = _proposal_canonical_value(bp) if bp is not None else ""
+        a_canon = _proposal_canonical_value(ap) if ap is not None else ""
+        if b_canon == a_canon:
+            continue
+        key = f"{PROPOSAL_FIELD_PREFIX}{pid}"
+        changed_keys.add(key)
+        append_only = False
+        if bp is not None and ap is not None:
+            current[key] = _format_proposal_value(bp, compare_to=ap)
+            planned_display[key] = _format_proposal_value(ap, compare_to=bp)
+        else:
+            current.setdefault(key, "")
+            planned_display[key] = next_display.get(key, "")
+        planned_canonical[key] = a_canon
+
+    # 3. Measurements: series key for new/removed/metadata edits, per-point key for point-only edits (C16).
     before_meas = {m.measurement_id: m for m in (before.measurements or ())}
     after_meas = {m.measurement_id: m for m in (after.measurements or ())}
-    planned_display: dict[str, str] = {}
-    for name in sorted(changed):
-        current.setdefault(name, "")
-        if name.startswith(MEASUREMENT_FIELD_PREFIX):
-            mid = name[len(MEASUREMENT_FIELD_PREFIX) :]
-            bm = before_meas.get(mid)
-            am = after_meas.get(mid)
-            if bm is not None and am is not None:
-                b_pts = {p.date: (p.value, p.note) for p in (bm.points or ())}
-                a_pts = {p.date: (p.value, p.note) for p in (am.points or ())}
-                diff_dates = frozenset(
-                    d for d in (set(b_pts) | set(a_pts)) if b_pts.get(d) != a_pts.get(d)
+    for mid in sorted(set(before_meas) | set(after_meas)):
+        bm = before_meas.get(mid)
+        am = after_meas.get(mid)
+        b_canon = _measurement_canonical_value(bm) if bm is not None else ""
+        a_canon = _measurement_canonical_value(am) if am is not None else ""
+        if b_canon == a_canon:
+            continue
+        series_key = f"{MEASUREMENT_FIELD_PREFIX}{mid}"
+        if bm is None and am is not None:
+            # Brand-new measurement series: append-only, keyed at series level.
+            changed_keys.add(series_key)
+            current.setdefault(series_key, "")
+            planned_display[series_key] = next_display.get(series_key, "")
+            planned_canonical[series_key] = a_canon
+            continue
+        if bm is not None and am is None:
+            # Series removal: CHANGE at series level (overlaps all points of this series).
+            changed_keys.add(series_key)
+            append_only = False
+            planned_display[series_key] = ""
+            planned_canonical[series_key] = ""
+            continue
+        assert bm is not None and am is not None
+        meta_changed = (
+            bm.name != am.name
+            or bm.unit != am.unit
+            or bm.target != am.target
+            or bm.better_direction != am.better_direction
+        )
+        b_pts = {p.date: p for p in (bm.points or ())}
+        a_pts = {p.date: p for p in (am.points or ())}
+        added_dates = set(a_pts) - set(b_pts)
+        removed_dates = set(b_pts) - set(a_pts)
+        modified_dates = {
+            d
+            for d in (set(b_pts) & set(a_pts))
+            if (b_pts[d].value, b_pts[d].note) != (a_pts[d].value, a_pts[d].note)
+        }
+        if meta_changed:
+            # Metadata edit: CHANGE at series level (overlaps all points of this series).
+            changed_keys.add(series_key)
+            append_only = False
+            diff_dates = frozenset(added_dates | removed_dates | modified_dates)
+            current[series_key] = _format_measurement_value(bm, highlight_dates=diff_dates)
+            planned_display[series_key] = _format_measurement_value(am, highlight_dates=diff_dates)
+            planned_canonical[series_key] = a_canon
+            continue
+
+        is_thinning = (
+            bool(removed_dates)
+            and bool(added_dates)
+            and not modified_dates
+            and len(a_pts) == MAX_OBJECTIVE_MEASUREMENT_POINTS
+            and max(removed_dates) < min(a_pts)
+        )
+        is_pure_point_append = bool(added_dates) and not modified_dates and (not removed_dates or is_thinning)
+        if is_pure_point_append:
+            # Point append (with optional oldest-point thinning): per-point APPEND keys.
+            for d in sorted(added_dates):
+                pt_key = f"{series_key}:{d}"
+                changed_keys.add(pt_key)
+                current.setdefault(pt_key, "")
+                planned_display[pt_key] = _format_measurement_point_value(am, d)
+                planned_canonical[pt_key] = _measurement_point_canonical_value(a_pts[d])
+        else:
+            # Correction or non-thinning removal of existing point(s): per-point CHANGE keys.
+            append_only = False
+            for d in sorted(modified_dates | removed_dates | added_dates):
+                pt_key = f"{series_key}:{d}"
+                changed_keys.add(pt_key)
+                current[pt_key] = _format_measurement_point_value(bm, d) if d in b_pts else ""
+                planned_display[pt_key] = _format_measurement_point_value(am, d) if d in a_pts else ""
+                planned_canonical[pt_key] = (
+                    _measurement_point_canonical_value(a_pts[d]) if d in a_pts else ""
                 )
-                current[name] = _format_measurement_value(bm, highlight_dates=diff_dates)
-                planned_display[name] = _format_measurement_value(am, highlight_dates=diff_dates)
-                continue
-        planned_display[name] = next_display.get(name, "")
-    change_type = (
-        ChangeType.APPEND
-        if _is_measurement_append_only(before, after, changed)
-        else ChangeType.CHANGE
-    )
+
+    changed = frozenset(changed_keys)
+    change_type = ChangeType.APPEND if (changed and append_only) else ChangeType.CHANGE
     return PlannedChange(
         _record(before.objective_id),
         change_type,
@@ -321,7 +470,7 @@ def planned_objective_update(
         current=current,
         planned=planned_display,
         current_version=current_version,
-        planned_canonical={name: next_canonical.get(name, "") for name in sorted(changed)},
+        planned_canonical=planned_canonical,
         coordination_key=(f"record:objective:{before.objective_id}", ""),
     )
 

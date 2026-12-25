@@ -930,16 +930,54 @@ class GatewayAccessInbox:
         raw_now = brief.get("now") if isinstance(brief.get("now"), Mapping) else {}
         raw_planned = brief.get("you_planned") if isinstance(brief.get("you_planned"), Mapping) else {}
 
-        def _brief_field_label(field_key: str) -> str:
+        def _lookup_sample(field_key: str, primary: Mapping[str, Any], secondary: Mapping[str, Any]) -> str:
+            child_prefix = f"{field_key}:"
+            for source in (primary, secondary):
+                val = str(source.get(field_key) or "").strip()
+                if val:
+                    return val
+                if ":" in field_key:
+                    parent = field_key.rsplit(":", 1)[0]
+                    val = str(source.get(parent) or "").strip()
+                    if val:
+                        return val
+                for other_key, other_val in source.items():
+                    if str(other_key).startswith(child_prefix):
+                        text = str(other_val or "").strip()
+                        if text:
+                            return text
+            return ""
+
+        def _brief_field_label(field_key: str, *, value_override: str | None = None) -> str:
             text_key = str(field_key or "").strip()
             for prefix, kind_word in (("measurements:", "measurement"), ("proposals:", "proposal")):
                 if text_key.startswith(prefix):
-                    sample = str(raw_planned.get(text_key) or raw_now.get(text_key) or "").strip()
+                    sample = (
+                        str(value_override).strip()
+                        if value_override is not None and str(value_override).strip()
+                        else _lookup_sample(text_key, raw_now, raw_planned)
+                    )
                     head = sample.split(" | ", 1)[0].strip() if sample else ""
+                    point_date = ""
+                    if prefix == "measurements:":
+                        rest = text_key[len(prefix) :]
+                        if ":" in rest:
+                            candidate_date = rest.rsplit(":", 1)[1]
+                            if (
+                                len(candidate_date) == 10
+                                and candidate_date[4] == "-"
+                                and candidate_date[7] == "-"
+                                and candidate_date.replace("-", "").isdigit()
+                            ):
+                                point_date = candidate_date
                     if head:
                         if len(head) > 60:
                             head = head[:59].rstrip() + "…"
+                        if point_date and value_override is None:
+                            return f"{kind_word} ({head}, {point_date})"
                         return f"{kind_word} ({head})"
+                    if point_date:
+                        return f"{kind_word} ({point_date})"
                     return kind_word
             return text_key
 
@@ -969,17 +1007,24 @@ class GatewayAccessInbox:
             change_lines.append(f"+{earlier} earlier {'change' if earlier == 1 else 'changes'} not listed")
         summary_text = "; ".join(change_lines)
 
-        def _format_brief_values(raw: Any, *, max_fields: int = 6, max_chars: int = 180) -> str:
+        def _format_brief_values(
+            raw: Any, *, max_fields: int = 6, max_chars: int = 180, empty_structured: str = ""
+        ) -> str:
             if not isinstance(raw, Mapping) or not raw:
                 return ""
             items: list[str] = []
             for key, value in list(raw.items())[:max_fields]:
                 key_str = str(key)
-                label = _brief_field_label(key_str)
                 value_str = str(value)
-                if key_str.startswith(("measurements:", "proposals:")) and " | " in value_str:
-                    value_str = value_str.split(" | ", 1)[1]
+                is_structured = key_str.startswith(("measurements:", "proposals:"))
+                label = _brief_field_label(key_str, value_override=value_str if value_str.strip() else None)
+                if is_structured and " | " in value_str:
+                    head_part, rest_part = value_str.split(" | ", 1)
+                    if len(head_part.strip()) <= 60:
+                        value_str = rest_part
                 text = " ".join(value_str.split())
+                if is_structured and not text and empty_structured:
+                    text = empty_structured
                 if len(text) > max_chars:
                     text = text[: max_chars - 1].rstrip() + "…"
                 items.append(f"{label}: {text}")
@@ -987,8 +1032,8 @@ class GatewayAccessInbox:
                 items.append(f"+{len(raw) - max_fields} more")
             return "; ".join(items)
 
-        now_text = _format_brief_values(brief.get("now"))
-        planned_text = _format_brief_values(brief.get("you_planned"))
+        now_text = _format_brief_values(brief.get("now"), empty_structured="(none)")
+        planned_text = _format_brief_values(brief.get("you_planned"), empty_structured="(removed)")
         effects: list[str] = []
         if summary_text:
             effects.append(f"What changed: {summary_text}")

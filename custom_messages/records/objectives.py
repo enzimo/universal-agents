@@ -1,9 +1,12 @@
 """objectives contracts, independent of runtime hosts and SDKs."""
 
 from custom_messages.contracts.common_v1 import (
+    RECORD_ID_MAX_LENGTH,
     require_calendar_date,
+    require_record_id,
     validate_calendar_date,
     validate_finite_number,
+    validate_record_id,
 )
 from custom_messages.enums import ObjectiveCompletionPolicy
 from custom_messages.enums import ObjectiveCriterionStatus
@@ -216,7 +219,7 @@ class ObjectiveNeedRecord(BaseModel):
     need_id: str = Field(
         default_factory=lambda: new_id("obj_need"),
         min_length=1,
-        max_length=200,
+        max_length=RECORD_ID_MAX_LENGTH,
         description="Stable identifier for this objective dependency.",
     )
     message_class: Literal["ObjectiveNeedRecord"] = Field(
@@ -225,7 +228,7 @@ class ObjectiveNeedRecord(BaseModel):
     )
     from_objective_id: str = Field(
         min_length=1,
-        max_length=200,
+        max_length=RECORD_ID_MAX_LENGTH,
         description="Objective id that provides what this objective needs.",
     )
     what: str = Field(
@@ -249,12 +252,12 @@ class ObjectiveNeedRecord(BaseModel):
     @field_validator("need_id", mode="before")
     @classmethod
     def _validate_need_id(cls, value: Any) -> str:
-        return _strip_required_text(value, field_name="need_id", max_length=200)
+        return require_record_id(value, field_name="need_id")
 
     @field_validator("from_objective_id", mode="before")
     @classmethod
     def _validate_from_objective_id(cls, value: Any) -> str:
-        return _strip_required_text(value, field_name="from_objective_id", max_length=200)
+        return require_record_id(value, field_name="from_objective_id")
 
     @field_validator("what", mode="before")
     @classmethod
@@ -310,7 +313,7 @@ class ObjectiveMeasurementRecord(BaseModel):
     measurement_id: str = Field(
         default_factory=lambda: new_id("obj_meas"),
         min_length=1,
-        max_length=200,
+        max_length=RECORD_ID_MAX_LENGTH,
         description="Stable identifier for this measurement series.",
     )
     message_class: Literal["ObjectiveMeasurementRecord"] = Field(
@@ -348,7 +351,7 @@ class ObjectiveMeasurementRecord(BaseModel):
     @field_validator("measurement_id", mode="before")
     @classmethod
     def _validate_measurement_id(cls, value: Any) -> str:
-        return _strip_required_text(value, field_name="measurement_id", max_length=200)
+        return require_record_id(value, field_name="measurement_id")
 
     @field_validator("name", mode="before")
     @classmethod
@@ -388,7 +391,7 @@ class ObjectiveProposalOption(BaseModel):
     option_id: str = Field(
         default_factory=lambda: new_id("obj_opt"),
         min_length=1,
-        max_length=200,
+        max_length=RECORD_ID_MAX_LENGTH,
         description="Stable identifier for this option within its proposal.",
     )
     label: str = Field(
@@ -410,7 +413,7 @@ class ObjectiveProposalOption(BaseModel):
     @field_validator("option_id", mode="before")
     @classmethod
     def _validate_option_id(cls, value: Any) -> str:
-        return _strip_required_text(value, field_name="option_id", max_length=200)
+        return require_record_id(value, field_name="option_id")
 
     @field_validator("label", mode="before")
     @classmethod
@@ -442,7 +445,7 @@ class ObjectiveProposalRecord(BaseModel):
     proposal_id: str = Field(
         default_factory=lambda: new_id("obj_prop"),
         min_length=1,
-        max_length=200,
+        max_length=RECORD_ID_MAX_LENGTH,
         description="Stable identifier for this proposal.",
     )
     message_class: Literal["ObjectiveProposalRecord"] = Field(
@@ -488,7 +491,7 @@ class ObjectiveProposalRecord(BaseModel):
     @field_validator("proposal_id", mode="before")
     @classmethod
     def _validate_proposal_id(cls, value: Any) -> str:
-        return _strip_required_text(value, field_name="proposal_id", max_length=200)
+        return require_record_id(value, field_name="proposal_id")
 
     @field_validator("question", mode="before")
     @classmethod
@@ -500,7 +503,7 @@ class ObjectiveProposalRecord(BaseModel):
     @field_validator("recommended_option_id", "chosen_option_id", mode="before")
     @classmethod
     def _validate_option_ref(cls, value: Any) -> Optional[str]:
-        return _strip_optional_text(value, field_name="option_id", max_length=200)
+        return validate_record_id(value, field_name="option_id")
 
     @field_validator("answer_summary", mode="before")
     @classmethod

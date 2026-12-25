@@ -20,7 +20,7 @@ import json
 import math
 import re
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any, Mapping, Optional, Union
 
@@ -33,8 +33,12 @@ CALENDAR_DATE_PATTERN = re.compile(
 DECIMAL_STRING_PATTERN = re.compile(
     r"^-?(?:0|[1-9][0-9]{0,15})(?:\.[0-9]{1,8})?$"
 )
+RECORD_ID_MAX_LENGTH = 128
+RECORD_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z")
 MAX_FINITE_NUMBER = 1e15
-_DECIMAL_QUANT = Decimal("0.00000001")
+MAX_FINITE_NUMBER_DECIMAL = Decimal("1000000000000000")
+MAX_DECIMAL_PLACES = 8
+_MAX_NUMERIC_TEXT_LENGTH = 64
 
 # JSON a contract attribute may hold. Floats are left out on purpose: their
 # text form differs between languages, which would change digests.
@@ -141,10 +145,61 @@ def validate_date_range(
         raise ValueError(f"{start_name} ({start}) cannot be after {end_name} ({end})")
 
 
+def validate_record_id(
+    value: Any, *, field_name: str = "id"
+) -> Optional[str]:
+    """Validate an optional Protocol 1 ``record_id`` (1-128 chars, ``[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}``)."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    text = value.strip()
+    if not text:
+        return None
+    if not RECORD_ID_PATTERN.match(text):
+        raise ValueError(
+            f"{field_name} must be a valid record id (1-{RECORD_ID_MAX_LENGTH} characters matching "
+            f"[A-Za-z0-9][A-Za-z0-9._:@-]*, no spaces), got {text!r}"
+        )
+    return text
+
+
+def require_record_id(value: Any, *, field_name: str = "id") -> str:
+    """Validate a required Protocol 1 ``record_id``."""
+
+    validated = validate_record_id(value, field_name=field_name)
+    if validated is None:
+        raise ValueError(f"{field_name} must not be empty")
+    return validated
+
+
+def _decimal_places(dec: Decimal) -> int:
+    """Count exact significant fractional digits without depending on Decimal context limits."""
+
+    tup = dec.as_tuple()
+    if not isinstance(tup.exponent, int):
+        raise ValueError("non-finite decimal")
+    if tup.exponent >= 0 or dec == 0:
+        return 0
+    trailing_zeros = 0
+    for digit in reversed(tup.digits):
+        if digit == 0:
+            trailing_zeros += 1
+        else:
+            break
+    return max(0, -tup.exponent - trailing_zeros)
+
+
 def validate_finite_number(
     value: Any, *, field_name: str = "value", allow_none: bool = False
 ) -> Optional[float]:
-    """Validate a finite numeric value, refusing booleans, NaN, infinities, underscores, and out-of-range values."""
+    """Validate a finite numeric value representable exactly as a Protocol 1.9 ``decimal_string``.
+
+    Refuses booleans, NaN, infinities, underscores, magnitudes above ``1e15``, and values with
+    more than 8 significant decimal places (so stored values match wire ``decimal_string``
+    values without silently collapsing tiny numbers like ``3e-9`` to ``0``).
+    """
 
     if value is None:
         if allow_none:
@@ -152,13 +207,20 @@ def validate_finite_number(
         raise ValueError(f"{field_name} must be a finite number")
     if isinstance(value, bool):
         raise ValueError(f"{field_name} must be a finite number, not a boolean")
-    if isinstance(value, (int, float)):
-        try:
-            num = float(value)
-        except OverflowError as exc:
+    if isinstance(value, int):
+        dec = Decimal(value)
+        if abs(dec) > MAX_FINITE_NUMBER_DECIMAL:
             raise ValueError(
                 f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
-            ) from exc
+            )
+        num = float(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value) or abs(value) > MAX_FINITE_NUMBER:
+            raise ValueError(
+                f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
+            )
+        dec = Decimal(str(value))
+        num = value
     elif isinstance(value, str):
         text = value.strip()
         if not text:
@@ -167,6 +229,21 @@ def validate_finite_number(
             raise ValueError(f"{field_name} must be a finite number")
         if "_" in text:
             raise ValueError(f"{field_name} must be a finite number without underscores, got {value!r}")
+        if len(text) > _MAX_NUMERIC_TEXT_LENGTH:
+            raise ValueError(f"{field_name} text is too long to be a valid finite number")
+        try:
+            dec = Decimal(text)
+        except InvalidOperation as exc:
+            raise ValueError(f"{field_name} must be a finite number, got {value!r}") from exc
+        if not dec.is_finite() or abs(dec) > MAX_FINITE_NUMBER_DECIMAL:
+            raise ValueError(
+                f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
+            )
+        if _decimal_places(dec) > MAX_DECIMAL_PLACES:
+            raise ValueError(
+                f"{field_name} can have at most {MAX_DECIMAL_PLACES} decimal places, got {value!r}; "
+                "round the value or choose a smaller unit"
+            )
         try:
             num = float(text)
         except (ValueError, OverflowError) as exc:
@@ -177,6 +254,18 @@ def validate_finite_number(
         raise ValueError(
             f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
         )
+    if _decimal_places(dec) > MAX_DECIMAL_PLACES:
+        raise ValueError(
+            f"{field_name} can have at most {MAX_DECIMAL_PLACES} decimal places, got {value!r}; "
+            "round the value or choose a smaller unit"
+        )
+    # Also ensure the float representation itself does not exceed 8 decimals.
+    num_dec = Decimal(str(num))
+    if _decimal_places(num_dec) > MAX_DECIMAL_PLACES:
+        raise ValueError(
+            f"{field_name} can have at most {MAX_DECIMAL_PLACES} decimal places, got {value!r}; "
+            "round the value or choose a smaller unit"
+        )
     return 0.0 if num == 0.0 else num
 
 
@@ -185,10 +274,7 @@ def format_decimal_string(value: Any, *, field_name: str = "value") -> str:
 
     num = validate_finite_number(value, field_name=field_name, allow_none=False)
     assert num is not None
-    try:
-        dec = Decimal(str(num)).quantize(_DECIMAL_QUANT, rounding=ROUND_HALF_UP)
-    except InvalidOperation as exc:
-        raise ValueError(f"{field_name} could not be formatted as a decimal string: {value!r}") from exc
+    dec = Decimal(str(num))
     text = format(dec, "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
@@ -254,16 +340,21 @@ __all__ = [
     "ContractJsonValue",
     "ContractModel",
     "DECIMAL_STRING_PATTERN",
+    "MAX_DECIMAL_PLACES",
     "MAX_FINITE_NUMBER",
     "PermissionRisk",
     "PrincipalDescriptorV1",
     "PrincipalType",
+    "RECORD_ID_MAX_LENGTH",
+    "RECORD_ID_PATTERN",
     "canonical_contract_json",
     "contract_sha256",
     "format_decimal_string",
     "require_calendar_date",
+    "require_record_id",
     "utc_now",
     "validate_calendar_date",
     "validate_date_range",
     "validate_finite_number",
+    "validate_record_id",
 ]

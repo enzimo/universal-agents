@@ -141,7 +141,7 @@
     {
       "filename": "ObjectiveRecord.schema.json",
       "model": "ObjectiveRecord",
-      "sha256": "0315b865089f0fafc5a628e4a04c809a8e6ac7e3146e34bdcc6947c2a09fef8e"
+      "sha256": "5a3778e0901048530d7d302b74c6b4960bda281296e399e8fd3715397d1a55ad"
     },
     {
       "filename": "ObjectiveWorkInstalledProfile.schema.json",
