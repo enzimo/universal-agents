@@ -120,7 +120,6 @@ from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayProtocol1WorkPort,
     deterministic_access_decision_id,
 )
-from custom_messages.contracts.common_v1 import CALENDAR_DATE_PATTERN
 from custom_messages.contracts.access_v2 import (
     AccessRequestKind,
     AccessNoticeKind,
@@ -147,7 +146,12 @@ from runtime_settings.services import web_service_urls
 from id_generation import new_id
 from storage.access_repository import AccessRepository
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
-from storage.change_ledger import CaseState
+from storage.change_ledger import (
+    MEASUREMENT_FIELD_PREFIX,
+    PROPOSAL_FIELD_PREFIX,
+    CaseState,
+    split_measurement_point_field_key,
+)
 from storage.config import StorageSettings
 
 MAINTENANCE_INTERVAL_SECONDS = 5.0
@@ -931,27 +935,20 @@ class GatewayAccessInbox:
         raw_now = brief.get("now") if isinstance(brief.get("now"), Mapping) else {}
         raw_planned = brief.get("you_planned") if isinstance(brief.get("you_planned"), Mapping) else {}
 
-        def _measurement_point_parent(field_key: str) -> str | None:
-            if not field_key.startswith("measurements:"):
-                return None
-            parent, sep, suffix = field_key.rpartition(":")
-            if not sep or parent == "measurements" or not CALENDAR_DATE_PATTERN.match(suffix):
-                return None
-            return parent
-
         def _lookup_sample(field_key: str, primary: Mapping[str, Any], secondary: Mapping[str, Any]) -> str:
             for source in (primary, secondary):
                 val = str(source.get(field_key) or "").strip()
                 if val:
                     return val
-                parent = _measurement_point_parent(field_key)
-                if parent is not None:
-                    val = str(source.get(parent) or "").strip()
+                parsed = split_measurement_point_field_key(field_key)
+                if parsed is not None:
+                    val = str(source.get(parsed[0]) or "").strip()
                     if val:
                         return val
-                if field_key.startswith("measurements:"):
+                if field_key.startswith(MEASUREMENT_FIELD_PREFIX):
                     for other_key, other_val in source.items():
-                        if _measurement_point_parent(str(other_key)) == field_key:
+                        other_parsed = split_measurement_point_field_key(str(other_key))
+                        if other_parsed is not None and other_parsed[0] == field_key:
                             text = str(other_val or "").strip()
                             if text:
                                 return text
@@ -959,7 +956,7 @@ class GatewayAccessInbox:
 
         def _brief_field_label(field_key: str, *, value_override: str | None = None) -> str:
             text_key = str(field_key or "").strip()
-            for prefix, kind_word in (("measurements:", "measurement"), ("proposals:", "proposal")):
+            for prefix, kind_word in ((MEASUREMENT_FIELD_PREFIX, "measurement"), (PROPOSAL_FIELD_PREFIX, "proposal")):
                 if text_key.startswith(prefix):
                     sample = (
                         str(value_override).strip()
@@ -967,18 +964,12 @@ class GatewayAccessInbox:
                         else _lookup_sample(text_key, raw_now, raw_planned)
                     )
                     head = sample.split(" | ", 1)[0].strip() if sample else ""
-                    point_date = ""
-                    if prefix == "measurements:":
-                        rest = text_key[len(prefix) :]
-                        if ":" in rest:
-                            candidate_date = rest.rsplit(":", 1)[1]
-                            if (
-                                len(candidate_date) == 10
-                                and candidate_date[4] == "-"
-                                and candidate_date[7] == "-"
-                                and candidate_date.replace("-", "").isdigit()
-                            ):
-                                point_date = candidate_date
+                    parsed = (
+                        split_measurement_point_field_key(text_key)
+                        if prefix == MEASUREMENT_FIELD_PREFIX
+                        else None
+                    )
+                    point_date = parsed[1] if parsed is not None else ""
                     if head:
                         if len(head) > 60:
                             head = head[:59].rstrip() + "…"

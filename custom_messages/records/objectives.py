@@ -1,6 +1,7 @@
 """objectives contracts, independent of runtime hosts and SDKs."""
 
 from custom_messages.contracts.common_v1 import (
+    CALENDAR_DATE_PATTERN,
     RECORD_ID_MAX_LENGTH,
     require_calendar_date,
     require_record_id,
@@ -351,7 +352,13 @@ class ObjectiveMeasurementRecord(BaseModel):
     @field_validator("measurement_id", mode="before")
     @classmethod
     def _validate_measurement_id(cls, value: Any) -> str:
-        return require_record_id(value, field_name="measurement_id")
+        record_id = require_record_id(value, field_name="measurement_id")
+        _, sep, suffix = record_id.rpartition(":")
+        if sep and CALENDAR_DATE_PATTERN.match(suffix):
+            raise ValueError(
+                "measurement_id must not end with ':<YYYY-MM-DD>' because that suffix is reserved for measurement point keys."
+            )
+        return record_id
 
     @field_validator("name", mode="before")
     @classmethod

@@ -58,7 +58,10 @@ from custom_agents.task_manager_objectives import ObjectiveCoordinator
 from custom_agents.objective_work_config import load_objective_work_execution_config
 from custom_agents.objective_work_sessions import ObjectiveWorkSessionCoordinator
 from custom_agents.solution_variations import SolutionVariationCoordinator
-from custom_agents.task_manager_plans import PlanCoordinator
+from custom_agents.task_manager_plans import (
+    PlanCoordinator,
+    resolve_execution_plan_item_dates_and_timing,
+)
 from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
 from custom_agents.task_manager_runtime_control import TaskManagerRuntimeControlMixin
 from custom_agents.task_manager_runtime_snapshots import RuntimeSnapshotCoordinator
@@ -990,6 +993,8 @@ class TaskManager(
         status: ExecutionPlanItemStatus = ExecutionPlanItemStatus.PLANNED,
         status_detail: Optional[str] = None,
         resolution_summary: Optional[str] = None,
+        expected_start: Optional[str] = None,
+        expected_end: Optional[str] = None,
         agent_name: Optional[str] = None,
         agent_id: Optional[str] = None,
         source: TaskHistorySource = TaskHistorySource.AGENT,
@@ -997,6 +1002,7 @@ class TaskManager(
         if not rationale or not rationale.strip():
             raise ValueError("Execution plan items require a rationale.")
 
+        now_ts = datetime.now(timezone.utc).isoformat()
         task_info = self.get_task_info(task_id)
         if not task_info:
             self.logger.warning(
@@ -1014,7 +1020,15 @@ class TaskManager(
                 previous = existing.model_dump(mode="json")
                 break
 
-        now_ts = datetime.now(timezone.utc).isoformat()
+        new_expected_start, new_expected_end, started_at, ended_at = (
+            resolve_execution_plan_item_dates_and_timing(
+                item,
+                status=status,
+                expected_start=expected_start,
+                expected_end=expected_end,
+                now_ts=now_ts,
+            )
+        )
         self.plan_coordinator._ensure_task_plan_link(task_info, create=True)
         if item is None:
             item = ExecutionPlanItem(
@@ -1025,6 +1039,10 @@ class TaskManager(
                 status=status,
                 status_detail=status_detail or None,
                 resolution_summary=resolution_summary or None,
+                expected_start=new_expected_start,
+                expected_end=new_expected_end,
+                started_at=started_at,
+                ended_at=ended_at,
                 created_at=now_ts,
                 updated_at=now_ts,
             )
@@ -1035,7 +1053,8 @@ class TaskManager(
             item.status = status
             item.status_detail = status_detail or None
             item.resolution_summary = resolution_summary or None
-            item.updated_at = now_ts
+            item.expected_start, item.expected_end = new_expected_start, new_expected_end
+            item.started_at, item.ended_at, item.updated_at = started_at, ended_at, now_ts
 
         self._touch_execution_digest(task, now_ts)
         self.append_history_entry(
@@ -2599,6 +2618,8 @@ class TaskManager(
             return False
 
         apply_task_state_tracking(self, task_info, new_state, timestamp)
+        if new_state == ProgressState.IN_PROGRESS:
+            self.plan_coordinator.record_plan_step_started(task_id, timestamp)
 
         self.plan_coordinator._sync_plan_from_task(task_id, create=False)
         self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)

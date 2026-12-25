@@ -3589,7 +3589,8 @@ def schema_checked(path: Path) -> bool:
 
     case = json.loads(path.read_text(encoding="utf-8"))
     return (case["refusal"] in ("malformed", "invalid_body") and bool(case["at"])
-            and path.stem != "impossible-date" and not receiver_only(case))
+            and path.stem not in {"impossible-date", "objectives-create-impossible-target-date"}
+            and not receiver_only(case))
 
 
 @pytest.mark.parametrize("path", [path for path in invalid_examples() if schema_checked(path)], ids=lambda path: path.stem)

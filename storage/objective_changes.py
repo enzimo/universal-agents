@@ -26,6 +26,8 @@ from custom_messages.contracts.common_v1 import contract_sha256, format_decimal_
 from custom_messages.enums import ChangeRecordKind, ObjectiveMeasurementDirection, ObjectiveStatus
 from storage.change_ledger_schema import ALL_FIELDS
 from storage.change_ledger import (
+    MEASUREMENT_FIELD_PREFIX,
+    PROPOSAL_FIELD_PREFIX,
     ChangeType,
     ChangeWriter,
     ChangeWriterKind,
@@ -59,9 +61,6 @@ OBJECTIVE_LEDGER_FIELDS = (
     "progress_summary",
     "current_focus",
 )
-
-MEASUREMENT_FIELD_PREFIX = "measurements:"
-PROPOSAL_FIELD_PREFIX = "proposals:"
 
 _DISABLE_STATUSES = frozenset(
     {
@@ -522,9 +521,7 @@ def _record(objective_id: str) -> RecordRef:
 
 
 __all__ = [
-    "MEASUREMENT_FIELD_PREFIX",
     "OBJECTIVE_LEDGER_FIELDS",
-    "PROPOSAL_FIELD_PREFIX",
     "ObjectiveWriter",
     "is_objective_disable_only",
     "objective_label",

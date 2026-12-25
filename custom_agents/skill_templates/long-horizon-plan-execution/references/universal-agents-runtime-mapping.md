@@ -18,6 +18,7 @@ side channels, or authority:
 | Bounded execution | Structured `Task` |
 | Human decision | `TaskQuery` through the manager |
 | Durable outcome | Manager-owned `ObjectiveRecord` |
+| Objective dates, dependencies, metrics, choices | `objective_tracking` (plus optional `target_date` on `create_objective` and step `expected_start`/`expected_end` on `activate_plan_execution` / `update_execution_plan_step`) |
 | Living strategy | Manager-owned `PlanRecord` |
 | Bounded plan execution | `activate_plan_execution` |
 | Multi-session bounded execution | Opt-in `ObjectiveWorkPolicy` and `ObjectiveWorkSession` |
@@ -124,14 +125,28 @@ Treat these lifecycles independently after promotion:
   not change the successfully created Objective or Plan.
 - Change an Objective's progress or status from what you last read:
   `objectives(action="get")`, `list` and `create_objective` return its
-  `version`, and `update_progress` and `update_status` need it as
-  `expected_version`. A `changed_since_read` refusal means another request
-  changed its definition or success criteria meanwhile and nothing was
-  changed; read it again and decide on what it says now. Progress text, focus,
-  status, linked tasks, Plans, schedules, heartbeat items and work sessions
-  do not change the version. Each change keeps unrelated stored fields;
-  changes to the same progress or status field follow the current lifecycle
-  rules rather than this version check.
+  `version`, and `update_progress`, `update_status`, and `objective_tracking`
+  need it as `expected_version`. A `changed_since_read` refusal means another
+  request changed its definition, target date, needs, or success criteria
+  meanwhile and nothing was changed; read it again and decide on what it says
+  now. Progress text, focus, measurements, proposals, status, linked tasks,
+  Plans, schedules, heartbeat items and work sessions do not change the
+  version. Each change keeps unrelated stored fields; changes to the same
+  progress or status field follow the current lifecycle rules rather than this
+  version check.
+- Use `objective_tracking` to record an Objective's `target_date`
+  (`set_target_date`), same-owner cross-Objective dependencies (`upsert_need`,
+  `remove_need` — cycles, missing targets, and other owners' Objectives are
+  refused), bounded numeric time-series measurements (`record_measurement`,
+  `remove_measurement` — pass the existing `unit` when adding points unless
+  intentionally changing it with `change_unit=true`; points beyond 60 thin the
+  oldest, while dates older than the 60-point window are refused),
+  conversational choices for the person (`upsert_proposal` — 2 to 4 options,
+  answered by the person in normal chat, never an access approval, and never
+  starting or stopping work; reopening clears any prior choice), and step
+  schedule updates on an active plan (`set_step_dates` by `step_id` or 0-based
+  `step_order`, without altering step status or execution). Never guess a
+  missing target date or step expected date: leave unknown dates unset.
 
 Supply semantic titles, objectives, rationale, evidence needs, and recovery
 intent. Leave runtime-owned task, plan, step, conversation, correlation, and

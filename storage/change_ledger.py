@@ -92,7 +92,7 @@ import json
 import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
 from typing import Any
@@ -1857,19 +1857,33 @@ def advance_noticed_positions(
         )
 
 
-def _measurement_point_parent(field_key: str) -> str | None:
-    """Return ``measurements:<id>`` when ``field_key`` is ``measurements:<id>:<YYYY-MM-DD>``, else None.
+# Shared field-key prefixes for per-entry Objective tracking ledger keys (C03, C26).
+MEASUREMENT_FIELD_PREFIX = "measurements:"
+PROPOSAL_FIELD_PREFIX = "proposals:"
+
+
+def split_measurement_point_field_key(field_key: str) -> tuple[str, str] | None:
+    """Return ``(series_key, point_date)`` when ``field_key`` is ``measurements:<id>:<YYYY-MM-DD>``, else None.
 
     Record IDs may themselves contain colons (for example ``lat`` and ``lat:p95``), so only a
-    trailing ISO calendar date under ``measurements:`` defines a parent/child scope (C21).
+    valid trailing ISO calendar date under ``measurements:`` defines a parent/child scope (C21, C26).
     """
 
-    if not field_key.startswith("measurements:"):
+    if not field_key.startswith(MEASUREMENT_FIELD_PREFIX):
         return None
     parent, sep, suffix = field_key.rpartition(":")
-    if not sep or parent == "measurements" or not CALENDAR_DATE_PATTERN.match(suffix):
+    if not sep or parent == MEASUREMENT_FIELD_PREFIX[:-1] or not CALENDAR_DATE_PATTERN.match(suffix):
         return None
-    return parent
+    try:
+        date.fromisoformat(suffix)
+    except ValueError:
+        return None
+    return parent, suffix
+
+
+def _measurement_point_parent(field_key: str) -> str | None:
+    parsed = split_measurement_point_field_key(field_key)
+    return parsed[0] if parsed is not None else None
 
 
 def _field_overlaps(left: str, right: str) -> bool:

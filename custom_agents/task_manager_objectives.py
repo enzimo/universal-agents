@@ -8,6 +8,7 @@ from storage.task_runtime_state import ObjectiveRuntimeState
 from storage.task_runtime_state import PlanRuntimeState
 from storage.task_runtime_state import TaskRuntimeState
 from storage.task_runtime_state import cache_plan_objective, cache_task_objective
+import contextlib
 import logging
 from storage.change_ledger import ChangeRefused
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
@@ -18,16 +19,64 @@ from custom_agents.task_manager_plans import PlanCoordinator
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence
 
 from storage.task_records import TaskInfo
 from custom_agents.task_manager_terminalization import run_fail_task_sync
+from custom_messages.contracts.common_v1 import (
+    CALENDAR_DATE_PATTERN,
+    format_decimal_string,
+    require_record_id,
+    validate_calendar_date,
+    validate_finite_number,
+)
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ObjectiveCompletionPolicy, ObjectiveCriterionStatus, ObjectiveEventType, ObjectiveHorizon, ObjectivePriority, ObjectiveStatus, PlanStatus, ProgressState, RequesterType, TaskActivityStage, TaskActivityType, TaskHistoryImportance, TaskHistorySource, TaskHistoryType
-from custom_messages.records.objectives import ObjectiveEventRecord, ObjectiveHeartbeatLink, ObjectiveRecord, ObjectiveScheduleLink, ObjectiveSuccessCriterion
+from custom_messages.enums import (
+    MessageMetaType,
+    ObjectiveCompletionPolicy,
+    ObjectiveCriterionStatus,
+    ObjectiveEventType,
+    ObjectiveHorizon,
+    ObjectiveMeasurementDirection,
+    ObjectiveNeedState,
+    ObjectivePriority,
+    ObjectiveProposalState,
+    ObjectiveStatus,
+    PlanStatus,
+    ProgressState,
+    RequesterType,
+    TaskActivityStage,
+    TaskActivityType,
+    TaskHistoryImportance,
+    TaskHistorySource,
+    TaskHistoryType,
+)
+from custom_messages.records.objectives import (
+    MAX_OBJECTIVE_MEASUREMENT_POINTS,
+    MAX_OBJECTIVE_MEASUREMENTS,
+    MAX_OBJECTIVE_NEEDS,
+    MAX_OBJECTIVE_PROPOSALS,
+    ObjectiveEventRecord,
+    ObjectiveHeartbeatLink,
+    ObjectiveMeasurementPoint,
+    ObjectiveMeasurementRecord,
+    ObjectiveNeedRecord,
+    ObjectiveProposalOption,
+    ObjectiveProposalRecord,
+    ObjectiveRecord,
+    ObjectiveScheduleLink,
+    ObjectiveSuccessCriterion,
+)
 from custom_messages.records.plans import PlanRecord
 from id_generation import new_id
+
+class _UnsetSentinel(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET: Any = _UnsetSentinel.UNSET
 
 
 class ObjectiveSaveFailed(RuntimeError):
@@ -206,7 +255,7 @@ class ObjectiveCoordinator:
                 expected_version=expected_version,
                 writer=writer,
             )
-        except ChangeRefused:
+        except (ChangeRefused, ValueError):
             raise
         except Exception as exc:
             raise self._save_failed(objective_id, exc) from exc
@@ -850,6 +899,7 @@ class ObjectiveCoordinator:
         requires_user_confirmation: bool = False,
         current_focus: Optional[str] = None,
         progress_summary: Optional[str] = None,
+        target_date: Optional[str] = None,
         root_conversation_id: Optional[str] = None,
         user_visible: bool = True,
         writer: Optional[ObjectiveWriter] = None,
@@ -863,6 +913,11 @@ class ObjectiveCoordinator:
             raise ValueError("Objective desired_outcome is required.")
         if not why or not why.strip():
             raise ValueError("Objective why is required.")
+        validated_target_date = (
+            validate_calendar_date(target_date, field_name="target_date")
+            if target_date not in (None, "")
+            else None
+        )
         mode = self._coerce_objective_creation_mode(creation_mode)
         if not task_id:
             raise ValueError("Objective creation requires a source task_id.")
@@ -925,6 +980,7 @@ class ObjectiveCoordinator:
             non_goals=[str(item).strip() for item in (non_goals or []) if str(item).strip()],
             progress_summary=progress_summary.strip() if progress_summary else None,
             current_focus=current_focus.strip() if current_focus else None,
+            target_date=validated_target_date,
             owner_agent_id=self.operations.durable_manager_scope_id(),
             owner_agent_name=self.identity.owner_agent_name,
             # The source task's person, recorded at admission (TaskInfo).
@@ -1876,6 +1932,850 @@ class ObjectiveCoordinator:
             timestamp=timestamp,
         )
 
+    def _assert_objective_writable_for_tracking(self, objective: ObjectiveRecord) -> None:
+        if objective.status in self._objective_terminal_statuses() | {ObjectiveStatus.DELETING}:
+            raise ValueError(
+                f"Objective {objective.objective_id} is {objective.status.value} and cannot update tracking fields."
+            )
+
+    def _emit_tracking_updated(
+        self,
+        objective: ObjectiveRecord,
+        *,
+        summary: str,
+        task_id: Optional[str],
+        user_visible: bool,
+    ) -> None:
+        self.operations.emit_activity(
+            activity_type=TaskActivityType.OBJECTIVE_UPDATED,
+            stage=TaskActivityStage.RUNNING,
+            task_id=task_id or (objective.related_task_ids[-1] if objective.related_task_ids else None),
+            summary=summary,
+            detail=objective.progress_summary,
+            user_visible=user_visible,
+            details=objective.model_dump(mode="json"),
+        )
+
+    def set_objective_target_date(
+        self,
+        objective_id: str,
+        target_date: Optional[str],
+        *,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[ObjectiveRecord]:
+        """Set or clear an Objective's expected ``target_date`` (YYYY-MM-DD)."""
+        normalized = (
+            validate_calendar_date(target_date, field_name="target_date")
+            if target_date not in (None, "")
+            else None
+        )
+        outcome = {"changed": False}
+
+        def apply(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            if objective.target_date == normalized:
+                return False
+            objective.target_date = normalized
+            self._append_objective_event(
+                objective,
+                ObjectiveEventType.PROGRESS_UPDATED,
+                (
+                    f"Set target date to {normalized}."
+                    if normalized is not None
+                    else "Cleared target date."
+                ),
+                task_id=task_id,
+                plan_id=plan_id or objective.current_plan_id,
+                user_visible=user_visible,
+                details={"tracking_action": "set_target_date", "target_date": normalized},
+            )
+            outcome["changed"] = True
+            return True
+
+        objective = self._commit_change(
+            objective_id, apply, expected_version=expected_version, writer=writer
+        )
+        if objective is None:
+            return None
+        if outcome["changed"]:
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective target date updated: {objective.title}",
+                task_id=task_id,
+                user_visible=user_visible,
+            )
+        return objective
+
+    def upsert_objective_need(
+        self,
+        objective_id: str,
+        *,
+        from_objective_id: str,
+        what: str,
+        needed_by: Optional[str] = None,
+        state: ObjectiveNeedState | str = ObjectiveNeedState.OPEN,
+        need_id: Optional[str] = None,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, ObjectiveNeedRecord]]:
+        """Create or update a cross-objective dependency, refusing cycles and foreign/missing targets (C07)."""
+        clean_from_id = require_record_id(from_objective_id, field_name="from_objective_id")
+        clean_need_id = (
+            require_record_id(need_id, field_name="need_id")
+            if need_id not in (None, "")
+            else None
+        )
+        parsed_state = (
+            state
+            if isinstance(state, ObjectiveNeedState)
+            else ObjectiveNeedState(str(state or ObjectiveNeedState.OPEN.value).strip().lower())
+        )
+        parsed_needed_by = (
+            validate_calendar_date(needed_by, field_name="needed_by")
+            if needed_by not in (None, "")
+            else None
+        )
+        if clean_from_id == objective_id:
+            raise ValueError("An Objective cannot depend on itself.")
+        # Validate text and field constraints before taking the owner needs-graph lock.
+        candidate_template = ObjectiveNeedRecord(
+            need_id=clean_need_id or new_id("obj_need"),
+            from_objective_id=clean_from_id,
+            what=what,
+            needed_by=parsed_needed_by,
+            state=parsed_state,
+        )
+
+        pre_obj = self._get_objective_record(objective_id)
+        if pre_obj is None:
+            return None
+        owner_key = pre_obj.owner_canonical_user_id or "team"
+        lock_team_id = pre_obj.team_id or self.identity.team_id or ""
+        lock_cm = (
+            self.objective_repository.objective_lifecycle_lock(
+                lock_team_id, f"needs_graph:{owner_key}"
+            )
+            if lock_team_id
+            else contextlib.nullcontext()
+        )
+
+        saved_holder: dict[str, Any] = {"need": None, "changed": False}
+        with lock_cm:
+            current_obj = self._get_objective_record(objective_id)
+            if current_obj is None:
+                return None
+            self._assert_objective_writable_for_tracking(current_obj)
+            target_obj = self._get_objective_record(clean_from_id)
+            same_team = (
+                not current_obj.team_id
+                or not (target_obj.team_id if target_obj else None)
+                or (target_obj is not None and target_obj.team_id == current_obj.team_id)
+            )
+            if (
+                target_obj is None
+                or target_obj.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}
+                or target_obj.owner_canonical_user_id != current_obj.owner_canonical_user_id
+                or not same_team
+            ):
+                raise ValueError(
+                    f"Referenced Objective '{clean_from_id}' was not found or belongs to another owner."
+                )
+
+            # Traverse needs directly by objective_id with a visited set so neither
+            # closed/satisfied statuses nor list limits can hide a cycle (C07).
+            visited: set[str] = set()
+            stack: list[str] = [clean_from_id]
+            while stack:
+                node_id = stack.pop()
+                if node_id == objective_id:
+                    raise ValueError(
+                        "Adding this need would create a circular dependency between Objectives."
+                    )
+                if node_id in visited:
+                    continue
+                visited.add(node_id)
+                node = target_obj if node_id == clean_from_id else self._get_objective_record(node_id)
+                if node is None:
+                    continue
+                if node.owner_canonical_user_id != current_obj.owner_canonical_user_id:
+                    continue
+                if current_obj.team_id and node.team_id and node.team_id != current_obj.team_id:
+                    continue
+                for dep in node.needs or ():
+                    if dep.from_objective_id not in visited:
+                        stack.append(dep.from_objective_id)
+
+            def apply_need(objective: ObjectiveRecord) -> bool:
+                self._assert_objective_writable_for_tracking(objective)
+                now_ts = datetime.now(timezone.utc).isoformat()
+                existing_idx: Optional[int] = None
+                if clean_need_id is not None:
+                    for idx, existing in enumerate(objective.needs):
+                        if existing.need_id == clean_need_id:
+                            existing_idx = idx
+                            break
+                new_record = ObjectiveNeedRecord(
+                    need_id=candidate_template.need_id,
+                    from_objective_id=clean_from_id,
+                    what=candidate_template.what,
+                    needed_by=parsed_needed_by,
+                    state=parsed_state,
+                    updated_at=now_ts,
+                )
+                if existing_idx is not None:
+                    prev = objective.needs[existing_idx]
+                    if (
+                        prev.from_objective_id == new_record.from_objective_id
+                        and prev.what == new_record.what
+                        and prev.needed_by == new_record.needed_by
+                        and prev.state == new_record.state
+                    ):
+                        saved_holder["need"] = prev
+                        return False
+                    objective.needs[existing_idx] = new_record
+                else:
+                    if len(objective.needs) >= MAX_OBJECTIVE_NEEDS:
+                        raise ValueError(
+                            f"An Objective can record at most {MAX_OBJECTIVE_NEEDS} needs."
+                        )
+                    objective.needs.append(new_record)
+                saved_holder["need"] = new_record
+                saved_holder["changed"] = True
+                self._append_objective_event(
+                    objective,
+                    ObjectiveEventType.PROGRESS_UPDATED,
+                    f"Recorded dependency on {clean_from_id}: {new_record.what}",
+                    task_id=task_id,
+                    plan_id=plan_id or objective.current_plan_id,
+                    user_visible=user_visible,
+                    details={
+                        "tracking_action": "upsert_need",
+                        "need_id": new_record.need_id,
+                        "from_objective_id": clean_from_id,
+                        "state": new_record.state.value,
+                    },
+                )
+                return True
+
+            objective = self._commit_change(
+                objective_id, apply_need, expected_version=expected_version, writer=writer
+            )
+        if objective is None or saved_holder["need"] is None:
+            return None
+        if saved_holder["changed"]:
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective dependency updated: {objective.title}",
+                task_id=task_id,
+                user_visible=user_visible,
+            )
+        return objective, saved_holder["need"]
+
+    def remove_objective_need(
+        self,
+        objective_id: str,
+        need_id: str,
+        *,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, ObjectiveNeedRecord]]:
+        """Remove a recorded dependency from an Objective by ``need_id``."""
+        clean_need_id = require_record_id(need_id, field_name="need_id")
+        removed_holder: dict[str, Any] = {"need": None}
+
+        def apply_remove(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            for idx, existing in enumerate(objective.needs):
+                if existing.need_id == clean_need_id:
+                    removed_holder["need"] = objective.needs.pop(idx)
+                    self._append_objective_event(
+                        objective,
+                        ObjectiveEventType.PROGRESS_UPDATED,
+                        f"Removed dependency {clean_need_id}.",
+                        task_id=task_id,
+                        plan_id=plan_id or objective.current_plan_id,
+                        user_visible=user_visible,
+                        details={"tracking_action": "remove_need", "need_id": clean_need_id},
+                    )
+                    return True
+            raise ValueError(f"Need '{clean_need_id}' was not found on Objective {objective_id}.")
+
+        objective = self._commit_change(
+            objective_id, apply_remove, expected_version=expected_version, writer=writer
+        )
+        if objective is None or removed_holder["need"] is None:
+            return None
+        self._emit_tracking_updated(
+            objective,
+            summary=f"Objective dependency removed: {objective.title}",
+            task_id=task_id,
+            user_visible=user_visible,
+        )
+        return objective, removed_holder["need"]
+
+    def record_objective_measurement(
+        self,
+        objective_id: str,
+        *,
+        measurement_id: Optional[str] = None,
+        name: Optional[str] = None,
+        unit: Optional[str] = None,
+        change_unit: bool = False,
+        target: Any = _UNSET,
+        better_direction: Optional[ObjectiveMeasurementDirection | str] = None,
+        point_date: Optional[str] = None,
+        point_value: Any = None,
+        point_note: Optional[str] = None,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[
+        tuple[
+            ObjectiveRecord,
+            ObjectiveMeasurementRecord,
+            Optional[ObjectiveMeasurementPoint],
+            int,
+        ]
+    ]:
+        """Create/update a measurement series or record a dated point on an Objective (C04, C22, C26)."""
+        clean_id = (
+            require_record_id(measurement_id, field_name="measurement_id")
+            if measurement_id not in (None, "")
+            else None
+        )
+        if clean_id is not None:
+            _, sep, suffix = clean_id.rpartition(":")
+            if sep and CALENDAR_DATE_PATTERN.match(suffix):
+                raise ValueError(
+                    "measurement_id must not end with ':<YYYY-MM-DD>' because that suffix is reserved for measurement point keys."
+                )
+        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
+        if clean_id is None and clean_name is None:
+            raise ValueError("Provide measurement_id or name.")
+
+        parsed_direction: Optional[ObjectiveMeasurementDirection] = None
+        if better_direction not in (None, ""):
+            parsed_direction = (
+                better_direction
+                if isinstance(better_direction, ObjectiveMeasurementDirection)
+                else ObjectiveMeasurementDirection(str(better_direction).strip().lower())
+            )
+        parsed_target: Any = _UNSET
+        if target is not _UNSET:
+            parsed_target = (
+                None
+                if target in (None, "")
+                else validate_finite_number(target, field_name="target", allow_none=True)
+            )
+        provided_unit: Optional[str] = None
+        if unit is not None:
+            if not isinstance(unit, str):
+                raise ValueError("unit must be a string")
+            provided_unit = unit.strip()
+
+        new_point: Optional[ObjectiveMeasurementPoint] = None
+        if point_date not in (None, ""):
+            if point_value is None or point_value == "":
+                raise ValueError("point_value is required when point_date is provided.")
+            new_point = ObjectiveMeasurementPoint(
+                date=point_date,
+                value=point_value,
+                note=point_note,
+            )
+        elif point_value is not None or (point_note is not None and str(point_note).strip() != ""):
+            raise ValueError("point_date is required when recording a point value or note.")
+
+        state_box: dict[str, Any] = {
+            "measurement": None,
+            "points_thinned": 0,
+            "oldest_kept_date": None,
+            "changed": False,
+        }
+
+        def apply_measurement(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            now_ts = datetime.now(timezone.utc).isoformat()
+            existing_idx: Optional[int] = None
+            if clean_id is not None:
+                for idx, item in enumerate(objective.measurements):
+                    if item.measurement_id == clean_id:
+                        existing_idx = idx
+                        break
+            if existing_idx is None and clean_name is not None:
+                # Look up by name inside the write transaction so two concurrent
+                # requests creating the same named metric merge into one series.
+                name_key = clean_name.lower()
+                for idx, item in enumerate(objective.measurements):
+                    if item.name.strip().lower() == name_key:
+                        if clean_id is not None and item.measurement_id != clean_id:
+                            raise ValueError(
+                                f"Measurement named '{item.name}' already exists with id '{item.measurement_id}'; "
+                                "pass that measurement_id or choose a different name."
+                            )
+                        existing_idx = idx
+                        break
+
+            if existing_idx is None:
+                if clean_name is None:
+                    raise ValueError(
+                        f"Measurement '{clean_id}' was not found; provide name to create a new measurement."
+                    )
+                if len(objective.measurements) >= MAX_OBJECTIVE_MEASUREMENTS:
+                    raise ValueError(
+                        f"An Objective can record at most {MAX_OBJECTIVE_MEASUREMENTS} measurements."
+                    )
+                created = ObjectiveMeasurementRecord(
+                    measurement_id=clean_id or new_id("obj_meas"),
+                    name=clean_name,
+                    unit=provided_unit or "",
+                    target=None if parsed_target is _UNSET else parsed_target,
+                    better_direction=parsed_direction or ObjectiveMeasurementDirection.HIGHER,
+                    points=[new_point] if new_point is not None else [],
+                    updated_at=now_ts,
+                )
+                objective.measurements.append(created)
+                state_box["measurement"] = created
+                state_box["points_thinned"] = 0
+                state_box["changed"] = True
+                return True
+
+            existing = objective.measurements[existing_idx]
+            if clean_name is not None and clean_name.lower() != existing.name.strip().lower():
+                for other_idx, other in enumerate(objective.measurements):
+                    if other_idx != existing_idx and other.name.strip().lower() == clean_name.lower():
+                        raise ValueError(
+                            f"Another measurement named '{other.name}' already exists on this Objective."
+                        )
+
+            # C22: verify the point's unit against the stored series unit inside the write
+            # so a concurrent unit change never causes a point to be stored under the wrong unit.
+            stored_unit = existing.unit.strip()
+            next_unit = stored_unit
+            if new_point is not None:
+                if not change_unit:
+                    if stored_unit:
+                        if not provided_unit:
+                            raise ValueError(
+                                f"Measurement '{existing.name}' records values in '{stored_unit}'; "
+                                f"pass unit='{stored_unit}' when adding a point, or set change_unit=True to change the series unit."
+                            )
+                        if provided_unit != stored_unit:
+                            raise ValueError(
+                                f"Measurement '{existing.name}' currently uses unit '{stored_unit}', not '{provided_unit}'. "
+                                f"Convert the value to '{stored_unit}' or set change_unit=True to change the series unit."
+                            )
+                    elif provided_unit:
+                        raise ValueError(
+                            f"Measurement '{existing.name}' currently has no unit, not '{provided_unit}'. "
+                            "Omit unit to keep it unitless, or set change_unit=True to set a new unit."
+                        )
+                elif provided_unit is not None:
+                    next_unit = provided_unit
+            elif provided_unit is not None and provided_unit != stored_unit:
+                if not change_unit:
+                    raise ValueError(
+                        f"Measurement '{existing.name}' currently uses unit '{stored_unit or '(none)'}'. "
+                        "Pass change_unit=True to change the series unit."
+                    )
+                next_unit = provided_unit
+
+            next_name = (
+                clean_name
+                if (clean_name is not None and clean_name.lower() != existing.name.strip().lower())
+                else existing.name
+            )
+            next_target = existing.target if parsed_target is _UNSET else parsed_target
+            next_direction = parsed_direction if parsed_direction is not None else existing.better_direction
+            next_points = [p.model_copy(deep=True) for p in existing.points]
+            points_thinned = 0
+            oldest_kept_date: Optional[str] = None
+
+            if new_point is not None:
+                replaced = False
+                for p_idx, existing_pt in enumerate(next_points):
+                    if existing_pt.date == new_point.date:
+                        next_points[p_idx] = new_point
+                        replaced = True
+                        break
+                if not replaced:
+                    if len(next_points) >= MAX_OBJECTIVE_MEASUREMENT_POINTS:
+                        next_points.sort(key=lambda pt: pt.date)
+                        oldest_kept = next_points[0].date
+                        if new_point.date < oldest_kept:
+                            raise ValueError(
+                                f"Point date {new_point.date} is older than the "
+                                f"{MAX_OBJECTIVE_MEASUREMENT_POINTS}-point retention window starting {oldest_kept}."
+                            )
+                        next_points.append(new_point)
+                        next_points.sort(key=lambda pt: pt.date)
+                        points_thinned = len(next_points) - MAX_OBJECTIVE_MEASUREMENT_POINTS
+                        next_points = next_points[-MAX_OBJECTIVE_MEASUREMENT_POINTS:]
+                        oldest_kept_date = next_points[0].date
+                    else:
+                        next_points.append(new_point)
+                        next_points.sort(key=lambda pt: pt.date)
+
+            updated = ObjectiveMeasurementRecord(
+                measurement_id=existing.measurement_id,
+                name=next_name,
+                unit=next_unit,
+                target=next_target,
+                better_direction=next_direction,
+                points=next_points,
+                updated_at=now_ts,
+            )
+            unchanged = (
+                existing.name == updated.name
+                and existing.unit == updated.unit
+                and existing.target == updated.target
+                and existing.better_direction == updated.better_direction
+                and [(p.date, p.value, p.note) for p in existing.points]
+                == [(p.date, p.value, p.note) for p in updated.points]
+            )
+            if unchanged:
+                state_box["measurement"] = existing
+                return False
+            objective.measurements[existing_idx] = updated
+            state_box["measurement"] = updated
+            state_box["points_thinned"] = points_thinned
+            state_box["oldest_kept_date"] = oldest_kept_date
+            state_box["changed"] = True
+            # C04: Do not append an event_log entry per measurement point; the change ledger records it.
+            return True
+
+        objective = self._commit_change(
+            objective_id, apply_measurement, expected_version=expected_version, writer=writer
+        )
+        if objective is None or state_box["measurement"] is None:
+            return None
+        saved_measurement: ObjectiveMeasurementRecord = state_box["measurement"]
+        points_thinned = int(state_box["points_thinned"] or 0)
+        if points_thinned > 0:
+            self._logger.info(
+                "Thinned oldest Objective measurement points. "
+                "event=objective_measurement_points_thinned objective_id=%s "
+                "measurement_id=%s points_thinned=%s oldest_kept_date=%s",
+                objective_id,
+                saved_measurement.measurement_id,
+                points_thinned,
+                state_box["oldest_kept_date"],
+            )
+        if state_box["changed"]:
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective measurement updated: {saved_measurement.name}",
+                task_id=task_id,
+                user_visible=user_visible,
+            )
+        return objective, saved_measurement, new_point, points_thinned
+
+    def remove_objective_measurement(
+        self,
+        objective_id: str,
+        *,
+        measurement_id: Optional[str] = None,
+        name: Optional[str] = None,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, ObjectiveMeasurementRecord]]:
+        """Remove a measurement series from an Objective by ``measurement_id`` or ``name``."""
+        clean_id = (
+            require_record_id(measurement_id, field_name="measurement_id")
+            if measurement_id not in (None, "")
+            else None
+        )
+        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
+        if clean_id is None and clean_name is None:
+            raise ValueError("Provide measurement_id or name.")
+        removed_box: dict[str, Any] = {"measurement": None}
+
+        def apply_remove(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            target_idx: Optional[int] = None
+            if clean_id is not None:
+                for idx, item in enumerate(objective.measurements):
+                    if item.measurement_id == clean_id:
+                        target_idx = idx
+                        break
+            elif clean_name is not None:
+                name_key = clean_name.lower()
+                for idx, item in enumerate(objective.measurements):
+                    if item.name.strip().lower() == name_key:
+                        target_idx = idx
+                        break
+            if target_idx is None:
+                label = clean_id or clean_name
+                raise ValueError(
+                    f"Measurement '{label}' was not found on Objective {objective_id}."
+                )
+            removed_box["measurement"] = objective.measurements.pop(target_idx)
+            return True
+
+        objective = self._commit_change(
+            objective_id, apply_remove, expected_version=expected_version, writer=writer
+        )
+        if objective is None or removed_box["measurement"] is None:
+            return None
+        self._emit_tracking_updated(
+            objective,
+            summary=f"Objective measurement removed: {removed_box['measurement'].name}",
+            task_id=task_id,
+            user_visible=user_visible,
+        )
+        return objective, removed_box["measurement"]
+
+    def upsert_objective_proposal(
+        self,
+        objective_id: str,
+        *,
+        proposal_id: Optional[str] = None,
+        question: Optional[str] = None,
+        options: Optional[List[Any]] = None,
+        recommended_option_id: Any = _UNSET,
+        state: Optional[ObjectiveProposalState | str] = None,
+        chosen_option_id: Any = _UNSET,
+        answer_summary: Any = _UNSET,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, ObjectiveProposalRecord, Optional[str]]]:
+        """Create or update a conversational proposal on an Objective (never an access decision)."""
+        clean_proposal_id = (
+            require_record_id(proposal_id, field_name="proposal_id")
+            if proposal_id not in (None, "")
+            else None
+        )
+        parsed_state: Optional[ObjectiveProposalState] = None
+        if state not in (None, ""):
+            parsed_state = (
+                state
+                if isinstance(state, ObjectiveProposalState)
+                else ObjectiveProposalState(str(state).strip().lower())
+            )
+        parsed_options: Optional[List[ObjectiveProposalOption]] = None
+        if options is not None:
+            parsed_options = []
+            for raw_opt in options:
+                if isinstance(raw_opt, ObjectiveProposalOption):
+                    parsed_options.append(raw_opt)
+                elif isinstance(raw_opt, dict):
+                    parsed_options.append(ObjectiveProposalOption.model_validate(raw_opt))
+                else:
+                    raise ValueError("Each proposal option must be a JSON object with at least a label.")
+
+        result_box: dict[str, Any] = {
+            "proposal": None,
+            "pruned_proposal_id": None,
+            "changed": False,
+        }
+
+        def apply_proposal(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            now_ts = datetime.now(timezone.utc).isoformat()
+            existing_idx: Optional[int] = None
+            if clean_proposal_id is not None:
+                for idx, item in enumerate(objective.proposals):
+                    if item.proposal_id == clean_proposal_id:
+                        existing_idx = idx
+                        break
+
+            if existing_idx is None:
+                if not question or not str(question).strip():
+                    raise ValueError("question is required when creating a new proposal.")
+                if not parsed_options:
+                    raise ValueError("options are required when creating a new proposal (2 to 4 options).")
+                next_state = parsed_state or ObjectiveProposalState.OPEN
+                next_rec = (
+                    None
+                    if recommended_option_id is _UNSET or recommended_option_id in (None, "")
+                    else str(recommended_option_id).strip()
+                )
+                next_chosen = (
+                    None
+                    if chosen_option_id is _UNSET or chosen_option_id in (None, "")
+                    else str(chosen_option_id).strip()
+                )
+                next_answer = (
+                    None
+                    if answer_summary is _UNSET or answer_summary in (None, "")
+                    else str(answer_summary).strip()
+                )
+                created = ObjectiveProposalRecord(
+                    proposal_id=clean_proposal_id or new_id("obj_prop"),
+                    question=question,
+                    options=parsed_options,
+                    recommended_option_id=next_rec,
+                    state=next_state,
+                    chosen_option_id=next_chosen,
+                    answer_summary=next_answer,
+                    created_at=now_ts,
+                    updated_at=now_ts,
+                )
+                if len(objective.proposals) >= MAX_OBJECTIVE_PROPOSALS:
+                    closed = [
+                        p
+                        for p in objective.proposals
+                        if p.state in {ObjectiveProposalState.ANSWERED, ObjectiveProposalState.WITHDRAWN}
+                    ]
+                    if not closed:
+                        raise ValueError(
+                            f"An Objective can have at most {MAX_OBJECTIVE_PROPOSALS} proposals and all "
+                            f"{MAX_OBJECTIVE_PROPOSALS} are open. Answer or withdraw an existing proposal first."
+                        )
+                    oldest_closed = min(
+                        closed, key=lambda p: (p.updated_at, p.created_at, p.proposal_id)
+                    )
+                    objective.proposals = [
+                        p for p in objective.proposals if p.proposal_id != oldest_closed.proposal_id
+                    ]
+                    result_box["pruned_proposal_id"] = oldest_closed.proposal_id
+                objective.proposals.append(created)
+                result_box["proposal"] = created
+                result_box["changed"] = True
+                self._append_objective_event(
+                    objective,
+                    ObjectiveEventType.PROGRESS_UPDATED,
+                    f"Recorded proposal ({created.state.value}): {created.question}",
+                    task_id=task_id,
+                    plan_id=plan_id or objective.current_plan_id,
+                    user_visible=user_visible,
+                    details={
+                        "tracking_action": "upsert_proposal",
+                        "proposal_id": created.proposal_id,
+                        "state": created.state.value,
+                    },
+                )
+                return True
+
+            existing = objective.proposals[existing_idx]
+            next_state = parsed_state if parsed_state is not None else existing.state
+            next_question = question if question not in (None, "") else existing.question
+            next_options = (
+                parsed_options
+                if parsed_options is not None
+                else [opt.model_copy(deep=True) for opt in existing.options]
+            )
+            next_rec = (
+                existing.recommended_option_id
+                if recommended_option_id is _UNSET
+                else (
+                    None
+                    if recommended_option_id in (None, "")
+                    else str(recommended_option_id).strip()
+                )
+            )
+            if next_state in {ObjectiveProposalState.OPEN, ObjectiveProposalState.WITHDRAWN}:
+                if chosen_option_id is not _UNSET and chosen_option_id not in (None, ""):
+                    raise ValueError(
+                        "chosen_option_id is only allowed when proposal state is 'answered'."
+                    )
+                next_chosen = None
+                if next_state == ObjectiveProposalState.OPEN and answer_summary is _UNSET:
+                    next_answer = None
+                elif answer_summary is _UNSET:
+                    next_answer = existing.answer_summary
+                else:
+                    next_answer = (
+                        None if answer_summary in (None, "") else str(answer_summary).strip()
+                    )
+            else:
+                next_chosen = (
+                    existing.chosen_option_id
+                    if chosen_option_id is _UNSET
+                    else (
+                        None
+                        if chosen_option_id in (None, "")
+                        else str(chosen_option_id).strip()
+                    )
+                )
+                next_answer = (
+                    existing.answer_summary
+                    if answer_summary is _UNSET
+                    else (
+                        None if answer_summary in (None, "") else str(answer_summary).strip()
+                    )
+                )
+
+            updated = ObjectiveProposalRecord(
+                proposal_id=existing.proposal_id,
+                question=next_question,
+                options=next_options,
+                recommended_option_id=next_rec,
+                state=next_state,
+                chosen_option_id=next_chosen,
+                answer_summary=next_answer,
+                created_at=existing.created_at,
+                updated_at=now_ts,
+            )
+            unchanged = (
+                existing.question == updated.question
+                and existing.recommended_option_id == updated.recommended_option_id
+                and existing.state == updated.state
+                and existing.chosen_option_id == updated.chosen_option_id
+                and existing.answer_summary == updated.answer_summary
+                and [(o.option_id, o.label, o.cost, o.consequence) for o in existing.options]
+                == [(o.option_id, o.label, o.cost, o.consequence) for o in updated.options]
+            )
+            if unchanged:
+                result_box["proposal"] = existing
+                return False
+            objective.proposals[existing_idx] = updated
+            result_box["proposal"] = updated
+            result_box["changed"] = True
+            self._append_objective_event(
+                objective,
+                ObjectiveEventType.PROGRESS_UPDATED,
+                f"Updated proposal ({updated.state.value}): {updated.question}",
+                task_id=task_id,
+                plan_id=plan_id or objective.current_plan_id,
+                user_visible=user_visible,
+                details={
+                    "tracking_action": "upsert_proposal",
+                    "proposal_id": updated.proposal_id,
+                    "state": updated.state.value,
+                },
+            )
+            return True
+
+        objective = self._commit_change(
+            objective_id, apply_proposal, expected_version=expected_version, writer=writer
+        )
+        if objective is None or result_box["proposal"] is None:
+            return None
+        pruned_id: Optional[str] = result_box["pruned_proposal_id"]
+        if pruned_id:
+            self._logger.info(
+                "Pruned oldest closed Objective proposal to stay within limit. "
+                "event=objective_proposal_pruned objective_id=%s pruned_proposal_id=%s",
+                objective_id,
+                pruned_id,
+            )
+        if result_box["changed"]:
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective proposal updated: {objective.title}",
+                task_id=task_id,
+                user_visible=user_visible,
+            )
+        return objective, result_box["proposal"], pruned_id
+
     def render_objective_markdown(self, objective_id: str, *, max_events: int = 8) -> str:
         objective = self.get_objective(objective_id)
         if objective is None:
@@ -1893,6 +2793,46 @@ class ObjectiveCoordinator:
             f"- **Progress:** {objective.progress_summary or 'N/A'}",
             f"- **Current Plan:** {objective.current_plan_id or 'N/A'}",
         ]
+        if objective.target_date:
+            lines.append(f"- **Target Date:** {objective.target_date}")
+        if objective.needs:
+            lines.append("\n### Needs")
+            for need in objective.needs:
+                due = f" (by {need.needed_by})" if need.needed_by else ""
+                lines.append(
+                    f"- [{need.state.value}] `{need.need_id}` from `{need.from_objective_id}`: {need.what}{due}"
+                )
+        if objective.measurements:
+            lines.append("\n### Measurements")
+            for m in objective.measurements:
+                unit_suffix = f" {m.unit}" if m.unit else ""
+                target_part = (
+                    f", target {format_decimal_string(m.target)}{unit_suffix}"
+                    if m.target is not None
+                    else ""
+                )
+                latest_part = ""
+                if m.points:
+                    latest = m.points[-1]
+                    latest_part = (
+                        f", latest {latest.date}: {format_decimal_string(latest.value)}{unit_suffix} "
+                        f"({len(m.points)} pts)"
+                    )
+                lines.append(
+                    f"- `{m.measurement_id}` {m.name} ({m.better_direction.value} is better{target_part}{latest_part})"
+                )
+        if objective.proposals:
+            lines.append("\n### Proposals")
+            for prop in objective.proposals:
+                opt_labels = ", ".join(opt.label for opt in prop.options)
+                extra = ""
+                if prop.chosen_option_id:
+                    extra = f" | chosen: {prop.chosen_option_id}"
+                elif prop.recommended_option_id:
+                    extra = f" | recommended: {prop.recommended_option_id}"
+                lines.append(
+                    f"- [{prop.state.value}] `{prop.proposal_id}` {prop.question} (options: {opt_labels}{extra})"
+                )
         lines.append("\n### Success Criteria")
         if objective.success_criteria:
             for criterion in objective.success_criteria:
