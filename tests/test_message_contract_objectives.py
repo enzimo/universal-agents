@@ -657,3 +657,26 @@ def test_profile_catalog_retains_latest_fifty_proposals_and_rejects_expired_acce
     with pytest.raises(PermissionError, match="expired"):
         coordinator.require_profile_proposal(expired.proposal_id, proposal_digest=expired.proposal_digest,
                                              owner_canonical_user_id="objective-user")
+
+
+def test_protocol_1_10_newer_minor_is_parsed_numerically_above_1_9() -> None:
+    """C20: Protocol 1.10 is recognized numerically as newer than 1.9 and unknown optional fields are pruned."""
+
+    from custom_messages.wire import kinds as wire_kinds
+    from custom_messages.wire.spec import newer_minor, protocol_minor
+    from tests import message_contract_support as fixtures
+
+    assert wire_kinds.PROTOCOL == "1.9"
+    assert protocol_minor("1.10") == 10
+    assert newer_minor({"protocol": "1.10"}, "1.9") is True
+    assert newer_minor({"protocol": "1.9"}, "1.9") is False
+    assert newer_minor({"protocol": "1.8"}, "1.9") is False
+
+    frame = fixtures.example_frame("objectives.create", "with-target-date")
+    frame["protocol"] = "1.10"
+    frame["future_envelope_hint"] = "ignored-by-1.9"
+    frame["body"]["future_objective_field"] = "ignored-by-1.9"
+    verified = fixtures.verify(fixtures.resign(frame), frame)
+    assert verified.frame.protocol == "1.10"
+    assert verified.body.target_date == "2027-03-31"
+    assert not hasattr(verified.body, "future_objective_field")

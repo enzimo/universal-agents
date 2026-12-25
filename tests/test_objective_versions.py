@@ -498,6 +498,9 @@ def test_objective_and_plan_step_tracking_bounds_and_validation() -> None:
         10**400,
         "1_000",
         "12_34.5",
+        "1e9999999",
+        "-1e9999999",
+        "1e-9999999",
         3e-9,
         1e-10,
         -1e-9,
@@ -517,7 +520,7 @@ def test_objective_and_plan_step_tracking_bounds_and_validation() -> None:
     assert format_decimal_string(1e-8) == "0.00000001"
     assert format_decimal_string(-1e-8) == "-0.00000001"
     assert format_decimal_string(1e15) == "1000000000000000"
-    for bad_dec in (10**400, "1_000", float("inf"), 3e-9, 1e-10, 0.123456789):
+    for bad_dec in (10**400, "1_000", "1e9999999", "-1e9999999", "1e-9999999", float("inf"), 3e-9, 1e-10, 0.123456789):
         with pytest.raises(ValueError):
             format_decimal_string(bad_dec)
 
@@ -1344,3 +1347,274 @@ def test_review_card_distinguishes_proposal_question_fourth_option_and_renamed_m
     assert "(us)" not in rename_lines["Current values"]
     assert "measurement (API P95 Latency (us))" in rename_lines["Planned change"]
     assert "1 us" in rename_lines["Planned change"]
+
+
+def test_review_card_excerpts_long_option_consequence_long_question_and_fallback(tmp_path) -> None:
+    """C24: Modified options omit unchanged parts and excerpt late differences; long proposal questions
+    excerpt shortly before the first difference; if two truncated lines ever still match, the card says so."""
+
+    import threading
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from assistant_gateway.access_inbox import GatewayAccessInbox
+    from custom_messages.enums import ChangeRecordKind, ObjectiveProposalState
+    from custom_messages.records.objectives import ObjectiveProposalOption, ObjectiveProposalRecord
+    from storage.change_cases import ChangeCaseRecord
+    from storage.change_ledger import CaseState, ChangeRequestStore, ChangeWriter, ChangeWriterKind
+    from storage.objective_changes import ObjectiveWriter
+
+    sqlite_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c24_cards.db")}}
+    )
+    repo = _repository(sqlite_settings)
+    requests = ChangeRequestStore(sqlite_settings)
+    now = datetime.now(timezone.utc)
+    _stored(repo, owner_canonical_user_id="usr_ana")
+
+    long_cost = "Requires two engineers for three sprints plus staging validation cluster ok"
+    assert len(long_cost) >= 75
+    cons_prefix = (
+        "Preserves backward compatibility across all regional replicas while migrating active queues "
+        "in batches after shadow traffic verification completes, with an expected cutover window of "
+    )
+    assert len(cons_prefix) > 150
+
+    def _seed(obj: ObjectiveRecord) -> bool:
+        obj.proposals.append(
+            ObjectiveProposalRecord(
+                proposal_id="prop_vendor",
+                question="Original question?",
+                options=[
+                    ObjectiveProposalOption(option_id="opt_1", label="Alpha", cost="1w", consequence="Low risk"),
+                    ObjectiveProposalOption(option_id="opt_2", label="Beta", cost="2w", consequence="Medium risk"),
+                    ObjectiveProposalOption(option_id="opt_3", label="Gamma", cost="3w", consequence="High effort"),
+                    ObjectiveProposalOption(
+                        option_id="opt_4",
+                        label="Delta",
+                        cost=long_cost,
+                        consequence=cons_prefix + "30 minutes of outage",
+                    ),
+                ],
+                recommended_option_id="opt_1",
+                state=ObjectiveProposalState.OPEN,
+            )
+        )
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_seed)
+
+    inbox = GatewayAccessInbox.__new__(GatewayAccessInbox)
+    inbox._change_resolution_lock = threading.Lock()
+    inbox._claimed_change_resolutions = {}
+    inbox._queued_change_resolutions = set()
+    inbox._memberships = SimpleNamespace(display_name=lambda _pid: "Ana")
+    inbox._settings = SimpleNamespace(lead_agent_type="TeamArchitect")
+
+    def _run_conflict_card(tag: str, edit_a, edit_b, field_key: str) -> dict[str, str]:
+        req_a, req_b = f"req_c24_{tag}_a", f"req_c24_{tag}_b"
+        requests.open(team_id="team_1", request_id=req_a, person_id="usr_ana", now=now)
+        requests.open(team_id="team_1", request_id=req_b, person_id="usr_ana", now=now)
+        wa = ObjectiveWriter(
+            team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id=req_a, person_id="usr_ana")
+        )
+        wb = ObjectiveWriter(
+            team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id=req_b, person_id="usr_ana")
+        )
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=edit_a, writer=wa)
+        with pytest.raises(ChangeRefused) as refused:
+            repo.change_objective("objective_1", owner_agent_id=SCOPE, change=edit_b, writer=wb)
+        brief = refused.value.details["brief"]
+        case = ChangeCaseRecord(
+            team_id="team_1",
+            case_id=brief["case_id"],
+            request_id=req_b,
+            person_id="usr_ana",
+            record_kind=ChangeRecordKind.OBJECTIVE,
+            record_key="objective_1",
+            shown_position=1,
+            state=CaseState.ASKED,
+            opened_at_utc=now.isoformat(),
+            updated_at_utc=now.isoformat(),
+            record_label="Old title",
+            planned_fields=(field_key,),
+            brief_json=json.dumps(brief),
+            review_request_id=f"cr_c24_{tag}",
+            question="Which edit should we keep?",
+        )
+        card = inbox.change_review_view(case, viewer_id="usr_ana")
+        return {line.split(": ", 1)[0]: line for line in card["effect"] if ": " in line}
+
+    # (1) 4th option with unchanged 75-char cost and long consequences differing only at the end.
+    long_cons_lines = _run_conflict_card(
+        "long_cons",
+        lambda o: (setattr(o.proposals[0].options[3], "consequence", cons_prefix + "5 minutes of outage") or True),
+        lambda o: (setattr(o.proposals[0].options[3], "consequence", cons_prefix + "2 days of outage") or True),
+        "proposals:prop_vendor",
+    )
+    assert long_cons_lines["Current values"] != long_cons_lines["Planned change"]
+    assert "Delta ->" in long_cons_lines["Current values"]
+    assert "5 minutes of outage" in long_cons_lines["Current values"]
+    assert "2 days of outage" in long_cons_lines["Planned change"]
+    assert long_cost not in long_cons_lines["Current values"]
+    assert long_cost not in long_cons_lines["Planned change"]
+
+    # (2) Long (~210-char) proposal questions differing only in the last word.
+    q_prefix = (
+        "Should we migrate the primary checkout and settlement workflow from the legacy single-region "
+        "database cluster to the new multi-zone replication topology before the year-end traffic freeze "
+        "starts for region "
+    )
+    assert len(q_prefix) >= 200
+    long_q_lines = _run_conflict_card(
+        "long_q",
+        lambda o: (setattr(o.proposals[0], "question", q_prefix + "north?") or True),
+        lambda o: (setattr(o.proposals[0], "question", q_prefix + "south?") or True),
+        "proposals:prop_vendor",
+    )
+    assert long_q_lines["Current values"] != long_q_lines["Planned change"]
+    assert "north?" in long_q_lines["Current values"]
+    assert "south?" in long_q_lines["Planned change"]
+
+    # (3) Fallback notice if truncated current and planned strings ever still match after cutting.
+    same_after_cut_brief = {
+        "changes": [{"by": "another request", "at": now.isoformat(), "fields": ["f7"]}],
+        "now": {f"f{i}": "same" for i in range(1, 7)} | {"f7": "old"},
+        "you_planned": {f"f{i}": "same" for i in range(1, 7)} | {"f7": "new"},
+    }
+    fallback_case = ChangeCaseRecord(
+        team_id="team_1",
+        case_id="case_c24_fallback",
+        request_id="req_c24_fallback",
+        person_id="usr_ana",
+        record_kind=ChangeRecordKind.OBJECTIVE,
+        record_key="objective_1",
+        shown_position=1,
+        state=CaseState.ASKED,
+        opened_at_utc=now.isoformat(),
+        updated_at_utc=now.isoformat(),
+        record_label="Old title",
+        planned_fields=("f7",),
+        brief_json=json.dumps(same_after_cut_brief),
+        review_request_id="cr_c24_fallback",
+        question="Which change should we keep?",
+    )
+    fallback_card = inbox.change_review_view(fallback_case, viewer_id="usr_ana")
+    assert any("differ beyond the shown excerpt" in line for line in fallback_card["effect"])
+
+
+def test_colon_sharing_measurement_and_proposal_ids_do_not_falsely_conflict(settings) -> None:
+    """C21(2): Series IDs sharing a colon prefix ('lat' and 'lat:p95') and proposal IDs sharing a colon
+    prefix ('prop' and 'prop:1') never trigger false parent/child overlap conflicts."""
+
+    from datetime import datetime, timezone
+
+    from custom_messages.records.objectives import (
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+        ObjectiveProposalOption,
+        ObjectiveProposalRecord,
+    )
+    from storage.change_ledger import ChangeRequestStore, ChangeWriter, ChangeWriterKind
+    from storage.objective_changes import ObjectiveWriter
+
+    repo = _repository(settings)
+    requests = ChangeRequestStore(settings)
+    now = datetime.now(timezone.utc)
+    _stored(repo, owner_canonical_user_id="usr_ana")
+
+    opts = [
+        ObjectiveProposalOption(option_id="a", label="A"),
+        ObjectiveProposalOption(option_id="b", label="B"),
+    ]
+
+    def _seed(obj: ObjectiveRecord) -> bool:
+        obj.measurements.extend(
+            [
+                ObjectiveMeasurementRecord(
+                    measurement_id="lat",
+                    name="Latency Mean",
+                    unit="ms",
+                    target=50.0,
+                    points=[ObjectiveMeasurementPoint(date="2027-01-01", value=48.0)],
+                ),
+                ObjectiveMeasurementRecord(
+                    measurement_id="lat:p95",
+                    name="Latency P95",
+                    unit="ms",
+                    target=100.0,
+                    points=[ObjectiveMeasurementPoint(date="2027-01-01", value=95.0)],
+                ),
+            ]
+        )
+        obj.proposals.extend(
+            [
+                ObjectiveProposalRecord(proposal_id="prop", question="Main question?", options=opts),
+                ObjectiveProposalRecord(proposal_id="prop:1", question="Follow-up question?", options=opts),
+            ]
+        )
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_seed)
+
+    requests.open(team_id="team_1", request_id="req_prefix_a", person_id="usr_ana", now=now)
+    requests.open(team_id="team_1", request_id="req_prefix_b", person_id="usr_ana", now=now)
+    wa = ObjectiveWriter(
+        team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_prefix_a", person_id="usr_ana")
+    )
+    wb = ObjectiveWriter(
+        team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_prefix_b", person_id="usr_ana")
+    )
+
+    # Request A appends a point to 'lat:p95'; Request B updates target on 'lat' -> must succeed!
+    def _append_p95(obj: ObjectiveRecord) -> bool:
+        for m in obj.measurements:
+            if m.measurement_id == "lat:p95":
+                m.points.append(ObjectiveMeasurementPoint(date="2027-01-02", value=99.0))
+                return True
+        return False
+
+    def _change_lat_target(obj: ObjectiveRecord) -> bool:
+        for m in obj.measurements:
+            if m.measurement_id == "lat":
+                m.target = 45.0
+                return True
+        return False
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_append_p95, writer=wa)
+    updated_lat = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_change_lat_target, writer=wb)
+    assert updated_lat is not None
+    assert next(m for m in updated_lat.measurements if m.measurement_id == "lat").target == 45.0
+
+    # Request A edits 'prop:1'; Request B sees the brief and retries editing 'prop' -> must succeed (disjoint)!
+    requests.open(team_id="team_1", request_id="req_prop_a", person_id="usr_ana", now=now)
+    requests.open(team_id="team_1", request_id="req_prop_b", person_id="usr_ana", now=now)
+    wpa = ObjectiveWriter(
+        team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_prop_a", person_id="usr_ana")
+    )
+    wpb = ObjectiveWriter(
+        team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_prop_b", person_id="usr_ana")
+    )
+
+    def _edit_prop_1(obj: ObjectiveRecord) -> bool:
+        for p in obj.proposals:
+            if p.proposal_id == "prop:1":
+                p.question = "Updated follow-up?"
+                return True
+        return False
+
+    def _edit_prop_base(obj: ObjectiveRecord) -> bool:
+        for p in obj.proposals:
+            if p.proposal_id == "prop":
+                p.question = "Updated main?"
+                return True
+        return False
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_edit_prop_1, writer=wpa)
+    with pytest.raises(ChangeRefused) as first_seen:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_edit_prop_base, writer=wpb)
+    assert first_seen.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    # After seeing the change to 'prop:1', saving 'prop' succeeds because they do not overlap.
+    updated_prop = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_edit_prop_base, writer=wpb)
+    assert updated_prop is not None
+    assert next(p for p in updated_prop.proposals if p.proposal_id == "prop").question == "Updated main?"

@@ -20,7 +20,7 @@ import json
 import math
 import re
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException
 from enum import StrEnum
 from typing import Any, Mapping, Optional, Union
 
@@ -180,7 +180,7 @@ def _decimal_places(dec: Decimal) -> int:
     tup = dec.as_tuple()
     if not isinstance(tup.exponent, int):
         raise ValueError("non-finite decimal")
-    if tup.exponent >= 0 or dec == 0:
+    if tup.exponent >= 0 or all(digit == 0 for digit in tup.digits):
         return 0
     trailing_zeros = 0
     for digit in reversed(tup.digits):
@@ -209,7 +209,7 @@ def validate_finite_number(
         raise ValueError(f"{field_name} must be a finite number, not a boolean")
     if isinstance(value, int):
         dec = Decimal(value)
-        if abs(dec) > MAX_FINITE_NUMBER_DECIMAL:
+        if dec.copy_abs() > MAX_FINITE_NUMBER_DECIMAL:
             raise ValueError(
                 f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
             )
@@ -233,9 +233,11 @@ def validate_finite_number(
             raise ValueError(f"{field_name} text is too long to be a valid finite number")
         try:
             dec = Decimal(text)
-        except InvalidOperation as exc:
+            is_finite = dec.is_finite()
+            too_large = is_finite and dec.copy_abs() > MAX_FINITE_NUMBER_DECIMAL
+        except (DecimalException, ArithmeticError) as exc:
             raise ValueError(f"{field_name} must be a finite number, got {value!r}") from exc
-        if not dec.is_finite() or abs(dec) > MAX_FINITE_NUMBER_DECIMAL:
+        if not is_finite or too_large:
             raise ValueError(
                 f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
             )

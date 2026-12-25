@@ -202,6 +202,46 @@ def test_an_entry_from_0_9_counts_as_changing_every_field_after_the_upgrade(tmp_
         ]
 
 
+def test_a_0_9_append_note_entry_does_not_conflict_or_surface_after_upgrade(tmp_path):
+    """C21(1): A 0.9 append (note) row receives ['*'] on upgrade and must remain ignored by rule (b) and unnoticed_changes."""
+
+    from storage.change_ledger import unnoticed_changes
+
+    path = str(tmp_path / "upgraded_note.db")
+    with connect_sqlite(path) as conn:
+        conn.begin_write()
+        conn.execute(LEDGER_TABLE_0_9.format(integer="INTEGER"))
+        for statement in ledger_table_statements(SQLITE):
+            conn.execute(statement)
+        open_request(conn, SQLITE, team_id=TEAM, request_id=ALICE_REQUEST.request_id, person_id=ALICE, now=NOW)
+        # Alice's request touched the record first, then another request added a 0.9 note (append) row.
+        conn.execute(
+            "INSERT INTO change_ledger (team_id, position, record_kind, record_key, change_type, writer_kind, "
+            "request_id, person_id, changed_at_utc) VALUES (?, 1, ?, ?, 'create', 'request', ?, ?, ?)",
+            (TEAM, FACT.kind.value, FACT.key, ALICE_REQUEST.request_id, ALICE, NOW.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO change_ledger (team_id, position, record_kind, record_key, change_type, writer_kind, "
+            "request_id, person_id, changed_at_utc) VALUES (?, 2, ?, ?, 'append', 'person', '', ?, ?)",
+            (TEAM, FACT.kind.value, FACT.key, ALICE, NOW.isoformat()),
+        )
+        conn.execute("INSERT INTO change_ledger_positions (team_id, position) VALUES (?, 2)", (TEAM,))
+        conn.commit()
+
+    with connect_sqlite(path) as conn:
+        conn.begin_write()
+        ensure_ledger_tables(conn, SQLITE)
+        conn.commit()
+        assert json.loads(
+            conn.execute("SELECT changed_fields FROM change_ledger WHERE position = 2").fetchone()[0]
+        ) == [ALL_FIELDS]
+
+    # The upgraded 0.9 note row must neither refuse a change to 'text' nor appear in unnoticed_changes.
+    check(path, {"text"})
+    with connect_sqlite(path) as conn:
+        assert unnoticed_changes(conn, SQLITE, team_id=TEAM, request_id=ALICE_REQUEST.request_id, person_id=ALICE) == []
+
+
 def test_two_unsaved_retries_share_one_case(db):
     write(db, ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE), {"text"})
     reviews = []

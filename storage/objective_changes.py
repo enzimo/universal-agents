@@ -169,12 +169,50 @@ def _format_measurement_value(
     return f"{header} | {meta} | {points_text}"
 
 
-def _format_proposal_option(opt: "ObjectiveProposalOption") -> str:
+def _diff_excerpt(text: str, other: str, *, max_len: int = 110) -> str:
+    """When ``text`` is long and differs from ``other`` late, center the excerpt around the first difference."""
+
+    if len(text) <= max_len or text == other:
+        return text
+    limit = min(len(text), len(other))
+    first_diff = 0
+    while first_diff < limit and text[first_diff] == other[first_diff]:
+        first_diff += 1
+    if first_diff < max_len - 24:
+        return text
+    start = max(0, first_diff - 20)
+    if start > 0:
+        space = text.find(" ", start, min(len(text), first_diff))
+        if space != -1 and first_diff - (space + 1) >= 8:
+            start = space + 1
+        avail = max_len - 1
+        window = text[start:]
+        if len(window) > avail:
+            window = window[: avail - 1].rstrip() + "…"
+        return "…" + window
+    return text[: max_len - 1].rstrip() + "…"
+
+
+def _format_proposal_option(
+    opt: "ObjectiveProposalOption",
+    *,
+    compare_to: "ObjectiveProposalOption | None" = None,
+) -> str:
+    if compare_to is None:
+        detail = opt.label
+        if opt.cost:
+            detail += f" (cost: {opt.cost})"
+        if opt.consequence:
+            detail += f" -> {opt.consequence}"
+        return detail
+    # For a modified option, show the label and only the parts that actually changed (C24).
     detail = opt.label
-    if opt.cost:
-        detail += f" (cost: {opt.cost})"
-    if opt.consequence:
-        detail += f" -> {opt.consequence}"
+    if opt.cost != compare_to.cost:
+        cost_text = _diff_excerpt(opt.cost, compare_to.cost) if opt.cost else "(none)"
+        detail += f" (cost: {cost_text})"
+    if opt.consequence != compare_to.consequence:
+        cons_text = _diff_excerpt(opt.consequence, compare_to.consequence) if opt.consequence else "(none)"
+        detail += f" -> {cons_text}"
     return detail
 
 
@@ -241,23 +279,20 @@ def _format_proposal_value(
     same_opts: list[str] = []
     for opt in options:
         other_opt = other_opts_by_id.get(opt.option_id)
-        formatted = _format_proposal_option(opt)
         if (
             other_opt is None
             or opt.label != other_opt.label
             or opt.cost != other_opt.cost
             or opt.consequence != other_opt.consequence
         ):
-            diff_opts.append(formatted)
+            diff_opts.append(_format_proposal_option(opt, compare_to=other_opt))
         else:
-            same_opts.append(formatted)
+            same_opts.append(_format_proposal_option(opt))
     # Also surface options present only on compare_to so deletions show as a diff.
     ordered_opts = diff_opts + same_opts
     opts_changed = bool(diff_opts) or set(other_opts_by_id) != {opt.option_id for opt in options}
 
     sections: list[str] = []
-    if proposal.question != compare_to.question and len(proposal.question) > 60:
-        sections.append(f"question: {proposal.question}")
     if diff_meta:
         sections.append(", ".join(diff_meta))
     if opts_changed and ordered_opts:

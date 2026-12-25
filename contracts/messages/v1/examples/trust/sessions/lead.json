@@ -1,6 +1,6 @@
 {
   "record": "agent_session",
-  "protocol": "1.8",
+  "protocol": "1.9",
   "key": "session.install_example.team_example.s-lead-1",
   "writer": {
     "type": "host",
@@ -25,5 +25,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "DLV6FJxuFv-6qnssu92GA0UC6wCaI4fpEI2LLun3Vr4",
-  "signature": "KpxGB_Qk7sYAl4tNqIT-4y-1m-MROVh01qR_bF2JK0LV7AFFM0mj5xVnGgZJhtnfGVPXDd92at_rDRlxPagMBw"
+  "signature": "FHpLgGo8pboScbiE5nLKxarMpFqg1e-q6LQLtX8Gozaru0lZ7kDgj8js_snwOMsNZrWnz-UgSQGfGSl3COIBCg"
 }

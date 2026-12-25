@@ -120,6 +120,7 @@ from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayProtocol1WorkPort,
     deterministic_access_decision_id,
 )
+from custom_messages.contracts.common_v1 import CALENDAR_DATE_PATTERN
 from custom_messages.contracts.access_v2 import (
     AccessRequestKind,
     AccessNoticeKind,
@@ -930,22 +931,30 @@ class GatewayAccessInbox:
         raw_now = brief.get("now") if isinstance(brief.get("now"), Mapping) else {}
         raw_planned = brief.get("you_planned") if isinstance(brief.get("you_planned"), Mapping) else {}
 
+        def _measurement_point_parent(field_key: str) -> str | None:
+            if not field_key.startswith("measurements:"):
+                return None
+            parent, sep, suffix = field_key.rpartition(":")
+            if not sep or parent == "measurements" or not CALENDAR_DATE_PATTERN.match(suffix):
+                return None
+            return parent
+
         def _lookup_sample(field_key: str, primary: Mapping[str, Any], secondary: Mapping[str, Any]) -> str:
-            child_prefix = f"{field_key}:"
             for source in (primary, secondary):
                 val = str(source.get(field_key) or "").strip()
                 if val:
                     return val
-                if ":" in field_key:
-                    parent = field_key.rsplit(":", 1)[0]
+                parent = _measurement_point_parent(field_key)
+                if parent is not None:
                     val = str(source.get(parent) or "").strip()
                     if val:
                         return val
-                for other_key, other_val in source.items():
-                    if str(other_key).startswith(child_prefix):
-                        text = str(other_val or "").strip()
-                        if text:
-                            return text
+                if field_key.startswith("measurements:"):
+                    for other_key, other_val in source.items():
+                        if _measurement_point_parent(str(other_key)) == field_key:
+                            text = str(other_val or "").strip()
+                            if text:
+                                return text
             return ""
 
         def _brief_field_label(field_key: str, *, value_override: str | None = None) -> str:
@@ -1007,33 +1016,80 @@ class GatewayAccessInbox:
             change_lines.append(f"+{earlier} earlier {'change' if earlier == 1 else 'changes'} not listed")
         summary_text = "; ".join(change_lines)
 
+        def _normalize_brief_text(key_str: str, raw_val: Any, *, empty_structured: str = "") -> str:
+            value_str = str(raw_val)
+            is_structured = key_str.startswith(("measurements:", "proposals:"))
+            if is_structured and " | " in value_str:
+                head_part, rest_part = value_str.split(" | ", 1)
+                if len(head_part.strip()) <= 60:
+                    value_str = rest_part
+            text = " ".join(value_str.split())
+            if is_structured and not text and empty_structured:
+                text = empty_structured
+            return text
+
+        def _excerpt_diff(text: str, other_text: str | None, *, max_chars: int) -> str:
+            if len(text) <= max_chars:
+                return text
+            if other_text is not None and other_text != text:
+                limit = min(len(text), len(other_text))
+                first_diff = 0
+                while first_diff < limit and text[first_diff] == other_text[first_diff]:
+                    first_diff += 1
+                if first_diff >= max_chars - 30:
+                    start = max(0, first_diff - 24)
+                    if start > 0:
+                        space = text.find(" ", start, min(len(text), first_diff))
+                        if space != -1 and first_diff - (space + 1) >= 10:
+                            start = space + 1
+                        avail = max_chars - 1
+                        window = text[start:]
+                        if len(window) > avail:
+                            window = window[: avail - 1].rstrip() + "…"
+                        return "…" + window
+            return text[: max_chars - 1].rstrip() + "…"
+
         def _format_brief_values(
-            raw: Any, *, max_fields: int = 6, max_chars: int = 180, empty_structured: str = ""
+            raw: Any,
+            *,
+            compare_raw: Any = None,
+            max_fields: int = 6,
+            max_chars: int = 180,
+            empty_structured: str = "",
+            compare_empty_structured: str = "",
         ) -> str:
             if not isinstance(raw, Mapping) or not raw:
                 return ""
+            compare_map = compare_raw if isinstance(compare_raw, Mapping) else {}
             items: list[str] = []
             for key, value in list(raw.items())[:max_fields]:
                 key_str = str(key)
                 value_str = str(value)
-                is_structured = key_str.startswith(("measurements:", "proposals:"))
                 label = _brief_field_label(key_str, value_override=value_str if value_str.strip() else None)
-                if is_structured and " | " in value_str:
-                    head_part, rest_part = value_str.split(" | ", 1)
-                    if len(head_part.strip()) <= 60:
-                        value_str = rest_part
-                text = " ".join(value_str.split())
-                if is_structured and not text and empty_structured:
-                    text = empty_structured
-                if len(text) > max_chars:
-                    text = text[: max_chars - 1].rstrip() + "…"
+                text = _normalize_brief_text(key_str, value_str, empty_structured=empty_structured)
+                other_text: str | None = None
+                if key_str in compare_map:
+                    other_text = _normalize_brief_text(
+                        key_str, compare_map[key_str], empty_structured=compare_empty_structured
+                    )
+                text = _excerpt_diff(text, other_text, max_chars=max_chars)
                 items.append(f"{label}: {text}")
             if len(raw) > max_fields:
                 items.append(f"+{len(raw) - max_fields} more")
             return "; ".join(items)
 
-        now_text = _format_brief_values(brief.get("now"), empty_structured="(none)")
-        planned_text = _format_brief_values(brief.get("you_planned"), empty_structured="(removed)")
+        now_text = _format_brief_values(
+            brief.get("now"),
+            compare_raw=brief.get("you_planned"),
+            empty_structured="(none)",
+            compare_empty_structured="(removed)",
+        )
+        planned_text = _format_brief_values(
+            brief.get("you_planned"),
+            compare_raw=brief.get("now"),
+            empty_structured="(removed)",
+            compare_empty_structured="(none)",
+        )
         effects: list[str] = []
         if summary_text:
             effects.append(f"What changed: {summary_text}")
@@ -1041,6 +1097,10 @@ class GatewayAccessInbox:
             effects.append(f"Current values: {now_text}")
         if planned_text:
             effects.append(f"Planned change: {planned_text}")
+        if now_text and planned_text and now_text == planned_text:
+            effects.append(
+                "Note: Current values and Planned change differ beyond the shown excerpt; read the full record."
+            )
         if case.record_key and case.record_key != item_label:
             effects.append(f"Item: {item_label} ({case.record_key})")
         elif case.record_key:

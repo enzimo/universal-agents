@@ -1,5 +1,5 @@
 {
-  "protocol": "1.8",
+  "protocol": "1.9",
   "kind": "host.renew",
   "message_id": "01928f3a-7b2c-7708-8000-000000000708",
   "idempotency_key": "host.renew:QPPtX4Jr0fA1-evdxTAh65RCbgMMAIZAm9ThFOqFmHE",
@@ -36,9 +36,9 @@
         "key_id": "test-lead-key-2",
         "public_key": "bI0UsEdZPXEX3ERZV9i91ncsMD0GQpf9yOMpkn03C9o"
       },
-      "proof": "fTU-kB7cLOUQ0HZ0o6x1c4cEoTsZnIoHrjpxy41TQHr7xLVbMnLWb-IZSkcUgM7kEjzqZ1pPfVT9sqNPXEDFBg"
+      "proof": "3hUEInxvIvWZt1qPqMAYftpwi2rG_tDOmwWjuYZBfWuiPsR9lgUDfuYMJzobWMZH14R2HrZlGP2NtEeZULrRCA"
     }
   },
-  "body_digest": "QXJnMcbUDBupkC2SS5VNtEk4DBfD-SX0OdBK5XW_G4E",
-  "signature": "G-34FUMujpphPN5oWeXYncm_1MK-sgYPUhja4I5lOMy-jibgphRFgSmYoHTqNErj0BDDhqqFqU5KIco1gs2CBA"
+  "body_digest": "8u7T6WGnTTEzV6YLu_9t51WSiBvtn85c7byd-k-jo-Q",
+  "signature": "JPkILtxtDoK35wGptnwPXxxVkwA0fln6APoAglOV5uUr4Bij_s7G1PSrgSRlYcqau64jgLmF7vo3RB3WdRCfBA"
 }

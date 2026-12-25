@@ -1,5 +1,5 @@
 {
-  "protocol": "1.8",
+  "protocol": "1.9",
   "kind": "access.resolved",
   "message_id": "01928f3a-7b2c-733c-8000-00000000033c",
   "idempotency_key": "access.resolved:lbYr6jS60u5iuWvDx4CPfg7Rri98AGOmCcd7KH5K6bY",
@@ -50,5 +50,5 @@
     "note": "Tuesday is right; I moved it by mistake."
   },
   "body_digest": "YCIluQ1vmemRIzGvNAFMmh_o38Vo5rvLAO4LdlWZHAY",
-  "signature": "jlHPgD8T3kKuIPuDGnfTZaRFmG24AjhGMJRHIJquQYmYhCwBMGYKRRCQm2OCfzG4EJDm0o-80rxkZHbnFHePAw"
+  "signature": "Xhf-wsA_XLnmQBcRp_G5a2KYIiVTho5EVPR_hnxZkuDw0Wcl-Ct3Oxorj8748uMWy01LdCxI4rCS-LeHn8YXAg"
 }

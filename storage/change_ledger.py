@@ -106,6 +106,7 @@ from custom_messages.wire.authority_bindings import (
     AuthorityTokenRecord,
     is_schedule_permit_binding,
 )
+from custom_messages.contracts.common_v1 import CALENDAR_DATE_PATTERN
 from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
 from custom_messages.enums import ChangeRecordKind, ChangeRefusal, ProgressState
 from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
@@ -118,6 +119,7 @@ from storage.change_ledger_schema import (
     CHANGE_REQUESTS_TITLE_COLUMN,
     CHANGE_REVIEWS_TABLE,
     LAST_ACTIVITY_MAX_CHARS,
+    OLDER_ENTRY_FIELDS,
     OPENED_BY_CONFLICT,
     REQUEST_TITLE_MAX_CHARS,
     RequestState,
@@ -1569,9 +1571,10 @@ def _counted_changes(
 ) -> list[_CountedChange]:
     """Changes to the record after ``after`` that may count against this request, oldest first.
 
-    Excludes fieldless ``APPEND`` rows (knowledge notes); field-scoped ``APPEND`` rows are
-    returned with ``change_type=ChangeType.APPEND`` so ``check_change`` counts them only
-    against an overlapping ``CHANGE``.
+    Excludes fieldless ``APPEND`` rows (knowledge notes) and upgraded 0.9 ``APPEND`` rows
+    carrying ``OLDER_ENTRY_FIELDS`` (``["*"]``); field-scoped ``APPEND`` rows are returned
+    with ``change_type=ChangeType.APPEND`` so ``check_change`` counts them only against an
+    overlapping ``CHANGE``.
     """
 
     p = dialect.bind
@@ -1581,7 +1584,7 @@ def _counted_changes(
         SELECT position, writer_kind, person_id, changed_fields, changed_at_utc, change_type FROM change_ledger
         WHERE team_id={p} AND record_kind={p} AND record_key={p} AND position > {p}
           AND writer_kind IN ({writers}) AND request_id <> {p}
-          AND (change_type <> {p} OR changed_fields <> '[]') AND checked = 1
+          AND (change_type <> {p} OR (changed_fields <> '[]' AND changed_fields <> {p})) AND checked = 1
         ORDER BY position
         """,
         (
@@ -1592,6 +1595,7 @@ def _counted_changes(
             *(kind.value for kind in COUNTED_WRITERS),
             writer.request_id,
             ChangeType.APPEND.value,
+            OLDER_ENTRY_FIELDS,
         ),
     ).fetchall()
     return [
@@ -1774,7 +1778,7 @@ def unnoticed_changes(
             WHERE l.position > {floor_fn}({p}, COALESCE(r.reviewed_position, 0), COALESCE(r.noticed_position, 0))
               AND l.writer_kind IN ({writers})
               AND l.request_id <> {p}
-              AND (l.change_type <> {p} OR l.changed_fields <> '[]')
+              AND (l.change_type <> {p} OR (l.changed_fields <> '[]' AND l.changed_fields <> {p}))
               AND l.checked = 1
         )
         SELECT record_kind, record_key, position, writer_kind, person_id,
@@ -1796,6 +1800,7 @@ def unnoticed_changes(
             *writer_values,
             request_id,
             ChangeType.APPEND.value,
+            OLDER_ENTRY_FIELDS,
         ),
     ).fetchall()
     results: list[UnnoticedChange] = []
@@ -1852,12 +1857,27 @@ def advance_noticed_positions(
         )
 
 
+def _measurement_point_parent(field_key: str) -> str | None:
+    """Return ``measurements:<id>`` when ``field_key`` is ``measurements:<id>:<YYYY-MM-DD>``, else None.
+
+    Record IDs may themselves contain colons (for example ``lat`` and ``lat:p95``), so only a
+    trailing ISO calendar date under ``measurements:`` defines a parent/child scope (C21).
+    """
+
+    if not field_key.startswith("measurements:"):
+        return None
+    parent, sep, suffix = field_key.rpartition(":")
+    if not sep or parent == "measurements" or not CALENDAR_DATE_PATTERN.match(suffix):
+        return None
+    return parent
+
+
 def _field_overlaps(left: str, right: str) -> bool:
-    """True when two ledger field keys refer to the same field or a parent/child scope (``a`` and ``a:...``)."""
+    """True when two ledger field keys refer to the same field or a measurement series/point parent-child pair."""
 
     if left == right or left == ALL_FIELDS or right == ALL_FIELDS:
         return True
-    return right.startswith(f"{left}:") or left.startswith(f"{right}:")
+    return _measurement_point_parent(right) == left or _measurement_point_parent(left) == right
 
 
 def _overlapping_fields(planned: frozenset[str], others: list[_CountedChange]) -> frozenset[str]:
@@ -1910,14 +1930,13 @@ def _record_label(change: PlannedChange) -> str:
 
 
 def _lookup_current_value(current: Mapping[str, str], name: str) -> str | None:
-    """Look up ``name`` in ``current``, falling back to its parent scope key (e.g. ``measurements:<id>``)."""
+    """Look up ``name`` in ``current``, falling back to its measurement series key when ``name`` is a point key."""
 
     if name in current:
         return current[name]
-    if ":" in name:
-        parent = name.rsplit(":", 1)[0]
-        if parent in current:
-            return current[parent]
+    parent = _measurement_point_parent(name)
+    if parent is not None and parent in current:
+        return current[parent]
     return None
 
 
