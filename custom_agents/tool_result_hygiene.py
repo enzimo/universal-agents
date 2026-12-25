@@ -218,16 +218,6 @@ def parse_managed_replacement(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def is_managed_replacement(text: str) -> bool:
-    """Whether ``text`` is already a managed offload or filter replacement payload."""
-
-    parsed = parse_managed_replacement(text)
-    return bool(
-        isinstance(parsed, dict)
-        and (parsed.get("offloaded_tool_result") or parsed.get("filtered_tool_result"))
-    )
-
-
 def merged_filter_config(filters: Optional[Mapping[str, Any]], name: str) -> Dict[str, Any]:
     """Merge an operator filter override over the built-in default for ``name``."""
 
@@ -292,7 +282,7 @@ def classify_tool_result_text(
     whole.
     """
 
-    if not text or is_managed_replacement(text):
+    if not text:
         return None
     token_count = text_tokens if text_tokens is not None else estimate_tokens(text)
     normalized = text[:_CLASSIFY_SCAN_CHARS]
@@ -905,7 +895,6 @@ __all__ = [
     "SEMANTIC_HYGIENE_FILTERS",
     "build_hygiene_replacement_payload",
     "classify_tool_result_text",
-    "is_managed_replacement",
     "merged_filter_config",
     "parse_managed_replacement",
     "positive_int",

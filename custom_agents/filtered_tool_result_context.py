@@ -8,6 +8,7 @@ import logging
 import math
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from strands.agent.conversation_manager.conversation_manager import ConversationManager
@@ -595,7 +596,7 @@ class FilteredToolResultConversationManager(ConversationManager):
             if block.message_index < oldest_allowed_index
             and (not require_seen or block.tool_use_id in self._seen_tool_result_ids)
             and block.tool_use_id not in skip_tool_result_ids
-            and self._artifact_only_reduction_worthwhile(block.text)
+            and self._artifact_only_reduction_worthwhile(block.text, tool_use_id=block.tool_use_id)
         ]
         # Results the model already read go first, largest first; results it
         # has not read are shrunk only when that is still not enough.
@@ -630,7 +631,14 @@ class FilteredToolResultConversationManager(ConversationManager):
             if self._message_token_count(messages) <= target_tokens:
                 return reduced_count
             text = block.text
-            artifact_path = self._artifact_path_from_replacement(text)
+            verified_metadata = self._verified_replacement_metadata(
+                text, tool_use_id=block.tool_use_id
+            )
+            artifact_path = (
+                str(verified_metadata["artifact_manifest_path"])
+                if verified_metadata is not None
+                else None
+            )
             if artifact_path is None:
                 artifact_path = self._write_artifact(
                     agent=agent,
@@ -639,7 +647,12 @@ class FilteredToolResultConversationManager(ConversationManager):
                     filter_name="artifact_only_context_reduction",
                     text=text,
                 )
-            existing_metadata = self._replacement_metadata(text)
+            raw_original_chars = (
+                verified_metadata.get("original_chars") if isinstance(verified_metadata, dict) else None
+            )
+            raw_original_tokens = (
+                verified_metadata.get("original_tokens") if isinstance(verified_metadata, dict) else None
+            )
             replacement = self._build_replacement_text(
                 filter_name="artifact_only_context_reduction",
                 reason=reason,
@@ -647,13 +660,13 @@ class FilteredToolResultConversationManager(ConversationManager):
                 artifact_path=artifact_path,
                 artifact_only=True,
                 original_chars=(
-                    int(existing_metadata.get("original_chars"))
-                    if isinstance(existing_metadata, dict) and existing_metadata.get("original_chars")
+                    raw_original_chars
+                    if isinstance(raw_original_chars, int) and not isinstance(raw_original_chars, bool) and raw_original_chars > 0
                     else None
                 ),
                 original_tokens=(
-                    int(existing_metadata.get("original_tokens"))
-                    if isinstance(existing_metadata, dict) and existing_metadata.get("original_tokens")
+                    raw_original_tokens
+                    if isinstance(raw_original_tokens, int) and not isinstance(raw_original_tokens, bool) and raw_original_tokens > 0
                     else None
                 ),
             )
@@ -936,20 +949,39 @@ class FilteredToolResultConversationManager(ConversationManager):
         )
         return json.dumps(payload, indent=2, sort_keys=True)
 
-    def _artifact_path_from_replacement(self, text: str) -> Optional[str]:
-        parsed = self._replacement_metadata(text)
-        if isinstance(parsed, dict) and parsed.get("artifact_manifest_path"):
-            return str(parsed["artifact_manifest_path"])
-        return None
+    def _verified_replacement_metadata(
+        self, text: str, *, tool_use_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Return parsed replacement metadata only when its manifest exists under artifact_root for ``tool_use_id``."""
 
-    @staticmethod
-    def _replacement_metadata(text: str) -> Optional[Dict[str, Any]]:
-        return parse_managed_replacement(text)
+        parsed = parse_managed_replacement(text)
+        if not isinstance(parsed, dict):
+            return None
+        raw_path = parsed.get("artifact_manifest_path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+        expected_tool_use_id = str(tool_use_id or "").strip()
+        if not expected_tool_use_id:
+            return None
+        raw_root = getattr(self.storage, "artifact_root", None)
+        if not isinstance(raw_root, (str, Path)):
+            return None
+        try:
+            artifact_root = Path(raw_root).expanduser().resolve(strict=False)
+            candidate = Path(raw_path).expanduser().resolve(strict=False)
+            if not candidate.is_relative_to(artifact_root) or not candidate.is_file():
+                return None
+            manifest = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(manifest, dict) or str(manifest.get("tool_use_id") or "") != expected_tool_use_id:
+            return None
+        return parsed
 
-    def _artifact_only_reduction_worthwhile(self, text: str) -> bool:
+    def _artifact_only_reduction_worthwhile(self, text: str, *, tool_use_id: str) -> bool:
         if self.estimate_tokens(text) > 250:
             return True
-        parsed = parse_managed_replacement(text)
+        parsed = self._verified_replacement_metadata(text, tool_use_id=tool_use_id)
         return bool(
             isinstance(parsed, dict)
             and (parsed.get("filtered_tool_result") or parsed.get("offloaded_tool_result"))
