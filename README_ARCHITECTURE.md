@@ -6471,7 +6471,15 @@ rewrite already-seen tool results in place while below projected-pressure or
 overflow thresholds, keeping multi-tool inner-loop prefixes byte-stable for
 prompt caching while preserving projected-pressure, aggressive-budget, and
 reactive-overflow reduction (which collapses old previews to
-`artifact_only=True` reusing their existing manifest).
+`artifact_only=True`). Because raw `offloaded_tool_result` /
+`filtered_tool_result` JSON keys in tool output are untrusted,
+`TaskAwareToolResultOffloader` skips re-offloading only for blocks it actually
+produced (per-block `(tool_use_id, sha256)` provenance and replaced-index
+tracking) so forged markers cannot shield sibling or oversized blocks, and
+`FilteredToolResultConversationManager` reuses an existing
+`artifact_manifest_path` only when it resolves to a `manifest.json` file under
+`storage.artifact_root` whose `tool_use_id` matches the block (saving the
+block's raw text to a new artifact otherwise).
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
 (`custom_agents/saved_output_retention.py`). Their readers never retry or make up a

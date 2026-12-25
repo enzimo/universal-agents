@@ -969,10 +969,14 @@ class FilteredToolResultConversationManager(ConversationManager):
         try:
             artifact_root = Path(raw_root).expanduser().resolve(strict=False)
             candidate = Path(raw_path).expanduser().resolve(strict=False)
-            if not candidate.is_relative_to(artifact_root) or not candidate.is_file():
+            if (
+                candidate.name != "manifest.json"
+                or not candidate.is_relative_to(artifact_root)
+                or not candidate.is_file()
+            ):
                 return None
             manifest = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         if not isinstance(manifest, dict) or str(manifest.get("tool_use_id") or "") != expected_tool_use_id:
             return None

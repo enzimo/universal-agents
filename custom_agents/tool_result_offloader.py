@@ -376,9 +376,10 @@ class TaskAwareToolResultOffloader:
         self.task_manager = task_manager
         self.logger = logger_ or logger
         # Bounded per-offloader provenance set of (tool_use_id, sha256(block_text))
-        # for replacements produced by this offloader. Keeps _after_tool_call
-        # idempotent if a genuine offloaded result is re-passed through the hook
-        # without ever trusting raw JSON keys in untrusted tool output.
+        # for replacements produced by this offloader. No production caller repeats
+        # _after_tool_call on an already-replaced result today; this guards against
+        # repeated hook calls on genuine offloader outputs without trusting raw JSON
+        # keys in untrusted tool output.
         self._produced_replacements_lock = threading.Lock()
         self._produced_replacements: OrderedDict[tuple[str, str], None] = OrderedDict()
         self.storage = TaskAwareWorkspaceStorage(
@@ -450,8 +451,6 @@ class TaskAwareToolResultOffloader:
             return
         content = event.result.get("content") if isinstance(event.result, dict) else None
         if isinstance(content, list) and content and len(replaced_indices) == len(content):
-            return
-        if self._all_blocks_offloaded(event.result, tool_use_id=tool_use_id_key):
             return
 
         result_text = _safe_json_dumps(event.result)
@@ -778,9 +777,6 @@ class TaskAwareToolResultOffloader:
             return (tool_use_id, digest) in self._produced_replacements
 
     def _is_already_offloaded(self, result: Any, *, tool_use_id: str) -> bool:
-        return self._all_blocks_offloaded(result, tool_use_id=tool_use_id)
-
-    def _all_blocks_offloaded(self, result: Any, *, tool_use_id: str) -> bool:
         if not isinstance(result, dict):
             return False
         content = result.get("content")

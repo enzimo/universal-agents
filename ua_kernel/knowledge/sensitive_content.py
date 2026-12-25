@@ -108,6 +108,9 @@ _SSN_LABELLED_RE = re.compile(
     r"(?i)\b(?:ssn|social security(?: number| no\.?)?)\b\W{0,5}(?!000|666|9\d\d)\d{3}(?!00)\d{2}(?!0000)\d{4}\b"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
+_HEX_ID_LENGTHS = frozenset({16, 32, 40, 64})
+_LOWER_HEX_WITH_LETTER_RE = re.compile(r"(?=.*[a-f])[0-9a-f]+")
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b")
 # Review rules (team space).
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
@@ -219,12 +222,53 @@ def _secret_value_findings(text: str) -> Iterator[ContentFinding]:
             yield _finding(text, "password", "a password in a connection address", match.start("value"))
 
 
+def _is_hex_id_or_uuid_card_false_positive(text: str, match: re.Match[str]) -> bool:
+    """Return True only when a card-regex match is embedded in a lowercase hex digest/ID or full UUID.
+
+    Keeps real payment cards with adjacent letters or JSON escapes (e.g. ``visa4111...``,
+    ``4111...CVV123``, ``...\\n4111...``) blocked while preventing false positives on
+    random hex IDs (length 16, 32, 40, or 64 with at least one ``a-f``) and RFC 4122 UUIDs.
+    """
+
+    start, end = match.start(), match.end()
+    length = len(text)
+
+    # Full lowercase UUID check (spans hyphenated hex segments).
+    uuid_start = start
+    while uuid_start > 0 and (text[uuid_start - 1].isascii() and (text[uuid_start - 1].isalnum() or text[uuid_start - 1] == "-")):
+        uuid_start -= 1
+    uuid_end = end
+    while uuid_end < length and (text[uuid_end].isascii() and (text[uuid_end].isalnum() or text[uuid_end] == "-")):
+        uuid_end += 1
+    if (uuid_start == 0 or text[uuid_start - 1] != "\\") and _UUID_RE.fullmatch(text[uuid_start:uuid_end]):
+        return True
+
+    # Separator-free lowercase hex ID/digest check (e.g. ask_<16hex>, md5, sha1, sha256).
+    raw = match.group(0)
+    if not raw.isdigit():
+        return False
+    hex_start = start
+    while hex_start > 0 and text[hex_start - 1].isascii() and text[hex_start - 1].isalnum():
+        hex_start -= 1
+    hex_end = end
+    while hex_end < length and text[hex_end].isascii() and text[hex_end].isalnum():
+        hex_end += 1
+    if hex_start > 0 and text[hex_start - 1] == "\\":
+        return False
+    token = text[hex_start:hex_end]
+    return len(token) in _HEX_ID_LENGTHS and _LOWER_HEX_WITH_LETTER_RE.fullmatch(token) is not None
+
+
 def _account_number_findings(text: str) -> Iterator[ContentFinding]:
     """Card numbers and IBANs, confirmed by their check digits."""
 
     for match in _CARD_CANDIDATE_RE.finditer(text):
         digits = re.sub(r"\D", "", match.group(0))
-        if _card_brand_ok(digits) and _luhn_ok(digits):
+        if (
+            _card_brand_ok(digits)
+            and _luhn_ok(digits)
+            and not _is_hex_id_or_uuid_card_false_positive(text, match)
+        ):
             yield _finding(text, "payment_card", "a payment card number", match.start())
     for match in _IBAN_RE.finditer(text):
         if _iban_ok(match.group(0)):
@@ -347,6 +391,7 @@ class SensitiveContentRules:
                         (digits := re.sub(r"\D", "", m.group(0)))
                         and _card_brand_ok(digits)
                         and _luhn_ok(digits)
+                        and not _is_hex_id_or_uuid_card_false_positive(current, m)
                     )
                     else m.group(0)
                 ),

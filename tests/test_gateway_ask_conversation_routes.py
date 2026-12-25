@@ -1033,6 +1033,72 @@ async def test_new_ask_conversation_sensitive_content_blocked_patterns_multi_ret
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_key", "expected_thread_id"),
+    [
+        ("session_seed_107559", "ask_a8a4142817261585"),
+        ("session_seed_241126", "ask_2436258448294987"),
+    ],
+    ids=["hex_bounded_card_thread_id", "all_digit_card_thread_id"],
+)
+async def test_new_ask_conversation_does_not_fail_sensitive_content_on_generated_card_like_thread_ids(
+    tmp_path: Path,
+    session_key: str,
+    expected_thread_id: str,
+) -> None:
+    from ua_kernel.gateway_domain.transcript import (
+        TRANSCRIPT_CHANNEL_WEBSITE,
+        TRANSCRIPT_CHAT_WEB,
+    )
+
+    stack = _build_ask_stack(tmp_path / expected_thread_id)
+    conv_id = "conversation_id_a1b2c3d4e5f6"
+    stack.store.create_session(
+        session_key=session_key,
+        conversation_id=conv_id,
+        manager_agent_id="lead_1",
+        channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=TRANSCRIPT_CHAT_WEB,
+        owner_canonical_user_id="alice",
+        session_alias="Ask · Knowledge",
+    )
+    _append_msg(
+        stack.store,
+        owner="alice",
+        session_key=session_key,
+        conversation_id=conv_id,
+        role=TRANSCRIPT_ROLE_USER,
+        content="What is our deployment checklist?",
+        created_at_utc="2026-12-18T18:00:00Z",
+    )
+    _append_msg(
+        stack.store,
+        owner="alice",
+        session_key=session_key,
+        conversation_id=conv_id,
+        role=TRANSCRIPT_ROLE_ASSISTANT,
+        content="Check the staging smoke tests before rollout.",
+        created_at_utc="2026-12-18T18:01:00Z",
+    )
+
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": session_key},
+            headers=hdrs,
+        )
+        assert resp.status == 200, await resp.text()
+        body = await resp.json()
+        assert body["saved"] is True
+        saved_page = _read_saved(stack, body["saved_page"])
+        meta = validate_ask_conversation_front_matter(saved_page.body)
+        assert meta.thread_id == expected_thread_id
+        assert "Check the staging smoke tests before rollout." in saved_page.body
+
+
+@pytest.mark.asyncio
 async def test_ask_history_returns_newest_25_conversations_not_parts(tmp_path: Path) -> None:
     # Low max_body_chars forces a 3-part conversation while a short conversation stays 1-part (C09).
     stack = _build_ask_stack(tmp_path, max_body_chars=1_000)
