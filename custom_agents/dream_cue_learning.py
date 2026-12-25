@@ -1,10 +1,14 @@
 """Closed-loop word-only cue harvesting and optional int8 embedding quantization for Dream recall.
 
 Invariants:
-- Word-only cues: harvested terms are strictly single lowercase words (no phrases,
-  no spaces), redacted via ``ua_kernel.redaction.redact_text``, stripped of URLs,
-  emails, paths, UUIDs, inline key/value assignments, and high-entropy secret-like
-  tokens.
+- Word-only cues: harvested terms are strictly single lowercase Unicode words (no phrases,
+  no spaces), redacted via ``ua_kernel.redaction.redact_text``, stripped of secret phrases,
+  URLs, emails, paths, UUIDs, inline assignments, and high-entropy or mixed-case random
+  chunks evaluated in their original case BEFORE any punctuation splitting.
+- Rarity-ranked selection: candidates are filtered against common everyday words and ranked
+  by rarity across the person's existing topics (document frequency ascending, then length
+  descending, then lexical tie-break) so distinctive domain words survive rather than
+  filler words.
 - Anti-poisoning: tainted text (``external_content_tainted=True``) yields zero cues.
 - True deletion: zero vector blending or centroid mutation; cues live exclusively as
   episode-anchored rows in ``dream_topic_cues`` with ``(source_conversation_id,
@@ -16,11 +20,12 @@ Invariants:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import math
 import re
 import struct
 from typing import Optional
+import unicodedata
 
 from storage.dream_topic_repository import (
     DreamCueInput,
@@ -42,123 +47,79 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|token|secret|password|passwd|pwd|bearer|auth|credential|session|private[_-]?key)\s*[:=]\s*\S+"
+    r"(?i)\b(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|pwd|pass[_-]?phrase|bearer|auth|credential|session|private[_-]?key)\s*[:=]\s*\S+"
+)
+_SECRET_PHRASE_RE = re.compile(
+    r"(?i)\b(?:pass\s+phrase|passphrase|password|passwd|secret(?:\s+key)?|api\s+key|access\s+key|auth\s+token|bearer\s+token|private\s+key)\s+(?:is|was|are|equals)\s+['\"]?\S+['\"]?"
 )
 _HEX_HASH_RE = re.compile(r"\b(?:0x)?[0-9a-f]{12,}\b", re.IGNORECASE)
-_CUE_WORD_RE = re.compile(r"\b[a-z][a-z0-9_-]{3,23}\b")
 _TRAILING_VERSION_RE = re.compile(r"^[a-z]+(?:[-_]?[0-9]{1,3})$")
 _SECRET_PREFIXES = ("sk-", "sk_", "ghp_", "gho_", "glpat-", "xox", "aiza", "akia", "eyj")
+_BASE64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+_DOTTED_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}$")
+_OUTER_PUNCT = "\"'`()[]{}<>.,;:!?"
 
-_CUE_STOPWORDS = frozenset(
+_COMMON_STOPWORDS = frozenset(
     {
-        "about",
-        "actually",
-        "after",
-        "again",
-        "also",
-        "always",
-        "answer",
-        "because",
-        "been",
-        "before",
-        "being",
-        "between",
-        "check",
-        "conversation",
-        "could",
-        "current",
-        "details",
-        "discuss",
-        "discussed",
-        "doing",
-        "earlier",
-        "every",
-        "from",
-        "going",
-        "great",
-        "have",
-        "hello",
-        "here",
-        "into",
-        "issue",
-        "just",
-        "keep",
-        "know",
-        "last",
-        "later",
-        "like",
-        "look",
-        "make",
-        "maybe",
-        "more",
-        "most",
-        "need",
-        "next",
-        "note",
-        "notes",
-        "only",
-        "other",
-        "ours",
-        "over",
-        "please",
-        "previous",
-        "problem",
-        "question",
-        "really",
-        "redacted",
-        "remember",
-        "same",
-        "shall",
-        "should",
-        "since",
-        "some",
-        "something",
-        "sounds",
-        "start",
-        "status",
-        "still",
-        "stuff",
-        "such",
-        "sure",
-        "take",
-        "tell",
-        "than",
-        "thank",
-        "thanks",
-        "that",
-        "their",
-        "them",
-        "then",
-        "there",
-        "these",
-        "they",
-        "thing",
-        "things",
-        "think",
-        "this",
-        "those",
-        "thread",
-        "time",
-        "today",
-        "tomorrow",
-        "topic",
-        "under",
-        "update",
-        "using",
-        "very",
-        "want",
-        "were",
-        "what",
-        "when",
-        "where",
-        "which",
-        "while",
-        "with",
-        "work",
-        "working",
-        "would",
-        "yesterday",
-        "your",
+        "about", "actually", "after", "afternoon", "again", "against", "almost", "already",
+        "also", "alternative", "although", "always", "another", "answer", "anything", "anywhere",
+        "application", "approach", "around", "because", "become", "becomes", "before", "beginning",
+        "behavior", "behind", "being", "believe", "below", "between", "business", "calendar",
+        "cannot", "category", "certain", "certainly", "change", "changed", "changes", "check",
+        "checking", "clear", "clearly", "come", "coming", "common", "communication", "company",
+        "compare", "complete", "completed", "complicated", "concerning", "configuration", "confirm",
+        "confirmed", "consider", "continue", "conversation", "could", "create", "created", "current",
+        "currently", "customer", "customers", "decision", "decisions", "default", "definitely",
+        "delete", "deleted", "describe", "detail", "details", "development", "different", "direct",
+        "discuss", "discussed", "discussion", "document", "documentation", "doing", "during",
+        "earlier", "easily", "either", "enable", "enabled", "enough", "ensure", "environment",
+        "especially", "evening", "every", "everybody", "everyone", "everything", "everywhere",
+        "exactly", "example", "existing", "expect", "expected", "experience", "explain", "explanation",
+        "feature", "feedback", "figure", "finally", "finish", "finished", "first", "follow",
+        "following", "format", "forward", "found", "friday", "from", "general", "generally",
+        "getting", "given", "going", "great", "handle", "happen", "happened", "have", "having",
+        "hello", "helpful", "here", "however", "identify", "ignore", "immediately", "impact",
+        "implementation", "important", "improve", "include", "including", "increase", "information",
+        "instead", "interest", "internal", "into", "investigate", "involve", "issue", "issues",
+        "just", "keep", "keeping", "know", "knowing", "large", "last", "later", "least", "length",
+        "letter", "like", "likely", "little", "long", "look", "looking", "make", "making", "manage",
+        "management", "many", "matter", "maybe", "meaning", "mention", "mentioned", "message",
+        "messages", "method", "might", "minute", "minutes", "missing", "moment", "monday", "month",
+        "more", "morning", "most", "mostly", "much", "must", "myself", "need", "needed", "neither",
+        "never", "next", "normal", "note", "notes", "nothing", "notice", "number", "object",
+        "obviously", "office", "often", "only", "operations", "option", "options", "order",
+        "organization", "original", "other", "others", "otherwise", "ours", "outside", "over",
+        "overall", "particular", "people", "percent", "performance", "perhaps", "period", "person",
+        "personal", "phrase", "picture", "place", "plan", "planning", "please", "point", "points",
+        "policy", "position", "possible", "possibly", "practice", "prefer", "prepare", "present",
+        "pretty", "prevent", "previous", "previously", "primary", "priority", "private", "probably",
+        "problem", "problems", "process", "produce", "product", "project", "projects", "proper",
+        "provide", "public", "purpose", "quality", "question", "questions", "quickly", "quite",
+        "rather", "really", "reason", "receive", "recent", "recently", "recommendation", "record",
+        "records", "redacted", "reduce", "refer", "reference", "regarding", "regular", "related",
+        "release", "remain", "remember", "remind", "remove", "removed", "repeat", "replace",
+        "report", "request", "require", "required", "requirements", "research", "resolve", "resolved",
+        "resource", "respect", "respond", "response", "result", "results", "return", "review",
+        "reviewed", "right", "running", "same", "sample", "saturday", "schedule", "search", "second",
+        "section", "secure", "security", "seem", "seems", "select", "selected", "sending", "separate",
+        "series", "serious", "service", "services", "session", "setting", "settings", "several",
+        "shall", "shared", "short", "should", "show", "showing", "similar", "simple", "simply",
+        "since", "single", "situation", "slightly", "small", "smaller", "solution", "some",
+        "somebody", "someone", "something", "sometimes", "somewhere", "sounds", "source", "special",
+        "specific", "standard", "start", "started", "starting", "statement", "status", "still",
+        "storage", "strategy", "strong", "structure", "stuff", "subject", "submit", "success",
+        "such", "suggestion", "summary", "sunday", "support", "suppose", "sure", "switch", "system",
+        "systems", "take", "taking", "talk", "talking", "target", "tell", "testing", "than", "thank",
+        "thanks", "that", "their", "them", "then", "there", "therefore", "these", "they", "thing",
+        "things", "think", "thinking", "this", "those", "though", "thought", "thread", "three",
+        "through", "thursday", "time", "today", "together", "tomorrow", "topic", "towards",
+        "tracking", "trying", "tuesday", "typical", "unable", "under", "understand", "understanding",
+        "unless", "unlike", "until", "update", "updated", "updates", "upload", "useful", "using",
+        "usually", "validate", "value", "values", "various", "verify", "version", "versus", "very",
+        "waiting", "want", "wanted", "warning", "wednesday", "week", "weekly", "welcome", "well",
+        "were", "what", "whatever", "when", "whenever", "where", "whereas", "whether", "which",
+        "while", "whole", "whose", "will", "with", "within", "without", "work", "worked", "worker",
+        "working", "would", "writing", "written", "year", "yesterday", "your", "yourself",
     }
 )
 
@@ -173,46 +134,111 @@ def shannon_entropy(token: str) -> float:
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
-def is_high_entropy_or_secret_like(word: str) -> bool:
-    """Return True if ``word`` looks like a credential, hash, random ID, or high-entropy token."""
+def _is_nonspaced_script_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        (0x3040 <= code <= 0x30FF)
+        or (0x3400 <= code <= 0x4DBF)
+        or (0x4E00 <= code <= 0x9FFF)
+        or (0xAC00 <= code <= 0xD7AF)
+        or (0x0E00 <= code <= 0x0E7F)
+    )
 
-    clean = str(word or "").strip().casefold()
-    if not clean or len(clean) < 4 or len(clean) > 24:
+
+def _case_transitions(chunk: str) -> int:
+    return sum(
+        1
+        for a, b in zip(chunk, chunk[1:])
+        if a.isalpha() and b.isalpha() and a.isupper() != b.isupper()
+    )
+
+
+def _digit_alpha_transitions(chunk: str) -> int:
+    return sum(
+        1
+        for a, b in zip(chunk, chunk[1:])
+        if (a.isdigit() != b.isdigit()) and (a.isalnum() and b.isalnum())
+    )
+
+
+def _is_secret_or_random_chunk(chunk: str) -> bool:
+    """Inspect a whole whitespace-delimited chunk in original case BEFORE splitting on '/', '+', '.'."""
+
+    if not chunk:
+        return True
+    lower = chunk.casefold()
+    if lower.startswith(_SECRET_PREFIXES):
+        return True
+    if "://" in chunk or "@" in chunk or chunk.startswith(("/", "~/", "\\")):
+        return True
+
+    has_upper = any(c.isupper() for c in chunk)
+    has_lower = any(c.islower() for c in chunk)
+    has_digit = any(c.isdigit() for c in chunk)
+    case_swaps = _case_transitions(chunk)
+    da_swaps = _digit_alpha_transitions(chunk)
+    ent = shannon_entropy(chunk)
+
+    # Random mixed-case chunks (e.g. AWS keys, Base64 fragments, random tokens) have >= 4 case transitions.
+    if case_swaps >= 4:
+        return True
+    # Base64 / AWS secret key shape with '/' or '+' or '=': drop whole chunk before splitting!
+    if any(sym in chunk for sym in ("/", "+", "=")) and _BASE64_TOKEN_RE.match(chunk):
+        if len(chunk) >= 16 and (
+            (has_upper and has_lower)
+            or (has_digit and (has_upper or has_lower))
+            or ent >= 3.8
+        ):
+            return True
+    # Dotted JWT / signed token shape (header.payload.signature): drop whole chunk before splitting!
+    if _DOTTED_TOKEN_RE.match(chunk) and len(chunk) >= 18:
+        if (has_upper and has_lower) or has_digit or ent >= 3.6:
+            return True
+    # High-entropy mixed digit+letter random tokens of length >= 10.
+    if len(chunk) >= 10 and da_swaps >= 3:
+        return True
+    if len(chunk) >= 12 and has_upper and has_lower and has_digit and ent >= 3.2:
+        return True
+    return False
+
+
+def is_high_entropy_or_secret_like(word: str) -> bool:
+    """Return True if a single normalized word looks like a credential, hash, or random ID."""
+
+    clean = unicodedata.normalize("NFKC", str(word or "")).strip().casefold()
+    if not clean:
+        return True
+    has_nonspaced = any(_is_nonspaced_script_char(c) for c in clean)
+    min_len = 2 if has_nonspaced else 4
+    if len(clean) < min_len or len(clean) > 24:
         return True
     if clean.startswith(_SECRET_PREFIXES):
         return True
-    if clean in {"redacted", "password", "secret", "apikey", "bearer", "token"}:
+    if clean in {"redacted", "password", "passphrase", "secret", "apikey", "bearer", "token"}:
         return True
     digit_count = sum(1 for ch in clean if ch.isdigit())
     alpha_count = sum(1 for ch in clean if ch.isalpha())
-    if alpha_count < 3:
+    if not has_nonspaced and alpha_count < 3:
         return True
     if digit_count >= 4:
         return True
     if len(clean) >= 12 and all(ch in "0123456789abcdef" for ch in clean):
         return True
     entropy = shannon_entropy(clean)
-    # Mixed digit+letter random tokens (excluding simple versioned names like postgres-17 / oauth2).
     if digit_count >= 2 and len(clean) >= 8 and entropy >= 3.0 and not _TRAILING_VERSION_RE.match(clean):
         return True
-    # Long all-letter gibberish/encoded chunks exceed normal English/domain-word entropy.
-    if len(clean) >= 16 and entropy >= 3.6:
+    if not has_nonspaced and len(clean) >= 16 and entropy >= 3.6:
         return True
-    # Detect frequent digit/letter alternation characteristic of random IDs/secrets.
-    transitions = sum(
-        1
-        for a, b in zip(clean, clean[1:])
-        if (a.isdigit() != b.isdigit()) and (a.isalnum() and b.isalnum())
-    )
-    if transitions >= 3:
+    if _digit_alpha_transitions(clean) >= 3:
         return True
     return False
 
 
 def sanitize_text_for_cues(text: str) -> str:
-    """Strip secrets, URLs, emails, filesystem paths, UUIDs, and hex digests before cue extraction."""
+    """Strip secrets, secret phrases, URLs, emails, paths, UUIDs, and hex digests while keeping case."""
 
     cleaned = redact_text(str(text or ""))
+    cleaned = _SECRET_PHRASE_RE.sub(" ", cleaned)
     cleaned = _INLINE_SECRET_ASSIGN_RE.sub(" ", cleaned)
     cleaned = _URL_RE.sub(" ", cleaned)
     cleaned = _EMAIL_RE.sub(" ", cleaned)
@@ -223,6 +249,30 @@ def sanitize_text_for_cues(text: str) -> str:
     return cleaned
 
 
+def _extract_safe_words_from_chunk(chunk: str) -> list[str]:
+    """Split a safe non-secret chunk (e.g. 'nginx/envoy' or Cyrillic/CJK words) into lowercase word tokens."""
+
+    norm = unicodedata.normalize("NFKC", chunk).casefold()
+    words: list[str] = []
+    cur: list[str] = []
+
+    def _flush() -> None:
+        if not cur:
+            return
+        w = "".join(cur).strip("-_")
+        cur.clear()
+        if w:
+            words.append(w)
+
+    for ch in norm:
+        if ch.isalnum() or (ch in ("-", "_") and cur):
+            cur.append(ch)
+        else:
+            _flush()
+    _flush()
+    return words
+
+
 def harvest_word_cues(
     text: str,
     *,
@@ -231,13 +281,19 @@ def harvest_word_cues(
     origin: str = "confirmed",
     external_content_tainted: bool = False,
     existing_topic_tokens: Iterable[str] = (),
+    owner_term_doc_freq: Optional[Mapping[str, int]] = None,
     max_cues: int = 8,
     weight: Optional[float] = None,
 ) -> tuple[DreamCueInput, ...]:
     """Harvest redacted, high-entropy-filtered rare single-word cues from untainted user text.
 
-    Returns an empty tuple whenever ``external_content_tainted`` is True or source-turn
-    attribution is missing.
+    Evaluates every whitespace chunk in its original case before splitting punctuation
+    (so Base64/AWS/JWT secrets are rejected whole while ``nginx/envoy`` splits cleanly),
+    filters out common everyday words, and ranks surviving words by rarity across the
+    owner's topics (``owner_term_doc_freq`` ascending, then length descending, then
+    lexicographical order). Returns fewer than ``max_cues`` when fewer rare words exist,
+    and returns ``()`` whenever ``external_content_tainted`` is True or source attribution
+    is missing.
     """
 
     if external_content_tainted:
@@ -254,22 +310,33 @@ def harvest_word_cues(
         return ()
 
     cue_weight = float(weight) if weight is not None else (1.5 if clean_origin == "confirmed" else 1.0)
-    existing = {str(tok or "").strip().casefold() for tok in existing_topic_tokens if str(tok or "").strip()}
-    sanitized = sanitize_text_for_cues(text).casefold()
-    raw_words = _CUE_WORD_RE.findall(sanitized)
+    existing = {
+        unicodedata.normalize("NFKC", str(tok or "")).strip().casefold()
+        for tok in existing_topic_tokens
+        if str(tok or "").strip()
+    }
+    doc_freq = owner_term_doc_freq or {}
 
+    sanitized = sanitize_text_for_cues(text)
     candidates: set[str] = set()
-    for word in raw_words:
-        if word in _CUE_STOPWORDS:
+    for raw_chunk in sanitized.split():
+        chunk = raw_chunk.strip(_OUTER_PUNCT)
+        if not chunk or _is_secret_or_random_chunk(chunk):
             continue
-        if word in existing:
-            continue
-        if is_high_entropy_or_secret_like(word):
-            continue
-        candidates.add(word)
+        for word in _extract_safe_words_from_chunk(chunk):
+            if word in _COMMON_STOPWORDS:
+                continue
+            if word in existing:
+                continue
+            if is_high_entropy_or_secret_like(word):
+                continue
+            candidates.add(word)
 
-    # Prefer longer, more specific domain vocabulary; break ties alphabetically for determinism.
-    ranked = sorted(candidates, key=lambda w: (-len(w), w))[:safe_limit]
+    # Rank strictly by rarity in the owner's corpus first (0 DF = rarest), then length, then alphabetical.
+    ranked = sorted(
+        candidates,
+        key=lambda w: (int(doc_freq.get(w, 0)), -len(w), w),
+    )[:safe_limit]
     return tuple(
         DreamCueInput(
             cue_word=word,
@@ -345,7 +412,6 @@ def cosine_similarity_int8(
             return 0.0
         cos = float(_np.dot(q_arr, d_int) / d_norm)
         return max(-1.0, min(1.0, cos))
-    # Notice doc_scale cancels in cosine similarity (d = scale * q_int, ||d|| = scale * ||q_int||)!
     unpacked = struct.unpack(f"<{doc_dim}b", doc_bytes)
     dot = 0.0
     doc_norm_sq = 0.0

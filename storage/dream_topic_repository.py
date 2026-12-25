@@ -33,10 +33,11 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
-import re
 from typing import Any, Optional
+import unicodedata
 
 from id_generation import new_id
 from storage.config import StorageSettings
@@ -67,8 +68,6 @@ VALID_EDGE_RELATIONS = frozenset({"related", "depends_on", "split_from", "merged
 MAX_REDIRECT_HOPS = 16
 _BYTES_KEY = "$bytes"
 
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}")
-_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 _DREAM_STOPWORDS = frozenset(
     {
         "the",
@@ -293,7 +292,11 @@ class DreamOwnerRankerSnapshot:
 
 @dataclass(frozen=True)
 class DreamDecisionMutation:
-    """Decision statement passed to atomic episode commit or record_decision."""
+    """Decision statement passed to atomic episode commit or record_decision.
+
+    When ``action == 'retract'``, ``target_decision_text`` (if supplied) must match
+    the normalized stored ``decision_text`` of the decision being retracted.
+    """
 
     decision_key: str
     decision_text: str
@@ -328,6 +331,7 @@ class DreamEpisodeCommitResult:
     topic_id: Optional[str] = None
     episode_id: Optional[str] = None
     decision_ids: tuple[str, ...] = ()
+    unmatched_retraction_ids: tuple[str, ...] = ()
     cue_count: int = 0
     layer2_invalidated: bool = False
     index_version: Optional[DreamIndexVersion] = None
@@ -349,22 +353,111 @@ class DreamCleanupStats:
     touched_topic_ids: tuple[str, ...] = field(default_factory=tuple)
 
 
-def normalize_dream_slug(value: str, *, fallback: str = "topic") -> str:
-    """Normalize a topic slug or decision key to lowercase ASCII kebab/snake tokens."""
+def _is_nonspaced_script_char(ch: str) -> bool:
+    """Return True for CJK / Hangul / Thai code points written without word spaces."""
 
-    cleaned = _SLUG_CLEAN_RE.sub("-", str(value or "").strip().casefold()).strip("-")
-    if not cleaned:
+    code = ord(ch)
+    return (
+        (0x3040 <= code <= 0x30FF)  # Hiragana / Katakana
+        or (0x3400 <= code <= 0x4DBF)  # CJK Extension A
+        or (0x4E00 <= code <= 0x9FFF)  # CJK Unified Ideographs
+        or (0xAC00 <= code <= 0xD7AF)  # Hangul Syllables
+        or (0x0E00 <= code <= 0x0E7F)  # Thai
+    )
+
+
+def normalize_dream_slug(value: str, *, fallback: str = "topic") -> str:
+    """Normalize a Unicode topic slug or decision key without colliding non-Latin text into a generic fallback."""
+
+    normalized = unicodedata.normalize("NFKC", str(value or "")).strip().casefold()
+    if not normalized:
         return fallback
-    return cleaned[:64]
+    parts: list[str] = []
+    cur: list[str] = []
+    for ch in normalized:
+        if ch.isalnum():
+            cur.append(ch)
+        else:
+            if cur:
+                parts.append("".join(cur))
+                cur.clear()
+    if cur:
+        parts.append("".join(cur))
+    slug = "-".join(parts)[:64].strip("-")
+    if slug:
+        return slug
+    # Non-empty symbol/punctuation-only input gets a stable hash instead of a generic fallback collision.
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+    prefix = str(fallback or "id").strip() or "id"
+    return f"{prefix}-{digest}"[:64]
 
 
 def tokenize_dream_text(text: str) -> list[str]:
-    """Deterministic lowercase lexical tokenizer shared by pretokenized index text and BM25."""
+    """Deterministic Unicode-aware lowercase lexical tokenizer shared by pretokenized index text and BM25.
 
-    raw = str(text or "").casefold()
+    Supports Latin, Cyrillic, Greek, Arabic, Hebrew, Devanagari, and other space-delimited
+    scripts directly, and emits overlapping character pairs (bigrams) for non-spaced scripts
+    such as Chinese, Japanese, Korean, and Thai.
+    """
+
+    raw = unicodedata.normalize("NFKC", str(text or "")).casefold()
     if not raw.strip():
         return []
-    return [tok for tok in _TOKEN_RE.findall(raw) if tok not in _DREAM_STOPWORDS]
+
+    tokens: list[str] = []
+    cur: list[str] = []
+
+    def _flush() -> None:
+        if not cur:
+            return
+        word = "".join(cur).strip("-_")
+        cur.clear()
+        if not word:
+            return
+        if any(_is_nonspaced_script_char(c) for c in word):
+            # Split contiguous non-spaced script runs into overlapping bigrams; keep latin/alnum runs intact.
+            sub: list[str] = []
+            sub_is_cjk: Optional[bool] = None
+            for ch in word:
+                is_cjk = _is_nonspaced_script_char(ch)
+                if sub_is_cjk is None or is_cjk == sub_is_cjk:
+                    sub.append(ch)
+                    sub_is_cjk = is_cjk
+                else:
+                    _emit_run("".join(sub), bool(sub_is_cjk), tokens)
+                    sub = [ch]
+                    sub_is_cjk = is_cjk
+            if sub:
+                _emit_run("".join(sub), bool(sub_is_cjk), tokens)
+        else:
+            _emit_run(word, False, tokens)
+
+    for ch in raw:
+        if ch.isalnum() or (ch in ("-", "_") and cur):
+            cur.append(ch)
+        else:
+            _flush()
+    _flush()
+    return tokens
+
+
+def _emit_run(run: str, is_nonspaced: bool, out: list[str]) -> None:
+    clean = run.strip("-_")
+    if not clean:
+        return
+    if is_nonspaced:
+        chars = [c for c in clean if c.isalnum()]
+        if len(chars) == 1:
+            out.append(chars[0])
+        elif len(chars) >= 2:
+            for idx in range(len(chars) - 1):
+                out.append(chars[idx] + chars[idx + 1])
+        return
+    if len(clean) < 2 or len(clean) > 32:
+        return
+    if clean in _DREAM_STOPWORDS:
+        return
+    out.append(clean)
 
 
 def build_pretokenized_text(
@@ -810,7 +903,7 @@ def _recompute_decision_timeline_in_tx(
     owner_scope_key: str,
     decision_key: str,
     now_ts: str,
-) -> None:
+) -> tuple[str, ...]:
     """Commutatively replay surviving statement rows for ``(topic_id, decision_key)``.
 
     Rows are ordered purely by ``(valid_from_utc, source_turn_index, statement_order,
@@ -821,6 +914,9 @@ def _recompute_decision_timeline_in_tx(
     A retraction carrying ``target_decision_text`` closes the currently active
     assertion only when its normalized text matches that target; an untargeted
     retraction closes whichever assertion is currently active.
+
+    Returns the ``decision_id``s of retraction statements in this timeline that
+    matched no active assertion.
     """
 
     b = dialect.bind
@@ -837,13 +933,14 @@ def _recompute_decision_timeline_in_tx(
         (topic_id, team_id, scope_kind, owner_scope_key, decision_key),
     ).fetchall()
     if not rows:
-        return
+        return ()
 
     n = len(rows)
     statuses: list[str] = ["active"] * n
     sup_by: list[Optional[str]] = [None] * n
     ret_by: list[Optional[str]] = [None] * n
     valid_until: list[Optional[str]] = [None] * n
+    unmatched_retractions: list[str] = []
 
     current_active_idx: Optional[int] = None
     for idx, row in enumerate(rows):
@@ -867,6 +964,7 @@ def _recompute_decision_timeline_in_tx(
             sup_by[idx] = None
             ret_by[idx] = None
             valid_until[idx] = vf
+            matched = False
             if current_active_idx is not None:
                 target_norm = _norm_decision_text(row["target_decision_text"])
                 prev_norm = _norm_decision_text(rows[current_active_idx]["decision_text"])
@@ -877,6 +975,9 @@ def _recompute_decision_timeline_in_tx(
                     ret_by[current_active_idx] = dec_id
                     valid_until[current_active_idx] = max(prev_vf, vf)
                     current_active_idx = None
+                    matched = True
+            if not matched:
+                unmatched_retractions.append(dec_id)
 
     for idx, row in enumerate(rows):
         conn.execute(
@@ -891,6 +992,7 @@ def _recompute_decision_timeline_in_tx(
             """,
             (statuses[idx], sup_by[idx], ret_by[idx], valid_until[idx], now_ts, str(row["decision_id"])),
         )
+    return tuple(unmatched_retractions)
 
 
 def _refresh_topic_pretokenized_in_tx(
@@ -1112,10 +1214,9 @@ def _rebuild_topic_from_intact_episodes_in_tx(
                 )
             )
 
-    summary_parts = list(summaries[-6:])
-    if active_decision_texts:
-        summary_parts.append("Decisions: " + "; ".join(active_decision_texts[-4:]))
-    rebuilt_summary = " | ".join(part for part in summary_parts if part)[:1200]
+    # Keep rebuilt_summary strictly from episode summaries; build_pretokenized_text appends
+    # active_decision_texts once, matching the initial commit path for exact score restoration.
+    rebuilt_summary = " | ".join(part for part in summaries[-6:] if part)[:1200]
 
     pretok = build_pretokenized_text(
         title=rebuilt_title,
@@ -1443,6 +1544,45 @@ class DreamTopicRepository(DualBackendStore):
             version=int(row["version"] or 0),
             updated_at_utc=str(row["updated_at_utc"]),
         )
+
+    def get_index_versions_batch(
+        self,
+        *,
+        keys: Sequence[tuple[str, str, str]],
+    ) -> dict[tuple[str, str, str], tuple[str, int]]:
+        """Fetch ``(generation_id, version)`` for a bounded batch of personal owner keys in one query."""
+
+        clean_keys: list[tuple[str, str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for raw_team, raw_scope, raw_owner in keys or ():
+            clean = require_personal_scope(raw_team, raw_owner, scope_kind=raw_scope)
+            if clean not in seen:
+                seen.add(clean)
+                clean_keys.append(clean)
+        if not clean_keys:
+            return {}
+        b = self.dialect.bind
+        predicates: list[str] = []
+        params: list[Any] = []
+        for team_id, scope_kind, owner_scope_key in clean_keys:
+            predicates.append(f"(team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b})")
+            params.extend((team_id, scope_kind, owner_scope_key))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT team_id, scope_kind, owner_scope_key, generation_id, version
+                FROM dream_index_version
+                WHERE {' OR '.join(predicates)}
+                """,
+                tuple(params),
+            ).fetchall()
+        return {
+            (str(r["team_id"]), str(r["scope_kind"]), str(r["owner_scope_key"])): (
+                str(r["generation_id"]),
+                int(r["version"] or 0),
+            )
+            for r in rows
+        }
 
     def load_owner_ranker_snapshot(
         self,
@@ -2204,12 +2344,12 @@ class DreamTopicRepository(DualBackendStore):
         decisions: Sequence[DreamDecisionMutation],
         turn_timestamps: Mapping[tuple[str, int], str],
         now_ts: str,
-    ) -> tuple[list[str], bool]:
+    ) -> tuple[list[str], bool, tuple[str, ...]]:
         """Insert one statement row per assert/retract mutation and replay affected timelines."""
 
         b = self.dialect.bind
         written_ids: list[str] = []
-        had_retraction = False
+        new_retraction_meta: dict[str, tuple[str, Optional[str]]] = {}
         touched_keys: set[str] = set()
 
         for item in decisions:
@@ -2247,7 +2387,6 @@ class DreamTopicRepository(DualBackendStore):
                 reason_text = str(item.retraction_reason or d_text or "retracted").strip()
                 stored_text = d_text or reason_text
                 target_text = str(item.target_decision_text or "").strip() or None
-                had_retraction = True
             else:
                 if not d_text:
                     continue
@@ -2298,20 +2437,38 @@ class DreamTopicRepository(DualBackendStore):
                 ),
             )
             written_ids.append(new_dec_id)
+            if stmt_kind == "retract":
+                new_retraction_meta[new_dec_id] = (d_key, target_text)
             touched_keys.add(d_key)
 
+        unmatched_new: list[str] = []
         for dkey in sorted(touched_keys):
-            _recompute_decision_timeline_in_tx(
-                conn,
-                self.dialect,
-                topic_id=topic_id,
-                team_id=team_id,
-                scope_kind=scope_kind,
-                owner_scope_key=owner_scope_key,
-                decision_key=dkey,
-                now_ts=now_ts,
+            unmatched_in_key = set(
+                _recompute_decision_timeline_in_tx(
+                    conn,
+                    self.dialect,
+                    topic_id=topic_id,
+                    team_id=team_id,
+                    scope_kind=scope_kind,
+                    owner_scope_key=owner_scope_key,
+                    decision_key=dkey,
+                    now_ts=now_ts,
+                )
             )
-        return written_ids, had_retraction
+            for rid, (rk, target_text) in new_retraction_meta.items():
+                if rk == dkey and rid in unmatched_in_key:
+                    unmatched_new.append(rid)
+                    self._logger.warning(
+                        "event=dream_retraction_unmatched topic_id=%s decision_key=%s retraction_id=%s target=%r",
+                        topic_id,
+                        dkey,
+                        rid,
+                        target_text,
+                    )
+
+        unmatched_set = set(unmatched_new)
+        had_effective_retraction = any(rid not in unmatched_set for rid in new_retraction_meta)
+        return written_ids, had_effective_retraction, tuple(unmatched_new)
 
     def _insert_cues_in_tx(
         self,
@@ -2495,22 +2652,24 @@ class DreamTopicRepository(DualBackendStore):
                     return DreamEpisodeCommitResult(committed=False, reason="topic_not_found")
                 existing_topic = _row_to_topic(trow)
             else:
-                init_title_probe = str(create_title or episode_title or "").strip() or "topic"
-                init_slug_probe = normalize_dream_slug(create_slug or init_title_probe)
-                slug_row = conn.execute(
-                    f"""
-                    SELECT *
-                    FROM dream_topic_threads
-                    WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                      AND slug = {b} AND status IN ('active', 'dormant')
-                    ORDER BY epoch_inserted_seq ASC, topic_id ASC
-                    LIMIT 1
-                    """,
-                    (clean_team, clean_scope, clean_owner, init_slug_probe),
-                ).fetchone()
-                if slug_row is not None:
-                    existing_topic = _row_to_topic(slug_row)
-                    resolved_topic_id = existing_topic.topic_id
+                raw_slug_source = str(create_slug or create_title or episode_title or "").strip()
+                if raw_slug_source:
+                    init_slug_probe = normalize_dream_slug(raw_slug_source, fallback="")
+                    if init_slug_probe:
+                        slug_row = conn.execute(
+                            f"""
+                            SELECT *
+                            FROM dream_topic_threads
+                            WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                              AND slug = {b} AND status IN ('active', 'dormant')
+                            ORDER BY epoch_inserted_seq ASC, topic_id ASC
+                            LIMIT 1
+                            """,
+                            (clean_team, clean_scope, clean_owner, init_slug_probe),
+                        ).fetchone()
+                        if slug_row is not None:
+                            existing_topic = _row_to_topic(slug_row)
+                            resolved_topic_id = existing_topic.topic_id
 
             all_source_turns = list({*((clean_conv, idx) for idx in clean_turns), *extra_source_turns})
             ext_ok, ext_reason, turn_timestamps = resolve_verified_turn_timestamps_in_tx(
@@ -2651,7 +2810,7 @@ class DreamTopicRepository(DualBackendStore):
                 ),
             )
 
-            decision_ids, had_retraction = self._apply_decision_mutations_in_tx(
+            decision_ids, had_retraction, unmatched_retraction_ids = self._apply_decision_mutations_in_tx(
                 conn,
                 topic_id=resolved_topic_id,
                 episode_id=episode_id,
@@ -2828,6 +2987,7 @@ class DreamTopicRepository(DualBackendStore):
             topic_id=resolved_topic_id,
             episode_id=episode_id,
             decision_ids=tuple(decision_ids),
+            unmatched_retraction_ids=unmatched_retraction_ids,
             cue_count=cue_count,
             layer2_invalidated=layer2_invalidated,
             index_version=ver,
@@ -2960,7 +3120,7 @@ class DreamTopicRepository(DualBackendStore):
                 (resolved_id,),
             ).fetchone()
             prior_tainted = bool(trow["external_content_tainted"]) if trow is not None else False
-            ids, had_retraction = self._apply_decision_mutations_in_tx(
+            ids, had_retraction, _unmatched = self._apply_decision_mutations_in_tx(
                 conn,
                 topic_id=resolved_id,
                 episode_id=episode_id,
@@ -3106,15 +3266,21 @@ class DreamTopicRepository(DualBackendStore):
 
         records = [_row_to_decision(r) for r in rows]
         by_id = {rec.decision_id: rec for rec in records}
+        active_text_by_key: dict[tuple[str, str], str] = {
+            (rec.topic_id, rec.decision_key): _norm_decision_text(rec.decision_text)
+            for rec in records
+            if rec.statement_kind == "assert" and rec.status == "active"
+        }
         closed: list[DreamDecisionRecord] = []
         for rec in records:
             if rec.statement_kind != "assert" or rec.status not in {"superseded", "retracted"}:
                 continue
+            rec_norm = _norm_decision_text(rec.decision_text)
+            if active_text_by_key.get((rec.topic_id, rec.decision_key)) == rec_norm:
+                continue
             if rec.status == "superseded":
                 replacer = by_id.get(rec.superseded_by_decision_id or "")
-                if replacer is not None and _norm_decision_text(replacer.decision_text) == _norm_decision_text(
-                    rec.decision_text
-                ):
+                if replacer is not None and _norm_decision_text(replacer.decision_text) == rec_norm:
                     continue
                 merged_tainted = rec.external_content_tainted or bool(
                     replacer.external_content_tainted if replacer is not None else False

@@ -681,3 +681,368 @@ def test_active_topic_suppression_guard_zero_static_cutoff_and_exact_score_resto
     restored_pg = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="postgres", active_topic_ids=[t_active_canon])
     assert len(restored_pg.candidates) == 1
     assert restored_pg.candidates[0].score == pytest.approx(baseline_pg_score, abs=1e-12)
+
+
+def test_cue_harvesting_blocks_secret_fragments_phrases_and_ranks_by_rarity(tmp_path: Path) -> None:
+    """Verify whole-chunk secret filtering, secret-phrase stripping, slash-word preservation, and rarity ranking."""
+
+    # AWS-style secret with '/' and '+' must be dropped whole (zero leaked pieces).
+    aws_cues = {
+        c.cue_word
+        for c in harvest_word_cues(
+            "use wJalrXUtnFEMI/K7MDENG+bPxRfiCYzzQm for the bucket",
+            source_conversation_id="conv_s1",
+            source_turn_index=1,
+        )
+    }
+    assert aws_cues == {"bucket"}
+
+    # Dotted JWT-style token must be dropped whole (zero leaked segments).
+    jwt_cues = {
+        c.cue_word
+        for c in harvest_word_cues(
+            "check eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c on ingress",
+            source_conversation_id="conv_s2",
+            source_turn_index=1,
+        )
+    }
+    assert jwt_cues == {"ingress"}
+
+    # Secret phrase ('pass phrase is hunter2xy') drops the secret value while keeping normal words.
+    phrase_cues = {
+        c.cue_word
+        for c in harvest_word_cues(
+            "the pass phrase is hunter2xy for bastion",
+            source_conversation_id="conv_s3",
+            source_turn_index=1,
+        )
+    }
+    assert phrase_cues == {"bastion"}
+
+    # Ordinary slash-separated words ('nginx/envoy') keep both words cleanly.
+    slash_cues = {
+        c.cue_word
+        for c in harvest_word_cues(
+            "migrate nginx/envoy gateway",
+            source_conversation_id="conv_s4",
+            source_turn_index=1,
+        )
+    }
+    assert {"nginx", "envoy", "gateway"}.issubset(slash_cues)
+
+    # Non-Latin Cyrillic words are preserved cleanly.
+    ru_cues = {
+        c.cue_word
+        for c in harvest_word_cues(
+            "нужно проверить репликацию pgbouncer",
+            source_conversation_id="conv_s5",
+            source_turn_index=1,
+        )
+    }
+    assert {"репликацию", "pgbouncer"}.issubset(ru_cues)
+
+    # Rarity filtering: ordinary prose sentences keep distinctive rare words ('kestrel', 'pgbouncer', 'valkey')
+    # instead of filling slots with long common words.
+    sent1_cues = {
+        c.cue_word
+        for c in harvest_word_cues(
+            "We should definitely understand everything customers reported about complicated reconciliation "
+            "and investigate kestrel and pgbouncer",
+            source_conversation_id="conv_r1",
+            source_turn_index=1,
+        )
+    }
+    assert "kestrel" in sent1_cues
+    assert "pgbouncer" in sent1_cues
+    assert sent1_cues.isdisjoint({"definitely", "everything", "understand", "customers", "investigate", "complicated"})
+
+    sent2_cues = [
+        c.cue_word
+        for c in harvest_word_cues(
+            "Everybody immediately needs better understanding of valkey",
+            source_conversation_id="conv_r2",
+            source_turn_index=1,
+        )
+    ]
+    assert "valkey" in sent2_cues
+    assert len(sent2_cues) < 8
+    assert set(sent2_cues).isdisjoint({"everybody", "immediately", "understanding"})
+
+    # Owner document-frequency ranking: a rare 6-char word (df=0) beats a longer frequent word (df=4).
+    settings = _sqlite_settings(tmp_path, "rarity_df.db")
+    art_dir = tmp_path / "art_r"
+    repo = create_dream_topic_repository(settings)
+    for i in range(4):
+        _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner=ALICE,
+            conv_id=f"conv_df_{i}",
+            title=f"Microservice {i}",
+            summary="Observability telemetry pipeline.",
+        )
+    ranker = DreamRecallRanker(repo)
+    df = ranker.get_owner_term_doc_freq(team_id=TEAM, owner_scope_key=ALICE)
+    assert df.get("observability", 0) == 4
+    ranked_cues = [
+        c.cue_word
+        for c in harvest_word_cues(
+            "observability telemetry kestrel",
+            source_conversation_id="conv_r3",
+            source_turn_index=1,
+            owner_term_doc_freq=df,
+            max_cues=1,
+        )
+    ]
+    assert ranked_cues == ["kestrel"]
+
+
+def test_purged_person_evicted_from_ranker_cache_when_another_person_ranks(tmp_path: Path) -> None:
+    """When Alice is purged, ranking for Bob immediately sweeps Alice's stale entry from RAM."""
+
+    settings = _sqlite_settings(tmp_path, "sweep_evict.db")
+    art_dir = tmp_path / "art_sw"
+    repo = create_dream_topic_repository(settings)
+    dep_repo = PersonDepartureRepository(settings)
+
+    _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=ALICE,
+        conv_id="conv_sw_alice",
+        title="Alice Secret Project",
+        summary="Confidential project_cobalt notes.",
+    )
+    _commit_topic(
+        settings,
+        art_dir,
+        repo,
+        owner=BOB,
+        conv_id="conv_sw_bob",
+        title="Bob Public Notes",
+        summary="Regular team standup notes.",
+    )
+    ranker = DreamRecallRanker(repo)
+    ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="cobalt")
+    ranker.rank(team_id=TEAM, owner_scope_key=BOB, query="standup")
+    assert (TEAM, "personal", ALICE) in ranker.cached_owners
+    assert (TEAM, "personal", BOB) in ranker.cached_owners
+
+    # Hold and purge Alice; Alice never queries again.
+    dep_repo.hold_person_records(TEAM, ALICE, at=NOW)
+    dep_repo.delete_held_rows(TEAM, ALICE)
+
+    # Bob ranks (even with Bob's own entry already warm) -> single batched version check evicts Alice!
+    bob_res = ranker.rank(team_id=TEAM, owner_scope_key=BOB, query="standup")
+    assert len(bob_res.candidates) == 1
+    assert (TEAM, "personal", ALICE) not in ranker.cached_owners
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "sqlite",
+        pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres]),
+    ],
+)
+def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restoration(
+    backend: str,
+    tmp_path: Path,
+) -> None:
+    """Verify non-Latin ranking, unembedded-topic lexical fallback, and exact score restoration with active decisions on both DBs."""
+
+    ctx = (
+        contextmanager(lambda: (yield _sqlite_settings(tmp_path, "combo_sq.db")))()
+        if backend == "sqlite"
+        else _postgres_storage()
+    )
+    art_dir = tmp_path / f"art_{backend}"
+
+    with ctx as settings:
+        repo = create_dream_topic_repository(settings)
+        ranker = DreamRecallRanker(repo)
+
+        # 1. Non-Latin ranking (Cyrillic + Chinese).
+        ru_db_id, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner="nonlatin_user",
+            conv_id="conv_nl_ru1",
+            title="Миграция базы данных",
+            summary="Настройка репликации Postgres в кластере.",
+        )
+        _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner="nonlatin_user",
+            conv_id="conv_nl_ru2",
+            title="Планы на отпуск",
+            summary="Поездка на море в августе.",
+        )
+        zh_db_id, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner="nonlatin_user",
+            conv_id="conv_nl_zh1",
+            title="数据库迁移方案",
+            summary="主从复制与备份恢复演练",
+        )
+        _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner="nonlatin_user",
+            conv_id="conv_nl_zh2",
+            title="夏季假期计划",
+            summary="预订机票与酒店安排",
+        )
+        res_ru = ranker.rank(team_id=TEAM, owner_scope_key="nonlatin_user", query="миграция базы данных")
+        assert res_ru.candidates and res_ru.candidates[0].topic.topic_id == ru_db_id
+        res_zh = ranker.rank(team_id=TEAM, owner_scope_key="nonlatin_user", query="数据库迁移")
+        assert res_zh.candidates and res_zh.candidates[0].topic.topic_id == zh_db_id
+
+        # 2. Mixed embedded + unembedded topics fall back cleanly to lexical_only so exact lexical match ranks #1.
+        mixed_owner = "mixed_emb_user"
+        for i in range(6):
+            _commit_topic(
+                settings,
+                art_dir,
+                repo,
+                owner=mixed_owner,
+                conv_id=f"conv_unrel_{i}",
+                title=f"Unrelated Topic {i}",
+                summary=f"Generic finance spreadsheet notes {i}.",
+                embedding_vec=[0.8 + 0.02 * i, 0.2, 0.1, 0.05],
+            )
+        kestrel_id, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner=mixed_owner,
+            conv_id="conv_kestrel_unemb",
+            title="Kestrel Migration",
+            summary="Kestrel migration checklist and rollout plan.",
+            embedding_vec=None,  # No embedding!
+        )
+        res_mixed = ranker.rank(
+            team_id=TEAM,
+            owner_scope_key=mixed_owner,
+            query="kestrel migration",
+            query_embedding=[1.0, 0.0, 0.0, 0.0],
+        )
+        assert res_mixed.mode == "lexical_only"
+        assert res_mixed.candidates[0].topic.topic_id == kestrel_id
+
+        # 3. Exact score restoration for a topic WITH an active decision (and clean lexical fallback after cleanup clears embedding).
+        dec_owner = "dec_restore_user"
+        db_tid, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner=dec_owner,
+            conv_id="conv_dec_base",
+            title="Primary Database",
+            summary="Production database setup.",
+            decisions=[("db", "Use Postgres")],
+            embedding_vec=[0.95, 0.10, 0.0, 0.0],
+        )
+        _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner=dec_owner,
+            conv_id="conv_dec_other",
+            title="Frontend Styling",
+            summary="CSS typography tokens.",
+            embedding_vec=[0.50, 0.85, 0.0, 0.0],
+        )
+        baseline_lex = ranker.rank(team_id=TEAM, owner_scope_key=dec_owner, query="postgres database")
+        assert baseline_lex.mode == "lexical_only" and baseline_lex.candidates[0].topic.topic_id == db_tid
+        baseline_score = baseline_lex.candidates[0].score
+        baseline_pretok = repo.get_topic(team_id=TEAM, owner_scope_key=dec_owner, topic_id=db_tid).pretokenized_text
+
+        baseline_hyb = ranker.rank(
+            team_id=TEAM,
+            owner_scope_key=dec_owner,
+            query="postgres database",
+            query_embedding=[1.0, 0.0, 0.0, 0.0],
+        )
+        assert baseline_hyb.mode == "hybrid" and baseline_hyb.candidates[0].topic.topic_id == db_tid
+
+        # Attach a second episode with a confirmed cue, then clean up that episode's conversation.
+        _seed_turn(
+            settings,
+            art_dir,
+            person=dec_owner,
+            conversation_id="conv_dec_ep2",
+            text="Check pgbouncer failover for postgres database.",
+            offset_hours=-6.0,
+        )
+        r_ep2 = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=dec_owner,
+            conversation_id="conv_dec_ep2",
+            turn_indices=[1],
+            topic_id=db_tid,
+            episode_title="Primary Database",
+            episode_summary="Checked pgbouncer failover.",
+            cues=[
+                DreamCueInput(
+                    cue_word="failover",
+                    origin="confirmed",
+                    weight=1.5,
+                    source_conversation_id="conv_dec_ep2",
+                    source_turn_index=1,
+                )
+            ],
+        )
+        assert r_ep2.committed
+
+        cleanup_repo = HistoryCleanupRepository(settings)
+        sel, _ = select_conversation_turns(
+            cleanup_repo.person_turns(dec_owner, ["conv_dec_ep2"]),
+            limit_at=_iso(1),
+            selected_at=_iso(1),
+            excluded=("other",),
+        )
+        plan = HistoryCleanupPlanV1(
+            order_id=f"ord_dec_{uuid4().hex[:8]}",
+            team_id=TEAM,
+            person_id=dec_owner,
+            actor_agent_id="lead_1",
+            actor_agent_type="TeamArchitect",
+            source_task_id="src_dec",
+            authority_mode="agreement",
+            what="conversations",
+            created_at=_iso(0),
+            expires_at=_iso(24),
+            selected_at=_iso(1),
+            conversations=tuple(sel),
+        )
+        cleanup_repo.save_plan(plan, at=NOW)
+        cleanup_repo.start_deleting(plan.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+        cleanup_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=["conv_dec_ep2_t1"])
+
+        # Lexical pretokenized_text and BM25 score are restored EXACTLY (decision text not double-counted)!
+        after_topic = repo.get_topic(team_id=TEAM, owner_scope_key=dec_owner, topic_id=db_tid)
+        assert after_topic is not None
+        assert after_topic.pretokenized_text == baseline_pretok
+        assert after_topic.card_embedding is None
+        after_lex = ranker.rank(team_id=TEAM, owner_scope_key=dec_owner, query="postgres database")
+        assert after_lex.candidates[0].topic.topic_id == db_tid
+        assert after_lex.candidates[0].score == pytest.approx(baseline_score, abs=1e-12)
+        # Hybrid query after cleanup clears embedding falls back cleanly to lexical_only and keeps db_tid #1!
+        after_hyb = ranker.rank(
+            team_id=TEAM,
+            owner_scope_key=dec_owner,
+            query="postgres database",
+            query_embedding=[1.0, 0.0, 0.0, 0.0],
+        )
+        assert after_hyb.mode == "lexical_only"
+        assert after_hyb.candidates[0].topic.topic_id == db_tid
+        assert after_hyb.candidates[0].score == pytest.approx(baseline_score, abs=1e-12)

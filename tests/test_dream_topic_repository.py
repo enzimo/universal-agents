@@ -2183,3 +2183,227 @@ def test_closed_decision_badges_skip_restatements_and_merge_tainted_retraction(
     assert badge.retraction_reason == "Vendor security advisory"
     assert badge.external_content_tainted is True
     assert "web_fetch" in badge.taint_sources
+
+
+def test_non_latin_topics_decisions_and_cues_do_not_collide(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+) -> None:
+    """Topics and decision keys in Cyrillic, CJK, or symbols must get distinct slugs/keys and tokenize cleanly."""
+
+    art_dir = tmp_path / "art_unicode"
+    repo = create_dream_topic_repository(storage_settings)
+
+    # 1. Two unrelated Russian topics must stay separate and retain distinct Russian decision keys.
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_ru_db", turns=[("Миграция базы данных", "ok")]
+    )
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_ru_hol", turns=[("Планы на отпуск", "ok")]
+    )
+    ru_db = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_ru_db",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="Миграция базы данных",
+        episode_title="Миграция базы данных",
+        episode_summary="Переводим хранилище на Postgres во Франкфурте.",
+        decisions=[
+            DreamDecisionMutation(
+                decision_key="база данных",
+                decision_text="Использовать Postgres",
+                source_conversation_id="conv_ru_db",
+                source_turn_index=1,
+            ),
+            DreamDecisionMutation(
+                decision_key="регион",
+                decision_text="Франкфурт",
+                source_conversation_id="conv_ru_db",
+                source_turn_index=1,
+            ),
+        ],
+    )
+    ru_hol = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_ru_hol",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="Планы на отпуск",
+        episode_title="Планы на отпуск",
+        episode_summary="Поездка в горы летом.",
+    )
+    assert ru_db.committed and ru_hol.committed
+    assert ru_db.topic_id != ru_hol.topic_id
+    t_ru_db = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=ru_db.topic_id)
+    t_ru_hol = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=ru_hol.topic_id)
+    assert t_ru_db is not None and t_ru_hol is not None
+    assert t_ru_db.slug != t_ru_hol.slug
+    assert "миграция" in t_ru_db.pretokenized_text
+    assert "отпуск" in t_ru_hol.pretokenized_text
+
+    ru_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=ru_db.topic_id)
+    assert len(ru_decs) == 2
+    assert all(d.status == "active" for d in ru_decs)
+    assert {d.decision_text for d in ru_decs} == {"Использовать Postgres", "Франкфурт"}
+
+    # 2. Two unrelated Chinese topics produce distinct slugs and non-empty bigram pretokenized_text.
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_zh_1", turns=[("数据库迁移", "ok")]
+    )
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_zh_2", turns=[("假期计划", "ok")]
+    )
+    zh_1 = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_zh_1",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="数据库迁移",
+        episode_summary="使用Postgres进行数据库迁移",
+    )
+    zh_2 = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_zh_2",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="假期计划",
+        episode_summary="夏季海滩假期计划",
+    )
+    assert zh_1.committed and zh_2.committed and zh_1.topic_id != zh_2.topic_id
+    t_zh_1 = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=zh_1.topic_id)
+    assert t_zh_1 is not None and "数据" in t_zh_1.pretokenized_text and "迁移" in t_zh_1.pretokenized_text
+
+    # 3. Symbol-only titles hash deterministically instead of colliding on 'topic'.
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_sym_1", turns=[("🔥🚀", "ok")]
+    )
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_sym_2", turns=[("⚡", "ok")]
+    )
+    sym_1 = repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sym_1", turn_indices=[1], topic_id=None, create_title="🔥🚀"
+    )
+    sym_2 = repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sym_2", turn_indices=[1], topic_id=None, create_title="⚡"
+    )
+    assert sym_1.committed and sym_2.committed and sym_1.topic_id != sym_2.topic_id
+
+
+def test_returned_decision_not_reported_as_closed_and_unmatched_retraction_is_logged(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify returning to a prior decision omits it from closed badges, and unmatched retractions log clearly."""
+
+    art_dir = tmp_path / "art_ret_active"
+    repo = create_dream_topic_repository(storage_settings)
+    conv_repo = create_conversation_repository(storage_settings, artifacts_dir=art_dir)
+
+    # Sequence 1: Postgres -> MySQL -> Postgres: active is Postgres, closed badges must ONLY include MySQL.
+    topic1 = _seed_topic_for_test(storage_settings, art_dir, repo, owner=ALICE, title="DB Return Switch")
+    for tag, action, text, vf in (
+        ("a", "active", "Use Postgres", "2026-12-10T10:00:00+00:00"),
+        ("b", "supersede", "Use MySQL", "2026-12-11T10:00:00+00:00"),
+        ("c", "supersede", "Use Postgres", "2026-12-12T10:00:00+00:00"),
+    ):
+        cid = f"conv_sw_{tag}"
+        _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id=cid, turns=[(text, "ok")])
+        res = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id=cid,
+            turn_indices=[1],
+            topic_id=topic1.topic_id,
+            episode_summary=text,
+            decisions=[
+                DreamDecisionMutation(
+                    decision_key="db",
+                    decision_text=text,
+                    action=action,
+                    source_conversation_id=cid,
+                    source_turn_index=1,
+                    valid_from_utc=vf,
+                )
+            ],
+        )
+        assert res.committed
+    badges1 = repo.list_retracted_or_superseded_decisions(
+        team_id=TEAM, owner_scope_key=ALICE, topic_ids=[topic1.topic_id]
+    )
+    assert [b.decision_text for b in badges1] == ["Use MySQL"]
+
+    # Sequence 2: Postgres -> retract -> Postgres: active is Postgres, closed badges must be EMPTY!
+    topic2 = _seed_topic_for_test(storage_settings, art_dir, repo, owner=ALICE, title="DB Return Retract")
+    for tag, action, text, vf in (
+        ("a", "active", "Use Postgres", "2026-12-10T10:00:00+00:00"),
+        ("b", "retract", "Drop Postgres", "2026-12-11T10:00:00+00:00"),
+        ("c", "active", "Use Postgres", "2026-12-12T10:00:00+00:00"),
+    ):
+        cid = f"conv_rr_{tag}"
+        _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id=cid, turns=[(text, "ok")])
+        res = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id=cid,
+            turn_indices=[1],
+            topic_id=topic2.topic_id,
+            episode_summary=text,
+            decisions=[
+                DreamDecisionMutation(
+                    decision_key="db",
+                    decision_text=text,
+                    action=action,
+                    source_conversation_id=cid,
+                    source_turn_index=1,
+                    valid_from_utc=vf,
+                )
+            ],
+        )
+        assert res.committed
+    badges2 = repo.list_retracted_or_superseded_decisions(
+        team_id=TEAM, owner_scope_key=ALICE, topic_ids=[topic2.topic_id]
+    )
+    assert badges2 == []
+
+    # Sequence 3: Unmatched targeted retraction ('Postgres' != 'Use Postgres') leaves active intact,
+    # reports unmatched_retraction_ids, does not invalidate Layer-2, and emits a structured warning.
+    _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id="conv_l2_u", turns=[("hi", "ok")])
+    _seed_active_epoch_snapshot(storage_settings, art_dir, conversation_id="conv_l2_u", person=ALICE)
+    _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id="conv_unm", turns=[("Drop", "ok")])
+    with caplog.at_level("WARNING"):
+        r_unm = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id="conv_unm",
+            turn_indices=[1],
+            topic_id=topic2.topic_id,
+            episode_summary="Unmatched target retraction.",
+            decisions=[
+                DreamDecisionMutation(
+                    decision_key="db",
+                    decision_text="Drop Postgres",
+                    action="retract",
+                    target_decision_text="Postgres",  # Short name does not match full stored 'Use Postgres'
+                    source_conversation_id="conv_unm",
+                    source_turn_index=1,
+                    valid_from_utc="2026-12-15T10:00:00+00:00",
+                )
+            ],
+        )
+    assert r_unm.committed is True
+    assert r_unm.unmatched_retraction_ids == r_unm.decision_ids
+    assert r_unm.layer2_invalidated is False
+    assert any("dream_retraction_unmatched" in rec.message for rec in caplog.records)
+    ep_l2 = conv_repo.get_latest_context_epoch("conv_l2_u")
+    assert ep_l2 is not None and ep_l2["rebake_required"] is False
+    active_after = [
+        d for d in repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=topic2.topic_id)
+        if d.statement_kind == "assert" and d.status == "active"
+    ]
+    assert [d.decision_text for d in active_after] == ["Use Postgres"]

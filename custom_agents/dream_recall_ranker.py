@@ -96,8 +96,9 @@ class _IndexedTopicDoc:
 @dataclass(frozen=True)
 class _OwnerIndexEntry:
     version_token: tuple[str, int]
-    docs: tuple[_IndexedTopicDoc, ...]  # sorted canonically by topic_id ASC
+    docs: tuple[_IndexedTopicDoc, ...]  # sorted canonically by (slug, title, topic_id)
     docs_by_id: dict[str, _IndexedTopicDoc]
+    df_counts: dict[str, int]
     idf: dict[str, float]
     avgdl: float
 
@@ -166,6 +167,7 @@ def _build_owner_index(snapshot: DreamOwnerRankerSnapshot) -> _OwnerIndexEntry:
         version_token=snapshot.index_version.token,
         docs=tuple(docs),
         docs_by_id={d.topic.topic_id: d for d in docs},
+        df_counts=df_counts,
         idf=idf,
         avgdl=avgdl,
     )
@@ -277,6 +279,25 @@ class DreamRecallRanker:
             self._evictions += len(self._cache)
             self._cache.clear()
 
+    def get_owner_term_doc_freq(
+        self,
+        *,
+        team_id: str,
+        owner_scope_key: str,
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+    ) -> dict[str, int]:
+        """Return per-term document counts across one owner's indexed topics for rare cue selection."""
+
+        clean_team, clean_scope, clean_owner = require_personal_scope(
+            team_id, owner_scope_key, scope_kind=scope_kind
+        )
+        entry, _hit = self._get_or_load_index(
+            team_id=clean_team,
+            scope_kind=clean_scope,
+            owner_scope_key=clean_owner,
+        )
+        return dict(entry.df_counts) if entry is not None else {}
+
     def _get_or_load_index(
         self,
         *,
@@ -284,21 +305,26 @@ class DreamRecallRanker:
         scope_kind: str,
         owner_scope_key: str,
     ) -> tuple[Optional[_OwnerIndexEntry], bool]:
-        """Return ``(entry, cache_hit)`` after validating ``(generation_id, version)``."""
+        """Validate ``(generation_id, version)`` for the target and all cached owners in one query."""
 
         key = (team_id, scope_kind, owner_scope_key)
-        live_ver = self._repo.get_index_version(
-            team_id=team_id,
-            owner_scope_key=owner_scope_key,
-            scope_kind=scope_kind,
-        )
-        if live_ver is None:
-            with self._lock:
-                if self._cache.pop(key, None) is not None:
+        with self._lock:
+            cached_keys = list(self._cache.keys())
+        keys_to_check = [key, *(k for k in cached_keys if k != key)]
+        live_versions = self._repo.get_index_versions_batch(keys=keys_to_check)
+
+        # Sweep stale or removed owners immediately (works across processes on departure/purge).
+        with self._lock:
+            for cached_key in list(self._cache.keys()):
+                live_tok = live_versions.get(cached_key)
+                if live_tok is None or self._cache[cached_key].version_token != live_tok:
+                    self._cache.pop(cached_key, None)
                     self._evictions += 1
+
+        live_token = live_versions.get(key)
+        if live_token is None:
             return None, False
 
-        live_token = live_ver.token
         with self._lock:
             cached = self._cache.get(key)
             if cached is not None and cached.version_token == live_token:
@@ -463,7 +489,10 @@ class DreamRecallRanker:
                     raw_cosines[t.topic_id] = cos_sim
                     ordered_cosines.append((t.topic_id, cos_sim))
 
-        use_hybrid = bool(ordered_cosines)
+        # Only use hybrid cosine+BM25 fusion when EVERY eligible topic has a comparable embedding
+        # of matching dimension; otherwise fall back cleanly to lexical-only BM25 so unembedded
+        # topics (e.g. after cleanup/merge) are never compared on an incomparable scale.
+        use_hybrid = bool(ordered_cosines) and len(ordered_cosines) == len(eligible_docs)
         z_scores = _bayesian_shrunk_z_scores(ordered_cosines) if use_hybrid else {}
 
         scored: list[DreamRankedTopic] = []
