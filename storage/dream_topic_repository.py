@@ -207,6 +207,8 @@ class DreamEpisodeRecord:
     ended_at_utc: str
     created_at_utc: str
     updated_at_utc: str
+    topic_title: Optional[str] = None
+    topic_slug: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -353,6 +355,16 @@ class DreamCleanupStats:
     touched_topic_ids: tuple[str, ...] = field(default_factory=tuple)
 
 
+def is_dream_word_char(ch: str) -> bool:
+    """Return True for Unicode letters, digits, and combining marks (category ``M*``).
+
+    Preserves vowel signs and tone marks in Devanagari, Bengali, Tamil, Thai, Arabic,
+    and other scripts so distinct words never collapse into identical consonant strings.
+    """
+
+    return ch.isalnum() or unicodedata.category(ch).startswith("M")
+
+
 def _is_nonspaced_script_char(ch: str) -> bool:
     """Return True for CJK / Hangul / Thai code points written without word spaces."""
 
@@ -375,7 +387,7 @@ def normalize_dream_slug(value: str, *, fallback: str = "topic") -> str:
     parts: list[str] = []
     cur: list[str] = []
     for ch in normalized:
-        if ch.isalnum():
+        if is_dream_word_char(ch):
             cur.append(ch)
         else:
             if cur:
@@ -388,16 +400,16 @@ def normalize_dream_slug(value: str, *, fallback: str = "topic") -> str:
         return slug
     # Non-empty symbol/punctuation-only input gets a stable hash instead of a generic fallback collision.
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
-    prefix = str(fallback or "id").strip() or "id"
+    prefix = str(fallback or "topic").strip() or "topic"
     return f"{prefix}-{digest}"[:64]
 
 
 def tokenize_dream_text(text: str) -> list[str]:
     """Deterministic Unicode-aware lowercase lexical tokenizer shared by pretokenized index text and BM25.
 
-    Supports Latin, Cyrillic, Greek, Arabic, Hebrew, Devanagari, and other space-delimited
-    scripts directly, and emits overlapping character pairs (bigrams) for non-spaced scripts
-    such as Chinese, Japanese, Korean, and Thai.
+    Supports Latin, Cyrillic, Greek, Arabic, Hebrew, Devanagari, Bengali, Tamil, and other
+    space-delimited scripts (retaining combining vowel/diacritic marks), and emits overlapping
+    grapheme pairs (bigrams) for non-spaced scripts such as Chinese, Japanese, Korean, and Thai.
     """
 
     raw = unicodedata.normalize("NFKC", str(text or "")).casefold()
@@ -415,11 +427,11 @@ def tokenize_dream_text(text: str) -> list[str]:
         if not word:
             return
         if any(_is_nonspaced_script_char(c) for c in word):
-            # Split contiguous non-spaced script runs into overlapping bigrams; keep latin/alnum runs intact.
             sub: list[str] = []
             sub_is_cjk: Optional[bool] = None
             for ch in word:
-                is_cjk = _is_nonspaced_script_char(ch)
+                is_mark = unicodedata.category(ch).startswith("M")
+                is_cjk = sub_is_cjk if (is_mark and sub_is_cjk is not None) else _is_nonspaced_script_char(ch)
                 if sub_is_cjk is None or is_cjk == sub_is_cjk:
                     sub.append(ch)
                     sub_is_cjk = is_cjk
@@ -433,7 +445,7 @@ def tokenize_dream_text(text: str) -> list[str]:
             _emit_run(word, False, tokens)
 
     for ch in raw:
-        if ch.isalnum() or (ch in ("-", "_") and cur):
+        if is_dream_word_char(ch) or (ch in ("-", "_") and cur):
             cur.append(ch)
         else:
             _flush()
@@ -446,12 +458,21 @@ def _emit_run(run: str, is_nonspaced: bool, out: list[str]) -> None:
     if not clean:
         return
     if is_nonspaced:
-        chars = [c for c in clean if c.isalnum()]
-        if len(chars) == 1:
-            out.append(chars[0])
-        elif len(chars) >= 2:
-            for idx in range(len(chars) - 1):
-                out.append(chars[idx] + chars[idx + 1])
+        # Group combining marks with their preceding base character so Thai/script vowel signs stay attached.
+        units: list[str] = []
+        for ch in clean:
+            if unicodedata.category(ch).startswith("M"):
+                if units:
+                    units[-1] += ch
+                else:
+                    units.append(ch)
+            elif ch.isalnum():
+                units.append(ch)
+        if len(units) == 1:
+            out.append(units[0])
+        elif len(units) >= 2:
+            for idx in range(len(units) - 1):
+                out.append(units[idx] + units[idx + 1])
         return
     if len(clean) < 2 or len(clean) > 32:
         return
@@ -654,6 +675,8 @@ def _row_to_episode(row: Any) -> DreamEpisodeRecord:
         ended_at_utc=str(row["ended_at_utc"]),
         created_at_utc=str(row["created_at_utc"]),
         updated_at_utc=str(row["updated_at_utc"]),
+        topic_title=str(row["topic_title"]) if row["topic_title"] else None,
+        topic_slug=str(row["topic_slug"]) if row["topic_slug"] else None,
     )
 
 
@@ -1074,7 +1097,7 @@ def _rebuild_topic_from_intact_episodes_in_tx(
         f"""
         SELECT episode_id, conversation_id, episode_title, episode_summary, open_loops_json,
                tags_json, citations_json, external_content_tainted, taint_sources_json,
-               started_at_utc, ended_at_utc
+               started_at_utc, ended_at_utc, topic_title, topic_slug
         FROM dream_topic_episodes
         WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
         ORDER BY ended_at_utc ASC, episode_id ASC
@@ -1128,14 +1151,24 @@ def _rebuild_topic_from_intact_episodes_in_tx(
     taint_sources: list[str] = []
     tainted = False
     linked: dict[str, list[str]] = {}
-    rebuilt_title = ""
+    origin_topic_title = ""
+    origin_topic_slug = ""
+    fallback_ep_title = ""
     first_seen = str(ep_rows[0]["started_at_utc"])
     last_active = str(ep_rows[-1]["ended_at_utc"])
 
     for ep in ep_rows:
+        if not origin_topic_title:
+            ep_orig_title = str(ep["topic_title"] or "").strip()
+            if ep_orig_title:
+                origin_topic_title = ep_orig_title
+        if not origin_topic_slug:
+            ep_orig_slug = str(ep["topic_slug"] or "").strip()
+            if ep_orig_slug:
+                origin_topic_slug = ep_orig_slug
         ep_title = str(ep["episode_title"] or "").strip()
         if ep_title:
-            rebuilt_title = ep_title
+            fallback_ep_title = ep_title
         ep_sum = str(ep["episode_summary"] or "").strip()
         if ep_sum:
             summaries.append(ep_sum)
@@ -1156,6 +1189,7 @@ def _rebuild_topic_from_intact_episodes_in_tx(
     surviving_tags = list(_clean_str_tuple(tags, max_items=32))
     surviving_loops = list(_clean_str_tuple(open_loops, max_items=24))
     surviving_taint_sources = list(_clean_str_tuple(taint_sources, max_items=64))
+    rebuilt_title = origin_topic_title or fallback_ep_title
     if not rebuilt_title:
         if surviving_tags:
             rebuilt_title = surviving_tags[0].replace("-", " ").replace("_", " ").title()
@@ -1163,7 +1197,7 @@ def _rebuild_topic_from_intact_episodes_in_tx(
             rebuilt_title = summaries[-1][:80].strip()
         else:
             rebuilt_title = f"Topic {topic_id[-8:]}"
-    rebuilt_slug = normalize_dream_slug(rebuilt_title, fallback=normalize_dream_slug(topic_id))
+    rebuilt_slug = origin_topic_slug or normalize_dream_slug(rebuilt_title, fallback=normalize_dream_slug(topic_id))
 
     surviving_ep_ids = {str(ep["episode_id"]) for ep in ep_rows}
     alias_rows = conn.execute(
@@ -1338,6 +1372,8 @@ class DreamTopicRepository(DualBackendStore):
                     turn_indices_json TEXT NOT NULL,
                     episode_title TEXT NOT NULL DEFAULT '',
                     episode_summary TEXT NOT NULL DEFAULT '',
+                    topic_title TEXT,
+                    topic_slug TEXT,
                     open_loops_json TEXT NOT NULL DEFAULT '[]',
                     tags_json TEXT NOT NULL DEFAULT '[]',
                     citations_json TEXT NOT NULL DEFAULT '{}',
@@ -2459,11 +2495,10 @@ class DreamTopicRepository(DualBackendStore):
                 if rk == dkey and rid in unmatched_in_key:
                     unmatched_new.append(rid)
                     self._logger.warning(
-                        "event=dream_retraction_unmatched topic_id=%s decision_key=%s retraction_id=%s target=%r",
+                        "event=dream_retraction_unmatched topic_id=%s retraction_id=%s has_target=%s",
                         topic_id,
-                        dkey,
                         rid,
-                        target_text,
+                        bool(target_text),
                     )
 
         unmatched_set = set(unmatched_new)
@@ -2653,23 +2688,22 @@ class DreamTopicRepository(DualBackendStore):
                 existing_topic = _row_to_topic(trow)
             else:
                 raw_slug_source = str(create_slug or create_title or episode_title or "").strip()
-                if raw_slug_source:
-                    init_slug_probe = normalize_dream_slug(raw_slug_source, fallback="")
-                    if init_slug_probe:
-                        slug_row = conn.execute(
-                            f"""
-                            SELECT *
-                            FROM dream_topic_threads
-                            WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                              AND slug = {b} AND status IN ('active', 'dormant')
-                            ORDER BY epoch_inserted_seq ASC, topic_id ASC
-                            LIMIT 1
-                            """,
-                            (clean_team, clean_scope, clean_owner, init_slug_probe),
-                        ).fetchone()
-                        if slug_row is not None:
-                            existing_topic = _row_to_topic(slug_row)
-                            resolved_topic_id = existing_topic.topic_id
+                precomputed_slug = normalize_dream_slug(raw_slug_source) if raw_slug_source else ""
+                if precomputed_slug:
+                    slug_row = conn.execute(
+                        f"""
+                        SELECT *
+                        FROM dream_topic_threads
+                        WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                          AND slug = {b} AND status IN ('active', 'dormant')
+                        ORDER BY epoch_inserted_seq ASC, topic_id ASC
+                        LIMIT 1
+                        """,
+                        (clean_team, clean_scope, clean_owner, precomputed_slug),
+                    ).fetchone()
+                    if slug_row is not None:
+                        existing_topic = _row_to_topic(slug_row)
+                        resolved_topic_id = existing_topic.topic_id
 
             all_source_turns = list({*((clean_conv, idx) for idx in clean_turns), *extra_source_turns})
             ext_ok, ext_reason, turn_timestamps = resolve_verified_turn_timestamps_in_tx(
@@ -2707,10 +2741,14 @@ class DreamTopicRepository(DualBackendStore):
                 conn.rollback()
                 return DreamEpisodeCommitResult(committed=False, reason=reason)
 
+            episode_origin_title: Optional[str] = None
+            episode_origin_slug: Optional[str] = None
             if existing_topic is None:
                 resolved_topic_id = new_id("dtopic")
                 init_title = str(create_title or episode_title or "").strip() or f"Topic {resolved_topic_id[-8:]}"
                 init_slug = normalize_dream_slug(create_slug or init_title)
+                episode_origin_title = init_title
+                episode_origin_slug = init_slug
                 seq = _next_epoch_inserted_seq_in_tx(
                     conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner
                 )
@@ -2777,12 +2815,14 @@ class DreamTopicRepository(DualBackendStore):
                 INSERT INTO dream_topic_episodes (
                     episode_id, topic_id, team_id, scope_kind, owner_scope_key,
                     conversation_id, turn_indices_json, episode_title, episode_summary,
+                    topic_title, topic_slug,
                     open_loops_json, tags_json, citations_json,
                     external_content_tainted, taint_sources_json,
                     started_at_utc, ended_at_utc, created_at_utc, updated_at_utc
                 ) VALUES (
                     {b}, {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
+                    {b}, {b},
                     {b}, {b}, {b},
                     {b}, {b},
                     {b}, {b}, {b}, {b}
@@ -2798,6 +2838,8 @@ class DreamTopicRepository(DualBackendStore):
                     _json_dumps(clean_turns),
                     str(episode_title or create_title or "").strip(),
                     str(episode_summary or ""),
+                    episode_origin_title,
+                    episode_origin_slug,
                     _json_dumps(list(clean_loops)),
                     _json_dumps(list(clean_tags)),
                     _json_dumps(clean_citations),
@@ -4200,12 +4242,14 @@ def restore_held_person_dream_topics_in_tx(
                 INSERT INTO dream_topic_episodes (
                     episode_id, topic_id, team_id, scope_kind, owner_scope_key,
                     conversation_id, turn_indices_json, episode_title, episode_summary,
+                    topic_title, topic_slug,
                     open_loops_json, tags_json, citations_json,
                     external_content_tainted, taint_sources_json,
                     started_at_utc, ended_at_utc, created_at_utc, updated_at_utc
                 ) VALUES (
                     {b}, {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
+                    {b}, {b},
                     {b}, {b}, {b},
                     {b}, {b},
                     {b}, {b}, {b}, {b}
@@ -4216,6 +4260,7 @@ def restore_held_person_dream_topics_in_tx(
                     data.get("scope_kind", "personal"), data.get("owner_scope_key"),
                     data.get("conversation_id"), data.get("turn_indices_json", "[]"),
                     data.get("episode_title", ""), data.get("episode_summary", ""),
+                    data.get("topic_title"), data.get("topic_slug"),
                     data.get("open_loops_json", "[]"), data.get("tags_json", "[]"),
                     data.get("citations_json", "{}"), data.get("external_content_tainted", 0),
                     data.get("taint_sources_json", "[]"), data.get("started_at_utc"),
@@ -4407,6 +4452,7 @@ __all__ = [
     "cleanup_dream_topics_for_turns_in_tx",
     "create_dream_topic_repository",
     "hold_person_dream_topics_in_tx",
+    "is_dream_word_char",
     "normalize_dream_slug",
     "purge_held_person_dream_topics_in_tx",
     "require_personal_scope",

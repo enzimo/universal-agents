@@ -30,6 +30,7 @@ import unicodedata
 from storage.dream_topic_repository import (
     DreamCueInput,
     VALID_CUE_ORIGINS,
+    is_dream_word_char,
 )
 from ua_kernel.redaction import redact_text
 
@@ -50,13 +51,26 @@ _INLINE_SECRET_ASSIGN_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|access[_-]?key|token|secret|password|passwd|pwd|pass[_-]?phrase|bearer|auth|credential|session|private[_-]?key)\s*[:=]\s*\S+"
 )
 _SECRET_PHRASE_RE = re.compile(
-    r"(?i)\b(?:pass\s+phrase|passphrase|password|passwd|secret(?:\s+key)?|api\s+key|access\s+key|auth\s+token|bearer\s+token|private\s+key)\s+(?:is|was|are|equals)\s+['\"]?\S+['\"]?"
+    r"(?i)\b(?:pass\s+phrase|passphrase|password|passwd|pwd|secret(?:\s+key)?|api\s+key|access\s+key|auth\s+token|bearer\s+token|private\s+key)\b"
+    r"(?:\s+(?:for|of|on)\s+([A-Za-z0-9._-]+))?"
+    r"\s+(?:(?:is|was)\s+now|(?:was\s+)?changed\s+to|(?:was\s+)?set\s+to|(?:was\s+)?updated\s+to|is|was|are|equals)"
+    r"\s*[:=]?\s*['\"]?\S+['\"]?"
 )
+_SECRET_DIRECT_ADJ_RE = re.compile(
+    r"(?i)\b(?:pass\s+phrase|passphrase|password|passwd|pwd)\s+['\"]?"
+    r"(?!(?:for|of|on|in|is|was|are|to|with|from|policy|rotation|reset|hash|manager|store|vault|check|change|changed|update|updated|set|rule|rules)\b)"
+    r"\S+['\"]?"
+)
+_SECRET_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:pass\s+phrase|passphrase|password|passwd|pwd|secret|token|api\s*key|access\s*key|private\s*key|credential|credentials|key)\b"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?:[.!?]+(?:\s+|$)|\n+)")
 _HEX_HASH_RE = re.compile(r"\b(?:0x)?[0-9a-f]{12,}\b", re.IGNORECASE)
 _TRAILING_VERSION_RE = re.compile(r"^[a-z]+(?:[-_]?[0-9]{1,3})$")
 _SECRET_PREFIXES = ("sk-", "sk_", "ghp_", "gho_", "glpat-", "xox", "aiza", "akia", "eyj")
 _BASE64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
 _DOTTED_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}$")
+_PLAIN_ASCII_WORD_RE = re.compile(r"^(?:[a-z]+|[A-Z]+|[A-Z][a-z]+(?:[A-Z][a-z]+|[A-Z]{2,5})?)$")
 _OUTER_PUNCT = "\"'`()[]{}<>.,;:!?"
 
 _COMMON_STOPWORDS = frozenset(
@@ -161,6 +175,18 @@ def _digit_alpha_transitions(chunk: str) -> int:
     )
 
 
+def _is_plain_word_piece(piece: str) -> bool:
+    """Return True if a slash-separated piece is a plain word (e.g. 'Kubernetes', 'PostgreSQL', 'nginx')."""
+
+    if not piece or len(piece) < 2 or len(piece) > 24:
+        return False
+    if any(ch.isdigit() for ch in piece):
+        return False
+    if piece.isascii():
+        return bool(_PLAIN_ASCII_WORD_RE.match(piece))
+    return all(ch.isalpha() or unicodedata.category(ch).startswith("M") for ch in piece)
+
+
 def _is_secret_or_random_chunk(chunk: str) -> bool:
     """Inspect a whole whitespace-delimited chunk in original case BEFORE splitting on '/', '+', '.'."""
 
@@ -171,6 +197,12 @@ def _is_secret_or_random_chunk(chunk: str) -> bool:
         return True
     if "://" in chunk or "@" in chunk or chunk.startswith(("/", "~/", "\\")):
         return True
+
+    # Allow ordinary slash-separated word pairs such as 'nginx/envoy', 'Kubernetes/Terraform', 'PostgreSQL/MySQL'.
+    if "/" in chunk and "+" not in chunk and "=" not in chunk:
+        pieces = chunk.split("/")
+        if 2 <= len(pieces) <= 4 and all(_is_plain_word_piece(p) for p in pieces):
+            return False
 
     has_upper = any(c.isupper() for c in chunk)
     has_lower = any(c.islower() for c in chunk)
@@ -209,7 +241,8 @@ def is_high_entropy_or_secret_like(word: str) -> bool:
     if not clean:
         return True
     has_nonspaced = any(_is_nonspaced_script_char(c) for c in clean)
-    min_len = 2 if has_nonspaced else 4
+    has_combining = any(unicodedata.category(c).startswith("M") for c in clean)
+    min_len = 2 if (has_nonspaced or has_combining) else 4
     if len(clean) < min_len or len(clean) > 24:
         return True
     if clean.startswith(_SECRET_PREFIXES):
@@ -217,8 +250,8 @@ def is_high_entropy_or_secret_like(word: str) -> bool:
     if clean in {"redacted", "password", "passphrase", "secret", "apikey", "bearer", "token"}:
         return True
     digit_count = sum(1 for ch in clean if ch.isdigit())
-    alpha_count = sum(1 for ch in clean if ch.isalpha())
-    if not has_nonspaced and alpha_count < 3:
+    alpha_or_mark_count = sum(1 for ch in clean if ch.isalpha() or unicodedata.category(ch).startswith("M"))
+    if not (has_nonspaced or has_combining) and alpha_or_mark_count < 3:
         return True
     if digit_count >= 4:
         return True
@@ -238,8 +271,9 @@ def sanitize_text_for_cues(text: str) -> str:
     """Strip secrets, secret phrases, URLs, emails, paths, UUIDs, and hex digests while keeping case."""
 
     cleaned = redact_text(str(text or ""))
-    cleaned = _SECRET_PHRASE_RE.sub(" ", cleaned)
+    cleaned = _SECRET_PHRASE_RE.sub(lambda m: f" {m.group(1)} " if m.group(1) else " ", cleaned)
     cleaned = _INLINE_SECRET_ASSIGN_RE.sub(" ", cleaned)
+    cleaned = _SECRET_DIRECT_ADJ_RE.sub(" ", cleaned)
     cleaned = _URL_RE.sub(" ", cleaned)
     cleaned = _EMAIL_RE.sub(" ", cleaned)
     cleaned = _UUID_RE.sub(" ", cleaned)
@@ -250,7 +284,7 @@ def sanitize_text_for_cues(text: str) -> str:
 
 
 def _extract_safe_words_from_chunk(chunk: str) -> list[str]:
-    """Split a safe non-secret chunk (e.g. 'nginx/envoy' or Cyrillic/CJK words) into lowercase word tokens."""
+    """Split a safe non-secret chunk (e.g. 'Kubernetes/Terraform', Cyrillic, Devanagari, Thai, CJK) into lowercase words."""
 
     norm = unicodedata.normalize("NFKC", chunk).casefold()
     words: list[str] = []
@@ -265,7 +299,7 @@ def _extract_safe_words_from_chunk(chunk: str) -> list[str]:
             words.append(w)
 
     for ch in norm:
-        if ch.isalnum() or (ch in ("-", "_") and cur):
+        if is_dream_word_char(ch) or (ch in ("-", "_") and cur):
             cur.append(ch)
         else:
             _flush()
@@ -317,20 +351,26 @@ def harvest_word_cues(
     }
     doc_freq = owner_term_doc_freq or {}
 
-    sanitized = sanitize_text_for_cues(text)
     candidates: set[str] = set()
-    for raw_chunk in sanitized.split():
-        chunk = raw_chunk.strip(_OUTER_PUNCT)
-        if not chunk or _is_secret_or_random_chunk(chunk):
+    for sentence in _SENTENCE_SPLIT_RE.split(str(text or "")):
+        if not sentence.strip():
             continue
-        for word in _extract_safe_words_from_chunk(chunk):
-            if word in _COMMON_STOPWORDS:
+        sentence_mentions_secret = bool(_SECRET_CONTEXT_RE.search(sentence))
+        sanitized = sanitize_text_for_cues(sentence)
+        for raw_chunk in sanitized.split():
+            chunk = raw_chunk.strip(_OUTER_PUNCT)
+            if not chunk or _is_secret_or_random_chunk(chunk):
                 continue
-            if word in existing:
-                continue
-            if is_high_entropy_or_secret_like(word):
-                continue
-            candidates.add(word)
+            for word in _extract_safe_words_from_chunk(chunk):
+                if word in _COMMON_STOPWORDS:
+                    continue
+                if word in existing:
+                    continue
+                if sentence_mentions_secret and any(c.isalpha() for c in word) and any(c.isdigit() for c in word):
+                    continue
+                if is_high_entropy_or_secret_like(word):
+                    continue
+                candidates.add(word)
 
     # Rank strictly by rarity in the owner's corpus first (0 DF = rarest), then length, then alphabetical.
     ranked = sorted(

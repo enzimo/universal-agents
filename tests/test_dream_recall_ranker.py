@@ -708,27 +708,38 @@ def test_cue_harvesting_blocks_secret_fragments_phrases_and_ranks_by_rarity(tmp_
     }
     assert jwt_cues == {"ingress"}
 
-    # Secret phrase ('pass phrase is hunter2xy') drops the secret value while keeping normal words.
-    phrase_cues = {
-        c.cue_word
-        for c in harvest_word_cues(
+    # Secret phrasings across all common forms drop 'hunter2xy' completely.
+    for idx, phrase in enumerate(
+        (
             "the pass phrase is hunter2xy for bastion",
-            source_conversation_id="conv_s3",
-            source_turn_index=1,
-        )
-    }
-    assert phrase_cues == {"bastion"}
+            "my password is: hunter2xy on bastion",
+            "password is now hunter2xy for bastion",
+            "password was changed to hunter2xy on bastion",
+            "the password for bastion is hunter2xy",
+            "password hunter2xy bastion",
+        ),
+        start=1,
+    ):
+        words = {
+            c.cue_word
+            for c in harvest_word_cues(
+                phrase,
+                source_conversation_id=f"conv_pw_{idx}",
+                source_turn_index=1,
+            )
+        }
+        assert "hunter2xy" not in words, f"Leaked password in phrasing: {phrase!r}"
 
-    # Ordinary slash-separated words ('nginx/envoy') keep both words cleanly.
+    # Ordinary slash-separated words ('nginx/envoy', 'Kubernetes/Terraform', 'PostgreSQL/MySQL') keep all words cleanly.
     slash_cues = {
         c.cue_word
         for c in harvest_word_cues(
-            "migrate nginx/envoy gateway",
+            "migrate nginx/envoy gateway and Kubernetes/Terraform stack with PostgreSQL/MySQL",
             source_conversation_id="conv_s4",
             source_turn_index=1,
         )
     }
-    assert {"nginx", "envoy", "gateway"}.issubset(slash_cues)
+    assert {"nginx", "envoy", "gateway", "kubernetes", "terraform", "postgresql", "mysql"}.issubset(slash_cues)
 
     # Non-Latin Cyrillic words are preserved cleanly.
     ru_cues = {
@@ -906,6 +917,99 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
         res_zh = ranker.rank(team_id=TEAM, owner_scope_key="nonlatin_user", query="数据库迁移")
         assert res_zh.candidates and res_zh.candidates[0].topic.topic_id == zh_db_id
 
+        # 1b. Hindi combining-mark exact-title search ('डेटाबेस') and Thai pair ('ปี' vs 'ปู').
+        hi_db_id, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner="nonlatin_user",
+            conv_id="conv_nl_hi_db",
+            title="डेटाबेस",
+            summary="प्रोडक्शन क्लस्टर सेटअप",
+        )
+        th_year_id, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner="nonlatin_user",
+            conv_id="conv_nl_th_year",
+            title="ปี",
+            summary="วางแผนงบประมาณ",
+        )
+        th_crab_id, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner="nonlatin_user",
+            conv_id="conv_nl_th_crab",
+            title="ปู",
+            summary="สูตรอาหารทะเล",
+        )
+        res_hi = ranker.rank(team_id=TEAM, owner_scope_key="nonlatin_user", query="डेटाबेस")
+        assert res_hi.candidates and res_hi.candidates[0].topic.topic_id == hi_db_id
+        res_th_year = ranker.rank(team_id=TEAM, owner_scope_key="nonlatin_user", query="ปี")
+        assert [c.topic.topic_id for c in res_th_year.candidates] == [th_year_id]
+        res_th_crab = ranker.rank(team_id=TEAM, owner_scope_key="nonlatin_user", query="ปู")
+        assert [c.topic.topic_id for c in res_th_crab.candidates] == [th_crab_id]
+
+        # 1c. Harvest, commit, and rank learned Chinese and Korean cues end-to-end!
+        zh_cue_topic_id, _ = _commit_topic(
+            settings,
+            art_dir,
+            repo,
+            owner="cjk_cue_user",
+            conv_id="conv_cjk_base",
+            title="Storage Operations",
+            summary="General cluster maintenance.",
+        )
+        _seed_turn(
+            settings,
+            art_dir,
+            person="cjk_cue_user",
+            conversation_id="conv_cjk_zh_cue",
+            text="数据库迁移",
+            offset_hours=-10.0,
+        )
+        zh_cues = harvest_word_cues("数据库迁移", source_conversation_id="conv_cjk_zh_cue", source_turn_index=1)
+        assert zh_cues
+        r_zh_c = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key="cjk_cue_user",
+            conversation_id="conv_cjk_zh_cue",
+            turn_indices=[1],
+            topic_id=zh_cue_topic_id,
+            episode_summary="zh cue revival",
+            cues=zh_cues,
+        )
+        assert r_zh_c.committed
+        zh_hit = ranker.rank(team_id=TEAM, owner_scope_key="cjk_cue_user", query="数据库迁移")
+        assert zh_hit.candidates and zh_hit.candidates[0].topic.topic_id == zh_cue_topic_id
+        assert "数据库迁移" in zh_hit.candidates[0].matched_cues
+
+        _seed_turn(
+            settings,
+            art_dir,
+            person="cjk_cue_user",
+            conversation_id="conv_cjk_ko_cue",
+            text="데이터베이스",
+            offset_hours=-8.0,
+        )
+        ko_cues = harvest_word_cues("데이터베이스", source_conversation_id="conv_cjk_ko_cue", source_turn_index=1)
+        assert ko_cues
+        r_ko_c = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key="cjk_cue_user",
+            conversation_id="conv_cjk_ko_cue",
+            turn_indices=[1],
+            topic_id=zh_cue_topic_id,
+            episode_summary="ko cue revival",
+            cues=ko_cues,
+        )
+        assert r_ko_c.committed
+        ko_hit = ranker.rank(team_id=TEAM, owner_scope_key="cjk_cue_user", query="데이터베이스")
+        assert ko_hit.candidates and ko_hit.candidates[0].topic.topic_id == zh_cue_topic_id
+        assert "데이터베이스" in ko_hit.candidates[0].matched_cues
+
         # 2. Mixed embedded + unembedded topics fall back cleanly to lexical_only so exact lexical match ranks #1.
         mixed_owner = "mixed_emb_user"
         for i in range(6):
@@ -938,19 +1042,43 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
         assert res_mixed.mode == "lexical_only"
         assert res_mixed.candidates[0].topic.topic_id == kestrel_id
 
-        # 3. Exact score restoration for a topic WITH an active decision (and clean lexical fallback after cleanup clears embedding).
+        # 3. Exact score restoration for a topic WITH an active decision, a DIFFERENT episode_title ('Kickoff chat'),
+        # and a custom create_slug ('db-main') — cleanup of ep2 must preserve title, slug, pretokenized_text, and exact score!
         dec_owner = "dec_restore_user"
-        db_tid, _ = _commit_topic(
+        _seed_turn(
             settings,
             art_dir,
-            repo,
-            owner=dec_owner,
-            conv_id="conv_dec_base",
-            title="Primary Database",
-            summary="Production database setup.",
-            decisions=[("db", "Use Postgres")],
-            embedding_vec=[0.95, 0.10, 0.0, 0.0],
+            person=dec_owner,
+            conversation_id="conv_dec_base",
+            text="Primary Database kickoff setup.",
+            offset_hours=-24.0,
         )
+        raw_e1, scale_e1, dim_e1 = quantize_embedding_int8([0.95, 0.10, 0.0, 0.0])
+        r_dec_base = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=dec_owner,
+            conversation_id="conv_dec_base",
+            turn_indices=[1],
+            topic_id=None,
+            create_title="Primary Database",
+            create_slug="db-main",
+            episode_title="Kickoff chat",
+            episode_summary="Production setup notes.",
+            decisions=[
+                DreamDecisionMutation(
+                    decision_key="db",
+                    decision_text="Use Postgres",
+                    source_conversation_id="conv_dec_base",
+                    source_turn_index=1,
+                )
+            ],
+            card_embedding=raw_e1,
+            card_embedding_scale=scale_e1,
+            card_embedding_dim=dim_e1,
+            expected_index_version=("", 0),
+        )
+        assert r_dec_base.committed and r_dec_base.topic_id
+        db_tid = r_dec_base.topic_id
         _commit_topic(
             settings,
             art_dir,
@@ -961,9 +1089,11 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
             summary="CSS typography tokens.",
             embedding_vec=[0.50, 0.85, 0.0, 0.0],
         )
-        baseline_lex = ranker.rank(team_id=TEAM, owner_scope_key=dec_owner, query="postgres database")
+        baseline_lex = ranker.rank(team_id=TEAM, owner_scope_key=dec_owner, query="primary database")
         assert baseline_lex.mode == "lexical_only" and baseline_lex.candidates[0].topic.topic_id == db_tid
         baseline_score = baseline_lex.candidates[0].score
+        baseline_pg_lex = ranker.rank(team_id=TEAM, owner_scope_key=dec_owner, query="postgres database")
+        baseline_pg_score = baseline_pg_lex.candidates[0].score
         baseline_pretok = repo.get_topic(team_id=TEAM, owner_scope_key=dec_owner, topic_id=db_tid).pretokenized_text
 
         baseline_hyb = ranker.rank(
@@ -989,7 +1119,7 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
             conversation_id="conv_dec_ep2",
             turn_indices=[1],
             topic_id=db_tid,
-            episode_title="Primary Database",
+            episode_title="Failover chat",
             episode_summary="Checked pgbouncer failover.",
             cues=[
                 DreamCueInput(
@@ -1028,14 +1158,19 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
         cleanup_repo.start_deleting(plan.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
         cleanup_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=["conv_dec_ep2_t1"])
 
-        # Lexical pretokenized_text and BM25 score are restored EXACTLY (decision text not double-counted)!
+        # Original creating title ('Primary Database'), custom slug ('db-main'), pretokenized_text, and exact BM25 scores are restored!
         after_topic = repo.get_topic(team_id=TEAM, owner_scope_key=dec_owner, topic_id=db_tid)
         assert after_topic is not None
+        assert after_topic.title == "Primary Database"
+        assert after_topic.slug == "db-main"
         assert after_topic.pretokenized_text == baseline_pretok
         assert after_topic.card_embedding is None
-        after_lex = ranker.rank(team_id=TEAM, owner_scope_key=dec_owner, query="postgres database")
+        after_lex = ranker.rank(team_id=TEAM, owner_scope_key=dec_owner, query="primary database")
         assert after_lex.candidates[0].topic.topic_id == db_tid
         assert after_lex.candidates[0].score == pytest.approx(baseline_score, abs=1e-12)
+        after_pg_lex = ranker.rank(team_id=TEAM, owner_scope_key=dec_owner, query="postgres database")
+        assert after_pg_lex.candidates[0].topic.topic_id == db_tid
+        assert after_pg_lex.candidates[0].score == pytest.approx(baseline_pg_score, abs=1e-12)
         # Hybrid query after cleanup clears embedding falls back cleanly to lexical_only and keeps db_tid #1!
         after_hyb = ranker.rank(
             team_id=TEAM,
@@ -1045,4 +1180,23 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
         )
         assert after_hyb.mode == "lexical_only"
         assert after_hyb.candidates[0].topic.topic_id == db_tid
-        assert after_hyb.candidates[0].score == pytest.approx(baseline_score, abs=1e-12)
+        assert after_hyb.candidates[0].score == pytest.approx(baseline_pg_score, abs=1e-12)
+        # Subsequent commit using the original custom slug 'db-main' still finds and attaches to db_tid!
+        _seed_turn(
+            settings,
+            art_dir,
+            person=dec_owner,
+            conversation_id="conv_dec_ep3",
+            text="Follow-up on db-main.",
+            offset_hours=-1.0,
+        )
+        r_ep3 = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=dec_owner,
+            conversation_id="conv_dec_ep3",
+            turn_indices=[1],
+            topic_id=None,
+            create_slug="db-main",
+            episode_summary="Follow-up notes.",
+        )
+        assert r_ep3.committed and r_ep3.topic_id == db_tid

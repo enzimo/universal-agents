@@ -2278,9 +2278,12 @@ def test_non_latin_topics_decisions_and_cues_do_not_collide(
     t_zh_1 = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=zh_1.topic_id)
     assert t_zh_1 is not None and "数据" in t_zh_1.pretokenized_text and "迁移" in t_zh_1.pretokenized_text
 
-    # 3. Symbol-only titles hash deterministically instead of colliding on 'topic'.
+    # 3. Symbol-only titles hash deterministically, never collide with other symbols, and reuse on repeat!
     _seed_conversation_with_turns(
         storage_settings, art_dir, person=ALICE, conversation_id="conv_sym_1", turns=[("🔥🚀", "ok")]
+    )
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_sym_1b", turns=[("🔥🚀 again", "ok")]
     )
     _seed_conversation_with_turns(
         storage_settings, art_dir, person=ALICE, conversation_id="conv_sym_2", turns=[("⚡", "ok")]
@@ -2288,10 +2291,79 @@ def test_non_latin_topics_decisions_and_cues_do_not_collide(
     sym_1 = repo.commit_episode_with_turn_guards(
         team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sym_1", turn_indices=[1], topic_id=None, create_title="🔥🚀"
     )
+    sym_1_again = repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sym_1b", turn_indices=[1], topic_id=None, create_title="🔥🚀"
+    )
     sym_2 = repo.commit_episode_with_turn_guards(
         team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sym_2", turn_indices=[1], topic_id=None, create_title="⚡"
     )
-    assert sym_1.committed and sym_2.committed and sym_1.topic_id != sym_2.topic_id
+    assert sym_1.committed and sym_1_again.committed and sym_2.committed
+    assert sym_1_again.topic_id == sym_1.topic_id
+    assert sym_1.topic_id != sym_2.topic_id
+
+    # 4. Combining-mark scripts (Hindi PIN vs PAN, Hindi database, Thai year vs crab) stay distinct!
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_hi_pin", turns=[("पिन", "ok")]
+    )
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_hi_pan", turns=[("पैन", "ok")]
+    )
+    hi_pin = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_hi_pin",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="पिन",
+        episode_summary="डेबिट कार्ड पिन रीसेट",
+        decisions=[
+            DreamDecisionMutation(
+                decision_key="पिन",
+                decision_text="डेबिट कार्ड पिन बदला",
+                source_conversation_id="conv_hi_pin",
+                source_turn_index=1,
+            ),
+            DreamDecisionMutation(
+                decision_key="पैन",
+                decision_text="पैन टैक्स आवेदन भेजा",
+                source_conversation_id="conv_hi_pin",
+                source_turn_index=1,
+            ),
+        ],
+    )
+    hi_pan = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_hi_pan",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="पैन",
+        episode_summary="टैक्स कार्ड पैन आवेदन",
+    )
+    assert hi_pin.committed and hi_pan.committed
+    assert hi_pin.topic_id != hi_pan.topic_id
+    hi_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=hi_pin.topic_id)
+    assert len(hi_decs) == 2 and all(d.status == "active" for d in hi_decs)
+    assert {d.decision_key for d in hi_decs} == {"पिन", "पैन"}
+
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_th_year", turns=[("ปี", "ok")]
+    )
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_th_crab", turns=[("ปู", "ok")]
+    )
+    th_year = repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_th_year", turn_indices=[1], topic_id=None, create_title="ปี"
+    )
+    th_crab = repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_th_crab", turn_indices=[1], topic_id=None, create_title="ปู"
+    )
+    assert th_year.committed and th_crab.committed and th_year.topic_id != th_crab.topic_id
+    t_th_year = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=th_year.topic_id)
+    t_th_crab = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=th_crab.topic_id)
+    assert t_th_year is not None and t_th_crab is not None
+    assert t_th_year.slug != t_th_crab.slug
+    assert t_th_year.pretokenized_text != t_th_crab.pretokenized_text
 
 
 def test_returned_decision_not_reported_as_closed_and_unmatched_retraction_is_logged(
@@ -2371,8 +2443,8 @@ def test_returned_decision_not_reported_as_closed_and_unmatched_retraction_is_lo
     )
     assert badges2 == []
 
-    # Sequence 3: Unmatched targeted retraction ('Postgres' != 'Use Postgres') leaves active intact,
-    # reports unmatched_retraction_ids, does not invalidate Layer-2, and emits a structured warning.
+    # Sequence 3: Unmatched targeted retraction leaves active intact, reports unmatched_retraction_ids,
+    # does not invalidate Layer-2, and emits a structured warning WITHOUT leaking private user text into logs.
     _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id="conv_l2_u", turns=[("hi", "ok")])
     _seed_active_epoch_snapshot(storage_settings, art_dir, conversation_id="conv_l2_u", person=ALICE)
     _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id="conv_unm", turns=[("Drop", "ok")])
@@ -2386,10 +2458,10 @@ def test_returned_decision_not_reported_as_closed_and_unmatched_retraction_is_lo
             episode_summary="Unmatched target retraction.",
             decisions=[
                 DreamDecisionMutation(
-                    decision_key="db",
-                    decision_text="Drop Postgres",
+                    decision_key="private_life_choice",
+                    decision_text="Drop plan",
                     action="retract",
-                    target_decision_text="Postgres",  # Short name does not match full stored 'Use Postgres'
+                    target_decision_text="Leave my husband",
                     source_conversation_id="conv_unm",
                     source_turn_index=1,
                     valid_from_utc="2026-12-15T10:00:00+00:00",
@@ -2399,7 +2471,11 @@ def test_returned_decision_not_reported_as_closed_and_unmatched_retraction_is_lo
     assert r_unm.committed is True
     assert r_unm.unmatched_retraction_ids == r_unm.decision_ids
     assert r_unm.layer2_invalidated is False
-    assert any("dream_retraction_unmatched" in rec.message for rec in caplog.records)
+    unmatched_logs = [rec.getMessage() for rec in caplog.records if "dream_retraction_unmatched" in rec.getMessage()]
+    assert len(unmatched_logs) == 1
+    assert "has_target=True" in unmatched_logs[0]
+    assert "Leave my husband" not in caplog.text
+    assert "private_life_choice" not in caplog.text
     ep_l2 = conv_repo.get_latest_context_epoch("conv_l2_u")
     assert ep_l2 is not None and ep_l2["rebake_required"] is False
     active_after = [

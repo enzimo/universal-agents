@@ -88,7 +88,7 @@ class DreamRecallResult:
 class _IndexedTopicDoc:
     topic: DreamTopicRecord
     term_weights: dict[str, float]
-    cue_words: frozenset[str]
+    cue_token_to_words: dict[str, tuple[str, ...]]
     doc_len: float
     active_decisions: tuple[DreamDecisionRecord, ...]
 
@@ -122,7 +122,7 @@ def _build_owner_index(snapshot: DreamOwnerRankerSnapshot) -> _OwnerIndexEntry:
         for tok in base_tokens:
             tf[tok] = tf.get(tok, 0.0) + 1.0
 
-        cue_words: set[str] = set()
+        cue_token_map: dict[str, set[str]] = {}
         topic_cues: Sequence[DreamCueRecord] = snapshot.cues_by_topic.get(topic.topic_id, ())
         for cue in sorted(topic_cues, key=lambda c: (c.cue_word, c.cue_id)):
             cw = str(cue.cue_word or "").strip().casefold()
@@ -131,8 +131,12 @@ def _build_owner_index(snapshot: DreamOwnerRankerSnapshot) -> _OwnerIndexEntry:
             w = max(0.0, float(cue.weight if cue.weight is not None else 1.0))
             if w <= 0.0:
                 continue
-            tf[cw] = tf.get(cw, 0.0) + w
-            cue_words.add(cw)
+            # Tokenize cues through the exact same tokenizer used for queries (so CJK/Korean/Thai cues match!).
+            cue_toks = tuple(dict.fromkeys(tokenize_dream_text(cw))) or (cw,)
+            per_tok_w = w / float(len(cue_toks))
+            for ctok in cue_toks:
+                tf[ctok] = tf.get(ctok, 0.0) + per_tok_w
+                cue_token_map.setdefault(ctok, set()).add(cw)
 
         for tok in tf:
             df_counts[tok] = df_counts.get(tok, 0) + 1
@@ -147,7 +151,7 @@ def _build_owner_index(snapshot: DreamOwnerRankerSnapshot) -> _OwnerIndexEntry:
             _IndexedTopicDoc(
                 topic=topic,
                 term_weights=tf,
-                cue_words=frozenset(cue_words),
+                cue_token_to_words={k: tuple(sorted(v)) for k, v in cue_token_map.items()},
                 doc_len=doc_len,
                 active_decisions=active_decs,
             )
@@ -509,7 +513,15 @@ class DreamRecallRanker:
                 cos_val = None
                 z_val = None
                 final_score = bm25
-            matched_cues = tuple(sorted(doc.cue_words & query_token_set))
+            matched_cues = tuple(
+                sorted(
+                    {
+                        orig_word
+                        for tok in query_token_set
+                        for orig_word in doc.cue_token_to_words.get(tok, ())
+                    }
+                )
+            )
             scored.append(
                 DreamRankedTopic(
                     topic=doc.topic,
