@@ -499,6 +499,47 @@ def test_subagent_access_hook_refusal_caps_timeout_and_recursion_guard(
     assert all(not c.get("refused") for c in growing_run.inner_calls)
     assert len(growing_run.inner_calls) == 2
 
+    # 4c2. Near-miss projected usage (5K, 7K, 9K, 11K input tokens with ~1.5K-token reads under 32K budget)
+    #      triggers wrap-up at 85% (27.2K) instead of waiting until 100% and stalling with an empty summary.
+    (alice_scope.home / "medium.txt").write_text("M" * 6_000, encoding="utf-8")
+    near_miss_model = _WrapupAwareModel(
+        [
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "medium.txt"}}],
+                "usage": {"inputTokens": 5_000, "outputTokens": 100, "totalTokens": 5_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "medium.txt"}}],
+                "usage": {"inputTokens": 7_000, "outputTokens": 100, "totalTokens": 7_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "medium.txt"}}],
+                "usage": {"inputTokens": 9_000, "outputTokens": 100, "totalTokens": 9_100},
+            },
+            {
+                "tool_calls": [{"name": "file_read", "input": {"path": "medium.txt"}}],
+                "usage": {"inputTokens": 11_000, "outputTokens": 100, "totalTokens": 11_100},
+            },
+        ]
+    )
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE):
+        near_miss_run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Scan medium file near token cap",
+                allowed_tools=["file_read"],
+                caller_tool_stop=caller_stop,
+                model_override=near_miss_model,
+            )
+        )
+    assert near_miss_run.status == "success"
+    assert near_miss_run.stopped is None
+    assert "Cited summary from notes.txt" in near_miss_run.summary
+    assert all(not c.get("refused") for c in near_miss_run.inner_calls)
+    assert len(near_miss_run.inner_calls) == 3
+
     # 4d. If a model ignores wrap-up and still hits max_steps after emitting text, return status='partial'.
     partial_model = _ScriptedSubagentModel(
         [
