@@ -115,7 +115,7 @@ CONSUMER_MYPY_ERROR_BASELINE: dict[str, int] = {
     "custom_agents/context_engine/default.py": 3,
     "custom_agents/control_runtime.py": 3,
     "custom_agents/delegation_runtime.py": 11,
-    "custom_agents/filtered_tool_result_context.py": 7,
+    "custom_agents/filtered_tool_result_context.py": 5,
     "custom_agents/generated_agent_provisioning.py": 2,
     "custom_agents/lead_steering_runtime.py": 2,
     "custom_agents/live_controls.py": 6,
@@ -175,10 +175,10 @@ def _discover_port_consumers() -> list[str]:
     return consumers
 
 
-def _check_consumers(exe: str) -> int:
+def _check_consumers(mypy_cmd: list[str]) -> int:
     consumers = _discover_port_consumers()
     assert consumers, "Port-consumer auto-discovery found zero modules"
-    cmd = [exe, "--follow-imports=silent", "--no-error-summary", *consumers]
+    cmd = [*mypy_cmd, "--follow-imports=silent", "--no-error-summary", *consumers]
     res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     actual_counts: dict[str, int] = {}
     errors_by_file: dict[str, list[str]] = {}
@@ -221,10 +221,9 @@ def _check_consumers(exe: str) -> int:
 
 
 def main() -> int:
-    mypy_exe = Path(sys.executable).with_name("mypy")
-    exe = str(mypy_exe) if mypy_exe.is_file() else "mypy"
+    mypy_cmd = [sys.executable, "-m", "mypy"]
     strict_cmd = [
-        exe,
+        *mypy_cmd,
         "--strict",
         "--follow-imports=silent",
         *STRICT_PORT_MYPY_TARGETS,
@@ -232,7 +231,7 @@ def main() -> int:
     strict_res = subprocess.run(strict_cmd, cwd=REPO_ROOT, check=False)
     if strict_res.returncode != 0:
         return strict_res.returncode
-    return _check_consumers(exe)
+    return _check_consumers(mypy_cmd)
 
 
 if __name__ == "__main__":

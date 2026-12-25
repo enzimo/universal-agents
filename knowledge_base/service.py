@@ -556,11 +556,23 @@ class KnowledgeService:
         change_kind = ChangeKind.CREATE if current is None else (
             ChangeKind.RESTORE if current.status is PageStatus.ARCHIVED else ChangeKind.EDIT
         )
+        # Unchanged status-only restores of archived saved Ask pages keep the
+        # same validated ask_<16hex> thread_id masking as save_ask_conversation.
+        saved_ask_meta = (
+            resolve_ask_conversation_lenient(current.body)
+            if current is not None and _is_saved_ask_page(current)
+            else None
+        )
+        draft_texts = (
+            _saved_ask_page_texts(key, page_draft, saved_ask_meta)
+            if saved_ask_meta is not None
+            else _page_texts(key, page_draft)
+        )
         # The change summary goes into the page's history, so it is checked like the text.
         review = self._check_content(
             actor,
             key,
-            (*_page_texts(key, page_draft), *metadata, change_summary or ""),
+            (*draft_texts, *metadata, change_summary or ""),
             page_id=current.page_id if current else "",
             action=WriteAction.CREATE if current is None else WriteAction.EDIT,
         )

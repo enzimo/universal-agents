@@ -1729,3 +1729,202 @@ def test_c45_redirect_fallback_uses_id_generator_and_display_name_alias(
         f"Ask · Knowledge · Alice · {knowledge_ask_thread_code('usr_alice_canonical_999', attempt=2)}"
     )
     assert "usr_alice_canonical_999" not in (created2.session_alias or "")
+
+
+def test_atomic_reply_completion_serializes_with_lock_saved_ask_session_and_agent_trail(
+    settings: StorageSettings,
+) -> None:
+    """#373 + C02: atomic reply+finish serializes cleanly with lock_saved_ask_session and record_request_agent."""
+
+    import threading
+    from assistant_gateway.application.gateway_application import GatewayApplicationResponse
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.transcript_service import TranscriptRequestRecord
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.373_c02"))
+    web_sessions, _, transcript_service = _build_services(repo)
+    requests_svc = GatewayRequestService(repository=repo, unit_of_work_factory=repo)
+
+    # 1. Racing append_gateway_response(..., finalize_request=...) against lock_saved_ask_session
+    # (with expected_last_session_sequence equal to the user message sequence) must NEVER return LOCKED.
+    for iteration in range(6):
+        ask = web_sessions.find_or_create_knowledge_ask_session(
+            owner_canonical_user_id=f"alice_race_{iteration}",
+            display_name="Alice",
+        ).session
+        owner = f"alice_race_{iteration}"
+        route = GatewayRequestRoute(
+            channel_name=DELIVERY_CHANNEL_WEBSITE,
+            user_id=owner,
+            chat_id=WEB_CHAT_CHAT_ID,
+            canonical_user_id=owner,
+            original_message_id=f"cid-race-{iteration}",
+        )
+        corr_id = f"corr_atomic_race_{iteration}"
+        task_id = f"task_atomic_race_{iteration}"
+        accepted = transcript_service.accept_user_message(
+            session=ask,
+            route=route,
+            conversation_id=ask.conversation_id,
+            text=f"Question {iteration}",
+            attachments=(),
+            request_record=TranscriptRequestRecord(
+                correlation_id=corr_id,
+                request_kind="interactive",
+                request_text=f"Question {iteration}",
+                followup_to_task_id=None,
+                active_task_id=task_id,
+                run_state=RUN_STATE_RUNNING,
+                original_message_id=f"cid-race-{iteration}",
+            ),
+        )
+        assert accepted is not None
+
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+        lock_outcomes: list[LockSavedAskSessionOutcome] = []
+
+        def _finish_reply() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                transcript_service.append_gateway_response(
+                    session=ask,
+                    route=route,
+                    response=GatewayApplicationResponse(
+                        text=f"Answer {iteration}",
+                        conversation_id=ask.conversation_id,
+                        correlation_id=corr_id,
+                        message_type="task",
+                    ),
+                    reply_to=accepted,
+                    finalize_request=lambda: requests_svc.transition_with_session_lineage(
+                        correlation_id=corr_id,
+                        status="completed",
+                        session_key=ask.session_key,
+                        conversation_id=ask.conversation_id,
+                        last_task_id=task_id,
+                        manager_agent_id="lead_1",
+                        finished_task_id=task_id,
+                    ),
+                    lock_request_correlation_id=corr_id,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _lock_stale_seq() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                res = repo.lock_saved_ask_session(
+                    ask.session_key,
+                    saved_knowledge_page=f"personal/ask-20261225-000{iteration}-race{iteration}",
+                    expected_last_session_sequence=accepted.session_sequence,
+                )
+                lock_outcomes.append(res.outcome)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_finish_reply)
+        t2 = threading.Thread(target=_lock_stale_seq)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not errors, errors
+        assert lock_outcomes in (
+            [LockSavedAskSessionOutcome.REQUEST_OPEN],
+            [LockSavedAskSessionOutcome.SEQUENCE_ADVANCED],
+        ), f"Unexpected lock outcome: {lock_outcomes}"
+        msgs = repo.list_transcript_messages(
+            owner_canonical_user_id=owner,
+            session_key=ask.session_key,
+            before_session_sequence=None,
+            limit=20,
+        )
+        assert [m.content for m in msgs] == [f"Question {iteration}", f"Answer {iteration}"]
+
+    # 2. C02: Racing atomic reply+finish against record_request_agent for the SAME request
+    # preserves gateway_requests -> gateway_sessions lock order without deadlock on PostgreSQL & SQLite.
+    for iteration in range(6):
+        owner = f"alice_trail_{iteration}"
+        ask = web_sessions.find_or_create_knowledge_ask_session(
+            owner_canonical_user_id=owner,
+            display_name="Alice",
+        ).session
+        route = GatewayRequestRoute(
+            channel_name=DELIVERY_CHANNEL_WEBSITE,
+            user_id=owner,
+            chat_id=WEB_CHAT_CHAT_ID,
+            canonical_user_id=owner,
+            original_message_id=f"cid-trail-{iteration}",
+        )
+        corr_id = f"corr_trail_race_{iteration}"
+        task_id = f"task_trail_race_{iteration}"
+        accepted = transcript_service.accept_user_message(
+            session=ask,
+            route=route,
+            conversation_id=ask.conversation_id,
+            text=f"Trail question {iteration}",
+            attachments=(),
+            request_record=TranscriptRequestRecord(
+                correlation_id=corr_id,
+                request_kind="interactive",
+                request_text=f"Trail question {iteration}",
+                followup_to_task_id=None,
+                active_task_id=task_id,
+                run_state=RUN_STATE_RUNNING,
+                original_message_id=f"cid-trail-{iteration}",
+            ),
+        )
+        assert accepted is not None
+
+        barrier = threading.Barrier(2)
+        errors_trail: list[BaseException] = []
+
+        def _finish_reply_trail() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                transcript_service.append_gateway_response(
+                    session=ask,
+                    route=route,
+                    response=GatewayApplicationResponse(
+                        text=f"Trail answer {iteration}",
+                        conversation_id=ask.conversation_id,
+                        correlation_id=corr_id,
+                        message_type="task",
+                    ),
+                    reply_to=accepted,
+                    finalize_request=lambda: requests_svc.transition_with_session_lineage(
+                        correlation_id=corr_id,
+                        status="completed",
+                        session_key=ask.session_key,
+                        conversation_id=ask.conversation_id,
+                        last_task_id=task_id,
+                        manager_agent_id="lead_1",
+                        finished_task_id=task_id,
+                    ),
+                    lock_request_correlation_id=corr_id,
+                )
+            except BaseException as exc:
+                errors_trail.append(exc)
+
+        def _record_trail() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                repo.record_request_agent(
+                    active_task_id=task_id,
+                    agent_type="ResearchAgent",
+                    lead=False,
+                )
+            except BaseException as exc:
+                errors_trail.append(exc)
+
+        t1 = threading.Thread(target=_finish_reply_trail)
+        t2 = threading.Thread(target=_record_trail)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not errors_trail, errors_trail
+        req_after = repo.get_request(corr_id)
+        assert req_after is not None and req_after.run_state == "finished"

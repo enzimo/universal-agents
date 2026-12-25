@@ -150,3 +150,17 @@ def test_telemetry_preview_redacts_card_and_ssn_after_escaped_newlines():
     assert "4111" not in preview
     assert "123-45-6789" not in preview
     assert preview.count("[REDACTED]") == 2
+
+
+def test_long_unbroken_card_like_run_is_blocked_in_linear_time():
+    import time
+
+    payload = "4111111111111111a" * 4000  # 68 KB unbroken run with a card match every 17 chars
+    started = time.perf_counter()
+    scan = RULES.scan(payload)
+    redacted, changed = RULES.redact(payload)
+    elapsed = time.perf_counter() - started
+    assert scan.is_blocked
+    assert changed is True
+    assert "4111111111111111" not in redacted
+    assert elapsed < 2.0, f"Bounded hex/UUID check took too long ({elapsed:.2f}s)"

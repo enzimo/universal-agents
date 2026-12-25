@@ -130,9 +130,14 @@ from .table_columns import ensure_column
 #    PostgreSQL ``record_request_agent`` locks the ``gateway_requests`` row
 #    ``FOR UPDATE`` first and then locks the ``gateway_sessions`` row
 #    ``FOR UPDATE`` inside ``rebuild_thread_trail``. History cleanup deletes
-#    requests before rebuilding sessions, and recording holds no prior locks,
-#    so the two paths take locks in the same order and cannot deadlock; a
-#    request deleted first by cleanup is simply not found.
+#    requests before rebuilding sessions, and atomic terminal reply completion
+#    (``append_gateway_response`` with ``finalize_request``) locks the request
+#    row ``FOR UPDATE`` via ``lock_request_for_update`` before locking
+#    ``gateway_sessions`` in ``append_transcript_message`` (without updating
+#    ``run_state`` until finish, so concurrent ``accept_user_message`` inserts
+#    do not block on the partial unique index). Every multi-table writer takes
+#    locks in ``gateway_requests -> gateway_sessions`` order and cannot deadlock;
+#    a request deleted first by cleanup is simply not found.
 # 3. Rebuild cost: ``rebuild_thread_trail`` reads every recorded request of the
 #    thread via the session index, running only when a new agent type is added
 #    or after cleanup, never on thread-list page reads.
@@ -857,6 +862,8 @@ class GatewayStateRepository(
     ) -> tuple[bool, Optional[str]]: ...
 
     def update_request_status(self, correlation_id: str, status: str) -> None: ...
+
+    def lock_request_for_update(self, correlation_id: str) -> None: ...
 
     def list_requests_for_session(
         self, session_key: str, *, limit: int = 5
@@ -4142,6 +4149,27 @@ class _RelationalGatewayStateRepository:
             )
             conn.commit()
             return cursor.rowcount > 0
+
+    def lock_request_for_update(self, correlation_id: str) -> None:
+        """Lock ``gateway_requests`` first inside an active multi-table transaction.
+
+        PostgreSQL executes ``SELECT 1 FROM gateway_requests WHERE correlation_id = %s FOR UPDATE``
+        (without modifying ``run_state``) before ``append_transcript_message`` locks
+        ``gateway_sessions FOR UPDATE``, preserving the ``gateway_requests -> gateway_sessions``
+        lock order shared with ``record_request_agent`` and history clean-up. SQLite takes
+        ``BEGIN IMMEDIATE`` up front when the connection is not yet in a transaction.
+        """
+
+        if not correlation_id:
+            return
+        with self._connect() as conn:
+            if self._dialect is POSTGRES:
+                conn.execute(
+                    f"SELECT 1 FROM gateway_requests WHERE correlation_id = {self._dialect.bind} FOR UPDATE",
+                    (correlation_id,),
+                ).fetchone()
+            elif not getattr(conn, "in_transaction", False):
+                conn.begin_write()
 
     def record_request_agent(self, *, active_task_id: str, agent_type: str, lead: bool) -> Optional[str]:
         """Record that ``agent_type`` worked on the person's request of ``active_task_id`` (Web Chat's agent trail).

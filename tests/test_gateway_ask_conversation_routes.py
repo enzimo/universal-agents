@@ -1570,3 +1570,684 @@ async def test_f10_f20_ask_history_orders_by_conversation_end_time_and_excludes_
             middle_slug,
             oldest_slug,
         ]
+
+
+@pytest.mark.asyncio
+async def test_new_ask_conversation_racing_reply_write_never_misses_last_answer(
+    tmp_path: Path,
+) -> None:
+    """#373: New conversation running during reply completion never saves a page missing the last answer."""
+
+    from contextlib import asynccontextmanager
+
+    from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionRequest,
+        GatewayInteractiveSubmissionService,
+        GatewayInteractiveSubmissionSettings,
+    )
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_coordinator import (
+        GatewayResponseCoordinator,
+        GatewayResponseCoordinatorSettings,
+    )
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.transcript_service import GatewayTranscriptService
+    from assistant_gateway.runtime_ports import UuidGatewayIdGenerator
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from ua_kernel.gateway_domain.transcript import (
+        TRANSCRIPT_CHANNEL_WEBSITE,
+        TRANSCRIPT_CHAT_WEB,
+    )
+
+    stack = _build_ask_stack(tmp_path)
+    store = stack.store
+    id_gen = UuidGatewayIdGenerator()
+    final_answer_text = "The deployment checklist has three required smoke checks."
+
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (
+            await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json()
+        )["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+
+        response_queues: dict[tuple[str, str | None], asyncio.Queue[MessageEnvelope]] = {}
+
+        class _FakeManager:
+            manager_id = "lead_1"
+
+            @asynccontextmanager
+            async def response_channel(self, cid: str, *, task_id: str | None = None) -> Any:
+                q: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+                response_queues[(cid, task_id)] = q
+                try:
+                    yield q
+                finally:
+                    response_queues.pop((cid, task_id), None)
+
+            def get_response_channel(
+                self, cid: str, *, task_id: str | None = None
+            ) -> asyncio.Queue[MessageEnvelope]:
+                return response_queues[(cid, task_id)]
+
+        race_result: dict[str, Any] = {}
+
+        class _RacingQuestions:
+            async def task_finished(self, *, correlation_id: str, task_id: str) -> None:
+                del correlation_id, task_id
+                # Interleave POST /api/web-chat/knowledge/ask-thread/new at the exact await
+                # point between request completion and _append_response.
+                resp = await client.post(
+                    "/api/web-chat/knowledge/ask-thread/new",
+                    json={"session_key": ask_key},
+                    headers=hdrs,
+                )
+                race_result["status"] = resp.status
+                race_result["body"] = await resp.json()
+
+        class _AllowAllAuthorizer:
+            def can_access(self, **_kwargs: Any) -> bool:
+                return True
+
+        class _FakeReqContext:
+            users_enabled = True
+
+            def admit_interactive_route(self, *_args: Any, **_kwargs: Any) -> Any:
+                return SimpleNamespace(allowed=True, message="")
+
+            def canonical_user_id(self, route: GatewayRequestRoute) -> str | None:
+                return route.canonical_user_id
+
+            def requester_presentation_for_session(self, *_args: Any, **_kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    canonical_user_id="alice", display_name="Alice", timezone="UTC"
+                )
+
+            async def ensure_signer_ready(self) -> None:
+                return None
+
+            def build_gateway_context(self, **_kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    delivery_ref="dref_alice",
+                    task_context=SimpleNamespace(person="pref_alice"),
+                )
+
+        class _FakeP1Work:
+            async def send_task_request(self, dispatch: Any) -> None:
+                q = response_queues[(dispatch.correlation_id, dispatch.task_id)]
+                await q.put(
+                    MessageEnvelope(
+                        msg_content=Task(
+                            task_id=dispatch.task_id,
+                            task_type=MessageMetaType.RESPONSE,
+                            answer=final_answer_text,
+                        ),
+                        msg_meta=MessageMeta(
+                            from_agent_name="lead_1",
+                            msg_correlation_id=dispatch.correlation_id,
+                            conversation_id=ask_conv,
+                        ),
+                        msg_header=MessageHeader(
+                            from_agent_id="lead_1",
+                            to_routing_path="gw",
+                        ),
+                    )
+                )
+
+        requests_svc = GatewayRequestService(
+            repository=store.request_repository,
+            unit_of_work_factory=store,
+        )
+        sessions_svc = GatewaySessionService(
+            repository=store.session_repository,
+            id_generator=id_gen,
+            authorizer=_AllowAllAuthorizer(),  # type: ignore[arg-type]
+            team_id=TEAM,
+        )
+        transcript_svc = GatewayTranscriptService(
+            repository=store.transcript_repository,
+            session_repository=store.session_repository,
+            unit_of_work_factory=store,
+            id_generator=id_gen,
+        )
+        responses_coord = GatewayResponseCoordinator(
+            settings=GatewayResponseCoordinatorSettings(
+                gateway_instance_name="gw_test",
+                user_display_name="Alice",
+                response_route="gw",
+                request_timezone="UTC",
+                request_timeout_seconds=5.0,
+            ),
+            manager_client=_FakeManager(),  # type: ignore[arg-type]
+            request_service=requests_svc,
+            session_repository=store.session_repository,
+            credential_workflow=SimpleNamespace(),  # type: ignore[arg-type]
+            credential_handoffs=SimpleNamespace(),  # type: ignore[arg-type]
+            questions=_RacingQuestions(),  # type: ignore[arg-type]
+            reply_to_task_query=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+            render_envelope=lambda env: str(getattr(env.msg_content, "answer", "")),
+            resolve_attachments=lambda *_a, **_kw: (),
+            manager_unavailable_text=lambda: "unavailable",
+        )
+        submission = GatewayInteractiveSubmissionService(
+            settings=GatewayInteractiveSubmissionSettings(
+                response_route="gw",
+                default_session_key="web_chat:default",
+                default_owner_canonical_user_id="alice",
+            ),
+            sessions=sessions_svc,
+            session_repository=store.session_repository,
+            request_context=_FakeReqContext(),  # type: ignore[arg-type]
+            requests=requests_svc,
+            manager=_FakeManager(),  # type: ignore[arg-type]
+            responses=responses_coord,
+            guidance=SimpleNamespace(),  # type: ignore[arg-type]
+            progress=SimpleNamespace(is_progress_request=lambda *_a, **_kw: False),  # type: ignore[arg-type]
+            local_responses=GatewayLocalResponseFactory(
+                settings=GatewayLocalResponseSettings(
+                    instance_name="gw_test", response_route="gw"
+                ),
+                id_generator=id_gen,
+            ),
+            id_generator=id_gen,
+            refresh_delivery_preferences=lambda: None,
+            transcript=transcript_svc,
+            personal_setup=SimpleNamespace(before_request=lambda *_a, **_kw: asyncio.sleep(0, result=None)),  # type: ignore[arg-type]
+            protocol1_work=_FakeP1Work(),  # type: ignore[arg-type]
+        )
+
+        reply = await submission.submit(
+            GatewayInteractiveSubmissionRequest(
+                text="How many smoke checks are in our deployment checklist?",
+                session_key=ask_key,
+                conversation_id=ask_conv,
+                route=GatewayRequestRoute(
+                    channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+                    user_id="alice",
+                    chat_id=TRANSCRIPT_CHAT_WEB,
+                    canonical_user_id="alice",
+                    original_message_id="cid-race-373",
+                ),
+            )
+        )
+        assert reply.text == final_answer_text
+        assert race_result["status"] == 200
+        assert race_result["body"]["saved"] is True
+        saved_page = _read_saved(stack, race_result["body"]["saved_page"])
+        assert final_answer_text in saved_page.body
+        # Fresh Ask session must NOT receive an orphaned copy of the final answer.
+        fresh_key = race_result["body"]["session"]["session_key"]
+        fresh_msgs = store.transcript_repository.list_transcript_messages(
+            owner_canonical_user_id="alice",
+            session_key=fresh_key,
+            before_session_sequence=None,
+            limit=20,
+        )
+        assert fresh_msgs == []
+
+
+@pytest.mark.asyncio
+async def test_terminal_reply_commit_retries_transient_db_error_and_finishes_request_on_permanent_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C03: transient DB errors retry; permanent reply-commit failure logs, finishes request, and keeps thread usable."""
+
+    from contextlib import asynccontextmanager
+    import logging
+    import sqlite3
+
+    from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionRequest,
+        GatewayInteractiveSubmissionService,
+        GatewayInteractiveSubmissionSettings,
+    )
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_coordinator import (
+        GatewayResponseCoordinator,
+        GatewayResponseCoordinatorSettings,
+    )
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.transcript_service import GatewayTranscriptService
+    from assistant_gateway.runtime_ports import UuidGatewayIdGenerator
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from ua_kernel.gateway_domain.transcript import (
+        TRANSCRIPT_CHANNEL_WEBSITE,
+        TRANSCRIPT_CHAT_WEB,
+    )
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    id_gen = UuidGatewayIdGenerator()
+    session_key = id_gen.new_session_key()
+    conv_id = id_gen.new_conversation_id()
+    store.create_session(
+        session_key=session_key,
+        conversation_id=conv_id,
+        manager_agent_id="lead_1",
+        channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=TRANSCRIPT_CHAT_WEB,
+        owner_canonical_user_id="alice",
+        session_alias="Ask · Knowledge · Alice",
+    )
+
+    response_queues: dict[tuple[str, str | None], asyncio.Queue[MessageEnvelope]] = {}
+
+    class _FakeManager:
+        manager_id = "lead_1"
+
+        @asynccontextmanager
+        async def response_channel(self, cid: str, *, task_id: str | None = None) -> Any:
+            q: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+            response_queues[(cid, task_id)] = q
+            try:
+                yield q
+            finally:
+                response_queues.pop((cid, task_id), None)
+
+        def get_response_channel(
+            self, cid: str, *, task_id: str | None = None
+        ) -> asyncio.Queue[MessageEnvelope]:
+            return response_queues[(cid, task_id)]
+
+    class _AllowAllAuthorizer:
+        def can_access(self, **_kwargs: Any) -> bool:
+            return True
+
+    class _FakeReqContext:
+        users_enabled = True
+
+        def admit_interactive_route(self, *_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(allowed=True, message="")
+
+        def canonical_user_id(self, route: GatewayRequestRoute) -> str | None:
+            return route.canonical_user_id
+
+        def requester_presentation_for_session(self, *_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                canonical_user_id="alice", display_name="Alice", timezone="UTC"
+            )
+
+        async def ensure_signer_ready(self) -> None:
+            return None
+
+        def build_gateway_context(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                delivery_ref="dref_alice",
+                task_context=SimpleNamespace(person="pref_alice"),
+            )
+
+    class _FakeP1Work:
+        async def send_task_request(self, dispatch: Any) -> None:
+            q = response_queues[(dispatch.correlation_id, dispatch.task_id)]
+            await q.put(
+                MessageEnvelope(
+                    msg_content=Task(
+                        task_id=dispatch.task_id,
+                        task_type=MessageMetaType.RESPONSE,
+                        answer=f"Answer to: {dispatch.instructions}",
+                    ),
+                    msg_meta=MessageMeta(
+                        from_agent_name="lead_1",
+                        msg_correlation_id=dispatch.correlation_id,
+                        conversation_id=conv_id,
+                    ),
+                    msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw"),
+                )
+            )
+
+    requests_svc = GatewayRequestService(
+        repository=store.request_repository,
+        unit_of_work_factory=store,
+    )
+    sessions_svc = GatewaySessionService(
+        repository=store.session_repository,
+        id_generator=id_gen,
+        authorizer=_AllowAllAuthorizer(),  # type: ignore[arg-type]
+        team_id=TEAM,
+    )
+    transcript_svc = GatewayTranscriptService(
+        repository=store.transcript_repository,
+        session_repository=store.session_repository,
+        unit_of_work_factory=store,
+        id_generator=id_gen,
+    )
+    responses_coord = GatewayResponseCoordinator(
+        settings=GatewayResponseCoordinatorSettings(
+            gateway_instance_name="gw_test",
+            user_display_name="Alice",
+            response_route="gw",
+            request_timezone="UTC",
+            request_timeout_seconds=5.0,
+        ),
+        manager_client=_FakeManager(),  # type: ignore[arg-type]
+        request_service=requests_svc,
+        session_repository=store.session_repository,
+        credential_workflow=SimpleNamespace(),  # type: ignore[arg-type]
+        credential_handoffs=SimpleNamespace(),  # type: ignore[arg-type]
+        questions=SimpleNamespace(task_finished=lambda **_kw: asyncio.sleep(0)),  # type: ignore[arg-type]
+        reply_to_task_query=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+        render_envelope=lambda env: str(getattr(env.msg_content, "answer", "")),
+        resolve_attachments=lambda *_a, **_kw: (),
+        manager_unavailable_text=lambda: "unavailable",
+    )
+    submission = GatewayInteractiveSubmissionService(
+        settings=GatewayInteractiveSubmissionSettings(
+            response_route="gw",
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="alice",
+        ),
+        sessions=sessions_svc,
+        session_repository=store.session_repository,
+        request_context=_FakeReqContext(),  # type: ignore[arg-type]
+        requests=requests_svc,
+        manager=_FakeManager(),  # type: ignore[arg-type]
+        responses=responses_coord,
+        guidance=SimpleNamespace(),  # type: ignore[arg-type]
+        progress=SimpleNamespace(is_progress_request=lambda *_a, **_kw: False),  # type: ignore[arg-type]
+        local_responses=GatewayLocalResponseFactory(
+            settings=GatewayLocalResponseSettings(instance_name="gw_test", response_route="gw"),
+            id_generator=id_gen,
+        ),
+        id_generator=id_gen,
+        refresh_delivery_preferences=lambda: None,
+        transcript=transcript_svc,
+        personal_setup=SimpleNamespace(before_request=lambda *_a, **_kw: asyncio.sleep(0, result=None)),  # type: ignore[arg-type]
+        protocol1_work=_FakeP1Work(),  # type: ignore[arg-type]
+    )
+
+    real_append = transcript_svc.append_gateway_response
+    mode = {"transient_left": 1, "permanent_fail": False}
+
+    def _flaky_append(*args: Any, **kwargs: Any) -> Any:
+        if mode["permanent_fail"]:
+            raise RuntimeError("simulated unrecoverable transcript failure")
+        if mode["transient_left"] > 0:
+            mode["transient_left"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return real_append(*args, **kwargs)
+
+    transcript_svc.append_gateway_response = _flaky_append  # type: ignore[method-assign]
+    caplog.set_level(logging.WARNING)
+
+    # 1. One transient SQLite lock error retries and succeeds atomically.
+    first_reply = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="First turn",
+            session_key=session_key,
+            conversation_id=conv_id,
+            route=GatewayRequestRoute(
+                channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+                user_id="alice",
+                chat_id=TRANSCRIPT_CHAT_WEB,
+                canonical_user_id="alice",
+                original_message_id="cid-c03-1",
+            ),
+        )
+    )
+    assert first_reply.text == "Answer to: First turn"
+    assert requests_svc.running_request(session_key=session_key, conversation_id=conv_id) is None
+    assert "event=gateway_terminal_response_commit_retry" in caplog.text
+
+    # 2. Permanent failure logs an error, finishes the request in fallback, re-raises,
+    # and leaves the thread usable for the next message.
+    mode["permanent_fail"] = True
+    with pytest.raises(RuntimeError, match="simulated unrecoverable transcript failure"):
+        await submission.submit(
+            GatewayInteractiveSubmissionRequest(
+                text="Second turn",
+                session_key=session_key,
+                conversation_id=conv_id,
+                route=GatewayRequestRoute(
+                    channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+                    user_id="alice",
+                    chat_id=TRANSCRIPT_CHAT_WEB,
+                    canonical_user_id="alice",
+                    original_message_id="cid-c03-2",
+                ),
+            )
+        )
+    assert "event=gateway_terminal_response_commit_failed" in caplog.text
+    assert requests_svc.running_request(session_key=session_key, conversation_id=conv_id) is None
+
+    # 3. Next message starts a fresh interactive request cleanly (not wedged as guidance).
+    mode["permanent_fail"] = False
+    third_reply = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Third turn",
+            session_key=session_key,
+            conversation_id=conv_id,
+            route=GatewayRequestRoute(
+                channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+                user_id="alice",
+                chat_id=TRANSCRIPT_CHAT_WEB,
+                canonical_user_id="alice",
+                original_message_id="cid-c03-3",
+            ),
+        )
+    )
+    assert third_reply.text == "Answer to: Third turn"
+
+
+@pytest.mark.asyncio
+async def test_clarification_answer_racing_new_ask_conversation_never_misses_last_answer(
+    tmp_path: Path,
+) -> None:
+    """#373 sibling path: answering a pending TaskQuery commits its final answer atomically with finish."""
+
+    from contextlib import asynccontextmanager
+
+    from assistant_gateway.application.clarification import GatewayClarificationApplication
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_coordinator import (
+        GatewayResponseCoordinator,
+        GatewayResponseCoordinatorSettings,
+    )
+    from assistant_gateway.application.runtime_application import gateway_response_view
+    from assistant_gateway.runtime_ports import UuidGatewayIdGenerator
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from ua_kernel.gateway_domain.request_state import PendingQueryRecord, PendingQueryStatus
+
+    stack = _build_ask_stack(tmp_path)
+    store = stack.store
+    id_gen = UuidGatewayIdGenerator()
+    final_answer_text = "Clarification complete: staging smoke tests are required."
+
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (
+            await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json()
+        )["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+        corr_id = id_gen.new_correlation_id()
+        task_id = "task_clarif_373"
+        query_id = "tq_clarif_373"
+
+        # Original request is still running after a TaskQuery was shown to the person.
+        store.record_request(
+            correlation_id=corr_id,
+            session_key=ask_key,
+            request_kind="interactive",
+            request_text="Which checks are needed?",
+            conversation_id=ask_conv,
+            followup_to_task_id=None,
+            active_task_id=task_id,
+            run_state=RUN_STATE_RUNNING,
+        )
+        # User's answer message was accepted into the Web Chat transcript.
+        acceptance = stack.app.application.transcripts.record_local_user_message(
+            owner_canonical_user_id="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            client_request_id="cid-clarif-373",
+            user_text="Staging environment",
+            attachments=(),
+        )
+        assert acceptance is not None
+
+        response_queues: dict[tuple[str, str | None], asyncio.Queue[MessageEnvelope]] = {}
+
+        class _FakeManager:
+            manager_id = "lead_1"
+
+            @asynccontextmanager
+            async def response_channel(self, cid: str, *, task_id: str | None = None) -> Any:
+                q: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+                response_queues[(cid, task_id)] = q
+                try:
+                    yield q
+                finally:
+                    response_queues.pop((cid, task_id), None)
+
+            def get_response_channel(
+                self, cid: str, *, task_id: str | None = None
+            ) -> asyncio.Queue[MessageEnvelope]:
+                return response_queues[(cid, task_id)]
+
+        race_result: dict[str, Any] = {}
+        pending = PendingQueryRecord(
+            task_query_id=query_id,
+            correlation_id=corr_id,
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            parent_task_id=task_id,
+            query_text="Which environment?",
+            created_at="2026-12-25T00:00:00Z",
+            queued_at="2026-12-25T00:00:00Z",
+            status=PendingQueryStatus.OPEN,
+            shown_at="2026-12-25T00:00:01Z",
+            asking_agent_id="lead_1",
+            asking_agent_role="lead",
+        )
+
+        class _RacingQuestions:
+            def get(self, qid: str) -> PendingQueryRecord | None:
+                return pending if qid == query_id else None
+
+            def claim_answer(self, qid: str) -> bool:
+                return qid == query_id
+
+            async def show_next(self, _sk: str) -> None:
+                return None
+
+            async def task_finished(self, *, correlation_id: str, task_id: str) -> None:
+                del correlation_id, task_id
+                resp = await client.post(
+                    "/api/web-chat/knowledge/ask-thread/new",
+                    json={"session_key": ask_key},
+                    headers=hdrs,
+                )
+                race_result["status"] = resp.status
+                race_result["body"] = await resp.json()
+
+        class _FakeClarificationCore:
+            async def reply_to_task_query(self, *_args: Any, **_kwargs: Any) -> tuple[bool, bool]:
+                q = response_queues[(corr_id, task_id)]
+                await q.put(
+                    MessageEnvelope(
+                        msg_content=Task(
+                            task_id=task_id,
+                            task_type=MessageMetaType.RESPONSE,
+                            answer=final_answer_text,
+                        ),
+                        msg_meta=MessageMeta(
+                            from_agent_name="lead_1",
+                            msg_correlation_id=corr_id,
+                            conversation_id=ask_conv,
+                        ),
+                        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw"),
+                    )
+                )
+                return False, False
+
+        requests_svc = GatewayRequestService(
+            repository=store.request_repository,
+            unit_of_work_factory=store,
+        )
+        questions_fake = _RacingQuestions()
+        responses_coord = GatewayResponseCoordinator(
+            settings=GatewayResponseCoordinatorSettings(
+                gateway_instance_name="gw_test",
+                user_display_name="Alice",
+                response_route="gw",
+                request_timezone="UTC",
+                request_timeout_seconds=5.0,
+            ),
+            manager_client=_FakeManager(),  # type: ignore[arg-type]
+            request_service=requests_svc,
+            session_repository=store.session_repository,
+            credential_workflow=SimpleNamespace(),  # type: ignore[arg-type]
+            credential_handoffs=SimpleNamespace(),  # type: ignore[arg-type]
+            questions=questions_fake,  # type: ignore[arg-type]
+            reply_to_task_query=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+            render_envelope=lambda env: str(getattr(env.msg_content, "answer", "")),
+            resolve_attachments=lambda *_a, **_kw: (),
+            manager_unavailable_text=lambda: "unavailable",
+        )
+        clarification = GatewayClarificationApplication(
+            core=_FakeClarificationCore(),  # type: ignore[arg-type]
+            questions=questions_fake,  # type: ignore[arg-type]
+            manager=_FakeManager(),  # type: ignore[arg-type]
+            responses=responses_coord,
+            local_responses=GatewayLocalResponseFactory(
+                settings=GatewayLocalResponseSettings(instance_name="gw_test", response_route="gw"),
+                id_generator=id_gen,
+            ),
+        )
+
+        def _commit_terminal(terminal_response: Any, finish_request: Any) -> None:
+            stack.app.application.transcripts.record_local_response(
+                owner_canonical_user_id="alice",
+                session_key=ask_key,
+                client_request_id="cid-clarif-373",
+                response=gateway_response_view(terminal_response),
+                finalize_request=finish_request,
+                lock_request_correlation_id=terminal_response.correlation_id,
+            )
+
+        reply = await clarification.reply(
+            session_key=ask_key,
+            task_query_id=query_id,
+            response_text="Staging environment",
+            commit_terminal_response=_commit_terminal,
+        )
+        assert reply.text == final_answer_text
+        assert race_result["status"] == 200
+        assert race_result["body"]["saved"] is True
+        saved_page = _read_saved(stack, race_result["body"]["saved_page"])
+        assert final_answer_text in saved_page.body
+        fresh_key = race_result["body"]["session"]["session_key"]
+        assert (
+            store.transcript_repository.list_transcript_messages(
+                owner_canonical_user_id="alice",
+                session_key=fresh_key,
+                before_session_sequence=None,
+                limit=20,
+            )
+            == []
+        )

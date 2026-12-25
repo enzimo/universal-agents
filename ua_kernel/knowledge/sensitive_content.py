@@ -222,37 +222,56 @@ def _secret_value_findings(text: str) -> Iterator[ContentFinding]:
             yield _finding(text, "password", "a password in a connection address", match.start("value"))
 
 
+_MAX_UUID_LENGTH = 36
+_MAX_HEX_ID_LENGTH = 64
+
+
 def _is_hex_id_or_uuid_card_false_positive(text: str, match: re.Match[str]) -> bool:
     """Return True only when a card-regex match is embedded in a lowercase hex digest/ID or full UUID.
 
     Keeps real payment cards with adjacent letters or JSON escapes (e.g. ``visa4111...``,
     ``4111...CVV123``, ``...\\n4111...``) blocked while preventing false positives on
     random hex IDs (length 16, 32, 40, or 64 with at least one ``a-f``) and RFC 4122 UUIDs.
+    Bounded scan window keeps every call O(1) even on long unbroken alphanumeric strings.
     """
 
     start, end = match.start(), match.end()
     length = len(text)
 
-    # Full lowercase UUID check (spans hyphenated hex segments).
+    # Full lowercase UUID check (spans hyphenated hex segments, max 36 chars).
+    uuid_min = max(0, start - (_MAX_UUID_LENGTH + 1))
+    uuid_max = min(length, end + (_MAX_UUID_LENGTH + 1))
     uuid_start = start
-    while uuid_start > 0 and (text[uuid_start - 1].isascii() and (text[uuid_start - 1].isalnum() or text[uuid_start - 1] == "-")):
+    while uuid_start > uuid_min and text[uuid_start - 1].isascii() and (
+        text[uuid_start - 1].isalnum() or text[uuid_start - 1] == "-"
+    ):
         uuid_start -= 1
     uuid_end = end
-    while uuid_end < length and (text[uuid_end].isascii() and (text[uuid_end].isalnum() or text[uuid_end] == "-")):
+    while uuid_end < uuid_max and text[uuid_end].isascii() and (
+        text[uuid_end].isalnum() or text[uuid_end] == "-"
+    ):
         uuid_end += 1
-    if (uuid_start == 0 or text[uuid_start - 1] != "\\") and _UUID_RE.fullmatch(text[uuid_start:uuid_end]):
+    if (
+        uuid_end - uuid_start == _MAX_UUID_LENGTH
+        and (uuid_start == 0 or text[uuid_start - 1] != "\\")
+        and _UUID_RE.fullmatch(text[uuid_start:uuid_end])
+    ):
         return True
 
     # Separator-free lowercase hex ID/digest check (e.g. ask_<16hex>, md5, sha1, sha256).
     raw = match.group(0)
     if not raw.isdigit():
         return False
+    hex_min = max(0, start - (_MAX_HEX_ID_LENGTH + 1))
+    hex_max = min(length, end + (_MAX_HEX_ID_LENGTH + 1))
     hex_start = start
-    while hex_start > 0 and text[hex_start - 1].isascii() and text[hex_start - 1].isalnum():
+    while hex_start > hex_min and text[hex_start - 1].isascii() and text[hex_start - 1].isalnum():
         hex_start -= 1
     hex_end = end
-    while hex_end < length and text[hex_end].isascii() and text[hex_end].isalnum():
+    while hex_end < hex_max and text[hex_end].isascii() and text[hex_end].isalnum():
         hex_end += 1
+    if hex_end - hex_start > _MAX_HEX_ID_LENGTH:
+        return False
     if hex_start > 0 and text[hex_start - 1] == "\\":
         return False
     token = text[hex_start:hex_end]

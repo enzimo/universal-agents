@@ -381,6 +381,9 @@ class RequestRepository(Protocol):
     def finish_request(self, correlation_id: str) -> bool:
         """Mark a running request finished; False when it was not running."""
 
+    def lock_request_for_update(self, correlation_id: str) -> None:
+        """Lock ``gateway_requests`` row first inside an active multi-table transaction."""
+
     def record_request_agent(self, *, active_task_id: str, agent_type: str, lead: bool) -> str | None:
         """Record an agent type that worked on the person's request of this task (any request the gateway
         admitted, running or finished, whatever continuations made its kind), once, first recorded first, and

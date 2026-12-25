@@ -1911,7 +1911,14 @@ plus task history:
   changes, which stay private to that person until reviewed (pending
   contributions); credentials and identity numbers are never stored, and contact
   details or text from the person's own memories are flagged for review
-  (`ua_kernel/knowledge/sensitive_content.py`). The service scans page names and tags
+  (`ua_kernel/knowledge/sensitive_content.py`). The card and SSN regexes
+  deliberately stay broad because real numbers often appear directly adjacent to
+  letters (such as `visa4111...`, `SSN123-45-6789`, or `...CVV123`) or right
+  after JSON-escaped newlines in telemetry previews; only card candidates whose
+  bounded surrounding token is a full lowercase RFC 4122 UUID or a
+  separator-free lowercase hex ID/digest of length 16, 32, 40, or 64 containing
+  at least one `a-f` letter (and not preceded by `\`) are exempt in both
+  `scan()` and `redact()`. The service scans page names and tags
   before and after normalization, as well as page text, change descriptions
   and decision reasons, so metadata cannot bypass these rules. A new page the
   person publishes keeps its proposed name, which the Knowledge page shows beside
@@ -7344,7 +7351,10 @@ owner-only, CSRF-protected, serialized per owner).
   `link_targets`. `KnowledgeService.save_ask_conversation` is the only write
   path that accepts an `ask_conversation:` block—requiring an `ActorKind.PERSON`
   actor in their own `personal` space, validating the block, reserved tag, size limits,
-  and `SensitiveContentRules`, archiving any superseded trailing continuation parts
+  and `SensitiveContentRules` (masking only a validated `ask_<16hex>` `thread_id`
+  line in place inside the leading front matter so body line numbers stay exact
+  and all-digit generated thread IDs never false-positive on save or on status-only
+  restore of an archived saved page), archiving any superseded trailing continuation parts
   before committing Part 1's idempotency receipt (`command_outcome`), and making retries
   idempotent on the deterministic slug (`ask-<yyyymmdd-hhmm>-<10-hex session hash>`,
   with `-part-<N>` suffixes for Parts 2+). `KnowledgeService` refuses `write`, `add_note`,
@@ -7365,6 +7375,14 @@ owner-only, CSRF-protected, serialized per owner).
   delivery is pending, or a newer transcript message arrived after the saved
   sequence; if the lock is refused after pages were already persisted, the
   refusal tells the person a saved copy was kept and will be updated on retry).
+  To ensure a saved page never misses its last answer when `New conversation`
+  races a completing turn, terminal interactive and clarification replies commit
+  the transcript reply and `gateway_requests.run_state = 'finished'` in one
+  atomic repository transaction (taking the `gateway_requests` row lock
+  `FOR UPDATE` first on PostgreSQL to preserve the `gateway_requests ->
+  gateway_sessions` lock order shared with `record_request_agent` and history
+  clean-up, with bounded retries on transient database errors and a fallback
+  request finish on permanent failure so the thread cannot wedge in `running`).
   A save failure leaves the thread unlocked and usable; a retry reuses the same
   deterministic slugs without duplicating pages; an empty conversation skips
   saving and starts fresh (and a missing `session_key` still finds and saves an
