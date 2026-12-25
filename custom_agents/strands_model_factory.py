@@ -257,6 +257,44 @@ def _build_bedrock_model(
     )
 
 
+def _resolve_anthropic_max_tokens(
+    model_id: str,
+    configured_max_output_tokens: Optional[int],
+    known_max_output_tokens: Optional[int],
+) -> int:
+    """Resolve the pinned ``max_tokens`` for native Anthropic without exceeding known model caps."""
+
+    default_limit = int(LLM_DEFAULTS.max_output_tokens.value or 55296)
+    requested = (
+        int(configured_max_output_tokens)
+        if configured_max_output_tokens is not None and int(configured_max_output_tokens) > 0
+        else None
+    )
+    known = (
+        int(known_max_output_tokens)
+        if isinstance(known_max_output_tokens, int)
+        and not isinstance(known_max_output_tokens, bool)
+        and known_max_output_tokens > 0
+        else None
+    )
+    if requested is not None:
+        if known is not None and requested > known:
+            log = logger.info if requested == default_limit else logger.warning
+            log(
+                "Configured Anthropic max_output_tokens exceeds the model's known output limit; "
+                "clamping to model limit. event=anthropic_max_output_tokens_clamped "
+                "model_id=%s requested=%s model_limit=%s",
+                model_id,
+                requested,
+                known,
+            )
+            return known
+        return requested
+    if known is not None:
+        return known
+    return default_limit
+
+
 def _build_anthropic_model(
     config: StrandsModelFactoryConfig,
     _provider: str,
@@ -278,22 +316,36 @@ def _build_anthropic_model(
                 raise RuntimeError("An Anthropic call ran without its key; model calls go through bind_model_keys.")
             return {"X-Api-Key": resolved.sendable}
 
-    anthropic_kwargs: dict[str, Any] = {
-        "model_id": config.model_id,
-        "use_native_token_count": False,
-        **model_metadata,
-    }
-    if config.disable_reasoning:
-        if config.max_output_tokens is not None and int(config.max_output_tokens) > 0:
-            anthropic_kwargs["max_tokens"] = int(config.max_output_tokens)
-        anthropic_kwargs["params"] = {"thinking": {"type": "disabled"}}
-    model = AnthropicModel(**anthropic_kwargs)
     client_args: dict[str, Any] = {"api_key": NO_KEY_PLACEHOLDER, "base_url": endpoint.address}
     timeout = _positive_request_timeout(config)
     if timeout is not None:
         client_args["timeout"] = timeout
-    # The fixed address, so ANTHROPIC_BASE_URL cannot send this key elsewhere.
-    model.client = _CallKeyedAnthropic(**client_args)
+    # Pass the call-keyed client directly (fixed address so ANTHROPIC_BASE_URL cannot redirect it)
+    # and pin an initial integer max_tokens so Strands neither creates a throwaway env-keyed client
+    # nor emits its unpinned-default UserWarning before we inspect model_info.limits.
+    client = _CallKeyedAnthropic(**client_args)
+    initial_max_tokens = (
+        int(config.max_output_tokens)
+        if config.max_output_tokens is not None and int(config.max_output_tokens) > 0
+        else int(LLM_DEFAULTS.max_output_tokens.value or 55296)
+    )
+    anthropic_kwargs: dict[str, Any] = {
+        "model_id": config.model_id,
+        "max_tokens": initial_max_tokens,
+        "use_native_token_count": False,
+        **model_metadata,
+    }
+    if config.disable_reasoning:
+        anthropic_kwargs["params"] = {"thinking": {"type": "disabled"}}
+    model = AnthropicModel(client=client, **anthropic_kwargs)
+    known_limit = getattr(getattr(model.model_info, "limits", None), "max_output_tokens", None)
+    resolved_max_tokens = _resolve_anthropic_max_tokens(
+        config.model_id,
+        config.max_output_tokens,
+        known_limit,
+    )
+    if resolved_max_tokens != initial_max_tokens:
+        model.update_config(max_tokens=resolved_max_tokens)
     return bind_model_keys(model, endpoint, _model_keys(config), provider=_provider, model_id=config.model_id)
 
 
