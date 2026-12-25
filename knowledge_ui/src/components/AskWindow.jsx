@@ -656,16 +656,6 @@ export function AskWindow({
       newConvBtnRef.current?.focus?.();
     } else if (target === "history-btn") {
       historyBtnRef.current?.focus?.();
-    } else if (target === "article-title") {
-      const heading =
-        typeof document !== "undefined"
-          ? document.querySelector('[data-testid="article-title"]')
-          : null;
-      if (heading && typeof heading.focus === "function") {
-        heading.focus();
-      } else {
-        historyBtnRef.current?.focus?.();
-      }
     }
   }, [isOpen, startingNewConversation, historyOpen]);
 
@@ -1337,7 +1327,12 @@ export function AskWindow({
                   type="button"
                   className="kb-btn kb-btn-sm"
                   data-testid="ask-open-saved-page-btn"
-                  onClick={() => onOpenPage?.("personal", askNotice.savedPageSlug, null)}
+                  onClick={event =>
+                    onOpenPage?.("personal", askNotice.savedPageSlug, null, "", {
+                      focusTitle: true,
+                      focusOrigin: event.currentTarget,
+                    })
+                  }
                 >
                   Open saved page
                 </button>
@@ -1421,9 +1416,12 @@ export function AskWindow({
                       data-testid="ask-history-item"
                       data-page-slug={item.page}
                       onClick={() => {
-                        pendingFocusRef.current = "article-title";
+                        pendingFocusRef.current = "history-btn";
                         setHistoryOpen(false);
-                        onOpenPage?.(item.space || "personal", item.page, null);
+                        onOpenPage?.(item.space || "personal", item.page, null, "", {
+                          focusTitle: true,
+                          focusOrigin: historyBtnRef.current,
+                        });
                       }}
                     >
                       <span className="kb-ask-history-title">{titleLabel}</span>

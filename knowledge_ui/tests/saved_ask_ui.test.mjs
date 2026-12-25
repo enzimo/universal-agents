@@ -54,12 +54,13 @@ async function loadUiComponents() {
     appType: "custom",
     optimizeDeps: { noDiscovery: true },
   });
-  const [{ ArticleReader }, { AskWindow }, { RevisionDiffView }] = await Promise.all([
+  const [{ ArticleReader }, { AskWindow }, { RevisionDiffView }, { KnowledgeApp }] = await Promise.all([
     vite.ssrLoadModule("/src/components/ArticleReader.jsx"),
     vite.ssrLoadModule("/src/components/AskWindow.jsx"),
     vite.ssrLoadModule("/src/components/RevisionDiffView.jsx"),
+    vite.ssrLoadModule("/src/App.jsx"),
   ]);
-  return { vite, ArticleReader, AskWindow, RevisionDiffView };
+  return { vite, ArticleReader, AskWindow, RevisionDiffView, KnowledgeApp };
 }
 
 function installJsdomGlobals() {
@@ -1111,6 +1112,505 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       await mac.unmount();
     }
   } finally {
+    await vite.close();
+  }
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across loads, restores Archive/Restore focus, and avoids stealing focus", async () => {
+  const env = installJsdomGlobals();
+  const { createRoot } = await import("react-dom/client");
+  const { vite, KnowledgeApp } = await loadUiComponents();
+  const doc = env.dom.window.document;
+  const rootEl = doc.getElementById("root");
+  const root = createRoot(rootEl);
+
+  const savedSlug = "ask-20261218-0100-latency-abcdef";
+  const pagesByKey = {
+    "team/home": {
+      space: "team",
+      page: "home",
+      title: "Team Home",
+      summary: "Home summary",
+      tags: [],
+      status: "active",
+      revision: 2,
+      body: "## Overview\n\nWelcome home.",
+      updated_at_utc: "2026-12-18T01:00:00Z",
+      last_editor: { kind: "person", label: "Alice" },
+      links: [],
+      backlinks: [],
+      open_notes: [],
+    },
+    [`personal/${savedSlug}`]: {
+      space: "personal",
+      page: savedSlug,
+      title: "What is the release checklist?",
+      summary: "Saved Ask conversation (4 messages).",
+      tags: ["ask-conversation"],
+      status: "active",
+      revision: 2,
+      body: SAMPLE_SAVED_ASK_BODY,
+      updated_at_utc: "2026-12-18T01:15:00Z",
+      last_editor: { kind: "person", label: "Alice" },
+      links: [],
+      backlinks: [],
+      open_notes: [],
+    },
+  };
+
+  let nextReadDeferred = null;
+  let nextArchiveDeferred = null;
+  let failNextRead = false;
+  let failNextArchive = false;
+
+  const apiClient = {
+    bootstrap: async () => ({
+      status: "ready",
+      session: { displayName: "Alice", assistantName: "Nova" },
+    }),
+    reset: () => {},
+    counts: async () => ({ pending_proposals: 0 }),
+    listPages: async ({ space }) => ({
+      total: 1,
+      pages: [space === "personal" ? pagesByKey[`personal/${savedSlug}`] : pagesByKey["team/home"]],
+    }),
+    readPage: async (space, slug, { revision = null } = {}) => {
+      const key = `${space}/${slug}`;
+      if (nextReadDeferred) {
+        const d = nextReadDeferred;
+        nextReadDeferred = null;
+        return d.promise;
+      }
+      if (failNextRead) {
+        failNextRead = false;
+        const err = new Error("Not found");
+        err.status = 404;
+        err.code = "not_found";
+        throw err;
+      }
+      const base = pagesByKey[key];
+      if (!base) {
+        const err = new Error("Not found");
+        err.status = 404;
+        err.code = "not_found";
+        throw err;
+      }
+      return {
+        page: revision ? { ...base, shown_revision: revision } : { ...base },
+      };
+    },
+    archivePage: async (space, slug) => {
+      const key = `${space}/${slug}`;
+      if (nextArchiveDeferred) {
+        const d = nextArchiveDeferred;
+        nextArchiveDeferred = null;
+        return d.promise;
+      }
+      if (failNextArchive) {
+        failNextArchive = false;
+        const err = new Error("Conflict while archiving");
+        err.status = 409;
+        throw err;
+      }
+      pagesByKey[key] = { ...pagesByKey[key], status: "archived", revision: pagesByKey[key].revision + 1 };
+      return { page: { ...pagesByKey[key] } };
+    },
+    savePage: async (space, slug) => {
+      const key = `${space}/${slug}`;
+      pagesByKey[key] = { ...pagesByKey[key], status: "active", revision: pagesByKey[key].revision + 1 };
+      return { page: { ...pagesByKey[key] } };
+    },
+    health: async () => ({
+      space: "team",
+      broken_links: [],
+      orphan_pages: [],
+      stale_pages: [],
+      frozen_pages: [],
+      pages_with_open_notes: [],
+      pending_contributions: 0,
+    }),
+    listContributions: async () => ({ contributions: [] }),
+    findAskSessionKey: async () => ({ sessionKey: "ask-focus-1", eventCursor: "cur-1" }),
+    ensureAskSessionKey: async () => ({ sessionKey: "ask-focus-1", eventCursor: "cur-1" }),
+    getAskSessionKey: () => "ask-focus-1",
+    getAskMessages: async () => ({ status: "ok", event_cursor: "cur-1", messages: [] }),
+    getAskLiveProgress: async () => ({ active: false, steps: [] }),
+    subscribeAskEvents: () => ({ close() {} }),
+    listAskHistory: async () => ({
+      total: 1,
+      items: [
+        {
+          space: "personal",
+          page: savedSlug,
+          title: "What is the release checklist?",
+          ended_at: "2026-12-18T01:15:00Z",
+          message_count: 4,
+        },
+      ],
+    }),
+    pageHistory: async () => ({
+      revisions: [
+        { revision: 2, title: "What is the release checklist?", updated_at_utc: "2026-12-18T01:15:00Z" },
+        { revision: 1, title: "What is the release checklist?", updated_at_utc: "2026-12-18T01:00:00Z" },
+      ],
+    }),
+  };
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(KnowledgeApp, { apiClient, dompurify }));
+    });
+    assert.equal(doc.querySelector('[data-testid="article-title"]')?.textContent, "Team Home");
+
+    // Always-mounted polite status live region exists before any Archive/Restore runs (#368).
+    const statusLive = doc.querySelector('[data-testid="workspace-status-live"]');
+    assert.ok(statusLive, "Expected always-mounted workspace-status-live region");
+    assert.equal(statusLive.getAttribute("role"), "status");
+    assert.equal(statusLive.getAttribute("aria-live"), "polite");
+    assert.equal(statusLive.getAttribute("aria-atomic"), "true");
+
+    // 1. #374: Open Ask -> History -> activate saved page across deferred readPage.
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-topbar-btn"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+
+    const load1 = deferred();
+    nextReadDeferred = load1;
+    await act(async () => {
+      const item = doc.querySelector('[data-testid="ask-history-item"]');
+      item.focus();
+      item.click();
+    });
+    // C02: While loading, interim focus stays on ask-history-btn (never dropped to body).
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="ask-history-btn"]'),
+      "C02: interim focus must stay on ask-history-btn while saved page loads",
+    );
+
+    await act(async () => {
+      load1.resolve({ page: { ...pagesByKey[`personal/${savedSlug}`] } });
+    });
+    const savedHeading = doc.querySelector('[data-testid="article-title"]');
+    assert.equal(savedHeading?.textContent, "What is the release checklist?");
+    assert.equal(
+      doc.activeElement,
+      savedHeading,
+      "#374: focus must land on newly loaded saved page heading after load completes",
+    );
+
+    // 2. C01: Switch to Wiki health view (stale page & selectedSlug stay on saved page),
+    // then open the SAME saved page from History -> must wait for reload before focusing.
+    await act(async () => {
+      doc.querySelector('[data-testid="nav-health"]').click();
+    });
+    assert.ok(doc.querySelector('[data-testid="wiki-health-view"]'));
+
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    const loadFromHealth = deferred();
+    nextReadDeferred = loadFromHealth;
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-item"]').click();
+    });
+    // Reload is in flight; ArticleReader is unmounted and focus rests on ask-history-btn.
+    assert.equal(doc.querySelector('[data-testid="article-title"]'), null);
+    assert.equal(doc.activeElement, doc.querySelector('[data-testid="ask-history-btn"]'));
+
+    await act(async () => {
+      loadFromHealth.resolve({ page: { ...pagesByKey[`personal/${savedSlug}`] } });
+    });
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="article-title"]'),
+      "C01: returning from Wiki health via History to same page must focus new heading after reload",
+    );
+
+    // 3. C01: Viewing historical revision r1 of saved page -> open saved page from History -> waits for current r2.
+    await act(async () => {
+      env.dom.window.history.pushState(null, "", `/knowledge?space=personal&page=${savedSlug}&revision=1`);
+      env.dom.window.dispatchEvent(new env.dom.window.Event("popstate"));
+    });
+    assert.match(
+      doc.querySelector('[data-testid="article-reader"]').textContent,
+      /Viewing historical revision r1/,
+      "Expected historical revision r1 banner before activating History item",
+    );
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    const loadCurrentFromOldRev = deferred();
+    nextReadDeferred = loadCurrentFromOldRev;
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-item"]').click();
+    });
+    assert.equal(doc.activeElement, doc.querySelector('[data-testid="ask-history-btn"]'));
+    await act(async () => {
+      loadCurrentFromOldRev.resolve({ page: { ...pagesByKey[`personal/${savedSlug}`] } });
+    });
+    assert.doesNotMatch(
+      doc.querySelector('[data-testid="article-reader"]').textContent,
+      /Viewing historical revision/,
+    );
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="article-title"]'),
+      "C01: opening current revision from History while viewing historical revision must focus new heading after reload",
+    );
+
+    // 3b. #368: Archive and Restore on a saved Ask page move focus to Restore / Archive and announce via live region.
+    const savedArchiveBtn = doc.querySelector('[data-testid="archive-page-btn"]');
+    savedArchiveBtn.focus();
+    await act(async () => {
+      savedArchiveBtn.click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    const savedRestoreBtn = doc.querySelector('[data-testid="restore-page-btn"]');
+    assert.equal(
+      doc.activeElement,
+      savedRestoreBtn,
+      "#368: archiving a saved Ask page must move focus to Restore",
+    );
+    assert.match(statusLive.textContent, /Archived "What is the release checklist\?"\./);
+    await act(async () => {
+      savedRestoreBtn.click();
+    });
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="archive-page-btn"]'),
+      "#368: restoring a saved Ask page must move focus to Archive",
+    );
+    assert.match(statusLive.textContent, /Restored "What is the release checklist\?"\./);
+
+    // 4. Re-selecting the already-loaded current saved page from History focuses its heading immediately.
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-item"]').click();
+    });
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="article-title"]'),
+      "#374: re-selecting the already-loaded saved page must still focus its heading",
+    );
+
+    // 5. C02: Moving focus into Ask composer mid-load prevents focus stealing when load completes.
+    await act(async () => {
+      doc.querySelector('[data-testid="nav-team"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    const slowLoad = deferred();
+    nextReadDeferred = slowLoad;
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-item"]').click();
+    });
+    const composer = doc.querySelector('[data-testid="ask-input"]');
+    composer.focus();
+    assert.equal(doc.activeElement, composer);
+    await act(async () => {
+      slowLoad.resolve({ page: { ...pagesByKey[`personal/${savedSlug}`] } });
+    });
+    assert.equal(
+      doc.activeElement,
+      composer,
+      "C02: completing a slow History load must not steal focus after user moved to composer",
+    );
+
+    // 6. C02: Failed History load (404) keeps focus safely on ask-history-btn (not body).
+    await act(async () => {
+      doc.querySelector('[data-testid="nav-team"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    failNextRead = true;
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-item"]').click();
+    });
+    assert.ok(doc.querySelector('[data-testid="missing-page-card"]'));
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="ask-history-btn"]'),
+      "C02: failed History load must leave focus on ask-history-btn instead of body",
+    );
+
+    // 7. #368: Archive and Restore on ordinary page + live region announcement.
+    await act(async () => {
+      doc.querySelector('[data-testid="nav-team"]').click();
+    });
+    const archiveBtn = doc.querySelector('[data-testid="archive-page-btn"]');
+    archiveBtn.focus();
+    await act(async () => {
+      archiveBtn.click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    const restoreBtn = doc.querySelector('[data-testid="restore-page-btn"]');
+    assert.ok(restoreBtn, "Expected Restore button after archiving");
+    assert.equal(
+      doc.activeElement,
+      restoreBtn,
+      "#368: archiving must move keyboard focus to Restore button",
+    );
+    assert.match(statusLive.textContent, /Archived "Team Home"\./);
+
+    await act(async () => {
+      restoreBtn.click();
+    });
+    const restoredArchiveBtn = doc.querySelector('[data-testid="archive-page-btn"]');
+    assert.ok(restoredArchiveBtn, "Expected Archive button after restoring");
+    assert.equal(
+      doc.activeElement,
+      restoredArchiveBtn,
+      "#368: restoring must move keyboard focus to Archive button",
+    );
+    assert.match(statusLive.textContent, /Restored "Team Home"\./);
+
+    // 8. C02: Moving focus to composer mid-Archive must not steal focus when Archive finishes.
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    const slowArchive = deferred();
+    nextArchiveDeferred = slowArchive;
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    const composerMidArchive = doc.querySelector('[data-testid="ask-input"]');
+    composerMidArchive.focus();
+    await act(async () => {
+      slowArchive.resolve({
+        page: { ...pagesByKey["team/home"], status: "archived", revision: pagesByKey["team/home"].revision + 1 },
+      });
+    });
+    assert.equal(
+      doc.activeElement,
+      composerMidArchive,
+      "C02: Archive completion must not steal focus from composer",
+    );
+    // Restore Team Home so we can test failed Archive next.
+    await act(async () => {
+      doc.querySelector('[data-testid="restore-page-btn"]').click();
+    });
+
+    // 9. C02: Failed Archive unmounts ArticleReader and focuses Retry in error banner (not body).
+    const archiveBtnForFail = doc.querySelector('[data-testid="archive-page-btn"]');
+    archiveBtnForFail.focus();
+    await act(async () => {
+      archiveBtnForFail.click();
+    });
+    failNextArchive = true;
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    const retryBtn = doc.querySelector('[data-testid="page-error-retry-btn"]');
+    assert.ok(retryBtn, "Expected Retry button on failed Archive error banner");
+    assert.equal(
+      doc.activeElement,
+      retryBtn,
+      "C02: failed Archive must move focus to Retry button instead of body",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    env.cleanup();
+    await vite.close();
+  }
+});
+
+test("#368: ArticleReader falls back to article-title when no replacement action exists after Archive/Restore", async () => {
+  const env = installJsdomGlobals();
+  const { createRoot } = await import("react-dom/client");
+  const { vite, ArticleReader } = await loadUiComponents();
+  const doc = env.dom.window.document;
+  const rootEl = doc.getElementById("root");
+  const root = createRoot(rootEl);
+
+  const basePage = {
+    space: "personal",
+    page: "ask-20261218-0100-latency-abcdef",
+    title: "Saved Ask Fallback Check",
+    summary: "Saved Ask conversation.",
+    tags: ["ask-conversation"],
+    status: "active",
+    revision: 2,
+    body: SAMPLE_SAVED_ASK_BODY,
+    updated_at_utc: "2026-12-18T01:15:00Z",
+    last_editor: { kind: "person", label: "Alice" },
+    links: [],
+    backlinks: [],
+    open_notes: [],
+  };
+
+  try {
+    const renderPage = async (pageObj, extra = {}) => {
+      await act(async () => {
+        root.render(
+          React.createElement(ArticleReader, {
+            page: pageObj,
+            apiClient: {},
+            previewCacheRef: { current: new Map() },
+            onOpenPage: () => {},
+            onCreateMissingPage: () => {},
+            onEdit: () => {},
+            onToggleDesign: () => {},
+            onOpenHistory: () => {},
+            onArchive: () => {},
+            onRestore: () => {},
+            onRevertToShown: () => {},
+            onRefresh: () => {},
+            onOpenProposals: () => {},
+            actionBusy: false,
+            dompurify,
+            ...extra,
+          }),
+        );
+      });
+    };
+
+    await renderPage(basePage);
+    const archiveBtn = doc.querySelector('[data-testid="archive-page-btn"]');
+    archiveBtn.focus();
+    await act(async () => {
+      archiveBtn.click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+
+    // Simulate archived state where no Restore button renders (historical revision view).
+    await renderPage({ ...basePage, status: "archived", shown_revision: 1 });
+    assert.equal(doc.querySelector('[data-testid="restore-page-btn"]'), null);
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="article-title"]'),
+      "#368: when no replacement Restore button exists, focus must fall back to article-title",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    env.cleanup();
     await vite.close();
   }
 });
