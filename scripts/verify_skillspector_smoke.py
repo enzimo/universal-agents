@@ -3,8 +3,10 @@
 
 Runs ``<scanner> scan <target> --no-llm --format json`` with ``LD_LIBRARY_PATH``
 removed from the child process environment, optionally writes the parsed JSON
-report to disk, and exits 0 only when the scanner exits 0, reports
-``execution_successful: true``, and yields ``risk_assessment.recommendation == "SAFE"``.
+report atomically to disk (removing any stale prior report on failed/non-JSON
+runs), and exits 0 only when the scanner exits 0, reports
+``execution_successful: true``, reports a complete ``analysis_completeness``
+record, and yields ``risk_assessment.recommendation == "SAFE"``.
 
 Findings are never suppressed or downgraded: on any failure, the full
 ``risk_assessment``, every finding (id, severity, location, pattern, finding,
@@ -21,11 +23,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 DEFAULT_SCANNER = "skillspector"
 DEFAULT_TARGET = "custom_agents/skill_templates/convert-documents-to-markdown"
 DEFAULT_TIMEOUT_SECONDS = 120
+_ALLOWED_ANALYZER_STATUSES = frozenset({"completed", "not_applicable", "disabled"})
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,20 @@ def format_issue(index: int, issue: Any) -> str:
     )
 
 
+def _bad_analyzers(completeness: dict[str, Any]) -> list[Any]:
+    analyzer_statuses = completeness.get("analyzer_statuses")
+    if not isinstance(analyzer_statuses, list):
+        return []
+    return [
+        entry
+        for entry in analyzer_statuses
+        if not isinstance(entry, dict)
+        or entry.get("failed")
+        or entry.get("unaccounted")
+        or entry.get("status") not in _ALLOWED_ANALYZER_STATUSES
+    ]
+
+
 def _format_completeness_lines(report: dict[str, Any]) -> list[str]:
     """Summarize execution_successful and analysis_completeness for failure diagnostics."""
 
@@ -92,28 +110,18 @@ def _format_completeness_lines(report: dict[str, Any]) -> list[str]:
             "coverage_percent",
             "scanned_components",
             "total_components",
+            "partially_inspected_files",
+            "entirely_uninspected_files",
             "ledger_exceptions",
+            "scope_exclusions",
             "limitations",
         )
         if key in completeness
     }
     lines.append(f"analysis_completeness: {json.dumps(compact, sort_keys=True)}")
-    analyzer_statuses = completeness.get("analyzer_statuses")
-    if isinstance(analyzer_statuses, list):
-        bad_analyzers = [
-            entry
-            for entry in analyzer_statuses
-            if isinstance(entry, dict)
-            and (
-                entry.get("failed")
-                or entry.get("unaccounted")
-                or entry.get("status") not in {"completed", "not_applicable", "disabled"}
-            )
-        ]
-        if bad_analyzers:
-            lines.append(
-                f"incomplete_analyzers: {json.dumps(bad_analyzers, sort_keys=True)}"
-            )
+    incomplete = _bad_analyzers(completeness)
+    if incomplete:
+        lines.append(f"incomplete_analyzers: {json.dumps(incomplete, sort_keys=True)}")
     return lines
 
 
@@ -145,6 +153,58 @@ def _parse_report(stdout: str) -> tuple[dict[str, Any] | None, str | None]:
     return parsed, None
 
 
+def _is_zero_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == 0
+
+
+def _collect_completeness_reasons(report: dict[str, Any]) -> list[str]:
+    """Fail closed when analysis_completeness is missing, partial, or reports analyzer failures."""
+
+    completeness = report.get("analysis_completeness")
+    if not isinstance(completeness, dict):
+        return ["SkillSpector report is missing a valid analysis_completeness object."]
+
+    reasons: list[str] = []
+    if completeness.get("execution_successful") is not True:
+        reasons.append(
+            f"analysis_completeness.execution_successful was {completeness.get('execution_successful')!r}, expected True."
+        )
+    if completeness.get("is_complete") is not True:
+        reasons.append(
+            f"analysis_completeness.is_complete was {completeness.get('is_complete')!r}, expected True."
+        )
+    if completeness.get("status") != "complete":
+        reasons.append(
+            f"analysis_completeness.status was {completeness.get('status')!r}, expected 'complete'."
+        )
+    coverage = completeness.get("coverage_percent")
+    if isinstance(coverage, bool) or not isinstance(coverage, (int, float)) or float(coverage) != 100.0:
+        reasons.append(
+            f"analysis_completeness.coverage_percent was {coverage!r}, expected 100.0."
+        )
+    for field_name in ("partially_inspected_files", "entirely_uninspected_files"):
+        if not _is_zero_int(completeness.get(field_name)):
+            reasons.append(
+                f"analysis_completeness.{field_name} was {completeness.get(field_name)!r}, expected 0."
+            )
+    for list_field in ("ledger_exceptions", "scope_exclusions"):
+        value = completeness.get(list_field)
+        if not isinstance(value, list) or value:
+            reasons.append(
+                f"analysis_completeness.{list_field} was {value!r}, expected an empty list."
+            )
+    analyzer_statuses = completeness.get("analyzer_statuses")
+    if not isinstance(analyzer_statuses, list):
+        reasons.append("analysis_completeness.analyzer_statuses is missing or not a list.")
+    else:
+        bad = _bad_analyzers(completeness)
+        if bad:
+            reasons.append(
+                f"analysis_completeness reported {len(bad)} failed or incomplete analyzer(s)."
+            )
+    return reasons
+
+
 def _collect_failure_reasons(
     returncode: int,
     report: dict[str, Any] | None,
@@ -163,6 +223,7 @@ def _collect_failure_reasons(
         reasons.append(
             f"SkillSpector report did not mark execution_successful=true (got {report.get('execution_successful')!r})."
         )
+    reasons.extend(_collect_completeness_reasons(report))
     assessment = report.get("risk_assessment")
     if not isinstance(assessment, dict):
         reasons.append("SkillSpector report is missing a valid risk_assessment object.")
@@ -277,15 +338,51 @@ def evaluate_skillspector_output(
     )
 
 
+def _remove_stale_report(report_output: Path) -> str | None:
+    """Remove any stale pre-existing file at ``report_output`` when no new report is written."""
+
+    try:
+        report_output.unlink()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"report_output_error: could not remove stale report at {report_output}: {exc}"
+    return None
+
+
 def _write_report_output(report_output: Path, report: dict[str, Any] | None) -> str | None:
-    """Write parsed JSON report when available; return a note if writing could not complete."""
+    """Write parsed JSON report atomically; remove any stale report when stdout was not valid JSON."""
 
     if report is None:
-        return f"report_output_note: did not write {report_output} because SkillSpector stdout was not valid JSON."
+        notes = [
+            f"report_output_note: did not write {report_output} because SkillSpector stdout was not valid JSON."
+        ]
+        stale_error = _remove_stale_report(report_output)
+        if stale_error is not None:
+            notes.append(stale_error)
+        return "\n".join(notes)
+
+    tmp_path: Path | None = None
     try:
         report_output.parent.mkdir(parents=True, exist_ok=True)
-        report_output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=report_output.parent,
+            prefix=f".{report_output.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+        os.replace(tmp_path, report_output)
     except OSError as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
         return f"report_output_error: could not write report to {report_output}: {exc}"
     return None
 
@@ -296,6 +393,15 @@ def _coerce_text(value: str | bytes | None) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return value
+
+
+def _append_stale_report_cleanup(diagnostics: str, report_output: Path | None) -> str:
+    if report_output is None:
+        return diagnostics
+    stale_error = _remove_stale_report(report_output)
+    if stale_error is None:
+        return diagnostics
+    return f"{diagnostics}\n{stale_error}"
 
 
 def run_skillspector_smoke(
@@ -324,9 +430,10 @@ def run_skillspector_smoke(
             timeout=timeout_seconds,
         )
     except OSError as exc:
-        diagnostics = (
+        diagnostics = _append_stale_report_cleanup(
             f"SkillSpector smoke check FAILED for target: {target_str}\n"
-            f"reasons:\n  - Could not execute scanner {scanner!r}: {exc}"
+            f"reasons:\n  - Could not execute scanner {scanner!r}: {exc}",
+            report_output,
         )
         return SmokeCheckResult(
             passed=False,
@@ -338,15 +445,18 @@ def run_skillspector_smoke(
     except subprocess.TimeoutExpired as exc:
         stdout_text = _coerce_text(exc.stdout)
         stderr_text = _coerce_text(exc.stderr)
-        diagnostics = "\n".join(
-            [
-                f"SkillSpector smoke check FAILED for target: {target_str}",
-                f"reasons:\n  - SkillSpector timed out after {timeout_seconds}s.",
-                "stderr:",
-                stderr_text.rstrip() if stderr_text.strip() else "  <empty>",
-                "raw_stdout:",
-                stdout_text.rstrip() if stdout_text.strip() else "  <empty>",
-            ]
+        diagnostics = _append_stale_report_cleanup(
+            "\n".join(
+                [
+                    f"SkillSpector smoke check FAILED for target: {target_str}",
+                    f"reasons:\n  - SkillSpector timed out after {timeout_seconds}s.",
+                    "stderr:",
+                    stderr_text.rstrip() if stderr_text.strip() else "  <empty>",
+                    "raw_stdout:",
+                    stdout_text.rstrip() if stdout_text.strip() else "  <empty>",
+                ]
+            ),
+            report_output,
         )
         return SmokeCheckResult(
             passed=False,

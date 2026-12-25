@@ -419,6 +419,7 @@ jobs:
       - name: Run ua-telemetry live PostgreSQL tests
         id: ua-telemetry-postgres
         if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
+        timeout-minutes: 15
         run: |
           for attempt in $(seq 1 5); do
             if docker exec -e PGPASSWORD=postgres "$UA_CI_POSTGRES" \
@@ -437,12 +438,14 @@ jobs:
       - name: Run live PostgreSQL validation
         id: postgres-storage-validation
         if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
+        timeout-minutes: 10
         env:
           STORAGE_BACKEND: postgres
         run: python tests/live_postgres_storage_validation.py
       - name: Run every PostgreSQL test
         id: postgres-pytest
         if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
+        timeout-minutes: 25
         # Every test marked postgres: the Postgres variants of the storage,
         # runtime recovery, snapshot and schedule-worker transaction tests,
         # and the knowledge store and curation tests.

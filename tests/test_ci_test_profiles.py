@@ -46,8 +46,11 @@ def _safe_report(**overrides: Any) -> dict[str, Any]:
             "coverage_percent": 100.0,
             "scanned_components": 1,
             "total_components": 1,
+            "partially_inspected_files": 0,
+            "entirely_uninspected_files": 0,
             "analyzer_statuses": [],
             "ledger_exceptions": [],
+            "scope_exclusions": [],
             "limitations": [],
         },
     }
@@ -151,6 +154,10 @@ def test_evaluate_fails_when_execution_successful_is_not_true() -> None:
             "coverage_percent": 50.0,
             "scanned_components": 1,
             "total_components": 2,
+            "partially_inspected_files": 1,
+            "entirely_uninspected_files": 0,
+            "ledger_exceptions": [],
+            "scope_exclusions": [],
             "analyzer_statuses": [
                 {"analyzer_id": "static_yara", "status": "failed", "failed": 1, "unaccounted": 0}
             ],
@@ -161,6 +168,60 @@ def test_evaluate_fails_when_execution_successful_is_not_true() -> None:
     assert "execution_successful=true" in result.diagnostics
     assert '"is_complete": false' in result.diagnostics
     assert "static_yara" in result.diagnostics
+
+
+@pytest.mark.parametrize(
+    ("completeness_override", "expected_fragment"),
+    [
+        (None, "missing a valid analysis_completeness"),
+        ("invalid", "missing a valid analysis_completeness"),
+        ({"execution_successful": False}, "analysis_completeness.execution_successful"),
+        ({"is_complete": False}, "analysis_completeness.is_complete"),
+        ({"status": "partial"}, "analysis_completeness.status"),
+        ({"coverage_percent": 95.0}, "analysis_completeness.coverage_percent"),
+        ({"partially_inspected_files": 1}, "analysis_completeness.partially_inspected_files"),
+        ({"entirely_uninspected_files": 1}, "analysis_completeness.entirely_uninspected_files"),
+        ({"ledger_exceptions": ["exc-1"]}, "analysis_completeness.ledger_exceptions"),
+        ({"scope_exclusions": ["skip-1"]}, "analysis_completeness.scope_exclusions"),
+        (
+            {
+                "analyzer_statuses": [
+                    {"analyzer_id": "static_yara", "status": "completed", "failed": 0, "unaccounted": 1}
+                ]
+            },
+            "failed or incomplete analyzer",
+        ),
+    ],
+)
+def test_evaluate_fails_closed_on_missing_or_incomplete_analysis_completeness(
+    completeness_override: Any,
+    expected_fragment: str,
+) -> None:
+    report = _safe_report()
+    if completeness_override is None:
+        del report["analysis_completeness"]
+    elif isinstance(completeness_override, dict):
+        report["analysis_completeness"] = {**report["analysis_completeness"], **completeness_override}
+    else:
+        report["analysis_completeness"] = completeness_override
+
+    result = evaluate_skillspector_output(json.dumps(report), "", 0, target="example-skill")
+    assert result.passed is False
+    assert expected_fragment in result.diagnostics
+
+
+def test_evaluate_fails_on_non_zero_exit_even_with_valid_safe_json() -> None:
+    result = evaluate_skillspector_output(
+        json.dumps(_safe_report()),
+        "scanner exited unexpectedly after writing json",
+        1,
+        target="example-skill",
+    )
+    assert result.passed is False
+    assert result.returncode == 1
+    assert "exit_code: 1" in result.diagnostics
+    assert "exited with status 1" in result.diagnostics
+    assert "scanner exited unexpectedly after writing json" in result.diagnostics
 
 
 def test_evaluate_fails_on_non_zero_exit_and_invalid_json_with_raw_output() -> None:
@@ -238,6 +299,7 @@ def test_run_skillspector_smoke_unsets_ld_library_path_and_writes_report(
     assert report_out.is_file()
     saved = json.loads(report_out.read_text(encoding="utf-8"))
     assert saved["risk_assessment"]["recommendation"] == "SAFE"
+    assert [p.name for p in report_out.parent.iterdir()] == ["skillspector-report.json"]
 
 
 def test_run_skillspector_smoke_writes_report_on_non_safe_and_skips_corrupt_report(
@@ -298,6 +360,37 @@ def test_run_skillspector_smoke_handles_missing_binary_and_timeout(tmp_path: Pat
     assert timed_out.passed is False
     assert "timed out" in timed_out.diagnostics
     assert format_issue(1, "raw-entry") == "  [1] 'raw-entry'"
+
+
+def test_run_skillspector_smoke_removes_stale_report_on_failed_non_json_oserror_and_timeout(
+    tmp_path: Path,
+) -> None:
+    report_out = tmp_path / "reused-report.json"
+
+    # 1. Invalid JSON removes stale prior SAFE report.
+    report_out.write_text(json.dumps(_safe_report()), encoding="utf-8")
+    broken_scanner = _write_fake_scanner(tmp_path, "import sys\nprint('not-json')\nsys.exit(2)")
+    res_broken = run_skillspector_smoke(scanner=str(broken_scanner), target="skill", report_output=report_out)
+    assert res_broken.passed is False
+    assert not report_out.exists()
+
+    # 2. Missing binary (OSError) removes stale prior SAFE report.
+    report_out.write_text(json.dumps(_safe_report()), encoding="utf-8")
+    res_missing = run_skillspector_smoke(
+        scanner=str(tmp_path / "missing-bin"), target="skill", report_output=report_out
+    )
+    assert res_missing.passed is False
+    assert not report_out.exists()
+
+    # 3. TimeoutExpired removes stale prior SAFE report.
+    report_out.write_text(json.dumps(_safe_report()), encoding="utf-8")
+    slow_scanner = _write_fake_scanner(tmp_path, "import time\ntime.sleep(5)")
+    res_timeout = run_skillspector_smoke(
+        scanner=str(slow_scanner), target="skill", report_output=report_out, timeout_seconds=0.1
+    )
+    assert res_timeout.passed is False
+    assert not report_out.exists()
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_run_skillspector_smoke_handles_non_utf8_output_without_traceback(tmp_path: Path) -> None:
@@ -464,14 +557,15 @@ def test_tests_workflow_postgres_live_runs_test_steps_independently_with_final_g
 
     expected_condition = "!cancelled() && steps.wait-postgres.outcome == 'success'"
     test_step_specs = (
-        ("Run ua-telemetry live PostgreSQL tests", "ua-telemetry-postgres"),
-        ("Run live PostgreSQL validation", "postgres-storage-validation"),
-        ("Run every PostgreSQL test", "postgres-pytest"),
+        ("Run ua-telemetry live PostgreSQL tests", "ua-telemetry-postgres", 15),
+        ("Run live PostgreSQL validation", "postgres-storage-validation", 10),
+        ("Run every PostgreSQL test", "postgres-pytest", 25),
     )
-    for step_name, expected_id in test_step_specs:
+    for step_name, expected_id, expected_timeout in test_step_specs:
         step = _step_by_name(steps, step_name)
         assert step.get("id") == expected_id
         assert step.get("if") == expected_condition
+        assert step.get("timeout-minutes") == expected_timeout
         assert "continue-on-error" not in step
 
     gate_step = steps[-1]
@@ -479,7 +573,7 @@ def test_tests_workflow_postgres_live_runs_test_steps_independently_with_final_g
     assert gate_step.get("if") == expected_condition
     gate_env = gate_step.get("env") or {}
     env_values = set(gate_env.values())
-    for _, step_id in test_step_specs:
+    for _, step_id, _ in test_step_specs:
         assert f"${{{{ steps.{step_id}.outcome }}}}" in env_values
 
     gate_run = str(gate_step.get("run") or "")
@@ -643,3 +737,95 @@ def test_postgres_marker_guard_catches_direct_helper_fixture_and_const_readers(t
     assert "@pytest.mark.live" in message
     assert "@pytest.mark.postgres" in message
     assert "test_offending_via_helper" in message
+
+
+def test_postgres_marker_guard_scopes_nested_helpers_classes_module_reads_and_usefixtures(
+    tmp_path: Path,
+) -> None:
+    sample = tmp_path / "test_scoped_pg_guard.py"
+    sample.write_text(
+        "\n".join(
+            [
+                "import os",
+                "import pytest",
+                "MODULE_DSN = os.environ.get('UA_TEST_POSTGRES_DSN')",
+                "",
+                "@pytest.fixture(name='renamed_pg')",
+                "def _internal_pg_fixture():",
+                "    return os.environ.get('POSTGRES_TEST_DSN')",
+                "",
+                "def test_nested_run_reads_dsn():",
+                "    async def _run():",
+                "        return os.environ.get('TEST_POSTGRES_DSN')",
+                "    return _run",
+                "",
+                "def test_unrelated_nested_run_is_not_polluted():",
+                "    async def _run():",
+                "        return 'sqlite-only'",
+                "    return _run",
+                "",
+                "def test_reads_module_level_dsn():",
+                "    assert MODULE_DSN",
+                "",
+                "@pytest.mark.usefixtures('renamed_pg')",
+                "def test_via_usefixtures_and_renamed_fixture():",
+                "    assert True",
+                "",
+                "class TestPgClass:",
+                "    def _self_dsn(self):",
+                "        return os.environ.get('LIVE_TEST_POSTGRES_DSN')",
+                "",
+                "    def test_calls_self_helper(self):",
+                "        return self._self_dsn()",
+                "",
+                "    def test_clean_method(self):",
+                "        return 'ok'",
+                "",
+                "@pytest.mark.usefixtures('renamed_pg')",
+                "class TestClassUsefixtures:",
+                "    def test_inherits_class_usefixtures(self):",
+                "        return True",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    readers = functions_reading_live_postgres_dsn(sample.read_text(encoding="utf-8"))
+    assert readers == frozenset(
+        {
+            "test_nested_run_reads_dsn",
+            "test_reads_module_level_dsn",
+            "test_via_usefixtures_and_renamed_fixture",
+            "TestPgClass::test_calls_self_helper",
+            "TestClassUsefixtures::test_inherits_class_usefixtures",
+        }
+    )
+
+    def _cls_item(cls_name: str | None, func_name: str, marks: set[str]) -> SimpleNamespace:
+        nodeid = f"{sample.name}::{cls_name}::{func_name}" if cls_name else f"{sample.name}::{func_name}"
+        cls_obj = type(cls_name, (), {}) if cls_name else None
+        return SimpleNamespace(
+            nodeid=nodeid,
+            path=sample,
+            cls=cls_obj,
+            originalname=func_name,
+            name=func_name,
+            callspec=None,
+            get_closest_marker=lambda mark: mark if mark in marks else None,
+        )
+
+    items = [
+        _cls_item(None, "test_nested_run_reads_dsn", set()),
+        _cls_item(None, "test_unrelated_nested_run_is_not_polluted", set()),
+        _cls_item(None, "test_reads_module_level_dsn", set()),
+        _cls_item(None, "test_via_usefixtures_and_renamed_fixture", {"live", "postgres"}),
+        _cls_item("TestPgClass", "test_calls_self_helper", set()),
+        _cls_item("TestPgClass", "test_clean_method", set()),
+        _cls_item("TestClassUsefixtures", "test_inherits_class_usefixtures", set()),
+    ]
+    assert unmarked_postgres_cases(items) == [
+        f"{sample.name}::test_nested_run_reads_dsn",
+        f"{sample.name}::test_reads_module_level_dsn",
+        f"{sample.name}::TestPgClass::test_calls_self_helper",
+        f"{sample.name}::TestClassUsefixtures::test_inherits_class_usefixtures",
+    ]

@@ -1268,22 +1268,44 @@ def test_c17_transfer_work_ledger_reanchors_digest_cursor_to_target_event_seq(tm
     assert any(ev.event_id.startswith("task_adopted:") for ev in unseen)
 
 
+@pytest.mark.live
+@pytest.mark.postgres
 def test_c18_postgres_real_server_work_ledger_lifecycle() -> None:
-    dsn = (os.environ.get("UA_TEST_POSTGRES_DSN") or os.environ.get("POSTGRES_TEST_DSN") or "").strip()
-    if not dsn:
-        pytest.skip("Set UA_TEST_POSTGRES_DSN or POSTGRES_TEST_DSN to run live PostgreSQL WorkLedger test.")
-    repo = PostgresRuntimeStateRepository(dsn=dsn)
-    team_id = f"team-pg-wl-{int(datetime.now(timezone.utc).timestamp())}"
-    ledger = WorkLedger(repository=repo, team_id=team_id, owner_agent_id="lead-pg-1")
-    t1 = ledger.register_task(task_id="pg-task-1", root_task_id="pg-task-1", person_ref="person-pg")
-    assert t1.label == "T1"
-    s1 = ledger.allocate_label(
-        task_id="pg-task-1", label_kind=LABEL_KIND_SUBTASK, record_id="pg-sub-1", idempotency_key="pg:1"
-    )
-    s1_dup = ledger.allocate_label(
-        task_id="pg-task-1", label_kind=LABEL_KIND_SUBTASK, record_id="pg-sub-dup", idempotency_key="pg:1"
-    )
-    assert s1.label == "S1" and s1_dup.label == "S1" and s1_dup.record_id == "pg-sub-1"
+    from uuid import uuid4
+    from psycopg.conninfo import make_conninfo
+    from storage.postgres_connection import connect_postgres
+
+    base_dsn = (
+        os.environ.get("LIVE_TEST_POSTGRES_DSN")
+        or os.environ.get("UA_TEST_POSTGRES_DSN")
+        or os.environ.get("POSTGRES_TEST_DSN")
+        or ""
+    ).strip()
+    if not base_dsn:
+        pytest.skip(
+            "Set LIVE_TEST_POSTGRES_DSN (or UA_TEST_POSTGRES_DSN/POSTGRES_TEST_DSN) "
+            "to run live PostgreSQL WorkLedger test."
+        )
+    schema = f"pg_work_ledger_{uuid4().hex[:12]}"
+    with connect_postgres(base_dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    try:
+        scoped_dsn = make_conninfo(base_dsn, options=f"-csearch_path={schema}")
+        repo = PostgresRuntimeStateRepository(dsn=scoped_dsn)
+        team_id = f"team-pg-wl-{int(datetime.now(timezone.utc).timestamp())}"
+        ledger = WorkLedger(repository=repo, team_id=team_id, owner_agent_id="lead-pg-1")
+        t1 = ledger.register_task(task_id="pg-task-1", root_task_id="pg-task-1", person_ref="person-pg")
+        assert t1.label == "T1"
+        s1 = ledger.allocate_label(
+            task_id="pg-task-1", label_kind=LABEL_KIND_SUBTASK, record_id="pg-sub-1", idempotency_key="pg:1"
+        )
+        s1_dup = ledger.allocate_label(
+            task_id="pg-task-1", label_kind=LABEL_KIND_SUBTASK, record_id="pg-sub-dup", idempotency_key="pg:1"
+        )
+        assert s1.label == "S1" and s1_dup.label == "S1" and s1_dup.record_id == "pg-sub-1"
+    finally:
+        with connect_postgres(base_dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
 
 def test_c19_closed_task_pruning_bounds_rows_and_preserves_monotonic_counters(tmp_path: Path) -> None:
