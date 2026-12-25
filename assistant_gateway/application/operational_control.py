@@ -256,6 +256,7 @@ class GatewayObjectiveView:
     created_at: str | None = None
     satisfied_at: str | None = None
     root_conversation_id: str | None = None
+    created_by_task_id: str | None = None
     target_date: str | None = None
     next_scheduled_run: str | None = None
     needs: tuple[GatewayObjectiveNeedView, ...] = ()
@@ -663,6 +664,7 @@ async def _hydrate_objective_item(
                 "created_at",
                 "satisfied_at",
                 "root_conversation_id",
+                "created_by_task_id",
                 "target_date",
                 "next_scheduled_run",
                 "needs",
@@ -756,6 +758,7 @@ async def _hydrate_objective_item(
         created_at=_optional_iso_timestamp(merged.get("created_at")),
         satisfied_at=_optional_iso_timestamp(merged.get("satisfied_at")),
         root_conversation_id=_optional_bounded_str(merged.get("root_conversation_id")),
+        created_by_task_id=_optional_bounded_str(merged.get("created_by_task_id")),
         target_date=_optional_calendar_date(merged.get("target_date")),
         next_scheduled_run=_optional_iso_timestamp(merged.get("next_scheduled_run")),
         needs=_decode_objective_needs(

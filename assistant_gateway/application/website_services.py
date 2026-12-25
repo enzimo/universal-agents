@@ -170,7 +170,11 @@ from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SOURCE_GATEWAY_LOCAL_RESPONSE,
     GatewayTranscriptMessage,
 )
-from ua_kernel.gateway_domain.repositories import DeliveryRepository, SessionRepository
+from ua_kernel.gateway_domain.repositories import (
+    DeliveryRepository,
+    RequestRepository,
+    SessionRepository,
+)
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST, PinnedMemoryCommandPayload, PinnedMemoryFactPayload
@@ -506,6 +510,7 @@ class WebsiteSessionApplication:
         awaiting_reply_session_keys: Callable[[], frozenset[str]],
         proactive_session_key: str,
         clock: GatewayClock,
+        request_repository: RequestRepository | None = None,
         request_agents: GatewayRequestAgents | None = None,
         thread_coordination: ThreadCoordinationCache | None = None,
         waiting_approvals: WebsiteWaitingApprovals | None = None,
@@ -513,6 +518,7 @@ class WebsiteSessionApplication:
         self._sessions = sessions
         self._session_repository = session_repository
         self._delivery_repository = delivery_repository
+        self._request_repository = request_repository
         self._request_context = request_context
         self._private_authorizer = private_authorizer
         self._manager_agent_id = manager_agent_id
@@ -1016,23 +1022,54 @@ class WebsiteSessionApplication:
     def resolve_objective_root_thread(
         self,
         *,
-        conversation_id: str,
+        conversation_id: str | None = None,
+        created_by_task_id: str | None = None,
         owner_canonical_user_id: str | None,
-    ) -> tuple[str | None, str | None]:
-        """Resolve an Objective's ``root_conversation_id`` for ``owner_canonical_user_id``.
+    ) -> tuple[str | None, str | None, str | None]:
+        """Resolve an Objective's root thread for ``owner_canonical_user_id``.
 
-        Returns ``(visible_conversation_id, web_chat_session_key)``:
-        - Both set when ``conversation_id`` belongs to an owner-accessible Web Chat thread.
-        - ``(conversation_id, None)`` when no gateway session exists or the owner's
-          session is on a non-Web-Chat channel (for example Telegram or Discord).
-        - ``(None, None)`` when ``conversation_id`` belongs to another person (fail-closed).
+        Returns ``(visible_conversation_id, web_chat_session_key, web_chat_session_status)``:
+        - All three set when ``conversation_id`` (or, when that conversation has
+          no gateway session such as a ``spawn_task`` Objective, the creating
+          request resolved via ``created_by_task_id``) maps to an
+          owner-accessible Web Chat session.
+        - ``(conversation_id, None, None)`` when no accessible Web Chat session
+          applies (for example a non-Web-Chat channel such as Telegram/Discord,
+          an unknown conversation with no creating Web Chat request, or a
+          creating request belonging to another person).
+        - ``(None, None, None)`` when ``conversation_id`` belongs to another
+          person (fail-closed).
         """
-        clean_cid = str(conversation_id or "").strip()
+        clean_cid = str(conversation_id or "").strip() or None
+        clean_task_id = str(created_by_task_id or "").strip() or None
         clean_owner = str(owner_canonical_user_id or "").strip()
-        if not clean_cid or not clean_owner:
-            return None, None
-        session = self._session_repository.get_session_by_conversation_id(clean_cid)
-        if session is None:
+        if not clean_owner or (clean_cid is None and clean_task_id is None):
+            return None, None, None
+
+        if clean_cid is not None:
+            session = self._session_repository.get_session_by_conversation_id(clean_cid)
+            if session is not None:
+                decision = private_access(
+                    person_id=clean_owner,
+                    owner_id=session.owner_canonical_user_id,
+                    resource_type=RESOURCE_CONVERSATION,
+                    resource_id=clean_cid,
+                    action=PRIVATE_READ,
+                )
+                if not decision.allowed or not self._owner_allows(
+                    session,
+                    clean_owner,
+                    action=PRIVATE_ACTION_READ,
+                ):
+                    return None, None, None
+                if (
+                    session.channel_name == DELIVERY_CHANNEL_WEBSITE
+                    and session.chat_id == WEB_CHAT_CHAT_ID
+                ):
+                    status = str(session.status or "").strip() or None
+                    return clean_cid, session.session_key, status
+                return clean_cid, None, None
+
             conv_row = self._session_repository.get_session_conversation(clean_cid)
             if conv_row is not None and conv_row.owner_canonical_user_id:
                 decision = private_access(
@@ -1043,27 +1080,43 @@ class WebsiteSessionApplication:
                     action=PRIVATE_READ,
                 )
                 if not decision.allowed:
-                    return None, None
-            return clean_cid, None
-        decision = private_access(
-            person_id=clean_owner,
-            owner_id=session.owner_canonical_user_id,
-            resource_type=RESOURCE_CONVERSATION,
-            resource_id=clean_cid,
-            action=PRIVATE_READ,
-        )
-        if not decision.allowed or not self._owner_allows(
-            session,
-            clean_owner,
-            action=PRIVATE_ACTION_READ,
-        ):
-            return None, None
-        if (
-            session.channel_name == DELIVERY_CHANNEL_WEBSITE
-            and session.chat_id == WEB_CHAT_CHAT_ID
-        ):
-            return clean_cid, session.session_key
-        return clean_cid, None
+                    return None, None, None
+
+        if clean_task_id is not None and self._request_repository is not None:
+            req = self._request_repository.get_request_by_task_id(clean_task_id)
+            if req is not None:
+                if req.owner_canonical_user_id:
+                    req_decision = private_access(
+                        person_id=clean_owner,
+                        owner_id=req.owner_canonical_user_id,
+                        resource_type=RESOURCE_GATEWAY_SESSION,
+                        resource_id=req.session_key,
+                        action=PRIVATE_READ,
+                    )
+                    if not req_decision.allowed:
+                        return clean_cid, None, None
+                req_session = self._session_repository.get_session(req.session_key)
+                if req_session is not None:
+                    session_decision = private_access(
+                        person_id=clean_owner,
+                        owner_id=req_session.owner_canonical_user_id,
+                        resource_type=RESOURCE_GATEWAY_SESSION,
+                        resource_id=req_session.session_key,
+                        action=PRIVATE_READ,
+                    )
+                    if (
+                        session_decision.allowed
+                        and self._owner_allows(
+                            req_session,
+                            clean_owner,
+                            action=PRIVATE_ACTION_READ,
+                        )
+                        and req_session.channel_name == DELIVERY_CHANNEL_WEBSITE
+                        and req_session.chat_id == WEB_CHAT_CHAT_ID
+                    ):
+                        status = str(req_session.status or "").strip() or None
+                        return clean_cid, req_session.session_key, status
+        return clean_cid, None, None
 
     def archive_web_chat_session(
         self,
@@ -2334,59 +2387,84 @@ class WebsiteOperationsApplication:
 
     def _resolve_root_threads_batch(
         self,
-        conversation_ids: tuple[str, ...],
+        root_keys: tuple[tuple[str | None, str | None], ...],
         owner_canonical_user_id: str | None,
-    ) -> dict[str, tuple[str | None, str | None]]:
-        if self._sessions is None or not conversation_ids:
+        *,
+        raise_on_error: bool = False,
+    ) -> dict[tuple[str | None, str | None], tuple[str | None, str | None, str | None]]:
+        if self._sessions is None or not root_keys:
             return {}
-        resolved: dict[str, tuple[str | None, str | None]] = {}
-        for cid in conversation_ids:
+        resolved: dict[
+            tuple[str | None, str | None], tuple[str | None, str | None, str | None]
+        ] = {}
+        for cid, created_by_task_id in root_keys:
             try:
-                resolved[cid] = self._sessions.resolve_objective_root_thread(
-                    conversation_id=cid,
-                    owner_canonical_user_id=owner_canonical_user_id,
+                resolved[(cid, created_by_task_id)] = (
+                    self._sessions.resolve_objective_root_thread(
+                        conversation_id=cid,
+                        created_by_task_id=created_by_task_id,
+                        owner_canonical_user_id=owner_canonical_user_id,
+                    )
                 )
             except Exception:
                 LOGGER.exception(
                     "Could not resolve Web Chat root session for Objective conversation. "
-                    "event=web_objective_root_session_lookup_failed conversation_id=%s",
+                    "event=web_objective_root_session_lookup_failed conversation_id=%s "
+                    "created_by_task_id=%s",
                     cid,
+                    created_by_task_id,
                 )
-                resolved[cid] = (cid, None)
+                if raise_on_error:
+                    raise
+                # Fail closed: never expose an unchecked conversation_id when ownership could not be verified.
+                resolved[(cid, created_by_task_id)] = (None, None, None)
         return resolved
 
     async def list_web_chat_objectives(
         self,
         context: GatewayRouteContextV1,
+        *,
+        fail_on_root_thread_lookup_error: bool = False,
     ) -> WebObjectiveListV1:
         objectives = await self._operational_controls.list_objectives(
             session_key=context.session_key,
             route=self._route(context),
             for_web=True,
         )
-        unique_root_cids = tuple(
+        unique_root_keys = tuple(
             dict.fromkeys(
-                item.root_conversation_id
+                (item.root_conversation_id, item.created_by_task_id)
                 for item in objectives
-                if item.root_conversation_id
+                if item.root_conversation_id or item.created_by_task_id
             )
         )
-        resolved_roots: dict[str, tuple[str | None, str | None]] = (
+        resolved_roots: dict[
+            tuple[str | None, str | None], tuple[str | None, str | None, str | None]
+        ] = (
             await asyncio.to_thread(
                 self._resolve_root_threads_batch,
-                unique_root_cids,
+                unique_root_keys,
                 context.canonical_user_id,
+                raise_on_error=fail_on_root_thread_lookup_error,
             )
-            if self._sessions is not None and unique_root_cids
+            if self._sessions is not None and unique_root_keys
             else {}
         )
         encoded: list[WebObjectiveV1] = []
         for item in objectives:
-            if item.root_conversation_id and item.root_conversation_id in resolved_roots:
-                visible_cid, root_session_key = resolved_roots[item.root_conversation_id]
-            else:
+            root_key = (item.root_conversation_id, item.created_by_task_id)
+            if root_key in resolved_roots:
+                visible_cid, root_session_key, root_session_status = resolved_roots[
+                    root_key
+                ]
+            elif self._sessions is None:
                 visible_cid = item.root_conversation_id
                 root_session_key = None
+                root_session_status = None
+            else:
+                visible_cid = None
+                root_session_key = None
+                root_session_status = None
             encoded.append(
                 WebObjectiveV1.model_validate(
                     {
@@ -2436,6 +2514,7 @@ class WebsiteOperationsApplication:
                         "satisfied_at": item.satisfied_at,
                         "root_conversation_id": visible_cid,
                         "root_session_key": root_session_key,
+                        "root_session_status": root_session_status,
                         "target_date": item.target_date,
                         "next_scheduled_run": item.next_scheduled_run,
                         "needs": [

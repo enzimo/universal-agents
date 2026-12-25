@@ -587,6 +587,7 @@ class WebObjectiveV1(WebsiteContractV1):
     satisfied_at: datetime | None = None
     root_conversation_id: str | None = None
     root_session_key: str | None = None
+    root_session_status: str | None = Field(default=None, max_length=40)
     target_date: str | None = None
     next_scheduled_run: datetime | None = None
     needs: tuple[WebObjectiveNeedV1, ...] = Field(default=(), max_length=MAX_OBJECTIVE_NEEDS)
@@ -1362,10 +1363,11 @@ class WebSessionApplication(Protocol):
     def resolve_objective_root_thread(
         self,
         *,
-        conversation_id: str,
+        conversation_id: str | None = None,
+        created_by_task_id: str | None = None,
         owner_canonical_user_id: str | None,
-    ) -> tuple[str | None, str | None]:
-        """Resolve an Objective's ``root_conversation_id`` to ``(visible_conversation_id, web_chat_session_key)``."""
+    ) -> tuple[str | None, str | None, str | None]:
+        """Resolve an Objective's root thread to ``(visible_conversation_id, web_chat_session_key, web_chat_session_status)``."""
 
     def archive_web_chat_session(
         self,
@@ -1667,6 +1669,8 @@ class WebOperationsApplication(Protocol):
     async def list_web_chat_objectives(
         self,
         context: GatewayRouteContextV1,
+        *,
+        fail_on_root_thread_lookup_error: bool = False,
     ) -> WebObjectiveListV1:
         """List authoritative Objectives for one authenticated user."""
 

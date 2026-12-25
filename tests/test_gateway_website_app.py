@@ -2417,6 +2417,7 @@ async def test_web_chat_objectives_require_user_session_and_use_manager_authorit
                 "satisfied_at": None,
                 "root_conversation_id": None,
                 "root_session_key": None,
+                "root_session_status": None,
                 "target_date": None,
                 "next_scheduled_run": None,
                 "needs": [],
