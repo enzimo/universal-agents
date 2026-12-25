@@ -9,6 +9,7 @@ import contextlib
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import functools
 from importlib import import_module
 import json
 import logging
@@ -6410,16 +6411,21 @@ _DEDICATED_PROCESS_COMMANDS: frozenset[str] = frozenset(
 )
 
 
+def _exit_cleanly_on_unsupported_upgrade(func: Callable[[], None]) -> Callable[[], None]:
+    @functools.wraps(func)
+    def _wrapped() -> None:
+        try:
+            func()
+        except ValueError as exc:
+            if isinstance(exc, _lazy("UnsupportedUpgradeVersionError")):
+                raise SystemExit(str(exc)) from exc
+            raise
+
+    return _wrapped
+
+
+@_exit_cleanly_on_unsupported_upgrade
 def main() -> None:
-    try:
-        _main()
-    except ValueError as exc:
-        if isinstance(exc, _lazy("UnsupportedUpgradeVersionError")):
-            raise SystemExit(str(exc)) from exc
-        raise
-
-
-def _main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     if args.command not in _DEDICATED_PROCESS_COMMANDS:

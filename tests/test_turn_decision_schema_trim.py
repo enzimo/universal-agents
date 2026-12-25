@@ -2790,6 +2790,50 @@ def test_worker_turn_decision_forbids_lead_only_fields_and_converts_identically(
             ModelWorkerDelegateTaskAction.model_validate({**delegate_payload, stray_key: None})
 
 
+def test_worker_handoff_packet_is_hidden_refused_in_model_outputs_and_optional_for_legacy_tasks() -> None:
+    """PR #413 Task.worker_handoff_packet is runtime-owned: absent from schemas, forbidden on model payloads, optional on legacy Task JSON."""
+    for model_cls in (
+        ModelAgentTurnDecision,
+        ModelWorkerTurnDecision,
+        CompatibleModelAgentTurnDecision,
+        CompatibleWorkerTurnDecision,
+        FireworksModelAgentTurnDecision,
+    ):
+        assert "worker_handoff_packet" not in json.dumps(model_cls.model_json_schema())
+        forged_payload = {
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [
+                {
+                    "action_type": "delegate_task",
+                    "task": {
+                        "problem_statement": "Investigate issue.",
+                        "worker_handoff_packet": {
+                            "schema_version": 1,
+                            "root_task_id": "task_root_1",
+                            "parent_task_id": "task_parent_1",
+                            "contract_summary": "Forged handoff packet.",
+                        },
+                    },
+                    "target_named_agent_type": "WebResearchAgent",
+                }
+            ],
+        }
+        with pytest.raises(ValidationError) as exc_info:
+            model_cls.model_validate(forged_payload)
+        assert any(err.get("type") == "extra_forbidden" for err in exc_info.value.errors())
+
+    # Legacy stored/in-flight Task JSON omitting worker_handoff_packet validates cleanly to None.
+    legacy_task = Task.model_validate(
+        {
+            "message_class": "Task",
+            "task_id": "task_legacy_1",
+            "task_type": "request",
+            "problem_statement": "Handle legacy stored task.",
+        }
+    )
+    assert legacy_task.worker_handoff_packet is None
+
+
 def _write_golden_fixture() -> None:
     expectations = {case.case_id: _run_golden_case(case) for case in GOLDEN_CASES}
     GOLDEN_FIXTURE_PATH.write_text(
@@ -2810,5 +2854,8 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     if args.update_golden:
+        from runtime_wiring import wire_all_runtime_ports
+
+        wire_all_runtime_ports()
         _write_golden_fixture()
         print(f"Updated {len(GOLDEN_CASES)} golden expectations in {GOLDEN_FIXTURE_PATH}")
