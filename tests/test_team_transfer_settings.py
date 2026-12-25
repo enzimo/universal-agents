@@ -1591,3 +1591,61 @@ def test_team_transfer_settings_v39_to_v40_strips_direct_and_nested_retired_keys
     assert not plan2.by_outcome(RecordOutcome.REFUSED)
     imported2 = GatewayInstanceConfig.load(target_dir2 / "instance_config.yaml")
     assert imported2.agent_types == {}
+
+
+def test_team_transfer_settings_v40_upgrades_to_v41_and_v41_system1_round_trips(
+    tmp_path: Path,
+) -> None:
+    """v40 settings exports upgrade cleanly into v41 inheriting llm.system1 defaults, and explicit v41 choices round-trip."""
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    class ExportedAsV40(SettingsSection):
+        schema_version = 40
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            return SectionExport(
+                records=[
+                    SettingV1(path=("heartbeat", "enabled"), value=False).model_dump(mode="json"),
+                    SettingV1(path=("user", "timezone"), value="Europe/Berlin").model_dump(mode="json"),
+                ]
+            )
+
+    src_v40, _ = _old_instance(tmp_path / "src-v40")
+    dst_v40 = tmp_path / "dst-v40"
+    plan_v40 = _import(
+        _export(tmp_path / "src-v40", src_v40, ExportedAsV40()),
+        dst_v40,
+        dry_run=False,
+    )
+    assert not plan_v40.by_outcome(RecordOutcome.REFUSED)
+    assert not plan_v40.by_outcome(RecordOutcome.ATTENTION)
+    imported_v40 = GatewayInstanceConfig.load(dst_v40 / "instance_config.yaml")
+    assert imported_v40.heartbeat.enabled is False
+    assert imported_v40.user.timezone == "Europe/Berlin"
+    assert imported_v40.llm.system1.enabled == "auto"
+    assert imported_v40.llm.system1.provider is None
+    assert imported_v40.llm.system1.model_id is None
+    assert imported_v40.llm.system1.timeout_ms == 500
+    assert imported_v40.llm.system1.post_turn_timeout_ms == 2500
+    assert imported_v40.llm.system1.worker_compression_timeout_ms == 2500
+
+    def _custom_system1(config: Any) -> None:
+        config.llm.system1.enabled = "off"
+        config.llm.system1.provider = "litellm"
+        config.llm.system1.model_id = "gpt-4o-mini"
+        config.llm.system1.timeout_ms = 750
+        config.llm.system1.post_turn_timeout_ms = 3000
+        config.llm.system1.worker_compression_timeout_ms = 2000
+
+    src_v41, _ = _old_instance(tmp_path / "src-v41", _custom_system1)
+    dst_v41 = tmp_path / "dst-v41"
+    plan_v41 = _import(_export(tmp_path / "src-v41", src_v41), dst_v41, dry_run=False)
+    assert not plan_v41.by_outcome(RecordOutcome.REFUSED)
+    assert not plan_v41.by_outcome(RecordOutcome.ATTENTION)
+    imported_v41 = GatewayInstanceConfig.load(dst_v41 / "instance_config.yaml")
+    assert imported_v41.llm.system1.enabled == "off"
+    assert imported_v41.llm.system1.provider == "litellm"
+    assert imported_v41.llm.system1.model_id == "gpt-4o-mini"
+    assert imported_v41.llm.system1.timeout_ms == 750
+    assert imported_v41.llm.system1.post_turn_timeout_ms == 3000
+    assert imported_v41.llm.system1.worker_compression_timeout_ms == 2000

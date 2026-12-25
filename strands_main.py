@@ -911,11 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _migrate_config_interactive(config_path: str | None, *, assume_yes: bool = False) -> None:
-    resolved_path = resolve_config_file_path(config_path, search_default_paths=bool(config_path))
-    if resolved_path is None:
-        raise SystemExit("No config.yaml file found to migrate.")
-    status = inspect_config_version(resolved_path)
+def _raise_if_unsupported_config_upgrade(status: Any) -> None:
     if status.requires_intermediate_upgrade:
         raise UnsupportedUpgradeVersionError(
             config_kind="config.yaml",
@@ -924,6 +920,14 @@ def _migrate_config_interactive(config_path: str | None, *, assume_yes: bool = F
             latest_version=status.latest_version,
             path=status.path,
         )
+
+
+def _migrate_config_interactive(config_path: str | None, *, assume_yes: bool = False) -> None:
+    resolved_path = resolve_config_file_path(config_path, search_default_paths=bool(config_path))
+    if resolved_path is None:
+        raise SystemExit("No config.yaml file found to migrate.")
+    status = inspect_config_version(resolved_path)
+    _raise_if_unsupported_config_upgrade(status)
     print(f"Config: {status.path}")
     print(f"Detected schema_version: {status.detected_version}")
     print(f"Latest schema_version: {status.latest_version}")
@@ -955,14 +959,7 @@ def _ensure_config_ready(config_path: str | None) -> Optional[str]:
     if resolved_path is None:
         return config_path
     status = inspect_config_version(resolved_path)
-    if status.requires_intermediate_upgrade:
-        raise UnsupportedUpgradeVersionError(
-            config_kind="config.yaml",
-            detected_version=status.detected_version,
-            min_supported_version=MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION,
-            latest_version=status.latest_version,
-            path=status.path,
-        )
+    _raise_if_unsupported_config_upgrade(status)
     if not status.needs_migration:
         return str(resolved_path)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -1424,7 +1421,10 @@ def main():
     adopt_process_run()
     parser = build_parser()
     args = parser.parse_args()
-    run_with_args(args)
+    try:
+        run_with_args(args)
+    except UnsupportedUpgradeVersionError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 if __name__ == '__main__':

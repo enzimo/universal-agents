@@ -31,6 +31,65 @@ from runtime_settings.instance_config import (
 from runtime_settings.upgrade_policy import build_upgrade_required_warning
 
 
+_CLEARED_RUNTIME_ENV_KEYS = (
+    "LLM_PROVIDER",
+    "LLM_MODEL_ID",
+    "LLM_STREAM",
+    "LLM_REQUEST_TIMEOUT_SECONDS",
+    "NATS_URL",
+    "NATS_SERVERS",
+    "NATS_USER",
+    "NATS_USER_FILE",
+    "NATS_PASSWORD",
+    "NATS_PASSWORD_FILE",
+    "NATS_CREDENTIALS_FILE",
+    "POSTGRES_DSN",
+    "POSTGRES_DSN_FILE",
+    "LIVE_TEST_POSTGRES_DSN",
+    "STORAGE_BACKEND",
+    "SQLITE_DB_PATH",
+    "TASK_HISTORY_DB_PATH",
+    "PYTHON_ENVS_DIR",
+    "SECURITY_LAYER_MODE",
+    "SECURE_CLI_ENABLED",
+    "NETWORK_PUBLIC_ORIGIN",
+    "SECURE_TOOL_BROKER_INTERNAL_BASE_URL",
+    "SECURE_TOOL_BROKER_PUBLIC_BASE_URL",
+    "SECURE_TOOL_BROKER_PUBLIC_PORT",
+    "SECURE_TOOL_BROKER_HOST",
+    "SECURE_TOOL_BROKER_PORT",
+    "SECURE_TOOL_BROKER_CREDENTIALS_DIR",
+    "SECURE_TOOL_BROKER_CREDENTIAL_TEMPLATE_OVERRIDES_PATH",
+    "USER_DOCS_BIND_HOST",
+    "USER_DOCS_BIND_PORT",
+    "USER_DOCS_BASE_URL",
+    "USER_DOCS_ROOT",
+    "USER_DOCS_SKILLS_DIR",
+    "WEBSITE_APP_ENABLED",
+    "WEBSITE_APP_BIND_HOST",
+    "WEBSITE_APP_BIND_PORT",
+    "WEBSITE_APP_BASE_URL",
+    "WEBSITE_APP_SITES_DIR",
+    "INTERNAL_WEBSITE_ENABLED",
+    "INTERNAL_WEBSITE_BIND_HOST",
+    "INTERNAL_WEBSITE_BIND_PORT",
+    "INTERNAL_WEBSITE_PUBLIC_PORT",
+    "INTERNAL_WEBSITE_BASE_URL",
+    "INTERNAL_WEBSITE_DOCS_ROOT",
+    "INTERNAL_WEBSITE_SKILLS_DIR",
+    "INTERNAL_WEBSITE_SITES_DIR",
+    "TEAM_INSTANCE_CONFIG",
+    "TEAM_INSTANCE_ROOT",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_upgrade_guard_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host shell Universal Agents env overrides from leaking into startup tests."""
+    for key in _CLEARED_RUNTIME_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.mark.parametrize("old_version", [1, 10, 12, 16])
 def test_pre_010_instance_config_is_refused_without_modifying_disk(
     tmp_path: Path, old_version: int
@@ -410,3 +469,35 @@ def test_launchers_pass_supported_v010_v011_and_current_instance_configs_past_gu
 
     assert splash_called is False
     assert passed_guard == ["launch_headless", "run_bundle"]
+
+
+def test_cli_entry_points_exit_cleanly_without_traceback_on_pre_010_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """assistant_cli.main() and strands_main.main() turn pre-0.10 refusals into a clean SystemExit."""
+    import assistant_cli
+    import strands_main
+
+    inst_path = tmp_path / "instance_config.yaml"
+    inst_path.write_text(
+        f"schema_version: 12\ninstance_name: legacy-09\ninstance_root: {tmp_path}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: False)
+    monkeypatch.setattr(assistant_cli, "_prepare_cli_process", lambda: None)
+    monkeypatch.setattr("sys.argv", ["assistant_cli.py", "migrate-config", "--config", str(inst_path)])
+    with pytest.raises(SystemExit) as cli_exc:
+        assistant_cli.main()
+    assert "Run upgrades in order" in str(cli_exc.value)
+    assert "v0.10.0" in str(cli_exc.value)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("schema_version: 10\nllm:\n  provider: openai\n", encoding="utf-8")
+    monkeypatch.setattr(strands_main, "adopt_process_run", lambda: None)
+    monkeypatch.setattr(strands_main, "_prepare_agent_process", lambda: None)
+    monkeypatch.setattr("sys.argv", ["strands_main.py", "--config", str(cfg_path), "--migrate-config"])
+    with pytest.raises(SystemExit) as main_exc:
+        strands_main.main()
+    assert "Run upgrades in order" in str(main_exc.value)
+    assert "v0.10.0" in str(main_exc.value)
