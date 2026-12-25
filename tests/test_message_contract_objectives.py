@@ -13,8 +13,22 @@ import rfc8785
 from jsonschema import ValidationError as SchemaValidationError
 
 from custom_agents.objective_work_sessions import _proposal_digest
-from custom_messages.enums import ObjectiveHealthDisposition, RequesterType
-from custom_messages.records.objectives import objective_version
+from custom_messages.contracts.common_v1 import format_decimal_string
+from custom_messages.enums import (
+    ObjectiveHealthDisposition,
+    ObjectiveMeasurementDirection,
+    ObjectiveNeedState,
+    ObjectiveProposalState,
+    RequesterType,
+)
+from custom_messages.records.objectives import (
+    ObjectiveMeasurementPoint,
+    ObjectiveMeasurementRecord,
+    ObjectiveNeedRecord,
+    ObjectiveProposalOption,
+    ObjectiveProposalRecord,
+    objective_version,
+)
 from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import FrameRefused, format_timestamp, sign_frame
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
@@ -73,6 +87,8 @@ def record_payload(value: Any, schema_file: str, schema: dict[str, Any]) -> Any:
             return result
         if node.get("pattern") == schemas["common.schema.json"]["$defs"]["timestamp"]["pattern"]:
             return format_timestamp(datetime.fromisoformat(value))
+        if node.get("pattern") == schemas["common.schema.json"]["$defs"]["decimal_string"]["pattern"]:
+            return format_decimal_string(value)
         return value
 
     return mapped(value, schema_file, schema)
@@ -295,6 +311,82 @@ def test_creation_preserves_structured_criteria_and_runtime_defaults(
         "objective_id": saved.objective_id, "seen_version": objective_version(saved),
         "markdown": {"type": "inline", "text": manager.objective_coordinator.render_objective_markdown(saved.objective_id)},
     })
+
+
+def test_objective_tracking_fields_survive_get_reply_with_decimal_strings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C10: ObjectiveRecord tracking fields (target_date, needs, measurements with decimal strings, proposals)
+    map cleanly through objectives.get.reply under Protocol 1.9 without skipping any runtime fields."""
+
+    use_signed_contexts(monkeypatch)
+    manager = _manager(tmp_path, policy=True)
+    _, objective = _objective(manager)
+
+    def populate_tracking(obj: Any) -> bool:
+        obj.target_date = "2027-06-30"
+        obj.needs = [
+            ObjectiveNeedRecord(
+                need_id="obj_need_api",
+                from_objective_id="objective_upstream",
+                what="Upstream API contract finalized",
+                needed_by="2027-05-15",
+                state=ObjectiveNeedState.OPEN,
+            )
+        ]
+        obj.measurements = [
+            ObjectiveMeasurementRecord(
+                measurement_id="obj_meas_latency",
+                name="P95 Latency",
+                unit="ms",
+                target=100.0,
+                better_direction=ObjectiveMeasurementDirection.LOWER,
+                points=[
+                    ObjectiveMeasurementPoint(date="2027-02-01", value=118.25, note="Baseline"),
+                    ObjectiveMeasurementPoint(date="2027-02-15", value=0.0),
+                    ObjectiveMeasurementPoint(date="2027-03-01", value=-3.5, note="Delta check"),
+                ],
+            )
+        ]
+        opts = [
+            ObjectiveProposalOption(option_id="opt_a", label="Roll out regionally", cost="1 week", consequence="Lower risk"),
+            ObjectiveProposalOption(option_id="opt_b", label="Roll out globally", cost="2 days", consequence="Faster feedback"),
+        ]
+        obj.proposals = [
+            ObjectiveProposalRecord(
+                proposal_id="obj_prop_rollout",
+                question="Which rollout pace should we use?",
+                options=opts,
+                recommended_option_id="opt_a",
+                state=ObjectiveProposalState.OPEN,
+            ),
+            ObjectiveProposalRecord(
+                proposal_id="obj_prop_done",
+                question="Keep legacy exporter?",
+                options=opts,
+                state=ObjectiveProposalState.ANSWERED,
+                chosen_option_id="opt_b",
+                answer_summary="Approved global cutover in chat.",
+            ),
+        ]
+        return True
+
+    updated = manager.objective_coordinator.change_objective(objective.objective_id, populate_tracking)
+    assert updated is not None
+    wire_obj = _checked_record("objectives.get", "objective", updated.model_dump(mode="json"), {
+        "objective_id": updated.objective_id,
+        "seen_version": objective_version(updated),
+        "markdown": {"type": "inline", "text": manager.objective_coordinator.render_objective_markdown(updated.objective_id)},
+    })
+    assert wire_obj["target_date"] == "2027-06-30"
+    assert wire_obj["needs"][0]["from_objective_id"] == "objective_upstream"
+    assert wire_obj["needs"][0]["needed_by"] == "2027-05-15"
+    meas = wire_obj["measurements"][0]
+    assert meas["target"] == "100"
+    assert [pt["value"] for pt in meas["points"]] == ["118.25", "0", "-3.5"]
+    assert [pt["date"] for pt in meas["points"]] == ["2027-02-01", "2027-02-15", "2027-03-01"]
+    assert len(wire_obj["proposals"]) == 2
+    assert wire_obj["proposals"][1]["chosen_option_id"] == "opt_b"
 
 
 def test_profile_propose_catalog_remove_keep_persisted_records_and_ownership(

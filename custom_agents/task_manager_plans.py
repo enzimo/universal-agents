@@ -773,9 +773,9 @@ class PlanCoordinator:
 
     def _save_plan(self, plan: PlanRecord) -> bool:
         try:
+            self.plan_repository.save_plan(plan)
             if plan.objective_id:
                 self.objective_state.plan_to_objective_id[plan.plan_id] = plan.objective_id
-            self.plan_repository.save_plan(plan)
             self.operations.emit_activity(
                 activity_type=TaskActivityType.PLAN_UPDATED,
                 stage=TaskActivityStage.PLANNING,

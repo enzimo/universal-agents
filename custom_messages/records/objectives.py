@@ -527,6 +527,15 @@ class ObjectiveProposalRecord(BaseModel):
             raise ValueError(
                 f"chosen_option_id {self.chosen_option_id!r} does not match any option in proposal {self.proposal_id!r}"
             )
+        if self.state is ObjectiveProposalState.ANSWERED:
+            if self.chosen_option_id is None and self.answer_summary is None:
+                raise ValueError(
+                    f"Answered proposal {self.proposal_id!r} must set chosen_option_id or answer_summary"
+                )
+        elif self.chosen_option_id is not None:
+            raise ValueError(
+                f"Proposal {self.proposal_id!r} in state {self.state.value!r} cannot set chosen_option_id"
+            )
         return self
 
 

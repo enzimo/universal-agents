@@ -104,6 +104,67 @@ Kind = Annotated[str, StringConstraints(pattern='^[a-z][a-z0-9_]*(\\.[a-z][a-z0-
 Timestamp = Annotated[Annotated[str, StringConstraints(pattern='^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z$')], AfterValidator(validate_timestamp)]
 
 
+CalendarDate = Annotated[str, StringConstraints(pattern='^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')]
+
+
+DecimalString = Annotated[str, StringConstraints(pattern='^-?(?:0|[1-9][0-9]{0,15})(?:\\.[0-9]{1,8})?$')]
+
+
+class ObjectiveNeed(WireModel):
+    "A dependency from one Objective on another Objective owned by the same person."
+
+    need_id: RecordId
+    from_objective_id: RecordId
+    what: Annotated[str, StringConstraints(min_length=1, max_length=300)]
+    needed_by: Union[CalendarDate, MISSING] = Field(default=MISSING)
+    state: Literal['open', 'met']
+    updated_at: Timestamp
+    target_missing: Union[bool, MISSING] = Field(default=MISSING)
+
+
+class ObjectiveMeasurementPoint(WireModel):
+    "One dated observation in an Objective measurement series."
+
+    date: CalendarDate
+    value: DecimalString
+    note: Union[Annotated[str, StringConstraints(min_length=1, max_length=100)], MISSING] = Field(default=MISSING)
+
+
+class ObjectiveMeasurement(WireModel):
+    "A bounded numeric measurement series tracked on an Objective."
+
+    measurement_id: RecordId
+    name: Annotated[str, StringConstraints(min_length=1, max_length=120)]
+    unit: Annotated[str, StringConstraints(min_length=0, max_length=40)]
+    target: Union[DecimalString, MISSING] = Field(default=MISSING)
+    better_direction: Literal['higher', 'lower']
+    points: Annotated[list[ObjectiveMeasurementPoint], Field(min_length=0, max_length=60)]
+    updated_at: Timestamp
+
+
+class ObjectiveProposalOption(WireModel):
+    "One structured option inside an Objective proposal put to the person."
+
+    option_id: RecordId
+    label: Annotated[str, StringConstraints(min_length=1, max_length=120)]
+    cost: Annotated[str, StringConstraints(min_length=0, max_length=300)]
+    consequence: Annotated[str, StringConstraints(min_length=0, max_length=400)]
+
+
+class ObjectiveProposal(WireModel):
+    "A conversational choice put to the person on an Objective (answered in chat, never an access decision)."
+
+    proposal_id: RecordId
+    question: Annotated[str, StringConstraints(min_length=1, max_length=500)]
+    options: Annotated[list[ObjectiveProposalOption], Field(min_length=2, max_length=4)]
+    recommended_option_id: Union[RecordId, MISSING] = Field(default=MISSING)
+    state: Literal['open', 'answered', 'withdrawn']
+    chosen_option_id: Union[RecordId, MISSING] = Field(default=MISSING)
+    answer_summary: Union[Annotated[str, StringConstraints(min_length=1, max_length=400)], MISSING] = Field(default=MISSING)
+    created_at: Timestamp
+    updated_at: Timestamp
+
+
 Epoch = Annotated[int, Field(ge=0, le=9007199254740991)]
 
 
@@ -3730,6 +3791,8 @@ class ObjectivesActivatePlanBodyStepsItem(WireModel):
     title: TextContent
     objective: TextContent
     rationale: Union[TextContent, MISSING] = Field(default=MISSING)
+    expected_start: Union[CalendarDate, MISSING] = Field(default=MISSING)
+    expected_end: Union[CalendarDate, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesActivatePlanBody(WireModel):
@@ -3785,6 +3848,7 @@ class ObjectivesCreateBody(WireModel):
     task_id: Union[RecordId, MISSING] = Field(default=MISSING)
     constraints: Union[Annotated[list[TextContent], Field(min_length=0, max_length=1000)], MISSING] = Field(default=MISSING)
     non_goals: Union[Annotated[list[TextContent], Field(min_length=0, max_length=1000)], MISSING] = Field(default=MISSING)
+    target_date: Union[CalendarDate, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesCreateReplyOk(WireModel):
@@ -3885,6 +3949,10 @@ class ObjectiveReadRecord(WireModel):
     success_criteria: Annotated[list[ObjectiveReadRecordSuccessCriteriaItem], Field(min_length=0)]
     constraints: Annotated[list[TextContent], Field(min_length=0)]
     non_goals: Annotated[list[TextContent], Field(min_length=0)]
+    target_date: Union[CalendarDate, MISSING] = Field(default=MISSING)
+    needs: Union[Annotated[list[ObjectiveNeed], Field(min_length=0, max_length=25)], MISSING] = Field(default=MISSING)
+    measurements: Union[Annotated[list[ObjectiveMeasurement], Field(min_length=0, max_length=12)], MISSING] = Field(default=MISSING)
+    proposals: Union[Annotated[list[ObjectiveProposal], Field(min_length=0, max_length=12)], MISSING] = Field(default=MISSING)
     progress_summary: Union[TextContent, MISSING] = Field(default=MISSING)
     current_focus: Union[TextContent, MISSING] = Field(default=MISSING)
     owner_agent_id: Union[DurableOwnerId, MISSING] = Field(default=MISSING)
@@ -3949,6 +4017,14 @@ class ObjectivesListReplyOkObjectivesItemSubgoalsItem(WireModel):
     status: Literal['planned', 'in_progress', 'blocked', 'completed', 'dropped']
     status_detail: Union[TextContent, MISSING] = Field(default=MISSING)
     result_summary: Union[TextContent, MISSING] = Field(default=MISSING)
+    order_index: Union[Count, MISSING] = Field(default=MISSING)
+    depends_on_step_ids: Union[Annotated[list[RecordId], Field(min_length=0, max_length=50)], MISSING] = Field(default=MISSING)
+    expected_start: Union[CalendarDate, MISSING] = Field(default=MISSING)
+    expected_end: Union[CalendarDate, MISSING] = Field(default=MISSING)
+    started_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+    ended_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+    created_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+    updated_at: Union[Timestamp, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesListReplyOkObjectivesItemSuccessCriteriaItem(WireModel):
@@ -3991,6 +4067,12 @@ class ObjectivesListReplyOkObjectivesItem(WireModel):
     team_id: Union[TeamId, MISSING] = Field(default=MISSING)
     owner_named_agent_type: Union[AgentType, MISSING] = Field(default=MISSING)
     created_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+    satisfied_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+    target_date: Union[CalendarDate, MISSING] = Field(default=MISSING)
+    next_scheduled_run: Union[Timestamp, MISSING] = Field(default=MISSING)
+    needs: Union[Annotated[list[ObjectiveNeed], Field(min_length=0, max_length=25)], MISSING] = Field(default=MISSING)
+    measurements: Union[Annotated[list[ObjectiveMeasurement], Field(min_length=0, max_length=12)], MISSING] = Field(default=MISSING)
+    proposals: Union[Annotated[list[ObjectiveProposal], Field(min_length=0, max_length=12)], MISSING] = Field(default=MISSING)
     details_file: Union[BlobRef, MISSING] = Field(default=MISSING)
 
 

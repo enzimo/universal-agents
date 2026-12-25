@@ -165,6 +165,7 @@ class _RelationalPlanRepository:
 
 
     def save_plan(self, plan: PlanRecord) -> None:
+        plan = PlanRecord.model_validate(plan.model_dump(mode="python"))
         record_id = self._plan_record_id(plan)
         with self._connect() as conn:
             conn.execute(

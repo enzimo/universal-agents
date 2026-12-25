@@ -20,6 +20,7 @@ import json
 import math
 import re
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import StrEnum
 from typing import Any, Mapping, Optional, Union
 
@@ -29,7 +30,11 @@ from typing_extensions import TypeAliasType
 CALENDAR_DATE_PATTERN = re.compile(
     r"^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
 )
+DECIMAL_STRING_PATTERN = re.compile(
+    r"^-?(?:0|[1-9][0-9]{0,15})(?:\.[0-9]{1,8})?$"
+)
 MAX_FINITE_NUMBER = 1e15
+_DECIMAL_QUANT = Decimal("0.00000001")
 
 # JSON a contract attribute may hold. Floats are left out on purpose: their
 # text form differs between languages, which would change digests.
@@ -139,7 +144,7 @@ def validate_date_range(
 def validate_finite_number(
     value: Any, *, field_name: str = "value", allow_none: bool = False
 ) -> Optional[float]:
-    """Validate a finite numeric value, refusing booleans, NaN, infinities, and out-of-range values."""
+    """Validate a finite numeric value, refusing booleans, NaN, infinities, underscores, and out-of-range values."""
 
     if value is None:
         if allow_none:
@@ -148,16 +153,23 @@ def validate_finite_number(
     if isinstance(value, bool):
         raise ValueError(f"{field_name} must be a finite number, not a boolean")
     if isinstance(value, (int, float)):
-        num = float(value)
+        try:
+            num = float(value)
+        except OverflowError as exc:
+            raise ValueError(
+                f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
+            ) from exc
     elif isinstance(value, str):
         text = value.strip()
         if not text:
             if allow_none:
                 return None
             raise ValueError(f"{field_name} must be a finite number")
+        if "_" in text:
+            raise ValueError(f"{field_name} must be a finite number without underscores, got {value!r}")
         try:
             num = float(text)
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise ValueError(f"{field_name} must be a finite number, got {value!r}") from exc
     else:
         raise ValueError(f"{field_name} must be a finite number, got {type(value).__name__}")
@@ -166,6 +178,25 @@ def validate_finite_number(
             f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
         )
     return 0.0 if num == 0.0 else num
+
+
+def format_decimal_string(value: Any, *, field_name: str = "value") -> str:
+    """Format a finite numeric value as a canonical Protocol 1.9 ``decimal_string`` (up to 8 decimals)."""
+
+    num = validate_finite_number(value, field_name=field_name, allow_none=False)
+    assert num is not None
+    try:
+        dec = Decimal(str(num)).quantize(_DECIMAL_QUANT, rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValueError(f"{field_name} could not be formatted as a decimal string: {value!r}") from exc
+    text = format(dec, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in {"-0", ""}:
+        text = "0"
+    if not DECIMAL_STRING_PATTERN.match(text):
+        raise ValueError(f"{field_name} formatted value {text!r} does not match decimal_string")
+    return text
 
 
 def _normalize_json_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -222,12 +253,14 @@ __all__ = [
     "CALENDAR_DATE_PATTERN",
     "ContractJsonValue",
     "ContractModel",
+    "DECIMAL_STRING_PATTERN",
     "MAX_FINITE_NUMBER",
     "PermissionRisk",
     "PrincipalDescriptorV1",
     "PrincipalType",
     "canonical_contract_json",
     "contract_sha256",
+    "format_decimal_string",
     "require_calendar_date",
     "utc_now",
     "validate_calendar_date",

@@ -578,6 +578,7 @@ class _RelationalObjectiveRepository:
         change to a stored Objective goes through ``change_objective``.
         """
 
+        objective = ObjectiveRecord.model_validate(objective.model_dump(mode="python"))
         columns = ("objective_record_id", "objective_id", *self._WRITTEN_COLUMNS, "created_at")
         binds = ", ".join(self._dialect.bind for _ in columns)
         planned = planned_objective_creation(objective)
@@ -664,6 +665,7 @@ class _RelationalObjectiveRepository:
                     return objective
                 if (objective.objective_id, objective.owner_agent_id) != (objective_id, owner_agent_id):
                     raise ValueError("An Objective change cannot move the record to another id or owner.")
+                objective = ObjectiveRecord.model_validate(objective.model_dump(mode="python"))
                 planned: Optional[PlannedChange] = None
                 now = self._ledger_now(objective.updated_at)
                 if before is not None and writer is not None and writer.team_id:

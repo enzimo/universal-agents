@@ -485,10 +485,22 @@ def test_objective_and_plan_step_tracking_bounds_and_validation() -> None:
     )
     assert leap.target_date == "2028-02-29"
 
-    # Booleans, NaN, infinities, and >1e15 are refused on measurement values/targets.
-    for bad_value in (True, False, float("nan"), float("inf"), float("-inf"), 2e15):
+    # Booleans, NaN, infinities, >1e15, OverflowError ints (10**400), and underscore strings are refused (C14).
+    from custom_messages.contracts.common_v1 import format_decimal_string
+
+    for bad_value in (True, False, float("nan"), float("inf"), float("-inf"), 2e15, 10**400, "1_000", "12_34.5"):
         with pytest.raises(ValidationError):
             ObjectiveMeasurementPoint(date="2027-01-01", value=bad_value)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        ObjectiveMeasurementRecord(name="Overflow", target=10**400)  # type: ignore[arg-type]
+    assert format_decimal_string(100.0) == "100"
+    assert format_decimal_string(-0.0) == "0"
+    assert format_decimal_string(118.25) == "118.25"
+    assert format_decimal_string(1e-10) == "0"
+    assert format_decimal_string(1e15) == "1000000000000000"
+    for bad_dec in (10**400, "1_000", float("inf")):
+        with pytest.raises(ValueError):
+            format_decimal_string(bad_dec)
 
     # Tightened C04 limits: note <= 100 chars, max 12 proposals, max 12 measurements, max 60 points, max 25 needs.
     assert MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS == 100
@@ -518,7 +530,9 @@ def test_objective_and_plan_step_tracking_bounds_and_validation() -> None:
             ],
         )
 
-    # Proposals require 2-4 options with unique IDs and valid recommended/chosen option references.
+    # Proposals require 2-4 options with unique IDs, valid refs, and state/choice consistency (C15).
+    from custom_messages.enums import ObjectiveProposalState
+
     opts = [
         ObjectiveProposalOption(option_id="a", label="A"),
         ObjectiveProposalOption(option_id="b", label="B"),
@@ -528,7 +542,53 @@ def test_objective_and_plan_step_tracking_bounds_and_validation() -> None:
     with pytest.raises(ValidationError):
         ObjectiveProposalRecord(question="Bad rec", options=opts, recommended_option_id="missing")
     with pytest.raises(ValidationError):
-        ObjectiveProposalRecord(question="Bad chosen", options=opts, chosen_option_id="missing")
+        ObjectiveProposalRecord(
+            question="Bad chosen",
+            options=opts,
+            state=ObjectiveProposalState.ANSWERED,
+            chosen_option_id="missing",
+        )
+    with pytest.raises(ValidationError):
+        ObjectiveProposalRecord(
+            question="Open with chosen",
+            options=opts,
+            state=ObjectiveProposalState.OPEN,
+            chosen_option_id="a",
+        )
+    with pytest.raises(ValidationError):
+        ObjectiveProposalRecord(
+            question="Withdrawn with chosen",
+            options=opts,
+            state=ObjectiveProposalState.WITHDRAWN,
+            chosen_option_id="a",
+        )
+    with pytest.raises(ValidationError):
+        ObjectiveProposalRecord(
+            question="Answered without answer",
+            options=opts,
+            state=ObjectiveProposalState.ANSWERED,
+        )
+    answered_choice = ObjectiveProposalRecord(
+        question="Answered by option",
+        options=opts,
+        state=ObjectiveProposalState.ANSWERED,
+        chosen_option_id="a",
+    )
+    assert answered_choice.chosen_option_id == "a"
+    answered_text = ObjectiveProposalRecord(
+        question="Answered by text",
+        options=opts,
+        state=ObjectiveProposalState.ANSWERED,
+        answer_summary="Go with neither; wait a week.",
+    )
+    assert answered_text.chosen_option_id is None
+    withdrawn_note = ObjectiveProposalRecord(
+        question="Withdrawn",
+        options=opts,
+        state=ObjectiveProposalState.WITHDRAWN,
+        answer_summary="No longer needed.",
+    )
+    assert withdrawn_note.state is ObjectiveProposalState.WITHDRAWN
     with pytest.raises(ValidationError):
         ObjectiveProposalRecord(
             question="Dup opt",
@@ -579,12 +639,15 @@ def test_objective_and_plan_step_tracking_bounds_and_validation() -> None:
 
 
 def test_change_ledger_per_entry_measurement_and_proposal_conflict_isolation(settings) -> None:
-    """C03: Concurrent requests recording different measurements or proposals do not collide into
-    needs_person_decision, while concurrent edits to the same proposal still require a person."""
+    """C03/C12: Six concurrent requests appending different measurements or new points succeed without
+    refusal or escalation, while concurrent corrections to the same point or edits to the same proposal
+    still require a person's decision."""
 
-    from datetime import datetime, timezone
+    from datetime import date, datetime, timedelta, timezone
 
+    from custom_messages.enums import ObjectiveProposalState
     from custom_messages.records.objectives import (
+        MAX_OBJECTIVE_MEASUREMENT_POINTS,
         ObjectiveMeasurementPoint,
         ObjectiveMeasurementRecord,
         ObjectiveProposalOption,
@@ -598,56 +661,114 @@ def test_change_ledger_per_entry_measurement_and_proposal_conflict_isolation(set
     now = datetime.now(timezone.utc)
     _stored(repo, owner_canonical_user_id="usr_ana")
 
-    requests.open(team_id="team_1", request_id="req_chat", person_id="usr_ana", now=now)
-    requests.open(team_id="team_1", request_id="req_sched", person_id="usr_ana", now=now)
-
-    sched_writer = ObjectiveWriter(
-        team_id="team_1",
-        writer=ChangeWriter(ChangeWriterKind.SCHEDULED, request_id="req_sched", person_id="usr_ana"),
-    )
-    chat_writer = ObjectiveWriter(
-        team_id="team_1",
-        writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_chat", person_id="usr_ana"),
-    )
-
-    # 1. Scheduled run records 'latency', then open chat request records 'cost'.
-    def add_latency(obj: ObjectiveRecord) -> bool:
-        obj.measurements.append(
-            ObjectiveMeasurementRecord(
-                measurement_id="meas_latency",
-                name="Latency",
-                unit="ms",
-                points=[ObjectiveMeasurementPoint(date="2027-01-10", value=120.0)],
+    # 1. Six open requests each record their own distinct measurement: none refused, no escalation (C12).
+    writers: list[ObjectiveWriter] = []
+    for idx in range(6):
+        req_id = f"req_meas_{idx}"
+        requests.open(team_id="team_1", request_id=req_id, person_id="usr_ana", now=now)
+        kind = ChangeWriterKind.SCHEDULED if idx == 0 else ChangeWriterKind.REQUEST
+        writers.append(
+            ObjectiveWriter(
+                team_id="team_1",
+                writer=ChangeWriter(kind, request_id=req_id, person_id="usr_ana"),
             )
         )
-        return True
 
-    def add_cost(obj: ObjectiveRecord) -> bool:
-        obj.measurements.append(
-            ObjectiveMeasurementRecord(
-                measurement_id="meas_cost",
-                name="Cost",
-                unit="USD",
-                points=[ObjectiveMeasurementPoint(date="2027-01-10", value=42.0)],
+    for idx, writer in enumerate(writers):
+        def _add_series(obj: ObjectiveRecord, i: int = idx) -> bool:
+            obj.measurements.append(
+                ObjectiveMeasurementRecord(
+                    measurement_id=f"meas_{i}",
+                    name=f"Metric {i}",
+                    unit="ms",
+                    points=[ObjectiveMeasurementPoint(date="2027-01-10", value=float(10 + i))],
+                )
             )
-        )
+            return True
+
+        saved = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_add_series, writer=writer)
+        assert saved is not None
+        assert len(saved.measurements) == idx + 1
+
+    # Verify the change ledger recorded these as APPEND rows naming the measurement field (C12).
+    with repo._connect() as conn:
+        append_rows = conn.execute(
+            "SELECT change_type, changed_fields FROM change_ledger "
+            "WHERE team_id = 'team_1' AND record_kind = 'objective' AND record_key = 'objective_1' "
+            "AND change_type = 'append' ORDER BY position"
+        ).fetchall()
+    assert len(append_rows) == 6
+    assert [json.loads(str(row[1])) for row in append_rows] == [[f"measurements:meas_{i}"] for i in range(6)]
+
+    # Verify appending a new point that thins the oldest point at the 60-point cap is also an APPEND (no conflict).
+    base_day = date(2027, 1, 1)
+    sixty_points = [
+        ObjectiveMeasurementPoint(date=(base_day + timedelta(days=offset)).isoformat(), value=float(100 + offset))
+        for offset in range(MAX_OBJECTIVE_MEASUREMENT_POINTS)
+    ]
+
+    def _seed_sixty(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].points = list(sixty_points)
         return True
 
-    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_latency, writer=sched_writer)
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_seed_sixty)
 
-    # First attempt is refused as unseen change_conflict (shows measurements:meas_latency in brief).
-    with pytest.raises(ChangeRefused) as first_refusal:
-        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_cost, writer=chat_writer)
-    assert first_refusal.value.reason is ChangeRefusal.CHANGE_CONFLICT
-    assert "measurements:meas_latency" in first_refusal.value.details["brief"]["now"]
-    assert "measurements:meas_cost" in first_refusal.value.details["brief"]["you_planned"]
+    requests.open(team_id="team_1", request_id="req_thin_a", person_id="usr_ana", now=now)
+    requests.open(team_id="team_1", request_id="req_thin_b", person_id="usr_ana", now=now)
+    thin_a = ObjectiveWriter(
+        team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_thin_a", person_id="usr_ana")
+    )
+    thin_b = ObjectiveWriter(
+        team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_thin_b", person_id="usr_ana")
+    )
 
-    # After seeing the brief, retrying cost succeeds without asking the person!
-    updated = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_cost, writer=chat_writer)
-    assert updated is not None
-    assert {m.measurement_id for m in updated.measurements} == {"meas_latency", "meas_cost"}
+    def _append_day_61(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].points = obj.measurements[0].points[1:] + [
+            ObjectiveMeasurementPoint(date=(base_day + timedelta(days=60)).isoformat(), value=160.0)
+        ]
+        return True
 
-    # 2. Same-proposal concurrent edit still escalates to needs_person_decision.
+    def _append_day_62(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].points = obj.measurements[0].points[1:] + [
+            ObjectiveMeasurementPoint(date=(base_day + timedelta(days=61)).isoformat(), value=161.0)
+        ]
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_append_day_61, writer=thin_a)
+    thinned = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_append_day_62, writer=thin_b)
+    assert thinned is not None
+    assert len(thinned.measurements[0].points) == MAX_OBJECTIVE_MEASUREMENT_POINTS
+    assert thinned.measurements[0].points[-1].value == 161.0
+
+    # 2. Correcting an EXISTING point from two open requests still uses CHANGE and conflicts (C12).
+    requests.open(team_id="team_1", request_id="req_corr_1", person_id="usr_ana", now=now)
+    requests.open(team_id="team_1", request_id="req_corr_2", person_id="usr_ana", now=now)
+    corr_1 = ObjectiveWriter(
+        team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_corr_1", person_id="usr_ana")
+    )
+    corr_2 = ObjectiveWriter(
+        team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_corr_2", person_id="usr_ana")
+    )
+
+    def _correct_last_to_118(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].points[-1].value = 118.0
+        return True
+
+    def _correct_last_to_125(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].points[-1].value = 125.0
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_correct_last_to_118, writer=corr_1)
+    with pytest.raises(ChangeRefused) as unseen_corr:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_correct_last_to_125, writer=corr_2)
+    assert unseen_corr.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    with pytest.raises(ChangeRefused) as overlap_corr:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_correct_last_to_125, writer=corr_2)
+    assert overlap_corr.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    assert "measurements:meas_0" in overlap_corr.value.details["brief"]["now"]
+    assert "measurements:meas_0" in overlap_corr.value.details["brief"]["you_planned"]
+
+    # 3. Same-proposal concurrent edit still escalates to needs_person_decision.
     opts = [
         ObjectiveProposalOption(option_id="a", label="Option A"),
         ObjectiveProposalOption(option_id="b", label="Option B"),
@@ -669,10 +790,14 @@ def test_change_ledger_per_entry_measurement_and_proposal_conflict_isolation(set
     )
 
     def edit_prop_one(obj: ObjectiveRecord) -> bool:
+        obj.proposals[0].state = ObjectiveProposalState.ANSWERED
+        obj.proposals[0].chosen_option_id = "a"
         obj.proposals[0].answer_summary = "Request one answered A"
         return True
 
     def edit_prop_two(obj: ObjectiveRecord) -> bool:
+        obj.proposals[0].state = ObjectiveProposalState.ANSWERED
+        obj.proposals[0].chosen_option_id = "b"
         obj.proposals[0].answer_summary = "Request two answered B"
         return True
 
@@ -696,3 +821,207 @@ def test_change_ledger_per_entry_measurement_and_proposal_conflict_isolation(set
     updated_other = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_other_proposal, writer=writer_two)
     assert updated_other is not None
     assert {p.proposal_id for p in updated_other.proposals} == {"prop_shared", "prop_other"}
+
+
+def test_store_validation_refuses_invalid_in_place_objective_and_plan_mutations(settings) -> None:
+    """C11: In-place mutations that violate ObjectiveRecord limits or PlanStepRecord date ranges are
+    refused before writing so the stored records remain untouched and readable."""
+
+    from pydantic import ValidationError
+
+    from custom_messages.records.objectives import (
+        MAX_OBJECTIVE_MEASUREMENTS,
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+    )
+    from custom_messages.records.plans import PlanRecord, PlanStepRecord
+    from storage.plan_repository import create_plan_repository
+
+    repo = _repository(settings)
+    _stored(repo, owner_canonical_user_id="usr_ana")
+
+    # Over-limit in-place measurement append is refused and stored Objective stays readable.
+    def _append_too_many(obj: ObjectiveRecord) -> bool:
+        for i in range(MAX_OBJECTIVE_MEASUREMENTS + 1):
+            obj.measurements.append(ObjectiveMeasurementRecord(measurement_id=f"m_{i}", name=f"M{i}"))
+        return True
+
+    with pytest.raises(ValidationError):
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_append_too_many)
+
+    still_valid = repo.get_objective("objective_1", owner_agent_id=SCOPE)
+    assert still_valid is not None
+    assert still_valid.measurements == []
+    listed = repo.list_objectives_for_user(owner_canonical_user_id="usr_ana", team_id="team_1")
+    assert [item.objective_id for item in listed] == ["objective_1"]
+
+    # Duplicate point date mutated in place is refused and stored Objective stays readable.
+    def _seed_one_measurement(obj: ObjectiveRecord) -> bool:
+        obj.measurements.append(
+            ObjectiveMeasurementRecord(
+                measurement_id="m_valid",
+                name="Latency",
+                points=[ObjectiveMeasurementPoint(date="2027-02-01", value=100.0)],
+            )
+        )
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_seed_one_measurement)
+
+    def _append_dup_date(obj: ObjectiveRecord) -> bool:
+        obj.measurements[0].points.append(ObjectiveMeasurementPoint(date="2027-02-01", value=105.0))
+        return True
+
+    with pytest.raises(ValidationError):
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_append_dup_date)
+    after_dup = repo.get_objective("objective_1", owner_agent_id=SCOPE)
+    assert after_dup is not None
+    assert [p.value for p in after_dup.measurements[0].points] == [100.0]
+
+    # PlanRepository refuses a PlanStepRecord mutated in place with expected_end < expected_start.
+    plan_repo = create_plan_repository(settings, logger=logging.getLogger("test_plan_validation"))
+    plan = PlanRecord(
+        plan_id="plan_valid_1",
+        owner_agent_id=SCOPE,
+        root_task_id="task_1",
+        objective_id="objective_1",
+        plan_steps=[
+            PlanStepRecord(
+                step_id="step_1",
+                title="Run check",
+                objective="Verify dates",
+                expected_start="2027-03-01",
+                expected_end="2027-03-10",
+            )
+        ],
+    )
+    plan_repo.save_plan(plan)
+    plan.plan_steps[0].expected_end = "2027-02-01"
+    with pytest.raises(ValidationError):
+        plan_repo.save_plan(plan)
+    reloaded_plan = plan_repo.get_plan("plan_valid_1", owner_agent_id=SCOPE)
+    assert reloaded_plan is not None
+    assert reloaded_plan.plan_steps[0].expected_end == "2027-03-10"
+
+
+def test_measurement_conflict_inbox_card_shows_differing_point_and_readable_name(tmp_path) -> None:
+    """C13: In a 60-point measurement series, editing the last (or first) point from two open requests
+    produces distinct Current values and Planned change lines in both the brief and the 180-char Inbox
+    card, showing the measurement name instead of its raw internal id."""
+
+    import threading
+    from datetime import date, datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from assistant_gateway.access_inbox import GatewayAccessInbox
+    from custom_messages.enums import ChangeRecordKind, ObjectiveMeasurementDirection
+    from custom_messages.records.objectives import (
+        MAX_OBJECTIVE_MEASUREMENT_POINTS,
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+    )
+    from storage.change_cases import ChangeCaseRecord
+    from storage.change_ledger import (
+        CaseState,
+        ChangeRequestStore,
+        ChangeWriter,
+        ChangeWriterKind,
+    )
+    from storage.objective_changes import ObjectiveWriter
+
+    sqlite_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "inbox_card.db")}}
+    )
+    repo = _repository(sqlite_settings)
+    requests = ChangeRequestStore(sqlite_settings)
+    now = datetime.now(timezone.utc)
+    _stored(repo, owner_canonical_user_id="usr_ana")
+
+    base_day = date(2027, 1, 1)
+    sixty_points = [
+        ObjectiveMeasurementPoint(date=(base_day + timedelta(days=offset)).isoformat(), value=float(50 + offset))
+        for offset in range(MAX_OBJECTIVE_MEASUREMENT_POINTS)
+    ]
+    last_date = sixty_points[-1].date
+    first_date = sixty_points[0].date
+
+    def _seed_series(obj: ObjectiveRecord) -> bool:
+        obj.measurements.append(
+            ObjectiveMeasurementRecord(
+                measurement_id="obj_meas_p95",
+                name="P95 Latency",
+                unit="ms",
+                target=100.0,
+                better_direction=ObjectiveMeasurementDirection.LOWER,
+                points=list(sixty_points),
+            )
+        )
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_seed_series)
+
+    # Create a minimal GatewayAccessInbox shell to invoke the real change_review_view formatter.
+    inbox = GatewayAccessInbox.__new__(GatewayAccessInbox)
+    inbox._change_resolution_lock = threading.Lock()
+    inbox._claimed_change_resolutions = {}
+    inbox._queued_change_resolutions = set()
+    inbox._memberships = SimpleNamespace(display_name=lambda _pid: "Ana")
+    inbox._settings = SimpleNamespace(lead_agent_type="TeamArchitect")
+
+    for tag, point_index, target_date, val_a, val_b in (
+        ("last", -1, last_date, 118.0, 125.0),
+        ("first", 0, first_date, 42.0, 49.0),
+    ):
+        req_a = f"req_{tag}_a"
+        req_b = f"req_{tag}_b"
+        requests.open(team_id="team_1", request_id=req_a, person_id="usr_ana", now=now)
+        requests.open(team_id="team_1", request_id=req_b, person_id="usr_ana", now=now)
+        wa = ObjectiveWriter(
+            team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id=req_a, person_id="usr_ana")
+        )
+        wb = ObjectiveWriter(
+            team_id="team_1", writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id=req_b, person_id="usr_ana")
+        )
+
+        def _edit_a(obj: ObjectiveRecord, idx: int = point_index, val: float = val_a) -> bool:
+            obj.measurements[0].points[idx].value = val
+            return True
+
+        def _edit_b(obj: ObjectiveRecord, idx: int = point_index, val: float = val_b) -> bool:
+            obj.measurements[0].points[idx].value = val
+            return True
+
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_edit_a, writer=wa)
+        with pytest.raises(ChangeRefused) as refused:
+            repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_edit_b, writer=wb)
+        brief = refused.value.details["brief"]
+        key = "measurements:obj_meas_p95"
+        assert "message_class" not in brief["now"][key]
+        assert brief["now"][key] != brief["you_planned"][key]
+        assert f"{target_date}: {int(val_a)} ms" in brief["now"][key]
+        assert f"{target_date}: {int(val_b)} ms" in brief["you_planned"][key]
+
+        case = ChangeCaseRecord(
+            team_id="team_1",
+            case_id=brief["case_id"],
+            request_id=req_b,
+            person_id="usr_ana",
+            record_kind=ChangeRecordKind.OBJECTIVE,
+            record_key="objective_1",
+            shown_position=1,
+            state=CaseState.ASKED,
+            opened_at_utc=now.isoformat(),
+            updated_at_utc=now.isoformat(),
+            record_label="Old title",
+            planned_fields=(key,),
+            brief_json=json.dumps(brief),
+            review_request_id=f"cr_{tag}",
+            question="Which latency point should we keep?",
+        )
+        card = inbox.change_review_view(case, viewer_id="usr_ana")
+        effects_by_prefix = {line.split(": ", 1)[0]: line for line in card["effect"] if ": " in line}
+        assert effects_by_prefix["Current values"] != effects_by_prefix["Planned change"]
+        assert f"{target_date}: {int(val_a)} ms" in effects_by_prefix["Current values"]
+        assert f"{target_date}: {int(val_b)} ms" in effects_by_prefix["Planned change"]
+        assert "P95 Latency (ms)" in effects_by_prefix["Fields affected"]
+        assert "measurements:obj_meas_p95" not in "\n".join(card["effect"])

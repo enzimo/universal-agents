@@ -1847,8 +1847,6 @@ def _overlapping_fields(planned: frozenset[str], others: list[_CountedChange]) -
 def _stored_fields(change: PlannedChange) -> list[str]:
     if change.change_type is ChangeType.CREATE:
         return [ALL_FIELDS]
-    if change.change_type is ChangeType.APPEND:
-        return []
     return sorted(change.fields)
 
 

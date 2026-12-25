@@ -927,6 +927,22 @@ class GatewayAccessInbox:
         question = (case.question or f"{item_label} changed since this request started.").strip()
         brief = case.brief_dict()
         raw_changes_val = brief.get("changes")
+        raw_now = brief.get("now") if isinstance(brief.get("now"), Mapping) else {}
+        raw_planned = brief.get("you_planned") if isinstance(brief.get("you_planned"), Mapping) else {}
+
+        def _brief_field_label(field_key: str) -> str:
+            text_key = str(field_key or "").strip()
+            for prefix, kind_word in (("measurements:", "measurement"), ("proposals:", "proposal")):
+                if text_key.startswith(prefix):
+                    sample = str(raw_planned.get(text_key) or raw_now.get(text_key) or "").strip()
+                    head = sample.split(" | ", 1)[0].strip() if sample else ""
+                    if head:
+                        if len(head) > 60:
+                            head = head[:59].rstrip() + "…"
+                        return f"{kind_word} ({head})"
+                    return kind_word
+            return text_key
+
         raw_changes: list[Any] = raw_changes_val if isinstance(raw_changes_val, list) else []
         change_lines: list[str] = []
         for entry in raw_changes[:5]:
@@ -936,7 +952,7 @@ class GatewayAccessInbox:
                 when = str(entry.get("at") or "").strip()
                 raw_fields = entry.get("fields")
                 field_names = (
-                    [str(f).strip() for f in raw_fields if str(f).strip()]
+                    [_brief_field_label(str(f).strip()) for f in raw_fields if str(f).strip()]
                     if isinstance(raw_fields, list)
                     else []
                 )
@@ -958,10 +974,15 @@ class GatewayAccessInbox:
                 return ""
             items: list[str] = []
             for key, value in list(raw.items())[:max_fields]:
-                text = " ".join(str(value).split())
+                key_str = str(key)
+                label = _brief_field_label(key_str)
+                value_str = str(value)
+                if key_str.startswith(("measurements:", "proposals:")) and " | " in value_str:
+                    value_str = value_str.split(" | ", 1)[1]
+                text = " ".join(value_str.split())
                 if len(text) > max_chars:
                     text = text[: max_chars - 1].rstrip() + "…"
-                items.append(f"{key}: {text}")
+                items.append(f"{label}: {text}")
             if len(raw) > max_fields:
                 items.append(f"+{len(raw) - max_fields} more")
             return "; ".join(items)
@@ -980,7 +1001,8 @@ class GatewayAccessInbox:
         elif case.record_key:
             effects.append(f"Item: {case.record_key}")
         if case.planned_fields:
-            effects.append(f"Fields affected: {', '.join(case.planned_fields)}")
+            readable_fields = [_brief_field_label(f) for f in case.planned_fields]
+            effects.append(f"Fields affected: {', '.join(readable_fields)}")
         if case.version_shown:
             effects.append(f"Current version: {case.version_shown}")
 
