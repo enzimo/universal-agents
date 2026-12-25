@@ -379,7 +379,7 @@ def _classify_json_semantic(
         return _UNMATCHED
     try:
         parsed = json.loads(stripped)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return _UNMATCHED
     if not _json_large_signal(parsed):
         return _UNMATCHED

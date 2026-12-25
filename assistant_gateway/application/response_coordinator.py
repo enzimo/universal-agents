@@ -580,6 +580,7 @@ class GatewayResponseCoordinator:
         except BaseException as exc:
             # On retry exhaustion or cancellation during backoff sleep, try one final
             # synchronous atomic commit so a reply is not omitted unnecessarily.
+            final_commit_succeeded = False
             if (
                 not request_finished
                 and commit_terminal_response is not None
@@ -592,6 +593,7 @@ class GatewayResponseCoordinator:
                 try:
                     commit_terminal_response(built_response, _finish_request)
                     request_finished = True
+                    final_commit_succeeded = True
                 except Exception as final_exc:
                     self._logger.warning(
                         "Final synchronous terminal reply commit before fallback also failed. "
@@ -602,9 +604,8 @@ class GatewayResponseCoordinator:
                         session_key,
                         final_exc,
                     )
-            if request_finished and isinstance(exc, Exception) and _is_transient_db_error(exc):
+            if final_commit_succeeded and built_response is not None and isinstance(exc, Exception):
                 # Final synchronous retry succeeded after transient backoff exhaustion.
-                assert built_response is not None
                 await _notify_request_finished(suppress_errors=False)
                 return built_response
             reply_omitted = not request_finished and commit_terminal_response is not None

@@ -300,11 +300,11 @@ class TaskAwareWorkspaceStorage:
     def _block_payload(block: Any) -> tuple[bytes, str, str, int]:
         if isinstance(block, dict) and "text" in block:
             text = str(block.get("text") or "")
-            data = text.encode("utf-8")
+            data = text.encode("utf-8", errors="replace")
             return data, "text/plain", ".txt", len(text)
         if isinstance(block, dict) and "json" in block:
             text = json.dumps(block.get("json"), indent=2, sort_keys=True, ensure_ascii=False, default=str)
-            data = (text + "\n").encode("utf-8")
+            data = (text + "\n").encode("utf-8", errors="replace")
             return data, "application/json", ".json", len(text)
         if isinstance(block, dict) and "image" in block:
             image = block.get("image") if isinstance(block.get("image"), dict) else {}
@@ -317,7 +317,7 @@ class TaskAwareWorkspaceStorage:
             data = _bytes_from_source(document.get("source"))
             return data, f"application/{document_format}", f".{_safe_slug(document_format, fallback='bin')}", 0
         text = _safe_json_dumps(block)
-        data = (text + "\n").encode("utf-8")
+        data = (text + "\n").encode("utf-8", errors="replace")
         return data, "application/json", ".json", len(text)
 
     def _identity(self, event: AfterToolCallEvent) -> Dict[str, Any]:

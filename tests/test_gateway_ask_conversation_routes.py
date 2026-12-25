@@ -2274,17 +2274,21 @@ async def test_clarification_answer_racing_new_ask_conversation_never_misses_las
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_commit_callback", [False, True])
+@pytest.mark.parametrize("error_kind", ["os_error", "transient_db_error"])
 async def test_terminal_reply_attachment_error_finishes_request_and_runs_cleanup(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     with_commit_callback: bool,
+    error_kind: str,
 ) -> None:
-    """C13 + C16: an error while building the reply (e.g. OSError staging attachments)
-    still finishes the request, closes task questions, and wakes post-finish callbacks
-    on both the plain and atomic commit paths.
+    """C13 + C16 + C17: an error while building the reply (including OSError staging
+    attachments OR a transient database error reading request metadata) still finishes
+    the request, logs the failure, closes task questions, wakes post-finish callbacks,
+    and re-raises the original error on both plain and atomic commit paths.
     """
 
     import logging
+    import sqlite3
 
     from assistant_gateway.application.request_service import GatewayRequestService
     from assistant_gateway.application.response_coordinator import (
@@ -2313,8 +2317,8 @@ async def test_terminal_reply_attachment_error_finishes_request_and_runs_cleanup
         status="active",
         owner_canonical_user_id="alice",
     )
-    corr_id = f"corr_c13_{with_commit_callback}"
-    task_id = f"task_c13_{with_commit_callback}"
+    corr_id = f"corr_c13_{with_commit_callback}_{error_kind}"
+    task_id = f"task_c13_{with_commit_callback}_{error_kind}"
     store.record_request(
         correlation_id=corr_id,
         session_key=session.session_key,
@@ -2336,6 +2340,8 @@ async def test_terminal_reply_attachment_error_finishes_request_and_runs_cleanup
             finished_questions.append((correlation_id, task_id))
 
     def _failing_resolve_attachments(*_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+        if error_kind == "transient_db_error":
+            raise sqlite3.OperationalError("database is locked")
         raise OSError(28, "No space left on device")
 
     requests_svc = GatewayRequestService(
@@ -2391,7 +2397,13 @@ async def test_terminal_reply_attachment_error_finishes_request_and_runs_cleanup
         commit_called = True
 
     caplog.set_level(logging.ERROR, logger="test.c13_attachment_error")
-    with pytest.raises(OSError, match="No space left on device"):
+    expected_exc: type[Exception] = (
+        sqlite3.OperationalError if error_kind == "transient_db_error" else OSError
+    )
+    expected_match = (
+        "database is locked" if error_kind == "transient_db_error" else "No space left on device"
+    )
+    with pytest.raises(expected_exc, match=expected_match):
         await coordinator.await_terminal_response(
             correlation_id=corr_id,
             session_key=session.session_key,
@@ -2674,3 +2686,63 @@ async def test_terminal_reply_retry_cancellation_and_permanent_failure_close_que
     assert finished_questions == [(corr_cancel_saved, task_cancel_saved)]
     assert woke_guidance == [True]
     assert "reply_omitted=false" in caplog.text
+
+    # 4. C17: All three backoff retry attempts fail transiently, then the 4th final
+    # synchronous commit succeeds without cancellation: returns the reply normally.
+    finished_questions.clear()
+    woke_guidance.clear()
+    caplog.clear()
+    corr_exhaust_saved = "corr_c17_exhaust_saved"
+    task_exhaust_saved = "task_c17_exhaust_saved"
+    store.record_request(
+        correlation_id=corr_exhaust_saved,
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Exhaust retries then save on final attempt",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=task_exhaust_saved,
+        run_state=RUN_STATE_RUNNING,
+    )
+    q_exhaust_saved: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+    queues_by_corr[corr_exhaust_saved] = q_exhaust_saved
+    await q_exhaust_saved.put(
+        MessageEnvelope(
+            msg_content=Task(
+                task_id=task_exhaust_saved,
+                task_type=MessageMetaType.RESPONSE,
+                answer="Recovered on 4th attempt",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name="lead_1",
+                msg_correlation_id=corr_exhaust_saved,
+                conversation_id=session.conversation_id,
+            ),
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw"),
+        )
+    )
+    exhaust_calls = 0
+    exhaust_saved: list[str] = []
+
+    def _fail_three_times_then_save(resp: Any, finish: Any) -> None:
+        nonlocal exhaust_calls
+        exhaust_calls += 1
+        if exhaust_calls <= 3:
+            raise sqlite3.OperationalError("database is locked")
+        exhaust_saved.append(resp.text)
+        finish()
+
+    recovered = await coordinator.await_terminal_response(
+        correlation_id=corr_exhaust_saved,
+        session_key=session.session_key,
+        query_handler=None,
+        response_task_id=task_exhaust_saved,
+        commit_terminal_response=_fail_three_times_then_save,
+    )
+    assert exhaust_calls == 4
+    assert recovered.text == "Recovered on 4th attempt"
+    assert exhaust_saved == ["Recovered on 4th attempt"]
+    req_exhaust = store.get_request(corr_exhaust_saved)
+    assert req_exhaust is not None and req_exhaust.run_state == "finished"
+    assert finished_questions == [(corr_exhaust_saved, task_exhaust_saved)]
+    assert woke_guidance == [True]

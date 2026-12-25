@@ -1174,7 +1174,11 @@ def test_readable_html_fragments_stay_inline_when_small_and_offload_when_large(t
 
 
 def test_offloader_provenance_and_location_handle_lone_surrogates(tmp_path):
-    """ISS-4: lone UTF-16 surrogates in untrusted tool text must not raise UnicodeEncodeError."""
+    """ISS-4 + C18: lone UTF-16 surrogates in untrusted tool text must not raise
+    UnicodeEncodeError in provenance checks, artifact path planning, or full offloading.
+    """
+
+    from pathlib import Path
 
     from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
 
@@ -1183,6 +1187,7 @@ def test_offloader_provenance_and_location_handle_lone_surrogates(tmp_path):
         model=_ApproxTokenModel(),
         artifact_root=_artifact_root(tmp_path),
     )
+    bind_task("task_surr")
     surrogate_text = "before \ud800 after"
     result = {"toolUseId": "tu_surr", "status": "success", "content": [{"text": surrogate_text}]}
 
@@ -1197,3 +1202,19 @@ def test_offloader_provenance_and_location_handle_lone_surrogates(tmp_path):
         tool_use_id="tu_surr",
     )
     assert manifest_path == artifact_dir / "manifest.json"
+
+    # Full _after_tool_call offload of an oversized text block containing a lone surrogate
+    # succeeds cleanly, writes valid UTF-8 on disk, and is not re-offloaded on a second pass.
+    oversized_surrogate = ("row data \ud800 payload " * 2000)
+    event = _tool_event("shell", oversized_surrogate, tool_use_id="tu_surr_oversized")
+    offloader._after_tool_call(event)
+    replaced = event.result["content"][0]["text"]
+    payload = json.loads(replaced)
+    assert payload["offloaded_tool_result"] is True
+    saved_manifest = json.loads(Path(payload["artifact_manifest_path"]).read_text(encoding="utf-8"))
+    saved_block_text = Path(saved_manifest["blocks"][0]["path"]).read_text(encoding="utf-8")
+    assert "row data ? payload" in saved_block_text
+
+    # Re-running _after_tool_call on the produced replacement does not re-offload.
+    offloader._after_tool_call(event)
+    assert event.result["content"][0]["text"] == replaced

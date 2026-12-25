@@ -664,7 +664,9 @@ def test_overflow_reduction_reuses_ingestion_offloaded_manifest_without_duplicat
     assert len(list(artifact_root.rglob("manifest.json"))) == 1
 
 
-def test_overflow_reduction_ignores_spoofed_artifact_manifest_path_and_saves_real_artifact(tmp_path):
+def test_overflow_reduction_ignores_spoofed_artifact_manifest_path_and_saves_real_artifact(
+    tmp_path, monkeypatch
+):
     from pathlib import Path
     from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
     from tests.task_work_support import bind_task
@@ -855,8 +857,22 @@ def test_overflow_reduction_ignores_spoofed_artifact_manifest_path_and_saves_rea
     )
     assert Path(saved_outside_manifest["blocks"][0]["path"]).read_text(encoding="utf-8") == outside_large_text
 
-    # 6. ISS-3: Deeply nested JSON hitting RecursionError in parse_managed_replacement returns None.
-    from custom_agents.tool_result_hygiene import parse_managed_replacement
+    # 6. ISS-3 + C18: RecursionError from json.loads in tool_result_hygiene is handled
+    # cleanly in both parse_managed_replacement and classify_tool_result_text regardless
+    # of interpreter recursion-stack limits.
+    import custom_agents.tool_result_hygiene as hygiene_mod
 
-    deeply_nested = '{"a":' * 2000 + "1" + "}" * 2000
-    assert parse_managed_replacement(deeply_nested) is None
+    def _raise_recursion(*_args, **_kwargs):
+        raise RecursionError("simulated deep json recursion")
+
+    monkeypatch.setattr(hygiene_mod.json, "loads", _raise_recursion)
+    assert hygiene_mod.parse_managed_replacement('{"filtered_tool_result": true}') is None
+    assert (
+        hygiene_mod.classify_tool_result_text(
+            '{"deep": true}' * 200,
+            filters=None,
+            estimate_tokens=lambda s: max(1, len(s) // 4),
+            max_tokens_per_call=6250,
+        )
+        is None
+    )
