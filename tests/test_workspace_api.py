@@ -4022,3 +4022,724 @@ async def test_stream_waiter_after_cancelled_creator_picks_up_mid_probe_notify()
     assert inbox_calls == 2
     assert DOMAIN_INBOX not in stream._dirty_domains
     await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_objective_hydration_inline_blob_and_defensive_bounds() -> None:
+    """Checkpoint 4: _hydrate_objective_item decodes Protocol 1.9 tracking fields inline, from details_file blobs, and under Protocol 1.8."""
+
+    from assistant_gateway.application.operational_control import _hydrate_objective_item
+    from custom_messages.records.objectives import (
+        MAX_OBJECTIVE_MEASUREMENT_POINTS,
+        MAX_OBJECTIVE_MEASUREMENTS,
+        MAX_OBJECTIVE_NEEDS,
+        MAX_OBJECTIVE_PROPOSALS,
+    )
+
+    inline_wire = {
+        "objective_id": "obj_track_1",
+        "seen_version": "a" * 64,
+        "title": "Ship Objective Tracking",
+        "desired_outcome": {"type": "inline", "text": "External displays read full state."},
+        "status": "active",
+        "horizon": "long_horizon",
+        "priority": "high",
+        "updated_at": "2026-12-24T10:00:00.000Z",
+        "created_at": "2026-12-01T08:00:00.000Z",
+        "satisfied_at": "2026-12-24T09:55:00.000Z",
+        "root_conversation_id": "conv_root_alpha",
+        "target_date": "2027-03-31",
+        "next_scheduled_run": "2026-12-25T09:00:00.000Z",
+        "subgoals": [
+            {
+                "step_id": "step_1",
+                "title": {"type": "inline", "text": "Measure latency"},
+                "status": "completed",
+                "order_index": 0,
+                "depends_on_step_ids": [],
+                "expected_start": "2026-12-10",
+                "expected_end": "2026-12-15",
+                "started_at": "2026-12-10T09:00:00.000Z",
+                "ended_at": "2026-12-14T18:00:00.000Z",
+                "created_at": "2026-12-01T08:05:00.000Z",
+                "updated_at": "2026-12-14T18:00:00.000Z",
+            },
+            {
+                "step_id": "step_2",
+                "title": {"type": "inline", "text": "Deploy fix"},
+                "status": "planned",
+                "order_index": 1,
+                "depends_on_step_ids": ["step_1"],
+                "expected_start": "2026-12-16",
+            },
+        ],
+        "needs": [
+            {
+                "need_id": "need_1",
+                "from_objective_id": "obj_upstream",
+                "what": "Schema finalized",
+                "needed_by": "2027-01-15",
+                "state": "open",
+                "updated_at": "2026-12-20T00:00:00.000Z",
+                "target_missing": True,
+            },
+            {
+                "need_id": "need_2",
+                "from_objective_id": "obj_live",
+                "what": "Benchmarks ready",
+                "state": "met",
+                "updated_at": "2026-12-21T00:00:00.000Z",
+            },
+        ],
+        "measurements": [
+            {
+                "measurement_id": "meas_p99",
+                "name": "API p99 latency",
+                "unit": "ms",
+                "target": "100",
+                "better_direction": "lower",
+                "points": [
+                    {"date": "2026-12-20", "value": "142.75", "note": "Before patch"},
+                    {"date": "2026-12-22", "value": "94.5"},
+                ],
+                "updated_at": "2026-12-22T12:00:00.000Z",
+            }
+        ],
+        "proposals": [
+            {
+                "proposal_id": "prop_cache",
+                "question": "Which cache layer should we use?",
+                "options": [
+                    {"option_id": "opt_mem", "label": "In-process", "cost": "Low", "consequence": "Per-node"},
+                    {"option_id": "opt_redis", "label": "Redis", "cost": "Medium", "consequence": "Shared"},
+                ],
+                "recommended_option_id": "opt_mem",
+                "state": "open",
+                "created_at": "2026-12-23T00:00:00.000Z",
+                "updated_at": "2026-12-23T00:00:00.000Z",
+            }
+        ],
+        "available_actions": ["pause", "stop", "abandon", "delete"],
+    }
+
+    hydrated = await _hydrate_objective_item(inline_wire, blobs=None)
+    assert hydrated.created_at == "2026-12-01T08:00:00.000Z"
+    assert hydrated.satisfied_at == "2026-12-24T09:55:00.000Z"
+    assert hydrated.root_conversation_id == "conv_root_alpha"
+    assert hydrated.target_date == "2027-03-31"
+    assert hydrated.next_scheduled_run == "2026-12-25T09:00:00.000Z"
+    assert len(hydrated.subgoals) == 2
+    assert hydrated.subgoals[0].order_index == 0
+    assert hydrated.subgoals[0].expected_start == "2026-12-10"
+    assert hydrated.subgoals[0].expected_end == "2026-12-15"
+    assert hydrated.subgoals[0].started_at == "2026-12-10T09:00:00.000Z"
+    assert hydrated.subgoals[0].ended_at == "2026-12-14T18:00:00.000Z"
+    assert hydrated.subgoals[1].depends_on_step_ids == ("step_1",)
+    assert hydrated.subgoals[1].expected_end is None
+    assert hydrated.needs[0].target_missing is True
+    assert hydrated.needs[1].target_missing is False
+    assert hydrated.measurements[0].target == 100.0
+    assert [(p.date, p.value, p.note) for p in hydrated.measurements[0].points] == [
+        ("2026-12-20", 142.75, "Before patch"),
+        ("2026-12-22", 94.5, None),
+    ]
+    assert hydrated.proposals[0].recommended_option_id == "opt_mem"
+    assert len(hydrated.proposals[0].options) == 2
+
+    # 2. Details blob hydration + defensive cap enforcement on oversized / malformed inputs.
+    blob_payload = {
+        "desired_outcome": "Hydrated from blob.",
+        "root_conversation_id": "conv_blob",
+        "target_date": "2027-06-30",
+        "needs": [
+            {
+                "need_id": f"n_{idx}",
+                "from_objective_id": f"obj_d_{idx}",
+                "what": "Need " + ("x" * 500),
+                "state": "open",
+                "updated_at": "2026-12-24T00:00:00.000Z",
+            }
+            for idx in range(MAX_OBJECTIVE_NEEDS + 5)
+        ],
+        "measurements": [
+            {
+                "measurement_id": f"m_{idx}",
+                "name": f"Series {idx}",
+                "unit": "ms",
+                "target": "NaN" if idx == 0 else "42.5",
+                "better_direction": "lower",
+                "points": [
+                    {"date": f"2026-01-{(d % 28) + 1:02d}", "value": str(d)}
+                    for d in range(MAX_OBJECTIVE_MEASUREMENT_POINTS + 10)
+                ],
+                "updated_at": "2026-12-24T00:00:00.000Z",
+            }
+            for idx in range(MAX_OBJECTIVE_MEASUREMENTS + 4)
+        ],
+        "proposals": [
+            {
+                "proposal_id": f"p_{idx}",
+                "question": f"Choice {idx}?",
+                "options": [
+                    {"option_id": "a", "label": "A"},
+                    {"option_id": "b", "label": "B"},
+                ],
+                "recommended_option_id": "nonexistent",
+                "state": "open",
+                "created_at": "2026-12-24T00:00:00.000Z",
+                "updated_at": "2026-12-24T00:00:00.000Z",
+            }
+            for idx in range(MAX_OBJECTIVE_PROPOSALS + 3)
+        ],
+    }
+
+    class _FakeBlobs:
+        async def get(self, _ref: object) -> bytes:
+            return json.dumps(blob_payload).encode("utf-8")
+
+    compact_wire = {
+        "objective_id": "obj_blob_1",
+        "seen_version": "b" * 64,
+        "title": "Blob Objective",
+        "status": "active",
+        "horizon": "finite",
+        "priority": "normal",
+        "updated_at": "2026-12-24T10:00:00.000Z",
+        "details_file": {"bucket": "UA1_BLOBS", "key": "k1", "sha256": "c" * 64, "bytes": 100},
+    }
+    blob_view = await _hydrate_objective_item(compact_wire, blobs=_FakeBlobs())
+    assert blob_view.root_conversation_id == "conv_blob"
+    assert blob_view.target_date == "2027-06-30"
+    assert len(blob_view.needs) == MAX_OBJECTIVE_NEEDS
+    assert len(blob_view.needs[0].what) == 300
+    assert len(blob_view.measurements) == MAX_OBJECTIVE_MEASUREMENTS
+    assert blob_view.measurements[0].target is None
+    assert blob_view.measurements[1].target == 42.5
+    assert len(blob_view.measurements[0].points) == MAX_OBJECTIVE_MEASUREMENT_POINTS
+    assert len(blob_view.proposals) == MAX_OBJECTIVE_PROPOSALS
+    assert blob_view.proposals[0].recommended_option_id is None
+
+    # 3. Protocol 1.8 peer omits all new fields -> defaults stay None / ().
+    legacy_wire = {
+        "objective_id": "obj_18",
+        "seen_version": "d" * 64,
+        "title": "Legacy 1.8",
+        "desired_outcome": {"type": "inline", "text": "Works on 1.8."},
+        "status": "active",
+        "horizon": "finite",
+        "priority": "normal",
+        "updated_at": "2026-12-24T10:00:00.000Z",
+    }
+    legacy_view = await _hydrate_objective_item(legacy_wire, blobs=None)
+    assert legacy_view.created_at is None
+    assert legacy_view.satisfied_at is None
+    assert legacy_view.root_conversation_id is None
+    assert legacy_view.target_date is None
+    assert legacy_view.next_scheduled_run is None
+    assert legacy_view.needs == ()
+    assert legacy_view.measurements == ()
+    assert legacy_view.proposals == ()
+
+
+@pytest.mark.asyncio
+async def test_web_objectives_resolve_root_session_key_strict_owner_and_channel_isolation(
+    tmp_path: Path,
+) -> None:
+    """Checkpoint 4 / A6: list_web_chat_objectives maps root_conversation_id to Web Chat root_session_key only for same owner and Web Chat channel."""
+
+    from assistant_gateway.application.operational_control import (
+        GatewayOperationalControlApplication,
+        GatewayOperationalControlSettings,
+    )
+    from assistant_gateway.application.request_context import GatewayCommandPerson
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.website_application import GatewayRouteContextV1
+    from assistant_gateway.application.website_services import (
+        WebsiteOperationsApplication,
+        WebsiteSessionApplication,
+    )
+    from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
+    from assistant_gateway.store import GatewayStateStore
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    _register_user(store, canonical_user_id="user_beta", display_name="User Beta", role="member")
+    repo = store.session_repository
+    authorizer = OwnershipPrivateResourceAuthorizer()
+    class _FakeIds:
+        def new_id(self, prefix: str) -> str:
+            return f"{prefix}_1"
+
+        def new_correlation_id(self) -> str:
+            return "corr_root_1"
+
+    session_service = GatewaySessionService(
+        repository=repo,
+        id_generator=_FakeIds(),  # type: ignore[arg-type]
+        authorizer=authorizer,
+        team_id="team_alpha",
+    )
+
+    # 1. Alice active Web Chat thread.
+    alice_active_key = "website:web-chat:alice-active"
+    store.create_session(
+        session_key=alice_active_key,
+        conversation_id="conv_alice_active",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+
+    # 2. Alice archived Web Chat thread.
+    alice_arch_key = "website:web-chat:alice-archived"
+    store.create_session(
+        session_key=alice_arch_key,
+        conversation_id="conv_alice_archived",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    repo.set_session_status(alice_arch_key, "archived")
+
+    # 3. Alice Web Chat thread that moved on to a newer conversation while keeping conv_alice_earlier registered.
+    alice_moved_key = "website:web-chat:alice-moved"
+    store.create_session(
+        session_key=alice_moved_key,
+        conversation_id="conv_alice_current",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    repo.register_conversation_session(
+        session_key=alice_moved_key,
+        conversation_id="conv_alice_earlier",
+        owner_canonical_user_id="user_alpha",
+    )
+
+    # 4. Alice Telegram thread (same owner, non-Web-Chat channel).
+    store.create_session(
+        session_key="telegram:tg-chat-1",
+        conversation_id="conv_alice_telegram",
+        manager_agent_id="manager_1",
+        channel_name="telegram",
+        user_id="tg_alice",
+        chat_id="tg-chat-1",
+        owner_canonical_user_id="user_alpha",
+    )
+
+    # 5. Bob Web Chat thread (DIFFERENT owner -> must be hidden completely!).
+    bob_key = "website:web-chat:bob-private"
+    store.create_session(
+        session_key=bob_key,
+        conversation_id="conv_bob_private",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_beta",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_beta",
+    )
+
+    wire_objectives = [
+        {
+            "objective_id": "obj_active_web",
+            "seen_version": "a" * 64,
+            "title": "Active Web",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_alice_active",
+            "target_date": "2027-02-01",
+            "needs": [
+                {
+                    "need_id": "n1",
+                    "from_objective_id": "obj_other",
+                    "what": "Input",
+                    "state": "open",
+                    "updated_at": "2026-12-24T10:00:00.000Z",
+                }
+            ],
+        },
+        {
+            "objective_id": "obj_archived_web",
+            "seen_version": "b" * 64,
+            "title": "Archived Web",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "satisfied",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "satisfied_at": "2026-12-23T15:00:00.000Z",
+            "root_conversation_id": "conv_alice_archived",
+        },
+        {
+            "objective_id": "obj_moved_web",
+            "seen_version": "c" * 64,
+            "title": "Moved Session Web",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_alice_earlier",
+        },
+        {
+            "objective_id": "obj_telegram",
+            "seen_version": "d" * 64,
+            "title": "Telegram Originated",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_alice_telegram",
+        },
+        {
+            "objective_id": "obj_foreign_conv",
+            "seen_version": "e" * 64,
+            "title": "Corrupted Foreign Ref",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_bob_private",
+        },
+        {
+            "objective_id": "obj_unknown_conv",
+            "seen_version": "f" * 64,
+            "title": "Unknown Conv",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_never_seen",
+        },
+    ]
+
+    class _FakeTeamCommands:
+        async def request(
+            self,
+            command_name: str,
+            _body: dict[str, object],
+            *,
+            person_id: str,
+        ) -> dict[str, object]:
+            assert command_name == "objectives.list"
+            assert person_id == "user_alpha"
+            return {
+                "outcome": "ok",
+                "objectives": wire_objectives,
+                "total": len(wire_objectives),
+                "next_offset": None,
+            }
+
+    class _FakeRequestContext:
+        users_enabled = True
+
+        def canonical_user_id(self, route: object) -> str | None:
+            return getattr(route, "canonical_user_id", None)
+
+        def requester_presentation_for_session(
+            self, _session: object, route: object
+        ) -> object:
+            return SimpleNamespace(
+                canonical_user_id=getattr(route, "canonical_user_id", None),
+                display_name="User Alpha",
+                timezone="UTC",
+            )
+
+        def manager_principal(self, route: object) -> GatewayCommandPerson:
+            return GatewayCommandPerson(
+                canonical_user_id=str(getattr(route, "canonical_user_id", None) or "user_alpha"),
+                team_id="team_alpha",
+                roles=("member",),
+            )
+
+    ops = GatewayOperationalControlApplication(
+        settings=GatewayOperationalControlSettings(
+            response_route="web",
+            default_session_key=alice_active_key,
+            default_owner_canonical_user_id="user_alpha",
+        ),
+        sessions=session_service,
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        requests=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(manager_agent_id="manager_1"),  # type: ignore[arg-type]
+        id_generator=_FakeIds(),  # type: ignore[arg-type]
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        local_responses=SimpleNamespace(),  # type: ignore[arg-type]
+        private_authorizer=authorizer,
+    )
+    web_sessions = WebsiteSessionApplication(
+        sessions=session_service,
+        session_repository=repo,
+        delivery_repository=store.delivery_repository,
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        private_authorizer=authorizer,
+        manager_agent_id="manager_1",
+        team_id="team_alpha",
+        awaiting_reply_session_keys=lambda: frozenset(),
+        proactive_session_key="website:web-chat:updates",
+        clock=_FixedClock(),  # type: ignore[arg-type]
+    )
+    web_ops = WebsiteOperationsApplication(
+        team=SimpleNamespace(),  # type: ignore[arg-type]
+        mcp=SimpleNamespace(),  # type: ignore[arg-type]
+        event_output=SimpleNamespace(),  # type: ignore[arg-type]
+        operational_controls=ops,
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        schedules=SimpleNamespace(),  # type: ignore[arg-type]
+        memory_operations=SimpleNamespace(),  # type: ignore[arg-type]
+        workspace_browser=SimpleNamespace(),  # type: ignore[arg-type]
+        sessions=web_sessions,
+    )
+
+    ctx = GatewayRouteContextV1(
+        session_key=alice_active_key,
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id="user_alpha",
+    )
+    listed = await web_ops.list_web_chat_objectives(ctx)
+    by_id = {obj.objective_id: obj for obj in listed.objectives}
+
+    assert by_id["obj_active_web"].root_conversation_id == "conv_alice_active"
+    assert by_id["obj_active_web"].root_session_key == alice_active_key
+    assert by_id["obj_active_web"].target_date == "2027-02-01"
+    assert len(by_id["obj_active_web"].needs) == 1
+
+    assert by_id["obj_archived_web"].root_conversation_id == "conv_alice_archived"
+    assert by_id["obj_archived_web"].root_session_key == alice_arch_key
+    assert by_id["obj_archived_web"].satisfied_at is not None
+
+    assert by_id["obj_moved_web"].root_conversation_id == "conv_alice_earlier"
+    assert by_id["obj_moved_web"].root_session_key == alice_moved_key
+
+    assert by_id["obj_telegram"].root_conversation_id == "conv_alice_telegram"
+    assert by_id["obj_telegram"].root_session_key is None
+
+    # Foreign conversation owned by Bob MUST NOT leak either root_conversation_id or root_session_key.
+    assert by_id["obj_foreign_conv"].root_conversation_id is None
+    assert by_id["obj_foreign_conv"].root_session_key is None
+
+    assert by_id["obj_unknown_conv"].root_conversation_id == "conv_never_seen"
+    assert by_id["obj_unknown_conv"].root_session_key is None
+
+
+@pytest.mark.asyncio
+async def test_workspace_objectives_http_and_sse_carry_tracking_fields_and_diff_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checkpoint 4: GET /api/workspace/objectives and objective.updated SSE transmit bounded tracking fields and root_session_key."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from assistant_gateway.application.website_application import WebObjectiveListV1
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    session_key = "website:web-chat:alpha-obj-track"
+    store.create_session(
+        session_key=session_key,
+        conversation_id="conv_alpha_track",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+
+    objective_v1: dict[str, object] = {
+        "objective_id": "obj_ws_1",
+        "record_digest": "a" * 64,
+        "title": "Q2 Throughput",
+        "desired_outcome": "Double throughput safely.",
+        "status": "active",
+        "horizon": "long_horizon",
+        "priority": "high",
+        "created_at": "2026-12-01T00:00:00Z",
+        "root_conversation_id": "conv_alpha_track",
+        "root_session_key": session_key,
+        "target_date": "2027-06-30",
+        "next_scheduled_run": "2026-12-26T09:00:00Z",
+        "subgoals": [
+            {
+                "step_id": "step_0",
+                "title": "Profile hot path",
+                "status": "in_progress",
+                "order_index": 0,
+                "depends_on_step_ids": [],
+                "expected_start": "2026-12-20",
+                "expected_end": "2026-12-28",
+                "started_at": "2026-12-20T10:00:00Z",
+            }
+        ],
+        "needs": [
+            {
+                "need_id": "need_db",
+                "from_objective_id": "obj_db_upgrade",
+                "what": "Index migration complete",
+                "needed_by": "2027-01-15",
+                "state": "open",
+                "updated_at": "2026-12-24T00:00:00Z",
+                "target_missing": False,
+            }
+        ],
+        "measurements": [
+            {
+                "measurement_id": "meas_rps",
+                "name": "Requests per second",
+                "unit": "req/s",
+                "target": 2000.0,
+                "better_direction": "higher",
+                "points": [{"date": "2026-12-20", "value": 1050.0, "note": "Baseline"}],
+                "updated_at": "2026-12-20T12:00:00Z",
+            }
+        ],
+        "proposals": [
+            {
+                "proposal_id": "prop_1",
+                "question": "Enable batching before or after index rollout?",
+                "options": [
+                    {"option_id": "before", "label": "Before", "cost": "Low", "consequence": "Earlier win"},
+                    {"option_id": "after", "label": "After", "cost": "None", "consequence": "Lower risk"},
+                ],
+                "recommended_option_id": "after",
+                "state": "open",
+                "created_at": "2026-12-24T00:00:00Z",
+                "updated_at": "2026-12-24T00:00:00Z",
+            }
+        ],
+        "updated_at": "2026-12-24T12:00:00Z",
+        "available_actions": ["pause", "stop", "abandon", "delete"],
+    }
+    current_objectives: list[dict[str, object]] = [objective_v1]
+
+    async def _list_objectives(**_context: object) -> list[dict[str, object]]:
+        return list(current_objectives)
+
+    gateway.list_web_chat_objectives = _list_objectives  # type: ignore[assignment]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        auth = await client.post("/api/workspace/auth", json={"token": tok_alpha.raw_token})  # type: ignore[attr-defined]
+        assert auth.status == 200
+        bearer = (await auth.json())["access_token"]
+        headers = {"Authorization": f"Bearer {bearer}"}
+
+        resp = await client.get("/api/workspace/objectives", headers=headers)
+        assert resp.status == 200
+        body = await resp.json()
+        assert len(body["objectives"]) == 1
+        obj = body["objectives"][0]
+        assert obj["root_conversation_id"] == "conv_alpha_track"
+        assert obj["root_session_key"] == session_key
+        assert obj["target_date"] == "2027-06-30"
+        assert obj["next_scheduled_run"] == "2026-12-26T09:00:00Z"
+        assert obj["subgoals"][0]["order_index"] == 0
+        assert obj["subgoals"][0]["expected_start"] == "2026-12-20"
+        assert obj["needs"][0]["need_id"] == "need_db"
+        assert obj["measurements"][0]["points"] == [
+            {"schema_version": 1, "date": "2026-12-20", "value": 1050.0, "note": "Baseline"}
+        ]
+        assert obj["proposals"][0]["recommended_option_id"] == "after"
+
+    # SSE broker emits objective.updated when a new measurement point is recorded (even with same digest).
+    validated_v1 = WebObjectiveListV1.model_validate({"objectives": [objective_v1]})
+    objective_v2 = {
+        **objective_v1,
+        "measurements": [
+            {
+                "measurement_id": "meas_rps",
+                "name": "Requests per second",
+                "unit": "req/s",
+                "target": 2000.0,
+                "better_direction": "higher",
+                "points": [
+                    {"date": "2026-12-20", "value": 1050.0, "note": "Baseline"},
+                    {"date": "2026-12-24", "value": 1520.0, "note": "Batching prototype"},
+                ],
+                "updated_at": "2026-12-24T12:00:00Z",
+            }
+        ],
+    }
+    validated_v2 = WebObjectiveListV1.model_validate({"objectives": [objective_v2]})
+    sse_state = {"result": validated_v1}
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(0, result={"decidable_requests": 0, "unread_notices": 0}),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [SimpleNamespace(session_key=session_key)],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx: asyncio.sleep(0, result=sse_state["result"]),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+    auth_support = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth_support,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=0.0,
+        objectives_interval_seconds=0.0,
+        tasks_interval_seconds=0.0,
+    )
+    stream = await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+    resync_obj = stream.resync_payload()["objectives"][0]
+    assert resync_obj["root_session_key"] == session_key
+    assert len(resync_obj["measurements"][0]["points"]) == 1
+
+    sse_state["result"] = validated_v2
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    events = [ev for ev in stream.events_after(0) if ev.event_type == "objective.updated"]
+    assert len(events) == 1
+    assert events[0].data["action"] == "upserted"
+    assert len(events[0].data["objective"]["measurements"][0]["points"]) == 2
+    assert events[0].data["objective"]["root_session_key"] == session_key
+    await broker.close()

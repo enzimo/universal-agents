@@ -9,6 +9,7 @@ requests via ``GatewayTeamCommandService``.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -58,10 +59,31 @@ from assistant_gateway.application.team_commands import (
 from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_NOT_SENT
 from ua_kernel.gateway_domain.sessions import SessionRecord
+from custom_messages.contracts.common_v1 import (
+    validate_calendar_date,
+    validate_finite_number,
+)
 from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import ObjectiveStatus
+from custom_messages.records.objectives import (
+    MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS,
+    MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS,
+    MAX_OBJECTIVE_MEASUREMENT_POINTS,
+    MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS,
+    MAX_OBJECTIVE_MEASUREMENTS,
+    MAX_OBJECTIVE_NEED_WHAT_CHARS,
+    MAX_OBJECTIVE_NEEDS,
+    MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTIONS,
+    MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS,
+    MAX_OBJECTIVE_PROPOSALS,
+    MIN_OBJECTIVE_PROPOSAL_OPTIONS,
+)
 
 _MAX_INVENTORY_LIST_PAGES = 200
 _MAX_OBJECTIVES_LIST_PAGES = 100
@@ -129,6 +151,74 @@ class GatewayObjectiveSubgoalView:
     status: str
     status_detail: str | None = None
     result_summary: str | None = None
+    order_index: int | None = None
+    depends_on_step_ids: tuple[str, ...] = ()
+    expected_start: str | None = None
+    expected_end: str | None = None
+    started_at: str | None = None
+    ended_at: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True)
+class GatewayObjectiveNeedView:
+    """One decoded Objective cross-objective need from ``objectives.list``."""
+
+    need_id: str
+    from_objective_id: str
+    what: str
+    state: str
+    updated_at: str
+    needed_by: str | None = None
+    target_missing: bool = False
+
+
+@dataclass(frozen=True)
+class GatewayObjectiveMeasurementPointView:
+    """One decoded dated observation in an Objective measurement series."""
+
+    date: str
+    value: float
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class GatewayObjectiveMeasurementView:
+    """One decoded Objective measurement series from ``objectives.list``."""
+
+    measurement_id: str
+    name: str
+    unit: str
+    better_direction: str
+    updated_at: str
+    target: float | None = None
+    points: tuple[GatewayObjectiveMeasurementPointView, ...] = ()
+
+
+@dataclass(frozen=True)
+class GatewayObjectiveProposalOptionView:
+    """One decoded option on an Objective conversational proposal."""
+
+    option_id: str
+    label: str
+    cost: str = ""
+    consequence: str = ""
+
+
+@dataclass(frozen=True)
+class GatewayObjectiveProposalView:
+    """One decoded Objective conversational proposal from ``objectives.list``."""
+
+    proposal_id: str
+    question: str
+    options: tuple[GatewayObjectiveProposalOptionView, ...]
+    state: str
+    created_at: str
+    updated_at: str
+    recommended_option_id: str | None = None
+    chosen_option_id: str | None = None
+    answer_summary: str | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +253,14 @@ class GatewayObjectiveView:
     schedule_ids: tuple[str, ...] = ()
     heartbeat_item_ids: tuple[str, ...] = ()
     work_policy_status: str | None = None
+    created_at: str | None = None
+    satisfied_at: str | None = None
+    root_conversation_id: str | None = None
+    target_date: str | None = None
+    next_scheduled_run: str | None = None
+    needs: tuple[GatewayObjectiveNeedView, ...] = ()
+    measurements: tuple[GatewayObjectiveMeasurementView, ...] = ()
+    proposals: tuple[GatewayObjectiveProposalView, ...] = ()
     deletion_requested_at: str | None = None
     deleted_at: str | None = None
     deletion_summary: str | None = None
@@ -314,6 +412,222 @@ async def _decode_text_field(value: Any, blobs: Any) -> str | None:
     return str(value)
 
 
+_MAX_SUBGOAL_DEPENDENCIES = 50
+_MAX_RECORD_ID_CHARS = 128
+
+
+def _optional_bounded_str(value: Any, *, max_chars: int = _MAX_RECORD_ID_CHARS) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return text[:max_chars]
+
+
+def _optional_iso_timestamp(value: Any) -> str | None:
+    text = _optional_bounded_str(value, max_chars=64)
+    if text is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.year < 1970 or parsed.year > 9999:
+        return None
+    return text
+
+
+def _optional_calendar_date(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        return validate_calendar_date(str(value), field_name="date")
+    except ValueError:
+        return None
+
+
+def _optional_finite_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return validate_finite_number(value, field_name="value", allow_none=True)
+    except ValueError:
+        return None
+
+
+def _decode_objective_needs(
+    raw_needs: Any, *, fallback_updated_at: str
+) -> tuple[GatewayObjectiveNeedView, ...]:
+    if not isinstance(raw_needs, Sequence) or isinstance(raw_needs, (str, bytes)):
+        return ()
+    needs: list[GatewayObjectiveNeedView] = []
+    seen_ids: set[str] = set()
+    for raw in raw_needs:
+        if len(needs) >= MAX_OBJECTIVE_NEEDS:
+            break
+        if not isinstance(raw, Mapping):
+            continue
+        need_id = _optional_bounded_str(raw.get("need_id"))
+        from_id = _optional_bounded_str(raw.get("from_objective_id"))
+        what = _optional_bounded_str(raw.get("what"), max_chars=MAX_OBJECTIVE_NEED_WHAT_CHARS)
+        state = str(raw.get("state") or "").strip()
+        if not need_id or not from_id or not what or state not in {"open", "met"}:
+            continue
+        if need_id in seen_ids:
+            continue
+        seen_ids.add(need_id)
+        needs.append(
+            GatewayObjectiveNeedView(
+                need_id=need_id,
+                from_objective_id=from_id,
+                what=what,
+                state=state,
+                updated_at=_optional_iso_timestamp(raw.get("updated_at"))
+                or fallback_updated_at,
+                needed_by=_optional_calendar_date(raw.get("needed_by")),
+                target_missing=raw.get("target_missing") is True,
+            )
+        )
+    return tuple(needs)
+
+
+def _decode_objective_measurements(
+    raw_measurements: Any, *, fallback_updated_at: str
+) -> tuple[GatewayObjectiveMeasurementView, ...]:
+    if not isinstance(raw_measurements, Sequence) or isinstance(raw_measurements, (str, bytes)):
+        return ()
+    measurements: list[GatewayObjectiveMeasurementView] = []
+    seen_ids: set[str] = set()
+    for raw in raw_measurements:
+        if len(measurements) >= MAX_OBJECTIVE_MEASUREMENTS:
+            break
+        if not isinstance(raw, Mapping):
+            continue
+        mid = _optional_bounded_str(raw.get("measurement_id"))
+        name = _optional_bounded_str(raw.get("name"), max_chars=MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS)
+        direction = str(raw.get("better_direction") or "higher").strip()
+        if not mid or not name or direction not in {"higher", "lower"}:
+            continue
+        if mid in seen_ids:
+            continue
+        seen_ids.add(mid)
+        unit = str(raw.get("unit") or "").strip()[:MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS]
+        target = _optional_finite_float(raw.get("target"))
+        raw_points = raw.get("points")
+        points: list[GatewayObjectiveMeasurementPointView] = []
+        if isinstance(raw_points, Sequence) and not isinstance(raw_points, (str, bytes)):
+            for raw_pt in raw_points[-MAX_OBJECTIVE_MEASUREMENT_POINTS:]:
+                if not isinstance(raw_pt, Mapping):
+                    continue
+                pt_date = _optional_calendar_date(raw_pt.get("date"))
+                pt_val = _optional_finite_float(raw_pt.get("value"))
+                if pt_date is None or pt_val is None:
+                    continue
+                points.append(
+                    GatewayObjectiveMeasurementPointView(
+                        date=pt_date,
+                        value=pt_val,
+                        note=_optional_bounded_str(
+                            raw_pt.get("note"), max_chars=MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS
+                        ),
+                    )
+                )
+        measurements.append(
+            GatewayObjectiveMeasurementView(
+                measurement_id=mid,
+                name=name,
+                unit=unit,
+                better_direction=direction,
+                updated_at=_optional_iso_timestamp(raw.get("updated_at"))
+                or fallback_updated_at,
+                target=target,
+                points=tuple(points),
+            )
+        )
+    return tuple(measurements)
+
+
+def _decode_objective_proposals(
+    raw_proposals: Any, *, fallback_updated_at: str
+) -> tuple[GatewayObjectiveProposalView, ...]:
+    if not isinstance(raw_proposals, Sequence) or isinstance(raw_proposals, (str, bytes)):
+        return ()
+    proposals: list[GatewayObjectiveProposalView] = []
+    seen_ids: set[str] = set()
+    for raw in raw_proposals:
+        if len(proposals) >= MAX_OBJECTIVE_PROPOSALS:
+            break
+        if not isinstance(raw, Mapping):
+            continue
+        pid = _optional_bounded_str(raw.get("proposal_id"))
+        question = _optional_bounded_str(
+            raw.get("question"), max_chars=MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS
+        )
+        state = str(raw.get("state") or "open").strip()
+        if not pid or not question or state not in {"open", "answered", "withdrawn"}:
+            continue
+        if pid in seen_ids:
+            continue
+        raw_opts = raw.get("options")
+        if not isinstance(raw_opts, Sequence) or isinstance(raw_opts, (str, bytes)):
+            continue
+        options: list[GatewayObjectiveProposalOptionView] = []
+        option_ids: set[str] = set()
+        for raw_opt in raw_opts:
+            if len(options) >= MAX_OBJECTIVE_PROPOSAL_OPTIONS:
+                break
+            if not isinstance(raw_opt, Mapping):
+                continue
+            oid = _optional_bounded_str(raw_opt.get("option_id"))
+            label = _optional_bounded_str(
+                raw_opt.get("label"), max_chars=MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS
+            )
+            if not oid or not label or oid in option_ids:
+                continue
+            option_ids.add(oid)
+            options.append(
+                GatewayObjectiveProposalOptionView(
+                    option_id=oid,
+                    label=label,
+                    cost=str(raw_opt.get("cost") or "").strip()[
+                        :MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS
+                    ],
+                    consequence=str(raw_opt.get("consequence") or "").strip()[
+                        :MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS
+                    ],
+                )
+            )
+        if len(options) < MIN_OBJECTIVE_PROPOSAL_OPTIONS:
+            continue
+        seen_ids.add(pid)
+        rec_id = _optional_bounded_str(raw.get("recommended_option_id"))
+        if rec_id not in option_ids:
+            rec_id = None
+        chosen_id = _optional_bounded_str(raw.get("chosen_option_id"))
+        if chosen_id not in option_ids:
+            chosen_id = None
+        proposals.append(
+            GatewayObjectiveProposalView(
+                proposal_id=pid,
+                question=question,
+                options=tuple(options),
+                state=state,
+                created_at=_optional_iso_timestamp(raw.get("created_at"))
+                or fallback_updated_at,
+                updated_at=_optional_iso_timestamp(raw.get("updated_at"))
+                or fallback_updated_at,
+                recommended_option_id=rec_id,
+                chosen_option_id=chosen_id,
+                answer_summary=_optional_bounded_str(
+                    raw.get("answer_summary"),
+                    max_chars=MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS,
+                ),
+            )
+        )
+    return tuple(proposals)
+
+
 async def _hydrate_objective_item(
     item: Mapping[str, Any],
     blobs: Any,
@@ -346,6 +660,14 @@ async def _hydrate_objective_item(
                 "schedule_ids",
                 "heartbeat_item_ids",
                 "title",
+                "created_at",
+                "satisfied_at",
+                "root_conversation_id",
+                "target_date",
+                "next_scheduled_run",
+                "needs",
+                "measurements",
+                "proposals",
             ):
                 if field in loaded and loaded[field] is not None:
                     merged[field] = loaded[field]
@@ -355,11 +677,25 @@ async def _hydrate_objective_item(
     current_focus = await _decode_text_field(merged.get("current_focus"), blobs)
     plan_summary = await _decode_text_field(merged.get("plan_summary"), blobs)
     deletion_summary = await _decode_text_field(merged.get("deletion_summary"), blobs)
+    fallback_updated_at = str(merged.get("updated_at") or "")
 
     subgoals: list[GatewayObjectiveSubgoalView] = []
     for raw_sg in merged.get("subgoals") or ():
         if not isinstance(raw_sg, Mapping):
             continue
+        raw_order = raw_sg.get("order_index")
+        order_index = (
+            raw_order
+            if isinstance(raw_order, int) and not isinstance(raw_order, bool) and raw_order >= 0
+            else None
+        )
+        raw_deps = raw_sg.get("depends_on_step_ids")
+        deps: list[str] = []
+        if isinstance(raw_deps, Sequence) and not isinstance(raw_deps, (str, bytes)):
+            for raw_dep in raw_deps[:_MAX_SUBGOAL_DEPENDENCIES]:
+                dep_id = _optional_bounded_str(raw_dep)
+                if dep_id is not None:
+                    deps.append(dep_id)
         subgoals.append(
             GatewayObjectiveSubgoalView(
                 step_id=str(raw_sg.get("step_id") or ""),
@@ -367,6 +703,14 @@ async def _hydrate_objective_item(
                 status=str(raw_sg.get("status") or ""),
                 status_detail=await _decode_text_field(raw_sg.get("status_detail"), blobs),
                 result_summary=await _decode_text_field(raw_sg.get("result_summary"), blobs),
+                order_index=order_index,
+                depends_on_step_ids=tuple(deps),
+                expected_start=_optional_calendar_date(raw_sg.get("expected_start")),
+                expected_end=_optional_calendar_date(raw_sg.get("expected_end")),
+                started_at=_optional_iso_timestamp(raw_sg.get("started_at")),
+                ended_at=_optional_iso_timestamp(raw_sg.get("ended_at")),
+                created_at=_optional_iso_timestamp(raw_sg.get("created_at")),
+                updated_at=_optional_iso_timestamp(raw_sg.get("updated_at")),
             )
         )
 
@@ -380,7 +724,7 @@ async def _hydrate_objective_item(
                 description=(await _decode_text_field(raw_crit.get("description"), blobs)) or "",
                 status=str(raw_crit.get("status") or ""),
                 evidence_summary=await _decode_text_field(raw_crit.get("evidence_summary"), blobs),
-                updated_at=str(raw_crit.get("updated_at") or merged.get("updated_at") or ""),
+                updated_at=str(raw_crit.get("updated_at") or fallback_updated_at),
             )
         )
 
@@ -399,7 +743,7 @@ async def _hydrate_objective_item(
         status=str(merged.get("status") or ""),
         horizon=str(merged.get("horizon") or ""),
         priority=str(merged.get("priority") or ""),
-        updated_at=str(merged.get("updated_at") or ""),
+        updated_at=fallback_updated_at,
         progress_summary=progress_summary,
         current_focus=current_focus,
         current_plan_id=merged.get("current_plan_id"),
@@ -409,6 +753,20 @@ async def _hydrate_objective_item(
         schedule_ids=tuple(str(sid) for sid in (merged.get("schedule_ids") or ())),
         heartbeat_item_ids=tuple(str(hid) for hid in (merged.get("heartbeat_item_ids") or ())),
         work_policy_status=merged.get("work_policy_status"),
+        created_at=_optional_iso_timestamp(merged.get("created_at")),
+        satisfied_at=_optional_iso_timestamp(merged.get("satisfied_at")),
+        root_conversation_id=_optional_bounded_str(merged.get("root_conversation_id")),
+        target_date=_optional_calendar_date(merged.get("target_date")),
+        next_scheduled_run=_optional_iso_timestamp(merged.get("next_scheduled_run")),
+        needs=_decode_objective_needs(
+            merged.get("needs"), fallback_updated_at=fallback_updated_at
+        ),
+        measurements=_decode_objective_measurements(
+            merged.get("measurements"), fallback_updated_at=fallback_updated_at
+        ),
+        proposals=_decode_objective_proposals(
+            merged.get("proposals"), fallback_updated_at=fallback_updated_at
+        ),
         deletion_requested_at=merged.get("deletion_requested_at"),
         deleted_at=merged.get("deleted_at"),
         deletion_summary=deletion_summary,

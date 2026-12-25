@@ -1013,6 +1013,58 @@ class WebsiteSessionApplication:
             team_id=self._team_id,
         )
 
+    def resolve_objective_root_thread(
+        self,
+        *,
+        conversation_id: str,
+        owner_canonical_user_id: str | None,
+    ) -> tuple[str | None, str | None]:
+        """Resolve an Objective's ``root_conversation_id`` for ``owner_canonical_user_id``.
+
+        Returns ``(visible_conversation_id, web_chat_session_key)``:
+        - Both set when ``conversation_id`` belongs to an owner-accessible Web Chat thread.
+        - ``(conversation_id, None)`` when no gateway session exists or the owner's
+          session is on a non-Web-Chat channel (for example Telegram or Discord).
+        - ``(None, None)`` when ``conversation_id`` belongs to another person (fail-closed).
+        """
+        clean_cid = str(conversation_id or "").strip()
+        clean_owner = str(owner_canonical_user_id or "").strip()
+        if not clean_cid or not clean_owner:
+            return None, None
+        session = self._session_repository.get_session_by_conversation_id(clean_cid)
+        if session is None:
+            conv_row = self._session_repository.get_session_conversation(clean_cid)
+            if conv_row is not None and conv_row.owner_canonical_user_id:
+                decision = private_access(
+                    person_id=clean_owner,
+                    owner_id=conv_row.owner_canonical_user_id,
+                    resource_type=RESOURCE_CONVERSATION,
+                    resource_id=clean_cid,
+                    action=PRIVATE_READ,
+                )
+                if not decision.allowed:
+                    return None, None
+            return clean_cid, None
+        decision = private_access(
+            person_id=clean_owner,
+            owner_id=session.owner_canonical_user_id,
+            resource_type=RESOURCE_CONVERSATION,
+            resource_id=clean_cid,
+            action=PRIVATE_READ,
+        )
+        if not decision.allowed or not self._owner_allows(
+            session,
+            clean_owner,
+            action=PRIVATE_ACTION_READ,
+        ):
+            return None, None
+        if (
+            session.channel_name == DELIVERY_CHANNEL_WEBSITE
+            and session.chat_id == WEB_CHAT_CHAT_ID
+        ):
+            return clean_cid, session.session_key
+        return clean_cid, None
+
     def archive_web_chat_session(
         self,
         *,
@@ -2000,6 +2052,7 @@ class WebsiteOperationsApplication:
         schedules: GatewayScheduleApplication,
         memory_operations: WebsitePinnedMemoryOperations,
         workspace_browser: WebsiteWorkspaceBrowser,
+        sessions: WebsiteSessionApplication | None = None,
     ) -> None:
         self._team = team
         self._mcp = mcp
@@ -2010,6 +2063,7 @@ class WebsiteOperationsApplication:
         self._schedules = schedules
         self._memory_operations = memory_operations
         self._workspace_browser = workspace_browser
+        self._sessions = sessions
 
     def list_web_chat_team_members(self, *, presence_only: bool = False) -> WebTeamMemberListV1:
         return self._team.list_web_chat_team_members(presence_only=presence_only)
@@ -2278,6 +2332,29 @@ class WebsiteOperationsApplication:
         self._require_task_agent(request.agent_id)
         return await control_tasks(self._team_commands, request)
 
+    def _resolve_root_threads_batch(
+        self,
+        conversation_ids: tuple[str, ...],
+        owner_canonical_user_id: str | None,
+    ) -> dict[str, tuple[str | None, str | None]]:
+        if self._sessions is None or not conversation_ids:
+            return {}
+        resolved: dict[str, tuple[str | None, str | None]] = {}
+        for cid in conversation_ids:
+            try:
+                resolved[cid] = self._sessions.resolve_objective_root_thread(
+                    conversation_id=cid,
+                    owner_canonical_user_id=owner_canonical_user_id,
+                )
+            except Exception:
+                LOGGER.exception(
+                    "Could not resolve Web Chat root session for Objective conversation. "
+                    "event=web_objective_root_session_lookup_failed conversation_id=%s",
+                    cid,
+                )
+                resolved[cid] = (cid, None)
+        return resolved
+
     async def list_web_chat_objectives(
         self,
         context: GatewayRouteContextV1,
@@ -2287,8 +2364,30 @@ class WebsiteOperationsApplication:
             route=self._route(context),
             for_web=True,
         )
-        return WebObjectiveListV1(
-            objectives=tuple(
+        unique_root_cids = tuple(
+            dict.fromkeys(
+                item.root_conversation_id
+                for item in objectives
+                if item.root_conversation_id
+            )
+        )
+        resolved_roots: dict[str, tuple[str | None, str | None]] = (
+            await asyncio.to_thread(
+                self._resolve_root_threads_batch,
+                unique_root_cids,
+                context.canonical_user_id,
+            )
+            if self._sessions is not None and unique_root_cids
+            else {}
+        )
+        encoded: list[WebObjectiveV1] = []
+        for item in objectives:
+            if item.root_conversation_id and item.root_conversation_id in resolved_roots:
+                visible_cid, root_session_key = resolved_roots[item.root_conversation_id]
+            else:
+                visible_cid = item.root_conversation_id
+                root_session_key = None
+            encoded.append(
                 WebObjectiveV1.model_validate(
                     {
                         "objective_id": item.objective_id,
@@ -2309,6 +2408,14 @@ class WebsiteOperationsApplication:
                                 "status": sg.status,
                                 "status_detail": sg.status_detail,
                                 "result_summary": sg.result_summary,
+                                "order_index": sg.order_index,
+                                "depends_on_step_ids": list(sg.depends_on_step_ids),
+                                "expected_start": sg.expected_start,
+                                "expected_end": sg.expected_end,
+                                "started_at": sg.started_at,
+                                "ended_at": sg.ended_at,
+                                "created_at": sg.created_at,
+                                "updated_at": sg.updated_at,
                             }
                             for sg in item.subgoals
                         ],
@@ -2325,6 +2432,65 @@ class WebsiteOperationsApplication:
                         "schedule_ids": list(item.schedule_ids),
                         "heartbeat_item_ids": list(item.heartbeat_item_ids),
                         "work_policy_status": item.work_policy_status,
+                        "created_at": item.created_at,
+                        "satisfied_at": item.satisfied_at,
+                        "root_conversation_id": visible_cid,
+                        "root_session_key": root_session_key,
+                        "target_date": item.target_date,
+                        "next_scheduled_run": item.next_scheduled_run,
+                        "needs": [
+                            {
+                                "need_id": need.need_id,
+                                "from_objective_id": need.from_objective_id,
+                                "what": need.what,
+                                "needed_by": need.needed_by,
+                                "state": need.state,
+                                "updated_at": need.updated_at,
+                                "target_missing": need.target_missing,
+                            }
+                            for need in item.needs
+                        ],
+                        "measurements": [
+                            {
+                                "measurement_id": meas.measurement_id,
+                                "name": meas.name,
+                                "unit": meas.unit,
+                                "target": meas.target,
+                                "better_direction": meas.better_direction,
+                                "points": [
+                                    {
+                                        "date": pt.date,
+                                        "value": pt.value,
+                                        "note": pt.note,
+                                    }
+                                    for pt in meas.points
+                                ],
+                                "updated_at": meas.updated_at,
+                            }
+                            for meas in item.measurements
+                        ],
+                        "proposals": [
+                            {
+                                "proposal_id": prop.proposal_id,
+                                "question": prop.question,
+                                "options": [
+                                    {
+                                        "option_id": opt.option_id,
+                                        "label": opt.label,
+                                        "cost": opt.cost,
+                                        "consequence": opt.consequence,
+                                    }
+                                    for opt in prop.options
+                                ],
+                                "recommended_option_id": prop.recommended_option_id,
+                                "state": prop.state,
+                                "chosen_option_id": prop.chosen_option_id,
+                                "answer_summary": prop.answer_summary,
+                                "created_at": prop.created_at,
+                                "updated_at": prop.updated_at,
+                            }
+                            for prop in item.proposals
+                        ],
                         "updated_at": item.updated_at,
                         "deletion_requested_at": item.deletion_requested_at,
                         "deleted_at": item.deleted_at,
@@ -2332,9 +2498,8 @@ class WebsiteOperationsApplication:
                         "available_actions": list(item.available_actions),
                     }
                 )
-                for item in objectives
             )
-        )
+        return WebObjectiveListV1(objectives=tuple(encoded))
 
     async def control_web_chat_objective(
         self,

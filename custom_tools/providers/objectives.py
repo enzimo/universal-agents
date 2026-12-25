@@ -1737,34 +1737,34 @@ def objective_tracking(
     plan_id: str = "",
     user_visible: bool = True,
 ) -> str | dict[str, Any]:
-    """Record dates, needs, measurements, proposals, and plan step dates on an Objective (manager-only).
+    """Record dates, needs, measurements, proposals, and step dates on an Objective (manager-only).
 
-    Never alters status, access, or running work; never guess unknown dates (omit or clear with "").
-    Pass action fields in `data_json` (JSON object):
-    - `set_target_date`: `target_date` (required key: `YYYY-MM-DD`, or `""` to clear).
+    Never alters status, access, or work; never guess dates (omit or clear with "").
+    Pass action fields in `data_json`:
+    - `set_target_date`: `target_date` (required key: `YYYY-MM-DD` or `""` to clear).
     - `upsert_need` / `remove_need`: new need requires `from_objective_id`, `what` (optional
       `need_id`, `needed_by`, `state` `open`/`met`); existing `need_id` keeps omitted fields (`""`
       clears `needed_by`). Same-owner; cycles/missing refused. `remove_need`: `need_id`.
     - `record_measurement` / `remove_measurement`: `measurement_id` or `name` (id cannot end in
       `:<YYYY-MM-DD>`), optional `unit`, `change_unit`, `target`, `better_direction` (`higher`/`lower`),
       `point_date`, `point_value`, `point_note`. Pass existing `unit` when adding points; `change_unit=true`
-      labels a unitless series or changes unit with no other-date points (and converted `target`),
-      else start a new series under a different name. Max 12 series, 60 points (older refused).
+      labels a unitless series or changes unit with no other-date points (and converted `target` if set),
+      else start a new series. Max 12 series, 60 points (newer thins oldest; older than window refused).
     - `upsert_proposal`: chat choice (never access approval). `question`, `options` (2-4: `label`,
       optional `option_id`, `cost`, `consequence`), optional `proposal_id`, `recommended_option_id`,
       `state` (`open`/`answered`/`withdrawn`), `chosen_option_id` (answered only), `answer_summary`.
       Reopening clears choice. Max 12 (prunes oldest closed).
-    - `set_step_dates`: `step_id` or 0-based `step_order`, `expected_start`/`expected_end` on the
-      current plan (including running plans).
+    - `set_step_dates`: `step_id` or 0-based `step_order`, `expected_start`/`expected_end` on current
+      plan (including running plans).
 
     Args:
         action: Tracking action name.
-        expected_version: Objective `version` from `get`, `list`, or a prior update.
+        expected_version: Objective `version` from `get`, `list`, or prior update.
         data_json: JSON object of action fields.
         objective_id: Target Objective id (resolved from context if omitted).
         task_id: Optional linked task id.
         plan_id: Optional linked plan id.
-        user_visible: Show update to the person (default true).
+        user_visible: Show update to person (default true).
     """
 
     try:

@@ -2682,7 +2682,17 @@ and update time, linked ids, work-policy status, update, satisfaction
 (`satisfied_at`), next scheduled run (`next_scheduled_run`), and deletion
 timestamps, plus optional Objective tracking fields (`target_date`, `needs`,
 `measurements` with canonical `decimal_string` values, and conversational
-`proposals`). `objectives.get` resolves an
+`proposals`). On a need entry, `target_missing` is `true` only when the
+referenced same-owner Objective is missing, deleting, or deleted, and is
+omitted when the target exists or a temporary store read failure prevents
+checking it. `next_scheduled_run` is the earliest qualifying fire time across
+enabled, non-finishing, unexpired linked schedules of the same owner (skipping
+`objective_work_session` schedules unless both the Objective and its work
+policy are `active`) and, if no policy schedule was already checked, an active
+Objective's active work policy `next_run_at`; it is omitted for terminal or
+deleting Objectives or when no run qualifies, uses `paused_until` when later
+than `next_fire_at`, and may lie in the past when an unexpired run is overdue.
+`objectives.get` resolves an
 Objective by its id, task, plan, or current verified task context. It returns
 the full record and rendered Markdown, as today's tool does. A large record
 uses `objective.type: blob` with an `application/json` reference to the same

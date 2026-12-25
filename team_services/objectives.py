@@ -56,6 +56,8 @@ from custom_agents.objective_lifecycle import (
     ObjectiveLifecycleOutcome,
     ObjectiveStatusChange,
     apply_objective_lifecycle,
+    is_inactive_objective_work_schedule,
+    objective_work_session_is_active,
 )
 from custom_agents.objective_work_config import ObjectiveWorkExecutionConfig
 from custom_agents.objective_work_sessions import ObjectiveWorkSessionCoordinator
@@ -88,7 +90,6 @@ from custom_messages.contracts.control_v1 import (
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import (
     ObjectiveStatus,
-    ObjectiveWorkPolicyStatus,
     ProgressState,
     SystemScheduleKind,
 )
@@ -168,6 +169,7 @@ _MAX_TITLE_CHARS = 16384
 _MAX_INCOMPLETE = 50
 _MAX_RECEIPTS = 50
 _ITEM_OVERFLOW_RESERVE_BYTES = 2048
+_NEED_TARGET_READ_FAILED = object()
 
 _TEAM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
 
@@ -850,7 +852,7 @@ class ObjectiveOperations:
         sorted_statuses = sorted(statuses) if statuses else None
         sorted_horizons = sorted(horizons) if horizons else None
         schedule_cache: dict[str, tuple[Optional[ScheduledMessage], bool]] = {}
-        target_cache: dict[tuple[Optional[str], str], Optional[ObjectiveRecord]] = {}
+        target_cache: dict[tuple[Optional[str], str], ObjectiveRecord | None | object] = {}
 
         if caller.from_lead_host:
             view = ObjectiveView(
@@ -910,7 +912,7 @@ class ObjectiveOperations:
         self,
         records: Sequence[ObjectiveRecord],
         schedule_cache: dict[str, tuple[Optional[ScheduledMessage], bool]],
-        target_cache: dict[tuple[Optional[str], str], Optional[ObjectiveRecord]],
+        target_cache: dict[tuple[Optional[str], str], ObjectiveRecord | None | object],
     ) -> list[_ListedObjectiveData]:
         page: list[_ListedObjectiveData] = []
         for record in records:
@@ -976,10 +978,7 @@ class ObjectiveOperations:
         ):
             return None
 
-        policy_active = (
-            policy is not None
-            and policy.status == ObjectiveWorkPolicyStatus.ACTIVE
-        )
+        work_session_active = objective_work_session_is_active(objective, policy)
         schedule_ids: list[str] = []
         seen_ids: set[str] = set()
         for link in objective.schedule_links or ():
@@ -989,7 +988,7 @@ class ObjectiveOperations:
                 schedule_ids.append(sid)
         policy_schedule_id = (
             _valid_pattern(policy.schedule_id, _RECORD_ID_RE)
-            if policy_active and policy is not None
+            if work_session_active and policy is not None
             else None
         )
         if policy_schedule_id is not None and policy_schedule_id not in seen_ids:
@@ -1023,6 +1022,8 @@ class ObjectiveOperations:
                 schedule, is_finishing = schedule_cache[sid]
                 if schedule is None or not schedule.enabled or is_finishing:
                     continue
+                if is_inactive_objective_work_schedule(schedule, objective, policy):
+                    continue
                 if objective.owner_canonical_user_id is not None:
                     if not schedule_owned_by(
                         schedule,
@@ -1042,7 +1043,7 @@ class ObjectiveOperations:
                     continue
                 candidates.append(effective_dt)
 
-        if policy_active and policy is not None and not policy_schedule_checked:
+        if work_session_active and policy is not None and not policy_schedule_checked:
             policy_dt = _parse_utc_timestamp(policy.next_run_at)
             if policy_dt is not None:
                 candidates.append(policy_dt)
@@ -1054,9 +1055,9 @@ class ObjectiveOperations:
     def _resolve_missing_need_targets(
         self,
         objective: ObjectiveRecord,
-        target_cache: dict[tuple[Optional[str], str], Optional[ObjectiveRecord]],
+        target_cache: dict[tuple[Optional[str], str], ObjectiveRecord | None | object],
     ) -> frozenset[str]:
-        """Identify recorded need targets that were later deleted or are missing (C07)."""
+        """Identify recorded need targets that were later deleted or are missing (C07, C35)."""
         if not objective.needs:
             return frozenset()
         missing: set[str] = set()
@@ -1091,9 +1092,14 @@ class ObjectiveOperations:
                         objective.objective_id,
                         from_id,
                     )
-                    target_cache[cache_key] = None
+                    target_cache[cache_key] = _NEED_TARGET_READ_FAILED
             target = target_cache[cache_key]
-            if target is None or target.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}:
+            if target is _NEED_TARGET_READ_FAILED:
+                continue
+            if target is None or (
+                isinstance(target, ObjectiveRecord)
+                and target.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}
+            ):
                 missing.add(from_id)
         return frozenset(missing)
 

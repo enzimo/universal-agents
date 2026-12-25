@@ -12,6 +12,7 @@ from access_control.ownership import PRIVATE_UPDATE, objective_access
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.access_runtime import resolve_meta_identity, verified_meta_person_id
 from custom_agents.knowledge_curation_runtime import prepare_knowledge_curation_schedule
+from custom_agents.objective_lifecycle import is_inactive_objective_work_schedule
 from custom_agents.scheduled_run_contexts import ScheduledRun, sign_scheduled_run, sign_system_run_async
 from custom_agents.scheduled_run_failures import report_failing_scheduled_runs
 from custom_agents.task_context_runtime import inactive_owner, run_owner, scheduled_owner_roles
@@ -155,12 +156,7 @@ async def _objective_work_schedule_is_inactive(
         if objective_id and repository is not None
         else None
     )
-    inactive = (
-        objective is None
-        or getattr(objective.status, "value", objective.status) != "active"
-        or policy is None
-        or getattr(policy.status, "value", policy.status) != "active"
-    )
+    inactive = is_inactive_objective_work_schedule(scheduled_message, objective, policy)
     if inactive:
         agent.logger.info(
             "[%s] Skipping Objective work schedule %s because its Objective or policy is inactive.",

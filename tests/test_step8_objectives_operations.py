@@ -2551,3 +2551,281 @@ def test_c01_activate_plan_set_step_dates_flows_to_objectives_list(
             assert "expected_end" not in sg1
 
         asyncio.run(_run())
+
+
+def test_c34_next_scheduled_run_skips_inactive_work_sessions_and_keeps_ordinary_unmanaged(
+    tmp_path: Path,
+) -> None:
+    """C34: Paused Objectives or disabled work policies never announce skipped work-session runs; ordinary unmanaged schedules still report."""
+
+    from custom_messages.enums import ScheduleManagementClass, SystemScheduleKind
+    from custom_messages.records.objectives import ObjectiveScheduleLink
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+        work_repo = env["work_repo"]
+        schedule_store = env["schedule_store"]
+
+        work_fire_ts = format_timestamp(NOW + timedelta(hours=1))
+        ordinary_fire_ts = format_timestamp(NOW + timedelta(hours=3))
+
+        # 1. Active Objective with a real OBJECTIVE_WORK_SESSION schedule linked with managed_by_objective=False.
+        ws_sched = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_work_pause",
+            owner_id="usr_alice",
+            objective_id="obj_pause_work",
+            enabled=True,
+        )
+        ws_sched.management_class = ScheduleManagementClass.SYSTEM
+        ws_sched.system_schedule_kind = SystemScheduleKind.OBJECTIVE_WORK_SESSION
+        ws_sched.next_fire_at = work_fire_ts
+        schedule_store.add(ws_sched)
+
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_pause_work",
+            owner_canonical_user_id="usr_alice",
+            title="Paused Work Session Objective",
+            schedule_links=[
+                ObjectiveScheduleLink(
+                    schedule_id="sched_work_pause", managed_by_objective=False
+                )
+            ],
+            updated_at=NOW,
+        )
+        ws_policy = _seed_policy(
+            work_repo,
+            objective_id="obj_pause_work",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveWorkPolicyStatus.ACTIVE,
+        )
+        ws_policy.schedule_id = "sched_work_pause"
+        ws_policy.next_run_at = work_fire_ts
+        work_repo.save_policy(ws_policy)
+
+        # 2. Active Objective whose work policy was turned off (disabled), while its work-session schedule stays enabled.
+        ws_sched_off = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_work_policy_off",
+            owner_id="usr_alice",
+            objective_id="obj_policy_disabled",
+            enabled=True,
+        )
+        ws_sched_off.management_class = ScheduleManagementClass.SYSTEM
+        ws_sched_off.system_schedule_kind = SystemScheduleKind.OBJECTIVE_WORK_SESSION
+        ws_sched_off.next_fire_at = work_fire_ts
+        schedule_store.add(ws_sched_off)
+
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_policy_disabled",
+            owner_canonical_user_id="usr_alice",
+            title="Active Objective With Disabled Policy",
+            schedule_links=[
+                ObjectiveScheduleLink(
+                    schedule_id="sched_work_policy_off", managed_by_objective=False
+                )
+            ],
+            updated_at=NOW - timedelta(seconds=1),
+        )
+        off_policy = _seed_policy(
+            work_repo,
+            objective_id="obj_policy_disabled",
+            owner_canonical_user_id="usr_alice",
+            status=ObjectiveWorkPolicyStatus.DISABLED,
+        )
+        off_policy.schedule_id = "sched_work_policy_off"
+        off_policy.next_run_at = work_fire_ts
+        work_repo.save_policy(off_policy)
+
+        # 3. Paused Objective with an ordinary unmanaged schedule -> still fires, so next_scheduled_run stays present.
+        ord_sched = _seed_objective_schedule(
+            schedule_store,
+            schedule_id="sched_ordinary_unmanaged",
+            owner_id="usr_alice",
+            objective_id="obj_paused_ordinary",
+            enabled=True,
+        )
+        ord_sched.next_fire_at = ordinary_fire_ts
+        schedule_store.add(ord_sched)
+
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_paused_ordinary",
+            owner_canonical_user_id="usr_alice",
+            title="Paused Objective With Ordinary Unmanaged Schedule",
+            status=ObjectiveStatus.PAUSED,
+            schedule_links=[
+                ObjectiveScheduleLink(
+                    schedule_id="sched_ordinary_unmanaged", managed_by_objective=False
+                )
+            ],
+            updated_at=NOW - timedelta(seconds=2),
+        )
+
+        async def _run() -> None:
+            # Before pausing: active Objective + active policy reports work_fire_ts;
+            # active Objective + disabled policy omits next_scheduled_run;
+            # paused Objective + ordinary unmanaged schedule reports ordinary_fire_ts.
+            before = await ops.handle(
+                env["verify_cmd"](
+                    "objectives.list",
+                    {"request_id": "req_c34_before", "offset": 0, "limit": 20, "include_closed": True},
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert before["outcome"] == "ok"
+            by_id = {o["objective_id"]: o for o in before["objectives"]}
+            assert by_id["obj_pause_work"]["next_scheduled_run"] == work_fire_ts
+            assert "next_scheduled_run" not in by_id["obj_policy_disabled"]
+            assert by_id["obj_paused_ordinary"]["next_scheduled_run"] == ordinary_fire_ts
+
+            # Send the real objectives.pause command against obj_pause_work.
+            seen_ver = by_id["obj_pause_work"]["seen_version"]
+            pause_reply = await ops.handle(
+                env["verify_cmd"](
+                    "objectives.pause",
+                    {
+                        "request_id": "req_c34_pause",
+                        "objective_id": "obj_pause_work",
+                        "seen_version": seen_ver,
+                    },
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert pause_reply["outcome"] == "ok"
+            assert pause_reply.get("incomplete", []) == []
+
+            # The work-session schedule itself remains enabled (managed_by_objective=False),
+            # while the policy is disabled and the Objective is paused.
+            stored_sched = schedule_store.get_scheduled_message("sched_work_pause")
+            assert stored_sched is not None and stored_sched.enabled is True
+
+            after = await ops.handle(
+                env["verify_cmd"](
+                    "objectives.list",
+                    {"request_id": "req_c34_after", "offset": 0, "limit": 20, "include_closed": True},
+                    person_ref=env["alice_ref"],
+                )
+            )
+            assert after["outcome"] == "ok"
+            after_by_id = {o["objective_id"]: o for o in after["objectives"]}
+            paused_row = after_by_id["obj_pause_work"]
+            assert paused_row["status"] == "paused"
+            assert paused_row["work_policy_status"] == "disabled"
+            assert "next_scheduled_run" not in paused_row
+
+        asyncio.run(_run())
+
+
+def test_c35_need_target_read_failure_omits_target_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C35: A transient need-target read error logs an error and omits target_missing instead of claiming deletion."""
+
+    import logging
+    import sqlite3
+    from custom_messages.records.objectives import ObjectiveNeedRecord
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _objective_env(storage, tmp_path)
+        ops: ObjectiveOperations = env["obj_ops"]
+        obj_repo = env["obj_repo"]
+
+        _seed_objective(
+            obj_repo,
+            objective_id="obj_dep_locked",
+            owner_canonical_user_id="usr_alice",
+            title="Live Dependency",
+            updated_at=NOW - timedelta(hours=2),
+        )
+        scope = manager_durable_scope_id(
+            team_id=TEAM,
+            named_agent_type=LEAD_TYPE,
+            fallback_agent_id=None,
+        )
+        # Two Objectives on the same page both depend on obj_dep_locked (and obj_a also depends on obj_dep_truly_gone).
+        for oid, needs in (
+            (
+                "obj_need_a",
+                [
+                    ObjectiveNeedRecord(
+                        need_id="need_locked_a",
+                        from_objective_id="obj_dep_locked",
+                        what="Wait on locked read",
+                        updated_at=NOW.isoformat(),
+                    ),
+                    ObjectiveNeedRecord(
+                        need_id="need_gone_a",
+                        from_objective_id="obj_dep_truly_gone",
+                        what="Wait on missing objective",
+                        updated_at=NOW.isoformat(),
+                    ),
+                ],
+            ),
+            (
+                "obj_need_b",
+                [
+                    ObjectiveNeedRecord(
+                        need_id="need_locked_b",
+                        from_objective_id="obj_dep_locked",
+                        what="Also wait on locked read",
+                        updated_at=NOW.isoformat(),
+                    ),
+                ],
+            ),
+        ):
+            obj_repo.insert_objective(
+                ObjectiveRecord(
+                    objective_id=oid,
+                    owner_agent_id=scope,
+                    owner_agent_name=LEAD_TYPE,
+                    team_id=TEAM,
+                    owner_named_agent_type=LEAD_TYPE,
+                    owner_canonical_user_id="usr_alice",
+                    title=f"Consumer {oid}",
+                    why="Verify read failure handling.",
+                    desired_outcome="Done.",
+                    status=ObjectiveStatus.ACTIVE,
+                    horizon=ObjectiveHorizon.FINITE,
+                    needs=needs,
+                    created_at=format_timestamp(NOW - timedelta(minutes=5)),
+                    updated_at=format_timestamp(NOW),
+                )
+            )
+
+        real_get_for_user = obj_repo.get_objective_for_user
+        # Evict obj_dep_locked from the initial page by limiting to the two newest Objectives (limit=2)
+        # so _resolve_missing_need_targets must look up obj_dep_locked through get_objective_for_user.
+        def _flaky_get_for_user(objective_id: str, **kwargs: Any) -> Any:
+            if objective_id == "obj_dep_locked":
+                raise sqlite3.OperationalError("database is locked")
+            return real_get_for_user(objective_id, **kwargs)
+
+        monkeypatch.setattr(obj_repo, "get_objective_for_user", _flaky_get_for_user)
+
+        async def _run() -> None:
+            with caplog.at_level(logging.ERROR):
+                reply = await ops.handle(
+                    env["verify_cmd"](
+                        "objectives.list",
+                        {"request_id": "req_c35_locked", "offset": 0, "limit": 2, "include_closed": True},
+                        person_ref=env["alice_ref"],
+                    )
+                )
+            assert reply["outcome"] == "ok"
+            by_id = {o["objective_id"]: o for o in reply["objectives"]}
+            assert set(by_id.keys()) == {"obj_need_a", "obj_need_b"}
+
+            needs_a = {n["need_id"]: n for n in by_id["obj_need_a"]["needs"]}
+            assert "target_missing" not in needs_a["need_locked_a"]
+            assert needs_a["need_gone_a"]["target_missing"] is True
+
+            needs_b = {n["need_id"]: n for n in by_id["obj_need_b"]["needs"]}
+            assert "target_missing" not in needs_b["need_locked_b"]
+            assert any("team_objective_need_target_read_failed" in r.message for r in caplog.records)
+
+        asyncio.run(_run())

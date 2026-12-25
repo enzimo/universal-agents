@@ -2032,6 +2032,7 @@ class UserGateway:
                 authorizer=self._private_authorizer,
                 team_id=config.manager.team_id,
             ),
+            sessions=website_sessions,
         )
         self.application = WebsiteRuntimeApplication(
             workflows=create_access_workflow_page(config, self.access_inbox),
