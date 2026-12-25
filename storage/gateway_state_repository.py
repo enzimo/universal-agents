@@ -652,6 +652,18 @@ class GatewayStateRepository(
         limit: int,
     ) -> list[WebChatThreadRecord]: ...
 
+    def list_archived_web_chat_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int,
+        before_updated_at: Optional[str] = None,
+        before_session_key: Optional[str] = None,
+        include_last_message: bool = True,
+    ) -> list[WebChatThreadRecord]: ...
+
     def list_saved_ask_session_refs(
         self,
         *,
@@ -2760,6 +2772,133 @@ class _RelationalGatewayStateRepository:
                     parallel_thread=bool(values["parallel_thread"]),
                     last_activity_at=values["last_activity_at"],
                     last_sequence=int(values["last_sequence"] or 0),
+                    saved_knowledge_page=values["saved_knowledge_page"],
+                )
+            )
+        return records
+
+    def list_archived_web_chat_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int,
+        before_updated_at: Optional[str] = None,
+        before_session_key: Optional[str] = None,
+        include_last_message: bool = True,
+    ) -> list[WebChatThreadRecord]:
+        """List a person's ordinary archived Web Chat threads newest first (excluding saved Ask locks)."""
+
+        bind = self._dialect.bind
+        first_ordinary = f"""
+            FROM gateway_transcript_messages t
+            WHERE t.session_key = s.session_key
+              AND t.role = 'user'
+              AND {_ordinary_message_sql("t", bind)}
+            ORDER BY t.session_sequence
+            LIMIT 1
+        """
+        if include_last_message:
+            last_message_columns = f"""
+                lm.role AS last_message_role,
+                SUBSTR(lm.content, 1, {LAST_MESSAGE_SQL_CHARACTERS}) AS last_message_text,
+                lm.attachment_references_json AS last_message_attachments_json,
+                lm.created_at_utc AS last_message_at,"""
+            last_message_join = f"""
+            LEFT JOIN gateway_transcript_messages lm ON lm.message_id = (
+                SELECT t.message_id FROM gateway_transcript_messages t
+                WHERE t.session_key = s.session_key
+                  AND {_ordinary_message_sql("t", bind)}
+                ORDER BY t.session_sequence DESC
+                LIMIT 1
+            )"""
+        else:
+            last_message_columns = """
+                NULL AS last_message_role,
+                NULL AS last_message_text,
+                NULL AS last_message_attachments_json,
+                NULL AS last_message_at,"""
+            last_message_join = ""
+        cursor_clause = ""
+        cursor_params: list[Any] = []
+        if before_updated_at is not None and before_session_key is not None:
+            cursor_clause = (
+                f"\n              AND (s.updated_at < {bind} "
+                f"OR (s.updated_at = {bind} AND s.session_key > {bind}))"
+            )
+            cursor_params = [before_updated_at, before_updated_at, before_session_key]
+        query = f"""
+            SELECT
+                s.session_key,
+                s.session_alias,
+                s.conversation_id,
+                s.owner_canonical_user_id,
+                s.updated_at,
+                (SELECT t.content {first_ordinary}) AS first_message_text,
+                (SELECT t.attachment_references_json {first_ordinary}) AS first_message_attachments_json,
+                EXISTS (
+                    SELECT 1 FROM gateway_transcript_messages m WHERE m.session_key = s.session_key
+                ) AS has_messages,
+                s.parallel_thread,
+                s.agent_trail_json,{last_message_columns}
+                q.updated_at_utc AS last_activity_at,
+                COALESCE(q.last_session_sequence, 0) AS last_sequence,
+                s.pinned,
+                s.hidden_as,
+                s.hidden_until,
+                s.hidden_at_sequence,
+                s.saved_knowledge_page
+            FROM gateway_sessions s
+            LEFT JOIN gateway_transcript_session_sequences q ON q.session_key = s.session_key{last_message_join}
+            WHERE s.status = 'archived'
+              AND s.saved_knowledge_page IS NULL
+              AND s.channel_name = {bind}
+              AND s.chat_id = {bind}
+              AND s.owner_canonical_user_id = {bind}{cursor_clause}
+            ORDER BY s.updated_at DESC, s.session_key ASC
+            LIMIT {bind}
+        """
+        ordinary = _ORDINARY_MESSAGE_PARAMS
+        params: list[Any] = [*ordinary, *ordinary]
+        if include_last_message:
+            params.extend(ordinary)
+        params.extend(
+            [
+                channel_name,
+                chat_id,
+                owner_canonical_user_id,
+                *cursor_params,
+                max(1, int(limit)),
+            ]
+        )
+        with self._connect() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+        records: list[WebChatThreadRecord] = []
+        for row in rows:
+            values = dict(row)
+            records.append(
+                WebChatThreadRecord(
+                    session_key=str(values["session_key"]),
+                    session_alias=values["session_alias"],
+                    conversation_id=values["conversation_id"],
+                    owner_canonical_user_id=values["owner_canonical_user_id"],
+                    updated_at=str(values["updated_at"]),
+                    first_message_text=values["first_message_text"],
+                    first_message_attachments_json=values["first_message_attachments_json"],
+                    has_messages=bool(values["has_messages"]),
+                    parallel_thread=bool(values["parallel_thread"]),
+                    agent_trail_json=values["agent_trail_json"],
+                    last_message_role=values["last_message_role"],
+                    last_message_text=values["last_message_text"],
+                    last_message_attachments_json=values["last_message_attachments_json"],
+                    last_message_at=values["last_message_at"],
+                    last_activity_at=values["last_activity_at"],
+                    last_sequence=int(values["last_sequence"] or 0),
+                    pinned=bool(values["pinned"]),
+                    hidden_as=values["hidden_as"],
+                    hidden_until=values["hidden_until"],
+                    hidden_at_sequence=values["hidden_at_sequence"],
                     saved_knowledge_page=values["saved_knowledge_page"],
                 )
             )

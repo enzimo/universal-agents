@@ -1166,6 +1166,10 @@ class GatewayReservedSessionAliasError(ValueError):
     """Raised when a caller manually tries to rename a thread into a reserved prefix."""
 
 
+class ArchivedThreadCursorError(ValueError):
+    """Raised when an archived Web Chat thread pagination cursor is malformed."""
+
+
 @dataclass(frozen=True)
 class KnowledgeAskSessionResult:
     """Result of resolving or creating a signed-in person's Knowledge Ask thread."""
@@ -1312,6 +1316,16 @@ class WebSessionApplication(Protocol):
     ) -> list[WebChatThread]:
         """List a person's archived saved Ask conversation threads, newest first."""
 
+    def list_archived_web_chat_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        limit: int = WEB_CHAT_THREAD_LIST_LIMIT,
+        before_cursor: str | None = None,
+        include_last_message: bool = True,
+    ) -> tuple[list[WebChatThread], str | None]:
+        """List a person's ordinary archived Web Chat threads newest first with pagination."""
+
     def list_saved_ask_session_refs(
         self,
         *,
@@ -1377,6 +1391,14 @@ class WebSessionApplication(Protocol):
     ) -> bool:
         """Archive a Web Chat session when it is visible to the identity."""
 
+    def restore_web_chat_session(
+        self,
+        *,
+        session_key: str,
+        owner_canonical_user_id: str | None,
+    ) -> bool:
+        """Restore an archived non-saved-Ask Web Chat session when it is visible to the identity."""
+
     def rename_web_chat_session(
         self,
         *,
@@ -1437,6 +1459,7 @@ class WebSessionApplication(Protocol):
         attachment_id: str,
         owner_canonical_user_id: str | None,
         allow_missing_session: bool = False,
+        require_web_chat_channel: bool = False,
     ) -> GatewayAttachmentContent | None:
         """Return validated content metadata for an accessible attachment."""
 

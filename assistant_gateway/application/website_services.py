@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
+import json
 import logging
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence, Set as AbstractSet
@@ -84,6 +87,7 @@ from ua_kernel.gateway_domain.sessions import (
 from assistant_gateway.application.website_application import (
     KNOWLEDGE_ASK_THREAD_PREFIX,
     WEB_CHAT_THREAD_LIST_LIMIT,
+    ArchivedThreadCursorError,
     AskSessionSaveTarget,
     AskSessionSnapshotV1,
     AskTranscriptAttachmentSnapshotV1,
@@ -193,6 +197,56 @@ from assistant_gateway.application.website_tasks import (
 from runtime_settings.appearance import DarkMetalAppearanceSettings, retired_dark_keys
 
 LOGGER = logging.getLogger(__name__)
+_ARCHIVED_THREAD_CURSOR_VERSION = 1
+_ARCHIVED_THREAD_CURSOR_MAX_CHARS = 1000
+_ARCHIVED_CURSOR_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _encode_archived_thread_cursor(*, updated_at: str, session_key: str) -> str:
+    raw = json.dumps(
+        {
+            "kind": "archived_threads",
+            "session_key": session_key,
+            "updated_at": updated_at,
+            "v": _ARCHIVED_THREAD_CURSOR_VERSION,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_archived_thread_cursor(cursor: str | None) -> tuple[str, str] | None:
+    if not cursor:
+        return None
+    text = str(cursor).strip()
+    if not text or len(text) > _ARCHIVED_THREAD_CURSOR_MAX_CHARS:
+        raise ArchivedThreadCursorError("Archived thread cursor is malformed.")
+    try:
+        padded = text + ("=" * (-len(text) % 4))
+        payload = json.loads(
+            base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        )
+    except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ArchivedThreadCursorError("Archived thread cursor is malformed.") from exc
+    if (
+        not isinstance(payload, dict)
+        or payload.get("v") != _ARCHIVED_THREAD_CURSOR_VERSION
+        or payload.get("kind") != "archived_threads"
+    ):
+        raise ArchivedThreadCursorError("Archived thread cursor is unsupported.")
+    updated_at = payload.get("updated_at")
+    session_key = payload.get("session_key")
+    if (
+        not isinstance(updated_at, str)
+        or not updated_at.strip()
+        or _ARCHIVED_CURSOR_CONTROL_CHAR_RE.search(updated_at)
+        or not isinstance(session_key, str)
+        or not session_key.strip()
+        or _ARCHIVED_CURSOR_CONTROL_CHAR_RE.search(session_key)
+    ):
+        raise ArchivedThreadCursorError("Archived thread cursor values are invalid.")
+    return updated_at, session_key
 # A failure to read who works on a person's threads is logged at most this often per person (``_with_agents``).
 AGENTS_FAILURE_LOG_SECONDS = 60.0
 # A failure to read waiting approvals for a person's threads is logged at most this often per person.
@@ -615,6 +669,63 @@ class WebsiteSessionApplication:
             if thread is not None:
                 threads.append(thread)
         return threads
+
+    def list_archived_web_chat_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        limit: int = WEB_CHAT_THREAD_LIST_LIMIT,
+        before_cursor: str | None = None,
+        include_last_message: bool = True,
+    ) -> tuple[list[WebChatThread], str | None]:
+        """List a person's ordinary archived Web Chat threads newest first with keyset pagination."""
+
+        bounded_limit = max(1, min(int(limit), WEB_CHAT_THREAD_LIST_LIMIT))
+        decoded = _decode_archived_thread_cursor(before_cursor)
+        cursor_updated_at = decoded[0] if decoded is not None else None
+        cursor_session_key = decoded[1] if decoded is not None else None
+        now = self._clock.now_utc()
+        visible: list[WebChatThread] = []
+        # Fetch a small lookahead so filtering empty delivery threads never causes a
+        # short page or false end-of-list, while bounding DB reads to at most 2 queries.
+        batch_size = min(bounded_limit + 3, WEB_CHAT_THREAD_LIST_LIMIT + 3)
+        for _ in range(2):
+            rows = self._session_repository.list_archived_web_chat_threads(
+                owner_canonical_user_id=owner_canonical_user_id,
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                chat_id=WEB_CHAT_CHAT_ID,
+                limit=batch_size,
+                before_updated_at=cursor_updated_at,
+                before_session_key=cursor_session_key,
+                include_last_message=include_last_message,
+            )
+            if not rows:
+                break
+            for record in rows:
+                cursor_updated_at = record.updated_at
+                cursor_session_key = record.session_key
+                if not self._owner_allows(record, owner_canonical_user_id):
+                    continue
+                thread = web_chat_thread(
+                    record, proactive_session_key=self._proactive_session_key, now=now
+                )
+                if thread is not None:
+                    visible.append(thread)
+                    if len(visible) > bounded_limit:
+                        break
+            if len(visible) > bounded_limit or len(rows) < batch_size:
+                break
+        has_more = len(visible) > bounded_limit
+        page = visible[:bounded_limit]
+        next_before = (
+            _encode_archived_thread_cursor(
+                updated_at=page[-1].updated_at,
+                session_key=page[-1].session_key,
+            )
+            if has_more and page
+            else None
+        )
+        return self._with_agents(page, owner_canonical_user_id), next_before
 
     def list_saved_ask_session_refs(
         self,
@@ -1145,6 +1256,38 @@ class WebsiteSessionApplication:
             self._session_repository.set_session_status(session.session_key, "archived")
         )
 
+    def restore_web_chat_session(
+        self,
+        *,
+        session_key: str,
+        owner_canonical_user_id: str | None,
+    ) -> bool:
+        session = self._session_repository.resolve_session_reference(session_key)
+        if (
+            session is None
+            or session.channel_name != DELIVERY_CHANNEL_WEBSITE
+            or session.chat_id != WEB_CHAT_CHAT_ID
+            or not self._owner_allows(
+                session,
+                owner_canonical_user_id,
+                action=PRIVATE_ACTION_UPDATE,
+            )
+        ):
+            return False
+        if session.saved_knowledge_page is not None:
+            raise SavedAskSessionLockedError(
+                "This Ask conversation was saved to a knowledge page and stays archived.",
+                saved_knowledge_page=session.saved_knowledge_page,
+            )
+        if session.status == "active":
+            return True
+        restored = bool(
+            self._session_repository.set_session_status(session.session_key, "active")
+        )
+        if restored:
+            self._session_repository.clear_session_hidden(session.session_key)
+        return restored
+
     def set_web_chat_session_parallel(
         self,
         *,
@@ -1558,21 +1701,40 @@ class WebsiteSessionApplication:
         attachment_id: str,
         owner_canonical_user_id: str | None,
         allow_missing_session: bool = False,
+        require_web_chat_channel: bool = False,
     ) -> GatewayAttachmentContent | None:
         record = self._delivery_repository.get_attachment(attachment_id)
         if record is None:
             return None
-        session = self._session_repository.resolve_session_reference(record.session_key)
-        if session is None:
-            if not allow_missing_session:
-                return None
-        elif not self._owner_allows(
-            session,
-            owner_canonical_user_id,
-            resource_type=RESOURCE_GATEWAY_ATTACHMENT,
-            resource_id=record.attachment_id,
+        if (
+            record.owner_canonical_user_id is not None
+            and not self._private_authorizer.can_access(
+                actor_canonical_user_id=owner_canonical_user_id,
+                owner_canonical_user_id=record.owner_canonical_user_id,
+                resource_type=RESOURCE_GATEWAY_ATTACHMENT,
+                resource_id=record.attachment_id,
+                action=PRIVATE_ACTION_READ,
+                team_id=self._team_id,
+            )
         ):
             return None
+        session = self._session_repository.resolve_session_reference(record.session_key)
+        if session is None:
+            if not allow_missing_session or require_web_chat_channel:
+                return None
+        else:
+            if require_web_chat_channel and (
+                session.channel_name != DELIVERY_CHANNEL_WEBSITE
+                or session.chat_id != WEB_CHAT_CHAT_ID
+            ):
+                return None
+            if not self._owner_allows(
+                session,
+                owner_canonical_user_id,
+                resource_type=RESOURCE_GATEWAY_ATTACHMENT,
+                resource_id=record.attachment_id,
+            ):
+                return None
         return GatewayAttachmentContent(
             attachment_id=record.attachment_id,
             session_key=record.session_key,

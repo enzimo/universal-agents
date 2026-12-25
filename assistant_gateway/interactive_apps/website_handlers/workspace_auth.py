@@ -40,6 +40,7 @@ from aiohttp import web
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.application.website_application import (
     WEB_CHAT_CHAT_ID,
+    WEB_CHAT_THREAD_LIST_LIMIT,
     WebsiteGatewayApplication,
 )
 from assistant_gateway.interactive_apps.website_support import (
@@ -466,7 +467,7 @@ class WorkspaceAuthSupport:
 
         threads = self.application.sessions.list_web_chat_threads(
             owner_canonical_user_id=owner,
-            limit=1,
+            limit=WEB_CHAT_THREAD_LIST_LIMIT,
             include_last_message=False,
         )
         for thread in threads:
