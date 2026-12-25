@@ -47,6 +47,8 @@ from ua_kernel.storage_backends import (
 )
 from default_values import AGENT_DEFAULTS, STORAGE_DEFAULTS
 from config_loader import (
+    MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION,
+    UnsupportedUpgradeVersionError,
     apply_runtime_default_overrides,
     inspect_config_version,
     migrate_config_file,
@@ -914,6 +916,14 @@ def _migrate_config_interactive(config_path: str | None, *, assume_yes: bool = F
     if resolved_path is None:
         raise SystemExit("No config.yaml file found to migrate.")
     status = inspect_config_version(resolved_path)
+    if status.requires_intermediate_upgrade:
+        raise UnsupportedUpgradeVersionError(
+            config_kind="config.yaml",
+            detected_version=status.detected_version,
+            min_supported_version=MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION,
+            latest_version=status.latest_version,
+            path=status.path,
+        )
     print(f"Config: {status.path}")
     print(f"Detected schema_version: {status.detected_version}")
     print(f"Latest schema_version: {status.latest_version}")
@@ -945,6 +955,14 @@ def _ensure_config_ready(config_path: str | None) -> Optional[str]:
     if resolved_path is None:
         return config_path
     status = inspect_config_version(resolved_path)
+    if status.requires_intermediate_upgrade:
+        raise UnsupportedUpgradeVersionError(
+            config_kind="config.yaml",
+            detected_version=status.detected_version,
+            min_supported_version=MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION,
+            latest_version=status.latest_version,
+            path=status.path,
+        )
     if not status.needs_migration:
         return str(resolved_path)
     if not sys.stdin.isatty() or not sys.stdout.isatty():

@@ -135,6 +135,14 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "activity_collector.binary",
         "inject_collector_postgres_dsn",
     ),
+    "MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION": (
+        "runtime_settings.upgrade_policy",
+        "MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION",
+    ),
+    "UnsupportedUpgradeVersionError": (
+        "runtime_settings.upgrade_policy",
+        "UnsupportedUpgradeVersionError",
+    ),
     "inspect_instance_config_version": (
         "runtime_settings.instance_config",
         "inspect_instance_config_version",
@@ -2910,6 +2918,14 @@ def _resolve_onboarding_seed(args: argparse.Namespace) -> GatewayOnboardingSeed:
 
 def _migrate_instance_config_interactive(config_path: str) -> None:
     status = _lazy("inspect_instance_config_version")(config_path)
+    if status.requires_intermediate_upgrade:
+        raise _lazy("UnsupportedUpgradeVersionError")(
+            config_kind="instance_config.yaml",
+            detected_version=status.detected_version,
+            min_supported_version=_lazy("MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION"),
+            latest_version=status.latest_version,
+            path=status.path,
+        )
     if not status.needs_migration:
         return
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -5588,6 +5604,14 @@ def _print_operation_levels(store: Any, records: list[Any]) -> None:
 
 def _migrate_config(config_path: str, *, assume_yes: bool) -> None:
     status = _lazy("inspect_instance_config_version")(config_path)
+    if status.requires_intermediate_upgrade:
+        raise _lazy("UnsupportedUpgradeVersionError")(
+            config_kind="instance_config.yaml",
+            detected_version=status.detected_version,
+            min_supported_version=_lazy("MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION"),
+            latest_version=status.latest_version,
+            path=status.path,
+        )
     print(f"Config: {status.path}")
     print(f"Detected schema_version: {status.detected_version}")
     print(f"Latest schema_version: {status.latest_version}")
