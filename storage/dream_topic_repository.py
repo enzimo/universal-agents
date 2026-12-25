@@ -355,14 +355,26 @@ class DreamCleanupStats:
     touched_topic_ids: tuple[str, ...] = field(default_factory=tuple)
 
 
-def is_dream_word_char(ch: str) -> bool:
-    """Return True for Unicode letters, digits, and combining marks (category ``M*``).
+def is_dream_combining_mark(ch: str) -> bool:
+    """Return True for non-spacing/spacing combining marks (``Mn``/``Mc``), excluding variation selectors and ``Me``."""
+
+    code = ord(ch)
+    if (0xFE00 <= code <= 0xFE0F) or (0xE0100 <= code <= 0xE01EF):
+        return False
+    return unicodedata.category(ch) in ("Mn", "Mc")
+
+
+def is_dream_word_char(ch: str, *, has_word_prefix: bool = True) -> bool:
+    """Return True for Unicode letters/digits, or valid combining marks attached to an active word.
 
     Preserves vowel signs and tone marks in Devanagari, Bengali, Tamil, Thai, Arabic,
-    and other scripts so distinct words never collapse into identical consonant strings.
+    and other scripts while excluding emoji variation selectors (``U+FE0F``) and
+    enclosing marks (``Me``) so distinct emoji titles hash cleanly instead of colliding.
     """
 
-    return ch.isalnum() or unicodedata.category(ch).startswith("M")
+    if ch.isalnum():
+        return True
+    return has_word_prefix and is_dream_combining_mark(ch)
 
 
 def _is_nonspaced_script_char(ch: str) -> bool:
@@ -387,7 +399,7 @@ def normalize_dream_slug(value: str, *, fallback: str = "topic") -> str:
     parts: list[str] = []
     cur: list[str] = []
     for ch in normalized:
-        if is_dream_word_char(ch):
+        if is_dream_word_char(ch, has_word_prefix=bool(cur)):
             cur.append(ch)
         else:
             if cur:
@@ -430,7 +442,7 @@ def tokenize_dream_text(text: str) -> list[str]:
             sub: list[str] = []
             sub_is_cjk: Optional[bool] = None
             for ch in word:
-                is_mark = unicodedata.category(ch).startswith("M")
+                is_mark = is_dream_combining_mark(ch)
                 is_cjk = sub_is_cjk if (is_mark and sub_is_cjk is not None) else _is_nonspaced_script_char(ch)
                 if sub_is_cjk is None or is_cjk == sub_is_cjk:
                     sub.append(ch)
@@ -445,7 +457,7 @@ def tokenize_dream_text(text: str) -> list[str]:
             _emit_run(word, False, tokens)
 
     for ch in raw:
-        if is_dream_word_char(ch) or (ch in ("-", "_") and cur):
+        if is_dream_word_char(ch, has_word_prefix=bool(cur)) or (ch in ("-", "_") and cur):
             cur.append(ch)
         else:
             _flush()
@@ -461,11 +473,9 @@ def _emit_run(run: str, is_nonspaced: bool, out: list[str]) -> None:
         # Group combining marks with their preceding base character so Thai/script vowel signs stay attached.
         units: list[str] = []
         for ch in clean:
-            if unicodedata.category(ch).startswith("M"):
+            if is_dream_combining_mark(ch):
                 if units:
                     units[-1] += ch
-                else:
-                    units.append(ch)
             elif ch.isalnum():
                 units.append(ch)
         if len(units) == 1:
@@ -2124,7 +2134,11 @@ class DreamTopicRepository(DualBackendStore):
                 (dst_id, ts, src_id, clean_team, clean_scope, clean_owner),
             )
             conn.execute(
-                f"UPDATE dream_topic_episodes SET topic_id = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
+                f"""
+                UPDATE dream_topic_episodes
+                SET topic_id = {b}, topic_title = NULL, topic_slug = NULL, updated_at_utc = {b}
+                WHERE topic_id = {b}
+                """,
                 (dst_id, ts, src_id),
             )
             src_dec_keys = {
@@ -4452,6 +4466,7 @@ __all__ = [
     "cleanup_dream_topics_for_turns_in_tx",
     "create_dream_topic_repository",
     "hold_person_dream_topics_in_tx",
+    "is_dream_combining_mark",
     "is_dream_word_char",
     "normalize_dream_slug",
     "purge_held_person_dream_topics_in_tx",

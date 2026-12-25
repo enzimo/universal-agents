@@ -2301,6 +2301,48 @@ def test_non_latin_topics_decisions_and_cues_do_not_collide(
     assert sym_1_again.topic_id == sym_1.topic_id
     assert sym_1.topic_id != sym_2.topic_id
 
+    # 3b. Emoji WITH variation selector U+FE0F (red heart vs gear) must NOT collide as titles or decision keys,
+    # and 'Deploy' with and without the gear emoji must reuse ONE topic!
+    heart = "\u2764\ufe0f"
+    gear = "\u2699\ufe0f"
+    _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id="conv_em_h", turns=[(heart, "ok")])
+    _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id="conv_em_g", turns=[(gear, "ok")])
+    em_h = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_em_h",
+        turn_indices=[1],
+        topic_id=None,
+        create_title=heart,
+        episode_summary="Gift ideas.",
+        decisions=[
+            DreamDecisionMutation(decision_key=heart, decision_text="Book the dinner", source_conversation_id="conv_em_h", source_turn_index=1),
+            DreamDecisionMutation(decision_key=gear, decision_text="Use Postgres", source_conversation_id="conv_em_h", source_turn_index=1),
+        ],
+    )
+    em_g = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_em_g",
+        turn_indices=[1],
+        topic_id=None,
+        create_title=gear,
+        episode_summary="Engine settings.",
+    )
+    assert em_h.committed and em_g.committed and em_h.topic_id != em_g.topic_id
+    em_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=em_h.topic_id)
+    assert len(em_decs) == 2 and all(d.status == "active" for d in em_decs)
+
+    _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id="conv_dep_1", turns=[("Deploy", "ok")])
+    _seed_conversation_with_turns(storage_settings, art_dir, person=ALICE, conversation_id="conv_dep_2", turns=[(f"Deploy {gear}", "ok")])
+    dep_1 = repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_dep_1", turn_indices=[1], topic_id=None, create_title="Deploy"
+    )
+    dep_2 = repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_dep_2", turn_indices=[1], topic_id=None, create_title=f"Deploy {gear}"
+    )
+    assert dep_1.committed and dep_2.committed and dep_1.topic_id == dep_2.topic_id
+
     # 4. Combining-mark scripts (Hindi PIN vs PAN, Hindi database, Thai year vs crab) stay distinct!
     _seed_conversation_with_turns(
         storage_settings, art_dir, person=ALICE, conversation_id="conv_hi_pin", turns=[("पिन", "ok")]

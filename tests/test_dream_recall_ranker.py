@@ -708,7 +708,7 @@ def test_cue_harvesting_blocks_secret_fragments_phrases_and_ranks_by_rarity(tmp_
     }
     assert jwt_cues == {"ingress"}
 
-    # Secret phrasings across all common forms drop 'hunter2xy' completely.
+    # Secret phrasings across all common forms AND across line breaks drop both swordfish and hunter2xy completely.
     for idx, phrase in enumerate(
         (
             "the pass phrase is hunter2xy for bastion",
@@ -716,7 +716,14 @@ def test_cue_harvesting_blocks_secret_fragments_phrases_and_ranks_by_rarity(tmp_
             "password is now hunter2xy for bastion",
             "password was changed to hunter2xy on bastion",
             "the password for bastion is hunter2xy",
+            "the password for the bastion is swordfish",
+            "the password should be swordfish",
             "password hunter2xy bastion",
+            "password:\nswordfish",
+            "password:\nhunter2xy",
+            "token=\nabcdwxyz",
+            "my password is\nswordfish",
+            "api_key:\n  swordfish99",
         ),
         start=1,
     ):
@@ -728,7 +735,9 @@ def test_cue_harvesting_blocks_secret_fragments_phrases_and_ranks_by_rarity(tmp_
                 source_turn_index=1,
             )
         }
-        assert "hunter2xy" not in words, f"Leaked password in phrasing: {phrase!r}"
+        assert words.isdisjoint({"hunter2xy", "swordfish", "swordfish99", "abcdwxyz"}), (
+            f"Leaked credential value in phrasing: {phrase!r} -> {words}"
+        )
 
     # Ordinary slash-separated words ('nginx/envoy', 'Kubernetes/Terraform', 'PostgreSQL/MySQL') keep all words cleanly.
     slash_cues = {
@@ -1200,3 +1209,123 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
             episode_summary="Follow-up notes.",
         )
         assert r_ep3.committed and r_ep3.topic_id == db_tid
+
+        # 4. Merged-topic cleanup preservation: merge an OLDER topic ('Old Scratchpad') into a NEWER topic
+        # ('Primary Database', slug 'db-main'), then add and clean a 3rd conversation -> target keeps title,
+        # slug, exact BM25 score, and slug lookup!
+        merge_owner = "merged_restore_user"
+        _seed_turn(
+            settings,
+            art_dir,
+            person=merge_owner,
+            conversation_id="conv_old_scratch",
+            text="Old Scratchpad notes.",
+            offset_hours=-96.0,
+        )
+        r_old_s = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=merge_owner,
+            conversation_id="conv_old_scratch",
+            turn_indices=[1],
+            topic_id=None,
+            create_title="Old Scratchpad",
+            create_slug="old-scratch",
+            episode_title="Old Scratchpad",
+            episode_summary="Early notes.",
+        )
+        _seed_turn(
+            settings,
+            art_dir,
+            person=merge_owner,
+            conversation_id="conv_new_primary",
+            text="Primary Database setup.",
+            offset_hours=-24.0,
+        )
+        r_new_p = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=merge_owner,
+            conversation_id="conv_new_primary",
+            turn_indices=[1],
+            topic_id=None,
+            create_title="Primary Database",
+            create_slug="db-main",
+            episode_title="Kickoff",
+            episode_summary="Primary setup.",
+        )
+        assert r_old_s.committed and r_new_p.committed and r_old_s.topic_id and r_new_p.topic_id
+        repo.merge_topics(
+            team_id=TEAM,
+            owner_scope_key=merge_owner,
+            source_topic_id=r_old_s.topic_id,
+            target_topic_id=r_new_p.topic_id,
+        )
+        # Ensure merged baseline has canonical summary (or clean a 3rd episode added after merge).
+        _seed_turn(
+            settings,
+            art_dir,
+            person=merge_owner,
+            conversation_id="conv_merge_ep3",
+            text="Temporary followup.",
+            offset_hours=-4.0,
+        )
+        r_m3 = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=merge_owner,
+            conversation_id="conv_merge_ep3",
+            turn_indices=[1],
+            topic_id=r_new_p.topic_id,
+            episode_title="Temporary",
+            episode_summary="Temporary note.",
+        )
+        assert r_m3.committed
+        pre_clean_m = ranker.rank(team_id=TEAM, owner_scope_key=merge_owner, query="primary database")
+        assert pre_clean_m.candidates and pre_clean_m.candidates[0].topic.topic_id == r_new_p.topic_id
+
+        sel_m, _ = select_conversation_turns(
+            cleanup_repo.person_turns(merge_owner, ["conv_merge_ep3"]),
+            limit_at=_iso(1),
+            selected_at=_iso(1),
+            excluded=("other",),
+        )
+        plan_m = HistoryCleanupPlanV1(
+            order_id=f"ord_m_{uuid4().hex[:8]}",
+            team_id=TEAM,
+            person_id=merge_owner,
+            actor_agent_id="lead_1",
+            actor_agent_type="TeamArchitect",
+            source_task_id="src_m",
+            authority_mode="agreement",
+            what="conversations",
+            created_at=_iso(0),
+            expires_at=_iso(24),
+            selected_at=_iso(1),
+            conversations=tuple(sel_m),
+        )
+        cleanup_repo.save_plan(plan_m, at=NOW)
+        cleanup_repo.start_deleting(plan_m.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+        cleanup_repo.delete_manager_records(plan_m, task_ids=[], turn_task_ids=["conv_merge_ep3_t1"])
+
+        after_m = repo.get_topic(team_id=TEAM, owner_scope_key=merge_owner, topic_id=r_new_p.topic_id)
+        assert after_m is not None
+        assert after_m.title == "Primary Database"
+        assert after_m.slug == "db-main"
+        post_clean_m = ranker.rank(team_id=TEAM, owner_scope_key=merge_owner, query="primary database")
+        assert post_clean_m.candidates and post_clean_m.candidates[0].topic.topic_id == r_new_p.topic_id
+        _seed_turn(
+            settings,
+            art_dir,
+            person=merge_owner,
+            conversation_id="conv_merge_ep4",
+            text="More db-main work.",
+            offset_hours=-1.0,
+        )
+        r_m4 = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=merge_owner,
+            conversation_id="conv_merge_ep4",
+            turn_indices=[1],
+            topic_id=None,
+            create_slug="db-main",
+            episode_summary="More notes.",
+        )
+        assert r_m4.committed and r_m4.topic_id == r_new_p.topic_id
