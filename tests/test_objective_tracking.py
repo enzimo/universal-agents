@@ -3820,3 +3820,253 @@ def test_c57_two_main_tasks_on_one_objective_keep_recorded_steps(
     plan_ids = [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items]
     assert t2_ids == ["a", "x", "y"]
     assert plan_ids == ["a", "x", "y"]
+
+
+def test_c59_set_step_dates_from_second_linked_main_task_survives_state_change_and_completion(
+    tmp_path: Path,
+) -> None:
+    """C59: set_step_dates from a second linked main task updates the calling task so dates survive state changes and completion."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_t1", "alice", conversation_id="conv_t1", bind=True)
+    set_agent_ref(_FakeAgent(manager))
+
+    created = _create_obj("Two Live Tasks Step Dates", creation_mode="promote_task")
+    obj_id = created["objective_id"]
+    plan_id = created["plan_id"]
+
+    # t1 records step a with expected_end 2027-01-01.
+    manager.upsert_execution_plan_item(
+        "task_t1",
+        step_id="a",
+        title="Step A",
+        rationale="Initial step A",
+        expected_end="2027-01-01",
+    )
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-01-01"
+
+    # t2 is a second live main task linked via link_incoming_task_to_objective (hydrating t2's own list).
+    _add_person_task(manager, "task_t2", "alice", conversation_id="conv_t2", bind=False)
+    linked = manager.objective_coordinator.link_incoming_task_to_objective("task_t2", obj_id)
+    assert linked is not None
+    assert (
+        manager.get_task_info("task_t2").task.execution_digest.plan_items[0].expected_end
+        == "2027-01-01"
+    )
+
+    # From t2, call set_step_dates(a, 2027-06-30): t2's own list and the plan must get 2027-06-30.
+    manager.task_state.current_in_progress_task_id = "task_t2"
+    bind_task("task_t2")
+    res = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        step_id="a",
+        expected_end="2027-06-30",
+    )
+    assert "error" not in res
+    assert res["step"]["expected_end"] == "2027-06-30"
+    assert (
+        manager.get_task_info("task_t2").task.execution_digest.plan_items[0].expected_end
+        == "2027-06-30"
+    )
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-06-30"
+
+    # t2 moves to IN_PROGRESS and then COMPLETED: each state change syncs t2's list to the plan;
+    # 2027-06-30 must stay on the plan throughout.
+    assert manager.update_main_task_state(
+        "task_t2", ProgressState.IN_PROGRESS, "2027-01-05T10:00:00+00:00"
+    )
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-06-30"
+
+    assert manager.update_main_task_state(
+        "task_t2", ProgressState.COMPLETED, "2027-01-05T10:05:00+00:00"
+    )
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-06-30"
+
+
+def test_c60_set_step_dates_rolls_back_step_when_recording_transaction_fails_or_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C60: If recording the Objective event/ledger entry fails or is refused after upsert, old dates are restored."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice", conversation_id="conv_c60", bind=True)
+    set_agent_ref(_FakeAgent(manager))
+
+    created = _create_obj("C60 Step Date Rollback", creation_mode="promote_task")
+    obj_id = created["objective_id"]
+    plan_id = created["plan_id"]
+
+    # Step starts with expected_start=None and expected_end='2027-01-01' so rollback tests both
+    # clearing a newly added start date (empty string) and restoring an existing end date.
+    manager.upsert_execution_plan_item(
+        "task_root",
+        step_id="step_a",
+        title="Step A",
+        rationale="Initial step",
+        expected_end="2027-01-01",
+    )
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_start is None
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-01-01"
+
+    emitted_tracking: list[dict[str, Any]] = []
+    real_emit = manager.objective_coordinator._emit_tracking_updated
+
+    def _recording_emit(objective: Any, *, summary: str, task_id: Any = None, user_visible: bool = True, details: Any = None) -> None:
+        emitted_tracking.append({"summary": summary, "details": dict(details or {})})
+        real_emit(objective, summary=summary, task_id=task_id, user_visible=user_visible, details=details)
+
+    monkeypatch.setattr(manager.objective_coordinator, "_emit_tracking_updated", _recording_emit)
+
+    # Case (a): recording transaction fails once ('database is locked').
+    real_change_obj_plan = manager.objective_repository.change_objective_plan
+    fail_once = {"remaining": 1}
+
+    def _locked_once(*args: Any, **kwargs: Any) -> Any:
+        if fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return real_change_obj_plan(*args, **kwargs)
+
+    monkeypatch.setattr(manager.objective_repository, "change_objective_plan", _locked_once)
+
+    ver_before_a = _ver(manager, obj_id)
+    failed_a = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=ver_before_a,
+        step_id="step_a",
+        expected_start="2027-02-01",
+        expected_end="2027-06-30",
+    )
+    assert failed_a["error_code"] == "save_failed"
+    assert failed_a["retryable"] is True
+
+    # Both the live task and the plan store must be back at the old dates with no event/ledger entry.
+    task_item_after_fail = manager.get_task_info("task_root").task.execution_digest.plan_items[0]
+    plan_item_after_fail = manager.plan_coordinator.get_plan(plan_id).plan_items[0]
+    assert task_item_after_fail.expected_start is None
+    assert task_item_after_fail.expected_end == "2027-01-01"
+    assert plan_item_after_fail.expected_start is None
+    assert plan_item_after_fail.expected_end == "2027-01-01"
+    assert not any(
+        ev.details.get("tracking_action") == "set_step_dates"
+        for ev in manager.objective_coordinator.get_objective(obj_id).event_log
+    )
+    assert emitted_tracking == []
+
+    # Identical retry succeeds and writes the new dates with one event, one ledger entry, and one activity event.
+    retry_a = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=ver_before_a,
+        step_id="step_a",
+        expected_start="2027-02-01",
+        expected_end="2027-06-30",
+    )
+    assert "error" not in retry_a
+    assert retry_a["step"]["expected_start"] == "2027-02-01"
+    assert retry_a["step"]["expected_end"] == "2027-06-30"
+    assert manager.get_task_info("task_root").task.execution_digest.plan_items[0].expected_start == "2027-02-01"
+    assert manager.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end == "2027-06-30"
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_start == "2027-02-01"
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-06-30"
+
+    step_date_events = [
+        ev
+        for ev in manager.objective_coordinator.get_objective(obj_id).event_log
+        if ev.details.get("tracking_action") == "set_step_dates"
+    ]
+    assert len(step_date_events) == 1
+    assert step_date_events[0].details["expected_start"] == "2027-02-01"
+    assert step_date_events[0].details["expected_end"] == "2027-06-30"
+    with sqlite3.connect(manager.db_path) as conn:
+        ledger_rows = conn.execute(
+            "SELECT change_type, changed_fields FROM change_ledger "
+            "WHERE record_kind = 'objective' AND record_key = ? ORDER BY position",
+            (obj_id,),
+        ).fetchall()
+    step_ledger_rows = [
+        row
+        for row in ledger_rows
+        if row[0] == "change" and json.loads(row[1]) == [f"plan_steps:{plan_id}:step_a"]
+    ]
+    assert len(step_ledger_rows) == 1
+    assert len(emitted_tracking) == 1
+    assert emitted_tracking[0]["details"]["tracking_action"] == "set_step_dates"
+
+    # Case (b): Objective title changes between check_objective_change and change_objective_plan.
+    # Reply says 'changed since you read it, so nothing was changed', and old dates are restored.
+    ver_before_b = _ver(manager, obj_id)
+    title_mutated = {"done": False}
+
+    def _mutate_title_before_record(*args: Any, **kwargs: Any) -> Any:
+        if not title_mutated["done"]:
+            title_mutated["done"] = True
+
+            def _rename(stored: Any) -> bool:
+                stored.title = "Renamed Concurrently"
+                return True
+
+            manager.objective_coordinator.change_objective(obj_id, _rename)
+        return real_change_obj_plan(*args, **kwargs)
+
+    monkeypatch.setattr(manager.objective_repository, "change_objective_plan", _mutate_title_before_record)
+
+    refused_b = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=ver_before_b,
+        step_id="step_a",
+        expected_start="2027-03-01",
+        expected_end="2027-07-15",
+    )
+    assert refused_b["error_code"] == "changed_since_read"
+    assert "nothing was changed" in refused_b["error"].lower()
+    assert manager.get_task_info("task_root").task.execution_digest.plan_items[0].expected_start == "2027-02-01"
+    assert manager.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end == "2027-06-30"
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_start == "2027-02-01"
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-06-30"
+
+    # Rollback failure itself logs an error with ids without masking the save_failed reply.
+    real_upsert = manager.objective_coordinator.operations.upsert_execution_plan_item
+    upsert_calls = {"count": 0}
+
+    def _fail_second_upsert(*args: Any, **kwargs: Any) -> Any:
+        upsert_calls["count"] += 1
+        if upsert_calls["count"] == 2:
+            raise RuntimeError("rollback disk error")
+        return real_upsert(*args, **kwargs)
+
+    def _always_locked(*_args: Any, **_kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    from dataclasses import replace as _dc_replace
+
+    monkeypatch.setattr(
+        manager.objective_coordinator,
+        "operations",
+        _dc_replace(
+            manager.objective_coordinator.operations,
+            upsert_execution_plan_item=_fail_second_upsert,
+        ),
+    )
+    monkeypatch.setattr(manager.objective_repository, "change_objective_plan", _always_locked)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        failed_rollback = _track(
+            "set_step_dates",
+            objective_id=obj_id,
+            expected_version=_ver(manager, obj_id),
+            step_id="step_a",
+            expected_end="2027-08-01",
+        )
+    assert failed_rollback["error_code"] == "save_failed"
+    assert any(
+        "objective_step_date_rollback_failed" in rec.message
+        and obj_id in rec.message
+        and plan_id in rec.message
+        and "step_a" in rec.message
+        for rec in caplog.records
+    )
