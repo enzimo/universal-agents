@@ -43,6 +43,7 @@ from custom_agents.context_engine.topic_state import (
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.dream_cue_learning import (
+    MAX_DREAM_REDACTION_CHARS,
     harvest_word_cues,
     is_secret_key_name,
     quantize_embedding_int8,
@@ -120,7 +121,12 @@ _CLAUSE_SPLIT_RE = re.compile(
     r"\s+(?:and|but)\s+(?=(?:we\s+|i\s+|let['’]s\s+|please\s+)?(?:switch|chang|updat|mov|migrat|revert|us|keep|adopt|drop|cancel|retract|withdraw|don['’]t|do\s+not|will\s+not|won['’]t|can['’]t|cannot|shouldn['’]t|never\s+use|no\s+longer|stop\s+using|decided|going\s+forward|set\s+|[A-Za-z][A-Za-z0-9_.-]{1,48}\s+from\s+|[A-Za-z][A-Za-z0-9_.-]{1,48}\s+for\s+))|"
     r",\s+(?=(?:i|we|you|he|she|they|let['’]s|please|so)\b))"
 )
-_REASON_TAIL_RE = re.compile(r"(?i)\b(?:because|since|as\s+we|due\s+to)\b.*$")
+_REASON_TAIL_RE = re.compile(r"(?i)\s+(?:because|since|so\s+that|as\s+it|as\s+we|due\s+to)\b.*$")
+_TIME_TAIL_RE = re.compile(
+    r"(?i)(?:\s+(?:until\s+[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+)?|for\s+now|going\s+forward|"
+    r"anymore|any\s+more|any\s+longer|right\s+now|at\s+the\s+moment|from\s+now\s+on))\s*$"
+)
+_CONTRAST_NOT_TAIL_RE = re.compile(r"(?i),\s+not\s+[^\n.,;!?]{1,60}\s*$")
 _NEGATION_BEFORE_VERB_RE = re.compile(
     r"(?i)\b(?:not|never|no\s+longer|don['’]t|do\s+not|won['’]t|will\s+not|can['’]t|cannot|"
     r"shouldn['’]t|should\s+not|wouldn['’]t|would\s+not|didn['’]t|did\s+not|against)\b"
@@ -172,25 +178,40 @@ _EPHEMERAL_UTTERANCES = frozenset(
 )
 
 _POSITIVE_OPENING = (
-    r"(?:(?:(?:we|i)\s+(?:will|shall|decided\s+to|agreed\s+to|chose\s+to|plan\s+to)|"
-    r"we['’]ll|i['’]ll|let['’]s|please|"
-    r"(?:going\s+forward|decision)\s*[:,]?\s*(?:(?:we\s+will|we['’]ll|let['’]s)\s+)?)\s+)?"
+    r"(?:(?:(?:we|i)\s+(?:will|shall|are\s+going\s+to|am\s+going\s+to|decided\s+to|agreed\s+to|chose\s+to|plan\s+to)|"
+    r"we['’]re\s+going\s+to|i['’]m\s+going\s+to|we['’]ll|i['’]ll|let['’]s|please|"
+    r"(?:going\s+forward|decision)\s*[:,]?\s*(?:(?:we\s+will|we['’]ll|we['’]re\s+going\s+to|we\s+are\s+going\s+to|let['’]s)\s+)?)\s+)?"
 )
-_VAL_ATOM = r"(?:(?!\b(?:and|but|or|if|unless|when|while|because|since|so|then|although|though)\b)[^\n.,;!?])+"
+# Allow dots inside values when followed by an alphanumeric char (e.g. 'MySQL 8.4', '3.5', 'v1.2').
+_VAL_ATOM = r"(?:(?!\b(?:and|but|or|if|unless|when|while|because|since|so|then|although|though)\b)(?:[^\n.,;!?]|\.(?=[A-Za-z0-9])))+"
 
 _UNICODE_EXPLICIT_TOPIC_RE = re.compile(
     r"(?:^|\n)\s*(?:topic|workstream|project|service|component)\s*[:=]\s*([^\n,;!?]{2,80})",
     re.IGNORECASE,
 )
-_RETRACTION_RE = re.compile(
-    r"(?i)(?:^|(?:we|i)\s+(?:decided\s+not\s+to|agreed\s+not\s+to|will\s+not|won['’]t|can['’]t|cannot|"
+# Double-negation keep-decision guard (e.g. "We decided not to drop Postgres", "We won't drop Postgres").
+_KEEP_NEGATED_CANCEL_RE = re.compile(
+    r"(?i)^(?:(?:we|i)\s+(?:decided\s+not\s+to|agreed\s+not\s+to|will\s+not|won['’]t|can['’]t|cannot|"
+    r"shouldn['’]t|should\s+not|don['’]t\s+want\s+to|do\s+not\s+want\s+to|don['’]t|do\s+not|never|"
+    r"did\s+not|didn['’]t|are\s+not\s+going\s+to|aren['’]t\s+going\s+to)|"
+    r"let['’]s\s+not|please\s+(?:don['’]t|do\s+not))\s+"
+    r"(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|abandon(?:ed)?)\b"
+)
+# Strictly anchored cancel rule: positive cancel verb with positive allow-listed opening,
+# OR negated 'use' / 'stop using' with allow-listed first-person/imperative opening.
+_POSITIVE_CANCEL_RE = re.compile(
+    r"(?i)^(?:(?:(?:we|i)\s+(?:(?:will|shall|are\s+going\s+to|decided\s+to|agreed\s+to|have)\s+)?|"
+    r"we['’]re\s+going\s+to|we['’]ll|i['’]ll|let['’]s|please|"
+    r"(?:going\s+forward|decision)\s*[:,]?\s*)?"
+    r"(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|abandon(?:ed)?|never\s+mind))\s+"
+    r"([^\n,;!?]{2,140})$"
+)
+_NEGATED_USE_CANCEL_RE = re.compile(
+    r"(?i)^(?:(?:(?:we|i)\s+(?:decided\s+not\s+to|agreed\s+not\s+to|will\s+not|won['’]t|can['’]t|cannot|"
     r"shouldn['’]t|should\s+not|don['’]t\s+want\s+to|do\s+not\s+want\s+to|are\s+not\s+going\s+to|"
-    r"don['’]t|do\s+not|never|no\s+longer|stopped|have)?\s*|please\s+|let['’]s\s+(?:not\s+)?)"
-    r"\b(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|"
-    r"abandon(?:ed)?|never\s+mind|"
-    r"(?:decided\s+not\s+to|will\s+not|won['’]t|can['’]t|cannot|shouldn['’]t|should\s+not|"
-    r"don['’]t\s+want\s+to|do\s+not\s+want\s+to|are\s+not\s+going\s+to|don['’]t|do\s+not|"
-    r"never|no\s+longer)\s+use|stop(?:ped)?\s+using)\s+([^\n.,;!?]{2,140})"
+    r"aren['’]t\s+going\s+to|don['’]t|do\s+not|never|no\s+longer)|"
+    r"let['’]s\s+not|please\s+(?:don['’]t|do\s+not)|don['’]t|do\s+not|never|no\s+longer)\s+use|"
+    r"(?:(?:we|i|let['’]s|please)\s+)?stop(?:ped)?\s+using)\s+([^\n,;!?]{2,140})$"
 )
 _REVERT_TO_RE = re.compile(
     rf"(?i)^(?:(?:we|i|let['’]s|please)\s+)?revert(?:ed|ing)?\s+(?:back\s+)?to\s+({_VAL_ATOM})$"
@@ -373,9 +394,9 @@ def _clean_user_text(turn: Mapping[str, Any]) -> str:
     raw = extract_person_authored_text(turn)
     if not raw:
         raw = strip_recall_loop_fences(str(turn.get("problem_text") or ""))
-    # Redact credentials once before segmentation, summarization, decision extraction, or embeddings,
-    # while preserving line boundaries so explicit 'topic: ...' headers stay intact.
-    redacted = redact_dream_text(str(raw or ""))
+    # Cap raw length before redaction and redact credentials once while preserving line boundaries.
+    bounded = str(raw or "")[:MAX_DREAM_REDACTION_CHARS]
+    redacted = redact_dream_text(bounded)
     lines = [" ".join(line.split()) for line in redacted.splitlines()]
     return "\n".join(line for line in lines if line).strip()
 
@@ -586,15 +607,23 @@ def _extract_turn_decisions(
             return best_key, active_by_key[best_key]
         return None, None
 
-    def _resolve_positive_choice_key(choice_text: str, *, fallback_key: Optional[str] = None) -> Optional[str]:
-        matched_key, _ = _match_active_decision_key(choice_text)
-        if matched_key is not None:
-            return matched_key
+    def _resolve_positive_choice_key(
+        choice_text: str,
+        *,
+        fallback_key: Optional[str] = None,
+        require_exact_subset: bool = False,
+    ) -> Optional[str]:
         choice_tokens = _content_tokens(choice_text)
+        if not require_exact_subset:
+            matched_key, _ = _match_active_decision_key(choice_text)
+            if matched_key is not None:
+                return matched_key
         if choice_tokens:
             best_hist_key: Optional[str] = None
             best_overlap = 0
             for dkey in sorted(key_history):
+                if require_exact_subset and not choice_tokens.issubset(key_history[dkey]):
+                    continue
                 overlap = len(choice_tokens & key_history[dkey])
                 if overlap > best_overlap:
                     best_overlap = overlap
@@ -613,6 +642,17 @@ def _extract_turn_decisions(
         prior_tokens = _content_tokens(prior)
         return choice_tokens.issubset(prior_tokens)
 
+    def _normalize_clause(raw_clause: str) -> str:
+        c = raw_clause.strip(" .,;:")
+        if not c:
+            return ""
+        # Strip trailing reasons ('because ...', 'since ...', 'so that ...'), contrastive ', not X',
+        # and temporal tails ('until Friday', 'for now', 'anymore') before matching.
+        c = _REASON_TAIL_RE.sub("", c).strip(" .,;:")
+        c = _CONTRAST_NOT_TAIL_RE.sub("", c).strip(" .,;:")
+        c = _TIME_TAIL_RE.sub("", c).strip(" .,;:")
+        return c
+
     for raw_sentence in _SENTENCE_BREAK_RE.split(user_text):
         sent = raw_sentence.strip()
         if not sent:
@@ -630,14 +670,24 @@ def _extract_turn_decisions(
         prev_clause_was_change = False
         prev_clause_was_use_for = False
         for raw_clause in _CLAUSE_SPLIT_RE.split(sent):
-            clause = raw_clause.strip(" .,;:")
-            if not clause:
+            raw_c = raw_clause.strip(" .,;:")
+            if not raw_c:
                 continue
             if (
-                _INTERROGATIVE_START_RE.match(clause)
-                or _CONDITIONAL_START_RE.match(clause)
-                or _CONDITIONAL_TAIL_RE.search(clause)
+                _INTERROGATIVE_START_RE.match(raw_c)
+                or _CONDITIONAL_START_RE.match(raw_c)
+                or _CONDITIONAL_TAIL_RE.search(raw_c)
             ):
+                prev_clause_was_change = False
+                prev_clause_was_use_for = False
+                continue
+            clause = _normalize_clause(raw_c)
+            if not clause:
+                continue
+
+            # 0. Keep-decision guard: negating a cancel verb ('decided not to drop', "won't drop",
+            # 'will not cancel', 'never dropped', "can't drop", "don't want to abandon") keeps the decision!
+            if _KEEP_NEGATED_CANCEL_RE.match(clause):
                 prev_clause_was_change = False
                 prev_clause_was_use_for = False
                 continue
@@ -649,7 +699,9 @@ def _extract_turn_decisions(
                 prev_clause_was_use_for = False
                 val = rev_match.group(1).strip(" .,;:")
                 if val and not _contains_redacted_marker(val):
-                    dkey = _resolve_positive_choice_key(val, fallback_key=last_retracted_key)
+                    dkey = _resolve_positive_choice_key(
+                        val, fallback_key=last_retracted_key, require_exact_subset=True
+                    )
                     if dkey is not None:
                         if not _already_active_choice(dkey, val):
                             dtext = f"Use {val} for {dkey}" if dkey != normalize_dream_slug(val, fallback="") else f"Use {val}"
@@ -662,13 +714,14 @@ def _extract_turn_decisions(
                             _emit(key=dkey, text=dtext, action=act)
                 continue
 
-            # 2. Retraction / negation cues: cancel ONLY when the object matches an active key or value with nothing left over.
+            # 2. Strictly anchored cancel / negated-'use' rules: cancel ONLY when the object matches
+            # an active key or value with nothing else left over.
             if not _DROP_IDIOM_RE.search(clause):
-                ret_match = _RETRACTION_RE.search(clause)
-                if ret_match:
+                cancel_match = _POSITIVE_CANCEL_RE.match(clause) or _NEGATED_USE_CANCEL_RE.match(clause)
+                if cancel_match:
                     prev_clause_was_change = False
                     prev_clause_was_use_for = False
-                    frag = ret_match.group(1).strip(" .,;:")
+                    frag = cancel_match.group(1).strip(" .,;:")
                     matched_key, matched_text = _match_retraction_target(frag)
                     if matched_key is not None and matched_text is not None:
                         last_retracted_key = matched_key
@@ -676,7 +729,7 @@ def _extract_turn_decisions(
                             key=matched_key,
                             text=f"Retract {matched_text}",
                             action="retract",
-                            retraction_reason=clause[:180],
+                            retraction_reason=raw_c[:180],
                             target_text=matched_text,
                         )
                     # Never emit or store a retraction that matches no active decision.
@@ -715,7 +768,9 @@ def _extract_turn_decisions(
                     new_val = use_inst_match.group(1).strip(" .,;:")
                     old_frag = use_inst_match.group(2).strip(" .,;:")
                 if new_val and not _contains_redacted_marker(new_val):
-                    matched_key = _resolve_positive_choice_key(old_frag, fallback_key=last_retracted_key)
+                    matched_key = _resolve_positive_choice_key(
+                        old_frag, fallback_key=last_retracted_key, require_exact_subset=True
+                    )
                     if matched_key is not None:
                         dkey = matched_key
                         dtext = f"Use {new_val} for {dkey}"
@@ -759,12 +814,14 @@ def _extract_turn_decisions(
             prev_clause_was_use_for = False
 
             # 6. Bare "switch to <X>" / "let's use <X>" (without "for <Y>" or "instead of <old>"):
-            # Only emit when linked to an active/historical decision key; never create an ambiguous orphan key.
+            # Only emit when <X> has nothing left over outside a linked active/historical decision key.
             sw_match = _SWITCH_OR_LETS_USE_RE.match(clause)
             if sw_match:
                 val = sw_match.group(1).strip(" .,;:")
                 if val and not _contains_redacted_marker(val) and not _NEGATION_BEFORE_VERB_RE.search(val):
-                    matched_key = _resolve_positive_choice_key(val, fallback_key=last_retracted_key)
+                    matched_key = _resolve_positive_choice_key(
+                        val, fallback_key=last_retracted_key, require_exact_subset=True
+                    )
                     if matched_key is not None and not _already_active_choice(matched_key, val):
                         dtext = f"Use {val} for {matched_key}"
                         prior = active_by_key.get(matched_key)
@@ -777,7 +834,7 @@ def _extract_turn_decisions(
                 continue
 
             # 7. Free-form "we decided to ..." / "decision: ..." / "going forward ...":
-            # Only replace an existing key when the statement explicitly gives a value choice for that key.
+            # Replace an existing key ONLY when nothing but the new value (and optionally the key) is left over.
             dec_match = _DECISION_PREFIX_RE.match(clause)
             if dec_match:
                 stmt = dec_match.group(1).strip(" .,;:")
@@ -786,18 +843,25 @@ def _extract_turn_decisions(
                     first_word = raw_words[0] if raw_words else ""
                     matched_key: Optional[str] = None
                     if first_word in _POSITIVE_CHOICE_VERBS:
-                        matched_key = _resolve_positive_choice_key(stmt, fallback_key=last_retracted_key)
+                        matched_key = _resolve_positive_choice_key(
+                            stmt, fallback_key=last_retracted_key, require_exact_subset=True
+                        )
                         if matched_key is not None and _already_active_choice(matched_key, stmt):
                             continue
                     if matched_key is None:
                         stmt_toks = [t for t in tokenize_dream_text(stmt) if t not in _DECISION_KEY_IGNORE_VERBS]
-                        if first_word and first_word not in _POSITIVE_CHOICE_VERBS and len(stmt_toks) >= 2:
+                        if len(stmt_toks) >= 2 and (
+                            first_word not in _POSITIVE_CHOICE_VERBS or stmt_toks[0] in active_by_key
+                        ):
                             matched_key = normalize_dream_slug(f"{stmt_toks[0]}-{stmt_toks[1]}", fallback="decision")
                         else:
                             matched_key = normalize_dream_slug(stmt_toks[0] if stmt_toks else stmt, fallback="decision")
-                        # Avoid accidentally colliding with an existing active decision key from a free-form action.
-                        if matched_key in active_by_key and first_word not in _POSITIVE_CHOICE_VERBS:
-                            matched_key = normalize_dream_slug(f"{first_word}-{matched_key}", fallback="decision")
+                        # Never overwrite an existing active decision key with an unrelated free-form sentence.
+                        if matched_key in active_by_key:
+                            extra_slug = "-".join(stmt_toks[:2]) if len(stmt_toks) >= 2 else f"{first_word}-{matched_key}"
+                            matched_key = normalize_dream_slug(extra_slug, fallback="decision")
+                            if matched_key in active_by_key:
+                                matched_key = normalize_dream_slug(f"{first_word}-{matched_key}", fallback="decision")
                     if not _is_secret_decision_key(matched_key):
                         prior = active_by_key.get(matched_key)
                         act = (
@@ -843,6 +907,8 @@ def _extract_open_loops(user_text: str) -> list[str]:
 def _extract_raw_citations(
     conversation_id: str,
     turns: Sequence[Mapping[str, Any]],
+    *,
+    cleaned_texts: Optional[Mapping[int, str]] = None,
 ) -> ExtractedCitations:
     turn_indices: set[int] = set()
     artifact_paths: list[str] = []
@@ -859,7 +925,7 @@ def _extract_raw_citations(
                 path = str(art.get("storage_path") or art.get("path") or "").strip()
                 if path and path not in artifact_paths:
                     artifact_paths.append(path)
-        text = _clean_user_text(turn)
+        text = cleaned_texts[t_idx] if (cleaned_texts is not None and t_idx in cleaned_texts) else _clean_user_text(turn)
         for m in _CITE_TURN_RE.finditer(text):
             turn_indices.add(int(m.group(1)))
         for m in _CITE_OBJ_RE.finditer(text):
@@ -932,8 +998,8 @@ def _resolve_turn_segment_key(
     owner_scope_key: str,
     thread: Mapping[str, Any],
     thread_tags: Sequence[str],
-) -> tuple[str, str]:
-    """Resolve ``(topic_key, display_title)`` for one substantive turn by deterministic priority."""
+) -> tuple[str, str, bool]:
+    """Resolve ``(topic_key, display_title, is_explicit)`` for one substantive turn by deterministic priority."""
 
     t_idx = int(turn.get("turn_index") or 0)
 
@@ -941,14 +1007,14 @@ def _resolve_turn_segment_key(
     for raw_tag in turn_tags:
         clean = redact_dream_text(str(raw_tag or "")).strip()
         if clean and not _contains_redacted_marker(clean) and clean.casefold() not in _GENERIC_TAGS:
-            return normalize_dream_slug(clean), clean
+            return normalize_dream_slug(clean), clean, True
 
     # Priority 2: Unicode-aware explicit "topic:/workstream:/project:/service:" header on the turn itself.
     hdr = _UNICODE_EXPLICIT_TOPIC_RE.search(user_text)
     if hdr:
         raw_title = hdr.group(1).strip(" .,;:-")
         if raw_title and not _contains_redacted_marker(raw_title):
-            return normalize_dream_slug(raw_title), raw_title
+            return normalize_dream_slug(raw_title), raw_title, True
 
     # Priority 3a: Compacted StructuredTopicCheckpoint topic covering turn_index.
     if checkpoint is not None and checkpoint.topics:
@@ -968,7 +1034,7 @@ def _resolve_turn_segment_key(
                     and not _contains_redacted_marker(raw_ck_key)
                     and not _contains_redacted_marker(raw_ck_title)
                 ):
-                    return normalize_dream_slug(raw_ck_key), raw_ck_title
+                    return normalize_dream_slug(raw_ck_key), raw_ck_title, False
 
     # Priority 3b: Deterministic explicit topic extraction from topic_state on redacted text only.
     redacted_turn_view = {
@@ -979,7 +1045,7 @@ def _resolve_turn_segment_key(
     }
     ts_key = extract_topic_key(redacted_turn_view, turn_tags=turn_tags, known_topics=list(open_segments.keys()))
     if ts_key and ts_key != DEFAULT_TOPIC_KEY and not _is_secret_decision_key(ts_key):
-        return normalize_dream_slug(ts_key), ts_key.replace("-", " ").title()
+        return normalize_dream_slug(ts_key), ts_key.replace("-", " ").title(), False
 
     # Priority 4a: Lexical overlap against already-open segments in this conversation.
     turn_tokens = set(tokenize_dream_text(user_text))
@@ -992,7 +1058,7 @@ def _resolve_turn_segment_key(
                 best_jac = jac
                 best_seg = skey
         if best_seg is not None:
-            return best_seg, best_seg.replace("-", " ").title()
+            return best_seg, best_seg.replace("-", " ").title(), False
 
     # Priority 4b: Existing owner topic match via DreamRecallRanker.
     if turn_tokens:
@@ -1004,20 +1070,20 @@ def _resolve_turn_segment_key(
         )
         if recall.candidates and recall.candidates[0].bm25_score >= ATTACH_BM25_THRESHOLD:
             top_topic = recall.candidates[0].topic
-            return top_topic.slug, top_topic.title
+            return top_topic.slug, top_topic.title, False
 
     # Priority 5: Thread-level domain tag or redacted normalized subject_preview.
     for raw_tag in thread_tags:
         clean = redact_dream_text(str(raw_tag or "")).strip()
         if clean and not _contains_redacted_marker(clean) and clean.casefold() not in _GENERIC_TAGS:
-            return normalize_dream_slug(clean), clean
+            return normalize_dream_slug(clean), clean, False
     subj = redact_dream_text(str(thread.get("subject_preview") or "")).strip()
     subj_no_marker = re.sub(r"(?i)\[redacted\]", "", subj).strip(" .,;:-")
     if subj and subj_no_marker:
-        return normalize_dream_slug(subj_no_marker), subj[:80]
+        return normalize_dream_slug(subj_no_marker), subj[:80], False
     first_toks = [t for t in tokenize_dream_text(user_text) if t != "redacted"][:4]
     fallback_title = " ".join(first_toks) if first_toks else "general"
-    return normalize_dream_slug(fallback_title), fallback_title
+    return normalize_dream_slug(fallback_title), fallback_title, False
 
 
 def _build_deterministic_episode_summary(
@@ -1026,16 +1092,19 @@ def _build_deterministic_episode_summary(
     turns: Sequence[Mapping[str, Any]],
     tainted: bool,
     decisions: Sequence[ExtractedDecision],
+    cleaned_texts: Optional[Mapping[int, str]] = None,
 ) -> str:
     """Build a concise deterministic episode summary from redacted text without copying tainted assistant output."""
 
     snippets: list[str] = []
     for turn in turns[:6]:
-        u_txt = _clean_user_text(turn)
+        t_idx = int(turn.get("turn_index") or 0)
+        u_txt = cleaned_texts[t_idx] if (cleaned_texts is not None and t_idx in cleaned_texts) else _clean_user_text(turn)
         if u_txt:
             snippets.append(u_txt[:140])
         if not tainted:
-            ans = redact_dream_text(strip_recall_loop_fences(str(turn.get("turn_summary_text") or ""))).strip()
+            raw_ans = strip_recall_loop_fences(str(turn.get("turn_summary_text") or ""))[:MAX_DREAM_REDACTION_CHARS]
+            ans = redact_dream_text(raw_ans).strip()
             ans = " ".join(ans.split())
             if ans and ans not in snippets:
                 snippets.append(ans[:120])
@@ -1110,6 +1179,7 @@ class DreamConsolidationRuntime:
         team_id: str,
         owner_scope_key: str,
         segment: ExtractedDreamSegment,
+        explicit_heading: bool = False,
     ) -> Optional[DreamTopicRecord]:
         """Attach-or-create resolver with redirect resolution and deterministic tie-breaking."""
 
@@ -1152,6 +1222,11 @@ class DreamConsolidationRuntime:
                     return aliased
             if alias_rec.canonical_tag in by_slug:
                 return by_slug[alias_rec.canonical_tag]
+
+        # When the person supplied an explicit topic heading or domain turn tag, never hijack
+        # it into an unrelated topic via BM25 ranking — create the named topic cleanly instead.
+        if explicit_heading:
+            return None
 
         # 3. Ranker match (BM25 >= threshold OR distinctive tag overlap >= 1) with deterministic tie-break.
         if not existing_topics:
@@ -1460,17 +1535,13 @@ class DreamConsolidationRuntime:
             return merged, True
         return None, False
 
-    def _apply_explicit_topic_merges(
+    def _collect_explicit_topic_directives(
         self,
-        *,
-        team_id: str,
-        owner_scope_key: str,
         user_text: str,
-        now_utc: str,
-    ) -> int:
-        """Apply explicit 'merge topic <old> into <new>' / 'rename topic <old> to <new>' directives."""
+    ) -> list[tuple[Literal["merge", "rename"], str, str, str]]:
+        """Parse explicit 'merge topic <old> into <new>' / 'rename topic <old> to <new>' directives."""
 
-        merged_count = 0
+        directives: list[tuple[Literal["merge", "rename"], str, str, str]] = []
         for raw_sentence in _SENTENCE_BREAK_RE.split(user_text):
             sent = raw_sentence.strip(" .,;:")
             if not sent or sent.endswith("?") or _CONDITIONAL_START_RE.match(sent) or _CONDITIONAL_TAIL_RE.search(sent):
@@ -1478,12 +1549,36 @@ class DreamConsolidationRuntime:
             m = _EXPLICIT_TOPIC_MERGE_RE.match(sent)
             if not m:
                 continue
-            raw_src = (m.group(1) or m.group(3) or "").strip(" .,;:'\"")
-            raw_dst = (m.group(2) or m.group(4) or "").strip(" .,;:'\"")
+            if m.group(1) and m.group(2):
+                kind: Literal["merge", "rename"] = "merge"
+                raw_src = m.group(1).strip(" .,;:'\"")
+                raw_dst = m.group(2).strip(" .,;:'\"")
+            else:
+                kind = "rename"
+                raw_src = str(m.group(3) or "").strip(" .,;:'\"")
+                raw_dst = str(m.group(4) or "").strip(" .,;:'\"")
             src_slug = normalize_dream_slug(raw_src, fallback="")
             dst_slug = normalize_dream_slug(raw_dst, fallback="")
             if not src_slug or not dst_slug or src_slug == dst_slug:
                 continue
+            if _contains_redacted_marker(raw_src) or _contains_redacted_marker(raw_dst):
+                continue
+            directives.append((kind, src_slug, raw_dst, dst_slug))
+        return directives
+
+    def _apply_explicit_topic_directives(
+        self,
+        *,
+        team_id: str,
+        owner_scope_key: str,
+        conversation_id: str,
+        directives: Sequence[tuple[Literal["merge", "rename"], str, str, str]],
+        now_utc: str,
+    ) -> int:
+        """Apply collected untainted merge/rename directives in turn order AFTER batch segments commit."""
+
+        merged_count = 0
+        for kind, src_slug, raw_dst, dst_slug in directives:
             topics = self._repo.list_topics(
                 team_id=team_id,
                 owner_scope_key=owner_scope_key,
@@ -1491,9 +1586,42 @@ class DreamConsolidationRuntime:
                 limit=500,
             )
             by_slug = {t.slug: t for t in topics}
-            src_topic = by_slug.get(src_slug)
-            dst_topic = by_slug.get(dst_slug)
-            if src_topic is not None and dst_topic is not None and src_topic.topic_id != dst_topic.topic_id:
+
+            def _lookup(slug: str) -> Optional[DreamTopicRecord]:
+                if slug in by_slug:
+                    return by_slug[slug]
+                alias = self._repo.resolve_tag_alias(
+                    team_id=team_id, owner_scope_key=owner_scope_key, alias_tag=slug
+                )
+                if alias is not None and alias.topic_id:
+                    cand = self._repo.get_topic(
+                        team_id=team_id,
+                        owner_scope_key=owner_scope_key,
+                        topic_id=alias.topic_id,
+                        resolve_redirect=True,
+                    )
+                    if cand is not None and cand.status in {"active", "dormant"}:
+                        return cand
+                return None
+
+            src_topic = _lookup(src_slug)
+            dst_topic = _lookup(dst_slug)
+            if src_topic is None:
+                self._logger.info(
+                    "event=dream_topic_directive_source_not_found kind=%s team_id=%s conversation_id=%s",
+                    kind,
+                    team_id,
+                    conversation_id,
+                )
+                continue
+            if kind == "merge":
+                if dst_topic is None or src_topic.topic_id == dst_topic.topic_id:
+                    self._logger.info(
+                        "event=dream_topic_merge_target_not_found team_id=%s conversation_id=%s",
+                        team_id,
+                        conversation_id,
+                    )
+                    continue
                 self._repo.merge_topics(
                     team_id=team_id,
                     owner_scope_key=owner_scope_key,
@@ -1502,6 +1630,25 @@ class DreamConsolidationRuntime:
                     now_utc=now_utc,
                 )
                 merged_count += 1
+            else:
+                if dst_topic is not None and dst_topic.topic_id != src_topic.topic_id:
+                    self._repo.merge_topics(
+                        team_id=team_id,
+                        owner_scope_key=owner_scope_key,
+                        source_topic_id=src_topic.topic_id,
+                        target_topic_id=dst_topic.topic_id,
+                        now_utc=now_utc,
+                    )
+                    merged_count += 1
+                else:
+                    self._repo.rename_topic(
+                        team_id=team_id,
+                        owner_scope_key=owner_scope_key,
+                        topic_id=src_topic.topic_id,
+                        new_title=raw_dst,
+                        new_slug=dst_slug,
+                        now_utc=now_utc,
+                    )
         return merged_count
 
     def consolidate_owner(
@@ -1640,18 +1787,24 @@ class DreamConsolidationRuntime:
                             if extracted_tt:
                                 turn_tags_map[t_idx] = extracted_tt
 
-                    # Filter eligible substantive vs ephemeral turns in this conversation.
+                    # Filter eligible substantive vs ephemeral turns, redacting each turn ONCE and caching.
                     conv_turns = sorted(by_conv[cid], key=lambda t: int(t.get("turn_index") or 0))
                     substantive_turns: list[dict[str, Any]] = []
                     eligible_turns: list[dict[str, Any]] = []
                     ephemeral_turn_indices: list[int] = []
+                    cleaned_texts: dict[int, str] = {}
                     for turn in conv_turns:
                         t_idx = int(turn.get("turn_index") or 0)
                         if not is_eligible_dream_turn(turn, thread=thread):
                             turns_skipped_ineligible += 1
                             continue
                         eligible_turns.append(turn)
-                        if is_ephemeral_chatter_turn(turn, turn_tags=turn_tags_map.get(t_idx, ())):
+                        u_clean = _clean_user_text(turn)
+                        cleaned_texts[t_idx] = u_clean
+                        if is_ephemeral_chatter_turn(
+                            {**turn, "problem_text": u_clean},
+                            turn_tags=turn_tags_map.get(t_idx, ()),
+                        ):
                             if t_idx > 0:
                                 ephemeral_turn_indices.append(t_idx)
                             continue
@@ -1688,26 +1841,27 @@ class DreamConsolidationRuntime:
                         batch_turns=eligible_turns,
                     )
 
-                    # Apply explicit user merge/rename directives before segmenting substantive turns.
+                    # Collect explicit merge/rename directives strictly from UNTAINTED turns in turn order,
+                    # to be applied AFTER this batch's segments commit.
+                    pending_directives: list[tuple[Literal["merge", "rename"], str, str, str]] = []
                     for turn in substantive_turns:
-                        topics_merged += self._apply_explicit_topic_merges(
-                            team_id=clean_team,
-                            owner_scope_key=clean_owner,
-                            user_text=_clean_user_text(turn),
-                            now_utc=ts,
-                        )
+                        t_idx = int(turn.get("turn_index") or 0)
+                        t_tainted, _t_src = _is_turn_tainted(turn, earliest_tainted_turn=earliest_tainted)
+                        if not t_tainted:
+                            pending_directives.extend(self._collect_explicit_topic_directives(cleaned_texts[t_idx]))
 
                     # Stage 2: Group interleaved substantive turns into non-contiguous topic segments.
                     seg_turns_by_key: dict[str, list[dict[str, Any]]] = {}
                     seg_title_by_key: dict[str, str] = {}
+                    seg_explicit_by_key: dict[str, bool] = {}
                     seg_tokens_by_key: dict[str, set[str]] = {}
                     seg_tags_by_key: dict[str, list[str]] = {}
 
                     for turn in substantive_turns:
                         t_idx = int(turn.get("turn_index") or 0)
-                        user_text = _clean_user_text(turn)
+                        user_text = cleaned_texts[t_idx]
                         t_tags = turn_tags_map.get(t_idx, [])
-                        skey, stitle = _resolve_turn_segment_key(
+                        skey, stitle, is_explicit = _resolve_turn_segment_key(
                             turn=turn,
                             user_text=user_text,
                             turn_tags=t_tags,
@@ -1721,6 +1875,7 @@ class DreamConsolidationRuntime:
                         )
                         seg_turns_by_key.setdefault(skey, []).append(turn)
                         seg_title_by_key.setdefault(skey, stitle)
+                        seg_explicit_by_key[skey] = seg_explicit_by_key.get(skey, False) or is_explicit
                         seg_tokens_by_key.setdefault(skey, set()).update(tokenize_dream_text(f"{stitle} {user_text}"))
                         for tag in t_tags:
                             clean_t = redact_dream_text(str(tag)).strip()
@@ -1736,6 +1891,7 @@ class DreamConsolidationRuntime:
                             break
                         sturns = seg_turns_by_key[skey]
                         stitle = seg_title_by_key[skey]
+                        s_explicit = seg_explicit_by_key.get(skey, False)
                         stags = tuple(seg_tags_by_key.get(skey, ()))
                         turn_indices = tuple(sorted(int(t["turn_index"]) for t in sturns))
 
@@ -1765,7 +1921,7 @@ class DreamConsolidationRuntime:
                             topic_key=skey,
                             title=stitle,
                             turn_indices=turn_indices,
-                            episode_summary=" ".join(_clean_user_text(t)[:120] for t in sturns[:3]),
+                            episode_summary=" ".join(cleaned_texts[int(t["turn_index"])][:120] for t in sturns[:3]),
                             tags=stags,
                             merge_into_topic_id=merged_target.topic_id if merged_target is not None else None,
                         )
@@ -1778,6 +1934,7 @@ class DreamConsolidationRuntime:
                             team_id=clean_team,
                             owner_scope_key=clean_owner,
                             segment=pre_segment,
+                            explicit_heading=s_explicit,
                         )
 
                         active_by_key: dict[str, str] = {}
@@ -1801,7 +1958,7 @@ class DreamConsolidationRuntime:
                         extracted_loops: list[str] = []
                         for turn in sturns:
                             t_idx = int(turn["turn_index"])
-                            user_text = _clean_user_text(turn)
+                            user_text = cleaned_texts[t_idx]
                             vf = str(turn.get("created_at") or "").strip() or None
                             extracted_decisions.extend(
                                 _extract_turn_decisions(
@@ -1853,7 +2010,7 @@ class DreamConsolidationRuntime:
                                             )
                                         )
 
-                        raw_cites = _extract_raw_citations(cid, sturns)
+                        raw_cites = _extract_raw_citations(cid, sturns, cleaned_texts=cleaned_texts)
                         verified_cites = verify_segment_citations_gate1(
                             raw_cites,
                             conversation_id=cid,
@@ -1868,6 +2025,7 @@ class DreamConsolidationRuntime:
                             turns=sturns,
                             tainted=seg_tainted,
                             decisions=extracted_decisions,
+                            cleaned_texts=cleaned_texts,
                         )
 
                         # Stage 3: Flag-gated non-rolling summary rebuild (flags OR every K=5 touches).
@@ -1947,7 +2105,7 @@ class DreamConsolidationRuntime:
                             for turn in sturns:
                                 t_idx = int(turn["turn_index"])
                                 harvested = harvest_word_cues(
-                                    _clean_user_text(turn),
+                                    cleaned_texts[t_idx],
                                     source_conversation_id=cid,
                                     source_turn_index=t_idx,
                                     origin=cue_origin,
@@ -1985,20 +2143,9 @@ class DreamConsolidationRuntime:
                         if verified_cites.schedule_ids:
                             linked_records["schedule_ids"] = list(verified_cites.schedule_ids)
 
-                        # Record an episode-attributed alias organically when a segment with a distinct
-                        # slug attaches to an existing canonical topic (so cleanup removes it cleanly).
-                        aliases_to_commit: list[tuple[str, str]] = []
-                        if (
-                            existing_topic is not None
-                            and skey
-                            and existing_topic.slug
-                            and skey != existing_topic.slug
-                            and skey != DEFAULT_TOPIC_KEY
-                            and not _is_secret_decision_key(skey)
-                        ):
-                            aliases_to_commit.append((skey, existing_topic.slug))
-
                         # Stage 4: Single-transaction atomic turn-guarded commit.
+                        # Never record an alias from a ranking match alone; aliases come only from
+                        # explicit merges/renames (which preserve episode attribution cleanly).
                         needs_ver_guard = (rebuilt_summary_text is not None) or (card_emb is not ...)
                         commit_res = self._repo.commit_episode_with_turn_guards(
                             team_id=clean_team,
@@ -2025,7 +2172,6 @@ class DreamConsolidationRuntime:
                             taint_sources=tuple(seg_taint_sources),
                             decisions=dec_mutations,
                             cues=cues_to_commit,
-                            aliases=aliases_to_commit,
                             rebuilt_summary_text=rebuilt_summary_text,
                             card_embedding=card_emb,
                             card_embedding_scale=card_scale,
@@ -2058,6 +2204,17 @@ class DreamConsolidationRuntime:
                                 "episode_id": commit_res.episode_id,
                                 "turn_indices": list(turn_indices),
                             }
+                        )
+
+                    # Apply collected untainted explicit merge/rename directives AFTER the batch's
+                    # segments are committed so same-batch topics can be merged/renamed cleanly.
+                    if pending_directives and time.monotonic() < deadline:
+                        topics_merged += self._apply_explicit_topic_directives(
+                            team_id=clean_team,
+                            owner_scope_key=clean_owner,
+                            conversation_id=cid,
+                            directives=pending_directives,
+                            now_utc=ts,
                         )
                 except Exception:
                     # One malformed conversation must never stop other conversations or starve the queue.

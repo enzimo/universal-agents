@@ -48,67 +48,181 @@ _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
     re.IGNORECASE,
 )
-# Shared secret label vocabulary (allows prefixes/suffixes such as DB_PASSWORD, MYSQL_ROOT_PASSWORD,
-# OPENAI_API_KEY, client_secret, passcode, auth_token) used consistently by redaction, cue harvesting,
-# and decision key filtering.
-_SECRET_LABEL_PATTERN = (
-    r"(?:[A-Za-z0-9_-]*(?:api(?:[_-]|\s+)?key|access(?:[_-]|\s+)?key|private(?:[_-]|\s+)?key|"
-    r"signing(?:[_-]|\s+)?key|encryption(?:[_-]|\s+)?key|master(?:[_-]|\s+)?key|secret(?:[_-]|\s+)?key|"
-    r"client(?:[_-]|\s+)?secret|pass(?:[_-]|\s+)?phrase|passcode|password|passwd|pwd|secret|"
-    r"credential|credentials|bearer(?:[_-]|\s+)?token|bearer|auth(?:[_-]|\s+)?(?:token|key|header)|"
-    r"session(?:[_-]|\s+)?(?:id|token|key|secret))[A-Za-z0-9_-]*|"
-    r"(?:[A-Za-z0-9_-]*[_-])?token(?:[_-](?:value|secret|key|id|str|hash))?)"
-)
-_SECRET_KEY_NAME_RE = re.compile(rf"(?i)^{_SECRET_LABEL_PATTERN}$")
-_PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|(?:\n\s*\n)|$)"
-)
-_URI_USERINFO_PASSWORD_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://[^\s:@/]+):([^\s@/]+)@"
-)
+# Linear-time identifier and credential helper patterns (ZERO overlapping/quadratic quantifiers).
+_IDENT_RUN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _CURL_USER_CRED_RE = re.compile(
-    r"(?i)(--user|-u)\s+(?:(['\"])[^'\":\n]+:[^'\"\n]+\2|[^\s:'\"]+:[^\s'\"]+)"
+    r"(?i)(--user|-u)[ \t]+(?:(['\"])[^'\":\n]+:[^'\"\n]+\2|[^\s:'\"]+:[^\s'\"]+)"
 )
+_MYSQL_PASS_FLAG_RE = re.compile(
+    r"(?i)(\b(?:mysql|mariadb|mysqldump)\b[^\n]*?[ \t])-p([^\s'\"`]+)"
+)
+_MYSQL_LONG_PASS_RE = re.compile(
+    r"(?i)(--password(?:=|[ \t]+))([^\s'\"`]+)"
+)
+_XML_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9_:-]{0,48})>([^<\n]+)</\1>")
+_BEARER_VALUE_RE = re.compile(r"(?i)\bbearer[ \t]+(?!\[REDACTED\])\S+")
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\bauthorization\s*[:=]\s*(?:bearer|basic|token|digest|apikey)?\s*\S+"
+    r"(?i)\bauthorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token|digest|apikey)[ \t]+)?\S+"
 )
-_BEARER_VALUE_RE = re.compile(r"(?i)\bbearer\s+(?!\[REDACTED\])\S+")
-_PASSPHRASE_LINE_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])[A-Za-z0-9_-]*pass(?:[_-]|\s+)?phrase[A-Za-z0-9_-]*"
-    r"(?:\s+(?:for|of|on)\s+(?:(?:the|our|my|a|an)\s+)?([A-Za-z0-9._-]+))?"
-    r"\s*(?:[:=]|(?:(?:is|was)\s+now|(?:was\s+)?changed\s+to|(?:was\s+)?set\s+to|"
-    r"(?:was\s+)?updated\s+to|should\s+be|will\s+be|must\s+be|is|was|equals)\s*[:=]?)"
-    r"[ \t]*[^\n]+"
+_USE_AS_SECRET_RE = re.compile(
+    r"(?i)\b(?:use|set|put|enter|type|try|with)[ \t]+['\"]?(\S+?)['\"]?[ \t]+as[ \t]+(?:(?:the|our|my|a|an)[ \t]+)?([A-Za-z][A-Za-z0-9_-]*(?:[ \t]+[A-Za-z][A-Za-z0-9_-]*)?)"
 )
-_PASSPHRASE_LEAD_LINE_RE = re.compile(
-    r"(?i)[A-Za-z0-9_-]*pass(?:[_-]|\s+)?phrase[A-Za-z0-9_-]*\s*(?:[:=]|is|was)?\s*$"
+_COPULA_RE = re.compile(
+    r"(?i)^(?:[ \t]+(?:for|of|on)[ \t]+(?:(?:the|our|my|a|an)[ \t]+)?[A-Za-z0-9._-]+|[ \t]*\([^()\n]{1,32}\))?"
+    r"[ \t]+(?:(?:is|was)[ \t]+now|(?:was[ \t]+)?changed[ \t]+to|(?:was[ \t]+)?set[ \t]+to|"
+    r"(?:was[ \t]+)?updated[ \t]+to|should[ \t]+be|will[ \t]+be|must[ \t]+be|is|was|are|equals)"
+    r"(?:[ \t]*[:=])?[ \t]*"
 )
-_USE_VAL_AS_SECRET_RE = re.compile(
-    rf"(?i)\b(?:use|set|put|enter|type|try|with)\s+['\"]?\S+['\"]?\s+as\s+(?:(?:the|our|my|a|an)\s+)?{_SECRET_LABEL_PATTERN}\b"
+_SEP_AFTER_LABEL_RE = re.compile(
+    r"(?i)^['\"]?(?:[ \t]+(?:for|of|on)[ \t]+(?:(?:the|our|my|a|an)[ \t]+)?[A-Za-z0-9._-]+|[ \t]*\([^()\n]{1,32}\))?"
+    r"[ \t]*(?:=>|[:=>])[ \t]*"
 )
-_INLINE_SECRET_ASSIGN_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_]){_SECRET_LABEL_PATTERN}\s*[:=]\s*['\"]?\S+['\"]?"
+_TWO_WORD_SECRET_PAIRS = frozenset(
+    {
+        ("api", "key"),
+        ("access", "key"),
+        ("private", "key"),
+        ("signing", "key"),
+        ("encryption", "key"),
+        ("master", "key"),
+        ("secret", "key"),
+        ("client", "secret"),
+        ("pass", "phrase"),
+        ("pass", "code"),
+        ("pass", "word"),
+        ("auth", "token"),
+        ("auth", "key"),
+        ("auth", "header"),
+        ("bearer", "token"),
+        ("session", "id"),
+        ("session", "token"),
+        ("session", "key"),
+        ("session", "secret"),
+    }
 )
-_SECRET_PHRASE_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_]){_SECRET_LABEL_PATTERN}\b"
-    r"(?:\s+(?:for|of|on)\s+(?:(?:the|our|my|a|an)\s+)?([A-Za-z0-9._-]+))?"
-    r"\s+(?:(?:is|was)\s+now|(?:was\s+)?changed\s+to|(?:was\s+)?set\s+to|(?:was\s+)?updated\s+to|should\s+be|will\s+be|must\s+be|is|was|are|equals)"
-    r"\s*[:=]?\s*['\"]?\S+['\"]?"
+_SINGLE_PART_SECRET_WORDS = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "pw",
+        "passphrase",
+        "passcode",
+        "pin",
+        "secret",
+        "apikey",
+        "credential",
+        "credentials",
+        "bearer",
+    }
 )
-_SECRET_DIRECT_ADJ_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?:[A-Za-z0-9_-]*(?:pass(?:[_-]|\s+)?phrase|passcode|password|passwd|pwd|secret)[A-Za-z0-9_-]*|"
-    r"(?:[A-Za-z0-9_-]*[_-])?token)\s+['\"]?"
-    r"(?!(?:for|of|on|in|is|was|are|should|will|must|to|with|from|policy|rotation|reset|hash|manager|store|vault|"
-    r"check|change|changed|update|updated|set|rule|rules|bucket|limit|count|budget|rate|format|header|file|key|"
-    r"type|scope|refresh|expiry|expiration|revocation|validation|verification|exchange|auth|authentication|login|and|or|not|the|a|an)\b)"
-    r"\S+['\"]?"
+_NON_SECRET_SUFFIX_WORDS = frozenset(
+    {
+        "length",
+        "len",
+        "min",
+        "max",
+        "count",
+        "limit",
+        "budget",
+        "bucket",
+        "rate",
+        "ttl",
+        "timeout",
+        "expiry",
+        "expiration",
+        "policy",
+        "rule",
+        "rules",
+        "rotation",
+        "days",
+        "hours",
+        "seconds",
+        "age",
+        "size",
+        "width",
+        "usage",
+        "used",
+        "cost",
+        "price",
+        "scanning",
+        "scanner",
+        "scan",
+        "manager",
+        "vault",
+        "store",
+        "path",
+        "file",
+        "dir",
+        "url",
+        "host",
+        "port",
+        "name",
+        "type",
+        "kind",
+        "mode",
+        "format",
+        "header",
+        "field",
+        "column",
+        "label",
+        "prefix",
+        "enabled",
+        "disabled",
+        "required",
+        "optional",
+        "check",
+        "checks",
+        "reset",
+        "hash",
+        "algo",
+        "algorithm",
+        "santa",
+    }
 )
-_SECRET_CONTEXT_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_]){_SECRET_LABEL_PATTERN}\b"
+_NON_SECRET_TOKEN_PREFIXES = frozenset(
+    {"max", "min", "total", "avg", "num", "prompt", "input", "output", "completion", "context", "cached"}
 )
-_LINE_ENDS_WITH_SECRET_LEAD_RE = re.compile(
-    rf"(?i)(?:(?<![A-Za-z0-9_]){_SECRET_LABEL_PATTERN}\b\s*(?:[:=]|is|was|should\s+be|will\s+be)?|[:=])\s*$"
-)
+_DIRECT_ADJ_IGNORE_WORDS = frozenset(
+    {
+        "for",
+        "of",
+        "on",
+        "in",
+        "is",
+        "was",
+        "are",
+        "should",
+        "will",
+        "must",
+        "to",
+        "with",
+        "from",
+        "and",
+        "or",
+        "not",
+        "the",
+        "a",
+        "an",
+        "that",
+        "this",
+        "at",
+        "by",
+        "as",
+        "be",
+        "has",
+        "have",
+        "had",
+        "can",
+        "may",
+        "might",
+        "would",
+        "could",
+    }
+) | _NON_SECRET_SUFFIX_WORDS
+
 _SENTENCE_SPLIT_RE = re.compile(r"(?:[.!?]+(?:\s+|$)|\n+)")
 _HEX_HASH_RE = re.compile(r"\b(?:0x)?[0-9a-f]{12,}\b", re.IGNORECASE)
 _TRAILING_VERSION_RE = re.compile(r"^[a-z]+(?:[-_]?[0-9]{1,3})$")
@@ -117,6 +231,7 @@ _BASE64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
 _DOTTED_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2,}$")
 _PLAIN_ASCII_WORD_RE = re.compile(r"^(?:[a-z]+|[A-Z]+|[A-Z][a-z]+(?:[A-Z][a-z]+|[A-Z]{2,5})?)$")
 _OUTER_PUNCT = "\"'`()[]{}<>.,;:!?"
+MAX_DREAM_REDACTION_CHARS = 32_768
 
 _COMMON_STOPWORDS = frozenset(
     {
@@ -249,19 +364,20 @@ def _is_secret_or_random_chunk(chunk: str) -> bool:
         if 2 <= len(pieces) <= 4 and all(_is_plain_word_piece(p) for p in pieces):
             return False
 
-    has_upper = any(c.isupper() for c in chunk)
-    has_lower = any(c.islower() for c in chunk)
-    has_digit = any(c.isdigit() for c in chunk)
-    case_swaps = _case_transitions(chunk)
-    da_swaps = _digit_alpha_transitions(chunk)
-    ent = shannon_entropy(chunk)
+    sample = chunk[:256]
+    has_upper = any(c.isupper() for c in sample)
+    has_lower = any(c.islower() for c in sample)
+    has_digit = any(c.isdigit() for c in sample)
+    case_swaps = _case_transitions(sample)
+    da_swaps = _digit_alpha_transitions(sample)
+    ent = shannon_entropy(sample)
 
     # Random mixed-case chunks (e.g. AWS keys, Base64 fragments, random tokens) have >= 4 case transitions.
     if case_swaps >= 4:
         return True
     # Base64 / AWS secret key shape with '/' or '+' or trailing '=' padding: drop whole chunk before splitting!
-    has_b64_symbol = ("/" in chunk) or ("+" in chunk) or chunk.endswith("=")
-    if has_b64_symbol and _BASE64_TOKEN_RE.match(chunk):
+    has_b64_symbol = ("/" in sample) or ("+" in sample) or chunk.endswith("=")
+    if has_b64_symbol and _BASE64_TOKEN_RE.match(sample):
         if len(chunk) >= 16 and (
             (has_upper and has_lower)
             or (has_digit and (has_upper or has_lower))
@@ -269,7 +385,7 @@ def _is_secret_or_random_chunk(chunk: str) -> bool:
         ):
             return True
     # Dotted JWT / signed token shape (header.payload.signature): drop whole chunk before splitting!
-    if _DOTTED_TOKEN_RE.match(chunk) and len(chunk) >= 18:
+    if _DOTTED_TOKEN_RE.match(sample) and len(chunk) >= 18:
         if (has_upper and has_lower) or has_digit or ent >= 3.6:
             return True
     # High-entropy mixed digit+letter random tokens of length >= 10.
@@ -313,70 +429,363 @@ def is_high_entropy_or_secret_like(word: str) -> bool:
     return False
 
 
-def is_secret_key_name(key: str) -> bool:
-    """Return True if a key/identifier names a credential (including prefixed/suffixed forms like DB_PASSWORD)."""
+def _split_label_parts(label: str) -> list[str]:
+    """Split an identifier into lowercase whole parts on '_', '-', '.', whitespace, and CamelCase."""
 
-    clean = str(key or "").strip()
-    if not clean:
+    raw = str(label or "").strip().strip("'\"`")
+    if not raw or len(raw) > 128:
+        return []
+    parts: list[str] = []
+    for seg in re.split(r"[\s_./:-]+", raw):
+        if not seg:
+            continue
+        for piece in _CAMEL_BOUNDARY_RE.split(seg):
+            clean = piece.casefold()
+            if clean:
+                parts.append(clean)
+    return parts
+
+
+def is_secret_key_name(key: str) -> bool:
+    """Return True if a key/identifier names a credential via whole-part matching (O(len(key))).
+
+    Matches prefixed/suffixed credential keys (``DB_PASS``, ``DB_PASSWORD``, ``MYSQL_ROOT_PASSWORD``,
+    ``OPENAI_API_KEY``, ``client_secret``, ``pass``, ``pw``, ``pin``, ``passcode``, ``passphrase``)
+    while refusing ordinary words or metadata settings (``secretary``, ``passwordless``,
+    ``password_min_length``, ``max_token``, ``token_usage``, ``secret_santa``, ``secret_scanning``).
+    """
+
+    parts = _split_label_parts(key)
+    if not parts:
         return False
-    return bool(_SECRET_KEY_NAME_RE.match(clean))
+    if parts[-1] in _NON_SECRET_SUFFIX_WORDS:
+        return False
+    if len(parts) >= 2 and parts[-2] in {"min", "max"} and parts[-1] in {"length", "len", "size", "age", "days"}:
+        return False
+    # Adjacent two-part credential names (e.g. api_key, client_secret, access_key, auth_token, session_id).
+    for a, b in zip(parts, parts[1:]):
+        if (a, b) in _TWO_WORD_SECRET_PAIRS:
+            return True
+    for idx, part in enumerate(parts):
+        if part in _SINGLE_PART_SECRET_WORDS:
+            return True
+        if part == "token":
+            prev_part = parts[idx - 1] if idx > 0 else ""
+            if prev_part in _NON_SECRET_TOKEN_PREFIXES:
+                continue
+            return True
+    return False
+
+
+def _strip_pem_private_key_blocks(text: str) -> str:
+    """Linear-time PEM private key block redactor (zero regex backtracking)."""
+
+    if "PRIVATE KEY-----" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find("-----BEGIN ", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        line_end = text.find("\n", start)
+        header_end = line_end if line_end != -1 else n
+        header = text[start:header_end]
+        if "PRIVATE KEY-----" not in header:
+            out.append(text[pos : start + 11])
+            pos = start + 11
+            continue
+        out.append(text[pos:start])
+        out.append("[REDACTED]")
+        end_marker = text.find("-----END ", header_end)
+        if end_marker != -1:
+            end_line = text.find("\n", end_marker)
+            pos = end_line if end_line != -1 else n
+        else:
+            blank = text.find("\n\n", header_end)
+            pos = blank if blank != -1 else n
+    return "".join(out)
+
+
+def _redact_uri_token(raw_tok: str) -> str:
+    """Redact userinfo password in URIs including empty usernames and passwords containing '/'."""
+
+    scheme_idx = raw_tok.find("://")
+    if scheme_idx <= 0 or "@" not in raw_tok[scheme_idx + 3 :]:
+        return raw_tok
+    after_scheme = raw_tok[scheme_idx + 3 :]
+    at_idx = after_scheme.rfind("@")
+    if at_idx <= 0:
+        return raw_tok
+    userinfo = after_scheme[:at_idx]
+    if ":" not in userinfo:
+        return raw_tok
+    user, _pw = userinfo.split(":", 1)
+    return f"{raw_tok[: scheme_idx + 3]}{user}:[REDACTED]@{after_scheme[at_idx + 1 :]}"
+
+
+def _looks_like_bare_secret_value(word: str, *, strict_symbol_or_digit: bool) -> bool:
+    core = word.strip(_OUTER_PUNCT)
+    if not core or core == "[REDACTED]":
+        return False
+    lower = core.casefold()
+    if lower in _DIRECT_ADJ_IGNORE_WORDS or lower in _COMMON_STOPWORDS:
+        return False
+    if _is_secret_or_random_chunk(core):
+        return True
+    has_digit = any(c.isdigit() for c in core)
+    has_sym = any(c in "!@#$%^&*+=~`|\\/:;?" for c in core)
+    if has_digit or has_sym:
+        return True
+    if strict_symbol_or_digit:
+        return False
+    # For bare 'token <val>' / 'password <val>': require lowercase non-stopword (skip Title Case names like 'Santa').
+    return core.islower() and len(core) >= 4
+
+
+def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
+    """Single linear pass over one line redacting secret assignments, JSON keys, phrases, and bare secret values.
+
+    Returns ``(redacted_line, line_ends_with_secret_lead)``.
+    """
+
+    if not line.strip():
+        return line, False
+
+    # Pre-collect identifier runs once in O(len(line))!
+    matches = list(_IDENT_RUN_RE.finditer(line))
+    if not matches:
+        return line, False
+
+    out: list[str] = []
+    cursor = 0
+    n = len(line)
+    ends_with_secret_lead = False
+    i = 0
+    while i < len(matches):
+        m = matches[i]
+        if m.start() < cursor:
+            i += 1
+            continue
+        label_start = m.start()
+        label_end = m.end()
+        label_text = m.group(0)
+        consumed_next = False
+
+        # Check two-word secret labels (e.g. 'api key', 'client secret', 'pass phrase').
+        if i + 1 < len(matches):
+            nxt = matches[i + 1]
+            between = line[label_end : nxt.start()]
+            if between and between.isspace():
+                pair = (label_text.casefold(), nxt.group(0).casefold())
+                if pair in _TWO_WORD_SECRET_PAIRS:
+                    label_end = nxt.end()
+                    label_text = f"{label_text} {nxt.group(0)}"
+                    consumed_next = True
+
+        # Skip long unbroken runs (> 128 chars) as labels; standalone chunk check handles them in O(1).
+        if len(label_text) > 128 or not is_secret_key_name(label_text):
+            i += 1
+            continue
+
+        rest = line[label_end:]
+
+        # Case 1: Separator after label (':' / '=' / '=>' / '>', optional quotes or 'for <env>'/'(<env>)').
+        sep_m = _SEP_AFTER_LABEL_RE.match(rest)
+        if sep_m:
+            val_start = label_end + sep_m.end()
+            # Preserve prefix up to label (or keep JSON/XML key structure cleanly).
+            out.append(line[cursor:label_start])
+            if val_start >= n:
+                # Line ends right after 'password:' / 'api_key:' -> redact next line!
+                out.append(line[label_start:val_start])
+                cursor = n
+                ends_with_secret_lead = True
+                break
+            sep_str = sep_m.group(0)
+            after_val = line[val_start:]
+            if after_val.startswith("[REDACTED]"):
+                out.append(line[label_start : val_start + len("[REDACTED]")])
+                cursor = val_start + len("[REDACTED]")
+                i += 2 if consumed_next else 1
+                continue
+            # JSON / quoted value: redact up to matching closing quote.
+            if after_val[0] in ("'", '"'):
+                q = after_val[0]
+                end_q = val_start + 1
+                while end_q < n:
+                    if line[end_q] == "\\" and end_q + 1 < n:
+                        end_q += 2
+                        continue
+                    if line[end_q] == q:
+                        end_q += 1
+                        break
+                    end_q += 1
+                # Keep JSON key quote formatting clean: "password": "[REDACTED]"
+                out.append(f"{line[label_start:val_start]}{q}[REDACTED]{q}")
+                cursor = end_q
+                i += 2 if consumed_next else 1
+                continue
+            # Env/inline '=' assignment: redact the single value token (so multi-var lines keep later keys).
+            if "=" in sep_str and "=>" not in sep_str:
+                val_end = val_start
+                while val_end < n and not line[val_end].isspace() and line[val_end] not in (",", ";", "}", "]", ")"):
+                    val_end += 1
+                out.append("[REDACTED]")
+                cursor = val_end
+                i += 2 if consumed_next else 1
+                continue
+            # Colon / '=>' label (e.g. 'password: sword fish', 'passphrase: correct horse battery staple',
+            # 'password for prod: secret123', 'client_secret: plainsecret'): redact to delimiter or end of line.
+            val_end = val_start
+            while val_end < n and line[val_end] not in (",", ";", "}", "]"):
+                val_end += 1
+            out.append("[REDACTED]")
+            cursor = val_end
+            i += 2 if consumed_next else 1
+            continue
+
+        # Case 2: Copula phrase ('my password is swordfish', 'DB_PASSWORD was set to xyz').
+        cop_m = _COPULA_RE.match(rest)
+        if cop_m:
+            val_start = label_end + cop_m.end()
+            out.append(line[cursor:label_start])
+            if val_start >= n:
+                out.append("[REDACTED]")
+                cursor = n
+                ends_with_secret_lead = True
+                break
+            if "phrase" in label_text.casefold():
+                out.append("[REDACTED]")
+                cursor = n
+                break
+            val_end = val_start
+            while val_end < n and not line[val_end].isspace() and line[val_end] not in (",", ";", "}", "]"):
+                val_end += 1
+            out.append("[REDACTED]")
+            cursor = val_end
+            i += 2 if consumed_next else 1
+            continue
+
+        # Case 3: Bare adjacent '<secret_label> <val>' with no separator.
+        if i + (2 if consumed_next else 1) < len(matches) or rest.lstrip():
+            ws_len = len(rest) - len(rest.lstrip(" \t"))
+            if ws_len > 0:
+                val_start = label_end + ws_len
+                val_end = val_start
+                while val_end < n and not line[val_end].isspace():
+                    val_end += 1
+                val_tok = line[val_start:val_end]
+                l_low = label_text.casefold()
+                # For bare 'secret <X>' require digit/symbol/high-entropy so 'Secret Santa' & 'Secret Scanning' stay.
+                strict_sym = l_low == "secret"
+                if _looks_like_bare_secret_value(val_tok, strict_symbol_or_digit=strict_sym):
+                    out.append(line[cursor:label_start])
+                    out.append("[REDACTED]")
+                    cursor = val_end
+                    i += 2 if consumed_next else 1
+                    continue
+
+        # Check if the line ends right on this bare secret label (multi-line carry).
+        if not rest.strip():
+            ends_with_secret_lead = True
+
+        i += 2 if consumed_next else 1
+
+    out.append(line[cursor:])
+    return "".join(out), ends_with_secret_lead
+
+
+def _line_has_secret_label(line: str) -> bool:
+    """Return True if a sentence/line contains a credential label, credential URI, or CLI secret flag."""
+
+    if "://" in line and "@" in line:
+        for tok in line.split():
+            s_idx = tok.find("://")
+            if s_idx > 0 and ":" in tok[s_idx + 3 : tok.rfind("@")]:
+                return True
+    if _MYSQL_PASS_FLAG_RE.search(line) or _MYSQL_LONG_PASS_RE.search(line) or _CURL_USER_CRED_RE.search(line):
+        return True
+    if "PRIVATE KEY-----" in line or _AUTH_HEADER_RE.search(line) or _BEARER_VALUE_RE.search(line):
+        return True
+    matches = list(_IDENT_RUN_RE.finditer(line))
+    for i, m in enumerate(matches):
+        w = m.group(0)
+        if len(w) <= 128 and is_secret_key_name(w):
+            # Only treat as secret context when accompanied by a separator, copula, quote, tag, or value.
+            rest = line[m.end() :]
+            if _SEP_AFTER_LABEL_RE.match(rest) or _COPULA_RE.match(rest) or rest.startswith("</"):
+                return True
+            ws_len = len(rest) - len(rest.lstrip(" \t"))
+            if ws_len > 0:
+                val_tok = rest[ws_len:].split(None, 1)[0]
+                if _looks_like_bare_secret_value(val_tok, strict_symbol_or_digit=(w.casefold() == "secret")):
+                    return True
+            if not rest.strip():
+                return True
+        if i + 1 < len(matches):
+            nxt = matches[i + 1]
+            between = line[m.end() : nxt.start()]
+            if between and between.isspace() and (w.casefold(), nxt.group(0).casefold()) in _TWO_WORD_SECRET_PAIRS:
+                return True
+    return False
 
 
 def redact_dream_text(text: str) -> str:
-    """Redact credentials, prefixed env vars, URI passwords, PEM blocks, Bearer/curl creds, and passphrases.
+    """Linear-time O(N) redactor for credentials across env vars, JSON, XML, URIs, CLI flags, PEM blocks, and prose.
 
-    Preserves readable structure, line breaks, and non-secret prose for Dream titles,
-    summaries, decisions, open loops, embeddings, and learned cues while replacing secret
-    values with ``[REDACTED]``.
+    Preserves readable structure, line breaks, and non-secret prose (including 'secretary',
+    'Secret Santa', 'Secret Scanning', 'token usage', 'max_token=4096', 'password_min_length=12')
+    while replacing secret values with ``[REDACTED]``.
     """
 
     raw = str(text or "")
     if not raw:
         return ""
-    cleaned = _PEM_PRIVATE_KEY_RE.sub(" [REDACTED] ", raw)
-    cleaned = redact_text(cleaned)
-    cleaned = _URI_USERINFO_PASSWORD_RE.sub(r"\1:[REDACTED]@", cleaned)
+    cleaned = _strip_pem_private_key_blocks(raw)
     cleaned = _CURL_USER_CRED_RE.sub(r"\1 [REDACTED]", cleaned)
+    cleaned = _MYSQL_PASS_FLAG_RE.sub(r"\1-p[REDACTED]", cleaned)
+    cleaned = _MYSQL_LONG_PASS_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _AUTH_HEADER_RE.sub(" [REDACTED] ", cleaned)
     cleaned = _BEARER_VALUE_RE.sub("Bearer [REDACTED]", cleaned)
-    cleaned = _PASSPHRASE_LINE_RE.sub(
-        lambda m: f" {m.group(1)} [REDACTED]" if m.group(1) else " [REDACTED]",
+    cleaned = _XML_TAG_RE.sub(
+        lambda m: f"<{m.group(1)}>[REDACTED]</{m.group(1)}>" if is_secret_key_name(m.group(1)) else m.group(0),
         cleaned,
     )
-    cleaned = _USE_VAL_AS_SECRET_RE.sub(" [REDACTED] ", cleaned)
-    cleaned = _SECRET_PHRASE_RE.sub(
-        lambda m: f" {m.group(1)} [REDACTED] " if m.group(1) else " [REDACTED] ",
+    cleaned = _USE_AS_SECRET_RE.sub(
+        lambda m: "[REDACTED]" if is_secret_key_name(m.group(2)) else m.group(0),
         cleaned,
     )
-    cleaned = _INLINE_SECRET_ASSIGN_RE.sub(" [REDACTED] ", cleaned)
-    cleaned = _SECRET_DIRECT_ADJ_RE.sub(" [REDACTED] ", cleaned)
 
-    # Also redact standalone secret-shaped chunks (AWS Base64 keys, dotted JWTs, high-entropy keys)
-    # and values on the line immediately following a secret-label or passphrase-label header.
+    # Run line-level URI + secret-label redaction BEFORE generic single-token redact_text
+    # so multi-word passphrases and 'password: sword fish' lose all words instead of only word 1.
     redacted_lines: list[str] = []
     carry_secret_next_line = False
-    carry_passphrase_next_line = False
     for line in cleaned.splitlines():
-        stripped_line = line.strip()
-        if not stripped_line:
+        if not line.strip():
             redacted_lines.append("")
             continue
-        if carry_passphrase_next_line:
+        if carry_secret_next_line:
             redacted_lines.append("[REDACTED]")
-            carry_passphrase_next_line = False
             carry_secret_next_line = False
             continue
-        raw_tokens = line.split()
+        # Step A: URI userinfo passwords (handles empty user and '/' inside passwords).
+        if "://" in line and "@" in line:
+            line = " ".join(_redact_uri_token(tok) for tok in line.split())
+        # Step B: Single linear label pass on the line.
+        line, next_carry = _redact_secret_labels_on_line(line)
+        carry_secret_next_line = next_carry
+        # Step C: Apply system redact_text as defense-in-depth for provider prefixes / JWTs.
+        line = redact_text(line)
+        # Step D: Standalone high-entropy / AWS / Base64 / JWT token check (O(len(line))).
         out_tokens: list[str] = []
-        for idx, raw_tok in enumerate(raw_tokens):
+        for raw_tok in line.split():
             core = raw_tok.strip(_OUTER_PUNCT)
-            if idx == 0 and carry_secret_next_line and core and core != "[REDACTED]":
-                out_tokens.append("[REDACTED]")
-                carry_secret_next_line = False
-                continue
             if (
                 core
-                and core != "[REDACTED]"
+                and "[REDACTED]" not in core
                 and "://" not in core
                 and "@" not in core
                 and not core.startswith(("/", "~/", "obj:", "kb:", "sched:"))
@@ -390,12 +799,6 @@ def redact_dream_text(text: str) -> str:
                     out_tokens.append("[REDACTED]")
                     continue
             out_tokens.append(raw_tok)
-        carry_passphrase_next_line = bool(_PASSPHRASE_LEAD_LINE_RE.search(stripped_line))
-        carry_secret_next_line = bool(
-            not carry_passphrase_next_line
-            and _SECRET_CONTEXT_RE.search(stripped_line)
-            and _LINE_ENDS_WITH_SECRET_LEAD_RE.search(stripped_line)
-        )
         redacted_lines.append(" ".join(out_tokens))
     return "\n".join(redacted_lines)
 
@@ -481,29 +884,30 @@ def harvest_word_cues(
     }
     doc_freq = owner_term_doc_freq or {}
 
-    # Compute secret-context words from the ORIGINAL text (carrying across line breaks when a line
-    # ends with a secret label/colon/'is') before stripping labels on the whole text.
-    raw_text = str(text or "")
-    secret_alnum_words: set[str] = set()
+    # Drop any sentence/line containing a credential label or carry-over secret line BEFORE
+    # harvesting learned cues so no credential word can ever enter dream_topic_cues.
+    raw_text = str(text or "")[:MAX_DREAM_REDACTION_CHARS]
+    safe_segments: list[str] = []
     carry_secret = False
     for line in raw_text.splitlines():
         stripped_line = line.strip()
         if not stripped_line:
             continue
+        if carry_secret:
+            carry_secret = False
+            continue
         line_parts = _SENTENCE_SPLIT_RE.split(stripped_line)
-        for p_idx, part in enumerate(line_parts):
-            if not part.strip():
+        for part in line_parts:
+            clean_part = part.strip()
+            if not clean_part:
                 continue
-            part_has_secret = (p_idx == 0 and carry_secret) or bool(_SECRET_CONTEXT_RE.search(part))
-            if part_has_secret:
-                for raw_tok in part.split():
-                    for w in _extract_safe_words_from_chunk(raw_tok.strip(_OUTER_PUNCT)):
-                        if any(c.isalpha() for c in w) and any(c.isdigit() for c in w):
-                            secret_alnum_words.add(w)
-        carry_secret = bool(_SECRET_CONTEXT_RE.search(stripped_line) and _LINE_ENDS_WITH_SECRET_LEAD_RE.search(stripped_line))
+            if _line_has_secret_label(clean_part):
+                continue
+            safe_segments.append(clean_part)
+        # Carry secret skip to next line if this line ends with a secret label header.
+        _red_line, carry_secret = _redact_secret_labels_on_line(stripped_line)
 
-    # Run redaction and secret-label/phrase stripping on the WHOLE text so multi-line 'label:\nvalue' pairs match!
-    sanitized_whole = sanitize_text_for_cues(raw_text)
+    sanitized_whole = sanitize_text_for_cues("\n".join(safe_segments))
     candidates: set[str] = set()
     for raw_chunk in sanitized_whole.split():
         chunk = raw_chunk.strip(_OUTER_PUNCT)
@@ -513,8 +917,6 @@ def harvest_word_cues(
             if word in _COMMON_STOPWORDS:
                 continue
             if word in existing:
-                continue
-            if word in secret_alnum_words:
                 continue
             if is_high_entropy_or_secret_like(word):
                 continue
@@ -614,6 +1016,7 @@ def cosine_similarity_int8(
 
 
 __all__ = [
+    "MAX_DREAM_REDACTION_CHARS",
     "cosine_similarity_int8",
     "dequantize_embedding_int8",
     "harvest_word_cues",

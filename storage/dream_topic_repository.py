@@ -2201,12 +2201,12 @@ class DreamTopicRepository(DualBackendStore):
                         (crow["cue_id"],),
                     )
             conn.execute(
-                f"UPDATE dream_tag_aliases SET topic_id = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
-                (dst_id, ts, src_id),
+                f"UPDATE dream_tag_aliases SET topic_id = {b}, canonical_tag = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
+                (dst_id, dst.slug, ts, src_id),
             )
             # Record the merged topic's old slug as an episode-attributed alias pointing to the target
             # so later turns under the old name join the target AND history clean-up removes the alias
-            # cleanly if the source episode's turns are deleted.
+            # cleanly if all episodes using that name are deleted.
             if src.slug and dst.slug and src.slug != dst.slug and src_alias_episode_id:
                 conn.execute(
                     f"""
@@ -2217,7 +2217,12 @@ class DreamTopicRepository(DualBackendStore):
                     ON CONFLICT (team_id, scope_kind, owner_scope_key, alias_tag) DO UPDATE SET
                         canonical_tag = EXCLUDED.canonical_tag,
                         topic_id = EXCLUDED.topic_id,
-                        episode_id = EXCLUDED.episode_id,
+                        episode_id = CASE
+                            WHEN dream_tag_aliases.topic_id = EXCLUDED.topic_id
+                             AND dream_tag_aliases.episode_id IS NOT NULL
+                            THEN dream_tag_aliases.episode_id
+                            ELSE EXCLUDED.episode_id
+                        END,
                         updated_at_utc = EXCLUDED.updated_at_utc
                     """,
                     (
@@ -2328,6 +2333,120 @@ class DreamTopicRepository(DualBackendStore):
             out_row = conn.execute(
                 f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}",
                 (dst_id,),
+            ).fetchone()
+            conn.commit()
+        return _row_to_topic(out_row)
+
+    def rename_topic(
+        self,
+        *,
+        team_id: str,
+        owner_scope_key: str,
+        topic_id: str,
+        new_title: str,
+        new_slug: Optional[str] = None,
+        now_utc: Optional[str] = None,
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+    ) -> DreamTopicRecord:
+        """Rename a topic's title and slug atomically, keeping the old slug as an attributed alias."""
+
+        clean_team, clean_scope, clean_owner = require_personal_scope(
+            team_id, owner_scope_key, scope_kind=scope_kind
+        )
+        clean_title = str(new_title or "").strip()[:120]
+        if not clean_title:
+            raise ValueError("new_title must be non-empty.")
+        clean_slug = normalize_dream_slug(new_slug or clean_title)
+        ts = now_utc or utc_now_iso()
+        b = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            lock_conversation_threads_for_snapshot_clear_in_tx(
+                conn, self.dialect, owner_canonical_user_id=clean_owner
+            )
+            acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
+            resolved_id, _ = _resolve_topic_id_in_tx(
+                conn,
+                self.dialect,
+                team_id=clean_team,
+                scope_kind=clean_scope,
+                owner_scope_key=clean_owner,
+                topic_id=topic_id,
+            )
+            if not resolved_id:
+                raise KeyError(f"Topic {topic_id!r} not found.")
+            src = _row_to_topic(
+                conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (resolved_id,)).fetchone()
+            )
+            ep_row = conn.execute(
+                f"SELECT episode_id FROM dream_topic_episodes WHERE topic_id = {b} ORDER BY ended_at_utc DESC, episode_id DESC LIMIT 1",
+                (resolved_id,),
+            ).fetchone()
+            anchor_ep_id = str(ep_row["episode_id"]) if ep_row is not None else None
+            conn.execute(
+                f"""
+                UPDATE dream_topic_threads
+                SET title = {b}, slug = {b}, updated_at_utc = {b}
+                WHERE topic_id = {b}
+                """,
+                (clean_title, clean_slug, ts, resolved_id),
+            )
+            conn.execute(
+                f"UPDATE dream_tag_aliases SET canonical_tag = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
+                (clean_slug, ts, resolved_id),
+            )
+            if src.slug and clean_slug and src.slug != clean_slug and anchor_ep_id:
+                conn.execute(
+                    f"""
+                    INSERT INTO dream_tag_aliases (
+                        team_id, scope_kind, owner_scope_key, alias_tag, canonical_tag,
+                        topic_id, episode_id, created_at_utc, updated_at_utc
+                    ) VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b})
+                    ON CONFLICT (team_id, scope_kind, owner_scope_key, alias_tag) DO UPDATE SET
+                        canonical_tag = EXCLUDED.canonical_tag,
+                        topic_id = EXCLUDED.topic_id,
+                        episode_id = CASE
+                            WHEN dream_tag_aliases.topic_id = EXCLUDED.topic_id
+                             AND dream_tag_aliases.episode_id IS NOT NULL
+                            THEN dream_tag_aliases.episode_id
+                            ELSE EXCLUDED.episode_id
+                        END,
+                        updated_at_utc = EXCLUDED.updated_at_utc
+                    """,
+                    (
+                        clean_team,
+                        clean_scope,
+                        clean_owner,
+                        src.slug,
+                        clean_slug,
+                        resolved_id,
+                        anchor_ep_id,
+                        ts,
+                        ts,
+                    ),
+                )
+            _refresh_topic_pretokenized_in_tx(
+                conn,
+                self.dialect,
+                topic_id=resolved_id,
+                team_id=clean_team,
+                scope_kind=clean_scope,
+                owner_scope_key=clean_owner,
+            )
+            _bump_index_version_in_tx(
+                conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner, now_ts=ts
+            )
+            clear_stored_layer2_snapshots_in_tx(
+                conn,
+                self.dialect,
+                team_id=clean_team,
+                owner_canonical_user_id=clean_owner,
+                reason="dream_topic_renamed",
+                threads_already_locked=True,
+            )
+            out_row = conn.execute(
+                f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}",
+                (resolved_id,),
             ).fetchone()
             conn.commit()
         return _row_to_topic(out_row)
@@ -2939,7 +3058,12 @@ class DreamTopicRepository(DualBackendStore):
                     ON CONFLICT (team_id, scope_kind, owner_scope_key, alias_tag) DO UPDATE SET
                         canonical_tag = EXCLUDED.canonical_tag,
                         topic_id = EXCLUDED.topic_id,
-                        episode_id = EXCLUDED.episode_id,
+                        episode_id = CASE
+                            WHEN dream_tag_aliases.topic_id = EXCLUDED.topic_id
+                             AND dream_tag_aliases.episode_id IS NOT NULL
+                            THEN dream_tag_aliases.episode_id
+                            ELSE EXCLUDED.episode_id
+                        END,
                         updated_at_utc = EXCLUDED.updated_at_utc
                     """,
                     (clean_team, clean_scope, clean_owner, a_norm, c_norm, resolved_topic_id, episode_id, ts, ts),
@@ -3967,16 +4091,71 @@ def cleanup_dream_topics_for_turns_in_tx(
             cur = conn.execute(f"DELETE FROM dream_topic_decisions WHERE episode_id = {b}", (ep_id,))
             deleted_decisions += max(0, int(cur.rowcount or 0))
 
-    # 4. Delete invalidated episodes and their anchored cues/aliases, and unmark surviving turns.
+    # 4. Delete invalidated episodes and their anchored cues; re-anchor or delete aliases cleanly.
     for ep_id in invalidated_episode_ids:
         if table_exists(conn, dialect, "dream_topic_cues"):
             cur = conn.execute(f"DELETE FROM dream_topic_cues WHERE episode_id = {b}", (ep_id,))
             deleted_cues += max(0, int(cur.rowcount or 0))
-        if table_exists(conn, dialect, "dream_tag_aliases"):
-            cur = conn.execute(f"DELETE FROM dream_tag_aliases WHERE episode_id = {b}", (ep_id,))
-            deleted_aliases += max(0, int(cur.rowcount or 0))
         cur = conn.execute(f"DELETE FROM dream_topic_episodes WHERE episode_id = {b}", (ep_id,))
         deleted_episodes += max(0, int(cur.rowcount or 0))
+
+    if invalidated_episode_ids and table_exists(conn, dialect, "dream_tag_aliases"):
+        for ep_id in invalidated_episode_ids:
+            alias_rows = conn.execute(
+                f"""
+                SELECT team_id, scope_kind, owner_scope_key, alias_tag, topic_id
+                FROM dream_tag_aliases
+                WHERE episode_id = {b}
+                """,
+                (ep_id,),
+            ).fetchall()
+            for arow in alias_rows:
+                a_tag = str(arow["alias_tag"] or "")
+                a_tid = str(arow["topic_id"] or "")
+                replacement_ep_id: Optional[str] = None
+                if a_tid and a_tag:
+                    surviving_eps = conn.execute(
+                        f"""
+                        SELECT episode_id, episode_title, topic_slug
+                        FROM dream_topic_episodes
+                        WHERE topic_id = {b}
+                        ORDER BY ended_at_utc DESC, episode_id DESC
+                        """,
+                        (a_tid,),
+                    ).fetchall()
+                    for sep in surviving_eps:
+                        ep_title_slug = normalize_dream_slug(str(sep["episode_title"] or ""), fallback="")
+                        ep_topic_slug = normalize_dream_slug(str(sep["topic_slug"] or ""), fallback="")
+                        if ep_title_slug == a_tag or ep_topic_slug == a_tag:
+                            replacement_ep_id = str(sep["episode_id"])
+                            break
+                if replacement_ep_id:
+                    conn.execute(
+                        f"""
+                        UPDATE dream_tag_aliases
+                        SET episode_id = {b}, updated_at_utc = {b}
+                        WHERE team_id = {b} AND scope_kind = {b}
+                          AND owner_scope_key = {b} AND alias_tag = {b}
+                        """,
+                        (
+                            replacement_ep_id,
+                            ts,
+                            arow["team_id"],
+                            arow["scope_kind"],
+                            arow["owner_scope_key"],
+                            a_tag,
+                        ),
+                    )
+                else:
+                    cur = conn.execute(
+                        f"""
+                        DELETE FROM dream_tag_aliases
+                        WHERE team_id = {b} AND scope_kind = {b}
+                          AND owner_scope_key = {b} AND alias_tag = {b}
+                        """,
+                        (arow["team_id"], arow["scope_kind"], arow["owner_scope_key"], a_tag),
+                    )
+                    deleted_aliases += max(0, int(cur.rowcount or 0))
 
     if surviving_turns_to_unmark:
         unmarked_turns += clear_dream_consolidation_marks_for_turns_in_tx(
