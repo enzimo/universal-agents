@@ -704,12 +704,14 @@ class ConversationStore:
         owner_canonical_user_id: str,
         team_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        exclude_conversation_ids: Optional[Sequence[str]] = None,
         limit: int = 40,
     ) -> list[dict[str, Any]]:
         return self._repository.list_dream_consolidation_candidates(
             owner_canonical_user_id=owner_canonical_user_id,
             team_id=team_id,
             conversation_id=conversation_id,
+            exclude_conversation_ids=exclude_conversation_ids,
             limit=limit,
         )
 

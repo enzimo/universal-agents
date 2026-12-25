@@ -894,6 +894,24 @@ def test_ephemeral_chatter_and_specialist_turns_do_not_starve_queue_postgres(tmp
         ("Cancel the dentist appointment, I need to use the car.", "Use Postgres for database", set(), 0),
         ("We decided to use weekly standups.", "Use Postgres for database", {"weekly"}, 0),
         ("We switched the database from Postgres to MySQL.", "Use MySQL for database", set(), 0),
+        ("We decided not to use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("We can't use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("I don't want to use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("We used to use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("Drop the Postgres table users_old.", "Use Postgres for database", set(), 0),
+        ("Cancel the Postgres training on Friday.", "Use Postgres for database", set(), 0),
+        ("We shouldn't use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("We cannot use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("We are not going to use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("I wonder if we should use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("Bob wants to use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("The old team would use MySQL for the database.", "Use Postgres for database", set(), 0),
+        ("We decided to index the database nightly.", "Use Postgres for database", {"index-database"}, 0),
+        ("Use Postgres for the database and Redis for the cache.", "Use Postgres for database", {"cache"}, 0),
+        ("Use Postgres for the database if the benchmark passes.", "Use Postgres for database", set(), 0),
+        ("Switch to MySQL.", "Use Postgres for database", set(), 0),
+        ("Let's use MySQL.", "Use Postgres for database", set(), 0),
+        ("Use MySQL instead of Postgres.", "Use MySQL for database", set(), 0),
     ],
 )
 def test_decision_extraction_table_driven_questions_negations_reverts_and_switches(
@@ -954,10 +972,26 @@ def test_decision_extraction_table_driven_questions_negations_reverts_and_switch
 
 
 def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp_path: Path) -> None:
-    """Passwords, API keys, and multi-line secret labels never leak into any Dream table column or decision."""
+    """Passwords, prefixed env vars, URI creds, Bearer/curl/PEM keys, and multi-word passphrases never leak."""
 
     settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "secret_redaction.db")
-    secrets = ("hunter2xy", "sk-live-abcdef1234567890", "swordfish", "secretvalue99")
+    secrets = (
+        "hunter2xy",
+        "sk-live-abcdef1234567890",
+        "swordfish",
+        "secretvalue99",
+        "swordfish1",
+        "rootpw77",
+        "plainsecret",
+        "abckeyplain",
+        "dbpass55",
+        "482193x",
+        "abcdefghij",
+        "MIIEpAIBAAKCAQEAsecretbody123",
+        "horse",
+        "battery",
+        "staple",
+    )
 
     _seed_raw_turns(
         settings,
@@ -978,6 +1012,23 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
                 "problem_text": "topic: Deploy Pipeline\nBackup vault password:\nsecretvalue99\nKeep canary_percent=10.",
                 "turn_summary_text": "Stored password:\nsecretvalue99",
             },
+            {
+                "problem_text": (
+                    "topic: Deploy Pipeline\n"
+                    "DB_PASSWORD=swordfish1 MYSQL_ROOT_PASSWORD=rootpw77 OPENAI_API_KEY=abckeyplain\n"
+                    "client_secret: plainsecret\n"
+                    "passcode: 482193x\n"
+                    "Connect via postgres://admin:dbpass55@db.example/prod\n"
+                    "Authorization: Bearer abcdefghij\n"
+                    "curl -u bob:swordfish https://api.example.com\n"
+                    "token swordfish and use swordfish as the password\n"
+                    "passphrase: correct horse battery staple\n"
+                    "-----BEGIN RSA PRIVATE KEY-----\n"
+                    "MIIEpAIBAAKCAQEAsecretbody123\n"
+                    "-----END RSA PRIVATE KEY-----"
+                ),
+                "turn_summary_text": "Checked DB_PASSWORD=swordfish1 and postgres://admin:dbpass55@db.example/prod",
+            },
         ],
     )
     # Also attach a compacted checkpoint carrying a secret decision key to prove checkpoint import strips it too.
@@ -987,7 +1038,10 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
                 topic_key="deploy-pipeline",
                 title="Deploy Pipeline password=hunter2xy",
                 last_turn_index=1,
-                decisions=[TopicDecision(key="api_key", value="sk-live-abcdef1234567890", turn_index=1)],
+                decisions=[
+                    TopicDecision(key="api_key", value="sk-live-abcdef1234567890", turn_index=1),
+                    TopicDecision(key="DB_PASSWORD", value="swordfish1", turn_index=3),
+                ],
             )
         },
         active_topic="deploy-pipeline",
@@ -995,7 +1049,7 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
     conv_store.commit_context_epoch(
         conversation_id="conv_secrets",
         trigger="manual_test",
-        through_turn_index=2,
+        through_turn_index=3,
         summary_markdown="Deploy notes",
         topic_states=ck.model_dump(mode="json"),
     )
@@ -1011,7 +1065,7 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
     dec_keys = {d.decision_key for d in decs}
     assert "retry-budget" in dec_keys
     assert "canary-percent" in dec_keys
-    assert not (dec_keys & {"password", "api-key", "api_key"})
+    assert not (dec_keys & {"password", "api-key", "api_key", "db-password", "mysql-root-password", "openai-api-key", "client-secret", "passcode"})
 
     # Scan EVERY column of EVERY dream_* table for any occurrence of any secret value.
     dream_tables = (
@@ -1251,51 +1305,238 @@ def test_production_entry_points_verify_store_citations_earlier_turns_fail_close
     assert r_fc.skipped_team_model_for_own_model_user is True
     assert team_calls == []
 
-    # 4. Alias merge rule: when an alias links an existing topic slug to another canonical topic, consolidate merges them.
+    # 4. End-to-end explicit merge + post-merge alias redirect + cleanup erasure (no manual alias seeding).
     _seed_raw_turns(
         settings,
         art_dir,
         person=BOB,
         conversation_id="conv_merge_a",
-        turns=[{"problem_text": "topic: Postgres Pool\nConfigure pgbouncer sizing."}],
+        turns=[{"problem_text": "topic: Beta Store\nConfigure primary sharding."}],
+        base_offset_hours=-30.0,
     )
-    _seed_raw_turns(
+    alpha_task_ids = _seed_raw_turns(
         settings,
         art_dir,
         person=BOB,
         conversation_id="conv_merge_b",
-        turns=[{"problem_text": "topic: DB Pool\nCheck connection idle timeouts."}],
+        turns=[{"problem_text": "topic: Alpha Db\nCheck connection idle timeouts."}],
+        base_offset_hours=-25.0,
     )
     rt_merge = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
-    rt_merge.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, now_utc=_iso(-10))
+    rt_merge.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, now_utc=_iso(-20))
     bob_by_slug = {t.slug: t for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=BOB)}
-    assert {"postgres-pool", "db-pool"}.issubset(bob_by_slug)
-    pg_eps = dream_repo.list_episodes(
-        team_id=TEAM, owner_scope_key=BOB, topic_id=bob_by_slug["postgres-pool"].topic_id
-    )
-    dream_repo.upsert_tag_alias(
-        team_id=TEAM,
-        owner_scope_key=BOB,
-        alias_tag="db-pool",
-        canonical_tag="postgres-pool",
-        topic_id=bob_by_slug["postgres-pool"].topic_id,
-        episode_id=pg_eps[0].episode_id,
-    )
+    assert {"beta-store", "alpha-db"}.issubset(bob_by_slug)
+
+    # Explicit user merge directive merges alpha-db into beta-store and records episode-attributed alias 'alpha-db'.
     _seed_raw_turns(
         settings,
         art_dir,
         person=BOB,
-        conversation_id="conv_merge_c",
-        turns=[{"problem_text": "topic: DB Pool\nTune max_client_conn for pgbouncer."}],
+        conversation_id="conv_merge_cmd",
+        turns=[{"problem_text": "topic: Beta Store\nMerge topic alpha-db into beta-store."}],
+        base_offset_hours=-10.0,
     )
-    r_merge = rt_merge.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, now_utc=_iso(0))
+    r_merge = rt_merge.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, now_utc=_iso(-5))
     assert r_merge.topics_merged == 1
-    assert r_merge.episodes_committed == 1
-    old_db_pool = dream_repo.get_topic(
-        team_id=TEAM, owner_scope_key=BOB, topic_id=bob_by_slug["db-pool"].topic_id, resolve_redirect=False
+    old_alpha = dream_repo.get_topic(
+        team_id=TEAM, owner_scope_key=BOB, topic_id=bob_by_slug["alpha-db"].topic_id, resolve_redirect=False
     )
-    assert old_db_pool is not None and old_db_pool.status == "merged"
-    assert old_db_pool.merged_into_topic_id == bob_by_slug["postgres-pool"].topic_id
+    assert old_alpha is not None and old_alpha.status == "merged"
+    assert old_alpha.merged_into_topic_id == bob_by_slug["beta-store"].topic_id
+
+    # A later turn headed 'topic: Alpha Db' joins beta-store instead of creating a duplicate alpha-db topic!
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_merge_rejoin",
+        turns=[{"problem_text": "topic: Alpha Db\nTune max_client_conn for primary shard."}],
+        base_offset_hours=-2.0,
+    )
+    r_rejoin = rt_merge.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, now_utc=_iso(0))
+    assert r_rejoin.episodes_committed == 1
+    assert r_rejoin.topics_created == 0
+    active_slugs_after = {t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=BOB)}
+    assert "beta-store" in active_slugs_after
+    assert "alpha-db" not in active_slugs_after
+
+    # Deleting both conv_merge_b and conv_merge_rejoin via history cleanup erases the attributed
+    # 'alpha-db' alias cleanly while leaving beta-store intact!
+    cleanup_repo = HistoryCleanupRepository(settings)
+    rejoin_task_ids = [
+        str(t["task_id"])
+        for t in conv_store.get_conversation_turns(conversation_id="conv_merge_rejoin", start_turn=1, limit=10)
+    ]
+    sel, _ = select_conversation_turns(
+        cleanup_repo.person_turns(BOB, ["conv_merge_b", "conv_merge_rejoin"]),
+        limit_at=_iso(1),
+        selected_at=_iso(1),
+        excluded=("other",),
+    )
+    plan = HistoryCleanupPlanV1(
+        order_id=f"ord_alias_clean_{uuid4().hex[:8]}",
+        team_id=TEAM,
+        person_id=BOB,
+        actor_agent_id="lead_1",
+        actor_agent_type="TeamArchitect",
+        source_task_id="src_alias_clean",
+        authority_mode="agreement",
+        what="conversations",
+        created_at=_iso(0),
+        expires_at=_iso(24),
+        selected_at=_iso(1),
+        conversations=tuple(sel),
+    )
+    cleanup_repo.save_plan(plan, at=NOW)
+    cleanup_repo.start_deleting(plan.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+    cleanup_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=[*alpha_task_ids, *rejoin_task_ids])
+    assert dream_repo.resolve_tag_alias(team_id=TEAM, owner_scope_key=BOB, alias_tag="alpha-db") is None
+    assert dream_repo.get_topic(team_id=TEAM, owner_scope_key=BOB, topic_id=bob_by_slug["beta-store"].topic_id) is not None
+
+
+def test_constructed_agent_compaction_hook_picks_up_late_schedule_store(tmp_path: Path) -> None:
+    """A constructed TeamArchitect agent whose schedule store is created later still verifies schedule citations in its hook."""
+
+    import logging
+    from unittest.mock import MagicMock, patch
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
+
+    db_path = str(tmp_path / "agent_lazy.db")
+    manager = TaskManager(db_path=db_path, logger=logging.getLogger("test.dream_lazy_sched"))
+    manager.set_owner_identity("agent_lead", agent_name="lead", team_id=TEAM, named_agent_type="TeamArchitect")
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
+    ):
+        agent = UniversalAgent(
+            role="Team Lead",
+            tools=[],
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+            is_team_lead=True,
+            task_manager=manager,
+            id="agent_lead",
+            instance_root=str(tmp_path / "instance"),
+        )
+
+    assert agent.stores.schedule_store is None
+    hook = agent.stores.conversation_compactor.config.post_compaction_dream_hook
+    assert hook is not None
+
+    # Create schedule store AFTER agent construction (matching real startup order).
+    sched_store = agent.ensure_schedule_store()
+    sched_store.add(
+        ScheduledMessage(
+            schedule_id="sched_alice_late",
+            schedule_name="Alice Late Check",
+            payload=Task(task_type="request", problem_statement="Check rollout"),
+            payload_meta=MessageMeta(
+                from_agent_name="gateway",
+                requester_type=RequesterType.USER_REQUESTER,
+                is_response_requested=True,
+                gateway_context=GatewayContext(canonical_user_id=ALICE),
+            ),
+            interval_ms=3600_000,
+        ),
+        claim_team_id=TEAM,
+        owner_vouched=True,
+    )
+
+    conv_store = agent.stores.conversation_store
+    assert conv_store is not None
+    art_dir = tmp_path / "artifacts"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    _seed_raw_turns(
+        manager.storage_settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_agent_late_sched",
+        turns=[
+            {"problem_text": "topic: Late Schedule Test\nVerify sched:sched_alice_late and sched:sched_fake."},
+        ],
+    )
+    thread = conv_store.get_thread("conv_agent_late_sched")
+    assert thread is not None
+    res = hook(conv_store, thread, [], {})
+    assert res is not None and res.episodes_committed == 1
+    dream_repo = agent.stores.dream_topic_repository
+    assert dream_repo is not None
+    topics = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)
+    assert len(topics) == 1
+    eps = dream_repo.list_episodes(team_id=TEAM, owner_scope_key=ALICE, topic_id=topics[0].topic_id)
+    assert eps[0].citations["schedule_ids"] == ["sched_alice_late"]
+
+
+def test_failing_large_conversation_does_not_block_healthy_conversation_in_sweep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A persistently failing 45-turn conversation ahead of a healthy conversation never starves the owner sweep."""
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "failing_conv_skip.db")
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_aaa_failing_45",
+        turns=[{"problem_text": f"topic: Broken Thread\nFailing turn {i}."} for i in range(1, 46)],
+        base_offset_hours=-120.0,
+    )
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_zzz_healthy",
+        turns=[{"problem_text": "topic: Healthy Later\nUse NATS for messaging."}],
+        base_offset_hours=-10.0,
+    )
+    orig_get_epoch = conv_store.get_latest_context_epoch
+
+    def _boom_epoch(cid: str) -> Any:
+        if cid == "conv_aaa_failing_45":
+            raise RuntimeError("corrupt checkpoint payload")
+        return orig_get_epoch(cid)
+
+    monkeypatch.setattr(conv_store, "get_latest_context_epoch", _boom_epoch)
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    res = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, max_turns=40, now_utc=_iso(0))
+    assert res.episodes_committed == 1
+    assert [t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)] == ["healthy-later"]
+
+
+def test_compound_changed_from_to_parses_each_parameter_cleanly(tmp_path: Path) -> None:
+    """Real compaction turns with compound 'Changed X from A to B and Y from C to D' store clean separate decisions."""
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "compound_changed.db")
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_compound",
+        turns=[
+            {"problem_text": "topic: Pool Tuning\nChanged max-conns from 50 to 80 and pool-size from 4 to 9."},
+        ],
+    )
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    res = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(0))
+    assert res.episodes_committed == 1
+    topics = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)
+    active = {
+        d.decision_key: d.decision_text
+        for d in dream_repo.list_decisions(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            topic_id=topics[0].topic_id,
+            statuses=("active",),
+            statement_kinds=("assert",),
+        )
+    }
+    assert active == {
+        "max-conns": "Use 80 for max-conns",
+        "pool-size": "Use 9 for pool-size",
+    }
 
 
 def test_actr_dormancy_threshold_both_sides_and_idle_sweep_decay(tmp_path: Path) -> None:

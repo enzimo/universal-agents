@@ -1417,8 +1417,7 @@ class UniversalAgent(BaseModel):
                 post_compaction_dream_hook=make_post_compaction_dream_hook(
                     self.stores.dream_topic_repository,
                     self.stores.dream_recall_ranker,
-                    knowledge_repository=self.stores.knowledge_repository,
-                    schedule_store=self.stores.schedule_store,
+                    stores=self.stores,
                     task_manager=self.task_manager,
                     logger_=self.logger,
                 ),
@@ -3377,8 +3376,7 @@ class UniversalAgent(BaseModel):
                 post_compaction_dream_hook=make_post_compaction_dream_hook(
                     self.stores.dream_topic_repository,
                     self.stores.dream_recall_ranker,
-                    knowledge_repository=self.stores.knowledge_repository,
-                    schedule_store=self.stores.schedule_store,
+                    stores=self.stores,
                     task_manager=self.task_manager,
                     logger_=self.logger,
                 ),

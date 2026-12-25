@@ -898,6 +898,7 @@ class ConversationRepository(Protocol):
         owner_canonical_user_id: str,
         team_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        exclude_conversation_ids: Optional[Sequence[str]] = None,
         limit: int = 40,
     ) -> list[dict[str, Any]]: ...
 
@@ -2845,6 +2846,7 @@ class _RelationalConversationRepository:
         owner_canonical_user_id: str,
         team_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        exclude_conversation_ids: Optional[Sequence[str]] = None,
         limit: int = 40,
     ) -> list[dict[str, Any]]:
         """Return completed, unconsolidated human-lead turns for one verified person."""
@@ -2881,6 +2883,11 @@ class _RelationalConversationRepository:
         if conversation_id:
             where_parts.append(f"ctl.conversation_id = {b}")
             params.append(str(conversation_id).strip())
+        excluded = sorted({str(cid).strip() for cid in (exclude_conversation_ids or ()) if str(cid).strip()})
+        if excluded:
+            ex_marks = ", ".join(b for _ in excluded)
+            where_parts.append(f"ctl.conversation_id NOT IN ({ex_marks})")
+            params.extend(excluded)
         sys_modes = tuple(sorted(SYSTEM_AUTOMATION_DELIVERY_MODES))
         if sys_modes:
             marks = ", ".join(b for _ in sys_modes)

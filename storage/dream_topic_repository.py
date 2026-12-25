@@ -2125,6 +2125,12 @@ class DreamTopicRepository(DualBackendStore):
                 conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (dst_id,)).fetchone()
             )
 
+            src_ep_row = conn.execute(
+                f"SELECT episode_id FROM dream_topic_episodes WHERE topic_id = {b} ORDER BY ended_at_utc DESC, episode_id DESC LIMIT 1",
+                (src_id,),
+            ).fetchone()
+            src_alias_episode_id = str(src_ep_row["episode_id"]) if src_ep_row is not None else None
+
             conn.execute(
                 f"""
                 UPDATE dream_topic_threads
@@ -2198,6 +2204,34 @@ class DreamTopicRepository(DualBackendStore):
                 f"UPDATE dream_tag_aliases SET topic_id = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
                 (dst_id, ts, src_id),
             )
+            # Record the merged topic's old slug as an episode-attributed alias pointing to the target
+            # so later turns under the old name join the target AND history clean-up removes the alias
+            # cleanly if the source episode's turns are deleted.
+            if src.slug and dst.slug and src.slug != dst.slug and src_alias_episode_id:
+                conn.execute(
+                    f"""
+                    INSERT INTO dream_tag_aliases (
+                        team_id, scope_kind, owner_scope_key, alias_tag, canonical_tag,
+                        topic_id, episode_id, created_at_utc, updated_at_utc
+                    ) VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b})
+                    ON CONFLICT (team_id, scope_kind, owner_scope_key, alias_tag) DO UPDATE SET
+                        canonical_tag = EXCLUDED.canonical_tag,
+                        topic_id = EXCLUDED.topic_id,
+                        episode_id = EXCLUDED.episode_id,
+                        updated_at_utc = EXCLUDED.updated_at_utc
+                    """,
+                    (
+                        clean_team,
+                        clean_scope,
+                        clean_owner,
+                        src.slug,
+                        dst.slug,
+                        dst_id,
+                        src_alias_episode_id,
+                        ts,
+                        ts,
+                    ),
+                )
             conn.execute(
                 f"UPDATE dream_topic_edges SET src_topic_id = {b}, updated_at_utc = {b} WHERE src_topic_id = {b} AND dst_topic_id != {b}",
                 (dst_id, ts, src_id, dst_id),
