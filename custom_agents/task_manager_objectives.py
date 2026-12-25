@@ -9,13 +9,18 @@ from storage.task_runtime_state import PlanRuntimeState
 from storage.task_runtime_state import TaskRuntimeState
 from storage.task_runtime_state import cache_plan_objective, cache_task_objective
 import contextlib
+import hashlib
+import json
 import logging
 from storage.change_ledger import ChangeRefused
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
-from storage.objective_changes import ObjectiveWriter
+from storage.objective_changes import (
+    ObjectiveWriter,
+    planned_objective_plan_step_dates_update,
+)
 from storage.objective_repository import ObjectiveRepository, ObjectiveView
 from storage.objective_work_repository import ObjectiveWorkRepository
-from custom_agents.task_manager_plans import PlanCoordinator
+from custom_agents.task_manager_plans import PlanCoordinator, apply_plan_step_dates
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,7 +39,6 @@ from custom_messages.contracts.common_v1 import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
-    ChangeRefusal,
     MessageMetaType,
     ObjectiveCompletionPolicy,
     ObjectiveCriterionStatus,
@@ -69,7 +73,6 @@ from custom_messages.records.objectives import (
     ObjectiveRecord,
     ObjectiveScheduleLink,
     ObjectiveSuccessCriterion,
-    objective_version,
 )
 from custom_messages.records.plans import PlanRecord
 from id_generation import new_id
@@ -95,6 +98,44 @@ class ObjectiveSaveFailed(RuntimeError):
             "Try again later; if it keeps failing, tell the person."
         )
         self.objective_id = objective_id
+
+
+class ObjectiveReadFailed(RuntimeError):
+    """A required Objective read failed during a safety check (such as need cycle detection, F6)."""
+
+
+def _deterministic_tracking_id(
+    prefix: str,
+    *,
+    writer: Optional[ObjectiveWriter],
+    objective_id: str,
+    content: Dict[str, Any],
+    existing_ids: set[str],
+) -> str:
+    """Derive a stable ID from request identity and content when the caller omitted one (F3).
+
+    Identical retries by the same request after a person's ``use_change`` approval produce the
+    exact same ID, field keys, and planned digest. If the derived ID is already present on the
+    stored record (a distinct deliberate duplicate after an earlier commit), falls back to a
+    fresh ID so uniqueness is preserved.
+    """
+    writer_scope = ""
+    if writer is not None:
+        writer_scope = (
+            f"{writer.team_id}:{writer.writer.kind.value}:"
+            f"{writer.writer.request_id or writer.writer.effective_coordination_id}:"
+            f"{writer.writer.person_id}"
+        )
+    canonical = json.dumps(
+        {"prefix": prefix, "writer": writer_scope, "objective_id": objective_id, "content": content},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    candidate = f"{prefix}_{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]}"
+    if candidate not in existing_ids:
+        return candidate
+    return new_id(prefix)
 
 
 class ObjectiveTrackingRefused(ValueError):
@@ -361,6 +402,22 @@ class ObjectiveCoordinator:
         except Exception as exc:
             self._logger.error("Failed to load objective %s: %s", objective_id, exc)
             return None
+
+    def _read_objective_record_strict(self, objective_id: str) -> Optional[ObjectiveRecord]:
+        """Read one Objective without swallowing storage errors (returns None only when confirmed missing, F6)."""
+        if not objective_id or not self.operations.objectives_enabled() or not self.identity.owner_agent_id:
+            return None
+        try:
+            return self.objective_repository.get_objective(
+                objective_id,
+                owner_agent_id=self.operations.durable_manager_scope_id(),
+            )
+        except Exception as exc:
+            self._logger.error("Failed to read objective %s during safety check: %s", objective_id, exc)
+            raise ObjectiveReadFailed(
+                f"Could not verify Objective dependencies because Objective '{objective_id}' could not be read. "
+                "Try again shortly."
+            ) from exc
 
     def _get_objective_for_plan_id(self, plan_id: Optional[str]) -> Optional[ObjectiveRecord]:
         if not plan_id or not self.operations.objectives_enabled() or not self.identity.owner_agent_id:
@@ -2102,7 +2159,7 @@ class ObjectiveCoordinator:
 
         saved_holder: dict[str, Any] = {"need": None, "changed": False}
         with lock_cm:
-            current_obj = self._get_objective_record(objective_id)
+            current_obj = self._read_objective_record_strict(objective_id)
             if current_obj is None:
                 return None
             self._assert_objective_writable_for_tracking(current_obj)
@@ -2152,9 +2209,21 @@ class ObjectiveCoordinator:
 
             if resolved_from_id == objective_id:
                 raise ObjectiveTrackingRefused("An Objective cannot depend on itself.")
+            resolved_need_id = clean_need_id or _deterministic_tracking_id(
+                "obj_need",
+                writer=writer,
+                objective_id=objective_id,
+                content={
+                    "from_objective_id": resolved_from_id,
+                    "what": resolved_what,
+                    "needed_by": resolved_needed_by,
+                    "state": resolved_state.value,
+                },
+                existing_ids={n.need_id for n in current_obj.needs},
+            )
             try:
                 candidate_template = ObjectiveNeedRecord(
-                    need_id=clean_need_id or new_id("obj_need"),
+                    need_id=resolved_need_id,
                     from_objective_id=resolved_from_id,
                     what=resolved_what,
                     needed_by=resolved_needed_by,
@@ -2164,7 +2233,7 @@ class ObjectiveCoordinator:
                 raise ObjectiveTrackingRefused(str(exc)) from exc
 
             if check_target_and_cycle:
-                target_obj = self._get_objective_record(resolved_from_id)
+                target_obj = self._read_objective_record_strict(resolved_from_id)
                 same_team = (
                     not current_obj.team_id
                     or not (target_obj.team_id if target_obj else None)
@@ -2181,7 +2250,7 @@ class ObjectiveCoordinator:
                     )
 
                 # Traverse needs directly by objective_id with a visited set so neither
-                # closed/satisfied statuses nor list limits can hide a cycle (C07).
+                # closed/satisfied statuses nor list limits can hide a cycle (C07, F6).
                 visited: set[str] = set()
                 stack: list[str] = [resolved_from_id]
                 while stack:
@@ -2196,7 +2265,7 @@ class ObjectiveCoordinator:
                     node = (
                         target_obj
                         if node_id == resolved_from_id
-                        else self._get_objective_record(node_id)
+                        else self._read_objective_record_strict(node_id)
                     )
                     if node is None:
                         continue
@@ -2456,8 +2525,15 @@ class ObjectiveCoordinator:
                         f"An Objective can record at most {MAX_OBJECTIVE_MEASUREMENTS} measurements."
                     )
                 try:
+                    resolved_measurement_id = clean_id or _deterministic_tracking_id(
+                        "obj_meas",
+                        writer=writer,
+                        objective_id=objective_id,
+                        content={"name": clean_name.lower()},
+                        existing_ids={m.measurement_id for m in objective.measurements},
+                    )
                     created = ObjectiveMeasurementRecord(
-                        measurement_id=clean_id or new_id("obj_meas"),
+                        measurement_id=resolved_measurement_id,
                         name=clean_name,
                         unit=provided_unit or "",
                         target=None if parsed_target is _UNSET else parsed_target,
@@ -2726,11 +2802,31 @@ class ObjectiveCoordinator:
             parsed_options: Optional[List[ObjectiveProposalOption]] = None
             if options is not None:
                 parsed_options = []
-                for raw_opt in options:
+                seen_opt_ids: set[str] = set()
+                for idx, raw_opt in enumerate(options):
                     if isinstance(raw_opt, ObjectiveProposalOption):
                         parsed_options.append(raw_opt)
+                        seen_opt_ids.add(raw_opt.option_id)
                     elif isinstance(raw_opt, dict):
-                        parsed_options.append(ObjectiveProposalOption.model_validate(raw_opt))
+                        opt_dict = dict(raw_opt)
+                        if opt_dict.get("option_id") in (None, ""):
+                            opt_dict["option_id"] = _deterministic_tracking_id(
+                                "obj_opt",
+                                writer=writer,
+                                objective_id=objective_id,
+                                content={
+                                    "proposal_id": clean_proposal_id or "",
+                                    "question": str(question or "").strip(),
+                                    "index": idx,
+                                    "label": str(opt_dict.get("label") or "").strip(),
+                                    "cost": str(opt_dict.get("cost") or "").strip(),
+                                    "consequence": str(opt_dict.get("consequence") or "").strip(),
+                                },
+                                existing_ids=seen_opt_ids,
+                            )
+                        validated_opt = ObjectiveProposalOption.model_validate(opt_dict)
+                        parsed_options.append(validated_opt)
+                        seen_opt_ids.add(validated_opt.option_id)
                     else:
                         raise ObjectiveTrackingRefused(
                             "Each proposal option must be a JSON object with at least a label."
@@ -2788,9 +2884,26 @@ class ObjectiveCoordinator:
                     if answer_summary is _UNSET or answer_summary in (None, "")
                     else str(answer_summary).strip()
                 )
+                resolved_proposal_id = clean_proposal_id or _deterministic_tracking_id(
+                    "obj_prop",
+                    writer=writer,
+                    objective_id=objective_id,
+                    content={
+                        "question": str(question).strip(),
+                        "options": [
+                            [o.option_id, o.label, o.cost, o.consequence]
+                            for o in parsed_options
+                        ],
+                        "recommended_option_id": next_rec,
+                        "state": next_state.value,
+                        "chosen_option_id": next_chosen,
+                        "answer_summary": next_answer,
+                    },
+                    existing_ids={p.proposal_id for p in objective.proposals},
+                )
                 try:
                     created = ObjectiveProposalRecord(
-                        proposal_id=clean_proposal_id or new_id("obj_prop"),
+                        proposal_id=resolved_proposal_id,
                         question=question,
                         options=parsed_options,
                         recommended_option_id=next_rec,
@@ -2963,44 +3076,139 @@ class ObjectiveCoordinator:
         step_order: Optional[int] = None,
         expected_start: Optional[str] = None,
         expected_end: Optional[str] = None,
+        expected_step_updated_at: Optional[str] = None,
+        task_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[tuple[ObjectiveRecord, PlanRecord, Dict[str, Any]]]:
-        """Update expected dates on a step of an open Objective's plan (C01, C31)."""
-        objective = self.get_objective(objective_id)
-        if objective is None:
-            return None
-        current_version = objective_version(objective)
-        if expected_version != current_version:
-            raise ChangeRefused(
-                ChangeRefusal.CHANGED_SINCE_READ,
-                f"Objective {objective_id} changed since you read it, so nothing was changed. "
-                "Read it again, check that your change still fits, and pass its new version.",
-                {"objective_id": objective_id},
-            )
-        self._assert_objective_writable_for_tracking(objective)
-        explicit_plan_id = (plan_id or "").strip()
-        target_plan_id = explicit_plan_id or (objective.current_plan_id or "")
-        if not target_plan_id:
-            raise ObjectiveTrackingRefused(f"Objective {objective_id} has no current plan.")
+        """Update expected dates on a step of an open Objective's plan through the ledger-checked transaction (C01, C31, F1, F2)."""
         if (
-            explicit_plan_id
-            and target_plan_id != objective.current_plan_id
-            and target_plan_id not in (objective.plan_ids or ())
+            not objective_id
+            or not self.operations.objectives_enabled()
+            or not self.plan_coordinator.operations.plans_enabled()
+            or not self.identity.owner_agent_id
         ):
-            raise ObjectiveTrackingRefused("No plan could be resolved from the supplied context.")
-        try:
-            step_res = self.plan_coordinator.set_plan_step_dates(
-                target_plan_id,
-                step_id=step_id,
-                step_order=step_order,
-                expected_start=expected_start,
-                expected_end=expected_end,
+            return None
+        scope = self.operations.durable_manager_scope_id()
+        if not scope:
+            return None
+        explicit_plan_id = (plan_id or "").strip()
+        pre_obj = self._get_objective_record(objective_id)
+        if pre_obj is None:
+            return None
+        lock_team_id = (writer.team_id if writer is not None and writer.team_id else "") or pre_obj.team_id or self.identity.team_id or ""
+        lock_cm = (
+            self.objective_repository.objective_lifecycle_lock(lock_team_id, objective_id)
+            if lock_team_id
+            else contextlib.nullcontext()
+        )
+        outcome_box: dict[str, Any] = {"info": None}
+
+        def apply_step_dates(
+            objective: ObjectiveRecord,
+            plan: Optional[PlanRecord],
+        ) -> Optional[tuple[PlanRecord, Any, str]]:
+            self._assert_objective_writable_for_tracking(objective)
+            target_plan_id = explicit_plan_id or (objective.current_plan_id or "")
+            if not target_plan_id:
+                raise ObjectiveTrackingRefused(f"Objective {objective_id} has no current plan.")
+            if (
+                explicit_plan_id
+                and target_plan_id != objective.current_plan_id
+                and target_plan_id not in (objective.plan_ids or ())
+            ):
+                raise ObjectiveTrackingRefused("No plan could be resolved from the supplied context.")
+            if plan is None:
+                raise ObjectiveTrackingRefused(f"Plan {target_plan_id} was not found.")
+            if plan.status in {PlanStatus.ABANDONED, PlanStatus.CANCELLED}:
+                raise ObjectiveTrackingRefused(
+                    f"Plan {target_plan_id} is {plan.status.value} and cannot update step dates."
+                )
+            try:
+                updated_plan, info = apply_plan_step_dates(
+                    plan,
+                    step_id=step_id,
+                    step_order=step_order,
+                    expected_start=expected_start,
+                    expected_end=expected_end,
+                    expected_step_updated_at=expected_step_updated_at,
+                    objective_id=objective_id,
+                )
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
+            outcome_box["info"] = info
+            if not info["changed"]:
+                return None
+            planned, after_version = planned_objective_plan_step_dates_update(
+                objective,
+                plan_id=updated_plan.plan_id,
+                step_id=info["step_id"],
+                step_title=info["step_title"],
+                old_expected_start=info["old_expected_start"],
+                old_expected_end=info["old_expected_end"],
+                new_expected_start=info["new_expected_start"],
+                new_expected_end=info["new_expected_end"],
             )
-        except ValueError as exc:
-            raise ObjectiveTrackingRefused(str(exc)) from exc
-        if step_res is None:
-            raise ObjectiveTrackingRefused(f"Plan {target_plan_id} was not found.")
-        updated_plan, step_summary = step_res
-        return objective, updated_plan, step_summary
+            self._append_objective_event(
+                objective,
+                ObjectiveEventType.PROGRESS_UPDATED,
+                (
+                    f"Updated plan step '{info['step_title']}' dates to "
+                    f"expected_start={info['new_expected_start'] or '(none)'}, "
+                    f"expected_end={info['new_expected_end'] or '(none)'}."
+                ),
+                task_id=task_id,
+                plan_id=updated_plan.plan_id,
+                user_visible=user_visible,
+                details={
+                    "tracking_action": "set_step_dates",
+                    "plan_id": updated_plan.plan_id,
+                    "step_id": info["step_id"],
+                    "old_expected_start": info["old_expected_start"],
+                    "old_expected_end": info["old_expected_end"],
+                    "expected_start": info["new_expected_start"],
+                    "expected_end": info["new_expected_end"],
+                },
+            )
+            self._stamp(objective)
+            return updated_plan, planned, after_version
+
+        with lock_cm:
+            try:
+                result = self.objective_repository.change_objective_plan(
+                    objective_id,
+                    owner_agent_id=scope,
+                    plan_id=explicit_plan_id or None,
+                    change=apply_step_dates,
+                    expected_version=expected_version,
+                    writer=writer,
+                )
+            except (ChangeRefused, ObjectiveTrackingRefused):
+                raise
+            except Exception as exc:
+                raise self._save_failed(objective_id, exc) from exc
+
+        if result is None or outcome_box["info"] is None:
+            return None
+        objective, updated_plan = result
+        info = outcome_box["info"]
+        self._remember_links(objective)
+        if info["changed"]:
+            if info["is_plan_item"]:
+                self.plan_coordinator.sync_live_digests_and_persist_after_step_date_save(
+                    updated_plan,
+                    step_id=info["step_id"],
+                    expected_start=info["new_expected_start"],
+                    expected_end=info["new_expected_end"],
+                    updated_at=info["updated_at"],
+                )
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective plan step dates updated: {objective.title}",
+                task_id=task_id,
+                user_visible=user_visible,
+            )
+        return objective, updated_plan, {"step": info["step"], "steps": info["steps"]}
 
     def render_objective_markdown(self, objective_id: str, *, max_events: int = 8) -> str:
         objective = self.get_objective(objective_id)

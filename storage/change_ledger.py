@@ -44,10 +44,12 @@ Rule (b), for a writer that is a person's request (the coordination plan's
   recorded and never refused by rule (b), and never count against later
   changes: two requests that each add a memory fact or note do not stop each
   other. Field-scoped additions (such as appending an Objective measurement
-  point) are also never refused against each other, but they do count against
-  a later ``CHANGE`` that sets an overlapping field (including removing or
-  altering the enclosing series), so a request cannot silently overwrite or
-  delete a point another open request just recorded.
+  point) are never refused against each other or unrelated changes, but they
+  do conflict with an overlapping ``CHANGE`` made after the request started
+  (such as removing the measurement series or altering its unit or target),
+  and they count against a later ``CHANGE`` that overlaps their fields so a
+  request cannot silently overwrite or delete a point another open request
+  just recorded.
 - Changes that count against a request are those made after it started by
   another request, by scheduled work or by a person in the gateway. System
   upkeep never counts, and neither do the request's own tasks (the store's
@@ -1210,17 +1212,33 @@ def check_change(
     start, state = _request_row(conn, dialect, team_id=team_id, writer=writer)
     if state is not RequestState.OPEN:
         raise _closed(writer, record, state)
-    if change.change_type is not ChangeType.CHANGE or skip_conflict:
+    if skip_conflict or change.change_type is ChangeType.CREATE:
         return
-    all_others = _counted_changes(conn, dialect, team_id=team_id, writer=writer, record=record, after=start)
-    # Field-scoped APPEND rows (e.g. Objective measurement point appends) never conflict
-    # with unrelated CHANGE writes, but do count against a CHANGE that overlaps their fields
-    # (such as overwriting that date, removing the series, or changing its metadata).
-    others = [
-        counted
-        for counted in all_others
-        if counted.change_type is not ChangeType.APPEND or bool(_overlapping_fields(change.fields, [counted]))
-    ]
+    if change.change_type is ChangeType.APPEND:
+        if not change.fields:
+            return
+        all_others = _counted_changes(conn, dialect, team_id=team_id, writer=writer, record=record, after=start)
+        # Field-scoped APPEND (e.g. Objective measurement point append or new series)
+        # skips conflict checks against unrelated writes and sibling appends, but MUST
+        # NOT skip conflict/escalation checks when a counted CHANGE after request start
+        # overlaps its fields (e.g. series removal or unit/target change, F4).
+        others = [
+            counted
+            for counted in all_others
+            if counted.change_type is ChangeType.CHANGE and bool(_overlapping_fields(change.fields, [counted]))
+        ]
+        if not others:
+            return
+    else:
+        all_others = _counted_changes(conn, dialect, team_id=team_id, writer=writer, record=record, after=start)
+        # Field-scoped APPEND rows (e.g. Objective measurement point appends) never conflict
+        # with unrelated CHANGE writes, but do count against a CHANGE that overlaps their fields
+        # (such as overwriting that date, removing the series, or changing its metadata).
+        others = [
+            counted
+            for counted in all_others
+            if counted.change_type is not ChangeType.APPEND or bool(_overlapping_fields(change.fields, [counted]))
+        ]
     if _consume_use_change_approval(
         conn, dialect, team_id=team_id, writer=writer, change=change, others=others, now=now
     ):
@@ -1857,9 +1875,10 @@ def advance_noticed_positions(
         )
 
 
-# Shared field-key prefixes for per-entry Objective tracking ledger keys (C03, C26).
+# Shared field-key prefixes for per-entry Objective tracking ledger keys (C03, C26, F2).
 MEASUREMENT_FIELD_PREFIX = "measurements:"
 PROPOSAL_FIELD_PREFIX = "proposals:"
+PLAN_STEP_FIELD_PREFIX = "plan_steps:"
 
 
 def split_measurement_point_field_key(field_key: str) -> tuple[str, str] | None:

@@ -27,6 +27,7 @@ from custom_messages.enums import ChangeRecordKind, ObjectiveMeasurementDirectio
 from storage.change_ledger_schema import ALL_FIELDS
 from storage.change_ledger import (
     MEASUREMENT_FIELD_PREFIX,
+    PLAN_STEP_FIELD_PREFIX,
     PROPOSAL_FIELD_PREFIX,
     ChangeType,
     ChangeWriter,
@@ -509,6 +510,99 @@ def planned_objective_update(
     )
 
 
+def _format_plan_step_dates_value(
+    step_title: str,
+    expected_start: str | None,
+    expected_end: str | None,
+) -> str:
+    start_text = expected_start or "(none)"
+    end_text = expected_end or "(none)"
+    label = " ".join(str(step_title or "").split()).strip() or "step"
+    return f"{label} | expected_start: {start_text}, expected_end: {end_text}"
+
+
+def objective_plan_step_ledger_version(
+    objective: "ObjectiveRecord",
+    *,
+    plan_id: str,
+    step_id: str,
+    expected_start: str | None,
+    expected_end: str | None,
+) -> str:
+    """Digest combining the Objective's ledger version with one plan step's current dates (F2)."""
+
+    return contract_sha256(
+        {
+            "objective_ledger_version": objective_ledger_version(objective),
+            "plan_id": plan_id,
+            "step_id": step_id,
+            "expected_start": expected_start,
+            "expected_end": expected_end,
+        }
+    )
+
+
+def planned_objective_plan_step_dates_update(
+    objective: "ObjectiveRecord",
+    *,
+    plan_id: str,
+    step_id: str,
+    step_title: str,
+    old_expected_start: str | None,
+    old_expected_end: str | None,
+    new_expected_start: str | None,
+    new_expected_end: str | None,
+) -> tuple[PlannedChange, str]:
+    """Build a per-step ``PlannedChange`` and post-change ledger version for ``set_step_dates`` (F2)."""
+
+    field_key = f"{PLAN_STEP_FIELD_PREFIX}{plan_id}:{step_id}"
+    current_values = objective_values(objective)
+    current_values[field_key] = _format_plan_step_dates_value(
+        step_title, old_expected_start, old_expected_end
+    )
+    planned_display = {
+        field_key: _format_plan_step_dates_value(
+            step_title, new_expected_start, new_expected_end
+        )
+    }
+    planned_canonical = {
+        field_key: json.dumps(
+            {
+                "expected_start": new_expected_start,
+                "expected_end": new_expected_end,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+    }
+    before_version = objective_plan_step_ledger_version(
+        objective,
+        plan_id=plan_id,
+        step_id=step_id,
+        expected_start=old_expected_start,
+        expected_end=old_expected_end,
+    )
+    after_version = objective_plan_step_ledger_version(
+        objective,
+        plan_id=plan_id,
+        step_id=step_id,
+        expected_start=new_expected_start,
+        expected_end=new_expected_end,
+    )
+    planned = PlannedChange(
+        _record(objective.objective_id),
+        ChangeType.CHANGE,
+        label=objective_label(objective),
+        fields=frozenset({field_key}),
+        current=current_values,
+        planned=planned_display,
+        current_version=before_version,
+        planned_canonical=planned_canonical,
+        coordination_key=(f"record:objective:{objective.objective_id}", ""),
+    )
+    return planned, after_version
+
+
 def is_objective_disable_only(planned: PlannedChange, after: "ObjectiveRecord") -> bool:
     """True when an update only pauses, cancels, abandons, or deletes an Objective (never waits, §7.10)."""
 
@@ -526,7 +620,9 @@ __all__ = [
     "is_objective_disable_only",
     "objective_label",
     "objective_ledger_version",
+    "objective_plan_step_ledger_version",
     "objective_values",
     "planned_objective_creation",
+    "planned_objective_plan_step_dates_update",
     "planned_objective_update",
 ]

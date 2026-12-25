@@ -46,7 +46,11 @@ from custom_agents.objective_lifecycle import (
     ObjectiveStatusChange,
     apply_objective_lifecycle,
 )
-from custom_agents.task_manager_objectives import ObjectiveSaveFailed, _UNSET
+from custom_agents.task_manager_objectives import (
+    ObjectiveReadFailed,
+    ObjectiveSaveFailed,
+    _UNSET,
+)
 from custom_agents.schedule_store import (
     schedule_claim_scope_for_agent,
 )
@@ -1708,7 +1712,10 @@ OBJECTIVE_TRACKING_ACTIONS = actions(
             "answer_summary",
         ),
     ),
-    set_step_dates=((), ("step_id", "step_order", "expected_start", "expected_end")),
+    set_step_dates=(
+        (),
+        ("step_id", "step_order", "expected_start", "expected_end", "expected_step_updated_at"),
+    ),
 )
 
 
@@ -1754,8 +1761,9 @@ def objective_tracking(
       optional `option_id`, `cost`, `consequence`), optional `proposal_id`, `recommended_option_id`,
       `state` (`open`/`answered`/`withdrawn`), `chosen_option_id` (answered only), `answer_summary`.
       Reopening clears choice. Max 12 (prunes oldest closed).
-    - `set_step_dates`: `step_id` or 0-based `step_order`, `expected_start`/`expected_end` on current
-      plan (including running plans).
+    - `set_step_dates`: `step_id` or 0-based `step_order`, `expected_start`/`expected_end` (and
+      optional `expected_step_updated_at` to guard against a moved step) on current plan
+      (including running plans).
 
     Args:
         action: Tracking action name.
@@ -2001,6 +2009,10 @@ def objective_tracking(
             step_order=raw_data.get("step_order"),
             expected_start=raw_data.get("expected_start"),
             expected_end=raw_data.get("expected_end"),
+            expected_step_updated_at=raw_data.get("expected_step_updated_at"),
+            task_id=resolved_task_id,
+            user_visible=visible,
+            writer=writer,
         )
         if step_res is None:
             return failed({"error": f"Objective {resolved_objective_id} was not found."})
@@ -2021,10 +2033,18 @@ def objective_tracking(
         return failed(
             {
                 "error": (
-                    f"Another change to Objective {resolved_objective_id}'s dependencies is in progress. "
+                    f"Another change to Objective {resolved_objective_id} is in progress. "
                     "Try again shortly."
                 ),
                 "error_code": "lock_timeout",
+                "retryable": True,
+            }
+        )
+    except ObjectiveReadFailed as exc:
+        return failed(
+            {
+                "error": str(exc),
+                "error_code": "read_failed",
                 "retryable": True,
             }
         )

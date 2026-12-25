@@ -1337,9 +1337,12 @@ on the Web Chat channel (`404 not_found` otherwise).
   - Request JSON:
     `{"action": "pause|resume|stop|abandon|delete", "expected_record_digest": "<64-hex>", "session_key": "<optional>"}`
   - Note: because `WebObjectiveControlResultV1` defines a `status` field for the
-    Objective's post-action lifecycle state (for example `"paused"`, `"active"`,
-    `"stopped"`), `status` in the `200` reply holds that Objective status rather
-    than `"ok"`; check `success` and the HTTP status code.
+    Objective's post-action lifecycle state, `status` in the `200` reply holds
+    that Objective status rather than `"ok"`; check `success` and the HTTP
+    status code. Both `"pause"` and `"stop"` give `"paused"`, `"resume"` gives
+    `"active"`, `"abandon"` gives `"abandoned"`, and `"delete"` gives
+    `"deleting"` or `"deleted"`; when `success` is `false` because the control
+    was refused, `status` is the Objective's current status or `"unknown"`.
   - Complete example reply (`200`):
     ```json
     {
@@ -1348,7 +1351,7 @@ on the Web Chat channel (`404 not_found` otherwise).
       "objective_id": "obj_launch_q1",
       "action": "pause",
       "success": true,
-      "message": "Objective pause applied.",
+      "message": "Objective obj_launch_q1 is now paused.",
       "cancellation_receipts": []
     }
     ```

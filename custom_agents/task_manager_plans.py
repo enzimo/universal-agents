@@ -13,16 +13,17 @@ from storage.plan_repository import PlanRepository
 
 from collections import deque
 from collections.abc import Collection
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from custom_agents.task_state_transitions import entry_written_by_this_task
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoveryTaskLink
+from storage.change_ledger import ChangeRefused
 from storage.task_records import TaskInfo
 from custom_messages.contracts.common_v1 import validate_calendar_date, validate_date_range
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import ExecutionDigest, Task, TaskAnswer
-from custom_messages.enums import ExecutionPlanItemStatus, ExecutionUnknownStatus, MessageMetaType, ObjectiveEventType, PlanActionStatus, PlanActionType, PlanStatus, PlanStepFailurePolicy, ProgressState, RequesterType, TaskActivityStage, TaskActivityType, TaskHistoryImportance, TaskHistorySource, TaskHistoryType
+from custom_messages.enums import ChangeRefusal, ExecutionPlanItemStatus, ExecutionUnknownStatus, MessageMetaType, ObjectiveEventType, PlanActionStatus, PlanActionType, PlanStatus, PlanStepFailurePolicy, ProgressState, RequesterType, TaskActivityStage, TaskActivityType, TaskHistoryImportance, TaskHistorySource, TaskHistoryType
 from custom_messages.records.objectives import ObjectiveRecord
 from custom_messages.records.plans import PlanActionRecord, PlanRecord, PlanStepRecord
 from id_generation import new_id
@@ -112,6 +113,234 @@ def plan_execution_active(
     return any(
         step.status in {ExecutionPlanItemStatus.PLANNED, ExecutionPlanItemStatus.IN_PROGRESS}
         for step in plan.plan_steps
+    )
+
+
+def _advance_step_timestamp(now_ts: str, previous_ts: Optional[str]) -> str:
+    """Ensure a modified step's ``updated_at`` strictly moves forward even within the same microsecond."""
+    if not previous_ts:
+        return now_ts
+    try:
+        prev_dt = datetime.fromisoformat(previous_ts)
+        now_dt = datetime.fromisoformat(now_ts)
+    except ValueError:
+        return now_ts
+    if now_dt <= prev_dt:
+        return (prev_dt + timedelta(microseconds=1)).isoformat()
+    return now_ts
+
+
+def apply_plan_step_dates(
+    plan: PlanRecord,
+    *,
+    step_id: Optional[str] = None,
+    step_order: Optional[int] = None,
+    expected_start: Optional[str] = None,
+    expected_end: Optional[str] = None,
+    expected_step_updated_at: Optional[str] = None,
+    now_ts: Optional[str] = None,
+    objective_id: Optional[str] = None,
+) -> tuple[PlanRecord, Dict[str, Any]]:
+    """Validate and apply step dates onto a deep copy of ``plan`` without touching live digests (F1, F2)."""
+    step_id_clean = str(step_id).strip() if step_id is not None else ""
+    if step_order is not None:
+        if isinstance(step_order, bool) or not isinstance(step_order, int) or step_order < 0:
+            raise ValueError("step_order must be a non-negative integer.")
+    if not step_id_clean and step_order is None:
+        raise ValueError("Provide step_id or step_order to identify which step to update.")
+    if expected_start is None and expected_end is None:
+        raise ValueError(
+            "Provide expected_start, expected_end, or both (pass an empty string to clear a date)."
+        )
+    expected_ts_clean: Optional[str] = None
+    if expected_step_updated_at is not None:
+        if not isinstance(expected_step_updated_at, str):
+            raise ValueError("expected_step_updated_at must be a string timestamp.")
+        stripped_ts = expected_step_updated_at.strip()
+        if stripped_ts:
+            expected_ts_clean = stripped_ts
+
+    parsed_start = (
+        None
+        if expected_start in (None, "")
+        else validate_calendar_date(expected_start, field_name="expected_start")
+    )
+    parsed_end = (
+        None
+        if expected_end in (None, "")
+        else validate_calendar_date(expected_end, field_name="expected_end")
+    )
+    updated_plan = plan.model_copy(deep=True)
+    base_ts = now_ts or datetime.now(timezone.utc).isoformat()
+    plan_id = updated_plan.plan_id
+
+    if updated_plan.plan_steps:
+        ordered_steps = sorted(updated_plan.plan_steps, key=lambda item: item.order_index)
+        target_step: Optional[PlanStepRecord] = None
+        if step_id_clean:
+            target_step = next(
+                (step for step in ordered_steps if step.step_id == step_id_clean),
+                None,
+            )
+            if target_step is None:
+                raise ValueError(f"Plan step '{step_id_clean}' was not found on plan '{plan_id}'.")
+            if step_order is not None and target_step.order_index != step_order:
+                raise ValueError(
+                    f"step_id '{step_id_clean}' has order_index {target_step.order_index}, not {step_order}."
+                )
+        else:
+            target_step = next(
+                (step for step in ordered_steps if step.order_index == step_order),
+                None,
+            )
+            if target_step is None:
+                raise ValueError(
+                    f"Plan step at order_index {step_order} was not found on plan '{plan_id}' "
+                    f"(valid range: 0..{len(ordered_steps) - 1})."
+                )
+        if expected_ts_clean is not None and str(target_step.updated_at or "").strip() != expected_ts_clean:
+            raise ChangeRefused(
+                ChangeRefusal.CHANGED_SINCE_READ,
+                f"Plan step '{target_step.step_id}' changed since you read it, so nothing was changed. "
+                "Read it again, check that your change still fits, and pass its new step timestamp.",
+                {
+                    "objective_id": objective_id or updated_plan.objective_id or "",
+                    "plan_id": plan_id,
+                    "step_id": target_step.step_id,
+                },
+            )
+        old_start = target_step.expected_start
+        old_end = target_step.expected_end
+        new_start = old_start if expected_start is None else parsed_start
+        new_end = old_end if expected_end is None else parsed_end
+        validate_date_range(new_start, new_end)
+        changed = new_start != old_start or new_end != old_end
+        effective_ts = (
+            _advance_step_timestamp(base_ts, target_step.updated_at) if changed else target_step.updated_at
+        )
+        if changed:
+            target_step.expected_start = new_start
+            target_step.expected_end = new_end
+            target_step.updated_at = effective_ts
+            updated_plan.updated_at = effective_ts
+        return updated_plan, {
+            "changed": changed,
+            "is_plan_item": False,
+            "step_id": target_step.step_id,
+            "step_title": target_step.title,
+            "old_expected_start": old_start,
+            "old_expected_end": old_end,
+            "new_expected_start": target_step.expected_start,
+            "new_expected_end": target_step.expected_end,
+            "updated_at": effective_ts,
+            "step": {
+                "step_id": target_step.step_id,
+                "order_index": target_step.order_index,
+                "title": target_step.title,
+                "status": target_step.status.value,
+                "expected_start": target_step.expected_start,
+                "expected_end": target_step.expected_end,
+                "started_at": target_step.started_at,
+                "ended_at": target_step.ended_at,
+                "updated_at": target_step.updated_at,
+            },
+            "steps": [
+                {
+                    "step_id": s.step_id,
+                    "order_index": s.order_index,
+                    "title": s.title,
+                    "expected_start": s.expected_start,
+                    "expected_end": s.expected_end,
+                    "updated_at": s.updated_at,
+                }
+                for s in ordered_steps
+            ],
+        }
+
+    if updated_plan.plan_items:
+        target_index: Optional[int] = None
+        if step_id_clean:
+            for idx, item in enumerate(updated_plan.plan_items):
+                if item.step_id == step_id_clean:
+                    target_index = idx
+                    break
+            if target_index is None:
+                raise ValueError(f"Plan item '{step_id_clean}' was not found on plan '{plan_id}'.")
+            if step_order is not None and target_index != step_order:
+                raise ValueError(
+                    f"step_id '{step_id_clean}' has order_index {target_index}, not {step_order}."
+                )
+        else:
+            assert step_order is not None
+            if step_order >= len(updated_plan.plan_items):
+                raise ValueError(
+                    f"Plan item at order_index {step_order} was not found on plan '{plan_id}' "
+                    f"(valid range: 0..{len(updated_plan.plan_items) - 1})."
+                )
+            target_index = step_order
+        target_item = updated_plan.plan_items[target_index]
+        if expected_ts_clean is not None and str(target_item.updated_at or "").strip() != expected_ts_clean:
+            raise ChangeRefused(
+                ChangeRefusal.CHANGED_SINCE_READ,
+                f"Plan step '{target_item.step_id}' changed since you read it, so nothing was changed. "
+                "Read it again, check that your change still fits, and pass its new step timestamp.",
+                {
+                    "objective_id": objective_id or updated_plan.objective_id or "",
+                    "plan_id": plan_id,
+                    "step_id": target_item.step_id,
+                },
+            )
+        old_start = target_item.expected_start
+        old_end = target_item.expected_end
+        new_start = old_start if expected_start is None else parsed_start
+        new_end = old_end if expected_end is None else parsed_end
+        validate_date_range(new_start, new_end)
+        changed = new_start != old_start or new_end != old_end
+        effective_ts = (
+            _advance_step_timestamp(base_ts, target_item.updated_at) if changed else target_item.updated_at
+        )
+        if changed:
+            target_item.expected_start = new_start
+            target_item.expected_end = new_end
+            target_item.updated_at = effective_ts
+            updated_plan.updated_at = effective_ts
+        return updated_plan, {
+            "changed": changed,
+            "is_plan_item": True,
+            "step_id": target_item.step_id,
+            "step_title": target_item.title,
+            "old_expected_start": old_start,
+            "old_expected_end": old_end,
+            "new_expected_start": target_item.expected_start,
+            "new_expected_end": target_item.expected_end,
+            "updated_at": effective_ts,
+            "step": {
+                "step_id": target_item.step_id,
+                "order_index": target_index,
+                "title": target_item.title,
+                "status": target_item.status.value,
+                "expected_start": target_item.expected_start,
+                "expected_end": target_item.expected_end,
+                "started_at": target_item.started_at,
+                "ended_at": target_item.ended_at,
+                "updated_at": target_item.updated_at,
+            },
+            "steps": [
+                {
+                    "step_id": item.step_id,
+                    "order_index": idx,
+                    "title": item.title,
+                    "expected_start": item.expected_start,
+                    "expected_end": item.expected_end,
+                    "updated_at": item.updated_at,
+                }
+                for idx, item in enumerate(updated_plan.plan_items)
+            ],
+        }
+
+    raise ValueError(
+        "The Objective's current plan has no steps yet. "
+        "Add steps with update_execution_plan_step or activate_plan_execution first."
     )
 
 
@@ -871,6 +1100,41 @@ class PlanCoordinator:
         plan.updated_at = timestamp or started_at
         return self._save_plan(plan)
 
+    def sync_live_digests_and_persist_after_step_date_save(
+        self,
+        plan: PlanRecord,
+        *,
+        step_id: str,
+        expected_start: Optional[str],
+        expected_end: Optional[str],
+        updated_at: str,
+    ) -> None:
+        """Update matching live task digests and persist each changed task snapshot after plan save (F1)."""
+        candidate_task_ids: list[str] = []
+        if plan.root_task_id:
+            candidate_task_ids.append(plan.root_task_id)
+        for rel_tid in plan.related_task_ids or ():
+            if rel_tid and rel_tid not in candidate_task_ids:
+                candidate_task_ids.append(rel_tid)
+        changed_task_ids: list[str] = []
+        for tid in candidate_task_ids:
+            info = self.operations.get_task_info(tid)
+            digest = getattr(info.task, "execution_digest", None) if info is not None else None
+            if digest is None:
+                continue
+            digest_changed = False
+            for d_item in digest.plan_items:
+                if d_item.step_id == step_id:
+                    d_item.expected_start = expected_start
+                    d_item.expected_end = expected_end
+                    d_item.updated_at = updated_at
+                    digest_changed = True
+            if digest_changed:
+                digest.last_updated_at = updated_at
+                changed_task_ids.append(tid)
+        for tid in changed_task_ids:
+            self.operations.persist_runtime_state(task_id=tid)
+
     def set_plan_step_dates(
         self,
         plan_id: str,
@@ -879,166 +1143,34 @@ class PlanCoordinator:
         step_order: Optional[int] = None,
         expected_start: Optional[str] = None,
         expected_end: Optional[str] = None,
+        expected_step_updated_at: Optional[str] = None,
     ) -> Optional[tuple[PlanRecord, Dict[str, Any]]]:
-        """Update ``expected_start`` and/or ``expected_end`` on one step without changing status or execution (C01)."""
+        """Update ``expected_start`` and/or ``expected_end`` on one step without changing status or execution (C01, F1)."""
         if not self.operations.plans_enabled():
             return None
-        step_id_clean = str(step_id).strip() if step_id is not None else ""
-        if step_order is not None:
-            if isinstance(step_order, bool) or not isinstance(step_order, int) or step_order < 0:
-                raise ValueError("step_order must be a non-negative integer.")
-        if not step_id_clean and step_order is None:
-            raise ValueError("Provide step_id or step_order to identify which step to update.")
-        if expected_start is None and expected_end is None:
-            raise ValueError(
-                "Provide expected_start, expected_end, or both (pass an empty string to clear a date)."
-            )
-        parsed_start = (
-            None
-            if expected_start in (None, "")
-            else validate_calendar_date(expected_start, field_name="expected_start")
-        )
-        parsed_end = (
-            None
-            if expected_end in (None, "")
-            else validate_calendar_date(expected_end, field_name="expected_end")
-        )
         plan = self.get_plan(plan_id)
         if plan is None:
             return None
-        now_ts = datetime.now(timezone.utc).isoformat()
-
-        if plan.plan_steps:
-            ordered_steps = sorted(plan.plan_steps, key=lambda item: item.order_index)
-            target_step: Optional[PlanStepRecord] = None
-            if step_id_clean:
-                target_step = next(
-                    (step for step in ordered_steps if step.step_id == step_id_clean),
-                    None,
-                )
-                if target_step is None:
-                    raise ValueError(f"Plan step '{step_id_clean}' was not found on plan '{plan_id}'.")
-                if step_order is not None and target_step.order_index != step_order:
-                    raise ValueError(
-                        f"step_id '{step_id_clean}' has order_index {target_step.order_index}, not {step_order}."
-                    )
-            else:
-                target_step = next(
-                    (step for step in ordered_steps if step.order_index == step_order),
-                    None,
-                )
-                if target_step is None:
-                    raise ValueError(
-                        f"Plan step at order_index {step_order} was not found on plan '{plan_id}' "
-                        f"(valid range: 0..{len(ordered_steps) - 1})."
-                    )
-            new_start = target_step.expected_start if expected_start is None else parsed_start
-            new_end = target_step.expected_end if expected_end is None else parsed_end
-            validate_date_range(new_start, new_end)
-            target_step.expected_start = new_start
-            target_step.expected_end = new_end
-            target_step.updated_at = now_ts
-            plan.updated_at = now_ts
-            if not self._save_plan(plan):
-                raise RuntimeError(f"Failed to persist updated step dates on plan '{plan_id}'.")
-            return plan, {
-                "step": {
-                    "step_id": target_step.step_id,
-                    "order_index": target_step.order_index,
-                    "title": target_step.title,
-                    "status": target_step.status.value,
-                    "expected_start": target_step.expected_start,
-                    "expected_end": target_step.expected_end,
-                    "started_at": target_step.started_at,
-                    "ended_at": target_step.ended_at,
-                },
-                "steps": [
-                    {
-                        "step_id": s.step_id,
-                        "order_index": s.order_index,
-                        "title": s.title,
-                        "expected_start": s.expected_start,
-                        "expected_end": s.expected_end,
-                    }
-                    for s in ordered_steps
-                ],
-            }
-
-        if plan.plan_items:
-            target_index: Optional[int] = None
-            if step_id_clean:
-                for idx, item in enumerate(plan.plan_items):
-                    if item.step_id == step_id_clean:
-                        target_index = idx
-                        break
-                if target_index is None:
-                    raise ValueError(f"Plan item '{step_id_clean}' was not found on plan '{plan_id}'.")
-                if step_order is not None and target_index != step_order:
-                    raise ValueError(
-                        f"step_id '{step_id_clean}' has order_index {target_index}, not {step_order}."
-                    )
-            else:
-                assert step_order is not None
-                if step_order >= len(plan.plan_items):
-                    raise ValueError(
-                        f"Plan item at order_index {step_order} was not found on plan '{plan_id}' "
-                        f"(valid range: 0..{len(plan.plan_items) - 1})."
-                    )
-                target_index = step_order
-            target_item = plan.plan_items[target_index]
-            new_start = target_item.expected_start if expected_start is None else parsed_start
-            new_end = target_item.expected_end if expected_end is None else parsed_end
-            validate_date_range(new_start, new_end)
-            target_item.expected_start = new_start
-            target_item.expected_end = new_end
-            target_item.updated_at = now_ts
-            plan.updated_at = now_ts
-            # Keep active task digests aligned so a later _sync_plan_from_task does not overwrite these dates.
-            candidate_task_ids = []
-            if plan.root_task_id:
-                candidate_task_ids.append(plan.root_task_id)
-            for rel_tid in plan.related_task_ids or ():
-                if rel_tid and rel_tid not in candidate_task_ids:
-                    candidate_task_ids.append(rel_tid)
-            for tid in candidate_task_ids:
-                info = self.operations.get_task_info(tid)
-                digest = getattr(info.task, "execution_digest", None) if info is not None else None
-                if digest is None:
-                    continue
-                for d_item in digest.plan_items:
-                    if d_item.step_id == target_item.step_id:
-                        d_item.expected_start = new_start
-                        d_item.expected_end = new_end
-                        d_item.updated_at = now_ts
-            if not self._save_plan(plan):
-                raise RuntimeError(f"Failed to persist updated step dates on plan '{plan_id}'.")
-            return plan, {
-                "step": {
-                    "step_id": target_item.step_id,
-                    "order_index": target_index,
-                    "title": target_item.title,
-                    "status": target_item.status.value,
-                    "expected_start": target_item.expected_start,
-                    "expected_end": target_item.expected_end,
-                    "started_at": target_item.started_at,
-                    "ended_at": target_item.ended_at,
-                },
-                "steps": [
-                    {
-                        "step_id": item.step_id,
-                        "order_index": idx,
-                        "title": item.title,
-                        "expected_start": item.expected_start,
-                        "expected_end": item.expected_end,
-                    }
-                    for idx, item in enumerate(plan.plan_items)
-                ],
-            }
-
-        raise ValueError(
-            "The Objective's current plan has no steps yet. "
-            "Add steps with update_execution_plan_step or activate_plan_execution first."
+        updated_plan, info = apply_plan_step_dates(
+            plan,
+            step_id=step_id,
+            step_order=step_order,
+            expected_start=expected_start,
+            expected_end=expected_end,
+            expected_step_updated_at=expected_step_updated_at,
         )
+        if info["changed"]:
+            if not self._save_plan(updated_plan):
+                raise RuntimeError(f"Failed to persist updated step dates on plan '{plan_id}'.")
+            if info["is_plan_item"]:
+                self.sync_live_digests_and_persist_after_step_date_save(
+                    updated_plan,
+                    step_id=info["step_id"],
+                    expected_start=info["new_expected_start"],
+                    expected_end=info["new_expected_end"],
+                    updated_at=info["updated_at"],
+                )
+        return updated_plan, {"step": info["step"], "steps": info["steps"]}
 
     def _save_plan(self, plan: PlanRecord) -> bool:
         try:

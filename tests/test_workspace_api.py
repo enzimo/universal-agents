@@ -6875,7 +6875,10 @@ def _assert_same_json_shape(
         return
 
     if isinstance(doc_val, list) and isinstance(real_val, list):
-        if doc_val and real_val:
+        if real_val:
+            assert doc_val, (
+                f"Documented list at {path} is empty while real handler returned {len(real_val)} item(s)"
+            )
             for idx, doc_item in enumerate(doc_val):
                 sample_real = real_val[idx] if idx < len(real_val) else real_val[0]
                 _assert_same_json_shape(doc_item, sample_real, path=f"{path}[{idx}]")
@@ -7174,12 +7177,25 @@ async def test_workspace_api_docs_examples_match_real_handlers_and_models(
             return list(self.objectives)
 
         async def control_web_chat_objective(self, **request: object) -> WebObjectiveControlResultV1:
+            from assistant_gateway.application.objective_control_text import objective_control_text
+            from team_services.objectives import _CONTROL_TARGETS
+
+            action = str(request["action"])
+            obj_id = str(request["objective_id"])
+            target_status, _ = _CONTROL_TARGETS[action]
+            msg = objective_control_text(
+                action,
+                obj_id,
+                {"outcome": "ok", "status": target_status.value},
+                for_web=True,
+            )
+            assert msg is not None
             return WebObjectiveControlResultV1(
-                objective_id=str(request["objective_id"]),
-                action=str(request["action"]),
-                status="paused",
+                objective_id=obj_id,
+                action=action,
+                status=target_status.value,
                 success=True,
-                message="Objective pause applied.",
+                message=msg,
                 cancellation_receipts=(),
             )
 
@@ -7671,7 +7687,19 @@ async def test_workspace_api_docs_examples_match_real_handlers_and_models(
                 )
                 _assert_same_json_shape(doc_payload, real_payload, path=f"SSE[{key}]")
 
-            # Explicitly check critical inbox / task / objective invariants from C45.
+            # Explicitly check critical inbox / task / objective invariants from C45 and C46.
+            from custom_messages.enums import ObjectiveStatus, ProgressState
+
+            doc_obj_ctrl = rest_examples["POST /api/workspace/objectives/{objective_id}/control"]
+            real_obj_ctrl = real_rest["POST /api/workspace/objectives/{objective_id}/control"]
+            assert doc_obj_ctrl["status"] == real_obj_ctrl["status"] == ObjectiveStatus.PAUSED.value  # type: ignore[index]
+            assert doc_obj_ctrl["message"] == real_obj_ctrl["message"]  # type: ignore[index]
+
+            doc_rest_dec = rest_examples["POST /api/workspace/inbox/requests/{request_id}/decision"]["review"]  # type: ignore[index]
+            assert doc_rest_dec["status"] == AccessRequestStatus.GRANTED.value  # type: ignore[index]
+            assert doc_rest_dec["can_decide"] is False  # type: ignore[index]
+            assert doc_rest_dec["choices"] == []  # type: ignore[index]
+
             doc_req_card = sse_examples["inbox.request"][2]["data"]["request"]  # type: ignore[index]
             doc_dec_card = sse_examples["inbox.decision"][2]["data"]["review"]  # type: ignore[index]
             assert doc_req_card["status"] == AccessRequestStatus.WAITING.value  # type: ignore[index]
@@ -7708,13 +7736,18 @@ async def test_workspace_api_docs_examples_match_real_handlers_and_models(
             cr_view = real_inbox.change_review_view(sample_case, viewer_id="user_alpha")
             assert set(cr_view.keys()) == set(doc_req_card.keys()) | {"case_id"}  # type: ignore[union-attr]
 
-            # Verify exact model fields on documented tasks and objectives.
+            # Verify exact model fields and valid enum states on documented tasks and objectives.
             doc_task = rest_examples["GET /api/workspace/tasks"]["tasks"][0]  # type: ignore[index]
             assert set(doc_task.keys()) == set(WebTaskV1.model_fields.keys())
+            assert doc_task["state"] == real_rest["GET /api/workspace/tasks"]["tasks"][0]["state"]  # type: ignore[index]
+            assert doc_task["state"] in {s.value for s in ProgressState}
             doc_sse_task = sse_examples["task.updated (active)"][2]["data"]["tasks"][0]  # type: ignore[index]
             assert set(doc_sse_task.keys()) == set(WebTaskV1.model_fields.keys())
+            assert doc_sse_task["state"] in {s.value for s in ProgressState}
             doc_obj = rest_examples["GET /api/workspace/objectives"]["objectives"][0]  # type: ignore[index]
             assert set(doc_obj.keys()) == set(WebObjectiveV1.model_fields.keys())
+            assert doc_obj["status"] == real_rest["GET /api/workspace/objectives"]["objectives"][0]["status"]  # type: ignore[index]
+            assert doc_obj["status"] in {s.value for s in ObjectiveStatus}
     finally:
         await website.workspace_api.broker.close()
         real_inbox.close()

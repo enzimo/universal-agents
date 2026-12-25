@@ -5,15 +5,18 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import sqlite3
-from datetime import date, timedelta
+import threading
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_manager_objectives import ObjectiveSaveFailed
+from custom_agents.task_manager_objectives import ObjectiveSaveFailed, ObjectiveTrackingRefused
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
@@ -22,6 +25,7 @@ from custom_messages.enums import (
     ObjectiveHorizon,
     ObjectiveNeedState,
     ObjectiveStatus,
+    PlanStatus,
     ProgressState,
     RequesterType,
 )
@@ -41,9 +45,14 @@ from custom_tools.providers.objectives import (
     objectives,
     update_execution_plan_step,
 )
-from storage.change_ledger import split_measurement_point_field_key
-from storage.config import resolve_storage_settings
+from storage.change_cases import ChangeCaseStore
+from storage.change_ledger import close_request, split_measurement_point_field_key
+from storage.change_ledger_schema import RequestState
+from storage.config import StorageSettings, resolve_storage_settings
+from storage.coordination_repository import ensure_coordination_tables, insert_claim_tx
 from storage.objective_repository import ObjectiveLifecycleLockTimeout
+from storage.sql_dialect import SQLITE
+from storage.sqlite_connection import connect_sqlite
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.task_work_support import bind_task, set_agent_ref
@@ -1441,3 +1450,905 @@ def test_c31_set_step_dates_refuses_closed_objective(tmp_path: Path) -> None:
     plan = manager.plan_coordinator.get_plan(plan_id)
     assert plan is not None
     assert plan.plan_items[0].expected_end == "2027-02-01"
+
+
+def _approve_use_change(
+    manager: TaskManager,
+    *,
+    case_id: str,
+    task_id: str,
+    person_id: str = "alice",
+) -> None:
+    """Open and approve a change-conflict case with ``use_change`` through the real ChangeCaseStore."""
+    cases = ChangeCaseStore(manager._storage_settings)
+    now = datetime.now(timezone.utc)
+    review_req_id = f"rev_{uuid4().hex[:10]}"
+    opened = cases.open_review(
+        team_id="team_1",
+        case_id=case_id,
+        review_request_id=review_req_id,
+        question="Use the planned change?",
+        expires_at=now + timedelta(days=2),
+        task_id=task_id,
+        requester_agent_id="manager_agent",
+        requester_agent_type="TeamArchitect",
+        now=now,
+    )
+    assert opened is not None
+    decided = cases.record_decision(
+        team_id="team_1",
+        review_request_id=review_req_id,
+        choice="use_change",
+        decided_by=person_id,
+        note="Approved in test",
+        now=now,
+    )
+    assert decided is not None
+
+
+def _request_id_for_task(manager: TaskManager, task_id: str, person_id: str = "alice") -> str:
+    req_id = ChangeCaseStore(manager._storage_settings).find_request_id_for_root_task(
+        "team_1", task_id, person_id
+    )
+    assert req_id
+    return req_id
+
+
+def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_digest_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: pre-activation plan_items step dates survive restart and failed saves never mutate live digests."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    created = _create_obj("Pre-Activation Plan Objective", creation_mode="promote_task")
+    obj_id = created["objective_id"]
+    plan_id = created["plan_id"]
+
+    tool_json(
+        update_execution_plan_step(
+            title="Draft rollout",
+            rationale="Set schedule before activation",
+            step_id="step_pre_1",
+            status="planned",
+            expected_start="2027-01-10",
+            expected_end="2027-01-20",
+        )
+    )
+
+    updated = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        step_id="step_pre_1",
+        expected_end="2027-03-31",
+    )
+    assert "error" not in updated
+    assert updated["step"]["expected_end"] == "2027-03-31"
+    assert updated["step"]["updated_at"]
+
+    # Restart before any other task snapshot save: restored digest and synced plan must keep 2027-03-31.
+    restarted = _task_manager(tmp_path)
+    assert restarted.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    restored_info = restarted.get_task_info("task_root")
+    assert restored_info is not None and restored_info.task.execution_digest is not None
+    assert restored_info.task.execution_digest.plan_items[0].expected_end == "2027-03-31"
+
+    assert restarted.update_main_task_state(
+        "task_root", ProgressState.IN_PROGRESS, "2027-01-11T09:00:00+00:00"
+    )
+    restarted.plan_coordinator._sync_plan_from_task("task_root", create=False)
+    restored_plan = restarted.plan_coordinator.get_plan(plan_id)
+    assert restored_plan is not None
+    assert restored_plan.plan_items[0].expected_end == "2027-03-31"
+
+    # Failed plan save in objective_tracking(set_step_dates) must NOT mutate the live task digest.
+    set_agent_ref(_FakeAgent(restarted))
+    bind_task("task_root")
+    restarted.task_state.current_in_progress_task_id = "task_root"
+
+    import storage.objective_repository as _obj_repo_mod
+
+    def _boom_save_plan_in_tx(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("disk full during plan save")
+
+    monkeypatch.setattr(_obj_repo_mod, "save_plan_in_tx", _boom_save_plan_in_tx)
+    failed_tool = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(restarted, obj_id),
+        step_id="step_pre_1",
+        expected_end="2027-08-01",
+    )
+    assert "error" in failed_tool
+    assert restored_info.task.execution_digest.plan_items[0].expected_end == "2027-03-31"
+    restarted.plan_coordinator._sync_plan_from_task("task_root", create=False)
+    assert restarted.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-03-31"
+
+    # Failed _save_plan in direct PlanCoordinator.set_plan_step_dates must also leave the live digest intact.
+    monkeypatch.setattr(restarted.plan_coordinator, "_save_plan", lambda _p: False)
+    with pytest.raises(RuntimeError, match="Failed to persist updated step dates"):
+        restarted.plan_coordinator.set_plan_step_dates(
+            plan_id,
+            step_id="step_pre_1",
+            expected_end="2027-09-15",
+        )
+    assert restored_info.task.execution_digest.plan_items[0].expected_end == "2027-03-31"
+
+
+def test_f2_set_step_dates_enforces_stopped_request_claims_conflicts_step_timestamp_and_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2: set_step_dates uses writer, ledger per step, request-open, claims, step timestamp, and lifecycle lock."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_a", "alice", conversation_id="conv_a", bind=True)
+    set_agent_ref(_FakeAgent(manager))
+
+    created = _create_obj("Guarded Plan Objective", creation_mode="promote_task")
+    obj_id = created["objective_id"]
+    plan_id = created["plan_id"]
+    tool_json(
+        update_execution_plan_step(
+            title="Step zero",
+            rationale="First milestone",
+            step_id="step_0",
+            status="planned",
+            expected_start="2027-02-01",
+            expected_end="2027-02-15",
+        )
+    )
+    tool_json(
+        update_execution_plan_step(
+            title="Step one",
+            rationale="Second milestone",
+            step_id="step_1",
+            status="planned",
+            expected_start="2027-02-16",
+            expected_end="2027-02-28",
+        )
+    )
+
+    # Open a second concurrent request B while holding the same Objective version.
+    _add_person_task(manager, "task_b", "alice", conversation_id="conv_b", bind=False)
+    shared_version = _ver(manager, obj_id)
+
+    # 1. Request A updates step_0 -> succeeds, records per-step change_ledger entry and Objective event.
+    manager.task_state.current_in_progress_task_id = "task_a"
+    bind_task("task_a")
+    res_a = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=shared_version,
+        step_id="step_0",
+        expected_end="2027-03-10",
+    )
+    assert "error" not in res_a
+    assert res_a["step"]["expected_end"] == "2027-03-10"
+    step0_ts_after_a = res_a["step"]["updated_at"]
+
+    with sqlite3.connect(manager.db_path) as conn:
+        ledger_rows = conn.execute(
+            "SELECT change_type, changed_fields FROM change_ledger "
+            "WHERE record_kind = 'objective' AND record_key = ? ORDER BY position",
+            (obj_id,),
+        ).fetchall()
+    assert any(
+        row[0] == "change" and json.loads(row[1]) == [f"plan_steps:{plan_id}:step_0"]
+        for row in ledger_rows
+    )
+    obj_after_a = manager.objective_coordinator.get_objective(obj_id)
+    assert obj_after_a is not None
+    assert any(
+        ev.details.get("tracking_action") == "set_step_dates"
+        and ev.details.get("step_id") == "step_0"
+        and ev.details.get("old_expected_end") == "2027-02-15"
+        and ev.details.get("expected_end") == "2027-03-10"
+        for ev in obj_after_a.event_log
+    )
+
+    # 2. Request B (same version) moving step_0 is refused with change_conflict, then needs_person_decision.
+    manager.task_state.current_in_progress_task_id = "task_b"
+    bind_task("task_b")
+    conflict_b = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=shared_version,
+        step_id="step_0",
+        expected_end="2027-02-20",
+    )
+    assert conflict_b["error_code"] == "change_conflict"
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-03-10"
+
+    needs_dec_b = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=shared_version,
+        step_id="step_0",
+        expected_end="2027-02-20",
+    )
+    assert needs_dec_b["error_code"] == "needs_person_decision"
+    case_id = needs_dec_b["case_id"]
+    assert case_id
+
+    # 3. After seeing A's change, Request B CAN update a DIFFERENT step (step_1) without conflict.
+    diff_step_b = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=shared_version,
+        step_id="step_1",
+        expected_end="2027-03-20",
+    )
+    assert "error" not in diff_step_b
+    assert diff_step_b["step"]["expected_end"] == "2027-03-20"
+
+    # 4. Person approves use_change for Request B's step_0 edit -> identical retry succeeds.
+    _approve_use_change(manager, case_id=case_id, task_id="task_b")
+    approved_b = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=shared_version,
+        step_id="step_0",
+        expected_end="2027-02-20",
+    )
+    assert "error" not in approved_b
+    assert approved_b["step"]["expected_end"] == "2027-02-20"
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-02-20"
+
+    # 5. Stale expected_step_updated_at (from before B moved step_0) is refused with changed_since_read.
+    stale_step_res = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        step_id="step_0",
+        expected_end="2027-02-25",
+        expected_step_updated_at=step0_ts_after_a,
+    )
+    assert stale_step_res["error_code"] == "changed_since_read"
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-02-20"
+
+    # 6. Stopped request is refused with request_closed.
+    req_b_id = _request_id_for_task(manager, "task_b")
+    with connect_sqlite(manager.db_path) as conn:
+        conn.begin_write()
+        close_request(
+            conn,
+            SQLITE,
+            team_id="team_1",
+            request_id=req_b_id,
+            person_id="alice",
+            state=RequestState.STOPPED,
+            now=datetime.now(timezone.utc),
+        )
+        conn.commit()
+    stopped_res = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        step_id="step_0",
+        expected_end="2027-04-01",
+    )
+    assert stopped_res["error_code"] == "request_closed"
+    assert manager.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-02-20"
+
+    # 7. Live coordination claim held by another request refuses set_step_dates with record_busy.
+    _add_person_task(manager, "task_c", "alice", conversation_id="conv_c", bind=True)
+    now_dt = datetime.now(timezone.utc)
+    with connect_sqlite(manager.db_path) as conn:
+        conn.begin_write()
+        ensure_coordination_tables(conn, SQLITE)
+        insert_claim_tx(
+            conn,
+            SQLITE,
+            team_id="team_1",
+            claim_id="claim_other_1",
+            request_id="req_other_holder",
+            root_task_id="task_other_holder",
+            person_id="alice",
+            agent_id="manager_agent",
+            task_id="task_other_holder",
+            reason="Editing objective plan",
+            resources=(f"record:objective:{obj_id}",),
+            created_at=now_dt,
+            ends_at=now_dt + timedelta(minutes=10),
+        )
+        conn.commit()
+    busy_res = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        step_id="step_0",
+        expected_end="2027-04-05",
+    )
+    assert busy_res["error_code"] == "record_busy"
+
+    # Release the claim, then verify lifecycle lock acquisition and abandoned plan refusal.
+    with connect_sqlite(manager.db_path) as conn:
+        conn.begin_write()
+        conn.execute("UPDATE work_claims SET state = 'ended' WHERE claim_id = 'claim_other_1'")
+        conn.commit()
+
+    seen_locks: list[tuple[str, str]] = []
+    real_lock = manager.objective_repository.objective_lifecycle_lock
+
+    @contextlib.contextmanager
+    def _recording_lock(team_id: str, lock_obj_id: str, **kwargs: Any):
+        seen_locks.append((team_id, lock_obj_id))
+        with real_lock(team_id, lock_obj_id, **kwargs):
+            yield
+
+    monkeypatch.setattr(manager.objective_repository, "objective_lifecycle_lock", _recording_lock)
+    locked_ok = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        step_id="step_1",
+        expected_end="2027-03-22",
+        expected_step_updated_at=diff_step_b["step"]["updated_at"],
+    )
+    assert "error" not in locked_ok
+    assert ("team_1", obj_id) in seen_locks
+
+    abandoned_plan = manager.plan_coordinator.get_plan(plan_id)
+    assert abandoned_plan is not None
+    abandoned_plan.status = PlanStatus.ABANDONED
+    manager.plan_repository.save_plan(abandoned_plan)
+    abandoned_refused = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        step_id="step_0",
+        expected_end="2027-05-01",
+    )
+    assert "abandoned" in abandoned_refused["error"].lower()
+    assert manager.plan_coordinator.get_plan(plan_id).status == PlanStatus.ABANDONED
+
+
+def test_f3_use_change_approval_applies_with_generated_need_proposal_and_option_ids(
+    tmp_path: Path,
+) -> None:
+    """F3: identical retries after person use_change approval succeed when need/proposal/option IDs are omitted."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_a", "alice", conversation_id="conv_a", bind=True)
+    set_agent_ref(_FakeAgent(manager))
+
+    main_id = _create_obj("Main Approval Objective")["objective_id"]
+    dep_a_id = _create_obj("Dep A")["objective_id"]
+    dep_b_id = _create_obj("Dep B")["objective_id"]
+
+    # Create a baseline proposal so we can also test replacing its options without option_id.
+    seed_prop = _track(
+        "upsert_proposal",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        question="Rollout strategy?",
+        options=[{"label": "Canary"}, {"label": "Blue-green"}],
+    )
+    assert "error" not in seed_prop
+    prop_id = seed_prop["proposal"]["proposal_id"]
+
+    # Open concurrent Request B.
+    _add_person_task(manager, "task_b", "alice", conversation_id="conv_b", bind=False)
+
+    # --- Case 1: New need WITHOUT need_id ---
+    manager.task_state.current_in_progress_task_id = "task_a"
+    bind_task("task_a")
+    assert "error" not in _track(
+        "upsert_need",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        from_objective_id=dep_a_id,
+        what="Initial schema",
+    )
+
+    manager.task_state.current_in_progress_task_id = "task_b"
+    bind_task("task_b")
+    c1 = _track(
+        "upsert_need",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        from_objective_id=dep_b_id,
+        what="API contract",
+        needed_by="2027-04-01",
+    )
+    assert c1["error_code"] == "change_conflict"
+    d1 = _track(
+        "upsert_need",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        from_objective_id=dep_b_id,
+        what="API contract",
+        needed_by="2027-04-01",
+    )
+    assert d1["error_code"] == "needs_person_decision"
+    _approve_use_change(manager, case_id=d1["case_id"], task_id="task_b")
+
+    applied_need = _track(
+        "upsert_need",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        from_objective_id=dep_b_id,
+        what="API contract",
+        needed_by="2027-04-01",
+    )
+    assert "error" not in applied_need
+    assert applied_need["need"]["what"] == "API contract"
+    stored_needs = manager.objective_coordinator.get_objective(main_id).needs
+    assert len([n for n in stored_needs if n.what == "API contract"]) == 1
+
+    # --- Case 2: Replacing options on an existing proposal WITHOUT option_id ---
+    _add_person_task(manager, "task_p1", "alice", conversation_id="conv_p1", bind=False)
+    _add_person_task(manager, "task_p2", "alice", conversation_id="conv_p2", bind=False)
+    manager.task_state.current_in_progress_task_id = "task_p1"
+    bind_task("task_p1")
+    assert "error" not in _track(
+        "upsert_proposal",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        proposal_id=prop_id,
+        options=[{"label": "Canary 5%"}, {"label": "Blue-green"}],
+    )
+
+    manager.task_state.current_in_progress_task_id = "task_p2"
+    bind_task("task_p2")
+    opts_b = [
+        {"label": "Phased 10%", "cost": "2 days", "consequence": "Slower rollout"},
+        {"label": "Immediate", "cost": "1 hour", "consequence": "Higher risk"},
+    ]
+    c2 = _track(
+        "upsert_proposal",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        proposal_id=prop_id,
+        options=opts_b,
+    )
+    assert c2["error_code"] == "change_conflict"
+    d2 = _track(
+        "upsert_proposal",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        proposal_id=prop_id,
+        options=opts_b,
+    )
+    assert d2["error_code"] == "needs_person_decision"
+    _approve_use_change(manager, case_id=d2["case_id"], task_id="task_p2")
+
+    applied_opts = _track(
+        "upsert_proposal",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        proposal_id=prop_id,
+        options=opts_b,
+    )
+    assert "error" not in applied_opts
+    assert [o["label"] for o in applied_opts["proposal"]["options"]] == ["Phased 10%", "Immediate"]
+
+    # --- Case 3: New proposal WITHOUT proposal_id or option_id while Objective is escalated ---
+    # Open 3 un-decided conflict cases within 1 hour to trigger ESCALATION_CASES on main_id.
+    for extra_idx in range(3):
+        writer_tid = f"task_esc_w_{extra_idx}"
+        victim_tid = f"task_esc_v_{extra_idx}"
+        _add_person_task(manager, writer_tid, "alice", conversation_id=f"conv_ew_{extra_idx}", bind=False)
+        _add_person_task(manager, victim_tid, "alice", conversation_id=f"conv_ev_{extra_idx}", bind=False)
+        manager.task_state.current_in_progress_task_id = writer_tid
+        bind_task(writer_tid)
+        assert "error" not in _track(
+            "set_target_date",
+            objective_id=main_id,
+            expected_version=_ver(manager, main_id),
+            target_date=f"2027-05-0{extra_idx + 1}",
+        )
+        manager.task_state.current_in_progress_task_id = victim_tid
+        bind_task(victim_tid)
+        esc_c = _track(
+            "set_target_date",
+            objective_id=main_id,
+            expected_version=_ver(manager, main_id),
+            target_date=f"2027-07-0{extra_idx + 1}",
+        )
+        assert esc_c["error_code"] in {"change_conflict", "needs_person_decision"}
+
+    # Now a brand-new proposal without proposal_id or option_id hits escalation -> needs_person_decision.
+    _add_person_task(manager, "task_esc_prop", "alice", conversation_id="conv_esc_prop", bind=True)
+    new_prop_opts = [{"label": "Option X"}, {"label": "Option Y"}]
+    d3 = _track(
+        "upsert_proposal",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        question="Escalated vendor choice?",
+        options=new_prop_opts,
+    )
+    assert d3["error_code"] == "needs_person_decision"
+    _approve_use_change(manager, case_id=d3["case_id"], task_id="task_esc_prop")
+
+    applied_new_prop = _track(
+        "upsert_proposal",
+        objective_id=main_id,
+        expected_version=_ver(manager, main_id),
+        question="Escalated vendor choice?",
+        options=new_prop_opts,
+    )
+    assert "error" not in applied_new_prop
+    assert applied_new_prop["proposal"]["question"] == "Escalated vendor choice?"
+
+
+def test_f4_concurrent_measurement_append_refuses_after_series_removal_or_metadata_change(
+    tmp_path: Path,
+) -> None:
+    """F4: appending a point does not skip conflict checks after series removal or unit/target change."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_seed", "alice", conversation_id="conv_seed", bind=True)
+    set_agent_ref(_FakeAgent(manager))
+
+    obj_id = _create_obj("Measurement Conflict Objective")["objective_id"]
+    assert "error" not in _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id="m_lat",
+        name="Latency",
+        unit="ms",
+        target=100.0,
+        better_direction="lower",
+        point_date="2026-04-01",
+        point_value=120.0,
+    )
+    assert "error" not in _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id="m_err",
+        name="Error rate",
+        unit="%",
+        target=1.0,
+        better_direction="lower",
+        point_date="2026-04-01",
+        point_value=0.8,
+    )
+
+    # Case 1: Request R1 deletes m_lat while concurrent Request R2 appends a point -> refused, never resurrected.
+    _add_person_task(manager, "task_r1", "alice", conversation_id="conv_r1", bind=False)
+    _add_person_task(manager, "task_r2", "alice", conversation_id="conv_r2", bind=False)
+    ver = _ver(manager, obj_id)
+
+    manager.task_state.current_in_progress_task_id = "task_r1"
+    bind_task("task_r1")
+    assert "error" not in _track(
+        "remove_measurement",
+        objective_id=obj_id,
+        expected_version=ver,
+        measurement_id="m_lat",
+    )
+    assert all(
+        m.measurement_id != "m_lat"
+        for m in manager.objective_coordinator.get_objective(obj_id).measurements
+    )
+
+    manager.task_state.current_in_progress_task_id = "task_r2"
+    bind_task("task_r2")
+    conflict_removed = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver,
+        measurement_id="m_lat",
+        name="Latency",
+        unit="ms",
+        point_date="2026-04-02",
+        point_value=95.0,
+    )
+    assert conflict_removed["error_code"] == "change_conflict"
+    assert all(
+        m.measurement_id != "m_lat"
+        for m in manager.objective_coordinator.get_objective(obj_id).measurements
+    )
+    decision_removed = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver,
+        measurement_id="m_lat",
+        name="Latency",
+        unit="ms",
+        point_date="2026-04-02",
+        point_value=95.0,
+    )
+    assert decision_removed["error_code"] == "needs_person_decision"
+
+    # Case 2: Request R3 changes m_err target while concurrent Request R4 appends a point -> refused.
+    _add_person_task(manager, "task_r3", "alice", conversation_id="conv_r3", bind=False)
+    _add_person_task(manager, "task_r4", "alice", conversation_id="conv_r4", bind=False)
+    ver2 = _ver(manager, obj_id)
+
+    manager.task_state.current_in_progress_task_id = "task_r3"
+    bind_task("task_r3")
+    assert "error" not in _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver2,
+        measurement_id="m_err",
+        target=0.5,
+    )
+
+    manager.task_state.current_in_progress_task_id = "task_r4"
+    bind_task("task_r4")
+    conflict_meta = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver2,
+        measurement_id="m_err",
+        unit="%",
+        point_date="2026-04-02",
+        point_value=0.7,
+    )
+    assert conflict_meta["error_code"] == "change_conflict"
+    decision_meta = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver2,
+        measurement_id="m_err",
+        unit="%",
+        point_date="2026-04-02",
+        point_value=0.7,
+    )
+    assert decision_meta["error_code"] == "needs_person_decision"
+
+    # Control: two concurrent requests appending points at DIFFERENT dates still both succeed.
+    _add_person_task(manager, "task_r5", "alice", conversation_id="conv_r5", bind=False)
+    _add_person_task(manager, "task_r6", "alice", conversation_id="conv_r6", bind=False)
+    ver3 = _ver(manager, obj_id)
+
+    manager.task_state.current_in_progress_task_id = "task_r5"
+    bind_task("task_r5")
+    assert "error" not in _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver3,
+        measurement_id="m_err",
+        unit="%",
+        point_date="2026-04-03",
+        point_value=0.6,
+    )
+    manager.task_state.current_in_progress_task_id = "task_r6"
+    bind_task("task_r6")
+    assert "error" not in _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver3,
+        measurement_id="m_err",
+        unit="%",
+        point_date="2026-04-04",
+        point_value=0.4,
+    )
+
+
+@pytest.fixture(
+    params=[
+        "sqlite",
+        pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres]),
+    ]
+)
+def tracking_storage_settings(tmp_path: Path, request: pytest.FixtureRequest) -> Any:
+    if request.param == "sqlite":
+        yield resolve_storage_settings(
+            {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "needs_barrier.db")}}
+        )
+        return
+    from psycopg.conninfo import make_conninfo
+
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Set LIVE_TEST_POSTGRES_DSN to run PostgreSQL Objective tracking lock tests.")
+    schema = "objective_tracking_" + uuid4().hex
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    try:
+        yield resolve_storage_settings(
+            {
+                "backend": "postgres",
+                "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")},
+            }
+        )
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+def _manager_for_settings(settings: StorageSettings, *, agent_id: str) -> TaskManager:
+    manager = TaskManager(
+        db_path=settings.sqlite_path or "",
+        logger=logging.getLogger(f"test.objective_tracking.{agent_id}"),
+        storage_settings=settings,
+    )
+    manager.set_owner_identity(
+        agent_id=agent_id,
+        agent_name="Manager",
+        team_id="team_1",
+        named_agent_type="TeamArchitect",
+    )
+    return manager
+
+
+def test_f5_concurrent_needs_barrier_prevents_cycle(
+    tracking_storage_settings: StorageSettings,
+) -> None:
+    """F5: two concurrent writers meeting at a pre-commit barrier cannot store a cycle (SQLite & PostgreSQL)."""
+    manager_a = _manager_for_settings(tracking_storage_settings, agent_id="manager_a")
+    manager_b = _manager_for_settings(tracking_storage_settings, agent_id="manager_b")
+
+    scope = manager_a.objective_coordinator.operations.durable_manager_scope_id()
+    obj_a = ObjectiveRecord(
+        objective_id="obj_cycle_a",
+        title="Cycle A",
+        desired_outcome="Outcome A",
+        why="Why A",
+        horizon=ObjectiveHorizon.FINITE,
+        owner_agent_id=scope,
+        owner_canonical_user_id="alice",
+        team_id="team_1",
+    )
+    obj_b = ObjectiveRecord(
+        objective_id="obj_cycle_b",
+        title="Cycle B",
+        desired_outcome="Outcome B",
+        why="Why B",
+        horizon=ObjectiveHorizon.FINITE,
+        owner_agent_id=scope,
+        owner_canonical_user_id="alice",
+        team_id="team_1",
+    )
+    manager_a.objective_repository.insert_objective(obj_a)
+    manager_a.objective_repository.insert_objective(obj_b)
+    ver_a = objective_version(obj_a)
+    ver_b = objective_version(obj_b)
+
+    both_started = [threading.Event(), threading.Event()]
+    barrier = threading.Barrier(2)
+    barrier_met_together = threading.Event()
+
+    def _wrap_commit(repo: Any) -> None:
+        real_change = repo.change_objective
+
+        def _guarded_change(*args: Any, **kwargs: Any) -> Any:
+            both_started[0].wait(timeout=3.0)
+            both_started[1].wait(timeout=3.0)
+            try:
+                barrier.wait(timeout=0.4)
+                barrier_met_together.set()
+            except threading.BrokenBarrierError:
+                pass
+            return real_change(*args, **kwargs)
+
+        repo.change_objective = _guarded_change
+
+    _wrap_commit(manager_a.objective_repository)
+    _wrap_commit(manager_b.objective_repository)
+
+    outcomes: list[tuple[str, str]] = []
+    outcomes_lock = threading.Lock()
+
+    def _run(slot: int, mgr: TaskManager, src: str, dst: str, ver: str) -> None:
+        both_started[slot].set()
+        try:
+            res = mgr.objective_coordinator.upsert_objective_need(
+                src,
+                from_objective_id=dst,
+                what=f"Needs {dst}",
+                expected_version=ver,
+            )
+            with outcomes_lock:
+                outcomes.append(("ok", src if res is not None else "none"))
+        except ObjectiveTrackingRefused as exc:
+            with outcomes_lock:
+                outcomes.append(("refused", str(exc)))
+
+    t1 = threading.Thread(
+        target=_run, args=(0, manager_a, obj_a.objective_id, obj_b.objective_id, ver_a)
+    )
+    t2 = threading.Thread(
+        target=_run, args=(1, manager_b, obj_b.objective_id, obj_a.objective_id, ver_b)
+    )
+    t1.start()
+    t2.start()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    # If the needs_graph lock were weakened (e.g. per-objective key), both threads would pass the
+    # cycle walk concurrently, meet at the barrier, and both commit a cycle.
+    assert not barrier_met_together.is_set()
+    ok_outcomes = [o for o in outcomes if o[0] == "ok"]
+    refused_outcomes = [o for o in outcomes if o[0] == "refused"]
+    assert len(ok_outcomes) == 1
+    assert len(refused_outcomes) == 1
+    assert "circular" in refused_outcomes[0][1].lower()
+
+    stored_a = manager_a.objective_coordinator.get_objective(obj_a.objective_id)
+    stored_b = manager_a.objective_coordinator.get_objective(obj_b.objective_id)
+    assert stored_a is not None and stored_b is not None
+    assert sorted([len(stored_a.needs), len(stored_b.needs)]) == [0, 1]
+
+
+def test_f6_cycle_check_fails_closed_on_read_error_and_skips_confirmed_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6: transient read errors during cycle traversal refuse with a retryable error; missing nodes are skipped."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    obj_a = _create_obj("Chain A")["objective_id"]
+    obj_b = _create_obj("Chain B")["objective_id"]
+    obj_c = _create_obj("Chain C")["objective_id"]
+
+    # Build A -> B -> C.
+    assert "error" not in _track(
+        "upsert_need",
+        objective_id=obj_a,
+        expected_version=_ver(manager, obj_a),
+        from_objective_id=obj_b,
+        what="Needs B",
+    )
+    assert "error" not in _track(
+        "upsert_need",
+        objective_id=obj_b,
+        expected_version=_ver(manager, obj_b),
+        from_objective_id=obj_c,
+        what="Needs C",
+    )
+
+    # Inject a storage read failure when reading B during C -> A cycle traversal.
+    real_get = manager.objective_repository.get_objective
+
+    def _flaky_get(objective_id: str, *, owner_agent_id: str) -> Any:
+        if objective_id == obj_b:
+            raise sqlite3.OperationalError("database is locked")
+        return real_get(objective_id, owner_agent_id=owner_agent_id)
+
+    monkeypatch.setattr(manager.objective_repository, "get_objective", _flaky_get)
+    read_err_res = _track(
+        "upsert_need",
+        objective_id=obj_c,
+        expected_version=_ver(manager, obj_c),
+        from_objective_id=obj_a,
+        what="Would close cycle",
+    )
+    assert read_err_res["error_code"] == "read_failed"
+    assert read_err_res["retryable"] is True
+    assert manager.objective_coordinator.get_objective(obj_c).needs == []
+
+    # Without the fault, C -> A is refused as circular.
+    monkeypatch.setattr(manager.objective_repository, "get_objective", real_get)
+    cycle_res = _track(
+        "upsert_need",
+        objective_id=obj_c,
+        expected_version=_ver(manager, obj_c),
+        from_objective_id=obj_a,
+        what="Would close cycle",
+    )
+    assert "circular" in cycle_res["error"].lower()
+
+    # Confirmed missing intermediate node (deleted objective -> None) is skipped cleanly when adding a non-cycle need.
+    obj_d = _create_obj("Chain D")["objective_id"]
+    obj_e = _create_obj("Chain E")["objective_id"]
+    obj_f = _create_obj("Chain F")["objective_id"]
+    assert "error" not in _track(
+        "upsert_need",
+        objective_id=obj_d,
+        expected_version=_ver(manager, obj_d),
+        from_objective_id=obj_e,
+        what="Needs E",
+    )
+    # Remove obj_e from the database so D's need points to a confirmed-missing Objective.
+    with sqlite3.connect(manager.db_path) as conn:
+        conn.execute("DELETE FROM objectives WHERE objective_id = ?", (obj_e,))
+        conn.commit()
+    ok_missing_skip = _track(
+        "upsert_need",
+        objective_id=obj_f,
+        expected_version=_ver(manager, obj_f),
+        from_objective_id=obj_d,
+        what="Needs D",
+    )
+    assert "error" not in ok_missing_skip
+    assert ok_missing_skip["need"]["from_objective_id"] == obj_d
