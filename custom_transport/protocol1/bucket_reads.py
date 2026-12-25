@@ -563,3 +563,13 @@ async def _unsubscribe(subscription: Any, *, cancelling: bool = False) -> None:
             type(error).__name__,
             error,
         )
+    finally:
+        # nats-py's PushSubscription.unsubscribe() cancels _hbtask/_fctask only after
+        # super().unsubscribe() returns, so any teardown error or mid-unsubscribe cancellation
+        # would leave activity_check()/check_flow_control_response() running (and able to
+        # call reset_ordered_consumer() on an open connection). Cancel them defensively here.
+        jsi = getattr(getattr(subscription, "_sub", None), "_jsi", None)
+        for attr in ("_hbtask", "_fctask"):
+            task = getattr(jsi, attr, None)
+            if task is not None and not task.done():
+                task.cancel()

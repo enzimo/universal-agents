@@ -252,11 +252,29 @@ async def test_a_listing_reads_a_key_list_longer_than_one_reply_deleted_keys_inc
         assert sorted(listed) == sorted(held), f"listed {len(listed)} keys in {elapsed:.1f} s"
 
 
+def _active_nats_jsi_tasks() -> list[asyncio.Task[object]]:
+    """Running nats-py ordered-consumer heartbeat and flow-control background tasks."""
+
+    names = {"activity_check", "check_flow_control_response"}
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if not task.done()
+        and getattr(getattr(task.get_coro(), "cr_code", None), "co_name", "") in names
+    ]
+
+
 @pytest.mark.asyncio
 async def test_cancelling_live_state_watchers_after_nats_close_or_unsubscribe_error_preserves_cancellation(
     broker: str,  # noqa: F811
 ) -> None:
-    """#117 live regression: closing NATS or failing unsubscribe with OSError preserves CancelledError without hanging."""
+    """#117 live regression: cancelling watches after NATS close or unsubscribe OSError preserves CancelledError and stops nats-py tasks.
+
+    Part 1 (closed NATS connection) guards the existing closed-connection suppression path;
+    Part 2 (non-closed ``OSError`` from ``_send_unsubscribe``) exercises the #117
+    cancellation-preservation fix. Both parts verify that nats-py's ordered-consumer
+    ``activity_check`` / ``check_flow_control_response`` tasks do not remain running.
+    """
 
     async with AsyncExitStack() as stack:
         owner = await connect(stack, broker, "owner")
@@ -266,7 +284,9 @@ async def test_cancelling_live_state_watchers_after_nats_close_or_unsubscribe_er
         bucket = await js.key_value(BUCKET)
         await bucket.put(f"{TEAM}.seed", b"initial")
 
-        # 1. Close the reader's NATS connection while live watch and watch_revisions are active, then cancel both.
+        # 1. Existing closed-connection guard: close the reader's NATS connection while live
+        #    watch and watch_revisions are active, then cancel both and confirm no nats-py
+        #    heartbeat/flow-control tasks remain running.
         reader1 = await connect(stack, broker, "reader-close")
         records1 = StateRecords(reader1.jetstream(), lambda: None, None)
         caught1_w, caught1_r = asyncio.Event(), asyncio.Event()
@@ -285,6 +305,7 @@ async def test_cancelling_live_state_watchers_after_nats_close_or_unsubscribe_er
         t_r1 = asyncio.create_task(_consume_revisions(records1, caught1_r))
         try:
             await asyncio.wait_for(asyncio.gather(caught1_w.wait(), caught1_r.wait()), timeout=10.0)
+            assert len(_active_nats_jsi_tasks()) >= 4
             await reader1.close()
             t_w1.cancel()
             t_r1.cancel()
@@ -292,13 +313,17 @@ async def test_cancelling_live_state_watchers_after_nats_close_or_unsubscribe_er
                 await asyncio.wait_for(t_w1, timeout=3.0)
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(t_r1, timeout=3.0)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert _active_nats_jsi_tasks() == []
         finally:
             for task in (t_w1, t_r1):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(t_w1, t_r1, return_exceptions=True)
 
-        # 2. Live unsubscribe raising OSError (outside ConnectionClosed/Draining/BadSubscription) must preserve CancelledError.
+        # 2. #117 non-closed unsubscribe failure: failing unsubscribe with OSError on an open
+        #    connection must preserve CancelledError and still cancel nats-py's background tasks.
         reader2 = await connect(stack, broker, "reader-oserror")
         records2 = StateRecords(reader2.jetstream(), lambda: None, None)
         caught2_w, caught2_r = asyncio.Event(), asyncio.Event()
@@ -327,6 +352,7 @@ async def test_cancelling_live_state_watchers_after_nats_close_or_unsubscribe_er
             await asyncio.wait_for(asyncio.gather(caught2_w.wait(), caught2_r.wait()), timeout=10.0)
             await bucket.put(f"{TEAM}.live-update", b"updated")
             await asyncio.wait_for(handling_live.wait(), timeout=5.0)
+            assert len(_active_nats_jsi_tasks()) >= 4
             reader2._send_unsubscribe = _fail_send_unsubscribe  # type: ignore[method-assign]
             t_w2.cancel()
             t_r2.cancel()
@@ -335,7 +361,9 @@ async def test_cancelling_live_state_watchers_after_nats_close_or_unsubscribe_er
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(t_r2, timeout=3.0)
             assert unsub_calls >= 2
-            await asyncio.sleep(0)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert _active_nats_jsi_tasks() == []
             assert loop_errors == []
         finally:
             loop.set_exception_handler(previous_handler)

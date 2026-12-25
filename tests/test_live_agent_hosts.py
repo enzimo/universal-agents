@@ -539,7 +539,13 @@ async def test_live_cleanup_removes_exact_installation_and_team_keys_only(
 async def test_agent_host_stop_completes_cleanly_when_state_watchers_cancel_after_nats_close_or_unsubscribe_error(
     broker: str, tmp_path: Path, failure_mode: str,  # noqa: F811 - the shared live NATS fixture
 ) -> None:
-    """#117 live regression (A4/C02): cancelling live watchers and host stop finish promptly after NATS close or unsubscribe OSError."""
+    """#117 live regression (A4/C02): direct follow_contract cancellation and lead.stop() finish promptly.
+
+    ``close_nats`` guards the existing closed-connection shutdown path, whereas
+    ``unsubscribe_oserror`` exercises the #117 cancellation-preservation fix for non-closed
+    unsubscribe errors (``OSError``). The test checks cancellation on a direct
+    ``lead.host.follow_contract()`` task alongside ``lead.stop()``.
+    """
 
     layout = InstanceLayout.at(tmp_path / "instance")
     catalog = {"TeamArchitect", "Researcher"}
@@ -555,15 +561,19 @@ async def test_agent_host_stop_completes_cleanly_when_state_watchers_cancel_afte
             await _until(lambda: _has_session(lead, "lead_1"), timeout=20)
             await _until(lambda: lead.team_agents is not None and lead.team_agents.ready.is_set(), timeout=20)
             assert lead.host is not None
-            # Also hold a direct follow_contract task on the same live NATS connection so a single cancel
-            # (without a second cancel from _run's finally) proves cancellation is never swallowed into a 5s sleep.
+            # Run a direct follow_contract task on the same live NATS connection alongside lead.stop():
+            # a single cancel (without _run's secondary teardown cancel) proves non-closed unsubscribe
+            # errors never swallow cancellation into the 5 s retry sleep before lead.stop() tears down
+            # the host's own watchers.
             follow_task = asyncio.create_task(lead.host.follow_contract())
             await asyncio.sleep(0.2)
 
             unsub_failures = 0
             if failure_mode == "close_nats":
+                # Guards existing closed-connection suppression during watch teardown and host stop.
                 await lead_nc.close()
             else:
+                # Exercises the #117 cancellation-preservation fix for non-closed unsubscribe errors.
                 async def _fail_send_unsubscribe(*_args, **_kwargs) -> None:
                     nonlocal unsub_failures
                     unsub_failures += 1

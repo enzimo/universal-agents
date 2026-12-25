@@ -693,7 +693,12 @@ async def test_cancelling_watch_preserves_cancelled_error_when_unsubscribe_raise
     unsub_error: Exception,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Cancelling watch_keys / StateRecords.watch / watch_revisions must never replace CancelledError with unsubscribe errors."""
+    """Cancelling watch_keys / StateRecords.watch / watch_revisions must never replace CancelledError with unsubscribe errors.
+
+    ``ConnectionClosedError`` guards the existing closed-connection suppression path, while
+    non-closed transport errors (``OSError`` / ``RuntimeError``) exercise the #117
+    cancellation-preservation fix in ``_unsubscribe``.
+    """
 
     js = FakeJetStream(["team_example.lead"], bucket="UA1_AGENTS", unsubscribe_error=unsub_error)
     records = agent_records(js)
@@ -735,6 +740,73 @@ async def test_non_cancelling_unexpected_unsubscribe_error_still_raises() -> Non
     with pytest.raises(RuntimeError, match="unexpected teardown bug"):
         await changes.aclose()
     assert js_unexpected.subscription.unsubscribed == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unsub_error", "cancel_watch", "expect_exc"),
+    [
+        (ConnectionClosedError(), True, asyncio.CancelledError),
+        (OSError("socket reset"), True, asyncio.CancelledError),
+        (asyncio.CancelledError(), True, asyncio.CancelledError),
+        (ConnectionClosedError(), False, None),
+        (RuntimeError("unexpected teardown bug"), False, RuntimeError),
+    ],
+)
+async def test_unsubscribe_cancels_jsi_background_tasks_on_error_and_cancel(
+    unsub_error: BaseException,
+    cancel_watch: bool,
+    expect_exc: Optional[type[BaseException]],
+) -> None:
+    """FA-1: _unsubscribe always cancels nats-py _hbtask/_fctask even when unsubscribe raises or is cancelled."""
+
+    js = FakeJetStream([], unsubscribe_error=unsub_error)
+
+    async def activity_check() -> None:
+        await asyncio.Event().wait()
+
+    async def check_flow_control_response() -> None:
+        await asyncio.Event().wait()
+
+    hb_task = asyncio.create_task(activity_check())
+    fc_task = asyncio.create_task(check_flow_control_response())
+    js.subscription._sub = SimpleNamespace(  # type: ignore[attr-defined]
+        _jsi=SimpleNamespace(_hbtask=hb_task, _fctask=fc_task),
+    )
+    try:
+        if cancel_watch:
+            async def _read() -> None:
+                async with aclosing(watch_keys(js, BUCKET)) as changes:
+                    async for _ in changes:
+                        pass
+
+            task = asyncio.create_task(_read())
+            await js.answered.wait()
+            await settle()
+            assert not hb_task.done() and not fc_task.done()
+            task.cancel()
+            assert expect_exc is not None
+            with pytest.raises(expect_exc):
+                await asyncio.wait_for(task, timeout=2.0)
+        else:
+            changes = watch_keys(js, BUCKET)
+            assert await anext(changes) is None
+            assert not hb_task.done() and not fc_task.done()
+            if expect_exc is None:
+                await changes.aclose()
+            else:
+                with pytest.raises(expect_exc):
+                    await changes.aclose()
+
+        await settle()
+        assert hb_task.done() and hb_task.cancelled()
+        assert fc_task.done() and fc_task.cancelled()
+        assert js.subscription.unsubscribed == 1
+    finally:
+        for bg in (hb_task, fc_task):
+            if not bg.done():
+                bg.cancel()
+        await asyncio.gather(hb_task, fc_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -999,19 +1071,39 @@ async def test_follow_and_sibling_watch_loops_reraise_cancellation_before_state_
         assert rec.calls == 1
         assert "event=remote_block_list_watch_cancelled_with_error" in caplog.text
 
-        # 9. AgentProcessHost._supervise
+        # 9. AgentProcessHost._supervise (swallow only the first cancellation and wait with
+        #    asyncio.wait + stop_event cleanup so removing reraise_if_cancelling fails fast instead of hanging)
         entered = asyncio.Event()
+        supervise_calls = 0
 
         async def _cancel_replacing_step() -> None:
+            nonlocal supervise_calls
+            supervise_calls += 1
             entered.set()
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                raise RuntimeError("step swallowed cancel")
+                if supervise_calls == 1:
+                    raise RuntimeError("step swallowed cancel")
+                raise
 
         aph = AgentProcessHost.__new__(AgentProcessHost)
         aph.stop_event = asyncio.Event()
         aph.profile = SimpleNamespace(runtime="agent-worker")  # type: ignore[assignment]
         aph.logger = logging.getLogger("test.guard.supervise")
-        await _assert_reraises_cancel(aph._supervise("follow_contract", _cancel_replacing_step), entered)
+        supervise_task = asyncio.create_task(aph._supervise("follow_contract", _cancel_replacing_step))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            await settle()
+            supervise_task.cancel()
+            done, _ = await asyncio.wait({supervise_task}, timeout=0.4)
+            assert supervise_task in done, "_supervise did not re-raise cancellation promptly"
+            with pytest.raises(asyncio.CancelledError):
+                supervise_task.result()
+        finally:
+            aph.stop_event.set()
+            if not supervise_task.done():
+                supervise_task.cancel()
+                await asyncio.gather(supervise_task, return_exceptions=True)
+        assert supervise_calls == 1
         assert "event=agent_host_step_cancelled_with_error" in caplog.text
