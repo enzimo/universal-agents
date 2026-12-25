@@ -185,6 +185,189 @@
       "title": "ObjectiveHorizon",
       "type": "string"
     },
+    "ObjectiveMeasurementDirection": {
+      "enum": [
+        "higher",
+        "lower"
+      ],
+      "title": "ObjectiveMeasurementDirection",
+      "type": "string"
+    },
+    "ObjectiveMeasurementPoint": {
+      "description": "One dated numeric observation inside an Objective measurement series.",
+      "properties": {
+        "date": {
+          "description": "ISO calendar date (YYYY-MM-DD) when the value was recorded.",
+          "title": "Date",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "maxLength": 100,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional brief note explaining the measurement point.",
+          "title": "Note"
+        },
+        "value": {
+          "description": "Finite numeric value recorded for this date.",
+          "title": "Value",
+          "type": "number"
+        }
+      },
+      "required": [
+        "date",
+        "value"
+      ],
+      "title": "ObjectiveMeasurementPoint",
+      "type": "object"
+    },
+    "ObjectiveMeasurementRecord": {
+      "description": "A bounded time-series metric tracked on an Objective.",
+      "properties": {
+        "better_direction": {
+          "$ref": "#/$defs/ObjectiveMeasurementDirection",
+          "default": "higher",
+          "description": "Whether higher or lower values represent improvement."
+        },
+        "measurement_id": {
+          "description": "Stable identifier for this measurement series.",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Measurement Id",
+          "type": "string"
+        },
+        "message_class": {
+          "const": "ObjectiveMeasurementRecord",
+          "default": "ObjectiveMeasurementRecord",
+          "description": "Objective Measurement Record",
+          "title": "Message Class",
+          "type": "string"
+        },
+        "name": {
+          "description": "Human-readable measurement name.",
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "points": {
+          "description": "Dated numeric points with unique dates sorted ascending.",
+          "items": {
+            "$ref": "#/$defs/ObjectiveMeasurementPoint"
+          },
+          "maxItems": 60,
+          "title": "Points",
+          "type": "array"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional finite numeric target for this measurement.",
+          "title": "Target"
+        },
+        "unit": {
+          "default": "",
+          "description": "Optional measurement unit (for example ms, %, USD).",
+          "maxLength": 40,
+          "title": "Unit",
+          "type": "string"
+        },
+        "updated_at": {
+          "description": "Timestamp when this measurement was last updated.",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "ObjectiveMeasurementRecord",
+      "type": "object"
+    },
+    "ObjectiveNeedRecord": {
+      "description": "A dependency on another Objective owned by the same person.",
+      "properties": {
+        "from_objective_id": {
+          "description": "Objective id that provides what this objective needs.",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "From Objective Id",
+          "type": "string"
+        },
+        "message_class": {
+          "const": "ObjectiveNeedRecord",
+          "default": "ObjectiveNeedRecord",
+          "description": "Objective Need Record",
+          "title": "Message Class",
+          "type": "string"
+        },
+        "need_id": {
+          "description": "Stable identifier for this objective dependency.",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Need Id",
+          "type": "string"
+        },
+        "needed_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional ISO calendar date (YYYY-MM-DD) by which the need is required.",
+          "title": "Needed By"
+        },
+        "state": {
+          "$ref": "#/$defs/ObjectiveNeedState",
+          "default": "open",
+          "description": "Whether this dependency is currently open or met."
+        },
+        "updated_at": {
+          "description": "Timestamp when this dependency was last updated.",
+          "title": "Updated At",
+          "type": "string"
+        },
+        "what": {
+          "description": "Concrete deliverable or condition needed from the other objective.",
+          "maxLength": 300,
+          "minLength": 1,
+          "title": "What",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from_objective_id",
+        "what"
+      ],
+      "title": "ObjectiveNeedRecord",
+      "type": "object"
+    },
+    "ObjectiveNeedState": {
+      "enum": [
+        "open",
+        "met"
+      ],
+      "title": "ObjectiveNeedState",
+      "type": "string"
+    },
     "ObjectivePriority": {
       "enum": [
         "low",
@@ -193,6 +376,150 @@
         "critical"
       ],
       "title": "ObjectivePriority",
+      "type": "string"
+    },
+    "ObjectiveProposalOption": {
+      "description": "One concrete option inside an Objective choice put to the person.",
+      "properties": {
+        "consequence": {
+          "default": "",
+          "description": "Expected outcome or trade-off of choosing this option.",
+          "maxLength": 400,
+          "title": "Consequence",
+          "type": "string"
+        },
+        "cost": {
+          "default": "",
+          "description": "Expected effort, time, or cost of choosing this option.",
+          "maxLength": 300,
+          "title": "Cost",
+          "type": "string"
+        },
+        "label": {
+          "description": "Short label naming this option.",
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "option_id": {
+          "description": "Stable identifier for this option within its proposal.",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Option Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "title": "ObjectiveProposalOption",
+      "type": "object"
+    },
+    "ObjectiveProposalRecord": {
+      "description": "A conversational choice put to the person (answered in chat, never an access decision).",
+      "properties": {
+        "answer_summary": {
+          "anyOf": [
+            {
+              "maxLength": 400,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional summary of the person's chat answer or why the proposal was withdrawn.",
+          "title": "Answer Summary"
+        },
+        "chosen_option_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional option_id chosen by the person when answered.",
+          "title": "Chosen Option Id"
+        },
+        "created_at": {
+          "description": "Timestamp when this proposal was created.",
+          "title": "Created At",
+          "type": "string"
+        },
+        "message_class": {
+          "const": "ObjectiveProposalRecord",
+          "default": "ObjectiveProposalRecord",
+          "description": "Objective Proposal Record",
+          "title": "Message Class",
+          "type": "string"
+        },
+        "options": {
+          "description": "Two to four structured options.",
+          "items": {
+            "$ref": "#/$defs/ObjectiveProposalOption"
+          },
+          "maxItems": 4,
+          "minItems": 2,
+          "title": "Options",
+          "type": "array"
+        },
+        "proposal_id": {
+          "description": "Stable identifier for this proposal.",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Proposal Id",
+          "type": "string"
+        },
+        "question": {
+          "description": "Clear question naming the decision put to the person.",
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Question",
+          "type": "string"
+        },
+        "recommended_option_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional option_id recommended by the team lead.",
+          "title": "Recommended Option Id"
+        },
+        "state": {
+          "$ref": "#/$defs/ObjectiveProposalState",
+          "default": "open",
+          "description": "Whether this proposal is open, answered, or withdrawn."
+        },
+        "updated_at": {
+          "description": "Timestamp when this proposal was last updated.",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question",
+        "options"
+      ],
+      "title": "ObjectiveProposalRecord",
+      "type": "object"
+    },
+    "ObjectiveProposalState": {
+      "enum": [
+        "open",
+        "answered",
+        "withdrawn"
+      ],
+      "title": "ObjectiveProposalState",
       "type": "string"
     },
     "ObjectiveScheduleLink": {
@@ -432,12 +759,30 @@
       "$ref": "#/$defs/ObjectiveHorizon",
       "description": "Objective time horizon."
     },
+    "measurements": {
+      "description": "Bounded numeric measurement series tracked on this Objective.",
+      "items": {
+        "$ref": "#/$defs/ObjectiveMeasurementRecord"
+      },
+      "maxItems": 12,
+      "title": "Measurements",
+      "type": "array"
+    },
     "message_class": {
       "const": "Objective",
       "default": "Objective",
       "description": "Objective",
       "title": "Message Class",
       "type": "string"
+    },
+    "needs": {
+      "description": "Other Objectives of the same owner that this Objective depends on.",
+      "items": {
+        "$ref": "#/$defs/ObjectiveNeedRecord"
+      },
+      "maxItems": 25,
+      "title": "Needs",
+      "type": "array"
     },
     "non_goals": {
       "description": "Explicitly excluded outcomes.",
@@ -543,6 +888,15 @@
       "description": "Task id from which this objective was promoted.",
       "title": "Promoted From Task Id"
     },
+    "proposals": {
+      "description": "Conversational choices put to the person (never access decisions).",
+      "items": {
+        "$ref": "#/$defs/ObjectiveProposalRecord"
+      },
+      "maxItems": 12,
+      "title": "Proposals",
+      "type": "array"
+    },
     "recovery_task_ids": {
       "description": "Recovery task ids associated with this objective.",
       "items": {
@@ -624,6 +978,19 @@
       },
       "title": "Success Criteria",
       "type": "array"
+    },
+    "target_date": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional ISO calendar date (YYYY-MM-DD) when the objective is expected to finish.",
+      "title": "Target Date"
     },
     "team_id": {
       "anyOf": [

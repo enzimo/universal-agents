@@ -17,12 +17,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+import math
+import re
+from datetime import date, datetime, timezone
 from enum import StrEnum
 from typing import Any, Mapping, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import TypeAliasType
+
+CALENDAR_DATE_PATTERN = re.compile(
+    r"^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+)
+MAX_FINITE_NUMBER = 1e15
 
 # JSON a contract attribute may hold. Floats are left out on purpose: their
 # text form differs between languages, which would change digests.
@@ -78,6 +85,89 @@ def contract_sha256(value: BaseModel | Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_contract_json(value).encode("utf-8")).hexdigest()
 
 
+def validate_calendar_date(
+    value: Optional[str], *, field_name: str = "date"
+) -> Optional[str]:
+    """Validate an optional ISO calendar date (``YYYY-MM-DD``, years 1970-9999)."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be an ISO calendar date string (YYYY-MM-DD)")
+    text = value.strip()
+    if not text:
+        return None
+    if not CALENDAR_DATE_PATTERN.match(text):
+        raise ValueError(
+            f"{field_name} must be a valid ISO calendar date (YYYY-MM-DD, years 1970-9999), got {text!r}"
+        )
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name} is not a real calendar date: {text!r}"
+        ) from exc
+    if parsed.year < 1970 or parsed.year > 9999:
+        raise ValueError(
+            f"{field_name} year must be between 1970 and 9999, got {parsed.year}"
+        )
+    return text
+
+
+def require_calendar_date(value: Any, *, field_name: str = "date") -> str:
+    """Validate a required ISO calendar date (``YYYY-MM-DD``, years 1970-9999)."""
+
+    validated = validate_calendar_date(value, field_name=field_name)
+    if validated is None:
+        raise ValueError(f"{field_name} is required and must be an ISO calendar date (YYYY-MM-DD)")
+    return validated
+
+
+def validate_date_range(
+    start: Optional[str],
+    end: Optional[str],
+    *,
+    start_name: str = "expected_start",
+    end_name: str = "expected_end",
+) -> None:
+    """Require ``start <= end`` when both ISO calendar dates are set."""
+
+    if start is not None and end is not None and start > end:
+        raise ValueError(f"{start_name} ({start}) cannot be after {end_name} ({end})")
+
+
+def validate_finite_number(
+    value: Any, *, field_name: str = "value", allow_none: bool = False
+) -> Optional[float]:
+    """Validate a finite numeric value, refusing booleans, NaN, infinities, and out-of-range values."""
+
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{field_name} must be a finite number")
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite number, not a boolean")
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            if allow_none:
+                return None
+            raise ValueError(f"{field_name} must be a finite number")
+        try:
+            num = float(text)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be a finite number, got {value!r}") from exc
+    else:
+        raise ValueError(f"{field_name} must be a finite number, got {type(value).__name__}")
+    if not math.isfinite(num) or abs(num) > MAX_FINITE_NUMBER:
+        raise ValueError(
+            f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
+        )
+    return 0.0 if num == 0.0 else num
+
+
 def _normalize_json_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
     """Return deterministic JSON data; floats are refused (see ``ContractJsonValue``)."""
 
@@ -129,12 +219,18 @@ class PrincipalDescriptorV1(ContractModel):
 
 
 __all__ = [
+    "CALENDAR_DATE_PATTERN",
     "ContractJsonValue",
     "ContractModel",
+    "MAX_FINITE_NUMBER",
     "PermissionRisk",
     "PrincipalDescriptorV1",
     "PrincipalType",
     "canonical_contract_json",
     "contract_sha256",
+    "require_calendar_date",
     "utc_now",
+    "validate_calendar_date",
+    "validate_date_range",
+    "validate_finite_number",
 ]

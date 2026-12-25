@@ -138,3 +138,126 @@ def test_open_objectives_and_their_work_setup_arrive_for_imported_people(tmp_pat
     assert work.get_policy("obj_gone", owner_agent_id=scope) is None
     profiles = work.list_installed_profiles(owner_agent_id=scope, owner_canonical_user_id="usr_ana")
     assert [p.installed_profile_id for p in profiles] == ["prof_ana"]
+
+
+def test_objectives_v1_export_upgrades_to_v2_and_v2_preserves_tracking_fields(tmp_path: Path) -> None:
+    """Objectives v1 archives upgrade cleanly to v2 with missing tracking fields, and v2 round-trips them."""
+    from dataclasses import replace as _replace_export
+
+    from custom_messages.enums import (
+        ObjectiveMeasurementDirection,
+        ObjectiveNeedState,
+        ObjectiveProposalState,
+    )
+    from custom_messages.records.objectives import (
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+        ObjectiveNeedRecord,
+        ObjectiveProposalOption,
+        ObjectiveProposalRecord,
+    )
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    # 1. V1 archive (without target_date/needs/measurements/proposals) upgrades to v2.
+    class ObjectivesAsV1(ObjectivesSection):
+        schema_version = 1
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            stripped = []
+            for rec in exported.records:
+                if rec.get("kind") == "objective":
+                    doc = dict(rec["document"])
+                    for field in ("target_date", "needs", "measurements", "proposals"):
+                        doc.pop(field, None)
+                    stripped.append({**rec, "document": doc})
+                else:
+                    stripped.append(rec)
+            return _replace_export(exported, records=stripped)
+
+    v1_archive = tmp_path / "v1_objectives.uatransfer"
+    export_team(
+        export_source(_old_instance(tmp_path / "src_v1")),
+        v1_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=(SettingsSection(), PeopleSection(), ObjectivesAsV1()),
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+    v1_target = tmp_path / "dst_v1"
+    with TransferReader.open(v1_archive, PASSPHRASE) as reader:
+        import_team(reader, v1_target, dry_run=False, sections=SECTIONS)
+    v1_cfg = GatewayInstanceConfig.load(v1_target / "instance_config.yaml")
+    v1_obj = create_objective_repository(v1_cfg.manager_storage_settings).get_objective(
+        "obj_ana", owner_agent_id=owner_scope(v1_cfg)
+    )
+    assert v1_obj is not None
+    assert v1_obj.target_date is None
+    assert v1_obj.needs == []
+    assert v1_obj.measurements == []
+    assert v1_obj.proposals == []
+
+    # 2. V2 archive round-trips target_date, needs, measurements, and proposals.
+    src_v2_path = _old_instance(tmp_path / "src_v2")
+    src_v2_cfg = GatewayInstanceConfig.load(src_v2_path)
+    src_v2_repo = create_objective_repository(src_v2_cfg.manager_storage_settings)
+    src_v2_scope = owner_scope(src_v2_cfg)
+
+    def add_tracking(obj: ObjectiveRecord) -> bool:
+        obj.target_date = "2027-08-15"
+        obj.needs = [
+            ObjectiveNeedRecord(
+                need_id="need_1",
+                from_objective_id="obj_team",
+                what="Water schedule ready",
+                needed_by="2027-07-01",
+                state=ObjectiveNeedState.OPEN,
+            )
+        ]
+        obj.measurements = [
+            ObjectiveMeasurementRecord(
+                measurement_id="meas_1",
+                name="Moisture",
+                unit="%",
+                target=60.0,
+                better_direction=ObjectiveMeasurementDirection.HIGHER,
+                points=[ObjectiveMeasurementPoint(date="2027-01-10", value=52.5, note="Dry week")],
+            )
+        ]
+        obj.proposals = [
+            ObjectiveProposalRecord(
+                proposal_id="prop_1",
+                question="Install drip lines?",
+                options=[
+                    ObjectiveProposalOption(option_id="yes", label="Yes", cost="$50", consequence="Automated"),
+                    ObjectiveProposalOption(option_id="no", label="No", cost="$0", consequence="Manual watering"),
+                ],
+                recommended_option_id="yes",
+                state=ObjectiveProposalState.OPEN,
+            )
+        ]
+        return True
+
+    assert src_v2_repo.change_objective("obj_ana", owner_agent_id=src_v2_scope, change=add_tracking) is not None
+
+    v2_archive = tmp_path / "v2_objectives.uatransfer"
+    export_team(
+        export_source(src_v2_path),
+        v2_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=SECTIONS,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+    v2_target = tmp_path / "dst_v2"
+    with TransferReader.open(v2_archive, PASSPHRASE) as reader:
+        import_team(reader, v2_target, dry_run=False, sections=SECTIONS)
+    v2_cfg = GatewayInstanceConfig.load(v2_target / "instance_config.yaml")
+    v2_obj = create_objective_repository(v2_cfg.manager_storage_settings).get_objective(
+        "obj_ana", owner_agent_id=owner_scope(v2_cfg)
+    )
+    assert v2_obj is not None
+    assert v2_obj.target_date == "2027-08-15"
+    assert len(v2_obj.needs) == 1 and v2_obj.needs[0].from_objective_id == "obj_team"
+    assert len(v2_obj.measurements) == 1 and v2_obj.measurements[0].points[0].value == 52.5
+    assert len(v2_obj.proposals) == 1 and v2_obj.proposals[0].recommended_option_id == "yes"

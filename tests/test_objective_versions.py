@@ -341,3 +341,358 @@ def test_the_tools_refuse_a_change_from_an_older_read(lead) -> None:
         objectives(action="update_status", objective_id=objective_id, expected_version=_version(objective_id), status="paused")
     )
     assert redone["objective"]["status"] == "paused"
+
+
+# -- tracking fields: version compatibility (C09), bounds, and per-entry ledger (C03) --
+
+
+def test_tracking_field_version_classification_and_pre_upgrade_digest_compatibility() -> None:
+    """C09: Empty target_date/needs keep the exact pre-upgrade digest; setting them changes it;
+    measurements and proposals stay in bookkeeping so background data points do not invalidate reads."""
+
+    from custom_messages.contracts.common_v1 import contract_sha256
+    from custom_messages.enums import ObjectiveMeasurementDirection, ObjectiveNeedState, ObjectiveProposalState
+    from custom_messages.records.objectives import (
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+        ObjectiveNeedRecord,
+        ObjectiveProposalOption,
+        ObjectiveProposalRecord,
+    )
+
+    assert {"target_date", "needs"} <= OBJECTIVE_VERSION_FIELDS
+    assert {"measurements", "proposals"} <= OBJECTIVE_BOOKKEEPING_FIELDS
+
+    obj = ObjectiveRecord(
+        objective_id="objective_legacy",
+        title="Legacy objective",
+        desired_outcome="Unchanged digest on upgrade.",
+        why="Compatibility.",
+        horizon=ObjectiveHorizon.LONG_HORIZON,
+        owner_agent_id=SCOPE,
+        team_id="team_1",
+        success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Keep working.")],
+    )
+    # Exact pre-upgrade document hashed by objective_version() before target_date/needs existed.
+    pre_upgrade_fields = {
+        "objective_id",
+        "title",
+        "desired_outcome",
+        "why",
+        "horizon",
+        "priority",
+        "completion_policy",
+        "success_criteria",
+        "constraints",
+        "non_goals",
+        "requires_user_confirmation",
+    }
+    legacy_doc = obj.model_dump(mode="json", include=pre_upgrade_fields)
+    legacy_doc["success_criteria"] = [
+        {k: v for k, v in c.items() if k != "updated_at"} for c in legacy_doc["success_criteria"]
+    ]
+    expected_legacy_digest = contract_sha256(legacy_doc)
+    assert objective_version(obj) == expected_legacy_digest
+
+    # Measurements and proposals are bookkeeping: adding them preserves the version digest.
+    obj.measurements.append(
+        ObjectiveMeasurementRecord(
+            measurement_id="meas_latency",
+            name="P95 latency",
+            unit="ms",
+            target=200.0,
+            better_direction=ObjectiveMeasurementDirection.LOWER,
+            points=[ObjectiveMeasurementPoint(date="2027-01-10", value=245.5, note="Baseline")],
+        )
+    )
+    obj.proposals.append(
+        ObjectiveProposalRecord(
+            proposal_id="prop_cache",
+            question="Enable Redis cache?",
+            options=[
+                ObjectiveProposalOption(option_id="opt_a", label="Yes", cost="$20/mo", consequence="Lower latency"),
+                ObjectiveProposalOption(option_id="opt_b", label="No", cost="$0", consequence="Keep current latency"),
+            ],
+            recommended_option_id="opt_a",
+            state=ObjectiveProposalState.OPEN,
+        )
+    )
+    assert objective_version(obj) == expected_legacy_digest
+
+    # Setting target_date or needs changes objective_version; updating only need.updated_at does not.
+    obj.target_date = "2027-06-30"
+    v_with_date = objective_version(obj)
+    assert v_with_date != expected_legacy_digest
+
+    obj.needs.append(
+        ObjectiveNeedRecord(
+            need_id="need_1",
+            from_objective_id="obj_upstream",
+            what="Signed schema spec",
+            needed_by="2027-05-01",
+            state=ObjectiveNeedState.OPEN,
+            updated_at="2027-01-01T00:00:00+00:00",
+        )
+    )
+    v_with_need = objective_version(obj)
+    assert v_with_need != v_with_date
+
+    obj.needs[0].updated_at = "2027-01-02T00:00:00+00:00"
+    assert objective_version(obj) == v_with_need
+
+    # Clearing target_date and needs returns to the legacy digest.
+    obj.target_date = None
+    obj.needs.clear()
+    assert objective_version(obj) == expected_legacy_digest
+
+
+def test_objective_and_plan_step_tracking_bounds_and_validation() -> None:
+    """Validate ISO dates, finite numbers, collection limits (including tightened C04 limits), and step date order."""
+
+    from pydantic import ValidationError
+    from custom_messages.contracts.task_v1 import ExecutionPlanItem
+    from custom_messages.records.objectives import (
+        MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS,
+        MAX_OBJECTIVE_MEASUREMENT_POINTS,
+        MAX_OBJECTIVE_MEASUREMENTS,
+        MAX_OBJECTIVE_NEEDS,
+        MAX_OBJECTIVE_PROPOSALS,
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+        ObjectiveNeedRecord,
+        ObjectiveProposalOption,
+        ObjectiveProposalRecord,
+    )
+    from custom_messages.records.plans import PlanStepRecord
+
+    # Impossible calendar dates and reversed step date ranges are refused.
+    for bad_date in ("2026-02-30", "2026-13-01", "1969-12-31", "not-a-date"):
+        with pytest.raises(ValidationError):
+            ObjectiveRecord(
+                title="Bad date",
+                desired_outcome="x",
+                why="y",
+                horizon=ObjectiveHorizon.FINITE,
+                target_date=bad_date,
+            )
+    # Valid leap year passes.
+    leap = ObjectiveRecord(
+        title="Leap",
+        desired_outcome="x",
+        why="y",
+        horizon=ObjectiveHorizon.FINITE,
+        target_date="2028-02-29",
+    )
+    assert leap.target_date == "2028-02-29"
+
+    # Booleans, NaN, infinities, and >1e15 are refused on measurement values/targets.
+    for bad_value in (True, False, float("nan"), float("inf"), float("-inf"), 2e15):
+        with pytest.raises(ValidationError):
+            ObjectiveMeasurementPoint(date="2027-01-01", value=bad_value)  # type: ignore[arg-type]
+
+    # Tightened C04 limits: note <= 100 chars, max 12 proposals, max 12 measurements, max 60 points, max 25 needs.
+    assert MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS == 100
+    assert MAX_OBJECTIVE_PROPOSALS == 12
+    assert MAX_OBJECTIVE_MEASUREMENTS == 12
+    assert MAX_OBJECTIVE_MEASUREMENT_POINTS == 60
+    assert MAX_OBJECTIVE_NEEDS == 25
+
+    with pytest.raises(ValidationError):
+        ObjectiveMeasurementPoint(date="2027-01-01", value=1.0, note="x" * 101)
+
+    # Points sort ascending and refuse duplicate dates.
+    meas = ObjectiveMeasurementRecord(
+        name="Cost",
+        points=[
+            ObjectiveMeasurementPoint(date="2027-02-01", value=12.0),
+            ObjectiveMeasurementPoint(date="2027-01-01", value=15.0),
+        ],
+    )
+    assert [p.date for p in meas.points] == ["2027-01-01", "2027-02-01"]
+    with pytest.raises(ValidationError):
+        ObjectiveMeasurementRecord(
+            name="Dup",
+            points=[
+                ObjectiveMeasurementPoint(date="2027-01-01", value=1.0),
+                ObjectiveMeasurementPoint(date="2027-01-01", value=2.0),
+            ],
+        )
+
+    # Proposals require 2-4 options with unique IDs and valid recommended/chosen option references.
+    opts = [
+        ObjectiveProposalOption(option_id="a", label="A"),
+        ObjectiveProposalOption(option_id="b", label="B"),
+    ]
+    with pytest.raises(ValidationError):
+        ObjectiveProposalRecord(question="Too few", options=[opts[0]])
+    with pytest.raises(ValidationError):
+        ObjectiveProposalRecord(question="Bad rec", options=opts, recommended_option_id="missing")
+    with pytest.raises(ValidationError):
+        ObjectiveProposalRecord(question="Bad chosen", options=opts, chosen_option_id="missing")
+    with pytest.raises(ValidationError):
+        ObjectiveProposalRecord(
+            question="Dup opt",
+            options=[
+                ObjectiveProposalOption(option_id="same", label="One"),
+                ObjectiveProposalOption(option_id="same", label="Two"),
+            ],
+        )
+
+    # PlanStepRecord and ExecutionPlanItem keep missing dates as None and reject expected_start > expected_end.
+    step = PlanStepRecord(title="S1", objective="Do S1")
+    item = ExecutionPlanItem(title="I1", rationale="Why I1")
+    assert (step.expected_start, step.expected_end, step.started_at, step.ended_at) == (None, None, None, None)
+    assert (item.expected_start, item.expected_end, item.started_at, item.ended_at) == (None, None, None, None)
+
+    for model_cls, kwargs in (
+        (PlanStepRecord, {"title": "S1", "objective": "Do S1"}),
+        (ExecutionPlanItem, {"title": "I1", "rationale": "Why I1"}),
+    ):
+        with pytest.raises(ValidationError):
+            model_cls(**kwargs, expected_start="2027-03-10", expected_end="2027-03-01")
+        valid = model_cls(**kwargs, expected_start="2027-03-01", expected_end="2027-03-01")
+        assert (valid.expected_start, valid.expected_end) == ("2027-03-01", "2027-03-01")
+
+    # Enforce collection caps on ObjectiveRecord.
+    with pytest.raises(ValidationError):
+        ObjectiveRecord(
+            title="Too many proposals",
+            desired_outcome="x",
+            why="y",
+            horizon=ObjectiveHorizon.FINITE,
+            proposals=[
+                ObjectiveProposalRecord(proposal_id=f"p_{i}", question=f"Q{i}", options=opts)
+                for i in range(MAX_OBJECTIVE_PROPOSALS + 1)
+            ],
+        )
+    with pytest.raises(ValidationError):
+        ObjectiveRecord(
+            title="Too many needs",
+            desired_outcome="x",
+            why="y",
+            horizon=ObjectiveHorizon.FINITE,
+            needs=[
+                ObjectiveNeedRecord(need_id=f"n_{i}", from_objective_id=f"obj_{i}", what="thing")
+                for i in range(MAX_OBJECTIVE_NEEDS + 1)
+            ],
+        )
+
+
+def test_change_ledger_per_entry_measurement_and_proposal_conflict_isolation(settings) -> None:
+    """C03: Concurrent requests recording different measurements or proposals do not collide into
+    needs_person_decision, while concurrent edits to the same proposal still require a person."""
+
+    from datetime import datetime, timezone
+
+    from custom_messages.records.objectives import (
+        ObjectiveMeasurementPoint,
+        ObjectiveMeasurementRecord,
+        ObjectiveProposalOption,
+        ObjectiveProposalRecord,
+    )
+    from storage.change_ledger import ChangeRequestStore, ChangeWriter, ChangeWriterKind
+    from storage.objective_changes import ObjectiveWriter
+
+    repo = _repository(settings)
+    requests = ChangeRequestStore(settings)
+    now = datetime.now(timezone.utc)
+    _stored(repo, owner_canonical_user_id="usr_ana")
+
+    requests.open(team_id="team_1", request_id="req_chat", person_id="usr_ana", now=now)
+    requests.open(team_id="team_1", request_id="req_sched", person_id="usr_ana", now=now)
+
+    sched_writer = ObjectiveWriter(
+        team_id="team_1",
+        writer=ChangeWriter(ChangeWriterKind.SCHEDULED, request_id="req_sched", person_id="usr_ana"),
+    )
+    chat_writer = ObjectiveWriter(
+        team_id="team_1",
+        writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_chat", person_id="usr_ana"),
+    )
+
+    # 1. Scheduled run records 'latency', then open chat request records 'cost'.
+    def add_latency(obj: ObjectiveRecord) -> bool:
+        obj.measurements.append(
+            ObjectiveMeasurementRecord(
+                measurement_id="meas_latency",
+                name="Latency",
+                unit="ms",
+                points=[ObjectiveMeasurementPoint(date="2027-01-10", value=120.0)],
+            )
+        )
+        return True
+
+    def add_cost(obj: ObjectiveRecord) -> bool:
+        obj.measurements.append(
+            ObjectiveMeasurementRecord(
+                measurement_id="meas_cost",
+                name="Cost",
+                unit="USD",
+                points=[ObjectiveMeasurementPoint(date="2027-01-10", value=42.0)],
+            )
+        )
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_latency, writer=sched_writer)
+
+    # First attempt is refused as unseen change_conflict (shows measurements:meas_latency in brief).
+    with pytest.raises(ChangeRefused) as first_refusal:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_cost, writer=chat_writer)
+    assert first_refusal.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    assert "measurements:meas_latency" in first_refusal.value.details["brief"]["now"]
+    assert "measurements:meas_cost" in first_refusal.value.details["brief"]["you_planned"]
+
+    # After seeing the brief, retrying cost succeeds without asking the person!
+    updated = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_cost, writer=chat_writer)
+    assert updated is not None
+    assert {m.measurement_id for m in updated.measurements} == {"meas_latency", "meas_cost"}
+
+    # 2. Same-proposal concurrent edit still escalates to needs_person_decision.
+    opts = [
+        ObjectiveProposalOption(option_id="a", label="Option A"),
+        ObjectiveProposalOption(option_id="b", label="Option B"),
+    ]
+    def add_shared_proposal(obj: ObjectiveRecord) -> bool:
+        obj.proposals.append(ObjectiveProposalRecord(proposal_id="prop_shared", question="Pick one?", options=opts))
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_shared_proposal)
+    requests.open(team_id="team_1", request_id="req_one", person_id="usr_ana", now=now)
+    requests.open(team_id="team_1", request_id="req_two", person_id="usr_ana", now=now)
+    writer_one = ObjectiveWriter(
+        team_id="team_1",
+        writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_one", person_id="usr_ana"),
+    )
+    writer_two = ObjectiveWriter(
+        team_id="team_1",
+        writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_two", person_id="usr_ana"),
+    )
+
+    def edit_prop_one(obj: ObjectiveRecord) -> bool:
+        obj.proposals[0].answer_summary = "Request one answered A"
+        return True
+
+    def edit_prop_two(obj: ObjectiveRecord) -> bool:
+        obj.proposals[0].answer_summary = "Request two answered B"
+        return True
+
+    repo.change_objective("objective_1", owner_agent_id=SCOPE, change=edit_prop_one, writer=writer_one)
+    with pytest.raises(ChangeRefused) as unseen_prop:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=edit_prop_two, writer=writer_two)
+    assert unseen_prop.value.reason is ChangeRefusal.CHANGE_CONFLICT
+
+    # Retry on the SAME proposal must be refused with needs_person_decision.
+    with pytest.raises(ChangeRefused) as overlap_prop:
+        repo.change_objective("objective_1", owner_agent_id=SCOPE, change=edit_prop_two, writer=writer_two)
+    assert overlap_prop.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    assert "proposals:prop_shared" in overlap_prop.value.details["brief"]["now"]
+    assert "proposals:prop_shared" in overlap_prop.value.details["brief"]["you_planned"]
+
+    # Adding a DIFFERENT proposal from writer_two still succeeds!
+    def add_other_proposal(obj: ObjectiveRecord) -> bool:
+        obj.proposals.append(ObjectiveProposalRecord(proposal_id="prop_other", question="Another choice?", options=opts))
+        return True
+
+    updated_other = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=add_other_proposal, writer=writer_two)
+    assert updated_other is not None
+    assert {p.proposal_id for p in updated_other.proposals} == {"prop_shared", "prop_other"}

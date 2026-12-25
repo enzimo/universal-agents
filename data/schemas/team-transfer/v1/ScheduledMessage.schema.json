@@ -407,6 +407,45 @@
           "title": "Created At",
           "type": "string"
         },
+        "ended_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "UTC ISO timestamp when the step actually reached a terminal state.",
+          "title": "Ended At"
+        },
+        "expected_end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional ISO calendar date (YYYY-MM-DD) when the step is expected to finish.",
+          "title": "Expected End"
+        },
+        "expected_start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional ISO calendar date (YYYY-MM-DD) when the step is expected to begin.",
+          "title": "Expected Start"
+        },
         "message_class": {
           "const": "ExecutionPlanItem",
           "default": "ExecutionPlanItem",
@@ -431,6 +470,19 @@
           "default": null,
           "description": "Optional concise summary of how the step was resolved or why it concluded.",
           "title": "Resolution Summary"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "UTC ISO timestamp when the step actually began executing.",
+          "title": "Started At"
         },
         "status": {
           "$ref": "#/$defs/ExecutionPlanItemStatus",

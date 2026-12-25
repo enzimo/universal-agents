@@ -47,6 +47,7 @@ from pydantic import BaseModel, Field, JsonValue
 
 from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
+    SECTION_UPGRADES,
     TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
@@ -121,7 +122,9 @@ def _capped(records: list[Any], what: str) -> list[Any]:
 
 class ObjectivesSection:
     name: ClassVar[str] = "objectives"
-    schema_version: ClassVar[int] = 1
+    # 2: ObjectiveRecord gains optional target_date, needs, measurements, and
+    #    proposals; v1 exports omit them and default to None / [].
+    schema_version: ClassVar[int] = 2
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = ObjectiveTransferRecordV1
@@ -329,6 +332,17 @@ def _renamed_objectives(records: SectionRecords, team_ids: TeamIds) -> SectionRe
     return renamed
 
 
+def _upgrade_objectives_v1_to_v2(records: SectionRecords) -> SectionRecords:
+    """Convert version 1 objective records to version 2.
+
+    V2 added optional ``target_date`` (default ``None``) and ``needs``,
+    ``measurements``, and ``proposals`` (default ``[]``) on ``ObjectiveRecord``.
+    """
+
+    return list(records)
+
+
+SECTION_UPGRADES[(ObjectivesSection.name, 1, ObjectivesSection.schema_version)] = _upgrade_objectives_v1_to_v2
 TEAM_ID_RENAMES[ObjectivesSection.name] = _renamed_objectives
 
 __all__ = ["ObjectiveKind", "ObjectiveTransferRecordV1", "ObjectivesSection", "owner_scope"]
