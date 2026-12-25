@@ -22,6 +22,7 @@
   color-scheme: dark;
   --md-primary-fg-color: #284b50;
   --md-accent-fg-color: #8bc8d7;
+  --md-accent-bg-color: #10201c;
   --md-default-fg-color: #edf3f0;
   --md-default-fg-color--light: #a9b8b3;
   --md-default-bg-color: transparent;
@@ -39,10 +40,15 @@
 }
 
 /* Override MkDocs Material's body[data-md-color-accent="green"] (#00c753, ~2.2:1)
-   so focus/hover states on links, headerlinks, and sidebar nav stay >= 4.5:1 (PR-1). */
-body[data-md-color-accent],
+   so focus/hover states on links, headerlinks, sidebar nav, and accent-filled
+   controls like .md-top stay >= 4.5:1 in both light and dark modes (PR-1, C22). */
+body[data-md-color-accent] {
+  --md-accent-fg-color: var(--ua-doc-link-hover);
+}
+
 :root[data-color-mode="dark"] body[data-md-color-accent] {
   --md-accent-fg-color: var(--ua-doc-link-hover);
+  --md-accent-bg-color: #10201c;
 }
 
 :root[data-color-mode="dark"],

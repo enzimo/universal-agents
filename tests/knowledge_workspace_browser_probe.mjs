@@ -2119,25 +2119,84 @@ async function main() {
       "PR-2: Shift+Tab out of section info popup must return focus to i trigger",
     );
 
+    // C20: Real mouse clicks on non-focusable areas inside Ask dismiss the popup and keep focus on i (never BODY),
+    // while clicking a focusable control like ask-input moves focus there normally.
+    for (const [selector, yMode] of [
+      [".kb-ask-ctx-heading", "mid"],
+      ['[data-testid="ask-chip-page"]', "mid"],
+      [".kb-ask-log", "bottom"],
+    ]) {
+      await page.click('[data-testid="ask-chip-section-info-btn"]');
+      await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+      const box = await page.locator(selector).first().boundingBox();
+      assert.ok(box && box.width > 0 && box.height > 0, `Expected visible bounding box for ${selector}`);
+      const clickX = box.x + Math.min(box.width / 2, 16);
+      const clickY = yMode === "bottom" ? box.y + box.height - 12 : box.y + box.height / 2;
+      await page.mouse.click(clickX, clickY);
+      await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || document.activeElement?.tagName || ""),
+        "ask-chip-section-info-btn",
+        `C20: real mouse click on ${selector} must keep focus on i instead of dropping to BODY`,
+      );
+    }
     await page.click('[data-testid="ask-chip-section-info-btn"]');
     await page.waitForSelector('[data-testid="ask-section-info-popover"]');
-    await page.evaluate(() => {
-      const target = document.querySelector(".kb-ask-ctx-heading");
-      target?.dispatchEvent(
-        new PointerEvent("pointerdown", {
-          bubbles: true,
-          cancelable: true,
-          pointerType: "touch",
-          isPrimary: true,
-        }),
-      );
-    });
+    await page.click('[data-testid="ask-input"]');
     await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
     assert.equal(
       await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
-      "ask-chip-section-info-btn",
-      "PR-2: touch outside-tap on non-focusable area inside Ask must restore focus to i instead of dropping to BODY",
+      "ask-input",
+      "C20: clicking ask-input while popup is open must still focus ask-input",
     );
+
+    // C20: Real touch context (hasTouch: true, touchscreen.tap) verifies outside-tap dismissal keeps focus on i.
+    const touchContext = await browser.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true });
+    try {
+      const authCookies = await context.cookies();
+      if (authCookies.length > 0) {
+        await touchContext.addCookies(authCookies);
+      }
+      const touchPage = await touchContext.newPage();
+      await touchPage.goto(`${preview.baseUrl}/knowledge`, { waitUntil: "load" });
+      await touchPage.waitForSelector('[data-testid="article-title"]');
+      await touchPage.click('[data-testid="ask-topbar-btn"]');
+      await touchPage.waitForSelector('[data-testid="ask-chip-section-info-btn"]');
+      for (const [selector, yMode] of [
+        [".kb-ask-ctx-heading", "mid"],
+        ['[data-testid="ask-chip-page"]', "mid"],
+        [".kb-ask-log", "bottom"],
+      ]) {
+        const infoBox = await touchPage.locator('[data-testid="ask-chip-section-info-btn"]').boundingBox();
+        assert.ok(infoBox && infoBox.width > 0);
+        await touchPage.touchscreen.tap(infoBox.x + infoBox.width / 2, infoBox.y + infoBox.height / 2);
+        await touchPage.waitForSelector('[data-testid="ask-section-info-popover"]');
+        const targetBox = await touchPage.locator(selector).first().boundingBox();
+        assert.ok(targetBox && targetBox.width > 0);
+        const tapX = targetBox.x + Math.min(targetBox.width / 2, 16);
+        const tapY = yMode === "bottom" ? targetBox.y + targetBox.height - 12 : targetBox.y + targetBox.height / 2;
+        await touchPage.touchscreen.tap(tapX, tapY);
+        await touchPage.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+        assert.equal(
+          await touchPage.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || document.activeElement?.tagName || ""),
+          "ask-chip-section-info-btn",
+          `C20: real touchscreen tap on ${selector} must keep focus on i instead of dropping to BODY`,
+        );
+      }
+      const infoBox2 = await touchPage.locator('[data-testid="ask-chip-section-info-btn"]').boundingBox();
+      await touchPage.touchscreen.tap(infoBox2.x + infoBox2.width / 2, infoBox2.y + infoBox2.height / 2);
+      await touchPage.waitForSelector('[data-testid="ask-section-info-popover"]');
+      const inputBox = await touchPage.locator('[data-testid="ask-input"]').boundingBox();
+      await touchPage.touchscreen.tap(inputBox.x + inputBox.width / 2, inputBox.y + inputBox.height / 2);
+      await touchPage.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+      assert.equal(
+        await touchPage.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+        "ask-input",
+        "C20: real touchscreen tap on ask-input while popup is open must focus ask-input",
+      );
+    } finally {
+      await touchContext.close();
+    }
 
     // C03: At 380px Ask window height with What's sent open, AND at narrow touch viewport (390x780),
     // popup and Close button stay completely inside the Ask window.

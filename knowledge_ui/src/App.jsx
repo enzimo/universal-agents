@@ -53,6 +53,24 @@ import { PageEditorShell } from "./components/PageEditorShell.jsx";
 import { PreferencesPopover } from "./components/PreferencesPopover.jsx";
 import { QuietMarkdownEditor } from "./editor/QuietMarkdownEditor.jsx";
 
+function pageMatchesSlug(pageObj, expectedSpace, expectedSlug) {
+  if (!pageObj || pageObj.space !== expectedSpace) return false;
+  if (pageObj.page === expectedSlug) return true;
+  const redirectedFrom = String(pageObj.redirected_from || "").trim();
+  return Boolean(
+    redirectedFrom &&
+      (redirectedFrom === expectedSlug || redirectedFrom === `${expectedSpace}/${expectedSlug}`),
+  );
+}
+
+function preserveRedirectedFrom(nextPage, previousPage) {
+  if (!nextPage) return nextPage;
+  if (!nextPage.redirected_from && previousPage?.redirected_from) {
+    return { ...nextPage, redirected_from: previousPage.redirected_from };
+  }
+  return nextPage;
+}
+
 export function KnowledgeApp({
   VisualEditorComponent = QuietMarkdownEditor,
   apiClient: providedApiClient = null,
@@ -806,14 +824,7 @@ export function KnowledgeApp({
       pendingTitleFocusTargetRef.current = null;
       return;
     }
-    const redirectedFrom = String(page?.redirected_from || "").trim();
-    const slugMatches = Boolean(
-      page &&
-        (page.page === pending.slug ||
-          redirectedFrom === pending.slug ||
-          redirectedFrom === `${pending.space}/${pending.slug}`),
-    );
-    if (!page || page.space !== pending.space || !slugMatches) {
+    if (!pageMatchesSlug(page, pending.space, pending.slug)) {
       return;
     }
     const shownRev = Number(page.shown_revision || page.revision || 0);
@@ -994,11 +1005,7 @@ export function KnowledgeApp({
       setListTick(t => t + 1);
       if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
       if (res?.page) {
-        const nextPage =
-          !res.page.redirected_from && page.redirected_from
-            ? { ...res.page, redirected_from: page.redirected_from }
-            : res.page;
-        setPage(nextPage);
+        setPage(preserveRedirectedFrom(res.page, page));
       }
       if (startedRevision !== null && (activeNavRef.current.revision ?? null) !== null) {
         skipNextArticleLoadKeyRef.current = `${targetSpace}/${requestedSlug}/null`;
@@ -1044,11 +1051,7 @@ export function KnowledgeApp({
       setListTick(t => t + 1);
       if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
       if (res?.page) {
-        const nextPage =
-          !res.page.redirected_from && page.redirected_from
-            ? { ...res.page, redirected_from: page.redirected_from }
-            : res.page;
-        setPage(nextPage);
+        setPage(preserveRedirectedFrom(res.page, page));
       }
       if (startedRevision !== null && (activeNavRef.current.revision ?? null) !== null) {
         skipNextArticleLoadKeyRef.current = `${targetSpace}/${requestedSlug}/null`;
@@ -1075,6 +1078,7 @@ export function KnowledgeApp({
       if (!page) return;
       const targetSpace = page.space;
       const targetSlug = page.page;
+      const requestedSlug = activeNavRef.current.slug;
       const startedRevision = activeNavRef.current.revision ?? null;
       const actionId = ++latestActionRef.current;
       setActionBusy(true);
@@ -1086,16 +1090,22 @@ export function KnowledgeApp({
           base_revision: page.revision,
         });
         setListTick(t => t + 1);
-        if (!isSameActiveArticle(targetSpace, targetSlug, startedRevision)) return;
-        const nextPage = res?.page || page;
+        if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
+        const nextPage = preserveRedirectedFrom(res?.page || page, page);
         setPage(nextPage);
+        if (startedRevision !== null && (activeNavRef.current.revision ?? null) !== null) {
+          skipNextArticleLoadKeyRef.current = `${targetSpace}/${requestedSlug}/null`;
+        }
         setSelectedRevision(null);
         subModeRef.current = "read";
         setSubMode("read");
-        pushUrl({ view: "article", space: nextPage.space, page: nextPage.page, revision: null }, { replace: true });
+        pushUrl(
+          { view: "article", space: targetSpace, page: requestedSlug, revision: null },
+          { replace: true },
+        );
         setStatusNotice(`Reverted "${nextPage.title}" to revision r${targetRevision}.`);
       } catch (err) {
-        if (isSameActiveArticle(targetSpace, targetSlug, startedRevision)) {
+        if (isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) {
           setPageError(formatRefusalMessage(err, "The page was not reverted."));
         }
       } finally {
@@ -1184,6 +1194,7 @@ export function KnowledgeApp({
 
       const targetSpace = page.space;
       const targetSlug = page.page;
+      const requestedSlug = activeNavRef.current.slug;
       let updatedBody;
       try {
         updatedBody = rewriteDesignFrontMatter(page.body || "", nextDesignOrNull);
@@ -1214,10 +1225,11 @@ export function KnowledgeApp({
           confirm_review: confirmReview,
         });
         setListTick(t => t + 1);
-        if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+        if (!isSameActiveArticle(targetSpace, requestedSlug)) return;
         if (res?.page) {
-          setPage(res.page);
-          previewCacheRef.current.set(`${res.page.space}/${res.page.page}`, res.page);
+          const nextPage = preserveRedirectedFrom(res.page, page);
+          setPage(nextPage);
+          previewCacheRef.current.set(`${nextPage.space}/${nextPage.page}`, nextPage);
         }
         if (nextDesignOrNull === null) {
           setDesignOpen(false);
@@ -1225,7 +1237,7 @@ export function KnowledgeApp({
         }
         showToast(nextDesignOrNull ? "Saved page design." : "Cleared page design.");
       } catch (err) {
-        if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+        if (!isSameActiveArticle(targetSpace, requestedSlug)) return;
         const code = String(err?.code || "");
         const flags = err?.payload?.review_flags || err?.payload?.sensitive_flags || [];
         setDesignError(formatRefusalMessage(err, "The page design was not saved."));
@@ -1253,18 +1265,13 @@ export function KnowledgeApp({
     }
   }, []);
 
-  const redirectedFromSlug = String(page?.redirected_from || "").trim();
   const activeArticleRead =
     view === "article" &&
     subMode === "read" &&
     !loadingPage &&
     !pageError &&
     !pageNotFound &&
-    Boolean(page) &&
-    page.space === space &&
-    (page.page === selectedSlug ||
-      redirectedFromSlug === selectedSlug ||
-      redirectedFromSlug === `${space}/${selectedSlug}`);
+    pageMatchesSlug(page, space, selectedSlug);
   const designPanelOpen = activeArticleRead && designOpen && !pageIsSavedAsk;
   const askIsOpen = askMode === "open";
   const askIsDocked = askIsOpen && askDocked;
@@ -1666,14 +1673,13 @@ export function KnowledgeApp({
               }}
               onOpenProposals={() => handleSelectView("proposals")}
               onNoteAdded={updated => {
-                if (
-                  updated &&
-                  activeNavRef.current.view === "article" &&
-                  activeNavRef.current.space === updated.space &&
-                  activeNavRef.current.slug === updated.page
-                ) {
-                  setPage(updated);
-                }
+                if (!updated || activeNavRef.current.view !== "article") return;
+                const navSpace = activeNavRef.current.space;
+                const navSlug = activeNavRef.current.slug;
+                setPage(prev => {
+                  const nextPage = preserveRedirectedFrom(updated, prev);
+                  return pageMatchesSlug(nextPage, navSpace, navSlug) ? nextPage : prev;
+                });
               }}
               actionBusy={actionBusy}
             />

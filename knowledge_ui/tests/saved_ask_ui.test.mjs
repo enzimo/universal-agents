@@ -1260,17 +1260,41 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       await act(async () => {
         doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
       });
-      await act(async () => {
-        doc
-          .querySelector(".kb-ask-ctx-heading")
-          .dispatchEvent(new env.dom.window.MouseEvent("mousedown", { bubbles: true }));
+      const nonFocusableDown = new env.dom.window.MouseEvent("mousedown", {
+        bubbles: true,
+        cancelable: true,
       });
+      await act(async () => {
+        doc.querySelector(".kb-ask-ctx-heading").dispatchEvent(nonFocusableDown);
+      });
+      assert.equal(
+        nonFocusableDown.defaultPrevented,
+        true,
+        "C20: mousedown on non-focusable area inside Ask must preventDefault so browser does not blur to BODY",
+      );
       assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
       assertActiveElement(
         doc,
         doc.querySelector('[data-testid="ask-chip-section-info-btn"]'),
-        "PR-2: outside tap on non-focusable area inside Ask must restore focus to i trigger",
+        "PR-2/C20: outside tap on non-focusable area inside Ask must restore focus to i trigger",
       );
+
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      const focusableDown = new env.dom.window.MouseEvent("mousedown", {
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-input"]').dispatchEvent(focusableDown);
+      });
+      assert.equal(
+        focusableDown.defaultPrevented,
+        false,
+        "C20: mousedown on focusable ask-input must NOT preventDefault so composer takes focus normally",
+      );
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
 
       // C10: Closing Ask while popover is open must NOT queue focus back to i on next reopen.
       await act(async () => {
@@ -1439,7 +1463,7 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
         return {
           page: {
             ...canonical,
-            redirected_from: "old-guide",
+            redirected_from: "team/old-guide",
             ...(revision ? { shown_revision: revision } : {}),
           },
         };
@@ -1471,9 +1495,14 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       pagesByKey[key] = { ...pagesByKey[key], status: "archived", revision: pagesByKey[key].revision + 1 };
       return { page: { ...pagesByKey[key] } };
     },
-    savePage: async (space, slug) => {
+    savePage: async (space, slug, payload = {}) => {
       const key = `${space}/${slug}`;
-      pagesByKey[key] = { ...pagesByKey[key], status: "active", revision: pagesByKey[key].revision + 1 };
+      pagesByKey[key] = {
+        ...pagesByKey[key],
+        ...(payload.body !== undefined ? { body: payload.body } : {}),
+        status: "active",
+        revision: pagesByKey[key].revision + 1,
+      };
       return { page: { ...pagesByKey[key] } };
     },
     health: async () => ({
@@ -2020,6 +2049,34 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       doc,
       doc.querySelector('[data-testid="article-title"]'),
       "PR-3: Retry on merged/redirected page must land focus on Canonical Guide heading",
+    );
+
+    // C21: Saving Design on a merged/redirected page updates revision, preserves redirected_from, and shows confirmation toast.
+    const revBeforeDesign = pagesByKey["team/new-guide"].revision;
+    await act(async () => {
+      doc.querySelector('[data-testid="design-panel-btn"]').click();
+    });
+    assert.ok(doc.querySelector('[data-testid="design-panel"]'), "C21: Design panel must open on merged/redirected page");
+    await act(async () => {
+      doc.querySelector('[data-testid="design-style-blueprint"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="design-save-btn"]').click();
+    });
+    assert.equal(
+      pagesByKey["team/new-guide"].revision,
+      revBeforeDesign + 1,
+      "C21: Save design on merged page must persist to canonical page",
+    );
+    assert.match(
+      doc.body.textContent,
+      /Saved page design\./,
+      "C21: Save design on merged page must display Saved page design toast",
+    );
+    assert.equal(
+      doc.querySelector('[data-testid="design-save-btn"]').disabled,
+      true,
+      "C21: Save design button must settle back to disabled after saving on merged page",
     );
   } finally {
     await act(async () => {

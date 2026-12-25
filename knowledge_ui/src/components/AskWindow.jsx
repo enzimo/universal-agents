@@ -789,6 +789,9 @@ export function AskWindow({
       const insideAsk = Boolean(windowRef.current?.contains(targetEl));
       const isFocusableTarget = Boolean(targetEl?.closest?.(FOCUSABLE_ELEMENT_SELECTOR));
       if (insideAsk && !isFocusableTarget) {
+        // Cancel mousedown default blur so real mouse clicks and touch taps on non-focusable
+        // Ask areas keep focus on the i trigger instead of dropping to document.body (C20).
+        event.preventDefault();
         pendingFocusRef.current = "section-info-btn";
       }
       setSectionInfoOpen(false);
@@ -839,13 +842,11 @@ export function AskWindow({
       setSectionInfoOpen(false);
     }
     const popoverEl = sectionInfoPopoverRef.current;
-    document.addEventListener("pointerdown", handleOutsideDismiss);
     document.addEventListener("mousedown", handleOutsideDismiss);
     document.addEventListener("focusin", handleFocusIn);
     popoverEl?.addEventListener("focusout", handlePopoverFocusOut);
     document.addEventListener("keydown", handleDocumentKeyDown, true);
     return () => {
-      document.removeEventListener("pointerdown", handleOutsideDismiss);
       document.removeEventListener("mousedown", handleOutsideDismiss);
       document.removeEventListener("focusin", handleFocusIn);
       popoverEl?.removeEventListener("focusout", handlePopoverFocusOut);

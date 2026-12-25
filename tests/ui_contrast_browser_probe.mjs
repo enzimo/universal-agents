@@ -336,6 +336,20 @@ async function runDocsLinks(baseUrl) {
       await navLink.focus();
       await measureElement(navLink, "sidebar_nav_link", "focus");
 
+      // C22: Scroll down and slightly back up to reveal MkDocs Material's .md-top ("Back to top")
+      // button, which uses --md-accent-fg-color as background and --md-accent-bg-color as ink.
+      await page.evaluate(() => window.scrollTo(0, 900));
+      await page.waitForTimeout(150);
+      await page.evaluate(() => window.scrollTo(0, 500));
+      await page.waitForTimeout(200);
+      const backToTop = page.locator(".md-top").first();
+      await backToTop.waitFor({ state: "visible" });
+      await backToTop.hover();
+      await measureElement(backToTop, "back_to_top", "hover");
+      await page.mouse.move(2, 2);
+      await backToTop.focus();
+      await measureElement(backToTop, "back_to_top", "focus");
+
       // 2. Dynamic /docs/skills/ page using user_docs/assets/styles.css.
       await page.goto(`${baseUrl}/docs/skills/`, { waitUntil: "load" });
       await page.evaluate(m => {
