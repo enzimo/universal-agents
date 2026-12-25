@@ -1565,16 +1565,156 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
     assert restored_info.task.execution_digest.plan_items[0].expected_end == "2027-03-31"
     restarted.plan_coordinator._sync_plan_from_task("task_root", create=False)
     assert restarted.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-03-31"
+    monkeypatch.undo()
 
-    # Failed _save_plan in direct PlanCoordinator.set_plan_step_dates must also leave the live digest intact.
-    monkeypatch.setattr(restarted.plan_coordinator, "_save_plan", lambda _p: False)
-    with pytest.raises(RuntimeError, match="Failed to persist updated step dates"):
-        restarted.plan_coordinator.set_plan_step_dates(
-            plan_id,
-            step_id="step_pre_1",
-            expected_end="2027-09-15",
+    # C47 (F1 part 2): snapshot save fails once with sqlite3.OperationalError ->
+    # structured retryable error (never uncaught), identical retry persists snapshot,
+    # and restart + sync keeps the new date.
+    def _persisted_snapshot_end(db_path: Path) -> str | None:
+        from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
+
+        rows = restarted.runtime_snapshot_coordinator.runtime_state_store.load_task_runtime_by_owner(
+            restarted.identity.owner_agent_id
         )
-    assert restored_info.task.execution_digest.plan_items[0].expected_end == "2027-03-31"
+        for row in rows:
+            snap = decode_runtime_snapshot(row.runtime_state_json)
+            for item in snap.tasks:
+                if item.task_id == "task_root" and item.task.execution_digest is not None:
+                    for p_item in item.task.execution_digest.plan_items:
+                        if p_item.step_id == "step_pre_1":
+                            return p_item.expected_end
+        return None
+
+    real_persist = restarted.runtime_snapshot_coordinator._persist_runtime_state
+    persist_calls = {"count": 0, "fail_remaining": 1}
+
+    def _flaky_persist(*args: Any, **kwargs: Any) -> Any:
+        persist_calls["count"] += 1
+        if persist_calls["fail_remaining"] > 0:
+            persist_calls["fail_remaining"] -= 1
+            raise sqlite3.OperationalError("database is locked during snapshot save")
+        return real_persist(*args, **kwargs)
+
+    monkeypatch.setattr(
+        restarted.runtime_snapshot_coordinator, "_persist_runtime_state", _flaky_persist
+    )
+    first_try = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(restarted, obj_id),
+        step_id="step_pre_1",
+        expected_end="2027-04-10",
+    )
+    assert first_try["error_code"] == "snapshot_save_failed"
+    assert first_try["retryable"] is True
+    assert first_try["plan_saved"] is True
+    assert "plan" in first_try["error"].lower() and "snapshot" in first_try["error"].lower()
+    assert persist_calls["count"] == 1
+    assert restarted.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-04-10"
+    assert _persisted_snapshot_end(tmp_path) == "2027-03-31"
+
+    # Identical retry: plan already holds 2027-04-10 (changed=False), yet the tool
+    # still aligns and persists the running task snapshot before answering success.
+    retry_ok = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(restarted, obj_id),
+        step_id="step_pre_1",
+        expected_end="2027-04-10",
+    )
+    assert "error" not in retry_ok
+    assert retry_ok["step"]["expected_end"] == "2027-04-10"
+    assert persist_calls["count"] == 2
+    assert _persisted_snapshot_end(tmp_path) == "2027-04-10"
+
+    restarted_after_retry = _task_manager(tmp_path)
+    assert restarted_after_retry.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    assert (
+        restarted_after_retry.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end
+        == "2027-04-10"
+    )
+    restarted_after_retry.plan_coordinator._sync_plan_from_task("task_root", create=False)
+    assert (
+        restarted_after_retry.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
+        == "2027-04-10"
+    )
+
+    # Crash between the two writes (NO retry before restart): plan store has 2027-04-25,
+    # persisted task runtime snapshot still has 2027-04-10. On restart, the durable plan
+    # store wins and heals the restored task digest and snapshot.
+    set_agent_ref(_FakeAgent(restarted_after_retry))
+    bind_task("task_root")
+    restarted_after_retry.task_state.current_in_progress_task_id = "task_root"
+
+    def _crash_before_snapshot(*_args: Any, **_kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("simulated crash before task snapshot save")
+
+    monkeypatch.setattr(
+        restarted_after_retry.runtime_snapshot_coordinator,
+        "_persist_runtime_state",
+        _crash_before_snapshot,
+    )
+    crashed_call = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(restarted_after_retry, obj_id),
+        step_id="step_pre_1",
+        expected_end="2027-04-25",
+    )
+    assert crashed_call["error_code"] == "snapshot_save_failed"
+    assert crashed_call["plan_saved"] is True
+    # Confirm durable disagreement on disk before restart.
+    assert (
+        restarted_after_retry.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
+        == "2027-04-25"
+    )
+    assert _persisted_snapshot_end(tmp_path) == "2027-04-10"
+
+    # Restart immediately without retrying set_step_dates: plan store wins at startup.
+    restarted_after_crash = _task_manager(tmp_path)
+    assert restarted_after_crash.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    assert (
+        restarted_after_crash.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end
+        == "2027-04-25"
+    )
+    assert (
+        restarted_after_crash.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
+        == "2027-04-25"
+    )
+    assert _persisted_snapshot_end(tmp_path) == "2027-04-25"
+    restarted_after_crash.plan_coordinator._sync_plan_from_task("task_root", create=False)
+    assert (
+        restarted_after_crash.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
+        == "2027-04-25"
+    )
+
+    # A subsequent update_execution_plan_step advances updated_at and takes effect cleanly.
+    set_agent_ref(_FakeAgent(restarted_after_crash))
+    bind_task("task_root")
+    restarted_after_crash.task_state.current_in_progress_task_id = "task_root"
+    tool_json(
+        update_execution_plan_step(
+            title="Draft rollout",
+            rationale="Move target out after review",
+            step_id="step_pre_1",
+            status="planned",
+            expected_end="2027-05-05",
+        )
+    )
+    assert (
+        restarted_after_crash.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
+        == "2027-05-05"
+    )
+    restarted_final = _task_manager(tmp_path)
+    assert restarted_final.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    assert (
+        restarted_final.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end
+        == "2027-05-05"
+    )
+    assert (
+        restarted_final.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
+        == "2027-05-05"
+    )
 
 
 def test_f2_set_step_dates_enforces_stopped_request_claims_conflicts_step_timestamp_and_lock(
@@ -2117,6 +2257,221 @@ def test_f4_concurrent_measurement_append_refuses_after_series_removal_or_metada
         unit="%",
         point_date="2026-04-04",
         point_value=0.4,
+    )
+
+
+def test_f4_c48_measurement_point_by_name_refuses_after_removal_or_rename(
+    tmp_path: Path,
+) -> None:
+    """F4 + C48: recording a point by name alone refuses after removal (generated or explicit id) or rename."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_seed", "alice", conversation_id="conv_seed", bind=True)
+    set_agent_ref(_FakeAgent(manager))
+    obj_id = _create_obj("Measurement Conflict Objective")["objective_id"]
+
+    # Case 1 (C48 exact reproduction): Series created WITHOUT measurement_id; R1 removes it while
+    # concurrent R2 records a point passing ONLY name -> must refuse (not recreate with target=None, direction='higher').
+    created_no_id = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        name="Latency",
+        unit="ms",
+        target=100.0,
+        better_direction="lower",
+        point_date="2026-04-01",
+        point_value=110.0,
+    )
+    assert "error" not in created_no_id
+    gen_lat_id = created_no_id["measurement"]["measurement_id"]
+    assert gen_lat_id.startswith("obj_meas_")
+
+    _add_person_task(manager, "task_r1", "alice", conversation_id="conv_r1", bind=False)
+    _add_person_task(manager, "task_r2", "alice", conversation_id="conv_r2", bind=False)
+    ver1 = _ver(manager, obj_id)
+
+    manager.task_state.current_in_progress_task_id = "task_r1"
+    bind_task("task_r1")
+    assert "error" not in _track(
+        "remove_measurement",
+        objective_id=obj_id,
+        expected_version=ver1,
+        measurement_id=gen_lat_id,
+    )
+    assert all(
+        m.name.lower() != "latency"
+        for m in manager.objective_coordinator.get_objective(obj_id).measurements
+    )
+
+    manager.task_state.current_in_progress_task_id = "task_r2"
+    bind_task("task_r2")
+    conflict_by_name = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver1,
+        name="Latency",
+        unit="ms",
+        point_date="2026-04-02",
+        point_value=92.0,
+    )
+    assert conflict_by_name["error_code"] == "change_conflict"
+    assert all(
+        m.name.lower() != "latency"
+        for m in manager.objective_coordinator.get_objective(obj_id).measurements
+    )
+    decision_by_name = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver1,
+        name="Latency",
+        unit="ms",
+        point_date="2026-04-02",
+        point_value=92.0,
+    )
+    assert decision_by_name["error_code"] == "needs_person_decision"
+    assert all(
+        m.name.lower() != "latency"
+        for m in manager.objective_coordinator.get_objective(obj_id).measurements
+    )
+
+    # Verify the real decision card for the by-name measurement conflict hides internal keys and IDs.
+    import threading as _threading
+    from types import SimpleNamespace as _SimpleNamespace
+    from assistant_gateway.access_inbox import GatewayAccessInbox as _GatewayAccessInbox
+    from storage.change_cases import ChangeCaseStore as _ChangeCaseStore
+
+    case_store = _ChangeCaseStore(manager.storage_settings)
+    by_name_case = case_store.get_case("team_1", decision_by_name["case_id"])
+    assert by_name_case is not None
+    inbox = _GatewayAccessInbox.__new__(_GatewayAccessInbox)
+    inbox._change_resolution_lock = _threading.Lock()
+    inbox._claimed_change_resolutions = {}
+    inbox._queued_change_resolutions = set()
+    inbox._memberships = _SimpleNamespace(display_name=lambda _pid: "Alice")
+    inbox._settings = _SimpleNamespace(lead_agent_type="TeamArchitect")
+    by_name_card = inbox.change_review_view(by_name_case, viewer_id="alice")
+    by_name_visible = "\n".join(
+        [
+            by_name_card["title"],
+            by_name_card["summary"],
+            by_name_card["reason"],
+            by_name_card["target_name"],
+            *by_name_card["effect"],
+        ]
+    )
+    assert "Latency" in by_name_visible or "latency" in by_name_visible
+    assert "Measurement Conflict Objective" in by_name_visible
+    assert "measurement_names:" not in by_name_visible
+    assert "measurements:" not in by_name_visible
+    assert gen_lat_id not in by_name_visible
+    assert obj_id not in by_name_visible
+
+    # Approving use_change still allows R2's identical by-name retry to succeed (F3 + F4).
+    _approve_use_change(manager, case_id=decision_by_name["case_id"], task_id="task_r2")
+    approved_by_name = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver1,
+        name="Latency",
+        unit="ms",
+        point_date="2026-04-02",
+        point_value=92.0,
+    )
+    assert "error" not in approved_by_name
+    assert approved_by_name["measurement"]["name"] == "Latency"
+
+    # Case 2 (C48): Series created WITH caller-chosen id 'm_qdepth'; R3 removes it while
+    # concurrent R4 records a point passing ONLY name -> still refused on normalized name key.
+    _add_person_task(manager, "task_seed_c2", "alice", conversation_id="conv_seed_c2", bind=False)
+    manager.task_state.current_in_progress_task_id = "task_seed_c2"
+    bind_task("task_seed_c2")
+    assert "error" not in _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id="m_qdepth",
+        name="Queue depth",
+        unit="items",
+        target=10.0,
+        better_direction="lower",
+        point_date="2026-04-01",
+        point_value=8.0,
+    )
+    _add_person_task(manager, "task_r3", "alice", conversation_id="conv_r3", bind=False)
+    _add_person_task(manager, "task_r4", "alice", conversation_id="conv_r4", bind=False)
+    ver2 = _ver(manager, obj_id)
+
+    manager.task_state.current_in_progress_task_id = "task_r3"
+    bind_task("task_r3")
+    assert "error" not in _track(
+        "remove_measurement",
+        objective_id=obj_id,
+        expected_version=ver2,
+        measurement_id="m_qdepth",
+    )
+    manager.task_state.current_in_progress_task_id = "task_r4"
+    bind_task("task_r4")
+    conflict_chosen_id_by_name = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver2,
+        name="Queue depth",
+        unit="items",
+        point_date="2026-04-02",
+        point_value=4.0,
+    )
+    assert conflict_chosen_id_by_name["error_code"] == "change_conflict"
+    assert all(
+        m.name.lower() != "queue depth"
+        for m in manager.objective_coordinator.get_objective(obj_id).measurements
+    )
+
+    # Case 3 (C48): R5 renames 'Cache hit' -> 'L1 cache hit'; concurrent R6 records a point
+    # passing ONLY old name 'Cache hit' -> refused instead of silently creating a duplicate series.
+    _add_person_task(manager, "task_seed_c3", "alice", conversation_id="conv_seed_c3", bind=False)
+    manager.task_state.current_in_progress_task_id = "task_seed_c3"
+    bind_task("task_seed_c3")
+    cache_created = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        name="Cache hit",
+        unit="%",
+        target=95.0,
+        better_direction="higher",
+        point_date="2026-04-01",
+        point_value=91.0,
+    )
+    assert "error" not in cache_created
+    cache_id = cache_created["measurement"]["measurement_id"]
+    _add_person_task(manager, "task_r5", "alice", conversation_id="conv_r5", bind=False)
+    _add_person_task(manager, "task_r6", "alice", conversation_id="conv_r6", bind=False)
+    ver3 = _ver(manager, obj_id)
+
+    manager.task_state.current_in_progress_task_id = "task_r5"
+    bind_task("task_r5")
+    assert "error" not in _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver3,
+        measurement_id=cache_id,
+        name="L1 cache hit",
+    )
+    manager.task_state.current_in_progress_task_id = "task_r6"
+    bind_task("task_r6")
+    conflict_renamed_by_name = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=ver3,
+        name="Cache hit",
+        unit="%",
+        point_date="2026-04-02",
+        point_value=93.0,
+    )
+    assert conflict_renamed_by_name["error_code"] == "change_conflict"
+    assert all(
+        m.name.lower() != "cache hit"
+        for m in manager.objective_coordinator.get_objective(obj_id).measurements
     )
 
 

@@ -120,6 +120,7 @@ from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayProtocol1WorkPort,
     deterministic_access_decision_id,
 )
+from custom_messages.enums import ChangeRecordKind
 from custom_messages.contracts.access_v2 import (
     AccessRequestKind,
     AccessNoticeKind,
@@ -148,6 +149,8 @@ from storage.access_repository import AccessRepository
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import (
     MEASUREMENT_FIELD_PREFIX,
+    MEASUREMENT_NAME_FIELD_PREFIX,
+    PLAN_STEP_FIELD_PREFIX,
     PROPOSAL_FIELD_PREFIX,
     CaseState,
     split_measurement_point_field_key,
@@ -928,7 +931,11 @@ class GatewayAccessInbox:
             else:
                 withdrawal_reason = "task_ended"
 
-        item_label = case.record_label or case.record_key or "this item"
+        is_objective_case = case.record_kind is ChangeRecordKind.OBJECTIVE
+        item_label = (
+            case.record_label
+            or ("this objective" if is_objective_case else (case.record_key or "this item"))
+        )
         question = (case.question or f"{item_label} changed since this request started.").strip()
         brief = case.brief_dict()
         raw_changes_val = brief.get("changes")
@@ -954,9 +961,40 @@ class GatewayAccessInbox:
                                 return text
             return ""
 
+        def _lookup_measurement_display_by_norm_name(norm_name: str) -> str:
+            if not norm_name:
+                return ""
+            for source in (raw_now, raw_planned):
+                for other_key, other_val in source.items():
+                    if not str(other_key).startswith(MEASUREMENT_FIELD_PREFIX):
+                        continue
+                    sample = str(other_val or "").strip()
+                    if not sample:
+                        continue
+                    head = sample.split(" | ", 1)[0].strip()
+                    base = head.rsplit(" (", 1)[0].strip() if head.endswith(")") and " (" in head else head
+                    if (
+                        " ".join(head.lower().split()) == norm_name
+                        or " ".join(base.lower().split()) == norm_name
+                    ):
+                        return head
+            return ""
+
         def _brief_field_label(field_key: str, *, value_override: str | None = None) -> str:
             text_key = str(field_key or "").strip()
-            for prefix, kind_word in ((MEASUREMENT_FIELD_PREFIX, "measurement"), (PROPOSAL_FIELD_PREFIX, "proposal")):
+            if text_key.startswith(MEASUREMENT_NAME_FIELD_PREFIX):
+                norm_name = text_key[len(MEASUREMENT_NAME_FIELD_PREFIX) :].strip()
+                display = _lookup_measurement_display_by_norm_name(norm_name) or norm_name
+                if display:
+                    if len(display) > 60:
+                        display = display[:59].rstrip() + "…"
+                    return f"measurement ({display})"
+                return "measurement"
+            for prefix, kind_word in (
+                (MEASUREMENT_FIELD_PREFIX, "measurement"),
+                (PROPOSAL_FIELD_PREFIX, "proposal"),
+                (PLAN_STEP_FIELD_PREFIX, "plan step"),
+            ):
                 if text_key.startswith(prefix):
                     sample = (
                         str(value_override).strip()
@@ -981,6 +1019,30 @@ class GatewayAccessInbox:
                     return kind_word
             return text_key
 
+        def _readable_field_labels(raw_fields: Any) -> list[str]:
+            keys = [str(f).strip() for f in raw_fields if str(f).strip()]
+            pairs = [(fk, _brief_field_label(fk)) for fk in keys]
+            has_named_measurement = any(
+                fk.startswith((MEASUREMENT_FIELD_PREFIX, MEASUREMENT_NAME_FIELD_PREFIX))
+                and lbl.startswith("measurement (")
+                for fk, lbl in pairs
+            )
+            seen_lower: set[str] = set()
+            result: list[str] = []
+            for fk, lbl in pairs:
+                if (
+                    has_named_measurement
+                    and fk.startswith(MEASUREMENT_FIELD_PREFIX)
+                    and lbl == "measurement"
+                ):
+                    continue
+                dedup = lbl.lower()
+                if dedup in seen_lower:
+                    continue
+                seen_lower.add(dedup)
+                result.append(lbl)
+            return result
+
         raw_changes: list[Any] = raw_changes_val if isinstance(raw_changes_val, list) else []
         change_lines: list[str] = []
         for entry in raw_changes[:5]:
@@ -990,7 +1052,7 @@ class GatewayAccessInbox:
                 when = str(entry.get("at") or "").strip()
                 raw_fields = entry.get("fields")
                 field_names = (
-                    [_brief_field_label(str(f).strip()) for f in raw_fields if str(f).strip()]
+                    _readable_field_labels(raw_fields)
                     if isinstance(raw_fields, list)
                     else []
                 )
@@ -1009,7 +1071,14 @@ class GatewayAccessInbox:
 
         def _normalize_brief_text(key_str: str, raw_val: Any, *, empty_structured: str = "") -> str:
             value_str = str(raw_val)
-            is_structured = key_str.startswith(("measurements:", "proposals:"))
+            is_structured = key_str.startswith(
+                (
+                    MEASUREMENT_FIELD_PREFIX,
+                    MEASUREMENT_NAME_FIELD_PREFIX,
+                    PROPOSAL_FIELD_PREFIX,
+                    PLAN_STEP_FIELD_PREFIX,
+                )
+            )
             if is_structured and " | " in value_str:
                 head_part, rest_part = value_str.split(" | ", 1)
                 if len(head_part.strip()) <= 60:
@@ -1092,12 +1161,15 @@ class GatewayAccessInbox:
             effects.append(
                 "Note: Current values and Planned change differ beyond the shown excerpt; read the full record."
             )
-        if case.record_key and case.record_key != item_label:
+        if is_objective_case:
+            if case.record_label:
+                effects.append(f"Item: {item_label}")
+        elif case.record_key and case.record_key != item_label:
             effects.append(f"Item: {item_label} ({case.record_key})")
         elif case.record_key:
             effects.append(f"Item: {case.record_key}")
         if case.planned_fields:
-            readable_fields = [_brief_field_label(f) for f in case.planned_fields]
+            readable_fields = _readable_field_labels(case.planned_fields)
             effects.append(f"Fields affected: {', '.join(readable_fields)}")
         if case.version_shown:
             effects.append(f"Current version: {case.version_shown}")

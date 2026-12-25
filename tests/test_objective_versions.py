@@ -720,7 +720,9 @@ def test_change_ledger_per_entry_measurement_and_proposal_conflict_isolation(set
             "AND change_type = 'append' ORDER BY position"
         ).fetchall()
     assert len(append_rows) == 6
-    assert [json.loads(str(row[1])) for row in append_rows] == [[f"measurements:meas_{i}"] for i in range(6)]
+    assert [json.loads(str(row[1])) for row in append_rows] == [
+        [f"measurement_names:metric {i}", f"measurements:meas_{i}"] for i in range(6)
+    ]
 
     # Verify appending a new point that thins the oldest point at the 60-point cap is also an APPEND (no conflict).
     base_day = date(2027, 1, 1)
@@ -1618,3 +1620,158 @@ def test_colon_sharing_measurement_and_proposal_ids_do_not_falsely_conflict(sett
     updated_prop = repo.change_objective("objective_1", owner_agent_id=SCOPE, change=_edit_prop_base, writer=wpb)
     assert updated_prop is not None
     assert next(p for p in updated_prop.proposals if p.proposal_id == "prop").question == "Updated main?"
+
+
+def test_step_date_conflict_decision_card_names_step_and_objective_without_raw_ids(tmp_path) -> None:
+    """C49 + lead action: step-date conflict decision card names the step and objective in words, never by id."""
+
+    import threading
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from assistant_gateway.access_inbox import GatewayAccessInbox
+    from custom_messages.contracts.task_v1 import ExecutionPlanItem
+    from custom_messages.enums import ExecutionPlanItemStatus, PlanStatus
+    from custom_messages.records.plans import PlanRecord
+    from storage.change_cases import ChangeCaseStore
+    from storage.change_ledger import ChangeRequestStore, ChangeWriter, ChangeWriterKind
+    from storage.objective_changes import ObjectiveWriter, planned_objective_plan_step_dates_update
+    from storage.plan_repository import create_plan_repository
+
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "step_card.db")}})
+    repo = _repository(settings)
+    plans = create_plan_repository(settings, logger=logging.getLogger("test_objective_versions"))
+    requests = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
+
+    obj_id = "obj_secret_internal_99"
+    plan_id = "plan_id_04538cd25889"
+    step_id = "step_0"
+
+    repo.insert_objective(
+        ObjectiveRecord(
+            objective_id=obj_id,
+            title="Launch Q2 Campaign",
+            desired_outcome="Ship Q2 launch on schedule",
+            why="Requested by leadership.",
+            horizon=ObjectiveHorizon.FINITE,
+            owner_agent_id=SCOPE,
+            owner_canonical_user_id="usr_ana",
+            team_id="team_1",
+            current_plan_id=plan_id,
+            plan_ids=[plan_id],
+            success_criteria=[ObjectiveSuccessCriterion(criterion_id="crit_1", description="Launch complete.")],
+        )
+    )
+
+    plan = PlanRecord(
+        plan_id=plan_id,
+        objective_id=obj_id,
+        objective_title="Launch Q2 Campaign",
+        owner_agent_id=SCOPE,
+        team_id="team_1",
+        status=PlanStatus.ACTIVE,
+        plan_items=[
+            ExecutionPlanItem(
+                step_id=step_id,
+                title="Draft rollout",
+                rationale="Prepare launch schedule",
+                status=ExecutionPlanItemStatus.PLANNED,
+                expected_start="2027-02-01",
+                expected_end="2027-02-15",
+                created_at=now.isoformat(),
+                updated_at=now.isoformat(),
+            )
+        ],
+        created_at=now.isoformat(),
+        updated_at=now.isoformat(),
+    )
+    plans.save_plan(plan)
+
+    requests.open(team_id="team_1", request_id="req_step_a", person_id="usr_ana", now=now)
+    requests.open(team_id="team_1", request_id="req_step_b", person_id="usr_ana", now=now)
+    wa = ObjectiveWriter(
+        team_id="team_1",
+        writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_step_a", person_id="usr_ana"),
+    )
+    wb = ObjectiveWriter(
+        team_id="team_1",
+        writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_step_b", person_id="usr_ana"),
+    )
+
+    def _move_step(new_end: str):
+        def _apply(stored_obj: ObjectiveRecord, stored_plan: PlanRecord | None):
+            assert stored_plan is not None
+            updated = stored_plan.model_copy(deep=True)
+            old_start = updated.plan_items[0].expected_start
+            old_end = updated.plan_items[0].expected_end
+            updated.plan_items[0].expected_end = new_end
+            planned, after_ver = planned_objective_plan_step_dates_update(
+                stored_obj,
+                plan_id=plan_id,
+                step_id=step_id,
+                step_title="Draft rollout",
+                old_expected_start=old_start,
+                old_expected_end=old_end,
+                new_expected_start=old_start,
+                new_expected_end=new_end,
+            )
+            return updated, planned, after_ver
+
+        return _apply
+
+    repo.change_objective_plan(
+        obj_id, owner_agent_id=SCOPE, plan_id=plan_id, change=_move_step("2027-03-10"), writer=wa
+    )
+    with pytest.raises(ChangeRefused) as first_refusal:
+        repo.change_objective_plan(
+            obj_id, owner_agent_id=SCOPE, plan_id=plan_id, change=_move_step("2027-02-20"), writer=wb
+        )
+    assert first_refusal.value.reason is ChangeRefusal.CHANGE_CONFLICT
+
+    with pytest.raises(ChangeRefused) as second_refusal:
+        repo.change_objective_plan(
+            obj_id, owner_agent_id=SCOPE, plan_id=plan_id, change=_move_step("2027-02-20"), writer=wb
+        )
+    assert second_refusal.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    case_id = second_refusal.value.details["case_id"]
+
+    stored_case = cases.get_case("team_1", case_id)
+    assert stored_case is not None
+    inbox = GatewayAccessInbox.__new__(GatewayAccessInbox)
+    inbox._change_resolution_lock = threading.Lock()
+    inbox._claimed_change_resolutions = {}
+    inbox._queued_change_resolutions = set()
+    inbox._memberships = SimpleNamespace(display_name=lambda _pid: "Ana")
+    inbox._settings = SimpleNamespace(lead_agent_type="TeamArchitect")
+
+    card = inbox.change_review_view(stored_case, viewer_id="usr_ana")
+    effects_by_prefix = {line.split(": ", 1)[0]: line for line in card["effect"] if ": " in line}
+    assert card["title"] == "Review change to Launch Q2 Campaign"
+    assert card["target_name"] == "Launch Q2 Campaign"
+    assert "plan step (Draft rollout)" in effects_by_prefix["What changed"]
+    assert (
+        effects_by_prefix["Current values"]
+        == "Current values: plan step (Draft rollout): expected_start: 2027-02-01, expected_end: 2027-03-10"
+    )
+    assert (
+        effects_by_prefix["Planned change"]
+        == "Planned change: plan step (Draft rollout): expected_start: 2027-02-01, expected_end: 2027-02-20"
+    )
+    assert effects_by_prefix["Fields affected"] == "Fields affected: plan step (Draft rollout)"
+    assert effects_by_prefix["Item"] == "Item: Launch Q2 Campaign"
+
+    visible_text = "\n".join(
+        [
+            card["title"],
+            card["summary"],
+            card["reason"],
+            card["target_name"],
+            *card["effect"],
+        ]
+    )
+    assert "plan_steps:" not in visible_text
+    assert plan_id not in visible_text
+    assert step_id not in visible_text
+    assert obj_id not in visible_text

@@ -7,11 +7,14 @@ definition fields (``title``, ``desired_outcome``, ``why``, ``horizon``,
 ``non_goals``, ``requires_user_confirmation``, ``target_date``, ``needs``),
 lifecycle ``status``, ``progress_summary`` / ``current_focus``, and per-entry
 ``measurements:<measurement_id>`` (for new series, removals, and metadata edits),
-``measurements:<measurement_id>:<date>`` (for individual point appends and
-corrections), and ``proposals:<proposal_id>`` keys so concurrent writes to
-unrelated measurements, dates, or proposals do not collide while edits to the
+``measurement_names:<normalized_name>`` (recorded alongside series creation,
+removal, and metadata edits so removing a series and re-recording a point by
+name meet on one key, F4/C48), ``measurements:<measurement_id>:<date>`` (for
+individual point appends and corrections), ``proposals:<proposal_id>``, and
+``plan_steps:<plan_id>:<step_id>`` keys so concurrent writes to unrelated
+measurements, dates, proposals, or plan steps do not collide while edits to the
 same entry (or a series-level change overlapping a recent point append) still
-require a person's decision (C03, C16). Runtime
+require a person's decision (C03, C16, F2, F4). Runtime
 bookkeeping (task links, plan links, event log, timestamps, custody owners) is
 left out so background progress never triggers false change conflicts.
 """
@@ -34,6 +37,7 @@ from storage.change_ledger import (
     ChangeWriterKind,
     PlannedChange,
     RecordRef,
+    measurement_name_field_key,
 )
 
 if TYPE_CHECKING:
@@ -428,15 +432,22 @@ def planned_objective_update(
             continue
         series_key = f"{MEASUREMENT_FIELD_PREFIX}{mid}"
         if bm is None and am is not None:
-            # Brand-new measurement series: append-only, keyed at series level.
+            # Brand-new measurement series: append-only, keyed at series id and
+            # normalized name so concurrent removal/rename + by-name recreation
+            # overlap on one ledger key (F4, C48).
+            name_key = measurement_name_field_key(am.name)
             changed_keys.add(series_key)
+            changed_keys.add(name_key)
             current.setdefault(series_key, "")
+            current.setdefault(name_key, "")
             planned_display[series_key] = next_display.get(series_key, "")
             planned_canonical[series_key] = a_canon
             continue
         if bm is not None and am is None:
-            # Series removal: CHANGE at series level (overlaps all points of this series).
+            # Series removal: CHANGE at series id and normalized name (overlaps
+            # both id-targeted points and by-name re-creations, F4, C48).
             changed_keys.add(series_key)
+            changed_keys.add(measurement_name_field_key(bm.name))
             append_only = False
             planned_display[series_key] = ""
             planned_canonical[series_key] = ""
@@ -458,8 +469,11 @@ def planned_objective_update(
             if (b_pts[d].value, b_pts[d].note) != (a_pts[d].value, a_pts[d].note)
         }
         if meta_changed:
-            # Metadata edit: CHANGE at series level (overlaps all points of this series).
+            # Metadata edit: CHANGE at series id and normalized name(s) (overlaps
+            # all points of this series and any concurrent by-name recreation after rename).
             changed_keys.add(series_key)
+            changed_keys.add(measurement_name_field_key(bm.name))
+            changed_keys.add(measurement_name_field_key(am.name))
             append_only = False
             diff_dates = frozenset(added_dates | removed_dates | modified_dates)
             current[series_key] = _format_measurement_value(bm, highlight_dates=diff_dates)

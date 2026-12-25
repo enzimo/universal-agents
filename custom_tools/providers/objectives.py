@@ -49,6 +49,7 @@ from custom_agents.objective_lifecycle import (
 from custom_agents.task_manager_objectives import (
     ObjectiveReadFailed,
     ObjectiveSaveFailed,
+    ObjectiveStepDateSnapshotSaveFailed,
     _UNSET,
 )
 from custom_agents.schedule_store import (
@@ -2048,6 +2049,18 @@ def objective_tracking(
                 "retryable": True,
             }
         )
+    except ObjectiveStepDateSnapshotSaveFailed as exc:
+        err_payload: dict[str, Any] = {
+            "error": str(exc),
+            "error_code": "snapshot_save_failed",
+            "retryable": True,
+            "plan_saved": True,
+            "plan_id": exc.plan_id,
+            "step_id": exc.step_id,
+        }
+        if exc.step_updated_at:
+            err_payload["step_updated_at"] = exc.step_updated_at
+        return failed(err_payload)
     except (ValueError, RuntimeError, json.JSONDecodeError, ObjectiveSaveFailed) as exc:
         return failed({"error": str(exc)})
 

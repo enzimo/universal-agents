@@ -104,6 +104,28 @@ class ObjectiveReadFailed(RuntimeError):
     """A required Objective read failed during a safety check (such as need cycle detection, F6)."""
 
 
+class ObjectiveStepDateSnapshotSaveFailed(RuntimeError):
+    """Plan step dates were saved to the plan store, but persisting the running task snapshot failed (F1, C47)."""
+
+    def __init__(
+        self,
+        *,
+        objective_id: str,
+        plan_id: str,
+        step_id: str,
+        step_updated_at: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            f"Saved step dates for step '{step_id}' on plan '{plan_id}' (Objective {objective_id}), "
+            "but could not save the running task snapshot. "
+            "Retry the same set_step_dates call to finish saving the running task."
+        )
+        self.objective_id = objective_id
+        self.plan_id = plan_id
+        self.step_id = step_id
+        self.step_updated_at = step_updated_at
+
+
 def _deterministic_tracking_id(
     prefix: str,
     *,
@@ -3193,8 +3215,11 @@ class ObjectiveCoordinator:
         objective, updated_plan = result
         info = outcome_box["info"]
         self._remember_links(objective)
-        if info["changed"]:
-            if info["is_plan_item"]:
+        # Always align and persist live task snapshots for plan items, even when
+        # the saved plan already held the requested dates (for example, an
+        # identical retry after an earlier snapshot save failure, F1/C47).
+        if info["is_plan_item"]:
+            try:
                 self.plan_coordinator.sync_live_digests_and_persist_after_step_date_save(
                     updated_plan,
                     step_id=info["step_id"],
@@ -3202,6 +3227,22 @@ class ObjectiveCoordinator:
                     expected_end=info["new_expected_end"],
                     updated_at=info["updated_at"],
                 )
+            except Exception as exc:
+                self._logger.error(
+                    "Saved plan step dates but failed to persist running task snapshot. "
+                    "event=objective_step_date_snapshot_save_failed objective_id=%s plan_id=%s step_id=%s error=%s",
+                    objective_id,
+                    updated_plan.plan_id,
+                    info["step_id"],
+                    exc,
+                )
+                raise ObjectiveStepDateSnapshotSaveFailed(
+                    objective_id=objective_id,
+                    plan_id=updated_plan.plan_id,
+                    step_id=info["step_id"],
+                    step_updated_at=info["updated_at"],
+                ) from exc
+        if info["changed"]:
             self._emit_tracking_updated(
                 objective,
                 summary=f"Objective plan step dates updated: {objective.title}",

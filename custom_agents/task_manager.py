@@ -1020,7 +1020,7 @@ class TaskManager(
                 previous = existing.model_dump(mode="json")
                 break
 
-        new_expected_start, new_expected_end, started_at, ended_at = (
+        new_expected_start, new_expected_end, started_at, ended_at, now_ts = (
             resolve_execution_plan_item_dates_and_timing(
                 item,
                 status=status,

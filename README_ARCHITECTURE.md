@@ -2111,7 +2111,14 @@ the newer change nor the request's older instruction wins on its own (coordinati
   or `expired`) lifts escalation for earlier conflicts. Repeated conflicts in a single
   request count too.
 - **Creates and notes.** Creating a record and adding a note overwrite
-  nothing, so they are recorded and never refused by this rule.
+  nothing, so they are recorded and never refused by this rule. Objective
+  measurement appends (adding a point or creating a new series) still check
+  for an overlapping change made since the request started—such as removing
+  the series or changing its name, unit, or target—so a concurrent point
+  cannot resurrect a deleted series or apply under changed semantics; plan
+  step date updates are recorded per step (`plan_steps:<plan_id>:<step_id>`)
+  so concurrent edits to different steps do not collide while two requests
+  moving the same step go to a person decision.
 - **Closed requests.** A request that was stopped or has ended changes
   nothing (`request_closed`). This covers a worker still running after its
   request ended.

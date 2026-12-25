@@ -1875,10 +1875,18 @@ def advance_noticed_positions(
         )
 
 
-# Shared field-key prefixes for per-entry Objective tracking ledger keys (C03, C26, F2).
+# Shared field-key prefixes for per-entry Objective tracking ledger keys (C03, C26, F2, C48).
 MEASUREMENT_FIELD_PREFIX = "measurements:"
+MEASUREMENT_NAME_FIELD_PREFIX = "measurement_names:"
 PROPOSAL_FIELD_PREFIX = "proposals:"
 PLAN_STEP_FIELD_PREFIX = "plan_steps:"
+
+
+def measurement_name_field_key(name: str) -> str:
+    """Ledger field key for a measurement's normalized name so removal and by-name re-creation overlap (F4, C48)."""
+
+    normalized = " ".join(str(name or "").strip().lower().split())
+    return f"{MEASUREMENT_NAME_FIELD_PREFIX}{normalized}"
 
 
 def split_measurement_point_field_key(field_key: str) -> tuple[str, str] | None:

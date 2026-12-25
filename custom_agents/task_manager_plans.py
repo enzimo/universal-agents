@@ -36,8 +36,8 @@ def resolve_execution_plan_item_dates_and_timing(
     expected_start: Optional[str],
     expected_end: Optional[str],
     now_ts: str,
-) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
-    """Validate expected dates and compute actual ``started_at``/``ended_at`` for an ExecutionPlanItem."""
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], str]:
+    """Validate expected dates and compute actual ``started_at``/``ended_at``/``updated_at`` for an ExecutionPlanItem."""
     parsed_start = (
         None
         if expected_start in (None, "")
@@ -66,6 +66,7 @@ def resolve_execution_plan_item_dates_and_timing(
     if existing is None:
         started_at = now_ts if status == ExecutionPlanItemStatus.IN_PROGRESS else None
         ended_at = now_ts if status in terminal_statuses else None
+        updated_at = now_ts
     else:
         prev_status = existing.status
         started_at = existing.started_at
@@ -83,7 +84,8 @@ def resolve_execution_plan_item_dates_and_timing(
             )
         else:
             ended_at = None
-    return new_start, new_end, started_at, ended_at
+        updated_at = advance_step_timestamp(now_ts, existing.updated_at)
+    return new_start, new_end, started_at, ended_at, updated_at
 
 
 def plan_execution_active(
@@ -116,18 +118,45 @@ def plan_execution_active(
     )
 
 
-def _advance_step_timestamp(now_ts: str, previous_ts: Optional[str]) -> str:
-    """Ensure a modified step's ``updated_at`` strictly moves forward even within the same microsecond."""
-    if not previous_ts:
-        return now_ts
+def _parse_utc_timestamp(ts: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime, or None when absent/invalid."""
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
     try:
-        prev_dt = datetime.fromisoformat(previous_ts)
-        now_dt = datetime.fromisoformat(now_ts)
+        parsed = datetime.fromisoformat(raw)
     except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _is_step_timestamp_newer(candidate: Optional[str], baseline: Optional[str]) -> bool:
+    """Return True when ``candidate`` is strictly newer than ``baseline``."""
+    cand_dt = _parse_utc_timestamp(candidate)
+    if cand_dt is None:
+        return False
+    base_dt = _parse_utc_timestamp(baseline)
+    if base_dt is None:
+        return True
+    return cand_dt > base_dt
+
+
+def advance_step_timestamp(now_ts: str, previous_ts: Optional[str]) -> str:
+    """Ensure a modified step's ``updated_at`` strictly moves forward even within the same microsecond."""
+    prev_dt = _parse_utc_timestamp(previous_ts)
+    now_dt = _parse_utc_timestamp(now_ts)
+    if prev_dt is None or now_dt is None:
         return now_ts
     if now_dt <= prev_dt:
         return (prev_dt + timedelta(microseconds=1)).isoformat()
     return now_ts
+
+
+_advance_step_timestamp = advance_step_timestamp
 
 
 def apply_plan_step_dates(
@@ -504,6 +533,7 @@ class PlanCoordinator:
         existing: Optional[PlanRecord],
         objective: Any,
         now_ts: str,
+        healed_step_ids: Optional[List[str]] = None,
     ) -> PlanRecord:
         plan = existing.model_copy(deep=True) if existing is not None else PlanRecord(
             plan_id=plan_id,
@@ -534,6 +564,26 @@ class PlanCoordinator:
         )
         if self._task_materializes_plan_state(task_id, task_info, existing):
             digest = self.operations.ensure_execution_digest(task_info.task)
+            # Startup/crash-window resolution rule (F1, C47): if a crash happened after
+            # committing step dates to the plan store and before saving the task runtime
+            # snapshot, the durable plan store has a strictly newer step ``updated_at``
+            # and wins for that step's ``expected_start``/``expected_end``.
+            if existing is not None and existing.plan_items:
+                existing_by_step = {
+                    item.step_id: item for item in existing.plan_items if item.step_id
+                }
+                for d_item in digest.plan_items:
+                    saved_item = existing_by_step.get(d_item.step_id)
+                    if saved_item is None:
+                        continue
+                    if _is_step_timestamp_newer(saved_item.updated_at, d_item.updated_at):
+                        d_item.expected_start = saved_item.expected_start
+                        d_item.expected_end = saved_item.expected_end
+                        d_item.updated_at = saved_item.updated_at
+                        if _is_step_timestamp_newer(saved_item.updated_at, digest.last_updated_at):
+                            digest.last_updated_at = saved_item.updated_at
+                        if healed_step_ids is not None:
+                            healed_step_ids.append(d_item.step_id)
             plan.goal_summary = digest.goal_summary
             plan.plan_summary = digest.plan_summary
             plan.current_focus = digest.current_focus
@@ -568,6 +618,7 @@ class PlanCoordinator:
             objective = self.operations.get_task_objective_record(task_id)
         if objective is not None:
             self.objective_state.plan_to_objective_id[plan_id] = objective.objective_id
+        healed_step_ids: List[str] = []
         plan = self._build_plan_for_task_sync(
             plan_id=plan_id,
             task_id=task_id,
@@ -575,6 +626,7 @@ class PlanCoordinator:
             existing=existing,
             objective=objective,
             now_ts=now_ts,
+            healed_step_ids=healed_step_ids,
         )
 
         try:
@@ -582,6 +634,24 @@ class PlanCoordinator:
         except Exception as exc:
             self._logger.error("Failed to persist plan %s for task %s: %s", plan_id, task_id, exc)
             return None
+        if healed_step_ids:
+            self._logger.warning(
+                "Reconciled stale task execution digest step dates from newer plan store record. "
+                "event=plan_item_dates_reconciled_from_plan_store plan_id=%s task_id=%s step_ids=%s",
+                plan_id,
+                task_id,
+                ",".join(healed_step_ids),
+            )
+            try:
+                self.operations.persist_runtime_state(task_id=task_id)
+            except Exception as exc:
+                self._logger.warning(
+                    "Failed to persist task snapshot after reconciling step dates from plan store. "
+                    "event=plan_item_dates_reconcile_snapshot_failed plan_id=%s task_id=%s error=%s",
+                    plan_id,
+                    task_id,
+                    exc,
+                )
         if objective is not None:
             related_task_ids = self._related_task_ids_for_plan(plan_id, plan)
 
@@ -1109,68 +1179,32 @@ class PlanCoordinator:
         expected_end: Optional[str],
         updated_at: str,
     ) -> None:
-        """Update matching live task digests and persist each changed task snapshot after plan save (F1)."""
+        """Align matching live task digests with the saved plan and persist each matching task snapshot (F1, C47)."""
         candidate_task_ids: list[str] = []
         if plan.root_task_id:
             candidate_task_ids.append(plan.root_task_id)
         for rel_tid in plan.related_task_ids or ():
             if rel_tid and rel_tid not in candidate_task_ids:
                 candidate_task_ids.append(rel_tid)
-        changed_task_ids: list[str] = []
+        matched_task_ids: list[str] = []
         for tid in candidate_task_ids:
             info = self.operations.get_task_info(tid)
             digest = getattr(info.task, "execution_digest", None) if info is not None else None
             if digest is None:
                 continue
-            digest_changed = False
+            step_matched = False
             for d_item in digest.plan_items:
                 if d_item.step_id == step_id:
                     d_item.expected_start = expected_start
                     d_item.expected_end = expected_end
                     d_item.updated_at = updated_at
-                    digest_changed = True
-            if digest_changed:
-                digest.last_updated_at = updated_at
-                changed_task_ids.append(tid)
-        for tid in changed_task_ids:
+                    step_matched = True
+            if step_matched:
+                if _is_step_timestamp_newer(updated_at, digest.last_updated_at):
+                    digest.last_updated_at = updated_at
+                matched_task_ids.append(tid)
+        for tid in matched_task_ids:
             self.operations.persist_runtime_state(task_id=tid)
-
-    def set_plan_step_dates(
-        self,
-        plan_id: str,
-        *,
-        step_id: Optional[str] = None,
-        step_order: Optional[int] = None,
-        expected_start: Optional[str] = None,
-        expected_end: Optional[str] = None,
-        expected_step_updated_at: Optional[str] = None,
-    ) -> Optional[tuple[PlanRecord, Dict[str, Any]]]:
-        """Update ``expected_start`` and/or ``expected_end`` on one step without changing status or execution (C01, F1)."""
-        if not self.operations.plans_enabled():
-            return None
-        plan = self.get_plan(plan_id)
-        if plan is None:
-            return None
-        updated_plan, info = apply_plan_step_dates(
-            plan,
-            step_id=step_id,
-            step_order=step_order,
-            expected_start=expected_start,
-            expected_end=expected_end,
-            expected_step_updated_at=expected_step_updated_at,
-        )
-        if info["changed"]:
-            if not self._save_plan(updated_plan):
-                raise RuntimeError(f"Failed to persist updated step dates on plan '{plan_id}'.")
-            if info["is_plan_item"]:
-                self.sync_live_digests_and_persist_after_step_date_save(
-                    updated_plan,
-                    step_id=info["step_id"],
-                    expected_start=info["new_expected_start"],
-                    expected_end=info["new_expected_end"],
-                    updated_at=info["updated_at"],
-                )
-        return updated_plan, {"step": info["step"], "steps": info["steps"]}
 
     def _save_plan(self, plan: PlanRecord) -> bool:
         try:
