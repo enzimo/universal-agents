@@ -331,13 +331,16 @@ def search_past_threads(
     """Search the verified person's past conversation threads by text, tags, or date range.
 
     Searches thread titles, thread and turn topic tags, and epoch synopses/summaries
-    strictly within the verified person's own threads. Returns compact metadata cards
-    so you can choose which conversation_id to inspect further with
-    `get_conversation_turns` or `inspect_with_subagent`.
+    strictly within the verified person's own threads. The ``tags`` filter accepts both
+    free-form topic slugs and deterministic structural tags such as
+    ``repo:<owner/repo>``, ``pr:<number>``, ``issue:<number>``, ``obj:<id>``,
+    ``sched:<id>``, and ``kb:<slug>``. Returns compact metadata cards so you can
+    choose which conversation_id to inspect further with ``get_conversation_turns``
+    or ``inspect_with_subagent``.
 
-    Note: `include_archived=False` is accepted for forward compatibility, but archive
-    status is not yet filtered on the agent side; when `include_archived=False` is
-    passed, the result includes `archive_filter_applied: false` and a note.
+    Note: ``include_archived=False`` is accepted for forward compatibility, but archive
+    status is not yet filtered on the agent side; when ``include_archived=False`` is
+    passed, the result includes ``archive_filter_applied: false`` and a note.
     """
     agent = get_agent_ref()
     if agent is None:

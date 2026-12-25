@@ -127,7 +127,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 21
+INSTANCE_CONFIG_SCHEMA_VERSION = 22
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -922,6 +922,13 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "llm.prompt_caching.strategy": "Strands cache-point strategy: auto (default) or anthropic.",
     "llm.prompt_caching.ttl": "Cache lifetime for Anthropic, Bedrock, and LiteLLM Claude routes (OpenAI and xAI routes use cache routing keys only): auto uses 1h for interactive team-lead turns and 5m for workers and scheduled runs; set 5m or 1h explicitly. Note: 1h cache writes cost more per write than 5m on Anthropic/Bedrock when turns are spaced more than 1h apart.",
     "llm.prompt_caching.upkeep_reasoning_effort": "Reasoning effort cap for background maintenance calls (compaction, summaries, memory review): low, medium, or off for no cap.",
+    "llm.system1": "Optional non-reasoning System 1 reflex tier for off-path semantic turn tagging, conditional Layer-4 ambiguity routing, and oversized worker-response executive compression.",
+    "llm.system1.enabled": "Reflex tier mode: auto (active only when configured), on, or off. Always fails open to deterministic paths when unavailable or isolated for /auth model me.",
+    "llm.system1.provider": "Optional provider for System 1 calls (for example openai, anthropic, gemini, litellm, bedrock, xai).",
+    "llm.system1.model_id": "Optional fast non-reasoning model id for System 1 calls (mandatory-reasoning models such as o1/o3/o4 are refused fail-open).",
+    "llm.system1.timeout_ms": "Hard timeout in milliseconds for pre-turn System 1 ambiguity routing (50 to 30000; default 500).",
+    "llm.system1.post_turn_timeout_ms": "Hard timeout in milliseconds for off-critical-path System 1 post-turn semantic tagging and chatter triage (100 to 60000; default 2500).",
+    "llm.system1.worker_compression_timeout_ms": "Hard timeout in milliseconds for System 1 worker-response executive compression (100 to 60000; default 2500).",
     "llm.failover": "Runtime-owned model-provider failover policy.",
     "llm.failover.enabled": "Master switch for cross-provider failover. false keeps same-provider behavior.",
     "llm.failover.same_provider_retry": "Same-provider throttling retry configuration used before cross-provider failover.",
@@ -1531,6 +1538,13 @@ def _migrate_instance_config_dict(
             + (f"; removed {', '.join(removed_mg_keys)}" if removed_mg_keys else "")
         )
         version = 21
+
+    if version == 21:
+        migrated["schema_version"] = 22
+        applied_steps.append(
+            "21 -> 22: optional llm.system1 reflex tier settings joined llm.system1 (existing files inherit defaults)"
+        )
+        version = 22
 
     return migrated, tuple(applied_steps)
 

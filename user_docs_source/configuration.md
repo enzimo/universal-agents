@@ -1608,6 +1608,51 @@ type intentionally share the same pseudonymous routing key so provider caches
 stay warm; set `llm.prompt_caching.enabled: false` if you do not want a provider
 to link turns by a pseudonymous cache key.
 
+### Optional System 1 reflex tier (`llm.system1`)
+
+Universal Agents can optionally use a fast, non-reasoning reflex model under
+`llm.system1` for low-latency background and helper tasks without changing the
+main reasoning model. This tier is strictly optional and fail-open: startup and
+normal turns never require it, every call runs without prompt caching, and any
+timeout or model error falls back cleanly to deterministic behavior.
+
+- `llm.system1.enabled` (default `"auto"`): `"auto"` activates System 1 only
+  when `provider` and `model_id` are configured, `"on"` enables it when
+  configured, and `"off"` disables it completely.
+- `llm.system1.provider` and `llm.system1.model_id` (default `null`): choose a
+  fast non-reasoning model such as `gpt-4o-mini`, `gpt-4.1-mini`,
+  `claude-haiku-4-5`, or `gemini-2.5-flash-lite`. Mandatory-reasoning model
+  families (`o1`, `o3`, `o4`, `deepseek-r1`, `qwq`) are automatically disabled
+  fail-open so reflex calls stay fast and predictable.
+- `llm.system1.timeout_ms` (default `500`, range `50`–`30000`): hard timeout in
+  milliseconds for pre-turn ambiguity routing hints (attached only in Layer 4
+  so prompt-cache prefixes stay stable). The router skips the call in 0 ms when
+  explicit thread reference chips are attached, the turn answers a pending
+  clarification question, the task is a resumed turn, the message matches the
+  active topic, no background efforts or candidate threads exist, or System 1
+  is off or bypassed for personal-model isolation; other messages with
+  background candidates can wait up to `timeout_ms` before failing open.
+- `llm.system1.post_turn_timeout_ms` (default `2500`, range `100`–`60000`): hard
+  timeout in milliseconds for off-critical-path post-turn semantic tagging and
+  chatter triage after a reply has already been finalized.
+- `llm.system1.worker_compression_timeout_ms` (default `2500`, range
+  `100`–`60000`): hard timeout in milliseconds for summarizing oversized
+  offloaded worker responses into a compact executive digest with coverage and
+  omission notes. If it times out or fails, the runtime keeps the deterministic
+  head+tail preview and the full saved artifact remains readable via
+  `inspect_tool_result_artifact` and `forward_subtask`.
+
+When configured, System 1 also enriches person-to-TeamLead (`human_lead`) turns
+asynchronously after reply delivery with semantic topic tags and chatter triage,
+alongside deterministic zero-LLM structural turn tags written for `human_lead`
+turns and terminal delegated worker outcomes (`lead_worker` turns linked to the
+parent turn; `worker_peer` and `system_automation` turns skip personal tagging).
+
+**Personal-model and key isolation:** turns belonging to a person who configured
+their own model (`/auth model me`) or who uses a personal key without team-key
+access (`may_use_team_keys: false`) automatically bypass the team's
+`llm.system1` model and use deterministic local paths instead.
+
 ### Conversation history and batch compaction
 
 Conversation history is projected from durable storage as native alternating

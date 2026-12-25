@@ -129,6 +129,9 @@ class AgentTurnExecutionState(_PydanticInstanceHolder):
     running_turns: dict[asyncio.Task[Any], TaskWork] = field(default_factory=dict)
     # Tracked post-turn compaction tasks decoupled from reply delivery so exit cancels and joins them.
     background_compaction_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    # Bounded off-path System 1 post-turn semantic tagger and stripped inline turn_tags buffer.
+    system1_post_turn_tagger: Any = None
+    pending_inline_turn_tags: dict[str, list[str]] = field(default_factory=dict)
     runtime_loop: asyncio.AbstractEventLoop | None = None
     # One model turn at a time per lane: the main lane, and one lane per
     # parallel request (runtime_hosting.agent_execution, runtime_hosting.execution_lanes).
@@ -162,6 +165,9 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
     # Cached team upkeep model for bounded read-only sub-agent inspection; keyed on
     # generation and model/endpoint configuration so rebuilds invalidate it cleanly.
     readonly_subagent_upkeep_model_cache: tuple[tuple[Any, ...], Any] | None = None
+    # Cached non-reasoning team System 1 models (bounded per-purpose cache) and fallback telemetry counters.
+    system1_model_cache: dict[tuple[Any, ...], Any] = field(default_factory=dict)
+    system1_diagnostics: dict[str, Any] = field(default_factory=dict)
     # A person's own model for the current turn (custom_agents.person_model_runtime).
     person_models: PersonModelState | None = None
     context_engine: ContextEngine | None = None

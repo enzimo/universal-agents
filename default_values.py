@@ -477,6 +477,23 @@ class LlmDefaultValues:
         ),
         onboarding_overridable=False,
     )
+    system1: DefaultValue[dict[str, Any]] = default_value(
+        {
+            "enabled": "auto",
+            "provider": None,
+            "model_id": None,
+            "timeout_ms": 500,
+            "post_turn_timeout_ms": 2500,
+            "worker_compression_timeout_ms": 2500,
+        },
+        (
+            "Optional non-reasoning System 1 reflex tier used for off-path semantic turn "
+            "tagging, conditional Layer-4 ambiguity routing, and oversized worker-response "
+            "executive compression. Strictly optional, fail-open, cache-free, and isolated "
+            "from personal /auth model me turns."
+        ),
+        onboarding_overridable=False,
+    )
     failover: DefaultValue[dict[str, Any]] = default_value(
         {
             "enabled": False,
@@ -1012,6 +1029,7 @@ class AgentDefaultValues:
                 "max_provider_retry_attempts": 1,
                 "degrade_sections": [
                     "ambient_live_efforts",
+                    "ambiguity_router_hint",
                     "task_runtime_timing",
                     "domain_topic_recall",
                     "knowledge_recall",

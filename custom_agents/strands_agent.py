@@ -119,6 +119,7 @@ from custom_agents.conversation_runtime import (
     cancel_agent_background_compactions,
     finalize_conversation_turn,
 )
+from custom_agents.system1_post_turn_tagger import cancel_agent_post_turn_tagger
 from custom_agents.conversation_summary import (
     ConversationSummaryConfig,
     build_conversation_summary_generator,
@@ -221,6 +222,7 @@ from custom_agents.work_ledger_digest import (
 )
 from custom_agents.context_engine.config import merge_context_engine_config
 from custom_agents.context_engine.default import context_engine_kwargs_from_config
+from custom_agents.context_engine.ambiguity_router import resolve_ambiguity_route_for_agent
 from custom_agents.context_engine.live_efforts import build_ambient_live_efforts_for_agent
 from custom_agents.stuck_schedules import not_running as schedule_not_running
 from custom_agents.context_engine.thread_references import (
@@ -813,6 +815,10 @@ class UniversalAgent(BaseModel):
     prompt_caching: Dict[str, Any] = Field(
         default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.prompt_caching.value),
         description=LLM_DEFAULTS.prompt_caching.description,
+    )
+    system1: Dict[str, Any] = Field(
+        default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.system1.value),
+        description=LLM_DEFAULTS.system1.description,
     )
     timed_wait_limits: TimedWaitLimits = Field(
         default_factory=TimedWaitLimits,
@@ -3610,6 +3616,7 @@ class UniversalAgent(BaseModel):
             publish=getattr(self, "_publish_turn_outbound", None),
             agent_name=getattr(self, "name", None),
             schedule_background=background_compaction_scheduler_for_agent(self),
+            agent=self,
         )
         await self.notify_context_after_turn(
             task_info=task_info, task_status=task_status
@@ -4685,6 +4692,7 @@ class UniversalAgent(BaseModel):
         self._cancel_scheduler_pass()
         await close_pending_work(self)
         await cancel_agent_background_compactions(self)
+        await cancel_agent_post_turn_tagger(self)
         unregister_local_worker(self.id)
         if self._local_schedule_task is not None:
             self._local_schedule_task.cancel()
@@ -5335,6 +5343,7 @@ class UniversalAgent(BaseModel):
                     build_lead_steering_context=self._build_lead_steering_context,
                     build_worker_intent_context=self._build_worker_intent_context,
                     refresh_shared_work_count=partial(refresh_shared_work_count_cache, self),
+                    resolve_ambiguity_route=partial(resolve_ambiguity_route_for_agent, self),
                 ),
             )
         return self._llm_turn_executor

@@ -1189,9 +1189,43 @@ def _tag_thread(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, A
     return {"conversation_id": inputs["conversation_id"], "tags": rows}
 
 
+def _is_active_task_tainted_for_tag_write(agent: Any, store: Any) -> bool:
+    """Return True if the currently executing task is durably or in-memory tainted (fail closed on store error)."""
+
+    from custom_agents.turn_provenance import (
+        peek_unpersisted_taint,
+        resolve_provenance_root_task_ids,
+    )
+
+    root_ids = resolve_provenance_root_task_ids(agent)
+    if not root_ids:
+        return False
+    if peek_unpersisted_taint(root_ids):
+        return True
+    getter = getattr(store, "get_tasks_provenance_taint", None)
+    if not callable(getter):
+        return False
+    try:
+        rows = getter(root_ids)
+    except Exception:
+        logger.warning(
+            "Failed to read durable task taint while tagging turn; failing closed as tainted. "
+            "event=tag_turn_taint_read_failed agent_id=%s root_task_ids=%s",
+            getattr(agent, "id", None),
+            root_ids,
+        )
+        return True
+    if isinstance(rows, dict):
+        for row in rows.values():
+            if isinstance(row, dict) and bool(row.get("external_content_tainted")):
+                return True
+    return False
+
+
 def _tag_turn(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any]:
     store = _conversation_store_for_agent(agent)
     turn_index = int(inputs["turn_index"])
+    active_tainted = _is_active_task_tainted_for_tag_write(agent, store)
     rows = [
         store.tag_turn(
             conversation_id=inputs["conversation_id"],
@@ -1201,6 +1235,8 @@ def _tag_turn(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any
             canonical_user_id=person,
             source="agent_tool",
             created_by_agent_id=getattr(agent, "id", None),
+            tag_kind="manual",
+            from_tainted_turn=active_tainted,
         )
         for tag in normalize_topic_tags(inputs["tags"])
     ]

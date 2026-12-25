@@ -39,6 +39,7 @@ from runtime_settings.appearance import OnboardingAppearanceSettings, UISettings
 from runtime_settings.models import (
     OpenAICodexSettings,
     PromptCachingSettings,
+    System1Settings,
     XAIOAuthSettings,
 )
 from runtime_settings.security import SecurityLayerSettings, normalize_security_layer_mode
@@ -239,6 +240,9 @@ class OnboardingTemplate:
     llm_prompt_caching: dict[str, Any] = field(
         default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.prompt_caching.value)
     )
+    llm_system1: dict[str, Any] = field(
+        default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.system1.value)
+    )
     llm_failover: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.failover.value))
     embedding_provider: Optional[str] = EMBEDDING_DEFAULTS.provider.value
     embedding_model_id: Optional[str] = EMBEDDING_DEFAULTS.model_id.value
@@ -347,6 +351,12 @@ def load_base_onboarding_template(base_config_path: str | None) -> OnboardingTem
             _deep_merge_dict(
                 LLM_DEFAULTS.prompt_caching.value,
                 cfg.get("llm.prompt_caching", {}) or {},
+            )
+        ).model_dump(mode="json"),
+        llm_system1=System1Settings.model_validate(
+            _deep_merge_dict(
+                LLM_DEFAULTS.system1.value,
+                cfg.get("llm.system1", {}) or {},
             )
         ).model_dump(mode="json"),
         llm_failover=copy.deepcopy(cfg.get("llm.failover", LLM_DEFAULTS.failover.value) or {}),
@@ -1190,6 +1200,9 @@ def _apply_template_llm(config: GatewayInstanceConfig, template: OnboardingTempl
     config.llm.compaction_model_id = str(template.compaction_model_id or "") or None
     config.llm.prompt_caching = PromptCachingSettings.model_validate(
         copy.deepcopy(template.llm_prompt_caching or LLM_DEFAULTS.prompt_caching.value)
+    )
+    config.llm.system1 = System1Settings.model_validate(
+        copy.deepcopy(template.llm_system1 or LLM_DEFAULTS.system1.value)
     )
     config.llm.failover = copy.deepcopy(template.llm_failover or LLM_DEFAULTS.failover.value)
 

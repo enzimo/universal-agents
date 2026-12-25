@@ -40,6 +40,7 @@ with ``/auth model`` works without a restart.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import contextvars
 import functools
 import json
@@ -176,9 +177,14 @@ class HttpModelKeyBroker:
         context: Mapping[str, Any] | None = None,
         *,
         purpose: ConnectionPurposeV1 = ConnectionPurposeV1.CHAT,
+        timeout_seconds: float | None = None,
     ) -> ModelKeyReplyV1:
         body = ModelKeyLookupV1(address=address, context=dict(context) if context else None, purpose=purpose)
-        payload = self._post(MODEL_KEY_LOOKUP_ROUTE, body.model_dump(mode="json"))
+        payload = self._post(
+            MODEL_KEY_LOOKUP_ROUTE,
+            body.model_dump(mode="json"),
+            timeout_seconds=timeout_seconds,
+        )
         return ModelKeyReplyV1.model_validate(payload)
 
     def report(self, report: ModelKeyReportV1) -> None:
@@ -189,7 +195,13 @@ class HttpModelKeyBroker:
 
         return SavedEndpointsV1.model_validate(self._post(MODEL_KEY_ENDPOINTS_ROUTE, None))
 
-    def _post(self, route: str, body: dict[str, Any] | None) -> dict[str, Any]:
+    def _post(
+        self,
+        route: str,
+        body: dict[str, Any] | None,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
         """POST ``body`` to the route, or GET it when there is no body."""
 
         base_url = str(os.getenv(_BROKER_URL_ENV) or "").strip().rstrip("/")
@@ -202,8 +214,13 @@ class HttpModelKeyBroker:
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
             method="POST" if body is not None else "GET",
         )
+        effective_timeout = (
+            max(0.05, float(timeout_seconds))
+            if timeout_seconds is not None and timeout_seconds > 0
+            else _BROKER_TIMEOUT_SECONDS
+        )
         try:
-            with urlopen(request, timeout=_BROKER_TIMEOUT_SECONDS) as response:
+            with urlopen(request, timeout=effective_timeout) as response:
                 raw = response.read().decode("utf-8", errors="replace")
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:300]
@@ -256,6 +273,8 @@ class ModelKeys:
         context: Mapping[str, Any] | None = None,
         *,
         purpose: ConnectionPurposeV1 = ConnectionPurposeV1.CHAT,
+        no_wait: bool = False,
+        broker_timeout_seconds: float | None = None,
     ) -> ResolvedKey:
         """The key to send to ``endpoint`` now; raises ``ModelKeyError`` with a message for the person.
 
@@ -264,9 +283,33 @@ class ModelKeys:
         the team's key when their work may not use it (module docstring).
         """
 
-        resolved = self._person_first(endpoint, context, purpose) if _person(context) else None
+        scoped_timeout = _NO_WAIT_KEY_LOOKUP_TIMEOUT.get()
+        effective_no_wait = bool(no_wait or scoped_timeout is not None)
+        effective_timeout = broker_timeout_seconds if broker_timeout_seconds is not None else scoped_timeout
+
+        resolved = (
+            self._person_first(
+                endpoint,
+                context,
+                purpose,
+                no_wait=effective_no_wait,
+                broker_timeout_seconds=effective_timeout,
+            )
+            if _person(context)
+            else None
+        )
         if resolved is None or resolved.source is not KeySource.PERSONAL:
-            resolved = self._from_environment(endpoint) or resolved or self._from_broker(endpoint, context, purpose)
+            resolved = (
+                self._from_environment(endpoint)
+                or resolved
+                or self._from_broker(
+                    endpoint,
+                    context,
+                    purpose,
+                    no_wait=effective_no_wait,
+                    broker_timeout_seconds=effective_timeout,
+                )
+            )
         with self._lock:
             self._held[(endpoint.address, _person(context))] = resolved
         self._report(endpoint, resolved, KeyReportEvent.IN_USE)
@@ -278,11 +321,25 @@ class ModelKeys:
         context: Mapping[str, Any] | None = None,
         *,
         purpose: ConnectionPurposeV1 = ConnectionPurposeV1.CHAT,
+        no_wait: bool = False,
+        broker_timeout_seconds: float | None = None,
     ) -> ResolvedKey:
+        scoped_timeout = _NO_WAIT_KEY_LOOKUP_TIMEOUT.get()
+        effective_no_wait = bool(no_wait or scoped_timeout is not None)
+        effective_timeout = broker_timeout_seconds if broker_timeout_seconds is not None else scoped_timeout
         cached = self._fresh_cached((endpoint.address, _person(context)))
         if cached is not None and self._environment_value(endpoint) is None:
             return cached
-        return await asyncio.to_thread(functools.partial(self.resolve, endpoint, context, purpose=purpose))
+        return await asyncio.to_thread(
+            functools.partial(
+                self.resolve,
+                endpoint,
+                context,
+                purpose=purpose,
+                no_wait=effective_no_wait,
+                broker_timeout_seconds=effective_timeout,
+            )
+        )
 
     def rejected(
         self,
@@ -333,6 +390,28 @@ class ModelKeys:
         with self._lock:
             return tuple(resolved.value for resolved in self._held.values() if resolved.value)
 
+    def has_personal_key_for(self, person_id: str) -> bool:
+        """Return True if this process has a fresh cached personal key for ``person_id``.
+
+        Checks only TTL-fresh ``_cache`` entries (not un-evicted ``_held`` scrubbing
+        entries) so removing a personal key re-enables team-key paths once the cache
+        recheck interval elapses without requiring a process restart.
+        """
+
+        clean_person = str(person_id or "").strip()
+        if not clean_person:
+            return False
+        now = self._clock()
+        with self._lock:
+            for (_address, cached_person), entry in self._cache.items():
+                if (
+                    cached_person == clean_person
+                    and entry.resolved.source is KeySource.PERSONAL
+                    and now - entry.fetched_at < RECHECK_SECONDS
+                ):
+                    return True
+        return False
+
     # -- Sources ----------------------------------------------------------------------
 
     def _environment_value(self, endpoint: ModelEndpoint) -> tuple[str, str] | None:
@@ -365,7 +444,13 @@ class ModelKeys:
         return None
 
     def _person_first(
-        self, endpoint: ModelEndpoint, context: Mapping[str, Any] | None, purpose: ConnectionPurposeV1
+        self,
+        endpoint: ModelEndpoint,
+        context: Mapping[str, Any] | None,
+        purpose: ConnectionPurposeV1,
+        *,
+        no_wait: bool = False,
+        broker_timeout_seconds: float | None = None,
     ) -> ResolvedKey | None:
         """For a person's task, the broker's answer before any environment override (module docstring).
 
@@ -374,7 +459,13 @@ class ModelKeys:
         """
 
         try:
-            return self._from_broker(endpoint, context, purpose)
+            return self._from_broker(
+                endpoint,
+                context,
+                purpose,
+                no_wait=no_wait,
+                broker_timeout_seconds=broker_timeout_seconds,
+            )
         except ModelKeyMissingError:
             return None
 
@@ -383,6 +474,9 @@ class ModelKeys:
         endpoint: ModelEndpoint,
         context: Mapping[str, Any] | None,
         purpose: ConnectionPurposeV1 = ConnectionPurposeV1.CHAT,
+        *,
+        no_wait: bool = False,
+        broker_timeout_seconds: float | None = None,
     ) -> ResolvedKey:
         cache_key = (endpoint.address, _person(context))
         fresh = self._fresh_cached(cache_key)
@@ -391,8 +485,16 @@ class ModelKeys:
         if self._broker is None:
             raise ModelKeyMissingError(endpoint)
         try:
-            reply = self._lookup_with_wait(endpoint, context, purpose)
+            reply = self._lookup_with_wait(
+                endpoint,
+                context,
+                purpose,
+                no_wait=no_wait,
+                broker_timeout_seconds=broker_timeout_seconds,
+            )
         except BrokerUnreachable as exc:
+            if no_wait:
+                raise ModelKeyUnavailableError(endpoint, str(exc)) from exc
             return self._stale_or_raise(endpoint, cache_key, exc)
         except BrokerNotConfigured as exc:
             logger.warning(
@@ -428,16 +530,36 @@ class ModelKeys:
         return resolved
 
     def _lookup_with_wait(
-        self, endpoint: ModelEndpoint, context: Mapping[str, Any] | None, purpose: ConnectionPurposeV1
+        self,
+        endpoint: ModelEndpoint,
+        context: Mapping[str, Any] | None,
+        purpose: ConnectionPurposeV1,
+        *,
+        no_wait: bool = False,
+        broker_timeout_seconds: float | None = None,
     ) -> ModelKeyReplyV1:
         assert self._broker is not None
+
+        def _single_lookup() -> ModelKeyReplyV1:
+            assert self._broker is not None
+            if broker_timeout_seconds is not None and isinstance(self._broker, HttpModelKeyBroker):
+                return self._broker.lookup(
+                    endpoint.address,
+                    context,
+                    purpose=purpose,
+                    timeout_seconds=broker_timeout_seconds,
+                )
+            return self._broker.lookup(endpoint.address, context, purpose=purpose)
+
+        if no_wait:
+            return _single_lookup()
         with self._lock:
             has_cached = (endpoint.address, _person(context)) in self._cache
         delays = () if has_cached else _BROKER_RETRY_SECONDS
         waited = 0.0
         for delay in (*delays, None):
             try:
-                return self._broker.lookup(endpoint.address, context, purpose=purpose)
+                return _single_lookup()
             except BrokerUnreachable:
                 if delay is None or waited + delay > BROKER_WAIT_SECONDS:
                     raise
@@ -516,12 +638,45 @@ def _person(context: Mapping[str, Any] | None) -> str:
     return str((context or {}).get("canonical_user_id") or "")
 
 
+_EXPLICIT_KEY_CONTEXT: contextvars.ContextVar[Mapping[str, Any] | None] = turn_scoped(
+    contextvars.ContextVar("explicit_model_key_context", default=None), None
+)
+_NO_WAIT_KEY_LOOKUP_TIMEOUT: contextvars.ContextVar[float | None] = turn_scoped(
+    contextvars.ContextVar("no_wait_model_key_lookup_timeout", default=None), None
+)
+
+
+@contextmanager
+def with_key_context(
+    context: Mapping[str, Any] | None,
+    *,
+    no_wait_timeout_seconds: float | None = None,
+) -> Iterator[None]:
+    """Scope an off-path model call to a signed broker context and optional no-wait timeout."""
+
+    ctx_token = _EXPLICIT_KEY_CONTEXT.set(dict(context) if context else None)
+    timeout_token = _NO_WAIT_KEY_LOOKUP_TIMEOUT.set(
+        max(0.05, float(no_wait_timeout_seconds))
+        if no_wait_timeout_seconds is not None and no_wait_timeout_seconds > 0
+        else None
+    )
+    try:
+        yield
+    finally:
+        _NO_WAIT_KEY_LOOKUP_TIMEOUT.reset(timeout_token)
+        _EXPLICIT_KEY_CONTEXT.reset(ctx_token)
+
+
 def task_key_context() -> dict[str, Any] | None:
     """The current task's trusted broker context when it carries a signed identity, else None.
 
     The broker gives a person's own key only to a task its signed context
     proves works for them; without one, the team's key is used.
     """
+
+    explicit = _EXPLICIT_KEY_CONTEXT.get()
+    if explicit and ({"task_context", "schedule_run"} & explicit.keys()):
+        return dict(explicit)
 
     from custom_agents._ports import TOOL_CALL_SCOPE_PORT
 
@@ -799,4 +954,5 @@ __all__ = [
     "process_model_keys",
     "task_key_context",
     "tell_administrators_about_key_problem",
+    "with_key_context",
 ]

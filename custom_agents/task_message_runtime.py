@@ -924,6 +924,7 @@ async def handle_secure_credential_collection_result(
                 publish=getattr(self, "_publish_turn_outbound", None),
                 agent_name=getattr(self, "name", None),
                 schedule_background=background_compaction_scheduler_for_agent(self),
+                agent=self,
             )
             await self.notify_context_after_turn(
                 task_info=parent_task_info,
@@ -966,6 +967,7 @@ async def handle_secure_credential_collection_result(
                 named_agent_type=self.named_agent_type,
                 summary_generator=self.stores.conversation_summary_generator,
                 schedule_background=background_compaction_scheduler_for_agent(self),
+                agent=self,
             )
             await self.notify_context_after_turn(
                 task_info=parent_task_info,
@@ -2820,6 +2822,7 @@ async def apply_task_processing_result(
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
                     schedule_background=background_compaction_scheduler_for_agent(self),
+                    agent=self,
                 )
                 await self.notify_context_after_turn(
                     task_info=task_info,
@@ -2969,6 +2972,7 @@ async def _maybe_offload_subtask_answer(
 
     from custom_agents.worker_response_offloader import (
         bounded_worker_response_fallback,
+        compress_offloaded_worker_response_async,
         maybe_offload_worker_response,
         resolve_worker_response_max_inline_tokens,
     )
@@ -3017,7 +3021,21 @@ async def _maybe_offload_subtask_answer(
         logger_=self.logger,
     )
     if offloaded is not None:
-        return offloaded.replacement_answer_text, offloaded.handle_dict()
+        # Artifact is already durably saved and registered; attempt optional System 1
+        # executive compression off the storage lane (seamless fallback to head+tail preview).
+        replacement_text = await compress_offloaded_worker_response_async(
+            self,
+            offloaded=offloaded,
+            raw_answer=normalized_answer,
+            subtask_id=subtask_id,
+            owner_person_id=getattr(parent_info, "owner_person_id", None) if parent_info is not None else None,
+            parent_meta=parent_meta,
+            parent_found=(parent_info is not None),
+            is_team_lead=is_lead,
+            model=active_model,
+            logger_=self.logger,
+        )
+        return replacement_text, offloaded.handle_dict()
     if exceeded_limit:
         fallback = await asyncio.to_thread(
             bounded_worker_response_fallback,
@@ -3073,6 +3091,86 @@ async def _attach_offloaded_worker_handle(
             "Failed to attach offloaded worker-response handle to WorkLedger label. "
             "event=worker_response_ledger_handle_attach_failed parent_task_id=%s "
             "subtask_id=%s error=%s",
+            parent_task_id,
+            subtask_id,
+            exc,
+        )
+
+
+async def _record_lead_worker_outcome_structural_tags(
+    self: Any,
+    *,
+    parent_task_id: str,
+    subtask_id: str,
+    subtask_info: Any,
+    sub_task_response: Task,
+    msg_meta: MessageMeta,
+) -> None:
+    """Persist zero-LLM lead_worker structural outcome tags onto the parent conversation turn."""
+
+    stores = getattr(self, "stores", None)
+    conv_store = getattr(stores, "conversation_store", None) if stores is not None else None
+    if conv_store is None:
+        return
+
+    from custom_agents.structural_turn_tagging import (
+        INTERACTION_CLASS_LEAD_WORKER,
+        persist_structural_tags_for_turn,
+    )
+    from custom_agents.worker_response_offloader import resolve_subtask_provenance
+
+    def _write_outcome_tags() -> None:
+        parent_info = self.task_manager.get_task_info(parent_task_id)
+        turn_getter = getattr(conv_store, "get_turn_by_task_id", None)
+        parent_turn = turn_getter(parent_task_id) if callable(turn_getter) else None
+        if not isinstance(parent_turn, Mapping) or not parent_turn.get("conversation_id") or parent_turn.get("turn_index") is None:
+            self.logger.debug(
+                "Skipped lead_worker outcome structural tags because parent task has no conversation turn. "
+                "event=lead_worker_outcome_tags_skipped_no_parent_turn parent_task_id=%s subtask_id=%s",
+                parent_task_id,
+                subtask_id,
+            )
+            return
+        parent_owner = str(
+            getattr(parent_info, "owner_person_id", None)
+            or parent_turn.get("owner_canonical_user_id")
+            or ""
+        ).strip()
+        root_tid = getattr(parent_info, "protocol1_root_task_id", None) if parent_info is not None else None
+        prov = resolve_subtask_provenance(
+            conv_store,
+            subtask_id=subtask_id,
+            parent_task_id=parent_task_id,
+            root_task_id=root_tid,
+            logger_=self.logger,
+        )
+        worker_type = (
+            getattr(msg_meta, "from_named_agent_type", None)
+            or getattr(getattr(subtask_info, "meta", None), "to_named_agent_type", None)
+            or getattr(msg_meta, "from_agent_name", None)
+        )
+        persist_structural_tags_for_turn(
+            conversation_store=conv_store,
+            conversation_id=str(parent_turn["conversation_id"]),
+            turn_index=int(parent_turn["turn_index"]),
+            expected_owner_canonical_user_id=parent_owner,
+            interaction_class=INTERACTION_CLASS_LEAD_WORKER,
+            team_id=getattr(self, "team_id", None),
+            agent_id=getattr(self, "id", None),
+            from_tainted_turn=prov.external_content_tainted,
+            task_info=subtask_info,
+            subtask_response=sub_task_response,
+            extra_worker_agent_type=str(worker_type or "").strip() or None,
+            is_terminal_outcome=True,
+            expected_task_id=parent_task_id,
+        )
+
+    try:
+        await self.task_manager.operations_runtime.run(_write_outcome_tags)
+    except Exception as exc:  # noqa: BLE001 - outcome tagging must never break subtask handling
+        self.logger.warning(
+            "Failed to record lead_worker outcome structural tags. "
+            "event=lead_worker_outcome_tags_failed parent_task_id=%s subtask_id=%s error=%s",
             parent_task_id,
             subtask_id,
             exc,
@@ -3209,26 +3307,16 @@ async def _handle_task_response(
         msg_header=msg_header,
         msg_meta=msg_meta,
     )
-    subtask_info = await self.task_manager.operations_runtime.run(
-        self.task_manager.update_task_result,
-        subtask_info.task.task_id,
-        TaskResultUpdate(
-            answer=normalized_answer,
-            errors=sub_task_response.errors,
-            failure=sub_task_response.failure,
-        ),
-    )
-    if subtask_info is None:
-        return
     from ua_kernel.shared_work_text import (
         SUBTASK_COORDINATION_SUMMARY_EVENT,
         extract_coordination_events_from_task,
         render_coordination_events_line,
     )
 
+    non_coord_history: list[Any] = []
     if sub_task_response.execution_history:
-        # C54: Protocol 1 decoded coordination entries are appended (never passed to
-        # update_task_result) so lead-side subtask history (e.g. redispatch counters) is preserved!
+        # Protocol 1 decoded coordination entries are appended (never passed to
+        # update_task_result) so lead-side subtask history (e.g. redispatch counters) is preserved.
         non_coord_history = [
             entry
             for entry in sub_task_response.execution_history
@@ -3237,60 +3325,125 @@ async def _handle_task_response(
                 and entry.details.get("event") == SUBTASK_COORDINATION_SUMMARY_EVENT
             )
         ]
+
+    # Commit answer, history/plan, parent taint, and terminal state inside ONE serialized
+    # task-lane operation so no concurrent writer can interleave between the terminal check
+    # and the transition, while writing answer and taint BEFORE the terminal transition so
+    # a failed write or process stop leaves the subtask non-terminal and safely redeliverable.
+    allowed_from_states = {
+        ProgressState.ACCEPTED,
+        ProgressState.IN_PROGRESS,
+        ProgressState.WAITING,
+        ProgressState.PAUSED,
+        ProgressState.PARTIAL,
+        ProgressState.RETRYING,
+        ProgressState.UNDEFINED,
+    }
+
+    def _commit_subtask_response_atomically() -> tuple[str, Any]:
+        current = self.task_manager.get_task_info(subtask_id)
+        if current is None or current.state in {
+            ProgressState.COMPLETED,
+            ProgressState.FAILED,
+            ProgressState.CANCELLED,
+            ProgressState.ABANDONED,
+        }:
+            return ("already_terminal", None)
+        if self.task_manager.is_execution_cancelled(subtask_id):
+            return ("cancelled", None)
+
+        will_terminalize = self.task_manager.is_terminal_state(next_state)
+        if will_terminalize and current.state not in allowed_from_states:
+            return ("transition_rejected", None)
+
+        updated = self.task_manager.update_task_result(
+            subtask_id,
+            TaskResultUpdate(
+                answer=normalized_answer,
+                errors=sub_task_response.errors,
+                failure=sub_task_response.failure,
+            ),
+        )
+        if updated is None:
+            return ("result_rejected", None)
+
         if non_coord_history:
-            history_source = sub_task_response.model_copy(update={"execution_history": non_coord_history})
+            history_source = sub_task_response.model_copy(
+                update={"execution_history": non_coord_history}
+            )
             from custom_agents import delegation_runtime
 
-            subtask_info = await self.task_manager.operations_runtime.run(
-                self.task_manager.update_task_result,
-                subtask_info.task.task_id,
+            updated_with_history = self.task_manager.update_task_result(
+                updated.task.task_id,
                 TaskResultUpdate(
                     execution_history=delegation_runtime._task_response_history_transport_copy(
                         history_source
                     )
                 ),
             )
-            if subtask_info is None:
-                return
-    if sub_task_response.task_plan:
-        await self.task_manager.operations_runtime.run(
-            self.task_manager.set_task_plan,
+            if updated_with_history is None:
+                return ("history_rejected", None)
+            updated = updated_with_history
+
+        if sub_task_response.task_plan:
+            self.task_manager.set_task_plan(
+                subtask_id,
+                sub_task_response.task_plan,
+                agent_name=msg_meta.from_agent_name,
+                agent_id=msg_header.from_agent_id,
+                rationale="Updated from delegated subtask response.",
+            )
+
+        if (
+            isinstance(offloaded_handle, Mapping)
+            and bool(offloaded_handle.get("external_content_tainted"))
+        ):
+            from custom_agents.turn_provenance import record_durable_task_taint
+
+            taint_sources = tuple(offloaded_handle.get("taint_sources") or ()) or (
+                f"worker_response:{subtask_id}",
+            )
+            record_durable_task_taint(
+                self,
+                tainted=True,
+                taint_sources=taint_sources,
+                task_id=parent_task_id,
+            )
+
+        if will_terminalize:
+            transitioned = self.task_manager.runtime_operations_coordinator.try_transition_task_state(
+                subtask_id,
+                allowed_from=allowed_from_states,
+                to_state=next_state,
+                timestamp=next_state_timestamp,
+                reason="Delegated subtask response arrived.",
+                event_id=self.get_runtime_coordinator().replay_event_id,
+                source="coordinator",
+            )
+            if not transitioned:
+                return ("transition_rejected", None)
+        else:
+            self.task_manager.update_main_task_state(
+                subtask_id,
+                next_state,
+                next_state_timestamp,
+            )
+
+        return ("committed", updated)
+
+    commit_status, subtask_info = await self.task_manager.operations_runtime.run(
+        _commit_subtask_response_atomically
+    )
+    if commit_status != "committed" or subtask_info is None:
+        self.logger.warning(
+            "[%s] Dropped subtask response commit without terminalizing subtask. "
+            "event=subtask_response_commit_dropped subtask_id=%s parent_task_id=%s reason=%s",
+            self.id,
             subtask_id,
-            sub_task_response.task_plan,
-            agent_name=msg_meta.from_agent_name,
-            agent_id=msg_header.from_agent_id,
-            rationale="Updated from delegated subtask response.",
+            parent_task_id,
+            commit_status,
         )
-    if await self.task_manager.operations_runtime.run(
-        self.task_manager.is_terminal_state, next_state
-    ):
-        transitioned = await self.task_manager.operations_runtime.run(
-            self.task_manager.runtime_operations_coordinator.try_transition_task_state,
-            subtask_id,
-            allowed_from={
-                ProgressState.ACCEPTED,
-                ProgressState.IN_PROGRESS,
-                ProgressState.WAITING,
-                ProgressState.PAUSED,
-                ProgressState.PARTIAL,
-                ProgressState.RETRYING,
-                ProgressState.UNDEFINED,
-            },
-            to_state=next_state,
-            timestamp=next_state_timestamp,
-            reason="Delegated subtask response arrived.",
-            event_id=self.get_runtime_coordinator().replay_event_id,
-            source="coordinator",
-        )
-        if not transitioned:
-            return
-    else:
-        await self.task_manager.operations_runtime.run(
-            self.task_manager.update_main_task_state,
-            subtask_id,
-            next_state,
-            next_state_timestamp,
-        )
+        return
     await _attach_offloaded_worker_handle(
         self,
         parent_task_id=parent_task_id,
@@ -3303,6 +3456,15 @@ async def _handle_task_response(
         parent_task_id,
         subtask_info.task.task_id,
     )
+    if next_state in (ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED):
+        await _record_lead_worker_outcome_structural_tags(
+            self,
+            parent_task_id=parent_task_id,
+            subtask_id=subtask_id,
+            subtask_info=subtask_info,
+            sub_task_response=sub_task_response,
+            msg_meta=msg_meta,
+        )
     subtask_coordination = extract_coordination_events_from_task(sub_task_response)
     if subtask_coordination:
         coord_line = render_coordination_events_line(subtask_coordination)

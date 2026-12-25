@@ -812,6 +812,9 @@ def create_strands_agent(config: dict):
         "prompt_caching": dict(
             config.get("prompt_caching", LLM_DEFAULTS.prompt_caching.value) or {}
         ),
+        "system1": dict(
+            config.get("system1", LLM_DEFAULTS.system1.value) or {}
+        ),
         "llm_failover": dict(
             config.get("llm_failover", LLM_DEFAULTS.failover.value) or {}
         ),

@@ -50,10 +50,17 @@ from custom_agents.context_engine.layer2_snapshot import (
     Layer2SnapshotManager,
     render_context_deltas,
 )
+from types import SimpleNamespace
+from custom_agents.context_engine.ambiguity_router import (
+    DEFAULT_AMBIGUITY_ROUTER_HINT_MAX_TOKENS,
+    MIN_AMBIGUITY_ROUTER_HINT_HEADROOM_TOKENS,
+    render_ambiguity_router_hint_with_taint,
+)
 from custom_agents.context_engine.live_efforts import (
     DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS,
     MIN_AMBIENT_LIVE_EFFORTS_HEADROOM_TOKENS,
 )
+from custom_agents.turn_provenance import record_durable_task_taint
 from custom_agents.context_engine.peer_exchange_ledger import (
     DEFAULT_PEER_EXCHANGE_LEDGER_MAX_TOKENS,
     PeerExchangeLedger,
@@ -1434,7 +1441,36 @@ class DefaultContextEngine:
             sections=sections,
             allow_ambient_live_efforts=policy.include_ambient_live_efforts,
         )
-        inserted_layer4_count = prior_layer4_count + (1 if ambient_live_efforts_text else 0)
+        prior_layer4_count = (
+            (1 if working_brief_text else 0)
+            + (1 if research_sources_brief_text else 0)
+            + (1 if ambient_live_efforts_text else 0)
+        )
+        (
+            dynamic_parts,
+            dynamic_prompt,
+            estimated_tokens,
+            ambiguity_router_hint_text,
+        ) = self._attach_layer4_ambiguity_router_hint(
+            request=request,
+            is_memory_review_task=is_memory_review_task,
+            degraded_sections=degraded_sections,
+            hard_limit=hard_limit,
+            soft_limit=soft_limit,
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_parts=dynamic_parts,
+            dynamic_prompt=dynamic_prompt,
+            estimated_tokens=estimated_tokens,
+            insert_dynamic_idx=brief_dynamic_insert_idx + prior_layer4_count,
+            insert_section_idx=brief_section_insert_idx + prior_layer4_count,
+            current_request_context=current_request_context,
+            provider_prompt_suffix=provider_prompt_suffix,
+            sections=sections,
+            allow_ambiguity_router_hint=policy.include_ambient_live_efforts,
+        )
+        inserted_layer4_count = prior_layer4_count + (1 if ambiguity_router_hint_text else 0)
         (
             dynamic_parts,
             dynamic_prompt,
@@ -2825,6 +2861,126 @@ class DefaultContextEngine:
             ),
         )
         return candidate_dynamic_parts, candidate_dynamic_prompt, candidate_estimated, index_text
+
+    def _attach_layer4_ambiguity_router_hint(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        is_memory_review_task: bool,
+        degraded_sections: set[str],
+        hard_limit: Optional[int],
+        soft_limit: Optional[int],
+        stable_prompt: str,
+        history_tokens: int,
+        current_user_block: str,
+        dynamic_parts: list[str],
+        dynamic_prompt: str,
+        estimated_tokens: int,
+        insert_dynamic_idx: int,
+        insert_section_idx: int,
+        current_request_context: str,
+        provider_prompt_suffix: str,
+        sections: list[ContextSection],
+        allow_ambiguity_router_hint: bool = True,
+    ) -> tuple[list[str], str, int, str]:
+        """Attach optional Layer-4 <ambiguity_router_hint> AFTER Layer-3 projection within remaining headroom.
+
+        Records monotonic durable taint ONLY when the hint actually fits and is rendered into
+        dynamic_parts, so dropped or degraded hints never taint the turn.
+        """
+        route_result = request.ambiguity_route_result
+        if (
+            route_result is None
+            or not allow_ambiguity_router_hint
+            or not self.is_team_lead
+            or is_memory_review_task
+            or "ambiguity_router_hint" in degraded_sections
+        ):
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        reserve_warning = 180 if (hard_limit is not None and soft_limit is not None) else 0
+        warning_headroom = (
+            reserve_warning
+            if (
+                hard_limit is not None
+                and soft_limit is not None
+                and estimated_tokens >= soft_limit
+            )
+            else 0
+        )
+        effective_budget = DEFAULT_AMBIGUITY_ROUTER_HINT_MAX_TOKENS
+        ref_notice_reserve = 48 if self._collect_turn_referenced_conversation_count(request) > 0 else 0
+        if hard_limit is not None:
+            remaining = max(0, hard_limit - estimated_tokens - warning_headroom - ref_notice_reserve)
+            effective_budget = min(effective_budget, remaining)
+            if effective_budget < MIN_AMBIGUITY_ROUTER_HINT_HEADROOM_TOKENS:
+                return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        hint_text, rendered_taint_sources = render_ambiguity_router_hint_with_taint(
+            route_result,
+            max_tokens=effective_budget,
+            estimate_tokens_fn=self.estimate_tokens,
+        )
+        if not hint_text:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        candidate_dynamic_parts = [
+            *dynamic_parts[:insert_dynamic_idx],
+            hint_text,
+            *dynamic_parts[insert_dynamic_idx:],
+        ]
+        candidate_dynamic_prompt = self._build_prompt(
+            candidate_dynamic_parts,
+            final_text=current_request_context,
+            suffix_text=provider_prompt_suffix,
+        )
+        candidate_estimated = self._estimate_layered_tokens(
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_prompt=candidate_dynamic_prompt,
+        )
+        effective_ceiling = hard_limit
+        if (
+            effective_ceiling is not None
+            and soft_limit is not None
+            and candidate_estimated >= soft_limit
+        ):
+            effective_ceiling = effective_ceiling - reserve_warning
+        if effective_ceiling is not None and candidate_estimated > effective_ceiling:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        sections.insert(
+            insert_section_idx,
+            self._section(
+                name="ambiguity_router_hint",
+                text=hint_text,
+                priority=78,
+                pinned=False,
+                source="ambiguity_router.render_ambiguity_router_hint_with_taint",
+                volatility="turn",
+            ),
+        )
+        # Monotonic taint propagation: record durable taint ONLY after the hint is actually rendered.
+        if rendered_taint_sources:
+            taint_task_id = (
+                request.execution_task_id
+                or getattr(route_result, "task_id", None)
+                or getattr(request.incoming_content, "task_id", None)
+            )
+            if taint_task_id:
+                record_durable_task_taint(
+                    SimpleNamespace(
+                        conversation_store=self.conversation_store,
+                        task_manager=self.task_manager,
+                        team_id=self.team_id,
+                        logger=self.logger,
+                    ),
+                    tainted=True,
+                    taint_sources=rendered_taint_sources,
+                    task_id=taint_task_id,
+                )
+        return candidate_dynamic_parts, candidate_dynamic_prompt, candidate_estimated, hint_text
 
     def _collect_turn_referenced_conversation_count(self, request: ContextAssemblyRequest) -> int:
         seen: set[str] = set()

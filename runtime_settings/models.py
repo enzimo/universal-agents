@@ -163,6 +163,97 @@ class PromptCachingOverrideSettings(BaseModel):
         return value
 
 
+SYSTEM1_TIMEOUT_MS_MIN = 50
+SYSTEM1_TIMEOUT_MS_MAX = 30_000
+SYSTEM1_POST_TURN_TIMEOUT_MS_MIN = 100
+SYSTEM1_POST_TURN_TIMEOUT_MS_MAX = 60_000
+SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MIN = 100
+SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MAX = 60_000
+
+
+class System1Settings(BaseModel):
+    enabled: Literal["auto", "on", "off"] = LLM_DEFAULTS.system1.value["enabled"]
+    provider: Optional[str] = LLM_DEFAULTS.system1.value["provider"]
+    model_id: Optional[str] = LLM_DEFAULTS.system1.value["model_id"]
+    timeout_ms: int = LLM_DEFAULTS.system1.value["timeout_ms"]
+    post_turn_timeout_ms: int = LLM_DEFAULTS.system1.value["post_turn_timeout_ms"]
+    worker_compression_timeout_ms: int = LLM_DEFAULTS.system1.value[
+        "worker_compression_timeout_ms"
+    ]
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _normalize_enabled(cls, value: Any) -> Any:
+        if value in (None, ""):
+            return LLM_DEFAULTS.system1.value["enabled"]
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            return normalized or LLM_DEFAULTS.system1.value["enabled"]
+        return value
+
+    @field_validator("provider", "model_id", mode="before")
+    @classmethod
+    def _normalize_optional_strings(cls, value: Any) -> Optional[str]:
+        return _normalized_optional_string(value)
+
+    @field_validator("timeout_ms", mode="before")
+    @classmethod
+    def _normalize_timeout_ms(cls, value: Any) -> int:
+        if value in (None, ""):
+            return int(LLM_DEFAULTS.system1.value["timeout_ms"])
+        if isinstance(value, bool):
+            raise ValueError("llm.system1.timeout_ms must be an integer.")
+        parsed = int(value)
+        if not (SYSTEM1_TIMEOUT_MS_MIN <= parsed <= SYSTEM1_TIMEOUT_MS_MAX):
+            raise ValueError(
+                f"llm.system1.timeout_ms must be between {SYSTEM1_TIMEOUT_MS_MIN} "
+                f"and {SYSTEM1_TIMEOUT_MS_MAX}."
+            )
+        return parsed
+
+    @field_validator("post_turn_timeout_ms", mode="before")
+    @classmethod
+    def _normalize_post_turn_timeout_ms(cls, value: Any) -> int:
+        if value in (None, ""):
+            return int(LLM_DEFAULTS.system1.value["post_turn_timeout_ms"])
+        if isinstance(value, bool):
+            raise ValueError("llm.system1.post_turn_timeout_ms must be an integer.")
+        parsed = int(value)
+        if not (
+            SYSTEM1_POST_TURN_TIMEOUT_MS_MIN
+            <= parsed
+            <= SYSTEM1_POST_TURN_TIMEOUT_MS_MAX
+        ):
+            raise ValueError(
+                "llm.system1.post_turn_timeout_ms must be between "
+                f"{SYSTEM1_POST_TURN_TIMEOUT_MS_MIN} and "
+                f"{SYSTEM1_POST_TURN_TIMEOUT_MS_MAX}."
+            )
+        return parsed
+
+    @field_validator("worker_compression_timeout_ms", mode="before")
+    @classmethod
+    def _normalize_worker_compression_timeout_ms(cls, value: Any) -> int:
+        if value in (None, ""):
+            return int(LLM_DEFAULTS.system1.value["worker_compression_timeout_ms"])
+        if isinstance(value, bool):
+            raise ValueError("llm.system1.worker_compression_timeout_ms must be an integer.")
+        parsed = int(value)
+        if not (
+            SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MIN
+            <= parsed
+            <= SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MAX
+        ):
+            raise ValueError(
+                "llm.system1.worker_compression_timeout_ms must be between "
+                f"{SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MIN} and "
+                f"{SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MAX}."
+            )
+        return parsed
+
+
 class AgentTypeLLMOverrideSettings(BaseModel):
     provider: Optional[str] = None
     model_id: Optional[str] = None
@@ -325,6 +416,7 @@ class InstanceLLMSettings(BaseModel):
     prompt_caching: PromptCachingSettings = Field(
         default_factory=PromptCachingSettings
     )
+    system1: System1Settings = Field(default_factory=System1Settings)
     failover: Dict[str, Any] = Field(
         default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.failover.value)
     )
@@ -352,7 +444,7 @@ class InstanceLLMSettings(BaseModel):
     def _normalize_litellm_api_mode(cls, value: Any) -> str:
         return normalize_litellm_api_mode(value)
 
-    @field_validator("prompt_caching", mode="before")
+    @field_validator("prompt_caching", "system1", mode="before")
     @classmethod
     def _coerce_empty_prompt_caching(cls, value: Any) -> Any:
         if value is None:

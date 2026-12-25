@@ -1467,6 +1467,7 @@ def test_v20_instance_config_with_only_retired_agent_types_migrates_exports_v40_
     import yaml
 
     from runtime_settings.instance_config import (
+        INSTANCE_CONFIG_SCHEMA_VERSION,
         GatewayInstanceConfig,
         migrate_instance_config_file,
     )
@@ -1479,7 +1480,7 @@ def test_v20_instance_config_with_only_retired_agent_types_migrates_exports_v40_
     src_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
 
     result = migrate_instance_config_file(src_path, create_backup=False)
-    assert result.migrated_version == 21
+    assert result.migrated_version == INSTANCE_CONFIG_SCHEMA_VERSION
     migrated_raw = yaml.safe_load(src_path.read_text(encoding="utf-8"))
     assert not migrated_raw.get("agent_types")
 
