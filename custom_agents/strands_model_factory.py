@@ -264,7 +264,9 @@ def _resolve_anthropic_max_tokens(
 ) -> int:
     """Resolve the pinned ``max_tokens`` for native Anthropic without exceeding known model caps."""
 
-    default_limit = int(LLM_DEFAULTS.max_output_tokens.value or 55296)
+    default_limit_value = LLM_DEFAULTS.max_output_tokens.value
+    assert default_limit_value is not None
+    default_limit = int(default_limit_value)
     requested = (
         int(configured_max_output_tokens)
         if configured_max_output_tokens is not None and int(configured_max_output_tokens) > 0
@@ -324,10 +326,10 @@ def _build_anthropic_model(
     # and pin an initial integer max_tokens so Strands neither creates a throwaway env-keyed client
     # nor emits its unpinned-default UserWarning before we inspect model_info.limits.
     client = _CallKeyedAnthropic(**client_args)
-    initial_max_tokens = (
-        int(config.max_output_tokens)
-        if config.max_output_tokens is not None and int(config.max_output_tokens) > 0
-        else int(LLM_DEFAULTS.max_output_tokens.value or 55296)
+    initial_max_tokens = _resolve_anthropic_max_tokens(
+        config.model_id,
+        config.max_output_tokens,
+        None,
     )
     anthropic_kwargs: dict[str, Any] = {
         "model_id": config.model_id,

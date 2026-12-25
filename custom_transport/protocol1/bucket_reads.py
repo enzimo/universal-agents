@@ -134,6 +134,36 @@ _MARKER_DELETIONS = frozenset({"MaxAge", "Purge", "Remove"})
 _TOKEN_PREFIX = re.compile(r"[-/_=a-zA-Z0-9]+(?:\.[-/_=a-zA-Z0-9]+)*\.")
 
 
+def task_is_cancelling() -> bool:
+    """Whether the current asyncio task has an active cancellation request."""
+
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
+
+
+def reraise_if_cancelling(
+    error: BaseException,
+    *,
+    logger: logging.Logger = _LOGGER,
+    event: str,
+    context: str = "",
+) -> None:
+    """Log ``error`` and re-raise ``asyncio.CancelledError`` if the current task is cancelling."""
+
+    if not task_is_cancelling():
+        return
+    suffix = f" {context}" if context else ""
+    logger.warning(
+        "Error surfaced while watch task was cancelling; re-raising cancellation. "
+        "event=%s%s error=%s: %s",
+        event,
+        suffix,
+        type(error).__name__,
+        error,
+    )
+    raise asyncio.CancelledError from error
+
+
 def is_transient_kv_no_responders(exc: BaseException) -> bool:
     """Whether ``exc`` is a transient JetStream 503 No Responders error during an account reload (#192 F16).
 
@@ -349,6 +379,7 @@ async def watch_keys(js: Any, bucket: str, keys: str = ">", *,
         action="subscribe",
         key=keys,
     )
+    cancelled = False
     try:
         # Asked only now that the consumer exists: every key held at this moment is sent.
         awaited = await _held_keys(js, bucket, subject)
@@ -385,8 +416,11 @@ async def watch_keys(js: Any, bucket: str, keys: str = ">", *,
             change = _change(bucket, message.subject[key_start:], message)
             if change is not None:
                 yield change
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     finally:
-        await _unsubscribe(subscription)
+        await _unsubscribe(subscription, cancelling=cancelled)
 
 
 async def list_keys(js: Any, bucket: str, prefix: str = "") -> list[str]:
@@ -513,10 +547,19 @@ def _change(bucket: str, key: str, message: Any) -> Optional[KeyChange]:
     return KeyChange(key, message.data, revision=revision)
 
 
-async def _unsubscribe(subscription: Any) -> None:
-    """Remove the read's subscription; on a closed or draining connection it is already gone."""
+async def _unsubscribe(subscription: Any, *, cancelling: bool = False) -> None:
+    """Remove the read's subscription; on a closed/draining connection or while cancelling, preserve cancellation."""
 
     try:
         await subscription.unsubscribe()
     except (ConnectionClosedError, ConnectionDrainingError, BadSubscriptionError):
         pass  # the connection removed it (closed or draining), or it was removed before
+    except Exception as error:
+        if not (cancelling or task_is_cancelling()):
+            raise
+        _LOGGER.warning(
+            "Bucket read unsubscribe failed while task was cancelling; preserving cancellation. "
+            "event=bucket_read_unsubscribe_failed_on_cancel error=%s: %s",
+            type(error).__name__,
+            error,
+        )

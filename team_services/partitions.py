@@ -51,7 +51,11 @@ from custom_messages.wire.permissions import HostPlacement
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AgentSession, HostCertificate, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
-from custom_transport.protocol1.bucket_reads import is_transient_kv_timeout
+from custom_transport.protocol1.bucket_reads import (
+    is_transient_kv_timeout,
+    reraise_if_cancelling,
+    task_is_cancelling,
+)
 from custom_transport.protocol1.contract_files import max_credential_bytes as contract_max_credential_bytes
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.nats_jwt import fits_credential_limit
@@ -329,14 +333,21 @@ class PartitionService:
         seen: dict[str, tuple[str, int, bool, frozenset[int]]] = {}
         while not stop.is_set():
             try:
-                async for key, raw in self.records.watch(HOST_RECORD, ">"):
-                    if stop.is_set():
-                        return
-                    if self._host_watch_event_relevant(key, raw, seen):
-                        self._woke.set()
+                async with contextlib.aclosing(self.records.watch(HOST_RECORD, ">")) as changes:
+                    async for key, raw in changes:
+                        if stop.is_set():
+                            return
+                        if self._host_watch_event_relevant(key, raw, seen):
+                            self._woke.set()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                reraise_if_cancelling(
+                    error,
+                    logger=self.logger,
+                    event="partition_host_watch_cancelled_with_error",
+                    context=f"team={self.team}",
+                )
                 self.logger.warning(
                     "Host liveness watch for partition ownership stopped; reopening. "
                     "event=partition_host_watch_failed team=%s",
@@ -344,6 +355,8 @@ class PartitionService:
                     exc_info=True,
                 )
                 seen.clear()
+            if task_is_cancelling():
+                raise asyncio.CancelledError
             if await _stopped_within(stop, WATCH_RETRY_SECONDS):
                 return
 
@@ -391,19 +404,28 @@ class PartitionService:
         key = f"revocations.{self.installation}"
         while not stop.is_set():
             try:
-                async for _key, _raw in self.records.watch(REVOCATIONS_RECORD, key):
-                    if stop.is_set():
-                        return
-                    self._woke.set()
+                async with contextlib.aclosing(self.records.watch(REVOCATIONS_RECORD, key)) as changes:
+                    async for _key, _raw in changes:
+                        if stop.is_set():
+                            return
+                        self._woke.set()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                reraise_if_cancelling(
+                    error,
+                    logger=self.logger,
+                    event="partition_revocations_watch_cancelled_with_error",
+                    context=f"team={self.team}",
+                )
                 self.logger.warning(
                     "Revocations watch for partition ownership stopped; reopening. "
                     "event=partition_revocations_watch_failed team=%s",
                     self.team,
                     exc_info=True,
                 )
+            if task_is_cancelling():
+                raise asyncio.CancelledError
             if await _stopped_within(stop, WATCH_RETRY_SECONDS):
                 return
 
@@ -411,19 +433,28 @@ class PartitionService:
         prefix = f"host.{self.installation}.>"
         while not stop.is_set():
             try:
-                async for _key, _raw in self.records.watch(CERTIFICATE_RECORD, prefix):
-                    if stop.is_set():
-                        return
-                    self._woke.set()
+                async with contextlib.aclosing(self.records.watch(CERTIFICATE_RECORD, prefix)) as changes:
+                    async for _key, _raw in changes:
+                        if stop.is_set():
+                            return
+                        self._woke.set()
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                reraise_if_cancelling(
+                    error,
+                    logger=self.logger,
+                    event="partition_cert_watch_cancelled_with_error",
+                    context=f"team={self.team}",
+                )
                 self.logger.warning(
                     "Certificate watch for partition handovers stopped; reopening. "
                     "event=partition_cert_watch_failed team=%s",
                     self.team,
                     exc_info=True,
                 )
+            if task_is_cancelling():
+                raise asyncio.CancelledError
             if await _stopped_within(stop, WATCH_RETRY_SECONDS):
                 return
 

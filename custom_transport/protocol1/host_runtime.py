@@ -83,6 +83,7 @@ from custom_transport.nats_adapter import (
     bootstrap_join_connection,
 )
 from custom_transport.protocol1.bootstrap import read_bundle
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling, task_is_cancelling
 from custom_transport.protocol1.host_keys import (
     KeyFileError,
     discard_pending_nats_key,
@@ -1163,15 +1164,24 @@ class MessageHost:
         assert self.records is not None and self.live is not None, "start() first"
         while True:
             try:
-                async for key, raw in self.records.watch("host", runtime):
-                    if raw is not None:
-                        await self._contract_record(key, raw, runtime)
+                async with contextlib.aclosing(self.records.watch("host", runtime)) as changes:
+                    async for key, raw in changes:
+                        if raw is not None:
+                            await self._contract_record(key, raw, runtime)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - the watch keeps running through a NATS failure
+                reraise_if_cancelling(
+                    error,
+                    logger=self.logger,
+                    event="protocol1_contract_watch_cancelled_with_error",
+                    context=f"runtime={self.profile.runtime}",
+                )
                 self.logger.warning("Watching the team services' host record failed; watching again. "
                                     "event=protocol1_contract_watch_failed runtime=%s error=%s: %s",
                                     self.profile.runtime, type(error).__name__, error)
+            if task_is_cancelling():
+                raise asyncio.CancelledError
             await asyncio.sleep(_FOLLOW_RETRY_SECONDS)
 
     async def _contract_record(self, key: str, raw: bytes, runtime: str) -> None:

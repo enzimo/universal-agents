@@ -99,6 +99,7 @@ ones for the gateway's Status page.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -111,6 +112,7 @@ from custom_messages.wire.partitions import agent_record_key
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AgentSession, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling, task_is_cancelling
 from custom_transport.protocol1.state_records import require_record_key
 
 # How soon after a host's liveness record expires the view notices: an expired record gives
@@ -364,7 +366,15 @@ class TeamAgents:
                 await self._watch(record, keys, held, attempt_caught_up, seen)
                 if not stop.is_set():
                     raise RuntimeError("the record watch ended before the reader stopped")
-            except Exception:
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                reraise_if_cancelling(
+                    error,
+                    logger=self._logger,
+                    event="team_agents_watch_cancelled_with_error",
+                    context=f"team={self.team} record={record}",
+                )
                 self._logger.warning("A team record watch stopped; reopening it. event=team_agents_watch_failed "
                                      "team=%s record=%s", self.team, record, exc_info=True)
                 for slot in list(self._pending):
@@ -372,6 +382,8 @@ class TeamAgents:
                         self._pending.pop(slot, None)
             finally:
                 taking_over.cancel()
+            if task_is_cancelling():
+                raise asyncio.CancelledError
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self._recheck_seconds)
             except asyncio.TimeoutError:
@@ -417,21 +429,22 @@ class TeamAgents:
     async def _watch(self, record: str, keys: str, held: dict[str, _Held], caught_up: asyncio.Event,
                      seen: set[str]) -> None:
         records = self._host.records
-        async for key, raw in records.watch(record, keys, caught_up=caught_up):
-            name = self._name(record, key)
-            if record == "agent" and key != self._key(record, name):
-                # Another partition's key ending in this name: whoever wrote it, it is not this
-                # agent's record, and a deletion there must not remove the agent (module docstring).
-                self._refused(record, key, "invalid_body", "/key")
-                continue
-            seen.add(name)
-            if raw is None:
-                self._remove(record, key, name, held)
-            else:
-                self._pending[(record, key)] = raw
-                await self._accept(record, key, raw, held)
-            if self.ready.is_set():
-                self._rebuild()
+        async with contextlib.aclosing(records.watch(record, keys, caught_up=caught_up)) as changes:
+            async for key, raw in changes:
+                name = self._name(record, key)
+                if record == "agent" and key != self._key(record, name):
+                    # Another partition's key ending in this name: whoever wrote it, it is not this
+                    # agent's record, and a deletion there must not remove the agent (module docstring).
+                    self._refused(record, key, "invalid_body", "/key")
+                    continue
+                seen.add(name)
+                if raw is None:
+                    self._remove(record, key, name, held)
+                else:
+                    self._pending[(record, key)] = raw
+                    await self._accept(record, key, raw, held)
+                if self.ready.is_set():
+                    self._rebuild()
 
     def _remove(self, record: str, key: str, name: str, held: dict[str, _Held]) -> None:
         """Forget a deleted record, keeping any last observation of an agent's exit."""
