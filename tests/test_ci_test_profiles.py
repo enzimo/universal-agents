@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -18,6 +19,10 @@ from scripts.verify_skillspector_smoke import (
     format_location,
     main as skillspector_smoke_main,
     run_skillspector_smoke,
+)
+from tests.postgres_marker_guard import (
+    functions_reading_live_postgres_dsn,
+    unmarked_postgres_cases,
 )
 
 
@@ -350,7 +355,9 @@ def test_run_skillspector_smoke_preserves_diagnostics_when_report_write_fails(
     captured_safe = capsys.readouterr()
     assert safe_fail_code == 1
     assert captured_safe.out == ""
+    assert "FAILED" in captured_safe.err
     assert "report_output_error:" in captured_safe.err
+    assert "scan_result:" in captured_safe.err
 
 
 def test_evaluate_safe_prints_findings_and_rejects_malformed_issues(
@@ -396,12 +403,16 @@ def test_evaluate_safe_prints_findings_and_rejects_malformed_issues(
     assert "missing or non-list issues" in res_non_list.diagnostics
 
 
-def _load_tests_workflow() -> dict[str, Any]:
+def _load_workflow(filename: str) -> dict[str, Any]:
     repo_root = Path(__file__).resolve().parents[1]
-    workflow_path = repo_root / ".github" / "workflows" / "tests.yml"
+    workflow_path = repo_root / ".github" / "workflows" / filename
     parsed = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     assert isinstance(parsed, dict)
     return parsed
+
+
+def _load_tests_workflow() -> dict[str, Any]:
+    return _load_workflow("tests.yml")
 
 
 def _step_by_name(steps: list[dict[str, Any]], name: str) -> dict[str, Any]:
@@ -410,14 +421,27 @@ def _step_by_name(steps: list[dict[str, Any]], name: str) -> dict[str, Any]:
     return matches[0]
 
 
-def test_tests_workflow_enforces_cedar_on_all_jobs_that_build_authorizer() -> None:
-    workflow = _load_tests_workflow()
-    jobs = workflow["jobs"]
-    for job_name in ("fast", "nats-live", "postgres-live"):
-        job = jobs[job_name]
-        assert str(job.get("env", {}).get("UA_REQUIRE_CEDAR")) == "1", (
-            f"{job_name} must set UA_REQUIRE_CEDAR='1'"
-        )
+def test_ci_workflows_enforce_cedar_on_every_job_building_authorizer() -> None:
+    discovered: dict[str, set[str]] = {}
+    for workflow_file in ("tests.yml", "security-quality.yml"):
+        workflow = _load_workflow(workflow_file)
+        built_jobs: set[str] = set()
+        for job_name, job in workflow["jobs"].items():
+            steps = job.get("steps") or []
+            builds_workspace = any(
+                "cargo build --locked --workspace" in str(step.get("run") or "")
+                for step in steps
+            )
+            if not builds_workspace:
+                continue
+            built_jobs.add(job_name)
+            assert str(job.get("env", {}).get("UA_REQUIRE_CEDAR")) == "1", (
+                f"{workflow_file}:{job_name} builds the Rust workspace and must set UA_REQUIRE_CEDAR='1'"
+            )
+        discovered[workflow_file] = built_jobs
+
+    assert {"fast", "nats-live", "postgres-live"}.issubset(discovered["tests.yml"])
+    assert "security-quality" in discovered["security-quality.yml"]
 
 
 def test_tests_workflow_fast_uses_skillspector_smoke_verifier_without_ld_library_path() -> None:
@@ -481,3 +505,98 @@ def test_tests_workflow_postgres_live_runs_test_steps_independently_with_final_g
         assert proc.returncode == expected_rc, (outcomes, proc.stdout, proc.stderr)
         for value in outcomes:
             assert value in proc.stdout
+
+
+def test_run_tests_script_hermetic_profiles_exclude_postgres_and_nats(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    run_tests = repo_root / "scripts" / "run_tests.sh"
+    fake_pytest = tmp_path / "fake_pytest.py"
+    fake_pytest.write_text(
+        f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    fake_pytest.chmod(fake_pytest.stat().st_mode | stat.S_IXUSR)
+
+    fake_python = tmp_path / "fake_python.py"
+    fake_python.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+    fake_python.chmod(fake_python.stat().st_mode | stat.S_IXUSR)
+
+    expected_expr = "not live and not external and not postgres and not nats"
+    for profile in ("fast", "upgrade"):
+        proc = subprocess.run(
+            ["bash", str(run_tests), profile, "--collect-only", "-q"],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "PYTHON": str(fake_python),
+                "PYTEST": str(fake_pytest),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        argv = json.loads(proc.stdout.strip())
+        assert "-m" in argv
+        expr = argv[argv.index("-m") + 1]
+        assert expr == expected_expr
+        if profile == "upgrade":
+            assert "--upgrade-from" in argv
+
+
+def test_postgres_marker_guard_catches_unmarked_dsn_readers_and_exempts_monkeypatch(tmp_path: Path) -> None:
+    sample = tmp_path / "test_sample_pg_guard.py"
+    sample.write_text(
+        "\n".join(
+            [
+                "import os",
+                "def test_offending_reads_env():",
+                "    dsn = os.environ.get('LIVE_TEST_POSTGRES_DSN')",
+                "    assert dsn",
+                "",
+                "def test_offending_subscripts_env():",
+                "    return os.environ['LIVE_TEST_POSTGRES_DSN']",
+                "",
+                "def test_exempt_monkeypatch_only(monkeypatch):",
+                "    monkeypatch.setenv('LIVE_TEST_POSTGRES_DSN', 'postgresql://example')",
+                "    monkeypatch.delenv('LIVE_TEST_POSTGRES_DSN', raising=False)",
+                "",
+                "def test_marked_reads_env():",
+                "    return os.getenv('LIVE_TEST_POSTGRES_DSN')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    readers = functions_reading_live_postgres_dsn(sample.read_text(encoding="utf-8"))
+    assert readers == frozenset(
+        {"test_offending_reads_env", "test_offending_subscripts_env", "test_marked_reads_env"}
+    )
+
+    def _fake_item(
+        name: str,
+        marks: set[str],
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> SimpleNamespace:
+        suffix = f"[{params['backend']}]" if params and "backend" in params else ""
+        return SimpleNamespace(
+            nodeid=f"{sample.name}::{name}{suffix}",
+            path=sample,
+            originalname=name,
+            name=f"{name}{suffix}",
+            callspec=SimpleNamespace(params=params) if params is not None else None,
+            get_closest_marker=lambda mark: mark if mark in marks else None,
+        )
+
+    items = [
+        _fake_item("test_offending_reads_env", set()),
+        _fake_item("test_offending_subscripts_env", {"postgres"}),
+        _fake_item("test_exempt_monkeypatch_only", set()),
+        _fake_item("test_marked_reads_env", {"live", "postgres"}),
+        _fake_item("test_marked_reads_env", set(), params={"backend": "sqlite"}),
+    ]
+    missing = unmarked_postgres_cases(items)
+    assert missing == [
+        f"{sample.name}::test_offending_reads_env",
+        f"{sample.name}::test_offending_subscripts_env",
+    ]

@@ -366,10 +366,17 @@ def run_skillspector_smoke(
         note = _write_report_output(report_output, result.report)
         if note is not None:
             if result.passed:
-                diagnostics = f"{result.summary}\n{note}"
+                failure_summary = f"SkillSpector smoke check FAILED for {target_str}: {note}"
+                diagnostics = "\n".join(
+                    [
+                        failure_summary,
+                        "scan_result:",
+                        result.summary,
+                    ]
+                )
                 result = SmokeCheckResult(
                     passed=False,
-                    summary=f"SkillSpector smoke check FAILED for {target_str}: {note}",
+                    summary=failure_summary,
                     diagnostics=diagnostics,
                     returncode=result.returncode,
                     report=result.report,
