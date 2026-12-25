@@ -543,18 +543,41 @@ def test_run_tests_script_hermetic_profiles_exclude_postgres_and_nats(tmp_path: 
             assert "--upgrade-from" in argv
 
 
-def test_postgres_marker_guard_catches_unmarked_dsn_readers_and_exempts_monkeypatch(tmp_path: Path) -> None:
+def test_postgres_marker_guard_catches_direct_helper_fixture_and_const_readers(tmp_path: Path) -> None:
     sample = tmp_path / "test_sample_pg_guard.py"
     sample.write_text(
         "\n".join(
             [
                 "import os",
+                "import pytest",
+                "PG_ENV = 'LIVE_TEST_POSTGRES_DSN'",
+                "",
+                "def _helper_reads_env():",
+                "    return os.environ.get(PG_ENV)",
+                "",
+                "@pytest.fixture",
+                "def pg_fixture():",
+                "    return os.getenv('LIVE_TEST_POSTGRES_DSN')",
+                "",
                 "def test_offending_reads_env():",
                 "    dsn = os.environ.get('LIVE_TEST_POSTGRES_DSN')",
                 "    assert dsn",
                 "",
                 "def test_offending_subscripts_env():",
                 "    return os.environ['LIVE_TEST_POSTGRES_DSN']",
+                "",
+                "def test_offending_via_helper():",
+                "    return _helper_reads_env()",
+                "",
+                "def test_offending_via_fixture(pg_fixture):",
+                "    return pg_fixture",
+                "",
+                "def _plain_helper_taking_same_param_name(pg_fixture):",
+                "    return pg_fixture",
+                "",
+                "def test_exempt_local_var_matching_fixture_name():",
+                "    pg_fixture = 'sqlite-local'",
+                "    assert _plain_helper_taking_same_param_name(pg_fixture)",
                 "",
                 "def test_exempt_monkeypatch_only(monkeypatch):",
                 "    monkeypatch.setenv('LIVE_TEST_POSTGRES_DSN', 'postgresql://example')",
@@ -569,7 +592,13 @@ def test_postgres_marker_guard_catches_unmarked_dsn_readers_and_exempts_monkeypa
     )
     readers = functions_reading_live_postgres_dsn(sample.read_text(encoding="utf-8"))
     assert readers == frozenset(
-        {"test_offending_reads_env", "test_offending_subscripts_env", "test_marked_reads_env"}
+        {
+            "test_offending_reads_env",
+            "test_offending_subscripts_env",
+            "test_offending_via_helper",
+            "test_offending_via_fixture",
+            "test_marked_reads_env",
+        }
     )
 
     def _fake_item(
@@ -591,6 +620,9 @@ def test_postgres_marker_guard_catches_unmarked_dsn_readers_and_exempts_monkeypa
     items = [
         _fake_item("test_offending_reads_env", set()),
         _fake_item("test_offending_subscripts_env", {"postgres"}),
+        _fake_item("test_offending_via_helper", set()),
+        _fake_item("test_offending_via_fixture", {"live"}),
+        _fake_item("test_exempt_local_var_matching_fixture_name", set()),
         _fake_item("test_exempt_monkeypatch_only", set()),
         _fake_item("test_marked_reads_env", {"live", "postgres"}),
         _fake_item("test_marked_reads_env", set(), params={"backend": "sqlite"}),
@@ -599,4 +631,15 @@ def test_postgres_marker_guard_catches_unmarked_dsn_readers_and_exempts_monkeypa
     assert missing == [
         f"{sample.name}::test_offending_reads_env",
         f"{sample.name}::test_offending_subscripts_env",
+        f"{sample.name}::test_offending_via_helper",
+        f"{sample.name}::test_offending_via_fixture",
     ]
+
+    from tests.conftest import pytest_collection_modifyitems
+
+    with pytest.raises(pytest.UsageError) as exc_info:
+        pytest_collection_modifyitems(SimpleNamespace(), items)  # type: ignore[arg-type]
+    message = str(exc_info.value)
+    assert "@pytest.mark.live" in message
+    assert "@pytest.mark.postgres" in message
+    assert "test_offending_via_helper" in message

@@ -119,14 +119,16 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Refuse PostgreSQL cases that no profile would ever run (see postgres_marker_guard)."""
+    """Refuse PostgreSQL cases missing required ``live`` or ``postgres`` markers (see postgres_marker_guard)."""
 
     missing = unmarked_postgres_cases(items)
     if missing:
         listed = "\n  ".join(missing[:20])
         raise pytest.UsageError(
-            f"{len(missing)} PostgreSQL test case(s) lack the postgres marker, so the PostgreSQL CI "
-            "job never selects them. Parametrize the backend with "
+            f"{len(missing)} PostgreSQL test case(s) lack required live/postgres markers. "
+            "Mark standalone PostgreSQL tests with both @pytest.mark.live and @pytest.mark.postgres "
+            "so hermetic profiles never run them and postgres-live always selects them. "
+            "For parametrized backends, use "
             "pytest.param(\"postgres\", marks=[pytest.mark.live, pytest.mark.postgres]) or reuse "
             f"tests.knowledge_support.BACKENDS:\n  {listed}"
         )
