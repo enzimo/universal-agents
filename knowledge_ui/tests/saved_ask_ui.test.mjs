@@ -108,6 +108,21 @@ function installJsdomGlobals() {
   };
 }
 
+function describeElement(el) {
+  if (!el) return String(el);
+  const tag = String(el.tagName || "node").toLowerCase();
+  const testId = el.getAttribute?.("data-testid");
+  const id = el.id;
+  return `${tag}${id ? `#${id}` : ""}${testId ? `[data-testid="${testId}"]` : ""}`;
+}
+
+function assertActiveElement(doc, expected, message) {
+  assert.ok(
+    doc.activeElement === expected,
+    `${message} (actual=${describeElement(doc.activeElement)}, expected=${describeElement(expected)})`,
+  );
+}
+
 function setReactTextareaValue(textarea, value) {
   const proto = textarea.ownerDocument.defaultView.HTMLTextAreaElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
@@ -690,8 +705,8 @@ test("F4/F5/F11/F12/F16: AskWindow SSE save isolation, network-drop thread_saved
       "F12: error banner must NOT render inside scrolling .kb-ask-log",
     );
     // F11: refusal returns focus to New conversation button (not document.body).
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="ask-new-conversation-btn"]'),
       "F11: focus must return to New conversation button on refusal",
     );
@@ -700,8 +715,8 @@ test("F4/F5/F11/F12/F16: AskWindow SSE save isolation, network-drop thread_saved
     await act(async () => {
       doc.querySelector('[data-testid="ask-new-conversation-btn"]').click();
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="ask-input"]'),
       "F11: focus must move to ask-input after New conversation succeeds",
     );
@@ -764,8 +779,8 @@ test("F4/F5/F11/F12/F16: AskWindow SSE save isolation, network-drop thread_saved
       doc.querySelector('[data-testid="ask-history-close-btn"]').click();
     });
     assert.equal(doc.querySelector('[data-testid="ask-history-panel"]'), null);
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="ask-history-btn"]'),
       "F11: closing History via Back must return focus to ask-history-btn",
     );
@@ -782,8 +797,8 @@ test("F4/F5/F11/F12/F16: AskWindow SSE save isolation, network-drop thread_saved
         .dispatchEvent(new env.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
     assert.equal(doc.querySelector('[data-testid="ask-history-panel"]'), null);
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="ask-history-btn"]'),
       "F11: Escape in History must close History first and return focus to ask-history-btn",
     );
@@ -998,13 +1013,13 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
         setReactTextareaValue(textarea, "Send via button");
       });
       sendBtn.focus();
-      assert.equal(doc.activeElement, sendBtn);
+      assertActiveElement(doc, sendBtn, "Expected sendBtn to hold focus before click");
       await act(async () => {
         sendBtn.click();
       });
       assert.equal(sentMessages.at(-1), "Send via button");
-      assert.equal(
-        doc.activeElement,
+      assertActiveElement(
+        doc,
         textarea,
         "F11: activating Send button must return focus to ask-input",
       );
@@ -1034,12 +1049,13 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       assert.ok(popover);
       assert.equal(popover.getAttribute("role"), "dialog");
       assert.equal(popover.getAttribute("aria-labelledby"), "kb-ask-section-info-title");
+      assert.equal(popover.getAttribute("aria-describedby"), "kb-ask-section-info-explanation");
       assert.match(
         doc.querySelector('[data-testid="ask-section-info-explanation"]').textContent,
         /section you're reading/i,
       );
       const closeBtn = doc.querySelector('[data-testid="ask-section-info-close-btn"]');
-      assert.equal(doc.activeElement, closeBtn, "#382: opening popover should focus its Close button");
+      assertActiveElement(doc, closeBtn, "#382: opening popover should focus its Close button");
 
       // C03: pointerdown + click on the open i button must toggle it CLOSED (never reopen).
       await act(async () => {
@@ -1051,7 +1067,7 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
         null,
         "C03: second press on open i button must close the popover",
       );
-      assert.equal(doc.activeElement, infoBtn, "C03: toggling i closed keeps focus on i button");
+      assertActiveElement(doc, infoBtn, "C03: toggling i closed keeps focus on i button");
 
       // Re-open, then dismiss with Escape: closes popover, returns focus to i, and prevents default so Ask does not minimize.
       await act(async () => {
@@ -1064,7 +1080,7 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       });
       assert.equal(escEv.defaultPrevented, true, "#382: Escape on section popover must prevent Ask minimize");
       assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
-      assert.equal(doc.activeElement, infoBtn, "#382: Escape must return focus to i trigger");
+      assertActiveElement(doc, infoBtn, "#382: Escape must return focus to i trigger");
 
       // Close button also returns focus to i trigger.
       await act(async () => {
@@ -1074,7 +1090,7 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
         doc.querySelector('[data-testid="ask-section-info-close-btn"]').click();
       });
       assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
-      assert.equal(doc.activeElement, infoBtn, "#382: Close button must return focus to i trigger");
+      assertActiveElement(doc, infoBtn, "#382: Close button must return focus to i trigger");
 
       // F3: Active text selection shows 'From your selection' with aria-pressed=false; clicking still locks.
       await linux.renderWith({
@@ -1153,8 +1169,8 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       // C03: If the active section disappears while the popover is open, it closes and falls back focus to composer.
       await linux.renderWith({ activeSectionSlug: "", sectionTitles: {}, shareView: true });
       assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
-      assert.equal(
-        doc.activeElement,
+      assertActiveElement(
+        doc,
         doc.querySelector('[data-testid="ask-input"]'),
         "C03: losing section trigger while popover is open must fall back focus to ask-input",
       );
@@ -1167,15 +1183,15 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       const focusablePopover = doc.querySelector('[data-testid="ask-section-info-popover"]');
       assert.equal(focusablePopover.getAttribute("tabindex"), "-1", "C09: popover must have tabIndex=-1");
       focusablePopover.focus();
-      assert.equal(doc.activeElement, focusablePopover);
+      assertActiveElement(doc, focusablePopover, "C09: focusable popover should receive focus");
       const docEsc = new KeyEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
       await act(async () => {
         doc.body.dispatchEvent(docEsc);
       });
       assert.equal(docEsc.defaultPrevented, true, "C09: document-level Escape must intercept while popover is open");
       assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
-      assert.equal(
-        doc.activeElement,
+      assertActiveElement(
+        doc,
         doc.querySelector('[data-testid="ask-chip-section-info-btn"]'),
         "C09: document-level Escape must return focus to i trigger",
       );
@@ -1194,15 +1210,15 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
         null,
         "C09: moving focus outside popover + trigger must dismiss popover",
       );
-      assert.equal(doc.activeElement, inputEl, "C09: dismissing on focus leave must not steal focus back");
+      assertActiveElement(doc, inputEl, "C09: dismissing on focus leave must not steal focus back");
 
-      // C18: focusout with relatedTarget=null and NO Tab press (browser tab/window switch or Safari click blur)
-      // must keep the popup open; Tab followed by focusout(relatedTarget=null) closes it.
+      // C18 + PR-2: focusout(null) without Tab keeps popup open; Tab moves focus to next control after i;
+      // Shift+Tab returns focus to i; outside tap on non-focusable area inside Ask returns focus to i.
       await act(async () => {
         doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
       });
       const closeForBlur = doc.querySelector('[data-testid="ask-section-info-close-btn"]');
-      assert.equal(doc.activeElement, closeForBlur);
+      assertActiveElement(doc, closeForBlur, "C18: Close should hold focus");
       await act(async () => {
         closeForBlur.dispatchEvent(
           new env.dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: null }),
@@ -1214,14 +1230,46 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       );
       await act(async () => {
         closeForBlur.dispatchEvent(new KeyEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
-        closeForBlur.dispatchEvent(
-          new env.dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: null }),
-        );
       });
       assert.equal(
         doc.querySelector('[data-testid="ask-section-info-popover"]'),
         null,
-        "C18: Tab followed by focusout(null) must dismiss section popover",
+        "PR-2: forward Tab must dismiss section popover",
+      );
+      assert.ok(
+        doc.activeElement !== doc.body &&
+          doc.activeElement !== doc.querySelector('[data-testid="ask-chip-section-info-btn"]'),
+        "PR-2: forward Tab must move focus to next control after i (not BODY or i)",
+      );
+
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      await act(async () => {
+        doc
+          .querySelector('[data-testid="ask-section-info-close-btn"]')
+          .dispatchEvent(new KeyEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+      });
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
+      assertActiveElement(
+        doc,
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]'),
+        "PR-2: Shift+Tab from section popover must return focus to i trigger",
+      );
+
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      await act(async () => {
+        doc
+          .querySelector(".kb-ask-ctx-heading")
+          .dispatchEvent(new env.dom.window.MouseEvent("mousedown", { bubbles: true }));
+      });
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
+      assertActiveElement(
+        doc,
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]'),
+        "PR-2: outside tap on non-focusable area inside Ask must restore focus to i trigger",
       );
 
       // C10: Closing Ask while popover is open must NOT queue focus back to i on next reopen.
@@ -1232,8 +1280,8 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       await linux.renderWith({ mode: "closed" });
       await linux.renderWith({ mode: "open" });
       assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
-      assert.equal(
-        doc.activeElement,
+      assertActiveElement(
+        doc,
         doc.querySelector('[data-testid="ask-input"]'),
         "C10: reopening Ask after closing it with popover open must focus ask-input, not i button",
       );
@@ -1318,6 +1366,21 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       backlinks: [],
       open_notes: [],
     },
+    "team/new-guide": {
+      space: "team",
+      page: "new-guide",
+      title: "Canonical Guide",
+      summary: "Merged destination page.",
+      tags: [],
+      status: "active",
+      revision: 3,
+      body: "## Guide\n\nMerged content.",
+      updated_at_utc: "2026-12-18T02:00:00Z",
+      last_editor: { kind: "person", label: "Alice" },
+      links: [],
+      backlinks: [],
+      open_notes: [],
+    },
     [`personal/${savedSlug}`]: {
       space: "personal",
       page: savedSlug,
@@ -1370,6 +1433,16 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
         const err = new Error("Temporary server error");
         err.status = 503;
         throw err;
+      }
+      if (key === "team/old-guide") {
+        const canonical = pagesByKey["team/new-guide"];
+        return {
+          page: {
+            ...canonical,
+            redirected_from: "old-guide",
+            ...(revision ? { shown_revision: revision } : {}),
+          },
+        };
       }
       const base = pagesByKey[key];
       if (!base) {
@@ -1431,6 +1504,17 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
         },
       ],
     }),
+    startNewAskConversation: async () => ({
+      saved: true,
+      alreadySaved: false,
+      savedPage: `personal/${savedSlug}`,
+      savedPageSlug: savedSlug,
+      partCount: 1,
+      messageCount: 4,
+      redactedCount: 0,
+      sessionKey: "ask-focus-2",
+      eventCursor: "cur-2",
+    }),
     pageHistory: async () => ({
       revisions: [
         { revision: 2, title: "What is the release checklist?", updated_at_utc: "2026-12-18T01:15:00Z" },
@@ -1468,8 +1552,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       item.click();
     });
     // C02: While loading, interim focus stays on ask-history-btn (never dropped to body).
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="ask-history-btn"]'),
       "C02: interim focus must stay on ask-history-btn while saved page loads",
     );
@@ -1479,8 +1563,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     const savedHeading = doc.querySelector('[data-testid="article-title"]');
     assert.equal(savedHeading?.textContent, "What is the release checklist?");
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       savedHeading,
       "#374: focus must land on newly loaded saved page heading after load completes",
     );
@@ -1502,13 +1586,17 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     // Reload is in flight; ArticleReader is unmounted and focus rests on ask-history-btn.
     assert.equal(doc.querySelector('[data-testid="article-title"]'), null);
-    assert.equal(doc.activeElement, doc.querySelector('[data-testid="ask-history-btn"]'));
+    assertActiveElement(
+      doc,
+      doc.querySelector('[data-testid="ask-history-btn"]'),
+      "C01: focus rests on ask-history-btn while returning from Wiki health",
+    );
 
     await act(async () => {
       loadFromHealth.resolve({ page: { ...pagesByKey[`personal/${savedSlug}`] } });
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="article-title"]'),
       "C01: returning from Wiki health via History to same page must focus new heading after reload",
     );
@@ -1531,7 +1619,11 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     await act(async () => {
       doc.querySelector('[data-testid="ask-history-item"]').click();
     });
-    assert.equal(doc.activeElement, doc.querySelector('[data-testid="ask-history-btn"]'));
+    assertActiveElement(
+      doc,
+      doc.querySelector('[data-testid="ask-history-btn"]'),
+      "C01: focus rests on ask-history-btn while reloading current revision",
+    );
     await act(async () => {
       loadCurrentFromOldRev.resolve({ page: { ...pagesByKey[`personal/${savedSlug}`] } });
     });
@@ -1539,8 +1631,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       doc.querySelector('[data-testid="article-reader"]').textContent,
       /Viewing historical revision/,
     );
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="article-title"]'),
       "C01: opening current revision from History while viewing historical revision must focus new heading after reload",
     );
@@ -1555,8 +1647,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       doc.querySelector('[data-testid="archive-page-btn"]').click();
     });
     const savedRestoreBtn = doc.querySelector('[data-testid="restore-page-btn"]');
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       savedRestoreBtn,
       "#368: archiving a saved Ask page must move focus to Restore",
     );
@@ -1564,8 +1656,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     await act(async () => {
       savedRestoreBtn.click();
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="archive-page-btn"]'),
       "#368: restoring a saved Ask page must move focus to Archive",
     );
@@ -1578,8 +1670,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     await act(async () => {
       doc.querySelector('[data-testid="ask-history-item"]').click();
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="article-title"]'),
       "#374: re-selecting the already-loaded saved page must still focus its heading",
     );
@@ -1598,12 +1690,12 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     const composer = doc.querySelector('[data-testid="ask-input"]');
     composer.focus();
-    assert.equal(doc.activeElement, composer);
+    assertActiveElement(doc, composer, "C02: composer should hold focus before slow load resolves");
     await act(async () => {
       slowLoad.resolve({ page: { ...pagesByKey[`personal/${savedSlug}`] } });
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       composer,
       "C02: completing a slow History load must not steal focus after user moved to composer",
     );
@@ -1620,8 +1712,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       doc.querySelector('[data-testid="ask-history-item"]').click();
     });
     assert.ok(doc.querySelector('[data-testid="missing-page-card"]'));
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="ask-history-btn"]'),
       "C02: failed History load must leave focus on ask-history-btn instead of body",
     );
@@ -1640,8 +1732,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     const restoreBtn = doc.querySelector('[data-testid="restore-page-btn"]');
     assert.ok(restoreBtn, "Expected Restore button after archiving");
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       restoreBtn,
       "#368: archiving must move keyboard focus to Restore button",
     );
@@ -1652,8 +1744,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     const restoredArchiveBtn = doc.querySelector('[data-testid="archive-page-btn"]');
     assert.ok(restoredArchiveBtn, "Expected Archive button after restoring");
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       restoredArchiveBtn,
       "#368: restoring must move keyboard focus to Archive button",
     );
@@ -1675,8 +1767,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
         page: { ...pagesByKey["team/home"], status: "archived", revision: pagesByKey["team/home"].revision + 1 },
       });
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       composerMidArchive,
       "C02: Archive completion must not steal focus from composer",
     );
@@ -1697,8 +1789,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     const retryBtn = doc.querySelector('[data-testid="page-error-retry-btn"]');
     assert.ok(retryBtn, "Expected Retry button on failed Archive error banner");
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       retryBtn,
       "C02: failed Archive must move focus to Retry button instead of body",
     );
@@ -1710,8 +1802,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     const retryBtnAgain = doc.querySelector('[data-testid="page-error-retry-btn"]');
     assert.ok(retryBtnAgain, "Expected Retry button after failed retry reload");
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       retryBtnAgain,
       "C07: failed Retry reload must restore focus to Retry button",
     );
@@ -1723,8 +1815,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     const missingTitle = doc.querySelector('[data-testid="missing-page-title"]');
     assert.ok(missingTitle, "Expected missing-page-title on 404 retry reload");
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       missingTitle,
       "C11: 404 Retry reload must move focus to missing-page-title instead of body",
     );
@@ -1744,12 +1836,12 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       doc.querySelector('[data-testid="archive-page-btn"]').click();
     });
     const retryBtnForSuccess = doc.querySelector('[data-testid="page-error-retry-btn"]');
-    assert.equal(doc.activeElement, retryBtnForSuccess);
+    assertActiveElement(doc, retryBtnForSuccess, "C07: Retry button should hold focus before retry click");
     await act(async () => {
       retryBtnForSuccess.click();
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="article-title"]'),
       "C07: successful Retry reload must move focus to article-title",
     );
@@ -1775,8 +1867,8 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     });
     const revRestoreBtn = doc.querySelector('[data-testid="restore-page-btn"]');
     assert.ok(revRestoreBtn, "C06: Archive with &revision=<current> must show Restore button");
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       revRestoreBtn,
       "C06: Archive with &revision=<current> must move focus to Restore button",
     );
@@ -1798,14 +1890,14 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     await act(async () => {
       pinnedRestoreBtn.click();
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="archive-page-btn"]'),
       "C06: Restore with &revision=<current> must move focus to Archive button",
     );
     assert.match(statusLive.textContent, /Restored "Team Home"\./);
 
-    // Failed Archive while URL pins &revision=<current> shows error banner and focuses Retry.
+    // Failed Archive while URL pins &revision=<current> shows error banner, clears stale statusNotice (PR-5), and focuses Retry.
     const nextCurrentRev = pagesByKey["team/home"].revision;
     await act(async () => {
       env.dom.window.history.pushState(null, "", `/knowledge?space=team&page=home&revision=${nextCurrentRev}`);
@@ -1820,10 +1912,114 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     await act(async () => {
       doc.querySelector('[data-testid="archive-page-btn"]').click();
     });
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="page-error-retry-btn"]'),
       "C06: failed Archive with &revision=<current> must show error banner and focus Retry",
+    );
+    assert.equal(statusLive.textContent.trim(), "", "PR-5: failed Archive must clear stale statusNotice");
+
+    // 11. PR-4: Re-selecting the same saved page from History after 404/error retries fetch and focuses article-title;
+    // clicking Open saved page in askNotice also loads the saved page and focuses article-title.
+    await act(async () => {
+      doc.querySelector('[data-testid="nav-team"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    failNextRead = "not_found";
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-item"]').click();
+    });
+    assert.ok(doc.querySelector('[data-testid="missing-page-card"]'));
+    assertActiveElement(doc, doc.querySelector('[data-testid="ask-history-btn"]'), "PR-4: 404 leaves focus on History");
+    // Re-select the exact SAME savedSlug from History while pageNotFound is true -> retries and focuses heading!
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-item"]').click();
+    });
+    assert.equal(doc.querySelector('[data-testid="article-title"]')?.textContent, "What is the release checklist?");
+    assertActiveElement(
+      doc,
+      doc.querySelector('[data-testid="article-title"]'),
+      "PR-4: re-selecting same saved page from History after 404 must retry load and focus heading",
+    );
+
+    // Open saved page button in Ask saved notice also moves focus to article-title.
+    await act(async () => {
+      doc.querySelector('[data-testid="nav-team"]').click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-new-conversation-btn"]').click();
+    });
+    const openSavedBtn = doc.querySelector('[data-testid="ask-open-saved-page-btn"]');
+    assert.ok(openSavedBtn, "Expected Open saved page button in ask-saved-notice");
+    openSavedBtn.focus();
+    await act(async () => {
+      openSavedBtn.click();
+    });
+    assertActiveElement(
+      doc,
+      doc.querySelector('[data-testid="article-title"]'),
+      "PR-4: clicking Open saved page must land focus on loaded saved page heading",
+    );
+
+    // 12. PR-3: Merged/redirected page (team/old-guide -> team/new-guide) supports Archive, Restore, and failed Archive -> Retry focus.
+    await act(async () => {
+      env.dom.window.history.pushState(null, "", "/knowledge?space=team&page=old-guide");
+      env.dom.window.dispatchEvent(new env.dom.window.Event("popstate"));
+    });
+    assert.equal(doc.querySelector('[data-testid="article-title"]')?.textContent, "Canonical Guide");
+    const mergedArchiveBtn = doc.querySelector('[data-testid="archive-page-btn"]');
+    mergedArchiveBtn.focus();
+    await act(async () => {
+      mergedArchiveBtn.click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    assertActiveElement(
+      doc,
+      doc.querySelector('[data-testid="restore-page-btn"]'),
+      "PR-3: Archive on merged/redirected page must move focus to Restore",
+    );
+    assert.match(statusLive.textContent, /Archived "Canonical Guide"\./);
+    await act(async () => {
+      doc.querySelector('[data-testid="restore-page-btn"]').click();
+    });
+    assertActiveElement(
+      doc,
+      doc.querySelector('[data-testid="archive-page-btn"]'),
+      "PR-3: Restore on merged/redirected page must move focus to Archive",
+    );
+    assert.match(statusLive.textContent, /Restored "Canonical Guide"\./);
+    // PR-5: clicking Refresh clears stale statusNotice before reloading.
+    const refreshBtn = Array.from(doc.querySelectorAll("button")).find(
+      b => b.textContent?.trim() === "Refresh",
+    );
+    assert.ok(refreshBtn, "Expected Refresh button in ArticleReader");
+    await act(async () => {
+      refreshBtn.click();
+    });
+    assert.equal(statusLive.textContent.trim(), "", "PR-5: Refresh must clear stale statusNotice");
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    failNextArchive = true;
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    const mergedRetry = doc.querySelector('[data-testid="page-error-retry-btn"]');
+    assertActiveElement(doc, mergedRetry, "PR-3: failed Archive on redirected page must focus Retry");
+    await act(async () => {
+      mergedRetry.click();
+    });
+    assertActiveElement(
+      doc,
+      doc.querySelector('[data-testid="article-title"]'),
+      "PR-3: Retry on merged/redirected page must land focus on Canonical Guide heading",
     );
   } finally {
     await act(async () => {
@@ -1897,8 +2093,8 @@ test("#368: ArticleReader falls back to article-title when no replacement action
     // Simulate archived state where no Restore button renders (historical revision view).
     await renderPage({ ...basePage, status: "archived", shown_revision: 1 });
     assert.equal(doc.querySelector('[data-testid="restore-page-btn"]'), null);
-    assert.equal(
-      doc.activeElement,
+    assertActiveElement(
+      doc,
       doc.querySelector('[data-testid="article-title"]'),
       "#368: when no replacement Restore button exists, focus must fall back to article-title",
     );

@@ -150,6 +150,8 @@ export function KnowledgeApp({
     revision: initialLoc.revision,
   });
   activeNavRef.current = { view, space, slug: selectedSlug, revision: selectedRevision };
+  const articleStateRef = useRef({ page: null, pageError: "", pageNotFound: false });
+  articleStateRef.current = { page, pageError, pageNotFound };
   const latestActionRef = useRef(0);
 
   const markNavigation = useCallback(nextNav => {
@@ -741,6 +743,7 @@ export function KnowledgeApp({
     if (skipNextArticleLoadKeyRef.current === loadKey) {
       skipNextArticleLoadKeyRef.current = "";
       loadInFlightRef.current = false;
+      setLoadingPage(false);
       return undefined;
     }
     const ac = new AbortController();
@@ -803,7 +806,14 @@ export function KnowledgeApp({
       pendingTitleFocusTargetRef.current = null;
       return;
     }
-    if (!page || page.space !== pending.space || page.page !== pending.slug) {
+    const redirectedFrom = String(page?.redirected_from || "").trim();
+    const slugMatches = Boolean(
+      page &&
+        (page.page === pending.slug ||
+          redirectedFrom === pending.slug ||
+          redirectedFrom === `${pending.space}/${pending.slug}`),
+    );
+    if (!page || page.space !== pending.space || !slugMatches) {
       return;
     }
     const shownRev = Number(page.shown_revision || page.revision || 0);
@@ -827,6 +837,7 @@ export function KnowledgeApp({
     pageNotFound,
     page?.space,
     page?.page,
+    page?.redirected_from,
     page?.revision,
     page?.shown_revision,
     titleFocusTick,
@@ -881,6 +892,19 @@ export function KnowledgeApp({
       const nextSpace = targetSpace === "personal" ? "personal" : "team";
       const nextSlug = String(targetSlug || "home").trim() || "home";
       const wasCreate = subModeRef.current === "create";
+      const prevNav = activeNavRef.current;
+      const sameTarget =
+        prevNav.view === "article" &&
+        prevNav.space === nextSpace &&
+        prevNav.slug === nextSlug &&
+        (prevNav.revision ?? null) === (revision ?? null);
+      const needsRetryAfterFailure =
+        sameTarget &&
+        Boolean(
+          articleStateRef.current.pageError ||
+            articleStateRef.current.pageNotFound ||
+            !articleStateRef.current.page,
+        );
       subModeRef.current = "read";
       markNavigation({ view: "article", space: nextSpace, slug: nextSlug, revision });
       if (focusTitle) {
@@ -899,7 +923,7 @@ export function KnowledgeApp({
       setSelectedRevision(revision);
       setSubMode("read");
       setStatusNotice("");
-      if (wasCreate) setPageTick(t => t + 1);
+      if (wasCreate || needsRetryAfterFailure) setPageTick(t => t + 1);
       pushUrl({ view: "article", space: nextSpace, page: nextSlug, revision });
     },
     [pushUrl, confirmDiscardDraft, markNavigation],
@@ -956,29 +980,37 @@ export function KnowledgeApp({
     if (!page) return;
     const targetSpace = page.space;
     const targetSlug = page.page;
+    const requestedSlug = activeNavRef.current.slug;
     const targetTitle = page.title;
     const startedRevision = activeNavRef.current.revision ?? null;
     const actionId = ++latestActionRef.current;
     setActionBusy(true);
     setPageError("");
+    setStatusNotice("");
     try {
       const res = await apiClient.archivePage(targetSpace, targetSlug, {
         base_revision: page.revision,
       });
       setListTick(t => t + 1);
-      if (!isSameActiveArticle(targetSpace, targetSlug, startedRevision)) return;
-      if (res?.page) setPage(res.page);
-      if (startedRevision !== null) {
-        skipNextArticleLoadKeyRef.current = `${targetSpace}/${targetSlug}/null`;
+      if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
+      if (res?.page) {
+        const nextPage =
+          !res.page.redirected_from && page.redirected_from
+            ? { ...res.page, redirected_from: page.redirected_from }
+            : res.page;
+        setPage(nextPage);
+      }
+      if (startedRevision !== null && (activeNavRef.current.revision ?? null) !== null) {
+        skipNextArticleLoadKeyRef.current = `${targetSpace}/${requestedSlug}/null`;
         setSelectedRevision(null);
         pushUrl(
-          { view: "article", space: targetSpace, page: targetSlug, revision: null },
+          { view: "article", space: targetSpace, page: requestedSlug, revision: null },
           { replace: true },
         );
       }
       setStatusNotice(`Archived "${targetTitle}".`);
     } catch (err) {
-      if (isSameActiveArticle(targetSpace, targetSlug, startedRevision)) {
+      if (isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) {
         pendingStatusErrorFocusRef.current = { actionId };
         setPageError(formatRefusalMessage(err, "The page was not archived."));
       }
@@ -994,11 +1026,13 @@ export function KnowledgeApp({
     if (isHistorical) return;
     const targetSpace = page.space;
     const targetSlug = page.page;
+    const requestedSlug = activeNavRef.current.slug;
     const targetTitle = page.title;
     const startedRevision = activeNavRef.current.revision ?? null;
     const actionId = ++latestActionRef.current;
     setActionBusy(true);
     setPageError("");
+    setStatusNotice("");
     try {
       const res = await apiClient.savePage(targetSpace, targetSlug, {
         title: page.title,
@@ -1008,20 +1042,26 @@ export function KnowledgeApp({
         base_revision: page.revision,
       });
       setListTick(t => t + 1);
-      if (!isSameActiveArticle(targetSpace, targetSlug, startedRevision)) return;
-      if (res?.page) setPage(res.page);
-      if (startedRevision !== null) {
-        skipNextArticleLoadKeyRef.current = `${targetSpace}/${targetSlug}/null`;
+      if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
+      if (res?.page) {
+        const nextPage =
+          !res.page.redirected_from && page.redirected_from
+            ? { ...res.page, redirected_from: page.redirected_from }
+            : res.page;
+        setPage(nextPage);
+      }
+      if (startedRevision !== null && (activeNavRef.current.revision ?? null) !== null) {
+        skipNextArticleLoadKeyRef.current = `${targetSpace}/${requestedSlug}/null`;
         setSelectedRevision(null);
         pushUrl(
-          { view: "article", space: targetSpace, page: targetSlug, revision: null },
+          { view: "article", space: targetSpace, page: requestedSlug, revision: null },
           { replace: true },
         );
       }
       setDirStatus("active");
       setStatusNotice(`Restored "${targetTitle}".`);
     } catch (err) {
-      if (isSameActiveArticle(targetSpace, targetSlug, startedRevision)) {
+      if (isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) {
         pendingStatusErrorFocusRef.current = { actionId };
         setPageError(formatRefusalMessage(err, "The page was not restored."));
       }
@@ -1039,6 +1079,7 @@ export function KnowledgeApp({
       const actionId = ++latestActionRef.current;
       setActionBusy(true);
       setPageError("");
+      setStatusNotice("");
       try {
         const res = await apiClient.revertPage(targetSpace, targetSlug, {
           revision: targetRevision,
@@ -1212,6 +1253,7 @@ export function KnowledgeApp({
     }
   }, []);
 
+  const redirectedFromSlug = String(page?.redirected_from || "").trim();
   const activeArticleRead =
     view === "article" &&
     subMode === "read" &&
@@ -1220,7 +1262,9 @@ export function KnowledgeApp({
     !pageNotFound &&
     Boolean(page) &&
     page.space === space &&
-    page.page === selectedSlug;
+    (page.page === selectedSlug ||
+      redirectedFromSlug === selectedSlug ||
+      redirectedFromSlug === `${space}/${selectedSlug}`);
   const designPanelOpen = activeArticleRead && designOpen && !pageIsSavedAsk;
   const askIsOpen = askMode === "open";
   const askIsDocked = askIsOpen && askDocked;
@@ -1616,7 +1660,10 @@ export function KnowledgeApp({
               onArchive={handleArchive}
               onRestore={handleRestore}
               onRevertToShown={handleRevert}
-              onRefresh={() => setPageTick(t => t + 1)}
+              onRefresh={() => {
+                setStatusNotice("");
+                setPageTick(t => t + 1);
+              }}
               onOpenProposals={() => handleSelectView("proposals")}
               onNoteAdded={updated => {
                 if (

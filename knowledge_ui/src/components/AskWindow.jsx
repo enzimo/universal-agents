@@ -27,6 +27,8 @@ import { parseMessageCitations } from "../workspace/viewContext.mjs";
 import { canMoveFocusFrom } from "../workspace/focus.mjs";
 
 const ASK_INPUT_MAX_HEIGHT_PX = 110;
+const FOCUSABLE_ELEMENT_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -714,7 +716,18 @@ export function AskWindow({
     if (typeof window === "undefined") return undefined;
     window.addEventListener("resize", syncSectionInfoLayout);
     return () => window.removeEventListener("resize", syncSectionInfoLayout);
-  }, [sectionInfoOpen, canShowSectionInfo, docked, showSentPreview, shareView, syncSectionInfoLayout]);
+  }, [
+    sectionInfoOpen,
+    canShowSectionInfo,
+    docked,
+    showSentPreview,
+    shareView,
+    activeSectionTitle,
+    sectionPinned,
+    blocksInView.length,
+    Boolean(selection?.text),
+    syncSectionInfoLayout,
+  ]);
 
   useEffect(() => {
     if (!sectionInfoOpen) {
@@ -749,10 +762,34 @@ export function AskWindow({
           sectionInfoBtnRef.current?.contains(target),
       );
     }
+    function findNextFocusableAfterTrigger() {
+      const container = windowRef.current;
+      const trigger = sectionInfoBtnRef.current;
+      if (!container || !trigger) return null;
+      const all = Array.from(container.querySelectorAll(FOCUSABLE_ELEMENT_SELECTOR)).filter(el => {
+        if (sectionInfoPopoverRef.current?.contains(el)) return false;
+        if (el.getAttribute("aria-hidden") === "true") return false;
+        if (trigger.getClientRects?.().length > 0 && el.getClientRects?.().length === 0) {
+          return false;
+        }
+        return true;
+      });
+      const idx = all.indexOf(trigger);
+      if (idx >= 0 && idx + 1 < all.length) {
+        return all[idx + 1];
+      }
+      return inputRef.current && inputRef.current.isConnected ? inputRef.current : null;
+    }
     function handleOutsideDismiss(event) {
       tabLeaving = false;
       if (isInsidePopupOrTrigger(event.target)) {
         return;
+      }
+      const targetEl = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+      const insideAsk = Boolean(windowRef.current?.contains(targetEl));
+      const isFocusableTarget = Boolean(targetEl?.closest?.(FOCUSABLE_ELEMENT_SELECTOR));
+      if (insideAsk && !isFocusableTarget) {
+        pendingFocusRef.current = "section-info-btn";
       }
       setSectionInfoOpen(false);
     }
@@ -774,7 +811,27 @@ export function AskWindow({
       setSectionInfoOpen(false);
     }
     function handleDocumentKeyDown(event) {
-      tabLeaving = event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey;
+      const isPlainTab =
+        event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey;
+      if (isPlainTab && sectionInfoPopoverRef.current?.contains(document.activeElement)) {
+        event.preventDefault();
+        event.stopPropagation();
+        tabLeaving = false;
+        if (event.shiftKey) {
+          pendingFocusRef.current = "section-info-btn";
+          setSectionInfoOpen(false);
+          return;
+        }
+        const nextEl = findNextFocusableAfterTrigger();
+        setSectionInfoOpen(false);
+        if (nextEl && typeof nextEl.focus === "function") {
+          nextEl.focus();
+        } else {
+          pendingFocusRef.current = "section-info-btn";
+        }
+        return;
+      }
+      tabLeaving = isPlainTab;
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
@@ -1976,6 +2033,7 @@ export function AskWindow({
           role="dialog"
           aria-modal="false"
           aria-labelledby="kb-ask-section-info-title"
+          aria-describedby="kb-ask-section-info-explanation"
           data-testid="ask-section-info-popover"
         >
           <div className="kb-ask-section-info-head">
@@ -1996,7 +2054,11 @@ export function AskWindow({
               Close
             </button>
           </div>
-          <p className="kb-ask-section-info-copy" data-testid="ask-section-info-explanation">
+          <p
+            id="kb-ask-section-info-explanation"
+            className="kb-ask-section-info-copy"
+            data-testid="ask-section-info-explanation"
+          >
             {sectionChip.explanation}
           </p>
           <p className="kb-ask-section-info-summary">

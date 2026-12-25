@@ -2028,6 +2028,7 @@ async function main() {
       const highContrast = document.documentElement.getAttribute("data-vl-contrast") === "high";
       return {
         role: pop?.getAttribute("role"),
+        describedBy: pop?.getAttribute("aria-describedby") || "",
         highContrast,
         backdropFilter: st?.backdropFilter || "",
         explanation: exp?.textContent || "",
@@ -2036,6 +2037,7 @@ async function main() {
       };
     });
     assert.equal(popupCheck.role, "dialog");
+    assert.equal(popupCheck.describedBy, "kb-ask-section-info-explanation", "PR-2: dialog must declare aria-describedby");
     if (popupCheck.highContrast) {
       assert.equal(popupCheck.backdropFilter, "none", "#382: high-contrast popover should use solid surface");
     } else {
@@ -2063,12 +2065,79 @@ async function main() {
     await page.mouse.click(iBox.x + iBox.width / 2, iBox.y + iBox.height / 2);
     await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
 
-    // C09: Tabbing past Close dismisses the popup without pulling focus back.
+    // C09 + PR-2: Tab from open popup closes it and lands on the exact next focusable control after i (never BODY);
+    // Shift+Tab closes it and returns focus to i (never ask-input); touch outside-tap on a non-focusable area inside Ask restores focus to i.
+    const expectedNextAfterI = await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      const trigger = document.querySelector('[data-testid="ask-chip-section-info-btn"]');
+      const focusables = Array.from(
+        win.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+      ).filter(el => el.getClientRects().length > 0 && !el.closest('[data-testid="ask-section-info-popover"]'));
+      const idx = focusables.indexOf(trigger);
+      const next = idx >= 0 ? focusables[idx + 1] : null;
+      window.__probeExpectedNextAfterI = next;
+      return next
+        ? {
+            tag: next.tagName,
+            testId: next.getAttribute("data-testid") || "",
+            className: next.className || "",
+            text: (next.textContent || "").trim().slice(0, 40),
+          }
+        : null;
+    });
+    assert.ok(expectedNextAfterI, "Expected a focusable control after ask-chip-section-info-btn inside Ask");
+
     await page.locator('[data-testid="ask-chip-section-info-btn"]').focus();
     await page.keyboard.press("Enter");
     await page.waitForSelector('[data-testid="ask-section-info-popover"]');
     await page.keyboard.press("Tab");
     await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+    const afterTab = await page.evaluate(() => ({
+      tag: document.activeElement?.tagName || "",
+      testId: document.activeElement?.getAttribute?.("data-testid") || "",
+      className: document.activeElement?.className || "",
+      text: (document.activeElement?.textContent || "").trim().slice(0, 40),
+      matchesExpected: document.activeElement === window.__probeExpectedNextAfterI,
+      insideAsk: Boolean(document.querySelector('[data-testid="ask-window"]')?.contains(document.activeElement)),
+    }));
+    assert.notEqual(afterTab.tag, "BODY", "PR-2: Tab out of section info popup must not drop focus to BODY");
+    assert.equal(afterTab.insideAsk, true, `PR-2: Tab out of popup should land on next control in Ask, got ${JSON.stringify(afterTab)}`);
+    assert.equal(
+      afterTab.matchesExpected,
+      true,
+      `PR-2: forward Tab must move to exact next control after i (${JSON.stringify(expectedNextAfterI)}), got ${JSON.stringify(afterTab)}`,
+    );
+
+    await page.locator('[data-testid="ask-chip-section-info-btn"]').focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    await page.keyboard.press("Shift+Tab");
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "ask-chip-section-info-btn",
+      "PR-2: Shift+Tab out of section info popup must return focus to i trigger",
+    );
+
+    await page.click('[data-testid="ask-chip-section-info-btn"]');
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    await page.evaluate(() => {
+      const target = document.querySelector(".kb-ask-ctx-heading");
+      target?.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerType: "touch",
+          isPrimary: true,
+        }),
+      );
+    });
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "ask-chip-section-info-btn",
+      "PR-2: touch outside-tap on non-focusable area inside Ask must restore focus to i instead of dropping to BODY",
+    );
 
     // C03: At 380px Ask window height with What's sent open, AND at narrow touch viewport (390x780),
     // popup and Close button stay completely inside the Ask window.

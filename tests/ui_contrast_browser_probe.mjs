@@ -267,40 +267,74 @@ async function runDocsLinks(baseUrl) {
       await page.waitForTimeout(100);
 
       const fallbackRgb = colorMode === "dark" ? [0, 112, 7, 1] : [248, 250, 247, 1];
+      const measureElement = async (loc, label, state) => {
+        // Wait for MkDocs Material's 125ms-250ms color/opacity transitions to settle before sampling.
+        await page.waitForTimeout(300);
+        const res = await loc.evaluate(
+          (el, { fb, helper }) => {
+            eval(helper);
+            const st = getComputedStyle(el);
+            const bg = effectiveBackground(el, fb);
+            const fg = composite(parseRgb(st.color), bg);
+            return {
+              text: el.textContent?.trim() || "",
+              color: st.color,
+              ratio: contrastRatio(fg, bg),
+            };
+          },
+          { fb: fallbackRgb, helper: HELPER_SCRIPT },
+        );
+        assert.ok(
+          res.ratio >= 4.5,
+          `Docs [${colorMode}/${state}] ${label} (${res.text}) contrast ${res.ratio.toFixed(2)}:1 < 4.5:1 (color=${res.color})`,
+        );
+        results[colorMode][`${label}_${state}`] = Number(res.ratio.toFixed(2));
+      };
+
       const selectors = [
-        ["plain_link", ".md-typeset a[href]:not(.headerlink):not(:has(code))"],
-        ["code_link", ".md-typeset a[href]:not(.headerlink) code"],
+        ["plain_link", ".md-typeset a[href]:not(.headerlink):not(:has(code))", null],
+        ["code_link", ".md-typeset a[href]:not(.headerlink):has(code)", "code"],
       ];
-      for (const [label, sel] of selectors) {
-        const loc = page.locator(sel).first();
-        await loc.waitFor();
-        for (const state of ["rest", "hover"]) {
-          if (state === "hover") {
-            await loc.hover();
-          } else {
-            await page.mouse.move(2, 2);
-          }
-          const res = await loc.evaluate(
-            (el, { fb, helper }) => {
-              eval(helper);
-              const st = getComputedStyle(el);
-              const bg = effectiveBackground(el, fb);
-              const fg = composite(parseRgb(st.color), bg);
-              return {
-                text: el.textContent?.trim() || "",
-                color: st.color,
-                ratio: contrastRatio(fg, bg),
-              };
-            },
-            { fb: fallbackRgb, helper: HELPER_SCRIPT },
-          );
-          assert.ok(
-            res.ratio >= 4.5,
-            `Docs [${colorMode}/${state}] ${label} (${res.text}) contrast ${res.ratio.toFixed(2)}:1 < 4.5:1 (color=${res.color})`,
-          );
-          results[colorMode][`${label}_${state}`] = Number(res.ratio.toFixed(2));
-        }
+      for (const [label, anchorSel, childSel] of selectors) {
+        const anchorLoc = page.locator(anchorSel).first();
+        await anchorLoc.waitFor();
+        const targetLoc = childSel ? anchorLoc.locator(childSel).first() : anchorLoc;
+        await page.mouse.move(2, 2);
+        await page.evaluate(() => document.activeElement?.blur?.());
+        await measureElement(targetLoc, label, "rest");
+
+        await anchorLoc.hover();
+        await measureElement(targetLoc, label, "hover");
+
+        await page.mouse.move(2, 2);
+        await anchorLoc.focus();
+        await measureElement(targetLoc, label, "focus");
+
+        // Trigger keyboard focus-visible modality via real Tab, then focus the anchor and assert :focus-visible matches.
+        await page.keyboard.press("Tab");
+        await anchorLoc.focus();
+        const matchesFocusVisible = await anchorLoc.evaluate(el => el.matches(":focus-visible"));
+        assert.equal(
+          matchesFocusVisible,
+          true,
+          `Docs [${colorMode}] ${label} must match :focus-visible during keyboard focus check`,
+        );
+        await measureElement(targetLoc, label, "focus_visible");
       }
+
+      // PR-1: Verify .headerlink:focus and sidebar .md-nav__link:hover/:focus meet WCAG AA (>= 4.5:1).
+      const headerLink = page.locator(".md-typeset .headerlink").first();
+      await headerLink.waitFor();
+      await headerLink.focus();
+      await measureElement(headerLink, "headerlink", "focus");
+
+      const navLink = page.locator(".md-sidebar--primary .md-nav__link[href]").first();
+      await navLink.waitFor();
+      await navLink.hover();
+      await measureElement(navLink, "sidebar_nav_link", "hover");
+      await page.mouse.move(2, 2);
+      await navLink.focus();
+      await measureElement(navLink, "sidebar_nav_link", "focus");
 
       // 2. Dynamic /docs/skills/ page using user_docs/assets/styles.css.
       await page.goto(`${baseUrl}/docs/skills/`, { waitUntil: "load" });

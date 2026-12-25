@@ -793,6 +793,7 @@ test("#381 (C04/C05/C13/C15/C16): zero disabled button styles rely on lowered op
   const ALLOWED_NON_BUTTON_DISABLED_SELECTORS = [
     ".single-range:disabled",
     ".toggle input:disabled + span",
+    ".agent-row.is-locked .toggle",
   ];
 
   // Split selector lists at top-level commas (outside parentheses) so allow-list checks apply per selector (C15).
@@ -839,6 +840,9 @@ test("#381 (C04/C05/C13/C15/C16): zero disabled button styles rely on lowered op
       for (const singleSel of splitSelectors(block.selector)) {
         if (
           !singleSel.includes(":disabled") &&
+          !singleSel.includes("[disabled]") &&
+          !singleSel.includes('aria-disabled="true"') &&
+          !singleSel.includes(".is-locked") &&
           !singleSel.includes("is-action-pending") &&
           !singleSel.includes("channel-item.is-unavailable")
         ) {
@@ -886,7 +890,21 @@ test("#381 (C04/C05/C13/C15/C16): zero disabled button styles rely on lowered op
   assert.equal(vlCanvasBtnDisabled.background, "var(--vl-surface)");
   assert.equal(vlCanvasBtnDisabled.color, "var(--vl-muted)");
 
-  // C13: Locked /knowledge preference switch uses full opacity with muted strong text and non-accent outlined track.
+  // C13 + PR-6: Locked /knowledge preference switch uses full opacity (1) with muted strong text and non-accent outlined track.
+  const lockedSwitchRoot = extractDeclarations(
+    findBlock(
+      wsBlocks,
+      b =>
+        b.selector.includes(".kb-pref-switch:disabled") &&
+        b.selector.includes('.kb-pref-switch[aria-disabled="true"]') &&
+        b.selector.includes(".kb-pref-switch.is-locked") &&
+        !b.selector.includes(".kb-pref-switch-copy") &&
+        !b.selector.includes(".kb-pref-switch-track"),
+      "workspace.css locked pref switch root",
+    ).body,
+  );
+  assert.equal(lockedSwitchRoot.opacity, "1");
+
   const lockedSwitchTrack = extractDeclarations(
     findBlock(
       wsBlocks,
