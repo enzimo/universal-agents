@@ -15,20 +15,9 @@ import {
   resolveArticleHashTarget,
 } from "../workspace/renderRuntime.mjs";
 import { formatRefusalMessage } from "../workspace/proposals.mjs";
+import { canMoveFocusFrom } from "../workspace/focus.mjs";
 import { extractArticleSelection } from "../workspace/viewContext.mjs";
 import { ReviewFlagList } from "./DiffBlock.jsx";
-
-function canMoveFocusFrom(allowedElements = []) {
-  if (typeof document === "undefined") return false;
-  const active = document.activeElement;
-  if (!active || active === document.body || active === document.documentElement) {
-    return true;
-  }
-  if (!active.isConnected) {
-    return true;
-  }
-  return allowedElements.some(el => Boolean(el) && (active === el || el.contains?.(active)));
-}
 
 export function ArticleReader({
   page,

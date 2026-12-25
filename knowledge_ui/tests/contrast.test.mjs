@@ -445,6 +445,31 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
   assert.equal(chipsDecls.padding, "4px", "F5: .kb-ask-chips must leave room for focus outlines");
   assert.equal(chipsDecls.margin, "-4px", "F5: .kb-ask-chips must offset focus padding cleanly");
 
+  // #382 (C03): Circular info button + frosted section-context popup bounded inside Ask window.
+  const infoBtnDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-info-btn", ".kb-ask-info-btn").body,
+  );
+  assert.equal(infoBtnDecls["border-radius"], "50%");
+  assert.equal(infoBtnDecls.background, "var(--kb-surface)");
+  assert.equal(infoBtnDecls.color, "var(--kb-ink)");
+
+  const infoPopoverDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-section-info-popover", ".kb-ask-section-info-popover").body,
+  );
+  assert.equal(infoPopoverDecls.position, "absolute");
+  assert.equal(infoPopoverDecls["overflow-y"], "auto");
+  assert.ok(infoPopoverDecls["max-height"]?.includes("calc(100%"), "C03: popover must clamp height inside Ask window");
+  assert.ok(infoPopoverDecls["backdrop-filter"]?.includes("blur("), "#382: popover must use frosted backdrop-filter");
+  const hcInfoPopoverDecls = extractDeclarations(
+    findBlock(
+      blocks,
+      b => b.selector === ':root[data-vl-contrast="high"] .kb-ask-section-info-popover',
+      "high-contrast section info popover",
+    ).body,
+  );
+  assert.equal(hcInfoPopoverDecls.background, "var(--kb-surface)");
+  assert.equal(hcInfoPopoverDecls["backdrop-filter"], "none");
+
   const vlCompDecls = extractDeclarations(
     findBlock(
       blocks,

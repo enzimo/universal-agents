@@ -1009,16 +1009,72 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
         "F11: activating Send button must return focus to ask-input",
       );
 
-      // A6 + F3: Section chip states (following, from selection, locked with icon, sharing off) + pin toggle.
+      // A6 + F3 + #382 (C03): Section chip states (following, from selection, locked with icon, sharing off)
+      // use a circular i button + frosted dialog popover rather than a hover-only title tooltip.
       const chip = doc.querySelector('[data-testid="ask-chip-section"]');
+      const infoBtn = doc.querySelector('[data-testid="ask-chip-section-info-btn"]');
       assert.equal(chip.textContent, "Section: Overview · Follows scrolling");
-      assert.equal(
-        chip.getAttribute("title"),
-        "The agent gets the section you're reading. Click to lock it to this section.",
-      );
+      assert.equal(chip.getAttribute("title"), null, "#382: section chip must not rely on native title tooltip");
       assert.equal(chip.getAttribute("aria-pressed"), "false");
       assert.equal(chip.disabled, false);
       assert.equal(doc.querySelector('[data-testid="ask-chip-section-lock-icon"]'), null);
+      assert.ok(infoBtn, "#382: expected circular i info button beside section chip");
+      assert.equal(infoBtn.getAttribute("aria-label"), "About section context");
+      assert.equal(infoBtn.getAttribute("aria-haspopup"), "dialog");
+      assert.equal(infoBtn.getAttribute("aria-expanded"), "false");
+      assert.equal(infoBtn.getAttribute("aria-controls"), "kb-ask-section-info-popover");
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
+
+      // Opening the i popover focuses its Close button and shows the Following explanation.
+      await act(async () => {
+        infoBtn.click();
+      });
+      assert.equal(infoBtn.getAttribute("aria-expanded"), "true");
+      const popover = doc.querySelector('[data-testid="ask-section-info-popover"]');
+      assert.ok(popover);
+      assert.equal(popover.getAttribute("role"), "dialog");
+      assert.equal(popover.getAttribute("aria-labelledby"), "kb-ask-section-info-title");
+      assert.match(
+        doc.querySelector('[data-testid="ask-section-info-explanation"]').textContent,
+        /section you're reading/i,
+      );
+      const closeBtn = doc.querySelector('[data-testid="ask-section-info-close-btn"]');
+      assert.equal(doc.activeElement, closeBtn, "#382: opening popover should focus its Close button");
+
+      // C03: pointerdown + click on the open i button must toggle it CLOSED (never reopen).
+      await act(async () => {
+        infoBtn.dispatchEvent(new env.dom.window.MouseEvent("mousedown", { bubbles: true }));
+        infoBtn.click();
+      });
+      assert.equal(
+        doc.querySelector('[data-testid="ask-section-info-popover"]'),
+        null,
+        "C03: second press on open i button must close the popover",
+      );
+      assert.equal(doc.activeElement, infoBtn, "C03: toggling i closed keeps focus on i button");
+
+      // Re-open, then dismiss with Escape: closes popover, returns focus to i, and prevents default so Ask does not minimize.
+      await act(async () => {
+        infoBtn.click();
+      });
+      assert.ok(doc.querySelector('[data-testid="ask-section-info-popover"]'));
+      const escEv = new KeyEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-section-info-close-btn"]').dispatchEvent(escEv);
+      });
+      assert.equal(escEv.defaultPrevented, true, "#382: Escape on section popover must prevent Ask minimize");
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
+      assert.equal(doc.activeElement, infoBtn, "#382: Escape must return focus to i trigger");
+
+      // Close button also returns focus to i trigger.
+      await act(async () => {
+        infoBtn.click();
+      });
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-section-info-close-btn"]').click();
+      });
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
+      assert.equal(doc.activeElement, infoBtn, "#382: Close button must return focus to i trigger");
 
       // F3: Active text selection shows 'From your selection' with aria-pressed=false; clicking still locks.
       await linux.renderWith({
@@ -1032,12 +1088,19 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       });
       const selChip = doc.querySelector('[data-testid="ask-chip-section"]');
       assert.equal(selChip.textContent, "Section: Overview · From your selection");
-      assert.equal(
-        selChip.getAttribute("title"),
-        "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.",
-      );
+      assert.equal(selChip.getAttribute("title"), null);
       assert.equal(selChip.getAttribute("aria-pressed"), "false");
       assert.equal(doc.querySelector('[data-testid="ask-chip-section-lock-icon"]'), null);
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      assert.match(
+        doc.querySelector('[data-testid="ask-section-info-explanation"]').textContent,
+        /text you selected/i,
+      );
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-section-info-close-btn"]').click();
+      });
 
       await act(async () => {
         selChip.click();
@@ -1055,21 +1118,46 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       });
       const lockedChip = doc.querySelector('[data-testid="ask-chip-section"]');
       assert.equal(lockedChip.textContent, "Section: Overview · Locked");
-      assert.equal(
-        lockedChip.getAttribute("title"),
-        "Locked to this section while you scroll. Click to follow your scrolling again.",
-      );
+      assert.equal(lockedChip.getAttribute("title"), null);
       assert.equal(lockedChip.getAttribute("aria-pressed"), "true");
       assert.equal(lockedChip.disabled, false);
       const lockIcon = doc.querySelector('[data-testid="ask-chip-section-lock-icon"]');
       assert.ok(lockIcon, "Locked section chip must render lock icon");
       assert.equal(lockIcon.getAttribute("aria-hidden"), "true");
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      assert.match(
+        doc.querySelector('[data-testid="ask-section-info-explanation"]').textContent,
+        /Locked to this section/i,
+      );
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-section-info-close-btn"]').click();
+      });
 
       await linux.renderWith({ sectionPinned: true, shareView: false });
       const offChip = doc.querySelector('[data-testid="ask-chip-section"]');
-      assert.equal(offChip.getAttribute("title"), "View sharing is off");
+      const offInfoBtn = doc.querySelector('[data-testid="ask-chip-section-info-btn"]');
+      assert.equal(offChip.getAttribute("title"), null);
       assert.equal(offChip.disabled, true);
       assert.equal(offChip.getAttribute("aria-pressed"), "true");
+      assert.equal(offInfoBtn.disabled, false, "#382: i button stays enabled when View sharing is off");
+      await act(async () => {
+        offInfoBtn.click();
+      });
+      assert.match(
+        doc.querySelector('[data-testid="ask-section-info-explanation"]').textContent,
+        /View sharing is off/i,
+      );
+
+      // C03: If the active section disappears while the popover is open, it closes and falls back focus to composer.
+      await linux.renderWith({ activeSectionSlug: "", sectionTitles: {}, shareView: true });
+      assert.equal(doc.querySelector('[data-testid="ask-section-info-popover"]'), null);
+      assert.equal(
+        doc.activeElement,
+        doc.querySelector('[data-testid="ask-input"]'),
+        "C03: losing section trigger while popover is open must fall back focus to ask-input",
+      );
     } finally {
       await linux.unmount();
       globalThis.ResizeObserver = origResizeObserver;
@@ -1170,7 +1258,7 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
 
   let nextReadDeferred = null;
   let nextArchiveDeferred = null;
-  let failNextRead = false;
+  let failNextRead = "";
   let failNextArchive = false;
 
   const apiClient = {
@@ -1192,10 +1280,16 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
         return d.promise;
       }
       if (failNextRead) {
-        failNextRead = false;
-        const err = new Error("Not found");
-        err.status = 404;
-        err.code = "not_found";
+        const mode = failNextRead;
+        failNextRead = "";
+        if (mode === "not_found") {
+          const err = new Error("Not found");
+          err.status = 404;
+          err.code = "not_found";
+          throw err;
+        }
+        const err = new Error("Temporary server error");
+        err.status = 503;
         throw err;
       }
       const base = pagesByKey[key];
@@ -1442,7 +1536,7 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
     await act(async () => {
       doc.querySelector('[data-testid="ask-history-btn"]').click();
     });
-    failNextRead = true;
+    failNextRead = "not_found";
     await act(async () => {
       doc.querySelector('[data-testid="ask-history-item"]').click();
     });
@@ -1512,7 +1606,7 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       doc.querySelector('[data-testid="restore-page-btn"]').click();
     });
 
-    // 9. C02: Failed Archive unmounts ArticleReader and focuses Retry in error banner (not body).
+    // 9. C02 + C07: Failed Archive unmounts ArticleReader and focuses Retry; pressing Retry handles both failed and successful reloads.
     const archiveBtnForFail = doc.querySelector('[data-testid="archive-page-btn"]');
     archiveBtnForFail.focus();
     await act(async () => {
@@ -1528,6 +1622,101 @@ test("#374/#368 (C01/C02): KnowledgeApp defers History heading focus across load
       doc.activeElement,
       retryBtn,
       "C02: failed Archive must move focus to Retry button instead of body",
+    );
+
+    // C07: Pressing Retry when reload fails again keeps focus on Retry.
+    failNextRead = "error";
+    await act(async () => {
+      retryBtn.click();
+    });
+    const retryBtnAgain = doc.querySelector('[data-testid="page-error-retry-btn"]');
+    assert.ok(retryBtnAgain, "Expected Retry button after failed retry reload");
+    assert.equal(
+      doc.activeElement,
+      retryBtnAgain,
+      "C07: failed Retry reload must restore focus to Retry button",
+    );
+
+    // C07: Pressing Retry when reload succeeds moves focus to article-title.
+    await act(async () => {
+      retryBtnAgain.click();
+    });
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="article-title"]'),
+      "C07: successful Retry reload must move focus to article-title",
+    );
+
+    // 10. C06: Archive, Restore, and failed Archive while URL pins &revision=<current>.
+    const currentHomeRev = pagesByKey["team/home"].revision;
+    await act(async () => {
+      env.dom.window.history.pushState(null, "", `/knowledge?space=team&page=home&revision=${currentHomeRev}`);
+      env.dom.window.dispatchEvent(new env.dom.window.Event("popstate"));
+    });
+    assert.doesNotMatch(
+      doc.querySelector('[data-testid="article-reader"]').textContent,
+      /Viewing historical revision/,
+    );
+    const revArchiveBtn = doc.querySelector('[data-testid="archive-page-btn"]');
+    assert.ok(revArchiveBtn, "Expected Archive button when URL pins current revision");
+    revArchiveBtn.focus();
+    await act(async () => {
+      revArchiveBtn.click();
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    const revRestoreBtn = doc.querySelector('[data-testid="restore-page-btn"]');
+    assert.ok(revRestoreBtn, "C06: Archive with &revision=<current> must show Restore button");
+    assert.equal(
+      doc.activeElement,
+      revRestoreBtn,
+      "C06: Archive with &revision=<current> must move focus to Restore button",
+    );
+    assert.match(statusLive.textContent, /Archived "Team Home"\./);
+    assert.equal(
+      new URL(env.dom.window.location.href).searchParams.get("revision"),
+      null,
+      "C06: Archive must clear stale revision query parameter from URL",
+    );
+
+    // Pin the newly created archived revision in the URL and verify Restore works too.
+    const archivedHomeRev = pagesByKey["team/home"].revision;
+    await act(async () => {
+      env.dom.window.history.pushState(null, "", `/knowledge?space=team&page=home&revision=${archivedHomeRev}`);
+      env.dom.window.dispatchEvent(new env.dom.window.Event("popstate"));
+    });
+    const pinnedRestoreBtn = doc.querySelector('[data-testid="restore-page-btn"]');
+    pinnedRestoreBtn.focus();
+    await act(async () => {
+      pinnedRestoreBtn.click();
+    });
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="archive-page-btn"]'),
+      "C06: Restore with &revision=<current> must move focus to Archive button",
+    );
+    assert.match(statusLive.textContent, /Restored "Team Home"\./);
+
+    // Failed Archive while URL pins &revision=<current> shows error banner and focuses Retry.
+    const nextCurrentRev = pagesByKey["team/home"].revision;
+    await act(async () => {
+      env.dom.window.history.pushState(null, "", `/knowledge?space=team&page=home&revision=${nextCurrentRev}`);
+      env.dom.window.dispatchEvent(new env.dom.window.Event("popstate"));
+    });
+    const revFailArchiveBtn = doc.querySelector('[data-testid="archive-page-btn"]');
+    revFailArchiveBtn.focus();
+    await act(async () => {
+      revFailArchiveBtn.click();
+    });
+    failNextArchive = true;
+    await act(async () => {
+      doc.querySelector('[data-testid="archive-page-btn"]').click();
+    });
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="page-error-retry-btn"]'),
+      "C06: failed Archive with &revision=<current> must show error banner and focus Retry",
     );
   } finally {
     await act(async () => {

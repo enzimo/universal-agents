@@ -510,11 +510,13 @@ to the classic view.
     chip labeled **Section: \<title\> · Follows scrolling** when following,
     **Section: \<title\> · From your selection** while a text selection holds
     the section, or **Section: \<title\> · Locked** with a lock icon when
-    locked, with one-line tooltips explaining what clicking or clearing the
-    selection does, ellipsis truncation so long headings never widen the
-    window, and inner padding on the chip row so keyboard focus outlines are
-    never clipped; visible block chips; and a removable selection chip kept
-    highlighted via the CSS Custom Highlight API), a **Share my view** switch,
+    locked, paired with a circular `i` information button that opens a frosted
+    explanation popup with accessible close, Escape dismissal, and focus return
+    (no hover-only `title` tooltip), ellipsis truncation so long headings never
+    widen the window, and inner padding on the chip row so keyboard focus
+    outlines are never clipped; visible block chips; and a removable selection
+    chip kept highlighted via the CSS Custom Highlight API), a **Share my view**
+    switch,
     a **What's sent** JSON preview, quick actions (**Explain this**,
     **Summarize**, **Find sources**, **Suggest an edit**), and a persisted
     **Sent with** stamp on each sent message that survives page reload.
