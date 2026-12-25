@@ -410,7 +410,7 @@ def test_docs_links_meet_wcag_aa_in_light_and_dark_modes(tmp_path: Path) -> None
     # 3. Verify built MkDocs site ships the updated extra.css.
     site_dir = _build_docs_site(tmp_path)
     built_extra = (site_dir / "assets" / "extra.css").read_text(encoding="utf-8")
-    assert "--ua-doc-link: #8bc8d7;" in built_extra
+    assert "--ua-doc-link: #8fc7e8;" in built_extra
     assert "color: var(--ua-doc-link);" in built_extra
     assert "body .md-typeset a code" in built_extra
 
