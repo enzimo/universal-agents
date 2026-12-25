@@ -6751,3 +6751,971 @@ async def test_workspace_archiving_last_thread_keeps_objectives_tasks_control_an
         )
         assert beta_ctrl.status == 409
         assert (await beta_ctrl.json())["code"] == "no_thread"
+
+
+def _loads_no_duplicate_keys(raw: str) -> object:
+    """Parse JSON while failing on duplicate object keys."""
+
+    def _pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise AssertionError(f"Duplicate JSON key in docs/workspace-api.md: {key!r}")
+            result[key] = value
+        return result
+
+    return json.loads(raw, object_pairs_hook=_pairs_hook)
+
+
+def _parse_workspace_api_doc_examples(
+    doc_text: str,
+) -> tuple[dict[str, object], dict[str, object], dict[str, tuple[str | None, str, dict[str, object]]]]:
+    """Extract error, REST, and SSE examples from docs/workspace-api.md."""
+    import re
+
+    endpoint_re = re.compile(r"^- `((?:GET|POST|PATCH|DELETE) /api/workspace/[^`]+)`")
+    sub_variant_re = re.compile(r"^\s+- \*\*([^*]+):\*\*")
+    sse_heading_re = re.compile(r"^#### `([^`]+)`(?:\s*\(([^)]+)\))?")
+
+    error_examples: dict[str, object] = {}
+    rest_examples: dict[str, object] = {}
+    sse_examples: dict[str, tuple[str | None, str, dict[str, object]]] = {}
+
+    lines = doc_text.splitlines()
+    in_sse_section = False
+    current_section = ""
+    current_endpoint = ""
+    current_variant = ""
+    current_sse_key = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if line.startswith("## "):
+            current_section = stripped
+        if line.startswith("### Complete SSE Event Examples"):
+            in_sse_section = True
+            current_endpoint = ""
+            current_variant = ""
+        elif not in_sse_section:
+            ep_match = endpoint_re.match(line)
+            if ep_match:
+                current_endpoint = ep_match.group(1)
+                current_variant = ""
+            elif current_endpoint.startswith("PATCH /api/workspace/sessions/"):
+                sub_match = sub_variant_re.match(line)
+                if sub_match:
+                    current_variant = sub_match.group(1).strip().lower()
+        else:
+            sse_match = sse_heading_re.match(line)
+            if sse_match:
+                ev_name = sse_match.group(1)
+                ev_qual = sse_match.group(2)
+                current_sse_key = f"{ev_name} ({ev_qual})" if ev_qual else ev_name
+
+        if stripped == "```json":
+            buf: list[str] = []
+            i += 1
+            while i < len(lines) and lines[i].strip() != "```":
+                buf.append(lines[i])
+                i += 1
+            parsed = _loads_no_duplicate_keys("\n".join(buf))
+            if current_section == "## Error format":
+                error_examples["error_envelope"] = parsed
+            elif current_endpoint:
+                key = (
+                    f"{current_endpoint} ({current_variant})"
+                    if current_variant
+                    else current_endpoint
+                )
+                assert key not in rest_examples, f"Duplicate REST doc example key: {key}"
+                rest_examples[key] = parsed
+        elif in_sse_section and stripped == "```text":
+            buf = []
+            i += 1
+            while i < len(lines) and lines[i].strip() != "```":
+                buf.append(lines[i])
+                i += 1
+            ev_id: str | None = None
+            ev_type = ""
+            data_lines: list[str] = []
+            for frame_line in buf:
+                if frame_line.startswith("id: "):
+                    ev_id = frame_line[4:].strip()
+                elif frame_line.startswith("event: "):
+                    ev_type = frame_line[7:].strip()
+                elif frame_line.startswith("data: "):
+                    data_lines.append(frame_line[6:])
+            parsed_data = _loads_no_duplicate_keys("\n".join(data_lines))
+            assert isinstance(parsed_data, dict)
+            assert current_sse_key not in sse_examples, f"Duplicate SSE example: {current_sse_key}"
+            sse_examples[current_sse_key] = (ev_id, ev_type, parsed_data)
+        i += 1
+
+    return error_examples, rest_examples, sse_examples
+
+
+def _assert_same_json_shape(
+    doc_val: object,
+    real_val: object,
+    *,
+    path: str,
+) -> None:
+    """Recursively verify documented JSON has the exact same keys and value kinds as a real reply."""
+
+    if isinstance(doc_val, dict) and isinstance(real_val, dict):
+        doc_keys = set(doc_val.keys())
+        real_keys = set(real_val.keys())
+        assert doc_keys == real_keys, (
+            f"Key mismatch at {path}: missing_in_doc={sorted(real_keys - doc_keys)}, "
+            f"extra_in_doc={sorted(doc_keys - real_keys)}"
+        )
+        for key in sorted(doc_keys):
+            _assert_same_json_shape(doc_val[key], real_val[key], path=f"{path}.{key}")
+        return
+
+    if isinstance(doc_val, list) and isinstance(real_val, list):
+        if doc_val and real_val:
+            for idx, doc_item in enumerate(doc_val):
+                sample_real = real_val[idx] if idx < len(real_val) else real_val[0]
+                _assert_same_json_shape(doc_item, sample_real, path=f"{path}[{idx}]")
+        return
+
+    if doc_val is None or real_val is None:
+        return
+
+    if isinstance(doc_val, bool) or isinstance(real_val, bool):
+        assert type(doc_val) is type(real_val), f"Type mismatch at {path}: {type(doc_val)} vs {type(real_val)}"
+        return
+
+    if isinstance(doc_val, (int, float)) and isinstance(real_val, (int, float)):
+        return
+
+    assert type(doc_val) is type(real_val), (
+        f"Type mismatch at {path}: doc={type(doc_val).__name__}, real={type(real_val).__name__}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_api_docs_examples_match_real_handlers_and_models(
+    tmp_path: Path,
+) -> None:
+    """Every REST and SSE example in docs/workspace-api.md matches real handlers, models, and views (C45)."""
+
+    from datetime import timezone
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from access_catalog.catalog import load_catalog
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
+    from access_control.inbox import StoredAccessInbox
+    from access_control.requests import AccessRequests
+    from assistant_gateway.access_inbox import (
+        GatewayAccessInbox,
+        GatewayAccessInboxSettings,
+        _CHANGE_CHOICE_TO_STATUS,
+    )
+    from assistant_gateway.access_setup import MembershipRoles
+    from assistant_gateway.application import website_tasks
+    from assistant_gateway.application.access_map_ports import ACCESS_MAP_VIEWS
+    from assistant_gateway.application.route_context import GatewayRouteContextV1
+    from assistant_gateway.application.website_application import (
+        WebObjectiveControlResultV1,
+        WebObjectiveV1,
+        WebTaskControlRequestV1,
+        WebTaskListRequestV1,
+        WebTaskListV1,
+        WebTaskV1,
+    )
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessNoticeKind,
+        AccessNoticeV1,
+        AccessRequestStatus,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+    from storage.change_cases import ChangeCaseRecord
+    from storage.change_ledger import CaseState, ChangeRecordKind
+    from tests.access_workflow_support import BINARY, storage_settings
+    from tests.cedar_test_support import CEDAR_BINARY
+    from tests.shared_test_doubles import RecordingProtocol1Work
+    from tests.test_gateway_website_app import (
+        InternalWebsiteInteractiveApp,
+        _StatefulFakeGateway,
+        _config,
+    )
+
+    if not CEDAR_BINARY.exists():
+        pytest.skip(f"Cedar authorizer binary not built at {CEDAR_BINARY}")
+
+    doc_path = Path(__file__).resolve().parents[1] / "docs" / "workspace-api.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+    error_examples, rest_examples, sse_examples = _parse_workspace_api_doc_examples(doc_text)
+
+    expected_rest_keys = {
+        "POST /api/workspace/auth",
+        "GET /api/workspace/session",
+        "POST /api/workspace/logout",
+        "GET /api/workspace/inbox",
+        "GET /api/workspace/inbox/counts",
+        "GET /api/workspace/inbox/requests/{request_id}",
+        "POST /api/workspace/inbox/requests/{request_id}/decision",
+        "POST /api/workspace/inbox/notices/read",
+        "GET /api/workspace/access-map",
+        "GET /api/workspace/sessions",
+        "GET /api/workspace/sessions?view=archived",
+        "POST /api/workspace/sessions",
+        "PATCH /api/workspace/sessions/{session_id} (rename)",
+        "PATCH /api/workspace/sessions/{session_id} (placement)",
+        "PATCH /api/workspace/sessions/{session_id} (concurrent execution switch)",
+        "POST /api/workspace/sessions/{session_id}/archive",
+        "POST /api/workspace/sessions/{session_id}/restore",
+        "GET /api/workspace/sessions/{session_id}/messages",
+        "GET /api/workspace/sessions/{session_id}/live-progress",
+        "POST /api/workspace/chat",
+        "GET /api/workspace/objectives",
+        "POST /api/workspace/objectives/{objective_id}/control",
+        "GET /api/workspace/tasks",
+        "POST /api/workspace/tasks/control",
+    }
+    expected_sse_keys = {
+        "ready",
+        "thread.message",
+        "thread.status",
+        "inbox.request",
+        "inbox.decision",
+        "inbox.notices",
+        "objective.updated (upserted)",
+        "objective.updated (removed)",
+        "task.updated (active)",
+        "task.updated (agent departed / removed)",
+        "resync",
+        "cursor_reset_required",
+        "unauthorized",
+    }
+    assert set(rest_examples.keys()) == expected_rest_keys
+    assert set(sse_examples.keys()) == expected_sse_keys
+    assert error_examples["error_envelope"] == {
+        "status": "error",
+        "code": "<stable_code>",
+        "message": "<human-readable explanation>",
+    }
+
+    # Verify documented status enums and access-map views match real code.
+    for req_status in AccessRequestStatus:
+        assert f"`{req_status.value}`" in doc_text
+    for view_name in ACCESS_MAP_VIEWS:
+        assert view_name in doc_text
+    assert "view=agents|people|tools|files" in doc_text
+    change_statuses = (
+        {"waiting", "sending"}
+        | set(_CHANGE_CHOICE_TO_STATUS.values())
+        | {s.value for s in CaseState if s not in {CaseState.OPEN, CaseState.ASKED}}
+    )
+    for change_status in change_statuses:
+        assert f"`{change_status}`" in doc_text
+
+    # Compose real GatewayAccessInbox (real Cedar + SQLite), real website_tasks, and real website app.
+    config = _config(tmp_path)
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    config.interactive_apps.internal_website.workspace_api.enabled = True
+    store, identity_svc, _web_id, _clock = _identity_stack(tmp_path)
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    tok_alpha = identity_svc.issue_web_token(canonical_user_id="user_alpha", label="Alpha WS")
+    assert tok_alpha is not None
+    storage = storage_settings(tmp_path)
+    protocol1 = RecordingProtocol1Work()
+
+    class _IdLookup:
+        def get_gateway_user(self, pid: str) -> object | None:
+            if pid == "user_alpha":
+                return SimpleNamespace(status="active", display_name="User Alpha")
+            return None
+
+        def list_team_memberships(self, pid: str, status: str = "active") -> list[object]:
+            if pid == "user_alpha":
+                return [SimpleNamespace(team_id=config.manager.team_id, role="owner")]
+            return []
+
+    async def _noop_emit(_ev: object) -> None:
+        return None
+
+    real_inbox = GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id=config.manager.team_id,
+            instance_name="test",
+            lead_agent_type="TeamArchitect",
+            inbox_url="/webchat",
+            instance_root=None,
+            storage_settings=storage,
+            cedar_binary=str(BINARY),
+            authorization_enabled=True,
+        ),
+        memberships=MembershipRoles(_IdLookup()),
+        session_repository=store.session_repository,
+        proactive_session=lambda: None,
+        emit_delivery_event=_noop_emit,
+        protocol1_work=protocol1,
+        person_ref_resolver={"user_alpha": "p-Alpha00000000000000001"}.get,
+    )
+    access_service = AccessService(
+        store=AccessRepository(storage),
+        catalog=load_catalog(None),
+        cedar=CedarAccessClient(binary=str(BINARY)),
+        team_id=config.manager.team_id,
+        agent_role_of=agent_role_resolver("TeamArchitect"),
+    )
+    stored_inbox = StoredAccessInbox(access_service.store)
+    access_requests = AccessRequests(
+        service=access_service,
+        inbox=stored_inbox,
+        lead_agent_type="TeamArchitect",
+    )
+    owner_p = PersonPrincipal("user_alpha", config.manager.team_id, ("owner",))
+    worker_p = AgentPrincipal(
+        "agent_web", "WebResearchAgent", "worker", config.manager.team_id, work_id="req_work_1"
+    )
+
+    class _DocCheckTeamCommands:
+        def __init__(self) -> None:
+            self.active_tasks: list[dict[str, object]] = [
+                {
+                    "task_id": "task_alpha_1",
+                    "state": "in_progress",
+                    "problem_statement": "Monitor 5% canary error rate",
+                    "is_current": True,
+                    "is_parallel": True,
+                    "queue_position": 0,
+                    "last_updated_at": "2026-12-25T13:05:00Z",
+                    "latest_activity": "Comparing canary error budget against baseline",
+                    "blocker": None,
+                }
+            ]
+            self.queue_digest = "c" * 64
+            self.roots: list[dict[str, object]] = [
+                {
+                    "root_task_id": "task_alpha_1",
+                    "conversation_id": "conv_placeholder",
+                    "claims": [
+                        {
+                            "claim_id": "claim_deploy_window",
+                            "resources": ["deploy:billing-v2"],
+                            "ends_at": "2026-12-25T14:00:00Z",
+                            "extensions_left": 2,
+                            "reason": "Hold billing cutover window",
+                        }
+                    ],
+                    "claims_total": 1,
+                    "waiting_for": None,
+                }
+            ]
+
+        async def request(self, kind: str, body: dict[str, object], *, person_id: str) -> dict[str, object]:
+            _ = person_id
+            if kind == "tasks.list":
+                return {
+                    "outcome": "ok",
+                    "tasks": list(self.active_tasks),
+                    "total": len(self.active_tasks),
+                    "queued_count": sum(1 for t in self.active_tasks if not t.get("is_current")),
+                    "current_count": sum(1 for t in self.active_tasks if t.get("is_current")),
+                    "queue_digest": self.queue_digest,
+                }
+            if kind == "tasks.inventory":
+                return {"outcome": "ok", "roots": list(self.roots), "schedules": [], "total": len(self.roots)}
+            if kind == "tasks.remove":
+                tid = body.get("task_id")
+                self.active_tasks = [t for t in self.active_tasks if t["task_id"] != tid]
+                self.queue_digest = "9" * 64
+                return {
+                    "outcome": "ok",
+                    "receipts": [
+                        {
+                            "root_task_id": str(tid or "task_alpha_1"),
+                            "cancelled_task_count": 1,
+                            "stop_signals_sent": 1,
+                            "unconfirmed_worker_count": 0,
+                            "state": "confirmed",
+                        }
+                    ],
+                    "removed": 1,
+                    "queue_digest": self.queue_digest,
+                    "all_confirmed": True,
+                }
+            raise AssertionError(f"Unexpected team command: {kind}")
+
+    team_commands = _DocCheckTeamCommands()
+
+    class _RealBackedDocGateway(_StatefulFakeGateway):
+        def __init__(self) -> None:
+            super().__init__(store)
+            self.identity_service = identity_svc
+            self.access_inbox = real_inbox
+            self.team_members: list[dict[str, object]] = [
+                {
+                    "agent_id": "agent_architect",
+                    "agent_type": "TeamArchitect",
+                    "display_name": "TeamArchitect",
+                    "is_team_lead": True,
+                    "status": "online",
+                }
+            ]
+            self.objectives: list[dict[str, object]] = []
+
+        def list_web_chat_team_members(self, *, presence_only: bool = False) -> list[dict[str, object]]:
+            _ = presence_only
+            return list(self.team_members)
+
+        async def list_web_chat_objectives(self, **context: object) -> list[dict[str, object]]:
+            _ = context
+            return list(self.objectives)
+
+        async def control_web_chat_objective(self, **request: object) -> WebObjectiveControlResultV1:
+            return WebObjectiveControlResultV1(
+                objective_id=str(request["objective_id"]),
+                action=str(request["action"]),
+                status="paused",
+                success=True,
+                message="Objective pause applied.",
+                cancellation_receipts=(),
+            )
+
+        async def list_web_chat_tasks(self, **request: object) -> WebTaskListV1:
+            ctx = GatewayRouteContextV1(
+                session_key=str(request["session_key"]),
+                channel_name=str(request["channel_name"]),
+                user_id=str(request["user_id"]),
+                chat_id=str(request["chat_id"]),
+                canonical_user_id=str(request.get("canonical_user_id") or "") or None,
+            )
+            return await website_tasks.list_tasks(
+                team_commands,  # type: ignore[arg-type]
+                WebTaskListRequestV1(
+                    context=ctx,
+                    agent_id=str(request["agent_id"]),
+                    offset=int(request.get("offset", 0)),
+                    limit=int(request.get("limit", 20)),
+                    view=str(request.get("view", "active")),  # type: ignore[arg-type]
+                ),
+            )
+
+        async def control_web_chat_tasks(self, **request: object) -> object:
+            ctx = GatewayRouteContextV1(
+                session_key=str(request["session_key"]),
+                channel_name=str(request["channel_name"]),
+                user_id=str(request["user_id"]),
+                chat_id=str(request["chat_id"]),
+                canonical_user_id=str(request.get("canonical_user_id") or "") or None,
+            )
+            return await website_tasks.control_tasks(
+                team_commands,  # type: ignore[arg-type]
+                WebTaskControlRequestV1(
+                    context=ctx,
+                    agent_id=str(request["agent_id"]),
+                    action=str(request["action"]),  # type: ignore[arg-type]
+                    task_id=str(request["task_id"]) if request.get("task_id") else None,
+                    inventory_digest=str(request["inventory_digest"]),
+                ),
+            )
+
+    req1 = access_requests.submit(
+        requester=worker_p,
+        person=owner_p,
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+        level=AccessLevel.WRITE,
+        reason="Schedule weekly release checks",
+        task_id="task_alpha_1",
+    ).request
+    assert req1 is not None
+    stored_inbox.send_notice(
+        AccessNoticeV1(
+            notice_id="access_notice_doc_1",
+            team_id=config.manager.team_id,
+            kind=AccessNoticeKind.HAND_DOWN,
+            recipient_person_id="user_alpha",
+            title="TeamArchitect handed read access to WebResearchAgent",
+            summary="WebResearchAgent received read access to Web research for this task.",
+            grant_id="grant_doc_1",
+            created_at_utc=datetime(2026, 12, 25, 13, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    gw = _RealBackedDocGateway()
+    website = InternalWebsiteInteractiveApp(config, gateway=gw, bridge=SimpleNamespace())
+    website.workspace_api.broker.poll_interval_seconds = 0.05
+    website.workspace_api.broker._domain_intervals = {
+        k: 0.02 for k in website.workspace_api.broker._domain_intervals
+    }
+
+    try:
+        async with TestClient(TestServer(website.build_app())) as client:
+            real_rest: dict[str, object] = {}
+
+            auth_resp = await client.post("/api/workspace/auth", json={"token": tok_alpha.raw_token})
+            assert auth_resp.status == 200
+            real_rest["POST /api/workspace/auth"] = await auth_resp.json()
+            headers = {"Authorization": f"Bearer {real_rest['POST /api/workspace/auth']['access_token']}"}  # type: ignore[index]
+
+            sess_resp = await client.get("/api/workspace/session", headers=headers)
+            assert sess_resp.status == 200
+            real_rest["GET /api/workspace/session"] = await sess_resp.json()
+
+            created_resp = await client.post("/api/workspace/sessions", headers=headers)
+            assert created_resp.status == 201
+            real_rest["POST /api/workspace/sessions"] = await created_resp.json()
+            skey = real_rest["POST /api/workspace/sessions"]["session"]["session_key"]  # type: ignore[index]
+            cid = real_rest["POST /api/workspace/sessions"]["session"]["conversation_id"]  # type: ignore[index]
+
+            rename_resp = await client.patch(
+                f"/api/workspace/sessions/{skey}", headers=headers, json={"session_alias": "Q1 Release Plan"}
+            )
+            assert rename_resp.status == 200
+            real_rest["PATCH /api/workspace/sessions/{session_id} (rename)"] = await rename_resp.json()
+
+            pin_resp = await client.patch(
+                f"/api/workspace/sessions/{skey}", headers=headers, json={"thread_action": "pin"}
+            )
+            assert pin_resp.status == 200
+            real_rest["PATCH /api/workspace/sessions/{session_id} (placement)"] = await pin_resp.json()
+
+            par_resp = await client.patch(
+                f"/api/workspace/sessions/{skey}",
+                headers=headers,
+                json={"parallel_thread": False, "conversation_id": cid},
+            )
+            assert par_resp.status == 200
+            real_rest["PATCH /api/workspace/sessions/{session_id} (concurrent execution switch)"] = (
+                await par_resp.json()
+            )
+            await client.patch(
+                f"/api/workspace/sessions/{skey}",
+                headers=headers,
+                json={"parallel_thread": True, "conversation_id": cid},
+            )
+
+            created2 = await (await client.post("/api/workspace/sessions", headers=headers)).json()
+            skey2 = created2["session"]["session_key"]
+            cid2 = created2["session"]["conversation_id"]
+            await client.patch(
+                f"/api/workspace/sessions/{skey2}", headers=headers, json={"session_alias": "Budget Review"}
+            )
+
+            store.create_session(
+                session_key="website:web-chat:alpha-saved-ask-1",
+                conversation_id="conv_saved_ask_1",
+                manager_agent_id=config.manager.manager_agent_id,
+                channel_name="website",
+                user_id="user_alpha",
+                chat_id="web-chat",
+                owner_canonical_user_id="user_alpha",
+                session_alias="Ask: Q2 Rollout",
+            )
+            store.session_repository.lock_saved_ask_session(
+                "website:web-chat:alpha-saved-ask-1",
+                saved_knowledge_page="personal/ask-20261220-q2-rollout",
+                expected_last_session_sequence=0,
+            )
+
+            chat_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": skey,
+                    "client_request_id": "req-doc-chat-1",
+                    "message": "For proposal obj_prop_rollout, go with option obj_opt_canary.",
+                    "referenced_conversation_ids": [cid2],
+                },
+            )
+            assert chat_resp.status == 200
+            real_rest["POST /api/workspace/chat"] = await chat_resp.json()
+
+            msgs_resp = await client.get(f"/api/workspace/sessions/{skey}/messages", headers=headers)
+            assert msgs_resp.status == 200
+            real_rest["GET /api/workspace/sessions/{session_id}/messages"] = await msgs_resp.json()
+
+            lp_resp = await client.get(f"/api/workspace/sessions/{skey}/live-progress", headers=headers)
+            assert lp_resp.status == 200
+            real_rest["GET /api/workspace/sessions/{session_id}/live-progress"] = await lp_resp.json()
+
+            arch_resp = await client.post(f"/api/workspace/sessions/{skey2}/archive", headers=headers)
+            assert arch_resp.status == 200
+            real_rest["POST /api/workspace/sessions/{session_id}/archive"] = await arch_resp.json()
+
+            sessions_resp = await client.get("/api/workspace/sessions", headers=headers)
+            assert sessions_resp.status == 200
+            real_rest["GET /api/workspace/sessions"] = await sessions_resp.json()
+
+            arch_list_resp = await client.get(
+                "/api/workspace/sessions?view=archived&limit=1", headers=headers
+            )
+            assert arch_list_resp.status == 200
+            real_rest["GET /api/workspace/sessions?view=archived"] = await arch_list_resp.json()
+
+            rest_resp = await client.post(f"/api/workspace/sessions/{skey2}/restore", headers=headers)
+            assert rest_resp.status == 200
+            real_rest["POST /api/workspace/sessions/{session_id}/restore"] = await rest_resp.json()
+
+            inbox_resp = await client.get("/api/workspace/inbox", headers=headers)
+            assert inbox_resp.status == 200
+            real_rest["GET /api/workspace/inbox"] = await inbox_resp.json()
+
+            counts_resp = await client.get("/api/workspace/inbox/counts", headers=headers)
+            assert counts_resp.status == 200
+            real_rest["GET /api/workspace/inbox/counts"] = await counts_resp.json()
+
+            review_resp = await client.get(
+                f"/api/workspace/inbox/requests/{req1.request_id}", headers=headers
+            )
+            assert review_resp.status == 200
+            real_rest["GET /api/workspace/inbox/requests/{request_id}"] = await review_resp.json()
+
+            decide_resp = await client.post(
+                f"/api/workspace/inbox/requests/{req1.request_id}/decision",
+                headers=headers,
+                json={"choice": "approve", "note": "Approved for weekly checks", "keep": False},
+            )
+            assert decide_resp.status == 200
+            real_rest["POST /api/workspace/inbox/requests/{request_id}/decision"] = (
+                await decide_resp.json()
+            )
+
+            notices_resp = await client.post(
+                "/api/workspace/inbox/notices/read",
+                headers=headers,
+                json={"notice_ids": ["access_notice_doc_1"]},
+            )
+            assert notices_resp.status == 200
+            real_rest["POST /api/workspace/inbox/notices/read"] = await notices_resp.json()
+
+            amap_resp = await client.get("/api/workspace/access-map?view=agents", headers=headers)
+            assert amap_resp.status == 200
+            real_rest["GET /api/workspace/access-map"] = await amap_resp.json()
+
+            gw.objectives = [
+                {
+                    "objective_id": "obj_launch_q1",
+                    "record_digest": "a" * 64,
+                    "title": "Q1 Service Launch",
+                    "desired_outcome": "Ship v2 billing pipeline.",
+                    "status": "active",
+                    "horizon": "finite",
+                    "priority": "high",
+                    "progress_summary": "Load tests passed.",
+                    "current_focus": "Confirm rollout strategy",
+                    "current_plan_id": "plan_launch_1",
+                    "plan_summary": "Validate shadow traffic.",
+                    "subgoals": [
+                        {
+                            "step_id": "step_shadow",
+                            "title": "Run shadow traffic comparison",
+                            "status": "completed",
+                            "status_detail": "Clean.",
+                            "result_summary": "Clean.",
+                            "order_index": 0,
+                            "depends_on_step_ids": [],
+                            "expected_start": "2026-12-20",
+                            "expected_end": "2026-12-22",
+                            "started_at": "2026-12-20T09:00:00Z",
+                            "ended_at": "2026-12-22T09:15:00Z",
+                            "created_at": "2026-12-19T16:00:00Z",
+                            "updated_at": "2026-12-22T09:15:00Z",
+                        }
+                    ],
+                    "success_criteria": [
+                        {
+                            "criterion_id": "crit_latency",
+                            "description": "p95 under 200ms",
+                            "status": "open",
+                            "evidence_summary": "182.5ms",
+                            "updated_at": "2026-12-24T18:00:00Z",
+                        }
+                    ],
+                    "schedule_ids": ["sched_daily_check"],
+                    "heartbeat_item_ids": ["hb_launch_watch"],
+                    "work_policy_status": "active",
+                    "created_at": "2026-12-19T15:30:00Z",
+                    "satisfied_at": None,
+                    "root_conversation_id": cid,
+                    "root_session_key": skey,
+                    "root_session_status": "active",
+                    "target_date": "2027-01-15",
+                    "next_scheduled_run": "2026-12-26T08:00:00Z",
+                    "needs": [
+                        {
+                            "need_id": "obj_need_schema",
+                            "from_objective_id": "obj_billing_schema",
+                            "what": "Freeze ledger schema",
+                            "needed_by": "2026-12-27",
+                            "state": "met",
+                            "updated_at": "2026-12-23T14:00:00Z",
+                            "target_missing": False,
+                        }
+                    ],
+                    "measurements": [
+                        {
+                            "measurement_id": "obj_meas_p95",
+                            "name": "Checkout p95 latency",
+                            "unit": "ms",
+                            "target": 200.0,
+                            "better_direction": "lower",
+                            "points": [
+                                {"date": "2026-12-21", "value": 245.5, "note": "Before tuning"}
+                            ],
+                            "updated_at": "2026-12-24T18:00:00Z",
+                        }
+                    ],
+                    "proposals": [
+                        {
+                            "proposal_id": "obj_prop_rollout",
+                            "question": "Which rollout pace?",
+                            "options": [
+                                {
+                                    "option_id": "obj_opt_canary",
+                                    "label": "5% canary",
+                                    "cost": "2 days",
+                                    "consequence": "Lower risk",
+                                },
+                                {
+                                    "option_id": "obj_opt_direct",
+                                    "label": "Full cutover",
+                                    "cost": "Higher rollback risk",
+                                    "consequence": "Finishes sooner",
+                                },
+                            ],
+                            "recommended_option_id": "obj_opt_canary",
+                            "state": "open",
+                            "chosen_option_id": None,
+                            "answer_summary": None,
+                            "created_at": "2026-12-24T19:00:00Z",
+                            "updated_at": "2026-12-24T19:00:00Z",
+                        }
+                    ],
+                    "updated_at": "2026-12-25T10:00:00Z",
+                    "available_actions": ["pause", "stop", "abandon", "delete"],
+                }
+            ]
+
+            objs_resp = await client.get("/api/workspace/objectives", headers=headers)
+            assert objs_resp.status == 200
+            real_rest["GET /api/workspace/objectives"] = await objs_resp.json()
+
+            obj_ctrl_resp = await client.post(
+                "/api/workspace/objectives/obj_launch_q1/control",
+                headers=headers,
+                json={"action": "pause", "expected_record_digest": "a" * 64},
+            )
+            assert obj_ctrl_resp.status == 200
+            real_rest["POST /api/workspace/objectives/{objective_id}/control"] = (
+                await obj_ctrl_resp.json()
+            )
+
+            tasks_resp = await client.get("/api/workspace/tasks", headers=headers)
+            assert tasks_resp.status == 200
+            real_rest["GET /api/workspace/tasks"] = await tasks_resp.json()
+
+            # Capture real SSE frames for all 13 event types.
+            real_sse: dict[str, tuple[str | None, str, dict[str, object]]] = {}
+            async with client.get("/api/workspace/events/stream", headers=headers) as sse_resp:
+                ready_frame = await _read_sse_event(sse_resp)
+                real_sse["ready"] = ready_frame
+
+                await client.post(
+                    "/api/workspace/chat",
+                    headers=headers,
+                    json={
+                        "session_key": skey,
+                        "client_request_id": "req-doc-sse-1",
+                        "message": "Check status of step_canary.",
+                    },
+                )
+                msg_frame = await _read_sse_event(sse_resp)
+                _ = await _read_sse_event(sse_resp)  # assistant reply
+                real_sse["thread.message"] = msg_frame
+
+                await client.patch(
+                    f"/api/workspace/sessions/{skey2}",
+                    headers=headers,
+                    json={"session_alias": "Budget Review Q1"},
+                )
+                real_sse["thread.status"] = await _read_sse_event(sse_resp)
+
+                req2 = access_requests.submit(
+                    requester=worker_p,
+                    person=owner_p,
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+                    level=AccessLevel.WRITE,
+                    reason="Publish release notes draft",
+                    task_id="task_alpha_1",
+                ).request
+                assert req2 is not None
+                stored_inbox.send_notice(
+                    AccessNoticeV1(
+                        notice_id="access_notice_doc_2",
+                        team_id=config.manager.team_id,
+                        kind=AccessNoticeKind.HAND_DOWN,
+                        recipient_person_id="user_alpha",
+                        title="TeamArchitect handed read access to WebResearchAgent",
+                        summary="WebResearchAgent received read access to Web research.",
+                        grant_id="grant_doc_2",
+                        created_at_utc=datetime(2026, 12, 25, 13, 10, 0, tzinfo=timezone.utc),
+                    )
+                )
+                gw.objectives[0]["current_focus"] = "Canary 5% rollout started"
+                team_commands.active_tasks[0]["latest_activity"] = "Canary error rate 0.01%"
+                team_commands.queue_digest = "d" * 64
+                website.workspace_api.broker.notify("user_alpha")
+
+                for _ in range(4):
+                    frame = await _read_sse_event(sse_resp)
+                    etype = frame[1]
+                    if etype == "objective.updated":
+                        real_sse["objective.updated (upserted)"] = frame
+                    elif etype == "task.updated":
+                        real_sse["task.updated (active)"] = frame
+                    else:
+                        real_sse[etype] = frame
+
+                dec_r = await client.post(
+                    f"/api/workspace/inbox/requests/{req2.request_id}/decision",
+                    headers=headers,
+                    json={"choice": "approve", "keep": False},
+                )
+                assert dec_r.status == 200
+                real_sse["inbox.decision"] = await _read_sse_event(sse_resp)
+
+                saved_obj = gw.objectives.pop(0)
+                gw.team_members = []
+                website.workspace_api.broker.notify("user_alpha")
+                for _ in range(2):
+                    frame = await _read_sse_event(sse_resp)
+                    if frame[1] == "objective.updated":
+                        real_sse["objective.updated (removed)"] = frame
+                    elif frame[1] == "task.updated":
+                        real_sse["task.updated (agent departed / removed)"] = frame
+
+                gw.objectives.append(saved_obj)
+                gw.team_members = [
+                    {
+                        "agent_id": "agent_architect",
+                        "agent_type": "TeamArchitect",
+                        "display_name": "TeamArchitect",
+                        "is_team_lead": True,
+                        "status": "online",
+                    }
+                ]
+                req3 = access_requests.submit(
+                    requester=worker_p,
+                    person=owner_p,
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:memory"),
+                    level=AccessLevel.WRITE,
+                    reason="Record release lessons",
+                    task_id="task_alpha_1",
+                ).request
+                assert req3 is not None
+                website.workspace_api.broker.notify("user_alpha")
+                for _ in range(3):
+                    await _read_sse_event(sse_resp)
+                sse_resp.close()
+
+            ready_id = ready_frame[0]
+            assert ready_id is not None
+            stream_id = str(ready_frame[2]["stream_id"])
+            stale_cursor = ready_id.replace(stream_id, "ws_000000000000")
+            async with client.get(
+                "/api/workspace/events/stream",
+                headers={**headers, "Last-Event-ID": stale_cursor},
+            ) as resync_resp:
+                real_sse["resync"] = await _read_sse_event(resync_resp)
+                resync_resp.close()
+
+            bad_cursor = f"ws1:{stream_id}:0:not_a_real_transcript_cursor"
+            async with client.get(
+                "/api/workspace/events/stream",
+                headers={**headers, "Last-Event-ID": bad_cursor},
+            ) as reset_resp:
+                real_sse["cursor_reset_required"] = await _read_sse_event(reset_resp)
+                reset_resp.close()
+
+            task_ctrl_resp = await client.post(
+                "/api/workspace/tasks/control",
+                headers=headers,
+                json={"action": "cancel", "task_id": "task_alpha_1", "inventory_digest": "d" * 64},
+            )
+            assert task_ctrl_resp.status == 200
+            real_rest["POST /api/workspace/tasks/control"] = await task_ctrl_resp.json()
+
+            async with client.get("/api/workspace/events/stream", headers=headers) as unauth_resp:
+                await _read_sse_event(unauth_resp)
+                logout_resp = await client.post("/api/workspace/logout", headers=headers)
+                assert logout_resp.status == 200
+                real_rest["POST /api/workspace/logout"] = await logout_resp.json()
+                real_sse["unauthorized"] = await _read_sse_event(unauth_resp)
+                unauth_resp.close()
+
+            await website.workspace_api.broker.close()
+
+            # Compare every REST example against real handler output.
+            for key in sorted(expected_rest_keys):
+                _assert_same_json_shape(rest_examples[key], real_rest[key], path=f"REST[{key}]")
+
+            # Compare every SSE example against real stream output.
+            for key in sorted(expected_sse_keys):
+                doc_id, doc_ev, doc_payload = sse_examples[key]
+                real_id, real_ev, real_payload = real_sse[key]
+                assert doc_ev == real_ev, f"SSE event name mismatch for {key}: {doc_ev} vs {real_ev}"
+                assert (doc_id is not None) == (real_id is not None), (
+                    f"SSE id presence mismatch for {key}: doc={doc_id!r}, real={real_id!r}"
+                )
+                _assert_same_json_shape(doc_payload, real_payload, path=f"SSE[{key}]")
+
+            # Explicitly check critical inbox / task / objective invariants from C45.
+            doc_req_card = sse_examples["inbox.request"][2]["data"]["request"]  # type: ignore[index]
+            doc_dec_card = sse_examples["inbox.decision"][2]["data"]["review"]  # type: ignore[index]
+            assert doc_req_card["status"] == AccessRequestStatus.WAITING.value  # type: ignore[index]
+            assert doc_req_card["can_decide"] is True  # type: ignore[index]
+            assert len(doc_req_card["choices"]) >= 2  # type: ignore[index]
+            assert doc_dec_card["status"] == AccessRequestStatus.GRANTED.value  # type: ignore[index]
+            assert doc_dec_card["can_decide"] is False  # type: ignore[index]
+            assert doc_dec_card["choices"] == []  # type: ignore[index]
+            assert "note" not in doc_dec_card  # type: ignore[operator]
+
+            # Verify change_review_view has exact same fields as review_view plus case_id.
+            sample_case = ChangeCaseRecord(
+                team_id=config.manager.team_id,
+                request_id="req_work_1",
+                record_kind=ChangeRecordKind.OBJECTIVE,
+                record_key="obj_launch_q1",
+                case_id="case_doc_1",
+                shown_position=1,
+                person_id="user_alpha",
+                state=CaseState.ASKED,
+                opened_at_utc="2026-12-25T13:00:00Z",
+                updated_at_utc="2026-12-25T13:00:00Z",
+                version_shown="v1",
+                planned_fields=("title",),
+                planned_digest="a" * 64,
+                record_label="Q1 Service Launch",
+                brief_json="{}",
+                review_request_id="change_req_doc_1",
+                question="Keep current title or use planned change?",
+                task_id="task_alpha_1",
+                requester_agent_id="agent_architect",
+                requester_agent_type="TeamArchitect",
+            )
+            cr_view = real_inbox.change_review_view(sample_case, viewer_id="user_alpha")
+            assert set(cr_view.keys()) == set(doc_req_card.keys()) | {"case_id"}  # type: ignore[union-attr]
+
+            # Verify exact model fields on documented tasks and objectives.
+            doc_task = rest_examples["GET /api/workspace/tasks"]["tasks"][0]  # type: ignore[index]
+            assert set(doc_task.keys()) == set(WebTaskV1.model_fields.keys())
+            doc_sse_task = sse_examples["task.updated (active)"][2]["data"]["tasks"][0]  # type: ignore[index]
+            assert set(doc_sse_task.keys()) == set(WebTaskV1.model_fields.keys())
+            doc_obj = rest_examples["GET /api/workspace/objectives"]["objectives"][0]  # type: ignore[index]
+            assert set(doc_obj.keys()) == set(WebObjectiveV1.model_fields.keys())
+    finally:
+        await website.workspace_api.broker.close()
+        real_inbox.close()
+        access_service.cedar.close()

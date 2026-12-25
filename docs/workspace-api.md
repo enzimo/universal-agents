@@ -153,16 +153,18 @@ support from server version numbers or failed calls:
 
 - `POST /api/workspace/auth`
   - Request JSON: `{"token": "<ua_web_chat_user_token>"}`
-  - Example response `200`:
+  - Complete example reply (`200`):
     ```json
     {
       "status": "ok",
       "access_token": "uaws_example_bearer_token",
       "token_type": "Bearer",
-      "expires_at": 1798247352,
+      "expires_at": 1798255683,
       "canonical_user_id": "user_alpha",
       "display_name": "User Alpha",
-      "roles": ["owner"],
+      "roles": [
+        "owner"
+      ],
       "assistant_name": "Assistant",
       "capabilities": {
         "thread_rename": true,
@@ -177,14 +179,16 @@ support from server version numbers or failed calls:
     }
     ```
 - `GET /api/workspace/session` (Bearer required)
-  - Example response `200`:
+  - Complete example reply (`200`):
     ```json
     {
       "status": "ok",
       "canonical_user_id": "user_alpha",
       "display_name": "User Alpha",
-      "roles": ["owner"],
-      "expires_at": 1798247352,
+      "roles": [
+        "owner"
+      ],
+      "expires_at": 1798255683,
       "assistant_name": "Assistant",
       "capabilities": {
         "thread_rename": true,
@@ -201,24 +205,244 @@ support from server version numbers or failed calls:
 - `POST /api/workspace/logout` (Bearer required)
   - Revokes the caller's bearer token and wakes any active SSE stream for the
     user to close with `event: unauthorized`.
-  - Response `200`: `{"status": "ok"}`
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "ok"
+    }
+    ```
 
 ### Access Inbox and Access Map
 
 All inbox and access-map endpoints require Bearer auth and enforce per-user
 authorization via `GatewayAccessInbox` and `GatewayAccessMap`.
 
+**Review card shapes and status values:**
+- An **access request card** (`kind: "access"` or `kind: "change"`, built by
+  `GatewayAccessInbox.review_view`) always carries the 41 fields shown below.
+  Its `status` is one of `AccessRequestStatus`:
+  - `waiting`: awaiting a decision (`can_decide: true` with non-empty `choices`
+    when the signed-in person may decide it)
+  - `granted`: approved by a person and applied (`can_decide: false`, `choices: []`)
+  - `denied`: denied by a person (`can_decide: false`, `choices: []`)
+  - `refused`: approved by a person, then refused when applied (see `apply_error`)
+  - `withdrawn`: closed without a decision (for example when the waiting task
+    ended, or with `withdrawal_reason: "task_moved"` when the task moved to
+    another agent)
+- A **staged change review card** (`kind: "change_review"`, built by
+  `GatewayAccessInbox.change_review_view`) carries the exact same 41 fields
+  **plus `case_id`** (42 fields total) and uses its own status values:
+  `waiting`, `sending` (decision queued in the durable outbox), `kept`
+  (`keep_current`), `used` (`use_change`), `stopped` (`stop_request`),
+  `withdrawn` (see `withdrawal_reason`), or `expired`.
+- A **notice row** (`GatewayAccessInbox.notice_view`) carries 7 fields:
+  `notice_id`, `kind`, `title`, `summary`, `grant_id`, `created_at_utc`, and
+  `read`.
+
 - `GET /api/workspace/inbox`
   - Query: `notices=unread|all` (default `unread`), `offset` (default `0`),
     `limit` (default `20`, max `20`).
-  - Response `200`:
-    `{"status": "ok", "reviews": [...], "notices": [...], "notices_offset": 0, "notices_total": 1, "notices_all_total": 2, "unread_notices": 1}`
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "ok",
+      "reviews": [
+        {
+          "request_id": "access_req_3bc1ad63ab47",
+          "kind": "access",
+          "change_kind": null,
+          "effect": [],
+          "rows": [
+            {
+              "item_id": "access",
+              "section": "access",
+              "text": "WebResearchAgent: read-and-change access to Schedules",
+              "flags": [],
+              "keepable": true,
+              "can_hand_on": false
+            }
+          ],
+          "choice_effects": {
+            "approve": {
+              "task": "WebResearchAgent can use Schedules (read-and-change) for this task only; nothing is kept.",
+              "kept": "TeamArchitect keeps read-and-change access to Schedules for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."
+            },
+            "approve_task": {
+              "any": "WebResearchAgent can use Schedules (read-and-change) for this task only; nothing is kept."
+            },
+            "deny": {
+              "any": "Nothing is given, and WebResearchAgent is told you said no."
+            },
+            "approve_read": {
+              "task": "WebResearchAgent can use Schedules (read) for this task only; nothing is kept.",
+              "kept": "TeamArchitect keeps read access to Schedules for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."
+            }
+          },
+          "choice_effects_default": "kept",
+          "keep_help": "Off: only for this task. On: TeamArchitect keeps it for you and gives it to WebResearchAgent and its other workers in later tasks, until it is removed.",
+          "kept_item_ids": [],
+          "title": "WebResearchAgent asks for read-and-change access to Schedules",
+          "summary": "WebResearchAgent asks for read-and-change access to Schedules (until someone removes it).",
+          "agent_type": "WebResearchAgent",
+          "requested_by": null,
+          "for_whose_work": "your work",
+          "working_for_you": true,
+          "working_for_name": "User Alpha",
+          "recipient": "WebResearchAgent",
+          "target": "fn:schedules",
+          "target_name": "Schedules",
+          "level": "write",
+          "level_words": "read-and-change",
+          "lifetime": "until_revoked",
+          "lifetime_words": "until someone removes it",
+          "expires_at_utc": null,
+          "reason": "Schedule weekly release checks",
+          "working_for": "user_alpha",
+          "person_lacks_access": false,
+          "task_id": "task_alpha_1",
+          "status": "waiting",
+          "withdrawal_reason": null,
+          "created_at_utc": "2026-12-25T15:28:02.562955+00:00",
+          "decision": null,
+          "decided_by_name": null,
+          "decided_at_utc": null,
+          "apply_error": null,
+          "can_decide": true,
+          "choices": [
+            {
+              "choice": "approve",
+              "label": "Approve"
+            },
+            {
+              "choice": "approve_read",
+              "label": "Approve reading only"
+            },
+            {
+              "choice": "deny",
+              "label": "Deny"
+            }
+          ],
+          "follow_up_links": [],
+          "follow_up_outcomes": [],
+          "follow_up_settling": false,
+          "follow_up_settling_until_utc": null
+        }
+      ],
+      "notices": [
+        {
+          "notice_id": "access_notice_doc_1",
+          "kind": "hand_down",
+          "title": "TeamArchitect handed read access to WebResearchAgent",
+          "summary": "WebResearchAgent received read access to Web research for this task.",
+          "grant_id": "grant_doc_1",
+          "created_at_utc": "2026-12-25T13:00:00+00:00",
+          "read": false
+        }
+      ],
+      "notices_offset": 0,
+      "notices_total": 1,
+      "notices_all_total": 1,
+      "unread_notices": 1
+    }
+    ```
 - `GET /api/workspace/inbox/counts`
-  - Response `200`:
-    `{"status": "ok", "decidable_requests": 1, "unread_notices": 1}`
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "ok",
+      "decidable_requests": 1,
+      "unread_notices": 1
+    }
+    ```
 - `GET /api/workspace/inbox/requests/{request_id}`
-  - Response `200`: `{"status": "ok", "review": {...}}` (`404 not_found` when
-    missing or not visible to the signed-in user).
+  - Returns one review card in any status (`404 not_found` when missing or not
+    visible to the signed-in user).
+  - Complete example reply (`200`, waiting request):
+    ```json
+    {
+      "status": "ok",
+      "review": {
+        "request_id": "access_req_3bc1ad63ab47",
+        "kind": "access",
+        "change_kind": null,
+        "effect": [],
+        "rows": [
+          {
+            "item_id": "access",
+            "section": "access",
+            "text": "WebResearchAgent: read-and-change access to Schedules",
+            "flags": [],
+            "keepable": true,
+            "can_hand_on": false
+          }
+        ],
+        "choice_effects": {
+          "approve": {
+            "task": "WebResearchAgent can use Schedules (read-and-change) for this task only; nothing is kept.",
+            "kept": "TeamArchitect keeps read-and-change access to Schedules for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."
+          },
+          "approve_task": {
+            "any": "WebResearchAgent can use Schedules (read-and-change) for this task only; nothing is kept."
+          },
+          "deny": {
+            "any": "Nothing is given, and WebResearchAgent is told you said no."
+          },
+          "approve_read": {
+            "task": "WebResearchAgent can use Schedules (read) for this task only; nothing is kept.",
+            "kept": "TeamArchitect keeps read access to Schedules for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."
+          }
+        },
+        "choice_effects_default": "kept",
+        "keep_help": "Off: only for this task. On: TeamArchitect keeps it for you and gives it to WebResearchAgent and its other workers in later tasks, until it is removed.",
+        "kept_item_ids": [],
+        "title": "WebResearchAgent asks for read-and-change access to Schedules",
+        "summary": "WebResearchAgent asks for read-and-change access to Schedules (until someone removes it).",
+        "agent_type": "WebResearchAgent",
+        "requested_by": null,
+        "for_whose_work": "your work",
+        "working_for_you": true,
+        "working_for_name": "User Alpha",
+        "recipient": "WebResearchAgent",
+        "target": "fn:schedules",
+        "target_name": "Schedules",
+        "level": "write",
+        "level_words": "read-and-change",
+        "lifetime": "until_revoked",
+        "lifetime_words": "until someone removes it",
+        "expires_at_utc": null,
+        "reason": "Schedule weekly release checks",
+        "working_for": "user_alpha",
+        "person_lacks_access": false,
+        "task_id": "task_alpha_1",
+        "status": "waiting",
+        "withdrawal_reason": null,
+        "created_at_utc": "2026-12-25T15:28:02.562955+00:00",
+        "decision": null,
+        "decided_by_name": null,
+        "decided_at_utc": null,
+        "apply_error": null,
+        "can_decide": true,
+        "choices": [
+          {
+            "choice": "approve",
+            "label": "Approve"
+          },
+          {
+            "choice": "approve_read",
+            "label": "Approve reading only"
+          },
+          {
+            "choice": "deny",
+            "label": "Deny"
+          }
+        ],
+        "follow_up_links": [],
+        "follow_up_outcomes": [],
+        "follow_up_settling": false,
+        "follow_up_settling_until_utc": null
+      }
+    }
+    ```
 - `POST /api/workspace/inbox/requests/{request_id}/decision`
   - Request JSON:
     `{"choice": "<choice>", "note": "", "keep": false, "kept_item_ids": [], "keep_hours": null, "hand_on": true}`
@@ -227,16 +451,277 @@ authorization via `GatewayAccessInbox` and `GatewayAccessMap`.
     - Staged change reviews (`CHANGE_REVIEW_CHOICES`): `keep_current`, `use_change`, or `stop_request`.
   - Optional checkbox fields forwarded directly to `GatewayAccessInbox.decide`:
     `keep` (bool), `kept_item_ids` (list of strings, up to 80), `keep_hours` (int), and `hand_on` (bool).
-  - Response `200`: `{"status": "ok", "review": {...}}` (`409 refused` if
-    unauthorized or already decided; `400 bad_request` if `request_id` contains
-    control characters).
+  - Returns `409 refused` if unauthorized or already decided, and `400 bad_request`
+    if `request_id` contains control characters. Once decided, the returned
+    review card has `can_decide: false`, `choices: []`, and its terminal status
+    (such as `granted` or `denied`).
+  - Complete example reply (`200`, approved):
+    ```json
+    {
+      "status": "ok",
+      "review": {
+        "request_id": "access_req_3bc1ad63ab47",
+        "kind": "access",
+        "change_kind": null,
+        "effect": [],
+        "rows": [
+          {
+            "item_id": "access",
+            "section": "access",
+            "text": "WebResearchAgent: read-and-change access to Schedules",
+            "flags": [],
+            "keepable": true,
+            "can_hand_on": false
+          }
+        ],
+        "choice_effects": {
+          "approve": {
+            "task": "WebResearchAgent can use Schedules (read-and-change) for this task only; nothing is kept.",
+            "kept": "TeamArchitect keeps read-and-change access to Schedules for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."
+          },
+          "approve_task": {
+            "any": "WebResearchAgent can use Schedules (read-and-change) for this task only; nothing is kept."
+          },
+          "deny": {
+            "any": "Nothing is given, and WebResearchAgent is told you said no."
+          },
+          "approve_read": {
+            "task": "WebResearchAgent can use Schedules (read) for this task only; nothing is kept.",
+            "kept": "TeamArchitect keeps read access to Schedules for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."
+          }
+        },
+        "choice_effects_default": "kept",
+        "keep_help": "Off: only for this task. On: TeamArchitect keeps it for you and gives it to WebResearchAgent and its other workers in later tasks, until it is removed.",
+        "kept_item_ids": [],
+        "title": "WebResearchAgent asks for read-and-change access to Schedules",
+        "summary": "WebResearchAgent asks for read-and-change access to Schedules (until someone removes it).",
+        "agent_type": "WebResearchAgent",
+        "requested_by": null,
+        "for_whose_work": "your work",
+        "working_for_you": true,
+        "working_for_name": "User Alpha",
+        "recipient": "WebResearchAgent",
+        "target": "fn:schedules",
+        "target_name": "Schedules",
+        "level": "write",
+        "level_words": "read-and-change",
+        "lifetime": "until_revoked",
+        "lifetime_words": "until someone removes it",
+        "expires_at_utc": null,
+        "reason": "Schedule weekly release checks",
+        "working_for": "user_alpha",
+        "person_lacks_access": false,
+        "task_id": "task_alpha_1",
+        "status": "granted",
+        "withdrawal_reason": null,
+        "created_at_utc": "2026-12-25T15:28:02.562955+00:00",
+        "decision": "approve",
+        "decided_by_name": "User Alpha",
+        "decided_at_utc": "2026-12-25T15:28:03.980571+00:00",
+        "apply_error": null,
+        "can_decide": false,
+        "choices": [],
+        "follow_up_links": [],
+        "follow_up_outcomes": [],
+        "follow_up_settling": false,
+        "follow_up_settling_until_utc": null
+      }
+    }
+    ```
 - `POST /api/workspace/inbox/notices/read`
   - Request JSON: `{"all": true}` or `{"notice_ids": ["..."]}` (up to 100 IDs).
-  - Response `200`: `{"status": "ok", "marked": 1, "unread_notices": 0}`
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "ok",
+      "marked": 1,
+      "unread_notices": 0
+    }
+    ```
 - `GET /api/workspace/access-map`
-  - Query: `view=agents|tools|data` (default `agents`), `offset` (default `0`),
-    `agent` (optional filter).
-  - Response `200`: `{"status": "ok", ...}` (the user-scoped access-map view).
+  - Query: `view=agents|people|tools|files` (default `agents`), `offset`
+    (default `0`), `agent` (optional filter for `view=agents`).
+  - Complete example reply (`GET /api/workspace/access-map?view=agents`, `200`;
+    `block_tools` is abbreviated to two entries here, while a real reply lists
+    every tool in the catalog):
+    ```json
+    {
+      "status": "ok",
+      "enabled": true,
+      "view": "agents",
+      "notice": "",
+      "total": 2,
+      "offset": 0,
+      "page_size": 20,
+      "has_more": false,
+      "items": [
+        {
+          "key": "agent_type:TeamArchitect",
+          "subject_kind": "agent_type",
+          "subject": "TeamArchitect",
+          "title": "TeamArchitect",
+          "role_words": "Team lead",
+          "standard": [
+            {
+              "target": "agent_runtime",
+              "target_kind": "tool_set",
+              "target_kind_words": "tool set",
+              "target_name": "Agent runtime tools",
+              "level": "full",
+              "level_words": "full"
+            },
+            {
+              "target": "team_lead_runtime",
+              "target_kind": "tool_set",
+              "target_kind_words": "tool set",
+              "target_name": "Team lead tools",
+              "level": "full",
+              "level_words": "full"
+            },
+            {
+              "target": "internet",
+              "target_kind": "tool_set",
+              "target_kind_words": "tool set",
+              "target_name": "Internet access",
+              "level": "read",
+              "level_words": "read"
+            },
+            {
+              "target": "team",
+              "target_kind": "folder",
+              "target_kind_words": "folder",
+              "target_name": "the team/ folder",
+              "level": "write",
+              "level_words": "read-and-change"
+            },
+            {
+              "target": "agents",
+              "target_kind": "folder",
+              "target_kind_words": "folder",
+              "target_name": "the agents/ folder",
+              "level": "write",
+              "level_words": "read-and-change"
+            }
+          ],
+          "grants": [],
+          "blocks": [],
+          "can_block": true
+        },
+        {
+          "key": "agent_type:WebResearchAgent",
+          "subject_kind": "agent_type",
+          "subject": "WebResearchAgent",
+          "title": "WebResearchAgent",
+          "role_words": "Worker",
+          "standard": [
+            {
+              "target": "agent_runtime",
+              "target_kind": "tool_set",
+              "target_kind_words": "tool set",
+              "target_name": "Agent runtime tools",
+              "level": "full",
+              "level_words": "full"
+            },
+            {
+              "target": "internet",
+              "target_kind": "tool_set",
+              "target_kind_words": "tool set",
+              "target_name": "Internet access",
+              "level": "read",
+              "level_words": "read"
+            },
+            {
+              "target": "team",
+              "target_kind": "folder",
+              "target_kind_words": "folder",
+              "target_name": "the team/ folder",
+              "level": "write",
+              "level_words": "read-and-change"
+            },
+            {
+              "target": "agents",
+              "target_kind": "folder",
+              "target_kind_words": "folder",
+              "target_name": "the agents/ folder",
+              "level": "write",
+              "level_words": "read-and-change"
+            }
+          ],
+          "grants": [
+            {
+              "grant_id": "grant_e8fd045b3385",
+              "for_person_id": "user_alpha",
+              "for_whose_work": "your work",
+              "for_your_work": true,
+              "status": "active",
+              "target": "fn:schedules",
+              "target_kind": "tool",
+              "target_kind_words": "tool",
+              "target_name": "Schedules",
+              "level": "write",
+              "level_words": "read-and-change",
+              "lifetime": "task",
+              "lifetime_words": "while one task runs",
+              "expires_at_utc": null,
+              "task_id": "req_work_1",
+              "hand_on_words": "Cannot hand it on.",
+              "chain": [
+                "You",
+                "WebResearchAgent"
+              ],
+              "given_by": "You",
+              "reason": "Approved request from WebResearchAgent: Schedule weekly release checks",
+              "created_at_utc": "2026-12-25T15:28:04.107928+00:00",
+              "can_revoke": true,
+              "grant_ids": [
+                "grant_e8fd045b3385"
+              ]
+            }
+          ],
+          "blocks": [],
+          "can_block": true
+        }
+      ],
+      "block_tools": [
+        {
+          "tool_id": "internet",
+          "display_name": "Internet access (all of it)"
+        },
+        {
+          "tool_id": "cli:onepassword",
+          "display_name": "1Password"
+        }
+      ],
+      "starter_profile": {
+        "current": null,
+        "choices": [
+          {
+            "name": "trusted",
+            "display_name": "Trusted team",
+            "description": "TeamLead gets full access to the standard tool set and may run shell commands and Python in the sandbox, and may give both to workers without asking you; you get a notice each time. For an administrator, TeamLead may also switch agents' models without asking; you get a notice each time. TeamLead may also look up your saved credentials (names and usernames, never the secrets) without asking; using or saving one still asks you."
+          },
+          {
+            "name": "careful",
+            "display_name": "Careful team",
+            "description": "TeamLead gets read access to the standard tool set and may give it to workers; any change needs your approval."
+          },
+          {
+            "name": "manual",
+            "display_name": "Manual",
+            "description": "TeamLead gets nothing; every access is asked for."
+          }
+        ]
+      },
+      "history_cleanup": {
+        "available": true,
+        "on": false,
+        "grant_id": null,
+        "description": "When you ask TeamLead to delete your old chats or finished tasks, it does so without asking you to approve each clean-up, and you get a notice of what was deleted. Off: you approve each clean-up in the Inbox. Only you can turn this on, and TeamLead never passes it on. Remembered facts are kept; you manage them under Memories."
+      },
+      "focus_key": "",
+      "focus_missing": false
+    }
+    ```
 
 ### Web Chat Threads, Live Progress, Attachments, and Chat / Steering
 
@@ -259,18 +744,18 @@ Telegram or Discord channel histories.
       "status": "ok",
       "sessions": [
         {
-          "session_key": "session_4e17e8296da6",
+          "session_key": "session_97ddf6c0a05f",
           "session_alias": "Q1 Release Plan",
-          "conversation_id": "conversation_id_1444036bbbfb",
+          "conversation_id": "conversation_id_a7c1bd68feb9",
           "title": "Q1 Release Plan",
-          "updated_at": "2026-12-25T13:09:12.491838+00:00",
+          "updated_at": "2026-12-25T15:28:03.395139+00:00",
           "parallel_thread": true,
           "last_message": {
             "role": "assistant",
-            "text": "Reply: For proposal obj_prop_1, go with option obj_opt_1 (canary rollout).",
-            "created_at": "2026-12-25T13:09:12.509086+00:00"
+            "text": "Reply: For proposal obj_prop_rollout, go with option obj_opt_canary (5% canary).",
+            "created_at": "2026-12-25T15:28:03.524024+00:00"
           },
-          "last_activity_at": "2026-12-25T13:09:12.509086+00:00",
+          "last_activity_at": "2026-12-25T15:28:03.524024+00:00",
           "last_sequence": 2,
           "needs_you": null,
           "needs_you_agent_type": null,
@@ -296,7 +781,7 @@ Telegram or Discord channel histories.
           "session_alias": "Ask: Q2 Rollout",
           "conversation_id": "conv_saved_ask_1",
           "title": "Ask: Q2 Rollout",
-          "updated_at": "2026-12-25T13:09:12.428234+00:00",
+          "updated_at": "2026-12-25T15:28:03.489116+00:00",
           "last_activity_at": null,
           "last_sequence": 0,
           "saved_knowledge_page": "personal/ask-20261220-q2-rollout",
@@ -304,8 +789,8 @@ Telegram or Discord channel histories.
           "read_only": true
         }
       ],
-      "event_cursor": "eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0",
-      "threads_revision": "d5f1da09edf86cf247cf4905ef7e6001"
+      "event_cursor": "eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0",
+      "threads_revision": "a044eb687184fa18ddf771e30e60fab6"
     }
     ```
 - `GET /api/workspace/sessions?view=archived`
@@ -323,11 +808,11 @@ Telegram or Discord channel histories.
       "status": "ok",
       "sessions": [
         {
-          "session_key": "session_1a32a7ee432f",
+          "session_key": "session_09045589c34d",
           "session_alias": "Budget Review",
-          "conversation_id": "conversation_id_31d04ccbff5a",
+          "conversation_id": "conversation_id_f45f954bb2d6",
           "title": "Budget Review",
-          "updated_at": "2026-12-25T13:09:12.530598+00:00",
+          "updated_at": "2026-12-25T15:28:03.549108+00:00",
           "parallel_thread": true,
           "last_message": null,
           "last_activity_at": null,
@@ -350,48 +835,147 @@ Telegram or Discord channel histories.
           "claims_total": 0
         }
       ],
-      "next_before": "eyJraW5kIjoiYXJjaGl2ZWRfdGhyZWFkcyIsInNlc3Npb25fa2V5Ijoic2Vzc2lvbl8xYTMyYTdlZTQzMmYiLCJ1cGRhdGVkX2F0IjoiMjAyNi0xMi0yNVQxMzowOToxMi41MzA1OTgrMDA6MDAiLCJ2IjoxfQ"
+      "next_before": null
     }
     ```
 - `POST /api/workspace/sessions`
   - Creates a new active Web Chat thread for the signed-in user and notifies
     `thread.status`.
-  - Response `201`:
-    `{"status": "ok", "session": {"session_key": "...", "session_alias": null, "conversation_id": "...", "title": null, "updated_at": "...", "parallel_thread": true}, "event_cursor": "..."}`
+  - Complete example reply (`201`):
+    ```json
+    {
+      "status": "ok",
+      "session": {
+        "session_key": "session_97ddf6c0a05f",
+        "session_alias": null,
+        "conversation_id": "conversation_id_a7c1bd68feb9",
+        "title": null,
+        "updated_at": "2026-12-25T15:28:03.379784+00:00",
+        "parallel_thread": true
+      },
+      "event_cursor": "eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjAsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0"
+    }
+    ```
 - `PATCH /api/workspace/sessions/{session_id}`
   - Applies exactly one thread update per request (sending more than one kind of
     change returns `400 bad_request`) and notifies `thread.status`:
     - **Rename:** `{"session_alias": "New Name"}` or `{"title": "New Name"}`
       (`409 conflict` on duplicate alias; `400 bad_request` on reserved
-      Knowledge Ask prefix). Example `200`:
-      `{"status": "ok", "session_key": "session_4e17e8296da6", "session_alias": "Q1 Release Plan"}`
+      Knowledge Ask prefix). Complete example reply (`200`):
+      ```json
+      {
+        "status": "ok",
+        "session_key": "session_97ddf6c0a05f",
+        "session_alias": "Q1 Release Plan"
+      }
+      ```
     - **Placement:** `{"thread_action": "pin|unpin|snooze|dismiss|restore|clear_woke"}`
       (`snooze` requires `snooze_until` and `seen_sequence`; `dismiss` requires
-      `seen_sequence`). Example `200`:
-      `{"status": "ok", "session_key": "session_4e17e8296da6", "thread_action": "pin"}`
+      `seen_sequence`). Complete example reply (`200`):
+      ```json
+      {
+        "status": "ok",
+        "session_key": "session_97ddf6c0a05f",
+        "thread_action": "pin"
+      }
+      ```
     - **Concurrent execution switch:**
       `{"parallel_thread": true|false, "conversation_id": "<current_conversation_id>"}`
       (`409 conflict` if `conversation_id` is stale or a request is open).
+      Complete example reply (`200`):
+      ```json
+      {
+        "status": "ok",
+        "session_key": "session_97ddf6c0a05f",
+        "conversation_id": "conversation_id_a7c1bd68feb9",
+        "parallel_thread": false
+      }
+      ```
   - Returns `404 not_found` for missing, foreign, or non-Web-Chat threads and
     `409 thread_saved` for locked saved Knowledge Ask threads.
 - `POST /api/workspace/sessions/{session_id}/archive`
   - Archives an active Web Chat thread and notifies `thread.status`,
     `objective.updated`, and `task.updated`.
-  - Response `200`: `{"status": "ok"}` (`404 not_found` for missing, foreign, or
-    non-Web-Chat threads; `409 thread_saved` for locked saved Knowledge Ask
-    threads).
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "ok"
+    }
+    ```
+  - Returns `404 not_found` for missing, foreign, or non-Web-Chat threads and
+    `409 thread_saved` for locked saved Knowledge Ask threads.
 - `POST /api/workspace/sessions/{session_id}/restore`
   - Restores an ordinary archived Web Chat thread back to `"active"` (idempotent
     if already active), clears hidden placement, and notifies `thread.status`,
     `objective.updated`, and `task.updated`.
-  - Response `200`: `{"status": "ok"}` (`404 not_found` for missing, foreign, or
-    non-Web-Chat threads; `409 thread_saved` for locked saved Knowledge Ask
-    threads).
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "ok"
+    }
+    ```
+  - Returns `404 not_found` for missing, foreign, or non-Web-Chat threads and
+    `409 thread_saved` for locked saved Knowledge Ask threads.
 - `GET /api/workspace/sessions/{session_id}/messages`
   - Query: `before` (optional opaque cursor), `limit` (default `50`),
-    `turn_count=1` (optional).
-  - Response `200`:
-    `{"status": "ok", "messages": [...], "before_cursor": null, "has_more": false, "session_status": "active", "conversation_id": "...", "event_cursor": "..."}` (`404 not_found` for missing, foreign, or non-Web-Chat threads).
+    `turn_count=1` (optional; adds `turn_count` to the reply).
+  - Returns `404 not_found` for missing, foreign, or non-Web-Chat threads.
+    Includes `session_title` when the thread has a title and
+    `saved_knowledge_page` / `saved_knowledge_url` for saved Knowledge Ask
+    threads.
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "ok",
+      "schema_version": 1,
+      "messages": [
+        {
+          "schema_version": 1,
+          "message_id": "web_msg_1b2728484b0e",
+          "client_request_id": "req-doc-chat-1",
+          "access_request_id": null,
+          "session_key": "session_97ddf6c0a05f",
+          "conversation_id": "conversation_id_a7c1bd68feb9",
+          "session_sequence": 1,
+          "event_sequence": 1,
+          "role": "user",
+          "content": "For proposal obj_prop_rollout, go with option obj_opt_canary (5% canary).",
+          "message_type": "user_message",
+          "message_level": "normal",
+          "correlation_id": null,
+          "attachments": [],
+          "knowledge_view_summary": null,
+          "delivery_status": "accepted",
+          "created_at_utc": "2026-12-25T15:28:03.509254Z"
+        },
+        {
+          "schema_version": 1,
+          "message_id": "web_msg_30a60cd66889",
+          "client_request_id": null,
+          "access_request_id": null,
+          "session_key": "session_97ddf6c0a05f",
+          "conversation_id": "conversation_id_a7c1bd68feb9",
+          "session_sequence": 2,
+          "event_sequence": 2,
+          "role": "assistant",
+          "content": "Reply: For proposal obj_prop_rollout, go with option obj_opt_canary (5% canary).",
+          "message_type": "assistant_message",
+          "message_level": "normal",
+          "correlation_id": "corr_reply",
+          "attachments": [],
+          "knowledge_view_summary": null,
+          "delivery_status": "presented",
+          "created_at_utc": "2026-12-25T15:28:03.524024Z"
+        }
+      ],
+      "before_cursor": null,
+      "has_more": false,
+      "session_status": "active",
+      "conversation_id": "conversation_id_a7c1bd68feb9",
+      "session_title": "Q1 Release Plan",
+      "event_cursor": "eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0"
+    }
+    ```
 - `GET /api/workspace/sessions/{session_id}/live-progress`
   - Returns owner-scoped live TeamLead working/thinking and delegation progress
     for a running answer on the thread.
@@ -401,8 +985,8 @@ Telegram or Discord channel histories.
       "status": "ok",
       "schema_version": 1,
       "active": false,
-      "session_key": "session_4e17e8296da6",
-      "conversation_id": "conversation_id_1444036bbbfb",
+      "session_key": "session_97ddf6c0a05f",
+      "conversation_id": "conversation_id_a7c1bd68feb9",
       "top_level_task_id": null,
       "stage": null,
       "steps": [],
@@ -463,49 +1047,49 @@ Telegram or Discord channel histories.
     ```json
     {
       "status": "ok",
-      "session_key": "session_4e17e8296da6",
-      "conversation_id": "conversation_id_1444036bbbfb",
+      "session_key": "session_97ddf6c0a05f",
+      "conversation_id": "conversation_id_a7c1bd68feb9",
       "messages": [
         {
           "schema_version": 1,
-          "message_id": "web_msg_3ef5d2f15ff1",
+          "message_id": "web_msg_1b2728484b0e",
           "client_request_id": "req-doc-chat-1",
           "access_request_id": null,
-          "session_key": "session_4e17e8296da6",
-          "conversation_id": "conversation_id_1444036bbbfb",
+          "session_key": "session_97ddf6c0a05f",
+          "conversation_id": "conversation_id_a7c1bd68feb9",
           "session_sequence": 1,
           "event_sequence": 1,
           "role": "user",
-          "content": "For proposal obj_prop_1, go with option obj_opt_1 (canary rollout).",
+          "content": "For proposal obj_prop_rollout, go with option obj_opt_canary (5% canary).",
           "message_type": "user_message",
           "message_level": "normal",
           "correlation_id": null,
           "attachments": [],
           "knowledge_view_summary": null,
           "delivery_status": "accepted",
-          "created_at_utc": "2026-12-25T13:09:12.505149Z"
+          "created_at_utc": "2026-12-25T15:28:03.509254Z"
         },
         {
           "schema_version": 1,
-          "message_id": "web_msg_addf5cf56672",
+          "message_id": "web_msg_30a60cd66889",
           "client_request_id": null,
           "access_request_id": null,
-          "session_key": "session_4e17e8296da6",
-          "conversation_id": "conversation_id_1444036bbbfb",
+          "session_key": "session_97ddf6c0a05f",
+          "conversation_id": "conversation_id_a7c1bd68feb9",
           "session_sequence": 2,
           "event_sequence": 2,
           "role": "assistant",
-          "content": "Reply: For proposal obj_prop_1, go with option obj_opt_1 (canary rollout).",
+          "content": "Reply: For proposal obj_prop_rollout, go with option obj_opt_canary (5% canary).",
           "message_type": "assistant_message",
           "message_level": "normal",
           "correlation_id": "corr_reply",
           "attachments": [],
           "knowledge_view_summary": null,
           "delivery_status": "presented",
-          "created_at_utc": "2026-12-25T13:09:12.509086Z"
+          "created_at_utc": "2026-12-25T15:28:03.524024Z"
         }
       ],
-      "event_cursor": "eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0",
+      "event_cursor": "eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0",
       "knowledge_view_sent": false,
       "referenced_conversations_sent": true
     }
@@ -596,7 +1180,9 @@ on the Web Chat channel (`404 not_found` otherwise).
               "status_detail": "Waiting for rollout window choice.",
               "result_summary": null,
               "order_index": 1,
-              "depends_on_step_ids": ["step_shadow"],
+              "depends_on_step_ids": [
+                "step_shadow"
+              ],
               "expected_start": "2026-12-26",
               "expected_end": "2026-12-28",
               "started_at": "2026-12-25T10:00:00Z",
@@ -616,13 +1202,17 @@ on the Web Chat channel (`404 not_found` otherwise).
               "updated_at": "2026-12-24T18:00:00Z"
             }
           ],
-          "schedule_ids": ["sched_daily_check"],
-          "heartbeat_item_ids": ["hb_launch_watch"],
+          "schedule_ids": [
+            "sched_daily_check"
+          ],
+          "heartbeat_item_ids": [
+            "hb_launch_watch"
+          ],
           "work_policy_status": "active",
           "created_at": "2026-12-19T15:30:00Z",
           "satisfied_at": null,
-          "root_conversation_id": "conversation_id_1444036bbbfb",
-          "root_session_key": "session_4e17e8296da6",
+          "root_conversation_id": "conversation_id_a7c1bd68feb9",
+          "root_session_key": "session_97ddf6c0a05f",
           "root_session_status": "active",
           "target_date": "2027-01-15",
           "next_scheduled_run": "2026-12-26T08:00:00Z",
@@ -733,7 +1323,12 @@ on the Web Chat channel (`404 not_found` otherwise).
           "deletion_requested_at": null,
           "deleted_at": null,
           "deletion_summary": null,
-          "available_actions": ["pause", "stop", "abandon", "delete"]
+          "available_actions": [
+            "pause",
+            "stop",
+            "abandon",
+            "delete"
+          ]
         }
       ]
     }
@@ -741,22 +1336,100 @@ on the Web Chat channel (`404 not_found` otherwise).
 - `POST /api/workspace/objectives/{objective_id}/control`
   - Request JSON:
     `{"action": "pause|resume|stop|abandon|delete", "expected_record_digest": "<64-hex>", "session_key": "<optional>"}`
-  - Response `200`:
-    `{"status": "ok", "schema_version": 1, "objective_id": "...", "action": "...", "status": "...", "success": true, "message": "...", "cancellation_receipts": [...]}`
+  - Note: because `WebObjectiveControlResultV1` defines a `status` field for the
+    Objective's post-action lifecycle state (for example `"paused"`, `"active"`,
+    `"stopped"`), `status` in the `200` reply holds that Objective status rather
+    than `"ok"`; check `success` and the HTTP status code.
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "paused",
+      "schema_version": 1,
+      "objective_id": "obj_launch_q1",
+      "action": "pause",
+      "success": true,
+      "message": "Objective pause applied.",
+      "cancellation_receipts": []
+    }
+    ```
 - `GET /api/workspace/tasks`
   - Query: optional `session_key`, optional `agent_id` (defaults to the
     observed team lead), `view=active|finished` (default `active`), `offset`,
     `limit` (max `20`).
-  - Response `200`:
-    `{"status": "ok", "tasks": [...], "total": 0, "queued_count": 0, "current_count": 0, "inventory_digest": "<64-hex>"}`
+  - Returns `WebTaskListV1` (with `schema_version: 1` and 16-field `WebTaskV1`
+    rows including `claims`, `claims_total`, and `waiting_for`). When the user
+    has no Web Chat thread yet or no active team agent is observed, the empty
+    reply returns `status`, `agent_id`, `tasks: []`, `total: 0`,
+    `queued_count: 0`, `current_count: 0`, and `inventory_digest` (without
+    `schema_version`).
+  - Complete example reply (`200`, `view=active`):
+    ```json
+    {
+      "status": "ok",
+      "schema_version": 1,
+      "tasks": [
+        {
+          "schema_version": 1,
+          "root_task_id": "task_alpha_1",
+          "state": "in_progress",
+          "problem_statement": "Monitor 5% canary error rate",
+          "is_current": true,
+          "is_parallel": true,
+          "queue_position": 0,
+          "latest_activity_at": "2026-12-25T13:05:00Z",
+          "latest_activity": "Comparing canary error budget against baseline",
+          "blocker": null,
+          "owner_agent_id": null,
+          "owner_agent_name": null,
+          "answer": null,
+          "claims": [
+            {
+              "schema_version": 1,
+              "claim_id": "claim_deploy_window",
+              "resources": [
+                "deploy:billing-v2"
+              ],
+              "ends_at": "2026-12-25T14:00:00Z",
+              "extensions_left": 2,
+              "reason": "Hold billing cutover window while canary metrics settle"
+            }
+          ],
+          "claims_total": 1,
+          "waiting_for": null
+        }
+      ],
+      "total": 1,
+      "queued_count": 0,
+      "current_count": 1,
+      "inventory_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+    ```
 - `POST /api/workspace/tasks/control`
   - Request JSON:
     `{"action": "cancel|remove|purge", "task_id": "<required for cancel/remove>", "inventory_digest": "<64-hex>", "agent_id": "<optional, defaults to lead>", "session_key": "<optional>"}`
   - `action: "cancel"` is normalized to UA's `"remove"` operation (which
     cancels a running task or removes a queued task using optimistic
     concurrency on `inventory_digest`).
-  - Response `200`:
-    `{"status": "ok", "success": true, "message": "...", "cancellation_receipts": [...]}`
+  - Complete example reply (`200`):
+    ```json
+    {
+      "status": "ok",
+      "schema_version": 1,
+      "success": true,
+      "message": "Removed 1 task. Cancellation history is retained; recurring schedules are unchanged.",
+      "cancellation_receipts": [
+        {
+          "schema_version": 1,
+          "root_task_id": "task_alpha_1",
+          "confirmed": true,
+          "cancelled_task_count": 1,
+          "stop_signals_sent": 1,
+          "unconfirmed_worker_count": 0,
+          "message": ""
+        }
+      ]
+    }
+    ```
 
 ## Resumable SSE Event Stream (`GET /api/workspace/events/stream`)
 
@@ -829,102 +1502,104 @@ on the Web Chat channel (`404 not_found` otherwise).
 
 ### Complete SSE Event Examples
 
-Every example below is taken directly from the test application's
-`GET /api/workspace/events/stream` output.
+Every example below is captured directly from the real application's
+`GET /api/workspace/events/stream` backed by `GatewayAccessInbox`,
+`website_tasks.list_tasks` (`WebTaskListV1`), `WebObjectiveListV1`,
+`WebsiteTranscriptApplication`, and `build_owner_thread_states`.
 
 #### `ready`
 
 ```text
-id: ws1:ws_430bc14301cc:0:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:0:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: ready
-data: {"cursor":"ws1:ws_430bc14301cc:0:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":2,"state_seq":0,"transcript_seq":2,"stream_id":"ws_430bc14301cc","type":"ready","timestamp":"2026-12-25T13:09:12.556968Z","data":{"canonical_user_id":"user_alpha"}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:0:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":2,"state_seq":0,"transcript_seq":2,"stream_id":"ws_f8118fb3a3f9","type":"ready","timestamp":"2026-12-25T15:28:04.177127Z","data":{"canonical_user_id":"user_alpha"}}
 ```
 
 #### `thread.message`
 
 ```text
-id: ws1:ws_430bc14301cc:0:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjMsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:0:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjMsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: thread.message
-data: {"cursor":"ws1:ws_430bc14301cc:0:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjMsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":3,"state_seq":0,"transcript_seq":3,"stream_id":"ws_430bc14301cc","type":"thread.message","timestamp":"2026-12-25T13:09:12.563255Z","data":{"schema_version":1,"message_id":"web_msg_569fd5eca141","client_request_id":"req-doc-sse-1","access_request_id":null,"session_key":"session_4e17e8296da6","conversation_id":"conversation_id_1444036bbbfb","session_sequence":3,"event_sequence":3,"role":"user","content":"Check status of step_canary.","message_type":"user_message","message_level":"normal","correlation_id":null,"attachments":[],"knowledge_view_summary":null,"delivery_status":"accepted","created_at_utc":"2026-12-25T13:09:12.563255Z"}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:0:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjMsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":3,"state_seq":0,"transcript_seq":3,"stream_id":"ws_f8118fb3a3f9","type":"thread.message","timestamp":"2026-12-25T15:28:04.181927Z","data":{"schema_version":1,"message_id":"web_msg_172d88d87e2b","client_request_id":"req-doc-sse-1","access_request_id":null,"session_key":"session_97ddf6c0a05f","conversation_id":"conversation_id_a7c1bd68feb9","session_sequence":3,"event_sequence":3,"role":"user","content":"Check status of step_canary.","message_type":"user_message","message_level":"normal","correlation_id":null,"attachments":[],"knowledge_view_summary":null,"delivery_status":"accepted","created_at_utc":"2026-12-25T15:28:04.181927Z"}}
 ```
 
 #### `thread.status`
 
 ```text
-id: ws1:ws_430bc14301cc:1:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:1:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: thread.status
-data: {"cursor":"ws1:ws_430bc14301cc:1:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":5,"state_seq":1,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"thread.status","timestamp":"2026-12-25T13:09:12.597622Z","data":{"schema_version":1,"threads_revision":"382367dec1c9def44eae97dd5cbacf2f","busy_session_keys":[],"open_request_session_keys":[],"working":[],"coordination":[],"saved_ask_sessions":[{"schema_version":1,"session_key":"website:web-chat:alpha-saved-ask-1","saved_knowledge_page":"personal/ask-20261220-q2-rollout","saved_knowledge_url":"/knowledge?space=personal&page=ask-20261220-q2-rollout"}]}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:1:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":5,"state_seq":1,"transcript_seq":4,"stream_id":"ws_f8118fb3a3f9","type":"thread.status","timestamp":"2026-12-25T15:28:04.225840Z","data":{"schema_version":1,"threads_revision":"41cf6b1e174406db9765149a2aa730de","busy_session_keys":[],"open_request_session_keys":[],"working":[],"coordination":[],"saved_ask_sessions":[{"schema_version":1,"session_key":"website:web-chat:alpha-saved-ask-1","saved_knowledge_page":"personal/ask-20261220-q2-rollout","saved_knowledge_url":"/knowledge?space=personal&page=ask-20261220-q2-rollout"}]}}
 ```
 
 #### `inbox.request`
 
 ```text
-id: ws1:ws_430bc14301cc:2:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:2:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: inbox.request
-data: {"cursor":"ws1:ws_430bc14301cc:2:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":6,"state_seq":2,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"inbox.request","timestamp":"2026-12-25T13:09:12.597660Z","data":{"request_id":"req_doc_new","request":{"request_id":"req_doc_new","status":"waiting","title":"Allow web search for release notes","can_decide":true},"counts":{"decidable_requests":2,"unread_notices":2}}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:2:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":6,"state_seq":2,"transcript_seq":4,"stream_id":"ws_f8118fb3a3f9","type":"inbox.request","timestamp":"2026-12-25T15:28:04.966185Z","data":{"request_id":"access_req_98052020c94d","request":{"request_id":"access_req_98052020c94d","kind":"access","change_kind":null,"effect":[],"rows":[{"item_id":"access","section":"access","text":"WebResearchAgent: read-and-change access to Published pages","flags":[],"keepable":true,"can_hand_on":false}],"choice_effects":{"approve":{"task":"WebResearchAgent can use Published pages (read-and-change) for this task only; nothing is kept.","kept":"TeamArchitect keeps read-and-change access to Published pages for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."},"approve_task":{"any":"WebResearchAgent can use Published pages (read-and-change) for this task only; nothing is kept."},"deny":{"any":"Nothing is given, and WebResearchAgent is told you said no."},"approve_read":{"task":"WebResearchAgent can use Published pages (read) for this task only; nothing is kept.","kept":"TeamArchitect keeps read access to Published pages for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."}},"choice_effects_default":"kept","keep_help":"Off: only for this task. On: TeamArchitect keeps it for you and gives it to WebResearchAgent and its other workers in later tasks, until it is removed.","kept_item_ids":[],"title":"WebResearchAgent asks for read-and-change access to Published pages","summary":"WebResearchAgent asks for read-and-change access to Published pages (until someone removes it).","agent_type":"WebResearchAgent","requested_by":null,"for_whose_work":"your work","working_for_you":true,"working_for_name":"User Alpha","recipient":"WebResearchAgent","target":"fn:publishing","target_name":"Published pages","level":"write","level_words":"read-and-change","lifetime":"until_revoked","lifetime_words":"until someone removes it","expires_at_utc":null,"reason":"Publish release notes draft","working_for":"user_alpha","person_lacks_access":false,"task_id":"task_alpha_1","status":"waiting","withdrawal_reason":null,"created_at_utc":"2026-12-25T15:28:04.228070+00:00","decision":null,"decided_by_name":null,"decided_at_utc":null,"apply_error":null,"can_decide":true,"choices":[{"choice":"approve","label":"Approve"},{"choice":"approve_read","label":"Approve reading only"},{"choice":"deny","label":"Deny"}],"follow_up_links":[],"follow_up_outcomes":[],"follow_up_settling":false,"follow_up_settling_until_utc":null},"counts":{"decidable_requests":1,"unread_notices":1}}}
 ```
 
 #### `inbox.decision`
 
 ```text
-id: ws1:ws_430bc14301cc:6:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:6:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: inbox.decision
-data: {"cursor":"ws1:ws_430bc14301cc:6:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":10,"state_seq":6,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"inbox.decision","timestamp":"2026-12-25T13:09:12.614104Z","data":{"request_id":"req_doc_new","review":{"request_id":"req_doc_new","status":"approved","title":"Allow web search for release notes","can_decide":true,"decision":"approve","note":"Approved for release check"},"counts":{"decidable_requests":1,"unread_notices":2}}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:6:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":10,"state_seq":6,"transcript_seq":4,"stream_id":"ws_f8118fb3a3f9","type":"inbox.decision","timestamp":"2026-12-25T15:28:05.555285Z","data":{"request_id":"access_req_98052020c94d","review":{"request_id":"access_req_98052020c94d","kind":"access","change_kind":null,"effect":[],"rows":[{"item_id":"access","section":"access","text":"WebResearchAgent: read-and-change access to Published pages","flags":[],"keepable":true,"can_hand_on":false}],"choice_effects":{"approve":{"task":"WebResearchAgent can use Published pages (read-and-change) for this task only; nothing is kept.","kept":"TeamArchitect keeps read-and-change access to Published pages for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."},"approve_task":{"any":"WebResearchAgent can use Published pages (read-and-change) for this task only; nothing is kept."},"deny":{"any":"Nothing is given, and WebResearchAgent is told you said no."},"approve_read":{"task":"WebResearchAgent can use Published pages (read) for this task only; nothing is kept.","kept":"TeamArchitect keeps read access to Published pages for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."}},"choice_effects_default":"kept","keep_help":"Off: only for this task. On: TeamArchitect keeps it for you and gives it to WebResearchAgent and its other workers in later tasks, until it is removed.","kept_item_ids":[],"title":"WebResearchAgent asks for read-and-change access to Published pages","summary":"WebResearchAgent asks for read-and-change access to Published pages (until someone removes it).","agent_type":"WebResearchAgent","requested_by":null,"for_whose_work":"your work","working_for_you":true,"working_for_name":"User Alpha","recipient":"WebResearchAgent","target":"fn:publishing","target_name":"Published pages","level":"write","level_words":"read-and-change","lifetime":"until_revoked","lifetime_words":"until someone removes it","expires_at_utc":null,"reason":"Publish release notes draft","working_for":"user_alpha","person_lacks_access":false,"task_id":"task_alpha_1","status":"granted","withdrawal_reason":null,"created_at_utc":"2026-12-25T15:28:04.228070+00:00","decision":"approve","decided_by_name":"User Alpha","decided_at_utc":"2026-12-25T15:28:05.035444+00:00","apply_error":null,"can_decide":false,"choices":[],"follow_up_links":[],"follow_up_outcomes":[],"follow_up_settling":false,"follow_up_settling_until_utc":null},"counts":{"decidable_requests":0,"unread_notices":1}}}
 ```
 
 #### `inbox.notices`
 
 ```text
-id: ws1:ws_430bc14301cc:3:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:3:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: inbox.notices
-data: {"cursor":"ws1:ws_430bc14301cc:3:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":7,"state_seq":3,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"inbox.notices","timestamp":"2026-12-25T13:09:12.597668Z","data":{"counts":{"decidable_requests":2,"unread_notices":2}}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:3:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":7,"state_seq":3,"transcript_seq":4,"stream_id":"ws_f8118fb3a3f9","type":"inbox.notices","timestamp":"2026-12-25T15:28:04.966204Z","data":{"counts":{"decidable_requests":1,"unread_notices":1}}}
 ```
 
 #### `objective.updated` (upserted)
 
 ```text
-id: ws1:ws_430bc14301cc:4:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:4:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: objective.updated
-data: {"cursor":"ws1:ws_430bc14301cc:4:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":8,"state_seq":4,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"objective.updated","timestamp":"2026-12-25T13:09:12.597724Z","data":{"action":"upserted","objective":{"schema_version":1,"objective_id":"obj_launch_q1","record_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","title":"Q1 Service Launch","desired_outcome":"Ship v2 billing pipeline with zero data loss and p95 latency under 200ms.","status":"active","horizon":"finite","priority":"high","progress_summary":"Load tests passed; canary rollout pending choice.","current_focus":"Canary 5% rollout started","current_plan_id":"plan_launch_1","plan_summary":"Validate shadow traffic, then roll out in stages.","subgoals":[{"schema_version":1,"step_id":"step_shadow","title":"Run 48h shadow traffic comparison","status":"completed","status_detail":"Zero diff mismatches across 1.2M events.","result_summary":"Shadow comparison clean.","order_index":0,"depends_on_step_ids":[],"expected_start":"2026-12-20","expected_end":"2026-12-22","started_at":"2026-12-20T09:00:00Z","ended_at":"2026-12-22T09:15:00Z","created_at":"2026-12-19T16:00:00Z","updated_at":"2026-12-22T09:15:00Z"},{"schema_version":1,"step_id":"step_canary","title":"Roll out to 5% canary traffic","status":"in_progress","status_detail":"Waiting for rollout window choice.","result_summary":null,"order_index":1,"depends_on_step_ids":["step_shadow"],"expected_start":"2026-12-26","expected_end":"2026-12-28","started_at":"2026-12-25T10:00:00Z","ended_at":null,"created_at":"2026-12-19T16:00:00Z","updated_at":"2026-12-25T10:00:00Z"}],"success_criteria":[{"schema_version":1,"criterion_id":"crit_latency","message_class":"ObjectiveSuccessCriterion","description":"p95 checkout latency stays below 200ms over 24h","status":"open","evidence_summary":"Shadow p95 measured at 182.5ms.","updated_at":"2026-12-24T18:00:00Z"}],"schedule_ids":["sched_daily_check"],"heartbeat_item_ids":["hb_launch_watch"],"work_policy_status":"active","created_at":"2026-12-19T15:30:00Z","satisfied_at":null,"root_conversation_id":"conversation_id_1444036bbbfb","root_session_key":"session_4e17e8296da6","root_session_status":"active","target_date":"2027-01-15","next_scheduled_run":"2026-12-26T08:00:00Z","needs":[{"schema_version":1,"need_id":"obj_need_schema","from_objective_id":"obj_billing_schema","what":"Freeze invoice ledger schema v2","needed_by":"2026-12-27","state":"met","updated_at":"2026-12-23T14:00:00Z","target_missing":false},{"schema_version":1,"need_id":"obj_need_audit","from_objective_id":"obj_deleted_prereq","what":"Archived pre-launch audit note","needed_by":null,"state":"open","updated_at":"2026-12-24T09:00:00Z","target_missing":true}],"measurements":[{"schema_version":1,"measurement_id":"obj_meas_p95","name":"Checkout p95 latency","unit":"ms","target":200.0,"better_direction":"lower","points":[{"schema_version":1,"date":"2026-12-21","value":245.5,"note":"Before index tuning"},{"schema_version":1,"date":"2026-12-24","value":182.5,"note":"After composite index"}],"updated_at":"2026-12-24T18:00:00Z"}],"proposals":[{"schema_version":1,"proposal_id":"obj_prop_rollout","question":"Which rollout pace should we use for the billing cutover?","options":[{"schema_version":1,"option_id":"obj_opt_canary","label":"5% canary for 48 hours","cost":"Adds 2 days to schedule","consequence":"Limits blast radius if an edge case appears."},{"schema_version":1,"option_id":"obj_opt_direct","label":"Full cutover in one window","cost":"Higher rollback risk","consequence":"Finishes 2 days sooner with one maintenance window."}],"recommended_option_id":"obj_opt_canary","state":"open","chosen_option_id":null,"answer_summary":null,"created_at":"2026-12-24T19:00:00Z","updated_at":"2026-12-24T19:00:00Z"},{"schema_version":1,"proposal_id":"obj_prop_region","question":"Which region should receive shadow traffic first?","options":[{"schema_version":1,"option_id":"obj_opt_west","label":"us-west","cost":"Lower peak traffic","consequence":"Safer initial baseline."},{"schema_version":1,"option_id":"obj_opt_east","label":"us-east","cost":"Higher load","consequence":"Faster sample collection."}],"recommended_option_id":"obj_opt_west","state":"answered","chosen_option_id":"obj_opt_west","answer_summary":"Person chose us-west in thread chat.","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-20T08:45:00Z"}],"updated_at":"2026-12-25T10:00:00Z","deletion_requested_at":null,"deleted_at":null,"deletion_summary":null,"available_actions":["pause","stop","abandon","delete"]}}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:4:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":8,"state_seq":4,"transcript_seq":4,"stream_id":"ws_f8118fb3a3f9","type":"objective.updated","timestamp":"2026-12-25T15:28:04.966260Z","data":{"action":"upserted","objective":{"schema_version":1,"objective_id":"obj_launch_q1","record_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","title":"Q1 Service Launch","desired_outcome":"Ship v2 billing pipeline with zero data loss and p95 latency under 200ms.","status":"active","horizon":"finite","priority":"high","progress_summary":"Load tests passed; canary rollout pending choice.","current_focus":"Canary 5% rollout started","current_plan_id":"plan_launch_1","plan_summary":"Validate shadow traffic, then roll out in stages.","subgoals":[{"schema_version":1,"step_id":"step_shadow","title":"Run 48h shadow traffic comparison","status":"completed","status_detail":"Zero diff mismatches across 1.2M events.","result_summary":"Shadow comparison clean.","order_index":0,"depends_on_step_ids":[],"expected_start":"2026-12-20","expected_end":"2026-12-22","started_at":"2026-12-20T09:00:00Z","ended_at":"2026-12-22T09:15:00Z","created_at":"2026-12-19T16:00:00Z","updated_at":"2026-12-22T09:15:00Z"},{"schema_version":1,"step_id":"step_canary","title":"Roll out to 5% canary traffic","status":"in_progress","status_detail":"Waiting for rollout window choice.","result_summary":null,"order_index":1,"depends_on_step_ids":["step_shadow"],"expected_start":"2026-12-26","expected_end":"2026-12-28","started_at":"2026-12-25T10:00:00Z","ended_at":null,"created_at":"2026-12-19T16:00:00Z","updated_at":"2026-12-25T10:00:00Z"}],"success_criteria":[{"schema_version":1,"criterion_id":"crit_latency","message_class":"ObjectiveSuccessCriterion","description":"p95 checkout latency stays below 200ms over 24h","status":"open","evidence_summary":"Shadow p95 measured at 182.5ms.","updated_at":"2026-12-24T18:00:00Z"}],"schedule_ids":["sched_daily_check"],"heartbeat_item_ids":["hb_launch_watch"],"work_policy_status":"active","created_at":"2026-12-19T15:30:00Z","satisfied_at":null,"root_conversation_id":"conversation_id_a7c1bd68feb9","root_session_key":"session_97ddf6c0a05f","root_session_status":"active","target_date":"2027-01-15","next_scheduled_run":"2026-12-26T08:00:00Z","needs":[{"schema_version":1,"need_id":"obj_need_schema","from_objective_id":"obj_billing_schema","what":"Freeze invoice ledger schema v2","needed_by":"2026-12-27","state":"met","updated_at":"2026-12-23T14:00:00Z","target_missing":false},{"schema_version":1,"need_id":"obj_need_audit","from_objective_id":"obj_deleted_prereq","what":"Archived pre-launch audit note","needed_by":null,"state":"open","updated_at":"2026-12-24T09:00:00Z","target_missing":true}],"measurements":[{"schema_version":1,"measurement_id":"obj_meas_p95","name":"Checkout p95 latency","unit":"ms","target":200.0,"better_direction":"lower","points":[{"schema_version":1,"date":"2026-12-21","value":245.5,"note":"Before index tuning"},{"schema_version":1,"date":"2026-12-24","value":182.5,"note":"After composite index"}],"updated_at":"2026-12-24T18:00:00Z"}],"proposals":[{"schema_version":1,"proposal_id":"obj_prop_rollout","question":"Which rollout pace should we use for the billing cutover?","options":[{"schema_version":1,"option_id":"obj_opt_canary","label":"5% canary for 48 hours","cost":"Adds 2 days to schedule","consequence":"Limits blast radius if an edge case appears."},{"schema_version":1,"option_id":"obj_opt_direct","label":"Full cutover in one window","cost":"Higher rollback risk","consequence":"Finishes 2 days sooner with one maintenance window."}],"recommended_option_id":"obj_opt_canary","state":"open","chosen_option_id":null,"answer_summary":null,"created_at":"2026-12-24T19:00:00Z","updated_at":"2026-12-24T19:00:00Z"},{"schema_version":1,"proposal_id":"obj_prop_region","question":"Which region should receive shadow traffic first?","options":[{"schema_version":1,"option_id":"obj_opt_west","label":"us-west","cost":"Lower peak traffic","consequence":"Safer initial baseline."},{"schema_version":1,"option_id":"obj_opt_east","label":"us-east","cost":"Higher load","consequence":"Faster sample collection."}],"recommended_option_id":"obj_opt_west","state":"answered","chosen_option_id":"obj_opt_west","answer_summary":"Person chose us-west in thread chat.","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-20T08:45:00Z"}],"updated_at":"2026-12-25T10:00:00Z","deletion_requested_at":null,"deleted_at":null,"deletion_summary":null,"available_actions":["pause","stop","abandon","delete"]}}}
 ```
 
 #### `objective.updated` (removed)
 
 ```text
-id: ws1:ws_430bc14301cc:7:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:7:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: objective.updated
-data: {"cursor":"ws1:ws_430bc14301cc:7:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":11,"state_seq":7,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"objective.updated","timestamp":"2026-12-25T13:09:12.614128Z","data":{"action":"removed","objective_id":"obj_launch_q1"}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:7:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":11,"state_seq":7,"transcript_seq":4,"stream_id":"ws_f8118fb3a3f9","type":"objective.updated","timestamp":"2026-12-25T15:28:05.564381Z","data":{"action":"removed","objective_id":"obj_launch_q1"}}
 ```
 
 #### `task.updated` (active)
 
 ```text
-id: ws1:ws_430bc14301cc:5:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:5:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: task.updated
-data: {"cursor":"ws1:ws_430bc14301cc:5:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":9,"state_seq":5,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"task.updated","timestamp":"2026-12-25T13:09:12.597741Z","data":{"agent_id":"agent_architect","tasks":[{"root_task_id":"task_alpha_2","state":"in_progress","problem_statement":"Monitor 5% canary error rate","is_current":true}],"total":1,"queued_count":0,"current_count":1,"inventory_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:5:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":9,"state_seq":5,"transcript_seq":4,"stream_id":"ws_f8118fb3a3f9","type":"task.updated","timestamp":"2026-12-25T15:28:04.966281Z","data":{"agent_id":"agent_architect","schema_version":1,"tasks":[{"schema_version":1,"root_task_id":"task_alpha_1","state":"in_progress","problem_statement":"Monitor 5% canary error rate","is_current":true,"is_parallel":true,"queue_position":0,"latest_activity_at":"2026-12-25T13:05:00Z","latest_activity":"Canary error rate 0.01% (within budget)","blocker":null,"owner_agent_id":null,"owner_agent_name":null,"answer":null,"claims":[{"schema_version":1,"claim_id":"claim_deploy_window","resources":["deploy:billing-v2"],"ends_at":"2026-12-25T14:00:00Z","extensions_left":2,"reason":"Hold billing cutover window while canary metrics settle"}],"claims_total":1,"waiting_for":null}],"total":1,"queued_count":0,"current_count":1,"inventory_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}}
 ```
 
 #### `task.updated` (agent departed / removed)
 
 ```text
-id: ws1:ws_430bc14301cc:8:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:8:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: task.updated
-data: {"cursor":"ws1:ws_430bc14301cc:8:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":12,"state_seq":8,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"task.updated","timestamp":"2026-12-25T13:09:12.614144Z","data":{"agent_id":"agent_architect","removed":true,"tasks":[],"total":0,"queued_count":0,"current_count":0,"inventory_digest":"b8cce95f94bb3842447a35cad31d68789df636e11353ab4a75179d86761d804c"}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:8:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":12,"state_seq":8,"transcript_seq":4,"stream_id":"ws_f8118fb3a3f9","type":"task.updated","timestamp":"2026-12-25T15:28:05.564403Z","data":{"agent_id":"agent_architect","removed":true,"tasks":[],"total":0,"queued_count":0,"current_count":0,"inventory_digest":"b8cce95f94bb3842447a35cad31d68789df636e11353ab4a75179d86761d804c"}}
 ```
 
 #### `resync`
 
 ```text
-id: ws1:ws_430bc14301cc:10:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0
+id: ws1:ws_f8118fb3a3f9:11:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0
 event: resync
-data: {"cursor":"ws1:ws_430bc14301cc:10:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","seq":14,"state_seq":10,"transcript_seq":4,"stream_id":"ws_430bc14301cc","type":"resync","timestamp":"2026-12-25T13:09:12.626461Z","data":{"thread_status":{"schema_version":1,"threads_revision":"382367dec1c9def44eae97dd5cbacf2f","busy_session_keys":[],"open_request_session_keys":[],"working":[],"coordination":[],"saved_ask_sessions":[{"schema_version":1,"session_key":"website:web-chat:alpha-saved-ask-1","saved_knowledge_page":"personal/ask-20261220-q2-rollout","saved_knowledge_url":"/knowledge?space=personal&page=ask-20261220-q2-rollout"}]},"inbox":{"counts":{"decidable_requests":1,"unread_notices":2},"pending_request_ids":["req_alpha_1"],"requests":[{"request_id":"req_alpha_1","status":"waiting","title":"Allow read access to team docs","can_decide":true}]},"objectives":[{"schema_version":1,"objective_id":"obj_launch_q1","record_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","title":"Q1 Service Launch","desired_outcome":"Ship v2 billing pipeline with zero data loss and p95 latency under 200ms.","status":"active","horizon":"finite","priority":"high","progress_summary":"Load tests passed; canary rollout pending choice.","current_focus":"Canary 5% rollout started","current_plan_id":"plan_launch_1","plan_summary":"Validate shadow traffic, then roll out in stages.","subgoals":[{"schema_version":1,"step_id":"step_shadow","title":"Run 48h shadow traffic comparison","status":"completed","status_detail":"Zero diff mismatches across 1.2M events.","result_summary":"Shadow comparison clean.","order_index":0,"depends_on_step_ids":[],"expected_start":"2026-12-20","expected_end":"2026-12-22","started_at":"2026-12-20T09:00:00Z","ended_at":"2026-12-22T09:15:00Z","created_at":"2026-12-19T16:00:00Z","updated_at":"2026-12-22T09:15:00Z"},{"schema_version":1,"step_id":"step_canary","title":"Roll out to 5% canary traffic","status":"in_progress","status_detail":"Waiting for rollout window choice.","result_summary":null,"order_index":1,"depends_on_step_ids":["step_shadow"],"expected_start":"2026-12-26","expected_end":"2026-12-28","started_at":"2026-12-25T10:00:00Z","ended_at":null,"created_at":"2026-12-19T16:00:00Z","updated_at":"2026-12-25T10:00:00Z"}],"success_criteria":[{"schema_version":1,"criterion_id":"crit_latency","message_class":"ObjectiveSuccessCriterion","description":"p95 checkout latency stays below 200ms over 24h","status":"open","evidence_summary":"Shadow p95 measured at 182.5ms.","updated_at":"2026-12-24T18:00:00Z"}],"schedule_ids":["sched_daily_check"],"heartbeat_item_ids":["hb_launch_watch"],"work_policy_status":"active","created_at":"2026-12-19T15:30:00Z","satisfied_at":null,"root_conversation_id":"conversation_id_1444036bbbfb","root_session_key":"session_4e17e8296da6","root_session_status":"active","target_date":"2027-01-15","next_scheduled_run":"2026-12-26T08:00:00Z","needs":[{"schema_version":1,"need_id":"obj_need_schema","from_objective_id":"obj_billing_schema","what":"Freeze invoice ledger schema v2","needed_by":"2026-12-27","state":"met","updated_at":"2026-12-23T14:00:00Z","target_missing":false},{"schema_version":1,"need_id":"obj_need_audit","from_objective_id":"obj_deleted_prereq","what":"Archived pre-launch audit note","needed_by":null,"state":"open","updated_at":"2026-12-24T09:00:00Z","target_missing":true}],"measurements":[{"schema_version":1,"measurement_id":"obj_meas_p95","name":"Checkout p95 latency","unit":"ms","target":200.0,"better_direction":"lower","points":[{"schema_version":1,"date":"2026-12-21","value":245.5,"note":"Before index tuning"},{"schema_version":1,"date":"2026-12-24","value":182.5,"note":"After composite index"}],"updated_at":"2026-12-24T18:00:00Z"}],"proposals":[{"schema_version":1,"proposal_id":"obj_prop_rollout","question":"Which rollout pace should we use for the billing cutover?","options":[{"schema_version":1,"option_id":"obj_opt_canary","label":"5% canary for 48 hours","cost":"Adds 2 days to schedule","consequence":"Limits blast radius if an edge case appears."},{"schema_version":1,"option_id":"obj_opt_direct","label":"Full cutover in one window","cost":"Higher rollback risk","consequence":"Finishes 2 days sooner with one maintenance window."}],"recommended_option_id":"obj_opt_canary","state":"open","chosen_option_id":null,"answer_summary":null,"created_at":"2026-12-24T19:00:00Z","updated_at":"2026-12-24T19:00:00Z"},{"schema_version":1,"proposal_id":"obj_prop_region","question":"Which region should receive shadow traffic first?","options":[{"schema_version":1,"option_id":"obj_opt_west","label":"us-west","cost":"Lower peak traffic","consequence":"Safer initial baseline."},{"schema_version":1,"option_id":"obj_opt_east","label":"us-east","cost":"Higher load","consequence":"Faster sample collection."}],"recommended_option_id":"obj_opt_west","state":"answered","chosen_option_id":"obj_opt_west","answer_summary":"Person chose us-west in thread chat.","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-20T08:45:00Z"}],"updated_at":"2026-12-25T10:00:00Z","deletion_requested_at":null,"deleted_at":null,"deletion_summary":null,"available_actions":["pause","stop","abandon","delete"]}],"tasks_by_agent":{"agent_architect":{"agent_id":"agent_architect","tasks":[{"root_task_id":"task_alpha_2","state":"in_progress","problem_statement":"Monitor 5% canary error rate","is_current":true}],"total":1,"queued_count":0,"current_count":1,"inventory_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}},"stale_domains":[]}}
+data: {"cursor":"ws1:ws_f8118fb3a3f9:11:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjIsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","seq":13,"state_seq":11,"transcript_seq":2,"stream_id":"ws_f8118fb3a3f9","type":"resync","timestamp":"2026-12-25T15:28:06.443315Z","data":{"thread_status":{"schema_version":1,"threads_revision":"41cf6b1e174406db9765149a2aa730de","busy_session_keys":[],"open_request_session_keys":[],"working":[],"coordination":[],"saved_ask_sessions":[{"schema_version":1,"session_key":"website:web-chat:alpha-saved-ask-1","saved_knowledge_page":"personal/ask-20261220-q2-rollout","saved_knowledge_url":"/knowledge?space=personal&page=ask-20261220-q2-rollout"}]},"inbox":{"counts":{"decidable_requests":1,"unread_notices":1},"pending_request_ids":["access_req_00e063e3693d"],"requests":[{"request_id":"access_req_00e063e3693d","kind":"access","change_kind":null,"effect":[],"rows":[{"item_id":"access","section":"access","text":"WebResearchAgent: read-and-change access to Team and personal memory","flags":[],"keepable":true,"can_hand_on":false}],"choice_effects":{"approve":{"task":"WebResearchAgent can use Team and personal memory (read-and-change) for this task only; nothing is kept.","kept":"TeamArchitect keeps read-and-change access to Team and personal memory for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."},"approve_task":{"any":"WebResearchAgent can use Team and personal memory (read-and-change) for this task only; nothing is kept."},"deny":{"any":"Nothing is given, and WebResearchAgent is told you said no."},"approve_read":{"task":"WebResearchAgent can use Team and personal memory (read) for this task only; nothing is kept.","kept":"TeamArchitect keeps read access to Team and personal memory for your later tasks and gives it to WebResearchAgent and its other workers' tasks without asking; WebResearchAgent can use it now. Remove it on the Access page any time."}},"choice_effects_default":"kept","keep_help":"Off: only for this task. On: TeamArchitect keeps it for you and gives it to WebResearchAgent and its other workers in later tasks, until it is removed.","kept_item_ids":[],"title":"WebResearchAgent asks for read-and-change access to Team and personal memory","summary":"WebResearchAgent asks for read-and-change access to Team and personal memory (until someone removes it).","agent_type":"WebResearchAgent","requested_by":null,"for_whose_work":"your work","working_for_you":true,"working_for_name":"User Alpha","recipient":"WebResearchAgent","target":"fn:memory","target_name":"Team and personal memory","level":"write","level_words":"read-and-change","lifetime":"until_revoked","lifetime_words":"until someone removes it","expires_at_utc":null,"reason":"Record release checklist lessons in team memory","working_for":"user_alpha","person_lacks_access":false,"task_id":"task_alpha_1","status":"waiting","withdrawal_reason":null,"created_at_utc":"2026-12-25T15:28:05.564891+00:00","decision":null,"decided_by_name":null,"decided_at_utc":null,"apply_error":null,"can_decide":true,"choices":[{"choice":"approve","label":"Approve"},{"choice":"approve_read","label":"Approve reading only"},{"choice":"deny","label":"Deny"}],"follow_up_links":[],"follow_up_outcomes":[],"follow_up_settling":false,"follow_up_settling_until_utc":null}]},"objectives":[{"schema_version":1,"objective_id":"obj_launch_q1","record_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","title":"Q1 Service Launch","desired_outcome":"Ship v2 billing pipeline with zero data loss and p95 latency under 200ms.","status":"active","horizon":"finite","priority":"high","progress_summary":"Load tests passed; canary rollout pending choice.","current_focus":"Canary 5% rollout started","current_plan_id":"plan_launch_1","plan_summary":"Validate shadow traffic, then roll out in stages.","subgoals":[{"schema_version":1,"step_id":"step_shadow","title":"Run 48h shadow traffic comparison","status":"completed","status_detail":"Zero diff mismatches across 1.2M events.","result_summary":"Shadow comparison clean.","order_index":0,"depends_on_step_ids":[],"expected_start":"2026-12-20","expected_end":"2026-12-22","started_at":"2026-12-20T09:00:00Z","ended_at":"2026-12-22T09:15:00Z","created_at":"2026-12-19T16:00:00Z","updated_at":"2026-12-22T09:15:00Z"},{"schema_version":1,"step_id":"step_canary","title":"Roll out to 5% canary traffic","status":"in_progress","status_detail":"Waiting for rollout window choice.","result_summary":null,"order_index":1,"depends_on_step_ids":["step_shadow"],"expected_start":"2026-12-26","expected_end":"2026-12-28","started_at":"2026-12-25T10:00:00Z","ended_at":null,"created_at":"2026-12-19T16:00:00Z","updated_at":"2026-12-25T10:00:00Z"}],"success_criteria":[{"schema_version":1,"criterion_id":"crit_latency","message_class":"ObjectiveSuccessCriterion","description":"p95 checkout latency stays below 200ms over 24h","status":"open","evidence_summary":"Shadow p95 measured at 182.5ms.","updated_at":"2026-12-24T18:00:00Z"}],"schedule_ids":["sched_daily_check"],"heartbeat_item_ids":["hb_launch_watch"],"work_policy_status":"active","created_at":"2026-12-19T15:30:00Z","satisfied_at":null,"root_conversation_id":"conversation_id_a7c1bd68feb9","root_session_key":"session_97ddf6c0a05f","root_session_status":"active","target_date":"2027-01-15","next_scheduled_run":"2026-12-26T08:00:00Z","needs":[{"schema_version":1,"need_id":"obj_need_schema","from_objective_id":"obj_billing_schema","what":"Freeze invoice ledger schema v2","needed_by":"2026-12-27","state":"met","updated_at":"2026-12-23T14:00:00Z","target_missing":false},{"schema_version":1,"need_id":"obj_need_audit","from_objective_id":"obj_deleted_prereq","what":"Archived pre-launch audit note","needed_by":null,"state":"open","updated_at":"2026-12-24T09:00:00Z","target_missing":true}],"measurements":[{"schema_version":1,"measurement_id":"obj_meas_p95","name":"Checkout p95 latency","unit":"ms","target":200.0,"better_direction":"lower","points":[{"schema_version":1,"date":"2026-12-21","value":245.5,"note":"Before index tuning"},{"schema_version":1,"date":"2026-12-24","value":182.5,"note":"After composite index"}],"updated_at":"2026-12-24T18:00:00Z"}],"proposals":[{"schema_version":1,"proposal_id":"obj_prop_rollout","question":"Which rollout pace should we use for the billing cutover?","options":[{"schema_version":1,"option_id":"obj_opt_canary","label":"5% canary for 48 hours","cost":"Adds 2 days to schedule","consequence":"Limits blast radius if an edge case appears."},{"schema_version":1,"option_id":"obj_opt_direct","label":"Full cutover in one window","cost":"Higher rollback risk","consequence":"Finishes 2 days sooner with one maintenance window."}],"recommended_option_id":"obj_opt_canary","state":"open","chosen_option_id":null,"answer_summary":null,"created_at":"2026-12-24T19:00:00Z","updated_at":"2026-12-24T19:00:00Z"},{"schema_version":1,"proposal_id":"obj_prop_region","question":"Which region should receive shadow traffic first?","options":[{"schema_version":1,"option_id":"obj_opt_west","label":"us-west","cost":"Lower peak traffic","consequence":"Safer initial baseline."},{"schema_version":1,"option_id":"obj_opt_east","label":"us-east","cost":"Higher load","consequence":"Faster sample collection."}],"recommended_option_id":"obj_opt_west","state":"answered","chosen_option_id":"obj_opt_west","answer_summary":"Person chose us-west in thread chat.","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-20T08:45:00Z"}],"updated_at":"2026-12-25T10:00:00Z","deletion_requested_at":null,"deleted_at":null,"deletion_summary":null,"available_actions":["pause","stop","abandon","delete"]}],"tasks_by_agent":{"agent_architect":{"agent_id":"agent_architect","schema_version":1,"tasks":[{"schema_version":1,"root_task_id":"task_alpha_1","state":"in_progress","problem_statement":"Monitor 5% canary error rate","is_current":true,"is_parallel":true,"queue_position":0,"latest_activity_at":"2026-12-25T13:05:00Z","latest_activity":"Canary error rate 0.01% (within budget)","blocker":null,"owner_agent_id":null,"owner_agent_name":null,"answer":null,"claims":[{"schema_version":1,"claim_id":"claim_deploy_window","resources":["deploy:billing-v2"],"ends_at":"2026-12-25T14:00:00Z","extensions_left":2,"reason":"Hold billing cutover window while canary metrics settle"}],"claims_total":1,"waiting_for":null}],"total":1,"queued_count":0,"current_count":1,"inventory_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}},"stale_domains":[]}}
 ```
 
 #### `cursor_reset_required`
 
 ```text
 event: cursor_reset_required
-data: {"current_cursor":"ws1:ws_430bc14301cc:10:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fYzNhYWQ0YTg5M2Y0IiwidiI6MX0","reason":"Transcript cursor is malformed."}
+data: {"current_cursor":"ws1:ws_f8118fb3a3f9:11:eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjQsInN0cmVhbSI6IndlYl9zdHJlYW1fMTFlNjg2MDQ2YTRhIiwidiI6MX0","reason":"Transcript cursor is malformed."}
 ```
 
 #### `unauthorized`
