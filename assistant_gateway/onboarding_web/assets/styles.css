@@ -2208,14 +2208,6 @@ h1 {
   outline: none;
 }
 
-:root[data-color-mode="dark"] .button.runtime-secondary:disabled,
-:root[data-color-mode="dark"] .token-mini-button:disabled {
-  border-color: #34434a;
-  background: var(--dark-disabled);
-  color: var(--dark-disabled-text);
-  opacity: 1;
-}
-
 :root[data-color-mode="dark"] .channel-item.is-unavailable,
 :root[data-color-mode="dark"] .agent-row.is-locked {
   border-color: #34434a;
@@ -2331,14 +2323,6 @@ h1 {
 
 :root[data-color-mode="dark"] .message-form.is-read-only .message-input {
   color: var(--muted);
-}
-
-:root[data-color-mode="dark"] .message-form.is-read-only .composer-icon-button:disabled,
-:root[data-color-mode="dark"] .message-form.is-read-only .send-icon-button:disabled {
-  background: #10232d;
-  border-color: #264d5d;
-  color: #8aa3ad;
-  opacity: 1;
 }
 
 :root[data-color-mode="dark"] .message-transient-notice {
@@ -2899,13 +2883,6 @@ h1 {
   border-color: #ff9297;
   background: var(--dark-danger-hover);
   color: var(--dark-danger-ink);
-}
-
-:root[data-color-mode="dark"] .runtime-control-button:disabled {
-  border-color: #34434a;
-  background: var(--dark-disabled);
-  color: var(--dark-disabled-text);
-  opacity: 1;
 }
 
 :root[data-color-mode="dark"] .runtime-pause-input {
@@ -9006,15 +8983,6 @@ body.is-theme-customizing {
 .message-form.is-read-only .message-input {
   color: var(--muted);
   cursor: not-allowed;
-}
-
-.message-form.is-read-only .composer-icon-button:disabled,
-.message-form.is-read-only .send-icon-button:disabled {
-  background: rgba(215, 228, 224, 0.9);
-  border-color: rgba(28, 69, 60, 0.2);
-  color: var(--muted);
-  cursor: not-allowed;
-  opacity: 1;
 }
 
 .message-form.is-drag-over,

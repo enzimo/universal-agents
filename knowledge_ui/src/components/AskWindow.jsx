@@ -742,6 +742,7 @@ export function AskWindow({
     if (!sectionInfoOpen || !canShowSectionInfo || typeof document === "undefined") {
       return undefined;
     }
+    let tabLeaving = false;
     function isInsidePopupOrTrigger(target) {
       return Boolean(
         sectionInfoPopoverRef.current?.contains(target) ||
@@ -749,24 +750,31 @@ export function AskWindow({
       );
     }
     function handleOutsideDismiss(event) {
+      tabLeaving = false;
       if (isInsidePopupOrTrigger(event.target)) {
         return;
       }
       setSectionInfoOpen(false);
     }
     function handleFocusIn(event) {
+      tabLeaving = false;
       if (isInsidePopupOrTrigger(event.target)) {
         return;
       }
       setSectionInfoOpen(false);
     }
     function handlePopoverFocusOut(event) {
+      if (!event.relatedTarget && !tabLeaving) {
+        return;
+      }
+      tabLeaving = false;
       if (isInsidePopupOrTrigger(event.relatedTarget)) {
         return;
       }
       setSectionInfoOpen(false);
     }
     function handleDocumentKeyDown(event) {
+      tabLeaving = event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey;
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();

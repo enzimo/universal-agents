@@ -1196,6 +1196,34 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       );
       assert.equal(doc.activeElement, inputEl, "C09: dismissing on focus leave must not steal focus back");
 
+      // C18: focusout with relatedTarget=null and NO Tab press (browser tab/window switch or Safari click blur)
+      // must keep the popup open; Tab followed by focusout(relatedTarget=null) closes it.
+      await act(async () => {
+        doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
+      });
+      const closeForBlur = doc.querySelector('[data-testid="ask-section-info-close-btn"]');
+      assert.equal(doc.activeElement, closeForBlur);
+      await act(async () => {
+        closeForBlur.dispatchEvent(
+          new env.dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: null }),
+        );
+      });
+      assert.ok(
+        doc.querySelector('[data-testid="ask-section-info-popover"]'),
+        "C18: focusout with null relatedTarget and no Tab press must keep section popover open",
+      );
+      await act(async () => {
+        closeForBlur.dispatchEvent(new KeyEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+        closeForBlur.dispatchEvent(
+          new env.dom.window.FocusEvent("focusout", { bubbles: true, relatedTarget: null }),
+        );
+      });
+      assert.equal(
+        doc.querySelector('[data-testid="ask-section-info-popover"]'),
+        null,
+        "C18: Tab followed by focusout(null) must dismiss section popover",
+      );
+
       // C10: Closing Ask while popover is open must NOT queue focus back to i on next reopen.
       await act(async () => {
         doc.querySelector('[data-testid="ask-chip-section-info-btn"]').click();
