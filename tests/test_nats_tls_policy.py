@@ -24,7 +24,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION, GatewayInstanceConfig
+from runtime_settings.instance_config import (
+    INSTANCE_CONFIG_SCHEMA_VERSION,
+    MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION,
+    GatewayInstanceConfig,
+)
 from runtime_settings.deployment_environment import apply_deployment_environment
 from assistant_gateway.nats_manager_runtime import (
     NatsGatewayManagerRuntime,
@@ -308,8 +312,11 @@ def test_launchers_refuse_plaintext_remote_nats_before_any_disk_change_without_l
         env_contents = f"TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL={bad_url}\n"
         expected_setting = "NATS_URL"
 
+    # Use an unmigrated v0.10.0 schema (MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION) so the
+    # launchers would otherwise migrate instance_config.yaml on disk if precheck_launch_nats_policy
+    # did not refuse plaintext remote NATS first.
     original_yaml = (
-        "schema_version: 12\n"
+        f"schema_version: {MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION}\n"
         f"instance_name: legacy-{launcher}-{source}\n"
         f"instance_root: {instance_root}\n"
         "team_id: team_ext\n"

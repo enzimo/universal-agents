@@ -501,3 +501,32 @@ def test_cli_entry_points_exit_cleanly_without_traceback_on_pre_010_configs(
         strands_main.main()
     assert "Run upgrades in order" in str(main_exc.value)
     assert "v0.10.0" in str(main_exc.value)
+
+
+def test_upgrade_guard_splash_fails_fast_when_env_opt_in_is_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """TEAM_FAIL_FAST_ON_UNSUPPORTED_UPGRADE=1 exits with code 2 immediately without binding the splash server."""
+    import logging
+    import assistant_gateway.upgrade_guard_web as upgrade_guard_web
+
+    config_path = tmp_path / "instance_config.yaml"
+    config_path.write_text(
+        f"schema_version: 12\ninstance_name: legacy-09\ninstance_root: {tmp_path}\n",
+        encoding="utf-8",
+    )
+    status = inspect_instance_config_version(config_path)
+    assert status.requires_intermediate_upgrade is True
+
+    monkeypatch.setattr(
+        upgrade_guard_web,
+        "run_upgrade_guard_web",
+        lambda **_kwargs: pytest.fail("splash HTTP server must not start under fail-fast"),
+    )
+    caplog.set_level(logging.ERROR)
+    rc = upgrade_guard_web.serve_upgrade_required_splash(
+        status,
+        env={"TEAM_FAIL_FAST_ON_UNSUPPORTED_UPGRADE": "1"},
+    )
+    assert rc == 2
+    assert "event=upgrade_order_required" in caplog.text

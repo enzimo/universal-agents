@@ -15,6 +15,9 @@ because it may not read what a newer one saved.
   upgrade from `0.10.0` to `0.11.x`. Starting `0.11.x` directly on a `0.9.x`
   or earlier data folder stops before modifying any settings or databases and
   shows an upgrade-order warning on the Web Chat login splash screen.
+  In unattended orchestrators or CI where you want startup to exit immediately
+  with code 2 instead of keeping the splash screen open, set
+  `TEAM_FAIL_FAST_ON_UNSUPPORTED_UPGRADE=1`.
   Alternatively, move the team to a fresh instance with the [team transfer](team-transfer.md).
 - **From 0.10.x to 0.11.x — automatic startup upgrades:**
   - **Activity collector agent query token:** on first start after upgrading,
