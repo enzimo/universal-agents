@@ -1021,7 +1021,7 @@ Telegram or Discord channel histories.
       conversation IDs belonging to the signed-in user, or a JSON-encoded array
       string in `multipart/form-data`; referencing the current conversation
       returns `400 bad_request`, and referencing any missing or foreign
-      conversation returns `404 not_found` fail-closed before storing uploads or
+      conversation returns `403 forbidden` fail-closed before storing uploads or
       dispatching work). When accepted and forwarded to the team lead, the reply
       sets `"referenced_conversations_sent": true`.
   - Replaying the same `client_request_id` on the same thread returns the
@@ -1036,7 +1036,9 @@ Telegram or Discord channel histories.
     `proposal_id` and chosen option). Proposals are conversational choices only:
     answering a proposal **never decides access**, **never approves an Access
     Inbox request**, and **never starts or stops work directly**; the team lead
-    reads the chat message and updates the proposal state and plan.
+    reads the chat message and updates the proposal state and plan. Any proposal
+    still stored as `open` on a closed Objective (`satisfied`, `abandoned`,
+    `deleting`, or `deleted`) is returned with `state: "withdrawn"`.
   - **Slash-command restriction:** Privileged administrative/credential slash
     commands (`/user`, `/access`, `/auth`, `/link`, `/accounts`, `/setup`,
     `/mcp`, `/disable`, `/upgrade`) are refused with `403 forbidden` on

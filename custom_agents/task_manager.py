@@ -58,10 +58,7 @@ from custom_agents.task_manager_objectives import ObjectiveCoordinator
 from custom_agents.objective_work_config import load_objective_work_execution_config
 from custom_agents.objective_work_sessions import ObjectiveWorkSessionCoordinator
 from custom_agents.solution_variations import SolutionVariationCoordinator
-from custom_agents.task_manager_plans import (
-    PlanCoordinator,
-    resolve_execution_plan_item_dates_and_timing,
-)
+from custom_agents.task_manager_plans import PlanCoordinator
 from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
 from custom_agents.task_manager_runtime_control import TaskManagerRuntimeControlMixin
 from custom_agents.task_manager_runtime_snapshots import RuntimeSnapshotCoordinator
@@ -999,88 +996,20 @@ class TaskManager(
         agent_id: Optional[str] = None,
         source: TaskHistorySource = TaskHistorySource.AGENT,
     ) -> Optional[ExecutionPlanItem]:
-        if not rationale or not rationale.strip():
-            raise ValueError("Execution plan items require a rationale.")
-
-        now_ts = datetime.now(timezone.utc).isoformat()
-        task_info = self.get_task_info(task_id)
-        if not task_info:
-            self.logger.warning(
-                "Cannot update execution plan item for unknown task %s.", task_id
-            )
-            return None
-
-        task = task_info.task
-        digest = self._ensure_execution_digest(task)
-        item: Optional[ExecutionPlanItem] = None
-        previous: Dict[str, Any] = {}
-        for existing in digest.plan_items:
-            if existing.step_id == step_id:
-                item = existing
-                previous = existing.model_dump(mode="json")
-                break
-
-        new_expected_start, new_expected_end, started_at, ended_at, now_ts = (
-            resolve_execution_plan_item_dates_and_timing(
-                item,
-                status=status,
-                expected_start=expected_start,
-                expected_end=expected_end,
-                now_ts=now_ts,
-            )
-        )
-        self.plan_coordinator._ensure_task_plan_link(task_info, create=True)
-        if item is None:
-            item = ExecutionPlanItem(
-                step_id=step_id
-                or ("plan_step_" + title.lower().replace(" ", "_")[:24]),
-                title=title,
-                rationale=rationale.strip(),
-                status=status,
-                status_detail=status_detail or None,
-                resolution_summary=resolution_summary or None,
-                expected_start=new_expected_start,
-                expected_end=new_expected_end,
-                started_at=started_at,
-                ended_at=ended_at,
-                created_at=now_ts,
-                updated_at=now_ts,
-            )
-            digest.plan_items.append(item)
-        else:
-            item.title = title
-            item.rationale = rationale.strip()
-            item.status = status
-            item.status_detail = status_detail or None
-            item.resolution_summary = resolution_summary or None
-            item.expected_start, item.expected_end = new_expected_start, new_expected_end
-            item.started_at, item.ended_at, item.updated_at = started_at, ended_at, now_ts
-
-        self._touch_execution_digest(task, now_ts)
-        self.append_history_entry(
+        return self.plan_coordinator.upsert_plan_item(
             task_id,
-            f"Updated plan item `{item.step_id}` ({item.status.value}).",
-            source=source,
-            entry_type=TaskHistoryType.PLAN_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            timestamp=now_ts,
+            title=title,
+            rationale=rationale,
+            step_id=step_id,
+            status=status,
+            status_detail=status_detail,
+            resolution_summary=resolution_summary,
+            expected_start=expected_start,
+            expected_end=expected_end,
             agent_name=agent_name,
             agent_id=agent_id,
-            plan_step_id=item.step_id,
-            tracks_to_plan=True,
-            details={
-                "action": "upsert_plan_item",
-                "step_id": item.step_id,
-                "title": item.title,
-                "status": item.status.value,
-                "rationale": item.rationale,
-                "status_detail": item.status_detail,
-                "resolution_summary": item.resolution_summary,
-                "previous": previous,
-            },
+            source=source,
         )
-        self.plan_coordinator._sync_plan_from_task(task_id, create=True)
-        return item
 
     def upsert_execution_unknown(
         self,

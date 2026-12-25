@@ -1286,12 +1286,7 @@ class WebsiteSessionApplication:
             )
         if session.status == "active":
             return True
-        restored = bool(
-            self._session_repository.set_session_status(session.session_key, "active")
-        )
-        if restored:
-            self._session_repository.clear_session_hidden(session.session_key)
-        return restored
+        return bool(self._session_repository.restore_archived_session(session.session_key))
 
     def set_web_chat_session_parallel(
         self,
@@ -1528,8 +1523,7 @@ class WebsiteSessionApplication:
         if existing.status != "active":
             if not self._owner_allows(existing, owner_canonical_user_id, action=PRIVATE_ACTION_UPDATE):
                 raise PermissionError("You cannot reopen another person's Knowledge Ask thread.")
-            self._session_repository.set_session_status(existing.session_key, "active")
-            self._session_repository.clear_session_hidden(existing.session_key)
+            self._session_repository.restore_archived_session(existing.session_key)
             reopened = self._session_repository.get_session(existing.session_key) or existing
             LOGGER.info(
                 "Reopened archived Knowledge Ask thread. event=knowledge_ask_thread_reopened "

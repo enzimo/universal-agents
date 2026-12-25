@@ -1537,6 +1537,14 @@ class ObjectiveOperations:
         fallback_ts: str,
         now: datetime,
     ) -> list[dict[str, Any]]:
+        objective_closed = objective.status in {
+            ObjectiveStatus.SATISFIED,
+            ObjectiveStatus.FAILED,
+            ObjectiveStatus.CANCELLED,
+            ObjectiveStatus.ABANDONED,
+            ObjectiveStatus.DELETING,
+            ObjectiveStatus.DELETED,
+        }
         encoded: list[dict[str, Any]] = []
         for proposal in (objective.proposals or ())[:MAX_OBJECTIVE_PROPOSALS]:
             pid = _valid_pattern(proposal.proposal_id, _RECORD_ID_RE)
@@ -1544,6 +1552,10 @@ class ObjectiveOperations:
             state = getattr(proposal.state, "value", str(proposal.state))
             if not pid or not question or state not in {"open", "answered", "withdrawn"}:
                 continue
+            # F7: Open choices on a closed Objective are sent as withdrawn so
+            # outside displays never keep prompting about finished work.
+            if objective_closed and state == "open":
+                state = "withdrawn"
             options: list[dict[str, Any]] = []
             option_ids: set[str] = set()
             for opt in (proposal.options or ())[:MAX_OBJECTIVE_PROPOSAL_OPTIONS]:

@@ -656,3 +656,155 @@ def test_turns_count_ordinary_messages_of_the_owners_thread_only(settings) -> No
     store.post("Status: idle", role="system")
     assert store.repo.count_transcript_turns(owner_canonical_user_id=ALICE, session_key=THREAD) == 2
     assert store.repo.count_transcript_turns(owner_canonical_user_id=BOB, session_key=THREAD) == 0
+
+
+# Archived thread list pagination and atomic restore (F12, F14 — SQLite and PostgreSQL)
+
+
+def test_list_archived_web_chat_threads_pagination_ordering_and_isolation(settings) -> None:
+    """F14: list_archived_web_chat_threads orders newest-first with keyset tie-breaking on SQLite and PostgreSQL."""
+    store = _Store(settings)
+    k1 = "website:web-chat:arch-1"
+    k2 = "website:web-chat:arch-2"
+    k3 = "website:web-chat:arch-3"
+    active_key = "website:web-chat:active-keep"
+    saved_ask_key = "website:web-chat:saved-ask"
+    bob_key = "website:web-chat:bob-arch"
+    for key, owner in (
+        (k1, ALICE),
+        (k2, ALICE),
+        (k3, ALICE),
+        (active_key, ALICE),
+        (saved_ask_key, ALICE),
+        (bob_key, BOB),
+    ):
+        store.thread(key, owner=owner)
+    store.repo.create_session(
+        session_key="telegram:chat_alice",
+        conversation_id="conv_tg",
+        manager_agent_id="manager_1",
+        channel_name="telegram",
+        user_id=ALICE,
+        chat_id="chat_alice",
+        owner_canonical_user_id=ALICE,
+    )
+    store.post("Hello from arch 1", session_key=k1)
+    store.post("Reply in arch 1", role="assistant", session_key=k1)
+    store.post("Hello from arch 2", session_key=k2)
+    store.post("Hello from arch 3", session_key=k3)
+
+    for key in (k1, k2, k3, bob_key, "telegram:chat_alice"):
+        assert store.repo.set_session_status(key, "archived") is True
+    store.repo.lock_saved_ask_session(
+        saved_ask_key,
+        saved_knowledge_page="personal/ask-locked",
+        expected_last_session_sequence=0,
+    )
+
+    # Pin updated_at so k1 and k2 tie on timestamp (keyset cursor must break ties by session_key ASC)
+    # and k3 is strictly newest.
+    bind = store.repo._dialect.bind
+    with store.repo._connect() as conn:
+        conn.execute(
+            f"UPDATE gateway_sessions SET updated_at = {bind} WHERE session_key = {bind}",
+            ("2027-01-03T12:00:00+00:00", k3),
+        )
+        conn.execute(
+            f"UPDATE gateway_sessions SET updated_at = {bind} WHERE session_key = {bind}",
+            ("2027-01-02T12:00:00+00:00", k1),
+        )
+        conn.execute(
+            f"UPDATE gateway_sessions SET updated_at = {bind} WHERE session_key = {bind}",
+            ("2027-01-02T12:00:00+00:00", k2),
+        )
+        conn.commit()
+
+    page1 = store.repo.list_archived_web_chat_threads(
+        owner_canonical_user_id=ALICE,
+        channel_name="website",
+        chat_id="web-chat",
+        limit=2,
+        include_last_message=True,
+    )
+    assert [row.session_key for row in page1] == [k3, k1]
+    assert page1[1].last_message_text == "Reply in arch 1"
+
+    page2 = store.repo.list_archived_web_chat_threads(
+        owner_canonical_user_id=ALICE,
+        channel_name="website",
+        chat_id="web-chat",
+        limit=2,
+        before_updated_at=page1[-1].updated_at,
+        before_session_key=page1[-1].session_key,
+        include_last_message=False,
+    )
+    assert [row.session_key for row in page2] == [k2]
+    assert page2[0].last_message_text is None
+
+    page3 = store.repo.list_archived_web_chat_threads(
+        owner_canonical_user_id=ALICE,
+        channel_name="website",
+        chat_id="web-chat",
+        limit=2,
+        before_updated_at=page2[-1].updated_at,
+        before_session_key=page2[-1].session_key,
+    )
+    assert page3 == []
+
+    bob_rows = store.repo.list_archived_web_chat_threads(
+        owner_canonical_user_id=BOB,
+        channel_name="website",
+        chat_id="web-chat",
+        limit=10,
+    )
+    assert [row.session_key for row in bob_rows] == [bob_key]
+
+
+def test_restore_archived_session_atomically_clears_hidden_placement(settings) -> None:
+    """F12: restore_archived_session sets active and clears dismiss/snooze in one update on SQLite and PostgreSQL."""
+    from ua_kernel.gateway_domain.sessions import SavedAskSessionLockedError
+
+    store = _Store(settings)
+    dismissed_key = "website:web-chat:dismissed-arch"
+    snoozed_key = "website:web-chat:snoozed-arch"
+    saved_ask_key = "website:web-chat:saved-ask-locked"
+    for key in (dismissed_key, snoozed_key, saved_ask_key):
+        store.thread(key)
+
+    assert store.repo.set_session_hidden(
+        dismissed_key,
+        hidden_as=ThreadHiddenAs.DISMISSED,
+        hidden_until=None,
+        seen_sequence=0,
+    )
+    assert store.repo.set_session_hidden(
+        snoozed_key,
+        hidden_as=ThreadHiddenAs.SNOOZED,
+        hidden_until="2030-01-01T00:00:00Z",
+        seen_sequence=0,
+    )
+    assert store.repo.set_session_status(dismissed_key, "archived") is True
+    assert store.repo.set_session_status(snoozed_key, "archived") is True
+    store.repo.lock_saved_ask_session(
+        saved_ask_key,
+        saved_knowledge_page="personal/ask-locked-restore",
+        expected_last_session_sequence=0,
+    )
+
+    assert store.repo.restore_archived_session(dismissed_key) is True
+    assert store.repo.restore_archived_session(snoozed_key) is True
+    # Idempotent when already active.
+    assert store.repo.restore_archived_session(dismissed_key) is True
+    assert store.repo.restore_archived_session("website:web-chat:does-not-exist") is False
+
+    for key in (dismissed_key, snoozed_key):
+        sess = store.repo.get_session(key)
+        assert sess is not None and sess.status == "active"
+        placement = store.repo.get_session_placement(key)
+        assert placement is not None
+        assert placement.hidden_as is None
+        assert placement.hidden_until is None
+        assert placement.hidden_at_sequence is None
+
+    with pytest.raises(SavedAskSessionLockedError):
+        store.repo.restore_archived_session(saved_ask_key)

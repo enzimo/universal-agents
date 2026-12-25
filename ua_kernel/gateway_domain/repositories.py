@@ -255,6 +255,8 @@ class SessionRepository(Protocol):
 
     def set_session_status(self, session_key: str, status: str) -> bool: ...
 
+    def restore_archived_session(self, session_key: str) -> bool: ...
+
     def lock_saved_ask_session(
         self,
         session_key: str,

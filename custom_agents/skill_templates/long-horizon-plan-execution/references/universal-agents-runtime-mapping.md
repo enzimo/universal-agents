@@ -138,15 +138,18 @@ Treat these lifecycles independently after promotion:
   (`set_target_date`), same-owner cross-Objective dependencies (`upsert_need`,
   `remove_need` — cycles, missing targets, and other owners' Objectives are
   refused), bounded numeric time-series measurements (`record_measurement`,
-  `remove_measurement` — pass the existing `unit` when adding points;
+  `remove_measurement` — pass `point_date` to remove one point, or omit it to
+  remove the series; pass the existing `unit` when adding points;
   `change_unit=true` can label a unitless series, or change a named unit when
   no points exist at other dates (and requires the converted `target` if one is
   set), otherwise start a new series under a different name;
   points beyond 60 thin the oldest, while dates older than the 60-point window
-  are refused),
+  are refused; `objectives(action="get")` returns compact summaries and accepts
+  `measurement` to inspect one series's full points),
   conversational choices for the person (`upsert_proposal` — 2 to 4 options,
   answered by the person in normal chat, never an access approval, and never
-  starting or stopping work; reopening clears any prior choice), and step
+  starting or stopping work; reopening clears any prior choice; open choices on
+  closed Objectives may still be withdrawn or answered), and step
   schedule updates on an active plan (`set_step_dates` by `step_id` or 0-based
   `step_order`, without altering step status or execution). Never guess a
   missing target date or step expected date: leave unknown dates unset.

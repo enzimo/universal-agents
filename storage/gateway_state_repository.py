@@ -768,6 +768,8 @@ class GatewayStateRepository(
 
     def set_session_status(self, session_key: str, status: str) -> bool: ...
 
+    def restore_archived_session(self, session_key: str) -> bool: ...
+
     def lock_saved_ask_session(
         self,
         session_key: str,
@@ -3541,6 +3543,40 @@ class _RelationalGatewayStateRepository:
                     saved_knowledge_page=str(locked["saved_knowledge_page"]),
                 )
             return False
+
+    def restore_archived_session(self, session_key: str) -> bool:
+        """Restore an archived thread to active and clear hidden placement in one atomic UPDATE (F12)."""
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE gateway_sessions
+                SET status = 'active',
+                    updated_at = {bind},
+                    hidden_as = NULL,
+                    hidden_until = NULL,
+                    hidden_at_sequence = NULL
+                WHERE session_key = {bind}
+                  AND status = 'archived'
+                  AND saved_knowledge_page IS NULL
+                """,
+                (utc_now_iso(), session_key),
+            )
+            conn.commit()
+            if cursor.rowcount > 0:
+                return True
+            row = conn.execute(
+                f"SELECT status, saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind}",
+                (session_key,),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["saved_knowledge_page"] is not None:
+                raise SavedAskSessionLockedError(
+                    "This Ask conversation was saved to a knowledge page and stays archived.",
+                    saved_knowledge_page=str(row["saved_knowledge_page"]),
+                )
+            return str(row["status"] or "") == "active"
 
     def lock_saved_ask_session(
         self,

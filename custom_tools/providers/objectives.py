@@ -134,17 +134,50 @@ from custom_tools.providers.heartbeat import _heartbeat_store
 logger = logging.getLogger(__name__)
 
 
-def _objective_payload(agent: Any, objective: ObjectiveRecord) -> dict[str, Any]:
-    """An Objective as the tools return it: its id, its version, the record and its markdown summary."""
+def _objective_payload(
+    agent: Any,
+    objective: ObjectiveRecord,
+    *,
+    measurement: str = "",
+) -> dict[str, Any]:
+    """An Objective as the tools return it: compact measurement summaries by default, plus one series's points on request (F10)."""
 
-    return {
+    record_dict = objective.model_dump(mode="json")
+    record_dict["measurements"] = [
+        _measurement_compact_summary(item) for item in (objective.measurements or ())
+    ]
+    payload: dict[str, Any] = {
         "objective_id": objective.objective_id,
         "version": objective_version(objective),
-        "objective": objective.model_dump(mode="json"),
+        "objective": record_dict,
         "markdown": agent.task_manager.operations_runtime.run_sync(
             agent.task_manager.objective_coordinator.render_objective_markdown, objective.objective_id
         ),
     }
+    clean_measurement = measurement.strip()
+    if clean_measurement:
+        matched = next(
+            (
+                item
+                for item in (objective.measurements or ())
+                if item.measurement_id == clean_measurement
+                or item.name.strip().lower() == clean_measurement.lower()
+            ),
+            None,
+        )
+        if matched is None:
+            raise ValueError(
+                f"Measurement '{clean_measurement}' was not found on Objective {objective.objective_id}."
+            )
+        payload["measurement_points"] = {
+            "measurement_id": matched.measurement_id,
+            "name": matched.name,
+            "unit": matched.unit,
+            "target": matched.target,
+            "better_direction": matched.better_direction.value,
+            "points": [pt.model_dump(mode="json") for pt in matched.points],
+        }
+    return payload
 
 
 def _refused(refusal: ChangeRefused) -> dict[str, Any]:
@@ -441,7 +474,12 @@ def create_objective(
     )
 
 
-def _get_objective(objective_id: str = "", task_id: str = "", plan_id: str = "") -> str:
+def _get_objective(
+    objective_id: str = "",
+    task_id: str = "",
+    plan_id: str = "",
+    measurement: str = "",
+) -> str:
     """
     Inspect a durable Objective by objective_id, task_id, plan_id, or current task context.
     """
@@ -467,7 +505,11 @@ def _get_objective(objective_id: str = "", task_id: str = "", plan_id: str = "")
     )
     if objective is None:
         return json.dumps({"objective_id": resolved_objective_id, "objective": None})
-    return json.dumps(_objective_payload(agent, objective), default=str)
+    try:
+        payload = _objective_payload(agent, objective, measurement=measurement)
+    except ValueError as exc:
+        return json.dumps({"objective_id": resolved_objective_id, "error": str(exc)})
+    return json.dumps(payload, default=str)
 
 
 def _list_objectives(
@@ -1540,7 +1582,7 @@ ObjectivesAction = Literal["get", "list", "update_progress", "update_status"]
 
 _OBJECTIVE_REF = ("objective_id", "task_id", "plan_id")
 OBJECTIVES_ACTIONS = actions(
-    get=((), _OBJECTIVE_REF),
+    get=((), (*_OBJECTIVE_REF, "measurement")),
     list=((), ("limit", "statuses", "horizons", "include_closed")),
     update_progress=(
         ("expected_version",),
@@ -1559,6 +1601,7 @@ def objectives(
     objective_id: Optional[str] = None,
     task_id: Optional[str] = None,
     plan_id: Optional[str] = None,
+    measurement: Optional[str] = None,
     limit: Optional[int] = None,
     statuses: Optional[str] = None,
     horizons: Optional[str] = None,
@@ -1575,54 +1618,47 @@ def objectives(
 ) -> str | dict[str, Any]:
     """See and update durable Objectives (manager-only).
 
-    A task sees the team's Objectives and those of the person it works for, never another
-    person's. The team's Objectives change only in work for no person or for an administrator.
-    An Objective is found by `objective_id`, `task_id` or `plan_id`, or else from the current task.
+    Sees team Objectives and those of the current person (team Objectives change only for no
+    person or an admin). Resolves by `objective_id`, `task_id`, `plan_id`, or current task.
 
     Actions:
-    - `get`: one Objective, with its `version` and markdown summary.
-    - `list`: Objectives with their `version` (up to `limit`, 20 by default); `statuses` and
-      `horizons` are optional comma-separated values, and closed ones are left out unless
-      `include_closed`.
-    - `update_progress`: its `progress_summary`, `current_focus`, or success criteria
-      (`criterion_updates_json`, a JSON list of criterion update objects).
-    - `update_status`: change its lifecycle `status`, with a `summary`. Marking a user-confirmed
-      Objective satisfied needs `user_confirmation_summary`; `satisfied_by_current_task` records this
-      task as what satisfied it. Pausing or closing it also pauses its bounded work sessions and the
-      schedules and heartbeat items it manages; `active` resumes only what an Objective control
-      paused. `deleting` and `deleted` are refused: only the person deletes an Objective.
+    - `get`: Objective, `version`, compact measurement summaries (pass `measurement` id/name
+      for one series's full points), and markdown.
+    - `list`: up to `limit` (default 20), filtered by comma-separated `statuses`/`horizons`;
+      omits closed unless `include_closed`.
+    - `update_progress`: `progress_summary`, `current_focus`, or `criterion_updates_json`.
+    - `update_status`: change `status` with `summary` (`user_confirmation_summary` required for
+      user-confirmed `satisfied`; `satisfied_by_current_task` records this task; `deleting`/`deleted`
+      refused). Pausing/closing pauses managed work sessions, schedules, and heartbeats.
 
-    Both updates need `expected_version`: the `version` that `get` or `list` returned. If the
-    Objective changed since (another of the person's requests may have changed it), nothing is
-    changed and the reply has `error_code` `changed_since_read`: read it again with `get`, check
-    that your change still fits what it says now, and pass the new version. Each reply that
-    changed it returns its new `version`.
-
-    Updates are shown to the person unless `user_visible` is false.
+    Updates require `expected_version` from `get`/`list` (`changed_since_read` means re-read and
+    retry with the new version). Updates are visible unless `user_visible` is false.
 
     Args:
-        action: What to do; see Actions.
-        objective_id: The Objective.
-        task_id: A task linked to the Objective.
-        plan_id: A plan linked to the Objective.
-        limit: How many Objectives to list at most.
-        statuses: Statuses to list, comma-separated.
-        horizons: Horizons to list, comma-separated.
-        include_closed: List closed Objectives too.
-        progress_summary: What progress was made.
-        current_focus: What the work focuses on now.
-        criterion_updates_json: A JSON list of success criterion updates.
-        status: The new lifecycle status.
-        summary: Why the status changes.
-        user_confirmation_summary: What the person confirmed, to mark a user-confirmed Objective satisfied.
-        satisfied_by_current_task: This task satisfied the Objective.
-        user_visible: Whether the person sees the update (true by default).
-        expected_version: The Objective's version from `get` or `list`; required to update it.
+        action: `get`, `list`, `update_progress`, or `update_status`.
+        objective_id: Objective id.
+        task_id: Linked task id.
+        plan_id: Linked plan id.
+        measurement: For `get`, optional measurement id or name for full points.
+        limit: Max Objectives to list.
+        statuses: Comma-separated statuses to list.
+        horizons: Comma-separated horizons to list.
+        include_closed: Include closed Objectives.
+        progress_summary: Progress summary text.
+        current_focus: Current focus text.
+        criterion_updates_json: JSON list of criterion updates.
+        status: New lifecycle status.
+        summary: Reason for status change.
+        user_confirmation_summary: Person's confirmation for user-confirmed `satisfied`.
+        satisfied_by_current_task: Record this task as satisfying the Objective.
+        user_visible: Show update to person (default true).
+        expected_version: Objective `version` from `get`/`list`; required for updates.
     """
 
     reference = {"objective_id": objective_id, "task_id": task_id, "plan_id": plan_id}
     inputs = {
         **reference,
+        "measurement": measurement,
         "limit": limit,
         "statuses": statuses,
         "horizons": horizons,
@@ -1643,7 +1679,7 @@ def objectives(
     found = {key: value or "" for key, value in reference.items()}
     visible = True if user_visible is None else user_visible
     if action == "get":
-        return _get_objective(**found)
+        return _get_objective(**found, measurement=measurement or "")
     if action == "list":
         return _list_objectives(
             limit=limit or 20, statuses=statuses or "", horizons=horizons or "", include_closed=include_closed
@@ -1700,7 +1736,7 @@ OBJECTIVE_TRACKING_ACTIONS = actions(
             "point_note",
         ),
     ),
-    remove_measurement=((), ("measurement_id", "name")),
+    remove_measurement=((), ("measurement_id", "name", "point_date")),
     upsert_proposal=(
         (),
         (
@@ -1755,9 +1791,10 @@ def objective_tracking(
       clears `needed_by`). Same-owner; cycles/missing refused. `remove_need`: `need_id`.
     - `record_measurement` / `remove_measurement`: `measurement_id` or `name` (id cannot end in
       `:<YYYY-MM-DD>`), optional `unit`, `change_unit`, `target`, `better_direction` (`higher`/`lower`),
-      `point_date`, `point_value`, `point_note`. Pass existing `unit` when adding points; `change_unit=true`
-      labels a unitless series or changes unit with no other-date points (and converted `target` if set),
-      else start a new series. Max 12 series, 60 points (newer thins oldest; older than window refused).
+      `point_date`, `point_value`, `point_note` (`remove_measurement` with `point_date` removes one point).
+      Pass existing `unit` when adding points; `change_unit=true` labels a unitless series or changes
+      unit with no other-date points (and converted `target`), else start a new series. Max 12 series,
+      60 points (newer thins oldest; older than window refused).
     - `upsert_proposal`: chat choice (never access approval). `question`, `options` (2-4: `label`,
       optional `option_id`, `cost`, `consequence`), optional `proposal_id`, `recommended_option_id`,
       `state` (`open`/`answered`/`withdrawn`), `chosen_option_id` (answered only), `answer_summary`.
@@ -1929,11 +1966,13 @@ def objective_tracking(
             return json.dumps(payload, default=str)
 
         if action == "remove_measurement":
+            point_date_arg = raw_data.get("point_date")
             res = ops.run_sync(
                 coord.remove_objective_measurement,
                 resolved_objective_id,
                 measurement_id=raw_data.get("measurement_id"),
                 name=raw_data.get("name"),
+                point_date=point_date_arg,
                 expected_version=expected_version,
                 task_id=resolved_task_id,
                 plan_id=plan_id or None,
@@ -1942,13 +1981,23 @@ def objective_tracking(
             )
             if res is None:
                 return failed({"error": f"Failed to update objective {resolved_objective_id}"})
-            objective, removed_measurement = res
+            objective, target_measurement = res
+            if point_date_arg not in (None, ""):
+                return json.dumps(
+                    {
+                        "objective_id": objective.objective_id,
+                        "version": objective_version(objective),
+                        "removed_point_date": str(point_date_arg).strip(),
+                        "measurement": _measurement_compact_summary(target_measurement),
+                    },
+                    default=str,
+                )
             return json.dumps(
                 {
                     "objective_id": objective.objective_id,
                     "version": objective_version(objective),
-                    "removed_measurement_id": removed_measurement.measurement_id,
-                    "removed_name": removed_measurement.name,
+                    "removed_measurement_id": target_measurement.measurement_id,
+                    "removed_name": target_measurement.name,
                 },
                 default=str,
             )

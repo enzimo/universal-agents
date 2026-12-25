@@ -10575,11 +10575,19 @@ direct database connections or widening trust boundaries:
 - **Lead tooling (`custom_tools/providers/objectives.py`, `custom_agents/task_manager_objectives.py`, `custom_agents/task_manager_plans.py`, `ua_definitions/access/tools/functions.yaml`):**
   Adds `objective_tracking` under `fn:objectives` (`write` level) with actions
   `set_target_date`, `upsert_need`, `remove_need`, `record_measurement`,
-  `remove_measurement`, `upsert_proposal`, and `set_step_dates`, plus optional
+  `remove_measurement` (whole series or one `point_date`), `upsert_proposal`
+  (deduplicating repeated open questions and allowing withdrawing or answering
+  open proposals on closed Objectives), and `set_step_dates`, plus optional
   `target_date` on `create_objective` and `expected_start`/`expected_end` on
-  `activate_plan_execution` and `update_execution_plan_step`. Tracking mutations
-  never alter `ObjectiveStatus`, never decide access, and never start or stop
-  work.
+  `activate_plan_execution` and `update_execution_plan_step`. `objectives` tool
+  replies return compact measurement summaries by default (and full points for
+  one named series via `objectives(action="get", measurement=...)`), and
+  tracking activity events carry only the changed fields. The durable
+  `PlanRecord` in `PlanRepository` is the single owner of step dates and timing
+  (`Task.execution_digest.plan_items` is a derived copy); every step edit takes
+  `PlanCoordinator.plan_step_lock` and reads existing dates from the plan store
+  inside it. Tracking mutations never alter `ObjectiveStatus`, never decide
+  access, and never start or stop work.
 - **Additive Protocol `1.9` wire contract and Gateway hydration (`contracts/messages/v1/`, `team_services/objectives.py`, `assistant_gateway/application/operational_control.py`, `assistant_gateway/application/website_services.py`):**
   Bumps Protocol 1 to `1.9` with optional fields only (keeping `1.8` and `1.9`
   mutually compatible; decimal measurement values/targets travel as canonical

@@ -1190,6 +1190,45 @@ def test_c04_full_limits_keep_tool_reply_and_markdown_compact(tmp_path: Path) ->
         )
 
     assert len(json.dumps(last_reply)) < 1024
+    # F10: objectives(action='get') and update_progress return compact measurement
+    # summaries instead of dumping all 12*60 points (~95 KB+ of measurement points),
+    # and get(measurement=...) returns the full points of one named series on request.
+    raw_full_measurements_size = len(
+        json.dumps(
+            [
+                m.model_dump(mode="json")
+                for m in manager.objective_coordinator.get_objective(obj_id).measurements
+            ],
+            default=str,
+        )
+    )
+    assert raw_full_measurements_size > 80_000
+
+    get_reply = tool_json(objectives(action="get", objective_id=obj_id))
+    assert len(json.dumps(get_reply["objective"]["measurements"])) < 5_000
+    assert len(json.dumps(get_reply)) < raw_full_measurements_size
+    assert len(get_reply["objective"]["measurements"]) == MAX_OBJECTIVE_MEASUREMENTS
+    assert all(
+        "points" not in m and m["point_count"] == MAX_OBJECTIVE_MEASUREMENT_POINTS
+        for m in get_reply["objective"]["measurements"]
+    )
+
+    prog_reply = tool_json(
+        objectives(
+            action="update_progress",
+            objective_id=obj_id,
+            expected_version=_ver(manager, obj_id),
+            progress_summary="All 12 series active.",
+        )
+    )
+    assert len(json.dumps(prog_reply["objective"]["measurements"])) < 5_000
+    assert len(json.dumps(prog_reply)) < raw_full_measurements_size
+    assert all("points" not in m for m in prog_reply["objective"]["measurements"])
+
+    one_series = tool_json(objectives(action="get", objective_id=obj_id, measurement="Series 0"))
+    assert one_series["measurement_points"]["name"] == "Series 0"
+    assert len(one_series["measurement_points"]["points"]) == MAX_OBJECTIVE_MEASUREMENT_POINTS
+
     md = manager.objective_coordinator.render_objective_markdown(obj_id)
     assert "### Needs" in md
     assert "### Measurements" in md
@@ -1313,6 +1352,15 @@ def test_c29_pre_upgrade_plan_item_edit_never_invents_start_or_end_time(tmp_path
     for item in task_info.task.execution_digest.plan_items:
         item.started_at = None
         item.ended_at = None
+    # Simulate a real pre-upgrade plan where the plan store also predates started_at/ended_at.
+    plan_id = manager.plan_coordinator.get_task_plan_id("task_root")
+    assert plan_id is not None
+    stored_plan = manager.plan_coordinator.get_plan(plan_id)
+    assert stored_plan is not None
+    for p_item in stored_plan.plan_items:
+        p_item.started_at = None
+        p_item.ended_at = None
+    manager.plan_coordinator.plan_repository.save_plan(stored_plan)
 
     # Correcting the title of a pre-upgrade completed item without changing status keeps ended_at=None.
     done_edited = tool_json(
@@ -1627,20 +1675,49 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
     assert persist_calls["count"] == 2
     assert _persisted_snapshot_end(tmp_path) == "2027-04-10"
 
+    # C52: Passing expected_step_updated_at when snapshot save fails still accepts
+    # the identical retry (and also documents passing the returned step_updated_at).
+    persist_calls["fail_remaining"] = 1
+    pre_ts = restarted.plan_coordinator.get_plan(plan_id).plan_items[0].updated_at
+    first_ts_try = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(restarted, obj_id),
+        step_id="step_pre_1",
+        expected_end="2027-04-15",
+        expected_step_updated_at=pre_ts,
+    )
+    assert first_ts_try["error_code"] == "snapshot_save_failed"
+    assert "step_updated_at" in first_ts_try["error"]
+    assert first_ts_try["step_updated_at"] != pre_ts
+    assert _persisted_snapshot_end(tmp_path) == "2027-04-10"
+
+    identical_ts_retry = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(restarted, obj_id),
+        step_id="step_pre_1",
+        expected_end="2027-04-15",
+        expected_step_updated_at=pre_ts,
+    )
+    assert "error" not in identical_ts_retry
+    assert identical_ts_retry["step"]["expected_end"] == "2027-04-15"
+    assert _persisted_snapshot_end(tmp_path) == "2027-04-15"
+
     restarted_after_retry = _task_manager(tmp_path)
     assert restarted_after_retry.runtime_snapshot_coordinator.restore_runtime_state() is not None
     assert (
         restarted_after_retry.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end
-        == "2027-04-10"
+        == "2027-04-15"
     )
     restarted_after_retry.plan_coordinator._sync_plan_from_task("task_root", create=False)
     assert (
         restarted_after_retry.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
-        == "2027-04-10"
+        == "2027-04-15"
     )
 
     # Crash between the two writes (NO retry before restart): plan store has 2027-04-25,
-    # persisted task runtime snapshot still has 2027-04-10. On restart, the durable plan
+    # persisted task runtime snapshot still has 2027-04-15. On restart, the durable plan
     # store wins and heals the restored task digest and snapshot.
     set_agent_ref(_FakeAgent(restarted_after_retry))
     bind_task("task_root")
@@ -1668,7 +1745,7 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
         restarted_after_retry.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
         == "2027-04-25"
     )
-    assert _persisted_snapshot_end(tmp_path) == "2027-04-10"
+    assert _persisted_snapshot_end(tmp_path) == "2027-04-15"
 
     # Restart immediately without retrying set_step_dates: plan store wins at startup.
     restarted_after_crash = _task_manager(tmp_path)
@@ -2707,3 +2784,531 @@ def test_f6_cycle_check_fails_closed_on_read_error_and_skips_confirmed_missing(
     )
     assert "error" not in ok_missing_skip
     assert ok_missing_skip["need"]["from_objective_id"] == obj_d
+
+
+def test_step_date_single_owner_all_operation_pairs_in_both_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lead intervention + C51: every ordered pair of step operations preserves plan-store dates across restart."""
+    from custom_messages.enums import ExecutionPlanItemStatus, ProgressState
+
+    plan_item_ops = (
+        "set_step_dates",
+        "edit_without_dates",
+        "edit_with_dates",
+        "start_step",
+        "end_step",
+        "restart",
+    )
+    for op1 in plan_item_ops:
+        for op2 in plan_item_ops:
+            if op1 == op2:
+                continue
+            case_dir = tmp_path / f"item_{op1}__then__{op2}"
+            case_dir.mkdir(parents=True, exist_ok=True)
+            mgr = _task_manager(case_dir)
+            _add_person_task(mgr, "task_root", "alice")
+            set_agent_ref(_FakeAgent(mgr))
+            created = _create_obj(f"Pair {op1} {op2}", creation_mode="promote_task")
+            obj_id = created["objective_id"]
+            plan_id = created["plan_id"]
+            tool_json(
+                update_execution_plan_step(
+                    title="Milestone",
+                    rationale="Initial step",
+                    step_id="step_pair",
+                    status="planned",
+                    expected_start="2027-01-10",
+                    expected_end="2027-01-20",
+                )
+            )
+            state: dict[str, Any] = {
+                "mgr": mgr,
+                "start": "2027-01-10",
+                "end": "2027-01-20",
+                "status": ExecutionPlanItemStatus.PLANNED,
+                "started": False,
+                "ended": False,
+            }
+
+            def _apply_item_op(op: str, slot: int) -> None:
+                cur_mgr: TaskManager = state["mgr"]
+                set_agent_ref(_FakeAgent(cur_mgr))
+                bind_task("task_root")
+                cur_mgr.task_state.current_in_progress_task_id = "task_root"
+                if op == "set_step_dates":
+                    new_start, new_end = (
+                        ("2027-03-01", "2027-03-31") if slot == 1 else ("2027-04-01", "2027-04-30")
+                    )
+                    res = _track(
+                        "set_step_dates",
+                        objective_id=obj_id,
+                        expected_version=_ver(cur_mgr, obj_id),
+                        step_id="step_pair",
+                        expected_start=new_start,
+                        expected_end=new_end,
+                    )
+                    assert "error" not in res, f"{op1}->{op2} failed at {op}: {res}"
+                    state["start"] = new_start
+                    state["end"] = new_end
+                elif op == "edit_without_dates":
+                    res = tool_json(
+                        update_execution_plan_step(
+                            title=f"Milestone edited {slot}",
+                            rationale="Status note update without dates",
+                            step_id="step_pair",
+                            status=state["status"].value,
+                            status_detail=f"detail-{slot}",
+                        )
+                    )
+                    assert "error" not in res
+                elif op == "edit_with_dates":
+                    new_start, new_end = (
+                        ("2027-02-01", "2027-02-28") if slot == 1 else ("2027-05-01", "2027-05-20")
+                    )
+                    res = tool_json(
+                        update_execution_plan_step(
+                            title=f"Milestone redated {slot}",
+                            rationale="Explicit date update",
+                            step_id="step_pair",
+                            status=state["status"].value,
+                            expected_start=new_start,
+                            expected_end=new_end,
+                        )
+                    )
+                    assert "error" not in res
+                    state["start"] = new_start
+                    state["end"] = new_end
+                elif op == "start_step":
+                    res = tool_json(
+                        update_execution_plan_step(
+                            title="Milestone",
+                            rationale="Started step",
+                            step_id="step_pair",
+                            status="in_progress",
+                        )
+                    )
+                    assert "error" not in res
+                    state["status"] = ExecutionPlanItemStatus.IN_PROGRESS
+                    state["started"] = True
+                    state["ended"] = False
+                elif op == "end_step":
+                    res = tool_json(
+                        update_execution_plan_step(
+                            title="Milestone",
+                            rationale="Completed step",
+                            step_id="step_pair",
+                            status="completed",
+                        )
+                    )
+                    assert "error" not in res
+                    state["status"] = ExecutionPlanItemStatus.COMPLETED
+                    state["ended"] = True
+                elif op == "restart":
+                    fresh = _task_manager(case_dir)
+                    assert fresh.runtime_snapshot_coordinator.restore_runtime_state() is not None
+                    state["mgr"] = fresh
+
+            _apply_item_op(op1, 1)
+            _apply_item_op(op2, 2)
+            # Final restart and sync check after every ordered pair.
+            final_mgr = _task_manager(case_dir)
+            assert final_mgr.runtime_snapshot_coordinator.restore_runtime_state() is not None
+            final_mgr.plan_coordinator._sync_plan_from_task("task_root", create=False)
+            final_plan = final_mgr.plan_coordinator.get_plan(plan_id)
+            final_task = final_mgr.get_task_info("task_root")
+            assert final_plan is not None and final_task is not None
+            plan_step = final_plan.plan_items[0]
+            digest_step = final_task.task.execution_digest.plan_items[0]
+            ctx = f"pair ({op1} -> {op2})"
+            assert (plan_step.expected_start, plan_step.expected_end) == (state["start"], state["end"]), ctx
+            assert (digest_step.expected_start, digest_step.expected_end) == (state["start"], state["end"]), ctx
+            assert plan_step.status == state["status"] and digest_step.status == state["status"], ctx
+            assert (plan_step.started_at is not None) == state["started"], ctx
+            assert (plan_step.ended_at is not None) == state["ended"], ctx
+
+    # Also verify all ordered pairs on activated plan_steps: {set_step_dates, start_step, end_step, restart}.
+    plan_step_ops = ("set_step_dates", "start_step", "end_step", "restart")
+    for op1 in plan_step_ops:
+        for op2 in plan_step_ops:
+            if op1 == op2:
+                continue
+            case_dir = tmp_path / f"activated_{op1}__then__{op2}"
+            case_dir.mkdir(parents=True, exist_ok=True)
+            mgr = _task_manager(case_dir)
+            _add_person_task(mgr, "task_root", "alice")
+            set_agent_ref(_FakeAgent(mgr))
+            created = _create_obj(f"Activated {op1} {op2}", creation_mode="promote_task")
+            obj_id = created["objective_id"]
+            plan_id = created["plan_id"]
+            mgr.plan_coordinator.activate_plan_execution(
+                "task_root",
+                steps=[
+                    {
+                        "title": "Step 0",
+                        "objective": "Run step 0",
+                        "expected_start": "2027-01-10",
+                        "expected_end": "2027-01-20",
+                    }
+                ],
+                final_review=False,
+            )
+            plan0 = mgr.plan_coordinator.get_plan(plan_id)
+            assert plan0 is not None
+            step0_id = plan0.plan_steps[0].step_id
+            step_task_id = plan0.plan_steps[0].current_step_task_id
+            assert step_task_id is not None
+            act_state: dict[str, Any] = {
+                "mgr": mgr,
+                "start": "2027-01-10",
+                "end": "2027-01-20",
+                "started": False,
+                "ended": False,
+            }
+
+            def _apply_step_op(op: str) -> None:
+                cur_mgr: TaskManager = act_state["mgr"]
+                set_agent_ref(_FakeAgent(cur_mgr))
+                bind_task("task_root")
+                cur_mgr.task_state.current_in_progress_task_id = "task_root"
+                if op == "set_step_dates":
+                    res = _track(
+                        "set_step_dates",
+                        objective_id=obj_id,
+                        expected_version=_ver(cur_mgr, obj_id),
+                        step_id=step0_id,
+                        expected_start="2027-03-01",
+                        expected_end="2027-03-31",
+                    )
+                    assert "error" not in res, f"activated {op1}->{op2} failed: {res}"
+                    act_state["start"] = "2027-03-01"
+                    act_state["end"] = "2027-03-31"
+                elif op == "start_step":
+                    ts = "2027-01-11T09:00:00+00:00"
+                    if cur_mgr.get_task_info(step_task_id) is not None:
+                        cur_mgr.update_main_task_state(step_task_id, ProgressState.IN_PROGRESS, ts)
+                    cur_mgr.plan_coordinator.record_plan_step_started(step_task_id, ts)
+                    if not act_state["ended"]:
+                        act_state["started"] = True
+                elif op == "end_step":
+                    ts = "2027-01-12T10:00:00+00:00"
+                    if cur_mgr.get_task_info(step_task_id) is not None:
+                        cur_mgr.plan_coordinator.merge_plan_step_result_and_continue(
+                            step_task_id, ProgressState.COMPLETED, ts
+                        )
+                    act_state["ended"] = True
+                elif op == "restart":
+                    fresh = _task_manager(case_dir)
+                    assert fresh.runtime_snapshot_coordinator.restore_runtime_state() is not None
+                    act_state["mgr"] = fresh
+
+            _apply_step_op(op1)
+            _apply_step_op(op2)
+            final_mgr = _task_manager(case_dir)
+            assert final_mgr.runtime_snapshot_coordinator.restore_runtime_state() is not None
+            final_step = final_mgr.plan_coordinator.get_plan(plan_id).plan_steps[0]
+            ctx = f"activated pair ({op1} -> {op2})"
+            assert (final_step.expected_start, final_step.expected_end) == (
+                act_state["start"],
+                act_state["end"],
+            ), ctx
+            if act_state["started"]:
+                assert final_step.started_at is not None, ctx
+            if act_state["ended"]:
+                assert final_step.ended_at is not None, ctx
+                assert final_step.status == ExecutionPlanItemStatus.COMPLETED, ctx
+
+    # C51: Concurrent overlap (two real threads) AND post-commit crash followed by edit without dates.
+    overlap_dir = tmp_path / "c51_overlap"
+    overlap_dir.mkdir(parents=True, exist_ok=True)
+    ov_mgr = _task_manager(overlap_dir)
+    _add_person_task(ov_mgr, "task_root", "alice")
+    set_agent_ref(_FakeAgent(ov_mgr))
+    ov_created = _create_obj("Overlap Objective", creation_mode="promote_task")
+    ov_obj_id = ov_created["objective_id"]
+    ov_plan_id = ov_created["plan_id"]
+    tool_json(
+        update_execution_plan_step(
+            title="Overlap step",
+            rationale="Initial",
+            step_id="step_ov",
+            status="planned",
+            expected_end="2027-01-20",
+        )
+    )
+    # 1. Stale in-memory digest (another process/instance committed 2027-03-31 to the plan store
+    # while ov_mgr's in-memory digest still holds 2027-01-20) -> edit without dates on ov_mgr
+    # STILL reads 2027-03-31 from the plan store inside plan_step_lock and preserves it across restart.
+    other_mgr = _task_manager(overlap_dir)
+    assert other_mgr.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    res_other = other_mgr.objective_coordinator.set_objective_plan_step_dates(
+        ov_obj_id,
+        expected_version=_ver(other_mgr, ov_obj_id),
+        step_id="step_ov",
+        expected_end="2027-03-31",
+    )
+    assert res_other is not None
+    # ov_mgr's in-memory digest is still stale on 2027-01-20 while plan store holds 2027-03-31.
+    assert ov_mgr.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end == "2027-01-20"
+    assert ov_mgr.plan_coordinator.get_plan(ov_plan_id).plan_items[0].expected_end == "2027-03-31"
+    # Now an edit without dates runs on ov_mgr: it reads 2027-03-31 from the plan store!
+    tool_json(
+        update_execution_plan_step(
+            title="Overlap step",
+            rationale="Start work",
+            step_id="step_ov",
+            status="in_progress",
+        )
+    )
+    ov_restarted = _task_manager(overlap_dir)
+    assert ov_restarted.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    assert ov_restarted.plan_coordinator.get_plan(ov_plan_id).plan_items[0].expected_end == "2027-03-31"
+    assert ov_restarted.plan_coordinator.get_plan(ov_plan_id).plan_items[0].status == ExecutionPlanItemStatus.IN_PROGRESS
+    assert ov_restarted.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end == "2027-03-31"
+
+    # 2. Two real threads running set_step_dates and upsert_execution_plan_item concurrently.
+    set_agent_ref(_FakeAgent(ov_restarted))
+    ver_ov = _ver(ov_restarted, ov_obj_id)
+    start_gate = threading.Barrier(2)
+    thread_errors: list[Exception] = []
+
+    def _run_a() -> None:
+        try:
+            start_gate.wait(timeout=5.0)
+            ov_restarted.objective_coordinator.set_objective_plan_step_dates(
+                ov_obj_id,
+                expected_version=ver_ov,
+                step_id="step_ov",
+                expected_end="2027-06-30",
+            )
+        except Exception as exc:
+            thread_errors.append(exc)
+
+    def _run_b() -> None:
+        try:
+            start_gate.wait(timeout=5.0)
+            ov_restarted.upsert_execution_plan_item(
+                "task_root",
+                title="Overlap step",
+                rationale="Finish work concurrently",
+                step_id="step_ov",
+                status=ExecutionPlanItemStatus.COMPLETED,
+            )
+        except Exception as exc:
+            thread_errors.append(exc)
+
+    ta = threading.Thread(target=_run_a)
+    tb = threading.Thread(target=_run_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=10.0)
+    tb.join(timeout=10.0)
+    assert not thread_errors
+    ov_final = _task_manager(overlap_dir)
+    assert ov_final.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    assert ov_final.plan_coordinator.get_plan(ov_plan_id).plan_items[0].expected_end == "2027-06-30"
+    assert ov_final.plan_coordinator.get_plan(ov_plan_id).plan_items[0].status == ExecutionPlanItemStatus.COMPLETED
+    assert ov_final.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end == "2027-06-30"
+
+
+def test_f7_f8_f9_f10_f11_closed_proposals_dedup_single_point_remove_and_compact_activity(
+    tmp_path: Path,
+) -> None:
+    """F7-F11: closed-objective choices, open-question dedup, single-point removal, compact get/updates, compact activity."""
+    from assistant_gateway.application.operational_control import _decode_objective_proposals
+    from team_services.objectives import ObjectiveOperations
+
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    from dataclasses import replace as _dc_replace
+
+    emitted_activities: list[dict[str, Any]] = []
+    real_emit = manager.objective_coordinator.operations.emit_activity
+
+    def _capture_emit(*args: Any, **kwargs: Any) -> Any:
+        emitted_activities.append(dict(kwargs))
+        return real_emit(*args, **kwargs)
+
+    manager.objective_coordinator.operations = _dc_replace(
+        manager.objective_coordinator.operations, emit_activity=_capture_emit
+    )
+
+    obj_id = _create_obj("Review Fixes Objective")["objective_id"]
+    options = [
+        {"option_id": "opt_a", "label": "Region A", "cost": "Low", "consequence": "Slower"},
+        {"option_id": "opt_b", "label": "Region B", "cost": "Medium", "consequence": "Faster"},
+    ]
+
+    # F8: Repeating a new-choice call with the same open question returns the existing open choice without duplicating.
+    p1 = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        question="Which region should we deploy to?",
+        options=options,
+        recommended_option_id="opt_b",
+    )
+    assert "error" not in p1
+    p1_id = p1["proposal"]["proposal_id"]
+
+    p1_dup = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        question="  which region   should we deploy to? ",
+        options=options,
+        recommended_option_id="opt_b",
+    )
+    assert "error" not in p1_dup
+    assert p1_dup["proposal"]["proposal_id"] == p1_id
+    assert len(manager.objective_coordinator.get_objective(obj_id).proposals) == 1
+
+    # F9: Record a bad point (2072) and a good point (2027), then remove only 2072 by point_date.
+    m1 = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        name="Latency",
+        unit="ms",
+        target=100.0,
+        better_direction="lower",
+        point_date="2027-01-02",
+        point_value=95.0,
+        point_note="good point",
+    )
+    mid = m1["measurement"]["measurement_id"]
+    _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=mid,
+        unit="ms",
+        point_date="2072-01-02",
+        point_value=999.0,
+        point_note="typo year",
+    )
+    # Missing date on remove_measurement is refused.
+    bad_rm = _track(
+        "remove_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=mid,
+        point_date="2030-01-01",
+    )
+    assert "no point recorded for date 2030-01-01" in bad_rm["error"]
+
+    rm_pt = _track(
+        "remove_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=mid,
+        point_date="2072-01-02",
+    )
+    assert "error" not in rm_pt
+    assert rm_pt["removed_point_date"] == "2072-01-02"
+    assert rm_pt["measurement"]["point_count"] == 1
+    assert rm_pt["measurement"]["latest_point"]["date"] == "2027-01-02"
+
+    # F10: objectives(get) returns compact measurement summaries; measurement=... returns one series's points.
+    get_compact = tool_json(objectives(action="get", objective_id=obj_id))
+    assert "points" not in get_compact["objective"]["measurements"][0]
+    assert get_compact["objective"]["measurements"][0]["point_count"] == 1
+    get_one = tool_json(objectives(action="get", objective_id=obj_id, measurement="Latency"))
+    assert len(get_one["measurement_points"]["points"]) == 1
+    assert get_one["measurement_points"]["points"][0]["date"] == "2027-01-02"
+    get_missing = tool_json(objectives(action="get", objective_id=obj_id, measurement="Missing"))
+    assert "was not found" in get_missing["error"]
+
+    # F11: Tracking activity events send only compact deltas, never the whole Objective dump.
+    tracking_events = [
+        ev
+        for ev in emitted_activities
+        if isinstance(ev.get("details"), dict) and ev["details"].get("tracking_action")
+    ]
+    assert len(tracking_events) >= 3
+    for ev in tracking_events:
+        details = ev["details"]
+        assert "measurements" not in details
+        assert "proposals" not in details
+        assert "event_log" not in details
+        assert len(json.dumps(details, default=str)) < 1024
+
+    # F7: Close Objective while p1 is still open. Wire encoding and gateway decoding report it as withdrawn;
+    # lead can withdraw or answer the open choice on the closed Objective, while new choices stay refused.
+    _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        question="Second open question before close?",
+        options=options,
+    )
+    p2_id = manager.objective_coordinator.get_objective(obj_id).proposals[1].proposal_id
+    closed = tool_json(
+        objectives(
+            action="update_status",
+            objective_id=obj_id,
+            status="satisfied",
+            summary="Goal achieved",
+            expected_version=_ver(manager, obj_id),
+        )
+    )
+    assert closed["objective"]["status"] == "satisfied"
+
+    stored_closed = manager.objective_coordinator.get_objective(obj_id)
+    assert stored_closed is not None
+    wire_props = ObjectiveOperations._encode_proposals(
+        stored_closed,
+        fallback_ts="2027-01-03T00:00:00Z",
+        now=datetime(2027, 1, 3, tzinfo=timezone.utc),
+    )
+    assert [p["state"] for p in wire_props] == ["withdrawn", "withdrawn"]
+    decoded_props = _decode_objective_proposals(
+        [p.model_dump(mode="json") for p in stored_closed.proposals],
+        fallback_updated_at="2027-01-03T00:00:00Z",
+        objective_closed=True,
+    )
+    assert [p.state for p in decoded_props] == ["withdrawn", "withdrawn"]
+
+    # Withdrawing p1 and answering p2 on the closed Objective both succeed.
+    withdrawn_res = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        proposal_id=p1_id,
+        state="withdrawn",
+        answer_summary="No longer needed after completion.",
+    )
+    assert "error" not in withdrawn_res
+    assert withdrawn_res["proposal"]["state"] == "withdrawn"
+
+    answered_res = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        proposal_id=p2_id,
+        state="answered",
+        chosen_option_id="opt_a",
+        answer_summary="Person confirmed Region A.",
+    )
+    assert "error" not in answered_res
+    assert answered_res["proposal"]["state"] == "answered"
+
+    # Creating a brand-new proposal or reopening a closed one on a closed Objective is still refused.
+    refused_new = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        question="New choice after close?",
+        options=options,
+    )
+    assert "is satisfied and cannot update tracking fields" in refused_new["error"]
+    refused_reopen = _track(
+        "upsert_proposal",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        proposal_id=p1_id,
+        state="open",
+    )
+    assert "is satisfied and cannot update tracking fields" in refused_reopen["error"]

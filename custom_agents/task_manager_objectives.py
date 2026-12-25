@@ -118,7 +118,8 @@ class ObjectiveStepDateSnapshotSaveFailed(RuntimeError):
         super().__init__(
             f"Saved step dates for step '{step_id}' on plan '{plan_id}' (Objective {objective_id}), "
             "but could not save the running task snapshot. "
-            "Retry the same set_step_dates call to finish saving the running task."
+            "Retry the same set_step_dates call (or pass the returned step_updated_at as "
+            "expected_step_updated_at if you supplied one) to finish saving the running task."
         )
         self.objective_id = objective_id
         self.plan_id = plan_id
@@ -2036,7 +2037,15 @@ class ObjectiveCoordinator:
         summary: str,
         task_id: Optional[str],
         user_visible: bool,
+        details: Optional[Dict[str, Any]] = None,
     ) -> None:
+        compact_details: Dict[str, Any] = {
+            "objective_id": objective.objective_id,
+            "title": objective.title,
+            "status": objective.status.value,
+        }
+        if details:
+            compact_details.update(details)
         self.operations.emit_activity(
             activity_type=TaskActivityType.OBJECTIVE_UPDATED,
             stage=TaskActivityStage.RUNNING,
@@ -2044,7 +2053,7 @@ class ObjectiveCoordinator:
             summary=summary,
             detail=objective.progress_summary,
             user_visible=user_visible,
-            details=objective.model_dump(mode="json"),
+            details=compact_details,
         )
 
     def set_objective_target_date(
@@ -2101,6 +2110,10 @@ class ObjectiveCoordinator:
                 summary=f"Objective target date updated: {objective.title}",
                 task_id=task_id,
                 user_visible=user_visible,
+                details={
+                    "tracking_action": "set_target_date",
+                    "target_date": objective.target_date,
+                },
             )
         return objective
 
@@ -2364,11 +2377,18 @@ class ObjectiveCoordinator:
         if objective is None or saved_holder["need"] is None:
             return None
         if saved_holder["changed"]:
+            saved_need = saved_holder["need"]
             self._emit_tracking_updated(
                 objective,
                 summary=f"Objective dependency updated: {objective.title}",
                 task_id=task_id,
                 user_visible=user_visible,
+                details={
+                    "tracking_action": "upsert_need",
+                    "need_id": saved_need.need_id,
+                    "from_objective_id": saved_need.from_objective_id,
+                    "state": saved_need.state.value,
+                },
             )
         return objective, saved_holder["need"]
 
@@ -2414,11 +2434,16 @@ class ObjectiveCoordinator:
         )
         if objective is None or removed_holder["need"] is None:
             return None
+        removed_need = removed_holder["need"]
         self._emit_tracking_updated(
             objective,
             summary=f"Objective dependency removed: {objective.title}",
             task_id=task_id,
             user_visible=user_visible,
+            details={
+                "tracking_action": "remove_need",
+                "need_id": removed_need.need_id,
+            },
         )
         return objective, removed_holder["need"]
 
@@ -2721,11 +2746,23 @@ class ObjectiveCoordinator:
                 state_box["oldest_kept_date"],
             )
         if state_box["changed"]:
+            meas_details: Dict[str, Any] = {
+                "tracking_action": "record_measurement",
+                "measurement_id": saved_measurement.measurement_id,
+                "name": saved_measurement.name,
+                "unit": saved_measurement.unit,
+                "point_count": len(saved_measurement.points),
+            }
+            if new_point is not None:
+                meas_details["point"] = new_point.model_dump(mode="json")
+            if points_thinned > 0:
+                meas_details["points_thinned"] = points_thinned
             self._emit_tracking_updated(
                 objective,
                 summary=f"Objective measurement updated: {saved_measurement.name}",
                 task_id=task_id,
                 user_visible=user_visible,
+                details=meas_details,
             )
         return objective, saved_measurement, new_point, points_thinned
 
@@ -2735,17 +2772,23 @@ class ObjectiveCoordinator:
         *,
         measurement_id: Optional[str] = None,
         name: Optional[str] = None,
+        point_date: Optional[str] = None,
         expected_version: Optional[str] = None,
         task_id: Optional[str] = None,
         plan_id: Optional[str] = None,
         user_visible: bool = True,
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[tuple[ObjectiveRecord, ObjectiveMeasurementRecord]]:
-        """Remove a measurement series from an Objective by ``measurement_id`` or ``name``."""
+        """Remove a measurement series, or one point by ``point_date`` (F9), by ``measurement_id`` or ``name``."""
         try:
             clean_id = (
                 require_record_id(measurement_id, field_name="measurement_id")
                 if measurement_id not in (None, "")
+                else None
+            )
+            clean_point_date = (
+                validate_calendar_date(point_date, field_name="point_date")
+                if point_date not in (None, "")
                 else None
             )
         except ValueError as exc:
@@ -2774,7 +2817,29 @@ class ObjectiveCoordinator:
                 raise ObjectiveTrackingRefused(
                     f"Measurement '{label}' was not found on Objective {objective_id}."
                 )
-            removed_box["measurement"] = objective.measurements.pop(target_idx)
+            if clean_point_date is None:
+                removed_box["measurement"] = objective.measurements.pop(target_idx)
+                return True
+            existing = objective.measurements[target_idx]
+            remaining_points = [
+                pt.model_copy(deep=True) for pt in existing.points if pt.date != clean_point_date
+            ]
+            if len(remaining_points) == len(existing.points):
+                raise ObjectiveTrackingRefused(
+                    f"Measurement '{existing.name}' has no point recorded for date {clean_point_date}."
+                )
+            now_ts = datetime.now(timezone.utc).isoformat()
+            updated = ObjectiveMeasurementRecord(
+                measurement_id=existing.measurement_id,
+                name=existing.name,
+                unit=existing.unit,
+                target=existing.target,
+                better_direction=existing.better_direction,
+                points=remaining_points,
+                updated_at=now_ts,
+            )
+            objective.measurements[target_idx] = updated
+            removed_box["measurement"] = updated
             return True
 
         objective = self._commit_change(
@@ -2782,13 +2847,27 @@ class ObjectiveCoordinator:
         )
         if objective is None or removed_box["measurement"] is None:
             return None
+        target_measurement = removed_box["measurement"]
+        remove_details: Dict[str, Any] = {
+            "tracking_action": "remove_measurement",
+            "measurement_id": target_measurement.measurement_id,
+            "name": target_measurement.name,
+        }
+        if clean_point_date is not None:
+            remove_details["removed_point_date"] = clean_point_date
+            remove_details["point_count"] = len(target_measurement.points)
+            remove_summary = f"Objective measurement point removed: {target_measurement.name} ({clean_point_date})"
+        else:
+            remove_details["series_removed"] = True
+            remove_summary = f"Objective measurement removed: {target_measurement.name}"
         self._emit_tracking_updated(
             objective,
-            summary=f"Objective measurement removed: {removed_box['measurement'].name}",
+            summary=remove_summary,
             task_id=task_id,
             user_visible=user_visible,
+            details=remove_details,
         )
-        return objective, removed_box["measurement"]
+        return objective, target_measurement
 
     def upsert_objective_proposal(
         self,
@@ -2865,7 +2944,6 @@ class ObjectiveCoordinator:
         }
 
         def apply_proposal(objective: ObjectiveRecord) -> bool:
-            self._assert_objective_writable_for_tracking(objective)
             now_ts = datetime.now(timezone.utc).isoformat()
             existing_idx: Optional[int] = None
             if clean_proposal_id is not None:
@@ -2873,6 +2951,23 @@ class ObjectiveCoordinator:
                     if item.proposal_id == clean_proposal_id:
                         existing_idx = idx
                         break
+
+            # F7: On a closed (terminal) Objective, allow only withdrawing or
+            # answering an existing open proposal so finished work does not leave
+            # unanswered prompts hanging; refuse new proposals or other edits.
+            if objective.status in self._objective_terminal_statuses():
+                can_close_open = (
+                    existing_idx is not None
+                    and objective.proposals[existing_idx].state == ObjectiveProposalState.OPEN
+                    and parsed_state in {ObjectiveProposalState.WITHDRAWN, ObjectiveProposalState.ANSWERED}
+                    and question in (None, "")
+                    and parsed_options is None
+                    and recommended_option_id is _UNSET
+                )
+                if not can_close_open:
+                    self._assert_objective_writable_for_tracking(objective)
+            else:
+                self._assert_objective_writable_for_tracking(objective)
 
             if existing_idx is None:
                 if clean_proposal_id is not None and (
@@ -2891,6 +2986,17 @@ class ObjectiveCoordinator:
                         "options are required when creating a new proposal (2 to 4 options)."
                     )
                 next_state = parsed_state or ObjectiveProposalState.OPEN
+                # F8: Repeating an open new-proposal call with the same question
+                # returns the existing open proposal instead of storing a duplicate.
+                if clean_proposal_id is None and next_state == ObjectiveProposalState.OPEN:
+                    norm_q = " ".join(str(question).strip().lower().split())
+                    for existing_prop in objective.proposals:
+                        if (
+                            existing_prop.state == ObjectiveProposalState.OPEN
+                            and " ".join(str(existing_prop.question).strip().lower().split()) == norm_q
+                        ):
+                            result_box["proposal"] = existing_prop
+                            return False
                 next_rec = (
                     None
                     if recommended_option_id is _UNSET or recommended_option_id in (None, "")
@@ -3080,11 +3186,22 @@ class ObjectiveCoordinator:
                 pruned_id,
             )
         if result_box["changed"]:
+            saved_proposal = result_box["proposal"]
+            prop_details: Dict[str, Any] = {
+                "tracking_action": "upsert_proposal",
+                "proposal_id": saved_proposal.proposal_id,
+                "state": saved_proposal.state.value,
+            }
+            if saved_proposal.chosen_option_id:
+                prop_details["chosen_option_id"] = saved_proposal.chosen_option_id
+            if pruned_id:
+                prop_details["pruned_proposal_id"] = pruned_id
             self._emit_tracking_updated(
                 objective,
                 summary=f"Objective proposal updated: {objective.title}",
                 task_id=task_id,
                 user_visible=user_visible,
+                details=prop_details,
             )
         return objective, result_box["proposal"], pruned_id
 
@@ -3119,11 +3236,6 @@ class ObjectiveCoordinator:
         if pre_obj is None:
             return None
         lock_team_id = (writer.team_id if writer is not None and writer.team_id else "") or pre_obj.team_id or self.identity.team_id or ""
-        lock_cm = (
-            self.objective_repository.objective_lifecycle_lock(lock_team_id, objective_id)
-            if lock_team_id
-            else contextlib.nullcontext()
-        )
         outcome_box: dict[str, Any] = {"info": None}
 
         def apply_step_dates(
@@ -3195,7 +3307,11 @@ class ObjectiveCoordinator:
             self._stamp(objective)
             return updated_plan, planned, after_version
 
-        with lock_cm:
+        with self.plan_coordinator.plan_step_lock(
+            objective_id=objective_id,
+            plan_id=explicit_plan_id or None,
+            team_id=lock_team_id,
+        ):
             try:
                 result = self.objective_repository.change_objective_plan(
                     objective_id,
@@ -3210,44 +3326,51 @@ class ObjectiveCoordinator:
             except Exception as exc:
                 raise self._save_failed(objective_id, exc) from exc
 
-        if result is None or outcome_box["info"] is None:
-            return None
-        objective, updated_plan = result
-        info = outcome_box["info"]
-        self._remember_links(objective)
-        # Always align and persist live task snapshots for plan items, even when
-        # the saved plan already held the requested dates (for example, an
-        # identical retry after an earlier snapshot save failure, F1/C47).
-        if info["is_plan_item"]:
-            try:
-                self.plan_coordinator.sync_live_digests_and_persist_after_step_date_save(
-                    updated_plan,
-                    step_id=info["step_id"],
-                    expected_start=info["new_expected_start"],
-                    expected_end=info["new_expected_end"],
-                    updated_at=info["updated_at"],
-                )
-            except Exception as exc:
-                self._logger.error(
-                    "Saved plan step dates but failed to persist running task snapshot. "
-                    "event=objective_step_date_snapshot_save_failed objective_id=%s plan_id=%s step_id=%s error=%s",
-                    objective_id,
-                    updated_plan.plan_id,
-                    info["step_id"],
-                    exc,
-                )
-                raise ObjectiveStepDateSnapshotSaveFailed(
-                    objective_id=objective_id,
-                    plan_id=updated_plan.plan_id,
-                    step_id=info["step_id"],
-                    step_updated_at=info["updated_at"],
-                ) from exc
+            if result is None or outcome_box["info"] is None:
+                return None
+            objective, updated_plan = result
+            info = outcome_box["info"]
+            self._remember_links(objective)
+            # Keep live task digest copies aligned and persisted inside the same
+            # step lock so concurrent step edits cannot interleave between plan
+            # commit and digest refresh (F1, C51).
+            if info["is_plan_item"]:
+                try:
+                    self.plan_coordinator.sync_live_digests_and_persist_after_step_date_save(
+                        updated_plan,
+                        step_id=info["step_id"],
+                        expected_start=info["new_expected_start"],
+                        expected_end=info["new_expected_end"],
+                        updated_at=info["updated_at"],
+                    )
+                except Exception as exc:
+                    self._logger.error(
+                        "Saved plan step dates but failed to persist running task snapshot. "
+                        "event=objective_step_date_snapshot_save_failed objective_id=%s plan_id=%s step_id=%s error=%s",
+                        objective_id,
+                        updated_plan.plan_id,
+                        info["step_id"],
+                        exc,
+                    )
+                    raise ObjectiveStepDateSnapshotSaveFailed(
+                        objective_id=objective_id,
+                        plan_id=updated_plan.plan_id,
+                        step_id=info["step_id"],
+                        step_updated_at=info["updated_at"],
+                    ) from exc
         if info["changed"]:
             self._emit_tracking_updated(
                 objective,
                 summary=f"Objective plan step dates updated: {objective.title}",
                 task_id=task_id,
                 user_visible=user_visible,
+                details={
+                    "tracking_action": "set_step_dates",
+                    "plan_id": updated_plan.plan_id,
+                    "step_id": info["step_id"],
+                    "expected_start": info["new_expected_start"],
+                    "expected_end": info["new_expected_end"],
+                },
             )
         return objective, updated_plan, {"step": info["step"], "steps": info["steps"]}
 

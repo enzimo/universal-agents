@@ -550,7 +550,10 @@ def _decode_objective_measurements(
 
 
 def _decode_objective_proposals(
-    raw_proposals: Any, *, fallback_updated_at: str
+    raw_proposals: Any,
+    *,
+    fallback_updated_at: str,
+    objective_closed: bool = False,
 ) -> tuple[GatewayObjectiveProposalView, ...]:
     if not isinstance(raw_proposals, Sequence) or isinstance(raw_proposals, (str, bytes)):
         return ()
@@ -568,6 +571,8 @@ def _decode_objective_proposals(
         state = str(raw.get("state") or "open").strip()
         if not pid or not question or state not in {"open", "answered", "withdrawn"}:
             continue
+        if objective_closed and state == "open":
+            state = "withdrawn"
         if pid in seen_ids:
             continue
         raw_opts = raw.get("options")
@@ -768,7 +773,10 @@ async def _hydrate_objective_item(
             merged.get("measurements"), fallback_updated_at=fallback_updated_at
         ),
         proposals=_decode_objective_proposals(
-            merged.get("proposals"), fallback_updated_at=fallback_updated_at
+            merged.get("proposals"),
+            fallback_updated_at=fallback_updated_at,
+            objective_closed=str(merged.get("status") or "").strip().lower()
+            in {"satisfied", "failed", "cancelled", "abandoned", "deleting", "deleted"},
         ),
         deletion_requested_at=merged.get("deletion_requested_at"),
         deleted_at=merged.get("deleted_at"),

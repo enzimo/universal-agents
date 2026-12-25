@@ -1490,10 +1490,10 @@ def _build_workspace_http_harness(
                 if item["objective_id"] == obj_id:
                     item["status"] = (
                         "paused"
-                        if action == "pause"
+                        if action in {"pause", "stop"}
                         else "active"
                         if action == "resume"
-                        else "stopped"
+                        else "abandoned"
                     )
                     item["record_digest"] = ("e" if action == "pause" else "f") * 64
                     return {
@@ -5932,6 +5932,104 @@ async def test_workspace_thread_rename_pin_archive_restore_and_archived_list_htt
         )
         assert restore_place.status == 200
 
+        # F12: Exercise snooze and clear_woke through the workspace PATCH route, and verify
+        # archiving a dismissed thread and a snoozed thread then restoring each clears hidden state.
+        from datetime import timezone as _tz
+
+        snooze_target = (datetime.now(_tz.utc) + timedelta(days=7)).isoformat()
+        snooze_resp = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={
+                "thread_action": "snooze",
+                "snooze_until": snooze_target,
+                "seen_sequence": 0,
+            },
+        )
+        assert snooze_resp.status == 200
+        clear_woke_resp = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"thread_action": "clear_woke"},
+        )
+        assert clear_woke_resp.status == 200
+
+        # Dismiss alpha_keys[0] and snooze alpha_keys[1], archive both, then restore both.
+        assert (
+            await client.patch(
+                f"/api/workspace/sessions/{alpha_keys[0]}",
+                headers=headers_a,
+                json={"thread_action": "dismiss", "seen_sequence": 0},
+            )
+        ).status == 200
+        assert (
+            await client.patch(
+                f"/api/workspace/sessions/{alpha_keys[1]}",
+                headers=headers_a,
+                json={
+                    "thread_action": "snooze",
+                    "snooze_until": snooze_target,
+                    "seen_sequence": 0,
+                },
+            )
+        ).status == 200
+        before_arch = {
+            row["session_key"]: row
+            for row in (
+                await (await client.get("/api/workspace/sessions", headers=headers_a)).json()
+            )["sessions"]
+        }
+        assert before_arch[alpha_keys[0]]["list_state"] == "dismissed"
+        assert before_arch[alpha_keys[1]]["list_state"] == "snoozed"
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[0]}/archive", headers=headers_a)
+        ).status == 200
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[1]}/archive", headers=headers_a)
+        ).status == 200
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[0]}/restore", headers=headers_a)
+        ).status == 200
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[1]}/restore", headers=headers_a)
+        ).status == 200
+        active_after_restore = (
+            await (await client.get("/api/workspace/sessions", headers=headers_a)).json()
+        )["sessions"]
+        by_key = {row["session_key"]: row for row in active_after_restore}
+        assert by_key[alpha_keys[0]]["list_state"] is None
+        assert by_key[alpha_keys[1]]["list_state"] is None
+
+        # F12: A PATCH rename wakes an open SSE stream promptly (with polling disabled)
+        # and emits a thread.status frame with an updated threads_revision.
+        prev_poll = website.workspace_api.broker.poll_interval_seconds
+        prev_intervals = dict(website.workspace_api.broker._domain_intervals)
+        website.workspace_api.broker.poll_interval_seconds = 60.0
+        website.workspace_api.broker._domain_intervals = {k: 60.0 for k in prev_intervals}
+        try:
+            async with client.get("/api/workspace/events/stream", headers=headers_a) as sse_resp:
+                ready_ev = await _read_sse_event(sse_resp)
+                assert ready_ev[1] == "ready"
+                wake_ren = await client.patch(
+                    f"/api/workspace/sessions/{alpha_keys[0]}",
+                    headers=headers_a,
+                    json={"session_alias": "Launch Plan Live"},
+                )
+                assert wake_ren.status == 200
+                status_ev = await asyncio.wait_for(_read_sse_event(sse_resp), timeout=3.0)
+                assert status_ev[1] == "thread.status"
+                assert status_ev[2]["data"]["threads_revision"]
+                sse_resp.close()
+        finally:
+            website.workspace_api.broker.poll_interval_seconds = prev_poll
+            website.workspace_api.broker._domain_intervals = prev_intervals
+            await website.workspace_api.broker.close()
+        await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"session_alias": "Launch Plan"},
+        )
+
         par = await client.patch(
             f"/api/workspace/sessions/{alpha_keys[0]}",
             headers=headers_a,
@@ -7348,6 +7446,21 @@ async def test_workspace_api_docs_examples_match_real_handlers_and_models(
             assert chat_resp.status == 200
             real_rest["POST /api/workspace/chat"] = await chat_resp.json()
 
+            # F13: Verify refused referenced_conversation_ids matches documented 403 forbidden.
+            refused_ref_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": skey,
+                    "client_request_id": "req-doc-chat-bad-ref",
+                    "message": "Reference a missing thread.",
+                    "referenced_conversation_ids": ["conv_missing_or_foreign"],
+                },
+            )
+            assert refused_ref_resp.status == 403
+            assert (await refused_ref_resp.json())["code"] == "forbidden"
+            assert "403 forbidden" in doc_text
+
             msgs_resp = await client.get(f"/api/workspace/sessions/{skey}/messages", headers=headers)
             assert msgs_resp.status == 200
             real_rest["GET /api/workspace/sessions/{session_id}/messages"] = await msgs_resp.json()
@@ -7527,6 +7640,19 @@ async def test_workspace_api_docs_examples_match_real_handlers_and_models(
             real_rest["POST /api/workspace/objectives/{objective_id}/control"] = (
                 await obj_ctrl_resp.json()
             )
+            # F13: Verify documented control status values for stop/resume/abandon match real handler output.
+            for ctrl_action, expected_ctrl_status in (
+                ("stop", "paused"),
+                ("resume", "active"),
+                ("abandon", "abandoned"),
+            ):
+                ctrl_check = await client.post(
+                    "/api/workspace/objectives/obj_launch_q1/control",
+                    headers=headers,
+                    json={"action": ctrl_action, "expected_record_digest": "a" * 64},
+                )
+                assert ctrl_check.status == 200
+                assert (await ctrl_check.json())["status"] == expected_ctrl_status
 
             tasks_resp = await client.get("/api/workspace/tasks", headers=headers)
             assert tasks_resp.status == 200
