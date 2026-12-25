@@ -6543,6 +6543,77 @@ def verify_and_mark_turns_dream_consolidated_in_tx(
     return True, "ok"
 
 
+def resolve_verified_turn_timestamps_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_canonical_user_id: str,
+    source_turns: Sequence[tuple[str, int]],
+) -> tuple[bool, str, dict[tuple[str, int], str]]:
+    """Verify every ``(conversation_id, turn_index)`` belongs to ``(team_id, owner)`` and return each turn's ``created_at``.
+
+    Must run inside the caller's open transaction AFTER locking the relevant ``conversation_threads``
+    rows. Returns ``(ok, reason, {(conversation_id, turn_index): created_at_iso})``.
+    """
+
+    clean_team = str(team_id or "").strip()
+    clean_owner = str(owner_canonical_user_id or "").strip()
+    if not (clean_team and clean_owner and source_turns):
+        return False, "invalid_arguments", {}
+    if not table_exists(conn, dialect, "conversation_threads") or not table_exists(
+        conn, dialect, "conversation_task_links"
+    ):
+        return False, "conversation_tables_missing", {}
+
+    by_conv: dict[str, set[int]] = {}
+    for raw_conv, raw_turn in source_turns:
+        cid = str(raw_conv or "").strip()
+        t_idx = int(raw_turn or 0)
+        if not cid or t_idx <= 0:
+            return False, "missing_source_turn", {}
+        by_conv.setdefault(cid, set()).add(t_idx)
+
+    timestamps: dict[tuple[str, int], str] = {}
+    b = dialect.bind
+    for cid in sorted(by_conv):
+        thread = conn.execute(
+            f"SELECT team_id, owner_canonical_user_id FROM conversation_threads WHERE conversation_id = {b}",
+            (cid,),
+        ).fetchone()
+        if thread is None:
+            return False, "conversation_missing", {}
+        if str(thread["team_id"] or "").strip() != clean_team:
+            return False, "team_mismatch", {}
+        if str(thread["owner_canonical_user_id"] or "").strip() != clean_owner:
+            return False, "owner_mismatch", {}
+        needed = sorted(by_conv[cid])
+        marks = ", ".join(b for _ in needed)
+        rows = conn.execute(
+            f"""
+            SELECT turn_index, owner_canonical_user_id, created_at
+            FROM conversation_task_links
+            WHERE conversation_id = {b} AND turn_index IN ({marks})
+            """,
+            (cid, *needed),
+        ).fetchall()
+        found = {
+            int(r["turn_index"]): (
+                str(r["owner_canonical_user_id"] or "").strip(),
+                str(r["created_at"] or "").strip(),
+            )
+            for r in rows
+        }
+        if len(found) != len(needed):
+            return False, "turns_missing", {}
+        for t_idx in needed:
+            row_owner, created_at = found[t_idx]
+            if row_owner != clean_owner:
+                return False, "turn_owner_mismatch", {}
+            timestamps[(cid, t_idx)] = created_at
+    return True, "ok", timestamps
+
+
 def verify_turns_exist_for_owner_in_tx(
     conn: Any,
     dialect: SqlDialect,
@@ -6551,59 +6622,16 @@ def verify_turns_exist_for_owner_in_tx(
     owner_canonical_user_id: str,
     source_turns: Sequence[tuple[str, int]],
 ) -> tuple[bool, str]:
-    """Verify every ``(conversation_id, turn_index)`` exists and belongs to ``(team_id, owner)`` in-tx.
+    """Verify every ``(conversation_id, turn_index)`` exists and belongs to ``(team_id, owner)`` in-tx."""
 
-    Must run inside the caller's open transaction AFTER locking the relevant ``conversation_threads``
-    rows. Used by ``storage.dream_topic_repository.add_cues`` so cues cannot be anchored to
-    deleted, departed, or foreign turns.
-    """
-
-    clean_team = str(team_id or "").strip()
-    clean_owner = str(owner_canonical_user_id or "").strip()
-    if not (clean_team and clean_owner and source_turns):
-        return False, "invalid_arguments"
-    if not table_exists(conn, dialect, "conversation_threads") or not table_exists(
-        conn, dialect, "conversation_task_links"
-    ):
-        return False, "conversation_tables_missing"
-
-    by_conv: dict[str, set[int]] = {}
-    for raw_conv, raw_turn in source_turns:
-        cid = str(raw_conv or "").strip()
-        t_idx = int(raw_turn or 0)
-        if not cid or t_idx <= 0:
-            return False, "missing_source_turn"
-        by_conv.setdefault(cid, set()).add(t_idx)
-
-    b = dialect.bind
-    for cid in sorted(by_conv):
-        thread = conn.execute(
-            f"SELECT team_id, owner_canonical_user_id FROM conversation_threads WHERE conversation_id = {b}",
-            (cid,),
-        ).fetchone()
-        if thread is None:
-            return False, "conversation_missing"
-        if str(thread["team_id"] or "").strip() != clean_team:
-            return False, "team_mismatch"
-        if str(thread["owner_canonical_user_id"] or "").strip() != clean_owner:
-            return False, "owner_mismatch"
-        needed = sorted(by_conv[cid])
-        marks = ", ".join(b for _ in needed)
-        rows = conn.execute(
-            f"""
-            SELECT turn_index, owner_canonical_user_id
-            FROM conversation_task_links
-            WHERE conversation_id = {b} AND turn_index IN ({marks})
-            """,
-            (cid, *needed),
-        ).fetchall()
-        found = {int(r["turn_index"]): str(r["owner_canonical_user_id"] or "").strip() for r in rows}
-        if len(found) != len(needed):
-            return False, "turns_missing"
-        for t_idx in needed:
-            if found[t_idx] != clean_owner:
-                return False, "turn_owner_mismatch"
-    return True, "ok"
+    ok, reason, _timestamps = resolve_verified_turn_timestamps_in_tx(
+        conn,
+        dialect,
+        team_id=team_id,
+        owner_canonical_user_id=owner_canonical_user_id,
+        source_turns=source_turns,
+    )
+    return ok, reason
 
 
 def clear_dream_consolidation_marks_for_turns_in_tx(
