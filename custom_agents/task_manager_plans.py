@@ -66,14 +66,22 @@ def resolve_execution_plan_item_dates_and_timing(
         started_at = now_ts if status == ExecutionPlanItemStatus.IN_PROGRESS else None
         ended_at = now_ts if status in terminal_statuses else None
     else:
+        prev_status = existing.status
         started_at = existing.started_at
-        if status == ExecutionPlanItemStatus.IN_PROGRESS and started_at is None:
+        if (
+            status == ExecutionPlanItemStatus.IN_PROGRESS
+            and prev_status != ExecutionPlanItemStatus.IN_PROGRESS
+            and started_at is None
+        ):
             started_at = now_ts
-        ended_at = (
-            (existing.ended_at or now_ts)
-            if status in terminal_statuses
-            else None
-        )
+        if status in terminal_statuses:
+            ended_at = (
+                existing.ended_at
+                if prev_status in terminal_statuses
+                else (existing.ended_at or now_ts)
+            )
+        else:
+            ended_at = None
     return new_start, new_end, started_at, ended_at
 
 

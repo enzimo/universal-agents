@@ -34,6 +34,7 @@ from custom_messages.contracts.common_v1 import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
+    ChangeRefusal,
     MessageMetaType,
     ObjectiveCompletionPolicy,
     ObjectiveCriterionStatus,
@@ -68,6 +69,7 @@ from custom_messages.records.objectives import (
     ObjectiveRecord,
     ObjectiveScheduleLink,
     ObjectiveSuccessCriterion,
+    objective_version,
 )
 from custom_messages.records.plans import PlanRecord
 from id_generation import new_id
@@ -93,6 +95,16 @@ class ObjectiveSaveFailed(RuntimeError):
             "Try again later; if it keeps failing, tell the person."
         )
         self.objective_id = objective_id
+
+
+class ObjectiveTrackingRefused(ValueError):
+    """An Objective tracking mutation was refused by validation or domain rules.
+
+    Subclasses ``ValueError`` for callers expecting input refusals, while
+    staying distinct from Pydantic ``ValidationError`` and other store/load
+    errors so ``_commit_change`` keeps wrapping unexpected failures in
+    ``ObjectiveSaveFailed``.
+    """
 
 
 # Statuses a person set that a task-end review keeps, with the review's
@@ -255,7 +267,7 @@ class ObjectiveCoordinator:
                 expected_version=expected_version,
                 writer=writer,
             )
-        except (ChangeRefused, ValueError):
+        except (ChangeRefused, ObjectiveTrackingRefused):
             raise
         except Exception as exc:
             raise self._save_failed(objective_id, exc) from exc
@@ -1934,7 +1946,7 @@ class ObjectiveCoordinator:
 
     def _assert_objective_writable_for_tracking(self, objective: ObjectiveRecord) -> None:
         if objective.status in self._objective_terminal_statuses() | {ObjectiveStatus.DELETING}:
-            raise ValueError(
+            raise ObjectiveTrackingRefused(
                 f"Objective {objective.objective_id} is {objective.status.value} and cannot update tracking fields."
             )
 
@@ -1968,11 +1980,14 @@ class ObjectiveCoordinator:
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]:
         """Set or clear an Objective's expected ``target_date`` (YYYY-MM-DD)."""
-        normalized = (
-            validate_calendar_date(target_date, field_name="target_date")
-            if target_date not in (None, "")
-            else None
-        )
+        try:
+            normalized = (
+                validate_calendar_date(target_date, field_name="target_date")
+                if target_date not in (None, "")
+                else None
+            )
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
         outcome = {"changed": False}
 
         def apply(objective: ObjectiveRecord) -> bool:
@@ -2014,10 +2029,10 @@ class ObjectiveCoordinator:
         self,
         objective_id: str,
         *,
-        from_objective_id: str,
-        what: str,
-        needed_by: Optional[str] = None,
-        state: ObjectiveNeedState | str = ObjectiveNeedState.OPEN,
+        from_objective_id: Any = _UNSET,
+        what: Any = _UNSET,
+        needed_by: Any = _UNSET,
+        state: Any = _UNSET,
         need_id: Optional[str] = None,
         expected_version: Optional[str] = None,
         task_id: Optional[str] = None,
@@ -2025,33 +2040,52 @@ class ObjectiveCoordinator:
         user_visible: bool = True,
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[tuple[ObjectiveRecord, ObjectiveNeedRecord]]:
-        """Create or update a cross-objective dependency, refusing cycles and foreign/missing targets (C07)."""
-        clean_from_id = require_record_id(from_objective_id, field_name="from_objective_id")
-        clean_need_id = (
-            require_record_id(need_id, field_name="need_id")
-            if need_id not in (None, "")
-            else None
-        )
-        parsed_state = (
-            state
-            if isinstance(state, ObjectiveNeedState)
-            else ObjectiveNeedState(str(state or ObjectiveNeedState.OPEN.value).strip().lower())
-        )
-        parsed_needed_by = (
-            validate_calendar_date(needed_by, field_name="needed_by")
-            if needed_by not in (None, "")
-            else None
-        )
-        if clean_from_id == objective_id:
-            raise ValueError("An Objective cannot depend on itself.")
-        # Validate text and field constraints before taking the owner needs-graph lock.
-        candidate_template = ObjectiveNeedRecord(
-            need_id=clean_need_id or new_id("obj_need"),
-            from_objective_id=clean_from_id,
-            what=what,
-            needed_by=parsed_needed_by,
-            state=parsed_state,
-        )
+        """Create or update a cross-objective dependency, refusing cycles and foreign/missing targets (C07, C27)."""
+        try:
+            clean_need_id = (
+                require_record_id(need_id, field_name="need_id")
+                if need_id not in (None, "")
+                else None
+            )
+            explicit_from_id: Optional[str] = None
+            if from_objective_id is not _UNSET and from_objective_id is not None:
+                if not isinstance(from_objective_id, str) or not from_objective_id.strip():
+                    raise ObjectiveTrackingRefused("from_objective_id must be a non-empty Objective id.")
+                explicit_from_id = require_record_id(from_objective_id, field_name="from_objective_id")
+            explicit_what: Optional[str] = None
+            if what is not _UNSET and what is not None:
+                if not isinstance(what, str) or not what.strip():
+                    raise ObjectiveTrackingRefused("what must be a non-empty string.")
+                explicit_what = what.strip()
+            explicit_state: Optional[ObjectiveNeedState] = None
+            if state is not _UNSET and state is not None:
+                if isinstance(state, ObjectiveNeedState):
+                    explicit_state = state
+                elif isinstance(state, str) and state.strip():
+                    explicit_state = ObjectiveNeedState(state.strip().lower())
+                else:
+                    raise ObjectiveTrackingRefused("state must be 'open' or 'met'.")
+            needed_by_set = False
+            parsed_needed_by: Optional[str] = None
+            if needed_by is not _UNSET and needed_by is not None:
+                needed_by_set = True
+                parsed_needed_by = (
+                    None
+                    if needed_by == ""
+                    else validate_calendar_date(needed_by, field_name="needed_by")
+                )
+        except ObjectiveTrackingRefused:
+            raise
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+
+        if clean_need_id is None:
+            if explicit_from_id is None:
+                raise ObjectiveTrackingRefused("from_objective_id is required when creating a new need.")
+            if explicit_what is None:
+                raise ObjectiveTrackingRefused("what is required when creating a new need.")
+        if explicit_from_id == objective_id:
+            raise ObjectiveTrackingRefused("An Objective cannot depend on itself.")
 
         pre_obj = self._get_objective_record(objective_id)
         if pre_obj is None:
@@ -2072,45 +2106,100 @@ class ObjectiveCoordinator:
             if current_obj is None:
                 return None
             self._assert_objective_writable_for_tracking(current_obj)
-            target_obj = self._get_objective_record(clean_from_id)
-            same_team = (
-                not current_obj.team_id
-                or not (target_obj.team_id if target_obj else None)
-                or (target_obj is not None and target_obj.team_id == current_obj.team_id)
-            )
-            if (
-                target_obj is None
-                or target_obj.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}
-                or target_obj.owner_canonical_user_id != current_obj.owner_canonical_user_id
-                or not same_team
-            ):
-                raise ValueError(
-                    f"Referenced Objective '{clean_from_id}' was not found or belongs to another owner."
+            existing_need: Optional[ObjectiveNeedRecord] = None
+            if clean_need_id is not None:
+                existing_need = next(
+                    (item for item in current_obj.needs if item.need_id == clean_need_id),
+                    None,
                 )
-
-            # Traverse needs directly by objective_id with a visited set so neither
-            # closed/satisfied statuses nor list limits can hide a cycle (C07).
-            visited: set[str] = set()
-            stack: list[str] = [clean_from_id]
-            while stack:
-                node_id = stack.pop()
-                if node_id == objective_id:
-                    raise ValueError(
-                        "Adding this need would create a circular dependency between Objectives."
+            if existing_need is None:
+                if explicit_from_id is None:
+                    raise ObjectiveTrackingRefused(
+                        "from_objective_id is required when creating a new need."
                     )
-                if node_id in visited:
-                    continue
-                visited.add(node_id)
-                node = target_obj if node_id == clean_from_id else self._get_objective_record(node_id)
-                if node is None:
-                    continue
-                if node.owner_canonical_user_id != current_obj.owner_canonical_user_id:
-                    continue
-                if current_obj.team_id and node.team_id and node.team_id != current_obj.team_id:
-                    continue
-                for dep in node.needs or ():
-                    if dep.from_objective_id not in visited:
-                        stack.append(dep.from_objective_id)
+                if explicit_what is None:
+                    raise ObjectiveTrackingRefused(
+                        "what is required when creating a new need."
+                    )
+                resolved_from_id = explicit_from_id
+                resolved_what = explicit_what
+                resolved_needed_by = parsed_needed_by if needed_by_set else None
+                resolved_state = explicit_state or ObjectiveNeedState.OPEN
+                check_target_and_cycle = True
+            else:
+                resolved_from_id = (
+                    explicit_from_id
+                    if explicit_from_id is not None
+                    else existing_need.from_objective_id
+                )
+                resolved_what = (
+                    explicit_what if explicit_what is not None else existing_need.what
+                )
+                resolved_needed_by = (
+                    parsed_needed_by if needed_by_set else existing_need.needed_by
+                )
+                resolved_state = (
+                    explicit_state if explicit_state is not None else existing_need.state
+                )
+                check_target_and_cycle = resolved_from_id != existing_need.from_objective_id
+
+            if resolved_from_id == objective_id:
+                raise ObjectiveTrackingRefused("An Objective cannot depend on itself.")
+            try:
+                candidate_template = ObjectiveNeedRecord(
+                    need_id=clean_need_id or new_id("obj_need"),
+                    from_objective_id=resolved_from_id,
+                    what=resolved_what,
+                    needed_by=resolved_needed_by,
+                    state=resolved_state,
+                )
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
+
+            if check_target_and_cycle:
+                target_obj = self._get_objective_record(resolved_from_id)
+                same_team = (
+                    not current_obj.team_id
+                    or not (target_obj.team_id if target_obj else None)
+                    or (target_obj is not None and target_obj.team_id == current_obj.team_id)
+                )
+                if (
+                    target_obj is None
+                    or target_obj.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}
+                    or target_obj.owner_canonical_user_id != current_obj.owner_canonical_user_id
+                    or not same_team
+                ):
+                    raise ObjectiveTrackingRefused(
+                        f"Referenced Objective '{resolved_from_id}' was not found or belongs to another owner."
+                    )
+
+                # Traverse needs directly by objective_id with a visited set so neither
+                # closed/satisfied statuses nor list limits can hide a cycle (C07).
+                visited: set[str] = set()
+                stack: list[str] = [resolved_from_id]
+                while stack:
+                    node_id = stack.pop()
+                    if node_id == objective_id:
+                        raise ObjectiveTrackingRefused(
+                            "Adding this need would create a circular dependency between Objectives."
+                        )
+                    if node_id in visited:
+                        continue
+                    visited.add(node_id)
+                    node = (
+                        target_obj
+                        if node_id == resolved_from_id
+                        else self._get_objective_record(node_id)
+                    )
+                    if node is None:
+                        continue
+                    if node.owner_canonical_user_id != current_obj.owner_canonical_user_id:
+                        continue
+                    if current_obj.team_id and node.team_id and node.team_id != current_obj.team_id:
+                        continue
+                    for dep in node.needs or ():
+                        if dep.from_objective_id not in visited:
+                            stack.append(dep.from_objective_id)
 
             def apply_need(objective: ObjectiveRecord) -> bool:
                 self._assert_objective_writable_for_tracking(objective)
@@ -2121,14 +2210,21 @@ class ObjectiveCoordinator:
                         if existing.need_id == clean_need_id:
                             existing_idx = idx
                             break
-                new_record = ObjectiveNeedRecord(
-                    need_id=candidate_template.need_id,
-                    from_objective_id=clean_from_id,
-                    what=candidate_template.what,
-                    needed_by=parsed_needed_by,
-                    state=parsed_state,
-                    updated_at=now_ts,
-                )
+                if existing_idx is None and existing_need is not None:
+                    raise ObjectiveTrackingRefused(
+                        f"Need '{clean_need_id}' was not found on Objective {objective_id}."
+                    )
+                try:
+                    new_record = ObjectiveNeedRecord(
+                        need_id=candidate_template.need_id,
+                        from_objective_id=resolved_from_id,
+                        what=candidate_template.what,
+                        needed_by=resolved_needed_by,
+                        state=resolved_state,
+                        updated_at=now_ts,
+                    )
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
                 if existing_idx is not None:
                     prev = objective.needs[existing_idx]
                     if (
@@ -2142,7 +2238,7 @@ class ObjectiveCoordinator:
                     objective.needs[existing_idx] = new_record
                 else:
                     if len(objective.needs) >= MAX_OBJECTIVE_NEEDS:
-                        raise ValueError(
+                        raise ObjectiveTrackingRefused(
                             f"An Objective can record at most {MAX_OBJECTIVE_NEEDS} needs."
                         )
                     objective.needs.append(new_record)
@@ -2151,14 +2247,14 @@ class ObjectiveCoordinator:
                 self._append_objective_event(
                     objective,
                     ObjectiveEventType.PROGRESS_UPDATED,
-                    f"Recorded dependency on {clean_from_id}: {new_record.what}",
+                    f"Recorded dependency on {resolved_from_id}: {new_record.what}",
                     task_id=task_id,
                     plan_id=plan_id or objective.current_plan_id,
                     user_visible=user_visible,
                     details={
                         "tracking_action": "upsert_need",
                         "need_id": new_record.need_id,
-                        "from_objective_id": clean_from_id,
+                        "from_objective_id": resolved_from_id,
                         "state": new_record.state.value,
                     },
                 )
@@ -2190,7 +2286,10 @@ class ObjectiveCoordinator:
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[tuple[ObjectiveRecord, ObjectiveNeedRecord]]:
         """Remove a recorded dependency from an Objective by ``need_id``."""
-        clean_need_id = require_record_id(need_id, field_name="need_id")
+        try:
+            clean_need_id = require_record_id(need_id, field_name="need_id")
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
         removed_holder: dict[str, Any] = {"need": None}
 
         def apply_remove(objective: ObjectiveRecord) -> bool:
@@ -2208,7 +2307,9 @@ class ObjectiveCoordinator:
                         details={"tracking_action": "remove_need", "need_id": clean_need_id},
                     )
                     return True
-            raise ValueError(f"Need '{clean_need_id}' was not found on Objective {objective_id}.")
+            raise ObjectiveTrackingRefused(
+                f"Need '{clean_need_id}' was not found on Objective {objective_id}."
+            )
 
         objective = self._commit_change(
             objective_id, apply_remove, expected_version=expected_version, writer=writer
@@ -2249,53 +2350,64 @@ class ObjectiveCoordinator:
             int,
         ]
     ]:
-        """Create/update a measurement series or record a dated point on an Objective (C04, C22, C26)."""
-        clean_id = (
-            require_record_id(measurement_id, field_name="measurement_id")
-            if measurement_id not in (None, "")
-            else None
-        )
-        if clean_id is not None:
-            _, sep, suffix = clean_id.rpartition(":")
-            if sep and CALENDAR_DATE_PATTERN.match(suffix):
-                raise ValueError(
-                    "measurement_id must not end with ':<YYYY-MM-DD>' because that suffix is reserved for measurement point keys."
+        """Create/update a measurement series or record a dated point on an Objective (C04, C22, C26, C28)."""
+        try:
+            clean_id = (
+                require_record_id(measurement_id, field_name="measurement_id")
+                if measurement_id not in (None, "")
+                else None
+            )
+            if clean_id is not None:
+                _, sep, suffix = clean_id.rpartition(":")
+                if sep and CALENDAR_DATE_PATTERN.match(suffix):
+                    raise ObjectiveTrackingRefused(
+                        "measurement_id must not end with ':<YYYY-MM-DD>' because that suffix is reserved for measurement point keys."
+                    )
+            clean_name = name.strip() if isinstance(name, str) and name.strip() else None
+            if clean_id is None and clean_name is None:
+                raise ObjectiveTrackingRefused("Provide measurement_id or name.")
+
+            parsed_direction: Optional[ObjectiveMeasurementDirection] = None
+            if better_direction not in (None, ""):
+                parsed_direction = (
+                    better_direction
+                    if isinstance(better_direction, ObjectiveMeasurementDirection)
+                    else ObjectiveMeasurementDirection(str(better_direction).strip().lower())
                 )
-        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
-        if clean_id is None and clean_name is None:
-            raise ValueError("Provide measurement_id or name.")
+            parsed_target: Any = _UNSET
+            if target is not _UNSET:
+                parsed_target = (
+                    None
+                    if target in (None, "")
+                    else validate_finite_number(target, field_name="target", allow_none=True)
+                )
+            provided_unit: Optional[str] = None
+            if unit is not None:
+                if not isinstance(unit, str):
+                    raise ObjectiveTrackingRefused("unit must be a string")
+                provided_unit = unit.strip()
 
-        parsed_direction: Optional[ObjectiveMeasurementDirection] = None
-        if better_direction not in (None, ""):
-            parsed_direction = (
-                better_direction
-                if isinstance(better_direction, ObjectiveMeasurementDirection)
-                else ObjectiveMeasurementDirection(str(better_direction).strip().lower())
-            )
-        parsed_target: Any = _UNSET
-        if target is not _UNSET:
-            parsed_target = (
-                None
-                if target in (None, "")
-                else validate_finite_number(target, field_name="target", allow_none=True)
-            )
-        provided_unit: Optional[str] = None
-        if unit is not None:
-            if not isinstance(unit, str):
-                raise ValueError("unit must be a string")
-            provided_unit = unit.strip()
-
-        new_point: Optional[ObjectiveMeasurementPoint] = None
-        if point_date not in (None, ""):
-            if point_value is None or point_value == "":
-                raise ValueError("point_value is required when point_date is provided.")
-            new_point = ObjectiveMeasurementPoint(
-                date=point_date,
-                value=point_value,
-                note=point_note,
-            )
-        elif point_value is not None or (point_note is not None and str(point_note).strip() != ""):
-            raise ValueError("point_date is required when recording a point value or note.")
+            new_point: Optional[ObjectiveMeasurementPoint] = None
+            if point_date not in (None, ""):
+                if point_value is None or point_value == "":
+                    raise ObjectiveTrackingRefused(
+                        "point_value is required when point_date is provided."
+                    )
+                new_point = ObjectiveMeasurementPoint(
+                    date=point_date,
+                    value=point_value,
+                    note=point_note,
+                )
+            elif point_value is not None or (
+                point_note is not None and str(point_note).strip() != ""
+            ):
+                raise ObjectiveTrackingRefused(
+                    "point_date is required when recording a point value or note."
+                )
+        except ObjectiveTrackingRefused:
+            raise
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
 
         state_box: dict[str, Any] = {
             "measurement": None,
@@ -2320,7 +2432,7 @@ class ObjectiveCoordinator:
                 for idx, item in enumerate(objective.measurements):
                     if item.name.strip().lower() == name_key:
                         if clean_id is not None and item.measurement_id != clean_id:
-                            raise ValueError(
+                            raise ObjectiveTrackingRefused(
                                 f"Measurement named '{item.name}' already exists with id '{item.measurement_id}'; "
                                 "pass that measurement_id or choose a different name."
                             )
@@ -2329,22 +2441,25 @@ class ObjectiveCoordinator:
 
             if existing_idx is None:
                 if clean_name is None:
-                    raise ValueError(
+                    raise ObjectiveTrackingRefused(
                         f"Measurement '{clean_id}' was not found; provide name to create a new measurement."
                     )
                 if len(objective.measurements) >= MAX_OBJECTIVE_MEASUREMENTS:
-                    raise ValueError(
+                    raise ObjectiveTrackingRefused(
                         f"An Objective can record at most {MAX_OBJECTIVE_MEASUREMENTS} measurements."
                     )
-                created = ObjectiveMeasurementRecord(
-                    measurement_id=clean_id or new_id("obj_meas"),
-                    name=clean_name,
-                    unit=provided_unit or "",
-                    target=None if parsed_target is _UNSET else parsed_target,
-                    better_direction=parsed_direction or ObjectiveMeasurementDirection.HIGHER,
-                    points=[new_point] if new_point is not None else [],
-                    updated_at=now_ts,
-                )
+                try:
+                    created = ObjectiveMeasurementRecord(
+                        measurement_id=clean_id or new_id("obj_meas"),
+                        name=clean_name,
+                        unit=provided_unit or "",
+                        target=None if parsed_target is _UNSET else parsed_target,
+                        better_direction=parsed_direction or ObjectiveMeasurementDirection.HIGHER,
+                        points=[new_point] if new_point is not None else [],
+                        updated_at=now_ts,
+                    )
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
                 objective.measurements.append(created)
                 state_box["measurement"] = created
                 state_box["points_thinned"] = 0
@@ -2355,41 +2470,59 @@ class ObjectiveCoordinator:
             if clean_name is not None and clean_name.lower() != existing.name.strip().lower():
                 for other_idx, other in enumerate(objective.measurements):
                     if other_idx != existing_idx and other.name.strip().lower() == clean_name.lower():
-                        raise ValueError(
+                        raise ObjectiveTrackingRefused(
                             f"Another measurement named '{other.name}' already exists on this Objective."
                         )
 
-            # C22: verify the point's unit against the stored series unit inside the write
-            # so a concurrent unit change never causes a point to be stored under the wrong unit.
+            # C22 & C28: verify unit inside the write, and refuse change_unit whenever
+            # points exist at other dates or an existing target would be silently relabeled.
             stored_unit = existing.unit.strip()
             next_unit = stored_unit
-            if new_point is not None:
-                if not change_unit:
-                    if stored_unit:
-                        if not provided_unit:
-                            raise ValueError(
-                                f"Measurement '{existing.name}' records values in '{stored_unit}'; "
-                                f"pass unit='{stored_unit}' when adding a point, or set change_unit=True to change the series unit."
-                            )
-                        if provided_unit != stored_unit:
-                            raise ValueError(
-                                f"Measurement '{existing.name}' currently uses unit '{stored_unit}', not '{provided_unit}'. "
-                                f"Convert the value to '{stored_unit}' or set change_unit=True to change the series unit."
-                            )
-                    elif provided_unit:
-                        raise ValueError(
-                            f"Measurement '{existing.name}' currently has no unit, not '{provided_unit}'. "
-                            "Omit unit to keep it unitless, or set change_unit=True to set a new unit."
+            if change_unit:
+                if provided_unit is None:
+                    raise ObjectiveTrackingRefused("Pass unit when change_unit=True.")
+                if provided_unit != stored_unit:
+                    other_points = [
+                        pt
+                        for pt in existing.points
+                        if new_point is None or pt.date != new_point.date
+                    ]
+                    if other_points:
+                        raise ObjectiveTrackingRefused(
+                            f"Cannot change unit of measurement '{existing.name}' from "
+                            f"'{stored_unit or '(none)'}' to '{provided_unit or '(none)'}' "
+                            f"while {len(other_points)} point(s) exist at other dates; "
+                            "start a new measurement series for the new unit so older points are not relabeled without conversion."
                         )
-                elif provided_unit is not None:
+                    if existing.target is not None and parsed_target is _UNSET:
+                        raise ObjectiveTrackingRefused(
+                            f"Measurement '{existing.name}' has target {format_decimal_string(existing.target)} "
+                            f"in '{stored_unit or '(none)'}'; pass the converted target (or '' / null to clear target) "
+                            f"when changing unit to '{provided_unit or '(none)'}'."
+                        )
                     next_unit = provided_unit
-            elif provided_unit is not None and provided_unit != stored_unit:
-                if not change_unit:
-                    raise ValueError(
-                        f"Measurement '{existing.name}' currently uses unit '{stored_unit or '(none)'}'. "
-                        "Pass change_unit=True to change the series unit."
+            elif new_point is not None:
+                if stored_unit:
+                    if not provided_unit:
+                        raise ObjectiveTrackingRefused(
+                            f"Measurement '{existing.name}' records values in '{stored_unit}'; "
+                            f"pass unit='{stored_unit}' when adding a point, or start a new series for a different unit."
+                        )
+                    if provided_unit != stored_unit:
+                        raise ObjectiveTrackingRefused(
+                            f"Measurement '{existing.name}' currently uses unit '{stored_unit}', not '{provided_unit}'. "
+                            f"Convert the value to '{stored_unit}', or start a new series for '{provided_unit}'."
+                        )
+                elif provided_unit:
+                    raise ObjectiveTrackingRefused(
+                        f"Measurement '{existing.name}' currently has no unit, not '{provided_unit}'. "
+                        "Omit unit to keep it unitless, or start a new series for a unit."
                     )
-                next_unit = provided_unit
+            elif provided_unit is not None and provided_unit != stored_unit:
+                raise ObjectiveTrackingRefused(
+                    f"Measurement '{existing.name}' currently uses unit '{stored_unit or '(none)'}'. "
+                    "Pass change_unit=True (when no points exist at other dates) or start a new series to change units."
+                )
 
             next_name = (
                 clean_name
@@ -2414,7 +2547,7 @@ class ObjectiveCoordinator:
                         next_points.sort(key=lambda pt: pt.date)
                         oldest_kept = next_points[0].date
                         if new_point.date < oldest_kept:
-                            raise ValueError(
+                            raise ObjectiveTrackingRefused(
                                 f"Point date {new_point.date} is older than the "
                                 f"{MAX_OBJECTIVE_MEASUREMENT_POINTS}-point retention window starting {oldest_kept}."
                             )
@@ -2427,15 +2560,18 @@ class ObjectiveCoordinator:
                         next_points.append(new_point)
                         next_points.sort(key=lambda pt: pt.date)
 
-            updated = ObjectiveMeasurementRecord(
-                measurement_id=existing.measurement_id,
-                name=next_name,
-                unit=next_unit,
-                target=next_target,
-                better_direction=next_direction,
-                points=next_points,
-                updated_at=now_ts,
-            )
+            try:
+                updated = ObjectiveMeasurementRecord(
+                    measurement_id=existing.measurement_id,
+                    name=next_name,
+                    unit=next_unit,
+                    target=next_target,
+                    better_direction=next_direction,
+                    points=next_points,
+                    updated_at=now_ts,
+                )
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
             unchanged = (
                 existing.name == updated.name
                 and existing.unit == updated.unit
@@ -2494,14 +2630,17 @@ class ObjectiveCoordinator:
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[tuple[ObjectiveRecord, ObjectiveMeasurementRecord]]:
         """Remove a measurement series from an Objective by ``measurement_id`` or ``name``."""
-        clean_id = (
-            require_record_id(measurement_id, field_name="measurement_id")
-            if measurement_id not in (None, "")
-            else None
-        )
+        try:
+            clean_id = (
+                require_record_id(measurement_id, field_name="measurement_id")
+                if measurement_id not in (None, "")
+                else None
+            )
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
         clean_name = name.strip() if isinstance(name, str) and name.strip() else None
         if clean_id is None and clean_name is None:
-            raise ValueError("Provide measurement_id or name.")
+            raise ObjectiveTrackingRefused("Provide measurement_id or name.")
         removed_box: dict[str, Any] = {"measurement": None}
 
         def apply_remove(objective: ObjectiveRecord) -> bool:
@@ -2520,7 +2659,7 @@ class ObjectiveCoordinator:
                         break
             if target_idx is None:
                 label = clean_id or clean_name
-                raise ValueError(
+                raise ObjectiveTrackingRefused(
                     f"Measurement '{label}' was not found on Objective {objective_id}."
                 )
             removed_box["measurement"] = objective.measurements.pop(target_idx)
@@ -2557,28 +2696,35 @@ class ObjectiveCoordinator:
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[tuple[ObjectiveRecord, ObjectiveProposalRecord, Optional[str]]]:
         """Create or update a conversational proposal on an Objective (never an access decision)."""
-        clean_proposal_id = (
-            require_record_id(proposal_id, field_name="proposal_id")
-            if proposal_id not in (None, "")
-            else None
-        )
-        parsed_state: Optional[ObjectiveProposalState] = None
-        if state not in (None, ""):
-            parsed_state = (
-                state
-                if isinstance(state, ObjectiveProposalState)
-                else ObjectiveProposalState(str(state).strip().lower())
+        try:
+            clean_proposal_id = (
+                require_record_id(proposal_id, field_name="proposal_id")
+                if proposal_id not in (None, "")
+                else None
             )
-        parsed_options: Optional[List[ObjectiveProposalOption]] = None
-        if options is not None:
-            parsed_options = []
-            for raw_opt in options:
-                if isinstance(raw_opt, ObjectiveProposalOption):
-                    parsed_options.append(raw_opt)
-                elif isinstance(raw_opt, dict):
-                    parsed_options.append(ObjectiveProposalOption.model_validate(raw_opt))
-                else:
-                    raise ValueError("Each proposal option must be a JSON object with at least a label.")
+            parsed_state: Optional[ObjectiveProposalState] = None
+            if state not in (None, ""):
+                parsed_state = (
+                    state
+                    if isinstance(state, ObjectiveProposalState)
+                    else ObjectiveProposalState(str(state).strip().lower())
+                )
+            parsed_options: Optional[List[ObjectiveProposalOption]] = None
+            if options is not None:
+                parsed_options = []
+                for raw_opt in options:
+                    if isinstance(raw_opt, ObjectiveProposalOption):
+                        parsed_options.append(raw_opt)
+                    elif isinstance(raw_opt, dict):
+                        parsed_options.append(ObjectiveProposalOption.model_validate(raw_opt))
+                    else:
+                        raise ObjectiveTrackingRefused(
+                            "Each proposal option must be a JSON object with at least a label."
+                        )
+        except ObjectiveTrackingRefused:
+            raise
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
 
         result_box: dict[str, Any] = {
             "proposal": None,
@@ -2598,9 +2744,13 @@ class ObjectiveCoordinator:
 
             if existing_idx is None:
                 if not question or not str(question).strip():
-                    raise ValueError("question is required when creating a new proposal.")
+                    raise ObjectiveTrackingRefused(
+                        "question is required when creating a new proposal."
+                    )
                 if not parsed_options:
-                    raise ValueError("options are required when creating a new proposal (2 to 4 options).")
+                    raise ObjectiveTrackingRefused(
+                        "options are required when creating a new proposal (2 to 4 options)."
+                    )
                 next_state = parsed_state or ObjectiveProposalState.OPEN
                 next_rec = (
                     None
@@ -2617,17 +2767,20 @@ class ObjectiveCoordinator:
                     if answer_summary is _UNSET or answer_summary in (None, "")
                     else str(answer_summary).strip()
                 )
-                created = ObjectiveProposalRecord(
-                    proposal_id=clean_proposal_id or new_id("obj_prop"),
-                    question=question,
-                    options=parsed_options,
-                    recommended_option_id=next_rec,
-                    state=next_state,
-                    chosen_option_id=next_chosen,
-                    answer_summary=next_answer,
-                    created_at=now_ts,
-                    updated_at=now_ts,
-                )
+                try:
+                    created = ObjectiveProposalRecord(
+                        proposal_id=clean_proposal_id or new_id("obj_prop"),
+                        question=question,
+                        options=parsed_options,
+                        recommended_option_id=next_rec,
+                        state=next_state,
+                        chosen_option_id=next_chosen,
+                        answer_summary=next_answer,
+                        created_at=now_ts,
+                        updated_at=now_ts,
+                    )
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
                 if len(objective.proposals) >= MAX_OBJECTIVE_PROPOSALS:
                     closed = [
                         p
@@ -2635,7 +2788,7 @@ class ObjectiveCoordinator:
                         if p.state in {ObjectiveProposalState.ANSWERED, ObjectiveProposalState.WITHDRAWN}
                     ]
                     if not closed:
-                        raise ValueError(
+                        raise ObjectiveTrackingRefused(
                             f"An Objective can have at most {MAX_OBJECTIVE_PROPOSALS} proposals and all "
                             f"{MAX_OBJECTIVE_PROPOSALS} are open. Answer or withdraw an existing proposal first."
                         )
@@ -2683,7 +2836,7 @@ class ObjectiveCoordinator:
             )
             if next_state in {ObjectiveProposalState.OPEN, ObjectiveProposalState.WITHDRAWN}:
                 if chosen_option_id is not _UNSET and chosen_option_id not in (None, ""):
-                    raise ValueError(
+                    raise ObjectiveTrackingRefused(
                         "chosen_option_id is only allowed when proposal state is 'answered'."
                     )
                 next_chosen = None
@@ -2713,17 +2866,20 @@ class ObjectiveCoordinator:
                     )
                 )
 
-            updated = ObjectiveProposalRecord(
-                proposal_id=existing.proposal_id,
-                question=next_question,
-                options=next_options,
-                recommended_option_id=next_rec,
-                state=next_state,
-                chosen_option_id=next_chosen,
-                answer_summary=next_answer,
-                created_at=existing.created_at,
-                updated_at=now_ts,
-            )
+            try:
+                updated = ObjectiveProposalRecord(
+                    proposal_id=existing.proposal_id,
+                    question=next_question,
+                    options=next_options,
+                    recommended_option_id=next_rec,
+                    state=next_state,
+                    chosen_option_id=next_chosen,
+                    answer_summary=next_answer,
+                    created_at=existing.created_at,
+                    updated_at=now_ts,
+                )
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
             unchanged = (
                 existing.question == updated.question
                 and existing.recommended_option_id == updated.recommended_option_id
@@ -2775,6 +2931,55 @@ class ObjectiveCoordinator:
                 user_visible=user_visible,
             )
         return objective, result_box["proposal"], pruned_id
+
+    def set_objective_plan_step_dates(
+        self,
+        objective_id: str,
+        *,
+        expected_version: str,
+        plan_id: Optional[str] = None,
+        step_id: Optional[str] = None,
+        step_order: Optional[int] = None,
+        expected_start: Optional[str] = None,
+        expected_end: Optional[str] = None,
+    ) -> Optional[tuple[ObjectiveRecord, PlanRecord, Dict[str, Any]]]:
+        """Update expected dates on a step of an open Objective's plan (C01, C31)."""
+        objective = self.get_objective(objective_id)
+        if objective is None:
+            return None
+        current_version = objective_version(objective)
+        if expected_version != current_version:
+            raise ChangeRefused(
+                ChangeRefusal.CHANGED_SINCE_READ,
+                f"Objective {objective_id} changed since you read it, so nothing was changed. "
+                "Read it again, check that your change still fits, and pass its new version.",
+                {"objective_id": objective_id},
+            )
+        self._assert_objective_writable_for_tracking(objective)
+        explicit_plan_id = (plan_id or "").strip()
+        target_plan_id = explicit_plan_id or (objective.current_plan_id or "")
+        if not target_plan_id:
+            raise ObjectiveTrackingRefused(f"Objective {objective_id} has no current plan.")
+        if (
+            explicit_plan_id
+            and target_plan_id != objective.current_plan_id
+            and target_plan_id not in (objective.plan_ids or ())
+        ):
+            raise ObjectiveTrackingRefused("No plan could be resolved from the supplied context.")
+        try:
+            step_res = self.plan_coordinator.set_plan_step_dates(
+                target_plan_id,
+                step_id=step_id,
+                step_order=step_order,
+                expected_start=expected_start,
+                expected_end=expected_end,
+            )
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+        if step_res is None:
+            raise ObjectiveTrackingRefused(f"Plan {target_plan_id} was not found.")
+        updated_plan, step_summary = step_res
+        return objective, updated_plan, step_summary
 
     def render_objective_markdown(self, objective_id: str, *, max_events: int = 8) -> str:
         objective = self.get_objective(objective_id)

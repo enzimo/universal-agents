@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ from typing import Any
 import pytest
 
 from custom_agents.task_manager import TaskManager
+from custom_agents.task_manager_objectives import ObjectiveSaveFailed
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
@@ -40,6 +43,7 @@ from custom_tools.providers.objectives import (
 )
 from storage.change_ledger import split_measurement_point_field_key
 from storage.config import resolve_storage_settings
+from storage.objective_repository import ObjectiveLifecycleLockTimeout
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.task_work_support import bind_task, set_agent_ref
@@ -251,6 +255,18 @@ def test_target_date_create_update_clear_and_validation(tmp_path: Path) -> None:
     assert "objective" not in updated
     assert "markdown" not in updated
 
+    # C27: set_target_date without the target_date key (default data_json='{}') is refused
+    # and does NOT silently clear the existing target_date.
+    missing_key = tool_json(
+        objective_tracking(
+            action="set_target_date",
+            expected_version=updated["version"],
+            objective_id=obj_id,
+        )
+    )
+    assert missing_key["error_code"] == "invalid_input"
+    assert manager.objective_coordinator.get_objective(obj_id).target_date == "2027-05-15"
+
     # Clear with empty string -> None (never guessed).
     cleared = _track(
         "set_target_date",
@@ -374,17 +390,52 @@ def test_needs_refuse_self_missing_other_owner_cycles_closed_and_over_100(tmp_pa
     )
     assert "circular dependency" in cycle_over_100["error"].lower()
 
-    # Update need state to met, then remove need.
-    updated_need = _track(
+    # C27: Creating a new need without from_objective_id or what is refused.
+    missing_fields_new = _track(
+        "upsert_need",
+        objective_id=obj_a,
+        expected_version=_ver(manager, obj_a),
+        what="Missing target id",
+    )
+    assert "from_objective_id is required" in missing_fields_new["error"]
+
+    # C27: State-only update by need_id keeps from_objective_id, what, and needed_by.
+    state_only_met = _track(
         "upsert_need",
         objective_id=obj_a,
         expected_version=_ver(manager, obj_a),
         need_id=need_ab_id,
-        from_objective_id=obj_b,
-        what="Schema finalized",
         state="met",
     )
-    assert updated_need["need"]["state"] == ObjectiveNeedState.MET.value
+    assert state_only_met["need"]["state"] == ObjectiveNeedState.MET.value
+    assert state_only_met["need"]["from_objective_id"] == obj_b
+    assert state_only_met["need"]["what"] == "Schema finalized"
+    assert state_only_met["need"]["needed_by"] == "2027-02-01"
+
+    # C27: Rewording a met need with a date preserves state='met' and needed_by='2027-02-01'.
+    reworded = _track(
+        "upsert_need",
+        objective_id=obj_a,
+        expected_version=_ver(manager, obj_a),
+        need_id=need_ab_id,
+        what="Schema v2 finalized",
+    )
+    assert reworded["need"]["what"] == "Schema v2 finalized"
+    assert reworded["need"]["state"] == ObjectiveNeedState.MET.value
+    assert reworded["need"]["needed_by"] == "2027-02-01"
+    assert reworded["need"]["from_objective_id"] == obj_b
+
+    # C27: Clearing needed_by explicitly with empty string clears only needed_by.
+    cleared_date = _track(
+        "upsert_need",
+        objective_id=obj_a,
+        expected_version=_ver(manager, obj_a),
+        need_id=need_ab_id,
+        needed_by="",
+    )
+    assert cleared_date["need"]["needed_by"] is None
+    assert cleared_date["need"]["state"] == ObjectiveNeedState.MET.value
+    assert cleared_date["need"]["what"] == "Schema v2 finalized"
 
     removed = _track(
         "remove_need",
@@ -463,13 +514,68 @@ def test_measurements_name_merge_c22_unit_guard_thinning_c04_and_limits(tmp_path
     assert r2["measurement"]["measurement_id"] == meas_id
     assert len(manager.objective_coordinator.get_objective(obj_id).measurements) == 1
 
-    # C22: Request A changes unit from 'ms' to 's' explicitly; Request B trying to append in 'ms'
-    # or omitting unit is refused naming 's', so 118 ms is never stored as 118 s.
-    unit_changed = _track(
+    # C28: change_unit is refused while stored points exist at other dates so older points
+    # and the target are never silently relabeled without conversion.
+    refused_multi_pt_unit_change = _track(
         "record_measurement",
         objective_id=obj_id,
         expected_version=_ver(manager, obj_id),
         measurement_id=meas_id,
+        unit="s",
+        change_unit=True,
+        point_date="2027-01-03",
+        point_value=0.11,
+    )
+    assert "other dates" in refused_multi_pt_unit_change["error"]
+    assert "new measurement series" in refused_multi_pt_unit_change["error"]
+    unchanged_series = manager.objective_coordinator.get_objective(obj_id).measurements[0]
+    assert unchanged_series.unit == "ms"
+    assert unchanged_series.target == 100.0
+    assert [(p.date, p.value) for p in unchanged_series.points] == [
+        ("2027-01-01", 120.5),
+        ("2027-01-02", 112.0),
+    ]
+
+    # On a single-point series with a target, change_unit replacing that same date still
+    # refuses unless the converted target (or clear) is also passed (C28).
+    single_series = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        name="Single point latency",
+        unit="ms",
+        target=100.0,
+        better_direction="lower",
+        point_date="2027-01-01",
+        point_value=120.5,
+    )
+    single_id = single_series["measurement"]["measurement_id"]
+
+    refused_unconverted_target = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=single_id,
+        unit="s",
+        change_unit=True,
+        point_date="2027-01-01",
+        point_value=0.1205,
+    )
+    assert "target" in refused_unconverted_target["error"].lower()
+    single_after_refusal = next(
+        m for m in manager.objective_coordinator.get_objective(obj_id).measurements
+        if m.measurement_id == single_id
+    )
+    assert single_after_refusal.unit == "ms"
+    assert single_after_refusal.target == 100.0
+    assert [(p.date, p.value) for p in single_after_refusal.points] == [("2027-01-01", 120.5)]
+
+    # Passing the converted target and replacing the sole point succeeds and updates unit, target, and value.
+    unit_changed = _track(
+        "record_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=single_id,
         unit="s",
         change_unit=True,
         target=0.1,
@@ -477,14 +583,21 @@ def test_measurements_name_merge_c22_unit_guard_thinning_c04_and_limits(tmp_path
         point_value=0.1205,
     )
     assert unit_changed["measurement"]["unit"] == "s"
+    assert unit_changed["measurement"]["target"] == 0.1
+    converted_series = next(
+        m for m in manager.objective_coordinator.get_objective(obj_id).measurements
+        if m.measurement_id == single_id
+    )
+    assert [(p.date, p.value) for p in converted_series.points] == [("2027-01-01", 0.1205)]
 
+    # C22: Trying to append in 'ms' or omitting unit is refused naming 's', so 118 ms is never stored as 118 s.
     wrong_unit = _track(
         "record_measurement",
         objective_id=obj_id,
         expected_version=_ver(manager, obj_id),
-        measurement_id=meas_id,
+        measurement_id=single_id,
         unit="ms",
-        point_date="2027-01-03",
+        point_date="2027-01-02",
         point_value=118.0,
     )
     assert "'s'" in wrong_unit["error"]
@@ -493,40 +606,49 @@ def test_measurements_name_merge_c22_unit_guard_thinning_c04_and_limits(tmp_path
         "record_measurement",
         objective_id=obj_id,
         expected_version=_ver(manager, obj_id),
-        measurement_id=meas_id,
-        point_date="2027-01-03",
+        measurement_id=single_id,
+        point_date="2027-01-02",
         point_value=0.118,
     )
     assert "'s'" in missing_unit["error"]
 
-    # Stored series has only the two prior points (118 was never stored).
-    stored_pts = manager.objective_coordinator.get_objective(obj_id).measurements[0].points
-    assert [p.date for p in stored_pts] == ["2027-01-01", "2027-01-02"]
+    # Stored series has only the single converted point (118 was never stored).
+    stored_pts = next(
+        m for m in manager.objective_coordinator.get_objective(obj_id).measurements
+        if m.measurement_id == single_id
+    ).points
+    assert [(p.date, p.value) for p in stored_pts] == [("2027-01-01", 0.1205)]
 
-    # Passing the current unit 's' succeeds.
+    # Passing the current unit 's' succeeds; then remove the helper series before filling to 12.
     matching_unit = _track(
         "record_measurement",
         objective_id=obj_id,
         expected_version=_ver(manager, obj_id),
-        measurement_id=meas_id,
+        measurement_id=single_id,
         unit="s",
-        point_date="2027-01-03",
+        point_date="2027-01-02",
         point_value=0.118,
     )
-    assert matching_unit["measurement"]["point_count"] == 3
+    assert matching_unit["measurement"]["point_count"] == 2
+    assert "error" not in _track(
+        "remove_measurement",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        measurement_id=single_id,
+    )
 
-    # Fill to 60 points, then verify 61st newer point thins oldest and an older-than-window date is refused.
-    base_day = date(2027, 1, 4)
-    for offset in range(MAX_OBJECTIVE_MEASUREMENT_POINTS - 3):
+    # Fill primary series ('ms') to 60 points, then verify 61st newer point thins oldest and an older-than-window date is refused.
+    base_day = date(2027, 1, 3)
+    for offset in range(MAX_OBJECTIVE_MEASUREMENT_POINTS - 2):
         day_str = (base_day + timedelta(days=offset)).isoformat()
         res = _track(
             "record_measurement",
             objective_id=obj_id,
             expected_version=_ver(manager, obj_id),
             measurement_id=meas_id,
-            unit="s",
+            unit="ms",
             point_date=day_str,
-            point_value=round(0.11 + offset * 0.001, 4),
+            point_value=round(110.0 + offset * 0.5, 4),
         )
         assert res["points_thinned"] == 0
 
@@ -537,9 +659,9 @@ def test_measurements_name_merge_c22_unit_guard_thinning_c04_and_limits(tmp_path
         objective_id=obj_id,
         expected_version=_ver(manager, obj_id),
         measurement_id=meas_id,
-        unit="s",
+        unit="ms",
         point_date="2027-06-01",
-        point_value=0.095,
+        point_value=95.0,
     )
     assert thinned["points_thinned"] == 1
     assert thinned["measurement"]["point_count"] == 60
@@ -550,9 +672,9 @@ def test_measurements_name_merge_c22_unit_guard_thinning_c04_and_limits(tmp_path
         objective_id=obj_id,
         expected_version=_ver(manager, obj_id),
         measurement_id=meas_id,
-        unit="s",
+        unit="ms",
         point_date="2026-12-01",
-        point_value=0.2,
+        point_value=200.0,
     )
     assert "older than the 60-point retention window" in too_old["error"]
 
@@ -1029,3 +1151,172 @@ def test_c22_two_open_requests_unit_change_refuses_stale_unit_append(tmp_path: P
     series = manager.objective_coordinator.get_objective(obj_id).measurements[0]
     assert series.unit == "s"
     assert [(p.date, p.value) for p in series.points] == [("2027-01-01", 0.1)]
+
+
+def test_c29_pre_upgrade_plan_item_edit_never_invents_start_or_end_time(tmp_path: Path) -> None:
+    """C29: Editing a pre-upgrade plan item without changing its status keeps missing times as None."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    _create_obj("Pre-upgrade Plan Objective", creation_mode="promote_task")
+
+    # Seed a completed item and an in_progress item, then clear their timestamps as pre-upgrade records have.
+    tool_json(
+        update_execution_plan_step(
+            title="Legacy done step",
+            rationale="Finished before upgrade",
+            step_id="legacy_done",
+            status="completed",
+        )
+    )
+    tool_json(
+        update_execution_plan_step(
+            title="Legacy active step",
+            rationale="Started before upgrade",
+            step_id="legacy_active",
+            status="in_progress",
+        )
+    )
+    task_info = manager.get_task_info("task_root")
+    assert task_info is not None and task_info.task.execution_digest is not None
+    for item in task_info.task.execution_digest.plan_items:
+        item.started_at = None
+        item.ended_at = None
+
+    # Correcting the title of a pre-upgrade completed item without changing status keeps ended_at=None.
+    done_edited = tool_json(
+        update_execution_plan_step(
+            title="Legacy done step (corrected title)",
+            rationale="Clarified wording",
+            step_id="legacy_done",
+            status="completed",
+        )
+    )
+    assert done_edited["step"]["started_at"] is None
+    assert done_edited["step"]["ended_at"] is None
+
+    # Correcting the title of a pre-upgrade in_progress item without changing status keeps started_at=None.
+    active_edited = tool_json(
+        update_execution_plan_step(
+            title="Legacy active step (corrected title)",
+            rationale="Clarified wording",
+            step_id="legacy_active",
+            status="in_progress",
+        )
+    )
+    assert active_edited["step"]["started_at"] is None
+    assert active_edited["step"]["ended_at"] is None
+
+    # Finishing that pre-upgrade in_progress item records ended_at now while keeping started_at=None.
+    active_finished = tool_json(
+        update_execution_plan_step(
+            title="Legacy active step (corrected title)",
+            rationale="Now finished",
+            step_id="legacy_active",
+            status="completed",
+        )
+    )
+    assert active_finished["step"]["started_at"] is None
+    assert active_finished["step"]["ended_at"] is not None
+
+
+def test_c30_unreadable_record_wraps_in_save_failed_and_lock_timeout_returns_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C30: ValidationError from a corrupt stored Objective still becomes ObjectiveSaveFailed; lock timeouts return a clean tool failure."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    obj_a = _create_obj("Objective A")["objective_id"]
+    obj_b = _create_obj("Objective B")["objective_id"]
+
+    # Simulate a lock timeout on needs_graph -> objective_tracking catches it and returns a retryable failure.
+    @contextlib.contextmanager
+    def _timed_out_lock(*_args: Any, **_kwargs: Any):
+        raise ObjectiveLifecycleLockTimeout("needs_graph lock timed out")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(
+        manager.objective_repository, "objective_lifecycle_lock", _timed_out_lock
+    )
+    timeout_res = _track(
+        "upsert_need",
+        objective_id=obj_a,
+        expected_version=_ver(manager, obj_a),
+        from_objective_id=obj_b,
+        what="Wait for lock",
+    )
+    assert timeout_res["error_code"] == "lock_timeout"
+    assert timeout_res["retryable"] is True
+    assert "in progress" in timeout_res["error"].lower()
+    assert "try again" in timeout_res["error"].lower()
+
+    # Corrupt the stored Objective record with an unknown priority value (Pydantic ValidationError on read).
+    with sqlite3.connect(manager.db_path) as conn:
+        row = conn.execute(
+            "SELECT objective_data FROM objectives WHERE objective_id = ?", (obj_a,)
+        ).fetchone()
+        assert row is not None
+        raw_obj = json.loads(row[0])
+        raw_obj["priority"] = "unknown_future_priority"
+        conn.execute(
+            "UPDATE objectives SET objective_data = ? WHERE objective_id = ?",
+            (json.dumps(raw_obj), obj_a),
+        )
+        conn.commit()
+
+    # change_objective(step=...) must catch ObjectiveSaveFailed, log, and return None (never raise ValidationError).
+    bookkeeping_result = manager.objective_coordinator.change_objective(
+        obj_a,
+        lambda stored: True,
+        step="test_bookkeeping_step",
+    )
+    assert bookkeeping_result is None
+
+    # Without step=..., change_objective raises ObjectiveSaveFailed (not raw ValidationError).
+    with pytest.raises(ObjectiveSaveFailed):
+        manager.objective_coordinator.change_objective(obj_a, lambda stored: True)
+
+
+def test_c31_set_step_dates_refuses_closed_objective(tmp_path: Path) -> None:
+    """C31: set_step_dates refuses closed (satisfied) Objectives like the other tracking actions."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    created = _create_obj("Closed Plan Objective", creation_mode="promote_task")
+    obj_id = created["objective_id"]
+    plan_id = created["plan_id"]
+    tool_json(
+        update_execution_plan_step(
+            title="Deliver report",
+            rationale="Only step",
+            step_id="step_deliver",
+            status="completed",
+            expected_end="2027-02-01",
+        )
+    )
+    closed = tool_json(
+        objectives(
+            action="update_status",
+            objective_id=obj_id,
+            status="satisfied",
+            summary="Done",
+            expected_version=_ver(manager, obj_id),
+        )
+    )
+    assert closed["objective"]["status"] == "satisfied"
+
+    refused = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(manager, obj_id),
+        step_id="step_deliver",
+        expected_end="2027-03-01",
+    )
+    assert "is satisfied and cannot update tracking fields" in refused["error"]
+    plan = manager.plan_coordinator.get_plan(plan_id)
+    assert plan is not None
+    assert plan.plan_items[0].expected_end == "2027-02-01"

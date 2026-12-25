@@ -138,9 +138,11 @@ Treat these lifecycles independently after promotion:
   (`set_target_date`), same-owner cross-Objective dependencies (`upsert_need`,
   `remove_need` — cycles, missing targets, and other owners' Objectives are
   refused), bounded numeric time-series measurements (`record_measurement`,
-  `remove_measurement` — pass the existing `unit` when adding points unless
-  intentionally changing it with `change_unit=true`; points beyond 60 thin the
-  oldest, while dates older than the 60-point window are refused),
+  `remove_measurement` — pass the existing `unit` when adding points;
+  `change_unit=true` is only allowed when no points exist at other dates (and
+  requires the converted `target` if one is set), otherwise start a new series;
+  points beyond 60 thin the oldest, while dates older than the 60-point window
+  are refused),
   conversational choices for the person (`upsert_proposal` — 2 to 4 options,
   answered by the person in normal chat, never an access approval, and never
   starting or stopping work; reopening clears any prior choice), and step

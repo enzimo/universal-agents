@@ -62,7 +62,6 @@ from custom_messages.records.objectives import (
     objective_version,
 )
 from custom_messages.enums import (
-    ChangeRefusal,
     MessageMetaType,
     ObjectiveHealthDisposition,
     ObjectiveStatus,
@@ -91,6 +90,7 @@ from custom_agents.change_writers import agent_change_writer
 from storage.change_ledger import ChangeRefused
 from storage.heartbeat_changes import HeartbeatWriter
 from storage.objective_changes import ObjectiveWriter
+from storage.objective_repository import ObjectiveLifecycleLockTimeout
 from storage.schedule_changes import ScheduleWriter
 
 
@@ -1679,7 +1679,7 @@ ObjectiveTrackingAction = Literal[
 
 OBJECTIVE_TRACKING_ACTIONS = actions(
     set_target_date=((), ("target_date",)),
-    upsert_need=(("from_objective_id", "what"), ("need_id", "needed_by", "state")),
+    upsert_need=((), ("need_id", "from_objective_id", "what", "needed_by", "state")),
     remove_need=(("need_id",), ()),
     record_measurement=(
         (),
@@ -1741,13 +1741,15 @@ def objective_tracking(
 
     Never alters status, access, or running work; never guess unknown dates (omit or clear with "").
     Pass action fields in `data_json` (JSON object):
-    - `set_target_date`: `target_date` (`YYYY-MM-DD` or `""`).
-    - `upsert_need` / `remove_need`: `from_objective_id`, `what`, optional `need_id`, `needed_by`,
-      `state` (`open`/`met`); `remove_need` takes `need_id`. Same-owner only; cycles/missing refused.
+    - `set_target_date`: `target_date` (required key: `YYYY-MM-DD`, or `""` to clear).
+    - `upsert_need` / `remove_need`: new need requires `from_objective_id`, `what` (optional
+      `need_id`, `needed_by`, `state` `open`/`met`); existing `need_id` keeps omitted fields (clear
+      `needed_by` with `""`). Same-owner only; cycles/missing refused. `remove_need` takes `need_id`.
     - `record_measurement` / `remove_measurement`: `measurement_id` or `name` (id cannot end in
       `:<YYYY-MM-DD>`), optional `unit`, `change_unit`, `target`, `better_direction` (`higher`/`lower`),
-      `point_date`, `point_value`, `point_note`. Pass existing `unit` when adding points unless
-      `change_unit=true`. Max 12 series, 60 points (newer thins oldest; older than window refused).
+      `point_date`, `point_value`, `point_note`. Pass existing `unit` when adding points; `change_unit=true`
+      requires no points at other dates (and converted `target` if set), else start a new series.
+      Max 12 series, 60 points (newer thins oldest; older than window refused).
     - `upsert_proposal`: chat choice for the person (never access approval). `question`, `options`
       (2-4 objects: `label`, optional `option_id`, `cost`, `consequence`), optional `proposal_id`,
       `recommended_option_id`, `state` (`open`/`answered`/`withdrawn`), `chosen_option_id` (answered
@@ -1800,6 +1802,16 @@ def objective_tracking(
 
     try:
         if action == "set_target_date":
+            if "target_date" not in raw_data:
+                return failed(
+                    {
+                        "error": (
+                            "objective_tracking(action='set_target_date') requires 'target_date' in "
+                            "data_json (pass 'YYYY-MM-DD' to set it, or '' / null to clear it)."
+                        ),
+                        "error_code": "invalid_input",
+                    }
+                )
             objective = ops.run_sync(
                 coord.set_objective_target_date,
                 resolved_objective_id,
@@ -1825,10 +1837,14 @@ def objective_tracking(
             res = ops.run_sync(
                 coord.upsert_objective_need,
                 resolved_objective_id,
-                from_objective_id=str(raw_data["from_objective_id"]),
-                what=str(raw_data["what"]),
-                needed_by=raw_data.get("needed_by"),
-                state=raw_data.get("state") or "open",
+                from_objective_id=(
+                    _UNSET
+                    if "from_objective_id" not in raw_data
+                    else raw_data.get("from_objective_id")
+                ),
+                what=_UNSET if "what" not in raw_data else raw_data.get("what"),
+                needed_by=_UNSET if "needed_by" not in raw_data else raw_data.get("needed_by"),
+                state=_UNSET if "state" not in raw_data else raw_data.get("state"),
                 need_id=raw_data.get("need_id"),
                 expected_version=expected_version,
                 task_id=resolved_task_id,
@@ -1973,43 +1989,26 @@ def objective_tracking(
             return json.dumps(payload, default=str)
 
         # action == "set_step_dates"
-        objective = ops.run_sync(coord.get_objective, resolved_objective_id)
-        if objective is None:
-            return failed({"error": f"Objective {resolved_objective_id} was not found."})
-        current_version = objective_version(objective)
-        if expected_version != current_version:
-            raise ChangeRefused(
-                ChangeRefusal.CHANGED_SINCE_READ,
-                f"Objective {resolved_objective_id} changed since you read it, so nothing was changed. "
-                "Read it again, check that your change still fits, and pass its new version.",
-                {"objective_id": resolved_objective_id},
-            )
-        target_plan_id = (plan_id or "").strip() or (objective.current_plan_id or "")
-        if not target_plan_id:
-            return failed({"error": f"Objective {resolved_objective_id} has no current plan."})
-        if (
-            (plan_id or "").strip()
-            and target_plan_id != objective.current_plan_id
-            and target_plan_id not in (objective.plan_ids or ())
-        ):
-            return failed({"error": "No plan could be resolved from the supplied context."})
-        if not _plan_in_view(agent, target_plan_id):
+        explicit_plan_id = (plan_id or "").strip()
+        if explicit_plan_id and not _plan_in_view(agent, explicit_plan_id):
             return failed({"error": "No plan could be resolved from the supplied context."})
         step_res = ops.run_sync(
-            agent.task_manager.plan_coordinator.set_plan_step_dates,
-            target_plan_id,
+            coord.set_objective_plan_step_dates,
+            resolved_objective_id,
+            expected_version=expected_version,
+            plan_id=explicit_plan_id or None,
             step_id=raw_data.get("step_id"),
             step_order=raw_data.get("step_order"),
             expected_start=raw_data.get("expected_start"),
             expected_end=raw_data.get("expected_end"),
         )
         if step_res is None:
-            return failed({"error": f"Plan {target_plan_id} was not found."})
-        updated_plan, step_summary = step_res
+            return failed({"error": f"Objective {resolved_objective_id} was not found."})
+        objective, updated_plan, step_summary = step_res
         return json.dumps(
             {
-                "objective_id": resolved_objective_id,
-                "version": current_version,
+                "objective_id": objective.objective_id,
+                "version": objective_version(objective),
                 "plan_id": updated_plan.plan_id,
                 "step": step_summary["step"],
                 "steps": step_summary["steps"],
@@ -2018,6 +2017,17 @@ def objective_tracking(
         )
     except ChangeRefused as refusal:
         return _refused(refusal)
+    except ObjectiveLifecycleLockTimeout:
+        return failed(
+            {
+                "error": (
+                    f"Another change to Objective {resolved_objective_id}'s dependencies is in progress. "
+                    "Try again shortly."
+                ),
+                "error_code": "lock_timeout",
+                "retryable": True,
+            }
+        )
     except (ValueError, RuntimeError, json.JSONDecodeError, ObjectiveSaveFailed) as exc:
         return failed({"error": str(exc)})
 
