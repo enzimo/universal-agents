@@ -972,6 +972,9 @@ def create_strands_agent(config: dict):
             "context_compaction_trigger_message_count"
         ),
         "context_compaction_workload_profile": _resolve_agent_workload_profile(config),
+        "context_compaction_workload_profile_explicit": bool(
+            config.get("context_compaction_workload_profile_explicit", False)
+        ),
         "agent_definition_workload_profile": config.get("agent_definition_workload_profile"),
         "context_compaction_max_active_history_tokens": config.get(
             "context_compaction_max_active_history_tokens",

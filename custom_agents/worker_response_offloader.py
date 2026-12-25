@@ -39,6 +39,7 @@ from custom_agents.turn_provenance import peek_unpersisted_taint
 from storage.artifact_repository import (
     ArtifactConflictError,
     ArtifactRepository,
+    OFFLOADED_WORKER_RESPONSE_ARTIFACT_KIND,
     REF_KIND_TASK,
     RETENTION_TASK,
     STATE_HELD,
@@ -47,7 +48,7 @@ from storage.artifact_repository import (
 
 logger = logging.getLogger(__name__)
 
-WORKER_RESPONSE_ARTIFACT_KIND = "worker_response"
+WORKER_RESPONSE_ARTIFACT_KIND = OFFLOADED_WORKER_RESPONSE_ARTIFACT_KIND
 WORKER_RESPONSE_TOOL_NAME = "worker_response"
 OFFLOADED_WORKER_RESPONSE_MARKER = '"offloaded_worker_response": true'
 DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS = 6000

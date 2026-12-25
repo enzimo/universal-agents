@@ -107,6 +107,8 @@ class AgentPendingWorkState(_PydanticInstanceHolder):
     # Failed passes since the last finished one, and the backoff retry timer.
     failures: int = 0
     retry: asyncio.TimerHandle | None = None
+    # Single tracked (timer_handle, due_monotonic) for peer-question backoff retries.
+    peer_retry: tuple[asyncio.TimerHandle, float] | None = None
     # Timers that wake the drain later, and short background work such as
     # sends; shutdown cancels and joins both (pending_work_runtime).
     timers: set[asyncio.TimerHandle] = field(default_factory=set)

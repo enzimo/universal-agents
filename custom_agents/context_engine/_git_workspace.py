@@ -454,11 +454,11 @@ def discover_repo_root(
                 candidate = (resolved_home / raw_path).resolve()
             else:
                 candidate = raw_path.expanduser().resolve()
+            if not is_within_roots(candidate, scope.roots):
+                continue
+            start_dir = candidate if candidate.is_dir() else candidate.parent
         except (OSError, ValueError):
             continue
-        if not is_within_roots(candidate, scope.roots):
-            continue
-        start_dir = candidate if candidate.is_dir() else candidate.parent
         if start_dir in seen_starts:
             continue
         seen_starts.add(start_dir)
@@ -466,8 +466,11 @@ def discover_repo_root(
         for _ in range(max_walk_depth + 1):
             if not is_within_roots(current, scope.roots):
                 break
-            if (current / ".git").exists():
-                return current
+            try:
+                if (current / ".git").exists():
+                    return current
+            except (OSError, ValueError):
+                break
             if current == resolved_home or current.parent == current:
                 break
             current = current.parent

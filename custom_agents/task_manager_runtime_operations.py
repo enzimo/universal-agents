@@ -47,6 +47,7 @@ class RuntimeOperationsCoordinator:
         plan_id: Optional[str] = None,
         plan_step_id: Optional[str] = None,
         release_notes: Optional[TurnStartNotes] = None,
+        peer_reply: bool = False,
     ) -> Optional[TurnActionBatchRecord]:
         """Create durable outbox records for one ordered runtime-action batch.
 
@@ -68,6 +69,7 @@ class RuntimeOperationsCoordinator:
             plan_step_id=plan_step_id,
             status="prepared",
             current_action_index=0,
+            peer_reply=bool(peer_reply),
             created_at=now_ts,
             updated_at=now_ts,
         )

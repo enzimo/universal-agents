@@ -547,6 +547,51 @@ class ConversationReference(WireModel):
     conversation_id: RecordId
 
 
+class HandoffArtifactHandle(WireModel):
+    "Bounded reference to one authoritative artifact passed to a delegated worker."
+
+    artifact_id: RecordId
+    label: Union[Annotated[str, StringConstraints(min_length=1, max_length=64)], MISSING] = Field(default=MISSING)
+    storage_path: Union[Annotated[str, StringConstraints(min_length=1, max_length=240)], MISSING] = Field(default=MISSING)
+    media_type: Union[Annotated[str, StringConstraints(min_length=1, max_length=100)], MISSING] = Field(default=MISSING)
+    sha256: Union[Annotated[str, StringConstraints(min_length=1, max_length=128)], MISSING] = Field(default=MISSING)
+    summary: Union[Annotated[str, StringConstraints(min_length=1, max_length=160)], MISSING] = Field(default=MISSING)
+
+
+class HandoffWorkspaceAnchor(WireModel):
+    "Deterministic git and workspace scope anchor for a delegated worker task."
+
+    repo_rel_path: Union[Annotated[str, StringConstraints(min_length=1, max_length=240)], MISSING] = Field(default=MISSING)
+    git_branch: Union[Annotated[str, StringConstraints(min_length=1, max_length=120)], MISSING] = Field(default=MISSING)
+    head_sha: Union[Annotated[str, StringConstraints(min_length=1, max_length=64)], MISSING] = Field(default=MISSING)
+    workspace_scope_hint: Union[Annotated[str, StringConstraints(min_length=1, max_length=160)], MISSING] = Field(default=MISSING)
+
+
+class HandoffInheritedTaint(WireModel):
+    "Monotonically propagated external-content taint inherited from parent work."
+
+    external_content_tainted: bool
+    taint_sources: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=120)]], Field(max_length=32)]
+
+
+class WorkerHandoffPacket(WireModel):
+    "Deterministic, bounded handoff packet seeded into a delegated worker's fresh thread."
+
+    schema_version: Annotated[Literal[1], BeforeValidator(exact_type(int))]
+    root_task_id: RecordId
+    parent_task_id: RecordId
+    objective_id: Union[RecordId, MISSING] = Field(default=MISSING)
+    domain_profile: Literal['chat', 'coding', 'research', 'objective', 'operations']
+    intent_version: Count
+    contract_summary: Annotated[str, StringConstraints(min_length=1, max_length=1200)]
+    non_goals: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=200)]], Field(max_length=8)]
+    resolved_clarifications: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=240)]], Field(max_length=8)]
+    rejected_approaches: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=240)]], Field(max_length=8)]
+    artifact_handles: Annotated[list[HandoffArtifactHandle], Field(max_length=12)]
+    workspace_anchor: Union[HandoffWorkspaceAnchor, MISSING] = Field(default=MISSING)
+    inherited_taint: HandoffInheritedTaint
+
+
 class KnowledgeView(WireModel):
     "The knowledge page, revision, section, visible blocks and selection the person was looking at when they asked from /knowledge."
 
@@ -6489,6 +6534,7 @@ class TaskRequestBody(WireModel):
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
     knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
     referenced_conversations: Union[Annotated[list[ConversationReference], Field(max_length=5)], MISSING] = Field(default=MISSING)
+    worker_handoff_packet: Union[WorkerHandoffPacket, MISSING] = Field(default=MISSING)
     attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     reassignment: Union[TaskRequestBodyReassignment, MISSING] = Field(default=MISSING)
 

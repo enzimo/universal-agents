@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from custom_agents.context_engine.context_profile import is_eligible_for_personal_memory_review
 from custom_agents.memory_review_runtime import (
     FACT_SUMMARY_REVIEW_PLUGIN_ID,
     enqueue_conversation_window_review_job,
@@ -160,6 +161,14 @@ class FactSummaryReviewPlugin:
         task = getattr(task_info, "task", None)
         meta = getattr(task_info, "meta", None)
         if task is None or meta is None:
+            return []
+        eligible, _reason = is_eligible_for_personal_memory_review(
+            is_team_lead=self.is_team_lead,
+            named_agent_type=self.named_agent_type,
+            incoming_content=task,
+            incoming_meta=meta,
+        )
+        if not eligible:
             return []
         canonical_user_id = self.verified_person_of(meta)
         if not canonical_user_id:

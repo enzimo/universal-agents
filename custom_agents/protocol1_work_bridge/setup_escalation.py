@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional
 
+from custom_agents.nested_delegation import PEER_TOPOLOGIES, validate_peer_exchange
 from custom_agents.protocol1_custody_runtime import verify_report_or_question_holder
-from custom_agents.protocol1_delegation import DecodedAgentTaskQuestion, DecodedQuestionClosed
+from custom_agents.protocol1_delegation import (
+    DecodedAgentTaskQuestion,
+    DecodedQuestionClosed,
+    build_trusted_peer_question_metadata_and_ledger_changes,
+    cache_trusted_peer_question_metadata,
+)
 from custom_agents.protocol1_work_bridge.context import AgentBridgeHostContext
 from custom_agents.protocol1_work_bridge.helpers import (
     derive_escalation_provenance_meta,
@@ -231,6 +237,84 @@ class AgentBridgeSetupAndEscalationHandler:
             raise DeliveryRefused("not_holder", task_id=decoded.task_id)
         queries = list(agent.task_manager.get_task_queries(decoded.task_id))
         open_request = self.find_open_question_request(queries, decoded.question_id)
+        peer_edge = getattr(decoded, "peer_edge", None)
+        if isinstance(peer_edge, Mapping):
+            if agent.task_manager.is_terminal_state(parent_task_info.state):
+                agent_logger.warning(
+                    "Agent refused peer task.answer because asking task has already closed. "
+                    "event=agent_peer_answer_task_closed agent_id=%s task_id=%s question_id=%s "
+                    "issuer_agent=%s state=%s message_id=%s",
+                    agent_id,
+                    decoded.task_id,
+                    decoded.question_id,
+                    issuer_agent,
+                    getattr(parent_task_info.state, "value", parent_task_info.state),
+                    verified.frame.message_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            if (
+                open_request is None
+                or open_request.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE
+            ):
+                agent_logger.warning(
+                    "Agent refused peer task.answer without a matching open peer question. "
+                    "event=agent_peer_answer_no_open_question agent_id=%s task_id=%s question_id=%s "
+                    "issuer_agent=%s message_id=%s",
+                    agent_id,
+                    decoded.task_id,
+                    decoded.question_id,
+                    issuer_agent,
+                    verified.frame.message_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            peer_expected_root = self._resolve_task_root_id(decoded.task_id, parent_task_info)
+            active_topology = self._resolve_task_topology(decoded.task_id, peer_expected_root)
+            verified_sender_type = (
+                getattr(verified.session, "agent_type", None) if verified.session is not None else None
+            )
+            verified_target_type = str(getattr(agent, "named_agent_type", "") or "").strip() or None
+            err = validate_peer_exchange(
+                kind="task.answer",
+                body={"peer_edge": dict(peer_edge)},
+                active_topology=active_topology,
+                sender_agent_id=issuer_agent,
+                target_agent_id=agent_id,
+                expected_root_task_id=peer_expected_root,
+                verified_sender_agent_type=verified_sender_type,
+                verified_target_agent_type=verified_target_type,
+            )
+            if err is not None:
+                agent_logger.warning(
+                    "Agent refused invalid peer task.answer. "
+                    "event=agent_peer_answer_invalid agent_id=%s task_id=%s question_id=%s "
+                    "issuer_agent=%s reason=%s message_id=%s",
+                    agent_id,
+                    decoded.task_id,
+                    decoded.question_id,
+                    issuer_agent,
+                    err,
+                    verified.frame.message_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            expected_peer_id = self._expected_peer_responder_id(
+                question_id=decoded.question_id,
+                root_task_id=peer_expected_root,
+            )
+            if expected_peer_id and expected_peer_id != issuer_agent:
+                agent_logger.warning(
+                    "Agent refused peer task.answer from unexpected colleague. "
+                    "event=agent_peer_answer_responder_mismatch agent_id=%s task_id=%s question_id=%s "
+                    "issuer_agent=%s expected_peer=%s message_id=%s",
+                    agent_id,
+                    decoded.task_id,
+                    decoded.question_id,
+                    issuer_agent,
+                    expected_peer_id,
+                    verified.frame.message_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            return
+
         asked_agent = str(getattr(parent_task_info.header, "from_agent_id", "") or "").strip()
         if (
             open_request is None
@@ -250,6 +334,109 @@ class AgentBridgeSetupAndEscalationHandler:
                 verified.frame.message_id,
             )
             raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
+    def _bridge_thread_store(self) -> Any:
+        bridge = self._ctx.bridge
+        if bridge is None:
+            return None
+        return bridge.thread_store
+
+    def _expected_peer_responder_id(
+        self,
+        *,
+        question_id: str,
+        root_task_id: Optional[str],
+    ) -> Optional[str]:
+        peer_ledger = getattr(self._ctx.agent, "peer_exchange_ledger", None)
+        if peer_ledger is not None and root_task_id and callable(getattr(peer_ledger, "get_entries", None)):
+            for entry in peer_ledger.get_entries(root_task_id):
+                if getattr(entry, "question_id", None) == question_id:
+                    target_id = str(getattr(entry, "target_agent_id", "") or "").strip()
+                    if target_id:
+                        return target_id
+        thread_store = self._bridge_thread_store()
+        if thread_store is not None and callable(getattr(thread_store, "get_question", None)):
+            q_row = thread_store.get_question(question_id)
+            peer_id = str(getattr(q_row, "peer_id", "") or "").strip() if q_row is not None else ""
+            if peer_id:
+                return peer_id
+        return None
+
+    def _get_thread_record(self, task_id: str) -> Optional[Any]:
+        thread_store = self._bridge_thread_store()
+        if thread_store is None:
+            return None
+        getter = getattr(thread_store, "get", None)
+        if not callable(getter):
+            return None
+        rec = getter(task_id)
+        if rec is None:
+            return None
+        return getattr(rec, "row", rec)
+
+    def _resolve_task_root_id(self, task_id: str, task_info: Any = None) -> Optional[str]:
+        agent = self._ctx.agent
+        rec = self._get_thread_record(task_id)
+        if rec is not None and getattr(rec, "root_task_id", None):
+            return str(rec.root_task_id).strip()
+        if task_info is not None:
+            pkt = getattr(getattr(task_info, "task", None), "worker_handoff_packet", None)
+            if pkt is not None and getattr(pkt, "root_task_id", None):
+                return str(pkt.root_task_id).strip()
+        ops = getattr(agent.task_manager, "runtime_operations_coordinator", None)
+        if ops is not None and callable(getattr(ops, "resolve_root_task_id", None)):
+            resolved = ops.resolve_root_task_id(task_id)
+            if isinstance(resolved, str) and resolved.strip():
+                return resolved.strip()
+        if task_info is not None:
+            parent_id = getattr(getattr(task_info, "task", None), "parent_task_id", None)
+            if parent_id:
+                return str(parent_id).strip()
+        return task_id
+
+    def _resolve_task_topology(self, task_id: str, root_task_id: Optional[str]) -> str:
+        rec = self._get_thread_record(task_id)
+        if rec is not None and getattr(rec, "topology", None):
+            return str(rec.topology).strip()
+        thread_store = self._bridge_thread_store()
+        if thread_store is not None and root_task_id and callable(getattr(thread_store, "find_by_root_task_id", None)):
+            root_rec = thread_store.find_by_root_task_id(root_task_id)
+            if root_rec is not None and getattr(root_rec, "topology", None):
+                return str(root_rec.topology).strip()
+        return "hub_and_spoke"
+
+    async def _find_peer_root_record_and_topology(
+        self, root_task_id: str
+    ) -> tuple[Optional[Any], str, Optional[str]]:
+        """Resolve receiver's own active thread record or held task sharing ``root_task_id``.
+
+        Refuses closed thread records so late peer questions after root/task closure never
+        re-open or re-populate the peer exchange ledger.
+        """
+
+        agent = self._ctx.agent
+        thread_store = self._bridge_thread_store()
+        if thread_store is not None and callable(getattr(thread_store, "find_by_root_task_id", None)):
+            rec = await asyncio.to_thread(thread_store.find_by_root_task_id, root_task_id)
+            if rec is not None:
+                rec_status = str(getattr(rec, "status", "") or "").strip().lower()
+                if rec_status not in {"open", "active"}:
+                    return None, "hub_and_spoke", None
+                rec_task_id = str(getattr(rec, "task_id", "") or "").strip() or None
+                return rec, str(getattr(rec, "topology", "hub_and_spoke") or "hub_and_spoke").strip(), rec_task_id
+        active_tasks = await run_task_manager_op(
+            agent.task_manager,
+            agent.task_manager.list_tasks_for_root,
+            root_task_id,
+            active_only=True,
+        )
+        for info in active_tasks or ():
+            tid = str(getattr(getattr(info, "task", None), "task_id", "") or "").strip()
+            if not tid:
+                continue
+            topo = await asyncio.to_thread(self._resolve_task_topology, tid, root_task_id)
+            return info, topo, tid
+        return None, "hub_and_spoke", None
 
     def validate_question_closed(
         self,
@@ -482,6 +669,22 @@ class AgentBridgeSetupAndEscalationHandler:
                 self._on_admitted()
             return status
 
+        peer_edge = getattr(decoded, "peer_edge", None)
+        if isinstance(peer_edge, Mapping):
+            peer_root = str(peer_edge.get("root_task_id") or "").strip()
+            peer_ledger = getattr(agent, "peer_exchange_ledger", None)
+            if peer_ledger is not None and peer_root:
+                responder_id = str(getattr(decoded.envelope.msg_header, "from_agent_id", "") or "").strip()
+                peer_ledger.record_answer(
+                    root_task_id=peer_root,
+                    question_id=decoded.question_id,
+                    answer_text=decoded.text,
+                    responder_agent_id=responder_id,
+                    responder_agent_type=str(peer_edge.get("sender_agent_type") or ""),
+                    topology=str(peer_edge.get("topology") or "all_peers"),
+                    finding_refs=peer_edge.get("finding_refs") or (),
+                )
+
         status = await agent.deferred_inbox.admit_with_replay(
             decoded.envelope,
             replay_admission=replay_admission,
@@ -503,6 +706,141 @@ class AgentBridgeSetupAndEscalationHandler:
         agent_logger = self._ctx.logger
         team_custody_repo = self._ctx.team_custody_repo
         replay_ledger = self._ctx.replay_ledger
+
+        # Protocol 1.3 verified sideways peer task.question receive path:
+        # validate peer_edge against receiver's own root_task_id + active topology,
+        # record in the root-scoped PeerExchangeLedger, durably persist trusted peer-question
+        # metadata (so restart/deferred-inbox restore re-derives worker_peer), and admit the
+        # TaskQuery(REQUEST) envelope for a minimal worker_peer answering turn.
+        if decoded.can_answer == "peer" and isinstance(decoded.peer_edge, Mapping):
+            if is_lead or not decoded.sender_agent_id or decoded.sender_agent_id == agent_id:
+                agent_logger.warning(
+                    "Refused peer task.question targeting lead or self. "
+                    "event=agent_peer_question_invalid_receiver agent_id=%s is_lead=%s sender=%s question_id=%s",
+                    agent_id,
+                    is_lead,
+                    decoded.sender_agent_id or "-",
+                    decoded.question_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            claimed_root = str(decoded.peer_edge.get("root_task_id") or "").strip()
+            if not claimed_root:
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            if self._custody_coordinator.has_pending_pre_adoption_takeover(claimed_root):
+                raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
+            root_record, active_topology, local_task_id = await self._find_peer_root_record_and_topology(
+                claimed_root
+            )
+            if root_record is None or active_topology not in PEER_TOPOLOGIES:
+                agent_logger.warning(
+                    "Refused peer task.question because receiver holds no open peer-topology task for root_task_id. "
+                    "event=agent_peer_question_root_missing agent_id=%s root_task_id=%s topology=%s question_id=%s",
+                    agent_id,
+                    claimed_root,
+                    active_topology,
+                    decoded.question_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            if team_custody_repo is None or not decoded.task_id:
+                agent_logger.warning(
+                    "Refused peer task.question without authoritative custody repository or asking task_id. "
+                    "event=agent_peer_question_custody_unavailable agent_id=%s task_id=%s root_task_id=%s question_id=%s",
+                    agent_id,
+                    decoded.task_id or "-",
+                    claimed_root,
+                    decoded.question_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            sender_custody = await asyncio.to_thread(team_custody_repo.get, team_id, decoded.task_id)
+            sender_custody_state = str(getattr(sender_custody, "state", "") or "").strip().lower()
+            sender_custody_holder = str(getattr(sender_custody, "holder_agent_id", "") or "").strip()
+            sender_custody_root = str(getattr(sender_custody, "root_task_id", "") or "").strip()
+            if (
+                sender_custody is None
+                or sender_custody_state != "claimed"
+                or sender_custody_holder != decoded.sender_agent_id
+                or sender_custody_root != claimed_root
+            ):
+                agent_logger.warning(
+                    "Refused peer task.question because sender custody row does not match claimed holder and root_task_id. "
+                    "event=agent_peer_question_custody_mismatch agent_id=%s task_id=%s sender=%s "
+                    "claimed_root=%s custody_state=%s custody_holder=%s custody_root=%s question_id=%s",
+                    agent_id,
+                    decoded.task_id,
+                    decoded.sender_agent_id,
+                    claimed_root,
+                    sender_custody_state or "missing",
+                    sender_custody_holder or "-",
+                    sender_custody_root or "-",
+                    decoded.question_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            verified_target_type = str(getattr(agent, "named_agent_type", "") or "").strip() or None
+            err = validate_peer_exchange(
+                kind="task.question",
+                body={
+                    "can_answer": decoded.can_answer,
+                    "purpose": dict(decoded.purpose),
+                    "peer_edge": dict(decoded.peer_edge),
+                },
+                active_topology=active_topology,
+                sender_agent_id=decoded.sender_agent_id,
+                target_agent_id=agent_id,
+                expected_root_task_id=claimed_root,
+                verified_sender_agent_type=decoded.sender_agent_type,
+                verified_target_agent_type=verified_target_type,
+            )
+            if err is not None or decoded.task_query_envelope is None:
+                agent_logger.warning(
+                    "Refused invalid peer task.question. "
+                    "event=agent_peer_question_invalid agent_id=%s root_task_id=%s question_id=%s reason=%s",
+                    agent_id,
+                    claimed_root,
+                    decoded.question_id,
+                    err or "missing_task_query_envelope",
+                )
+                raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+            # Commit the deferred inbox row, replay entry, and durable WorkLedger peer-question
+            # metadata in a single DB transaction so a crash immediately after admission can never
+            # lose peer_edge across restart, failed admission leaves zero orphaned state, and
+            # duplicate redeliveries never overwrite retry/answer state.
+            peer_meta_record, peer_wl_changes = build_trusted_peer_question_metadata_and_ledger_changes(
+                question_id=decoded.question_id,
+                root_task_id=claimed_root,
+                asking_task_id=decoded.task_id,
+                sender_agent_id=decoded.sender_agent_id,
+                peer_edge=decoded.peer_edge,
+                purpose_type=decoded.purpose_type,
+                question_text=decoded.text,
+                local_task_id=local_task_id,
+            )
+            peer_status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
+                decoded.task_query_envelope,
+                replay_admission=replay_admission,
+                work_ledger_changes=peer_wl_changes,
+            )
+            if peer_status is ReplayStatus.NEW:
+                peer_ledger = getattr(agent, "peer_exchange_ledger", None)
+                if peer_ledger is not None:
+                    peer_ledger.record_question(
+                        root_task_id=claimed_root,
+                        question_id=decoded.question_id,
+                        sender_agent_id=decoded.sender_agent_id,
+                        sender_agent_type=str(
+                            decoded.peer_edge.get("sender_agent_type") or decoded.sender_agent_type or ""
+                        ),
+                        target_agent_id=agent_id,
+                        target_agent_type=str(
+                            decoded.peer_edge.get("target_agent_type") or verified_target_type or ""
+                        ),
+                        question_text=decoded.text,
+                        purpose=decoded.purpose_type,
+                        topology=active_topology,
+                        finding_refs=decoded.peer_edge.get("finding_refs") or (),
+                    )
+                cache_trusted_peer_question_metadata(agent, peer_meta_record)
+                self._on_admitted()
+            return peer_status
 
         # C43 / C50.3: Defer direct task.question durably while target task, parent, or root has
         # a pending pre-adoption takeover (matching admit_delegated_result).

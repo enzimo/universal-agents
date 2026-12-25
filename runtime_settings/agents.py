@@ -628,8 +628,9 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     @field_validator("conversation_compactor", mode="before")
     @classmethod
     def _merge_conversation_compactor_defaults(cls, value: Any) -> Any:
+        normalized_input = validate_conversation_compactor_config(value) if isinstance(value, dict) else (value or {})
         merged = _merge_missing_defaults(
-            value or {},
+            normalized_input,
             _default_conversation_compactor_config(),
         )
         return validate_conversation_compactor_config(merged)

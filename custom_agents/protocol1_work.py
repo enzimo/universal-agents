@@ -75,6 +75,10 @@ from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
     decode_replied_message,
 )
+from custom_messages.contracts.worker_handoff_v1 import (
+    WorkerHandoffPacketV1,
+    decode_worker_handoff_packet,
+)
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
     GatewayContext,
@@ -397,6 +401,7 @@ class DecodedProtocol1TaskAnswer:
     canonical_user_id: Optional[str]
     taken_over_from_agent_id: Optional[str] = None
     stored_at: Optional[datetime] = None
+    peer_edge: Optional[dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -720,6 +725,30 @@ def decode_task_request_envelope(
         body_referenced_conversations=body.referenced_conversations,
         referenced_conversations_override=referenced_conversations_override,
     )
+    raw_handoff_model = wire_optional(body.worker_handoff_packet)
+    decoded_handoff_packet: Optional[WorkerHandoffPacketV1] = None
+    if raw_handoff_model is not None:
+        if origin == "person_request":
+            raise TaskRequestBindingError(
+                "worker_handoff_packet is forbidden on person_request task.request frames"
+            )
+        try:
+            decoded_handoff_packet = decode_worker_handoff_packet(wire_dump(raw_handoff_model))
+        except Exception as exc:  # noqa: BLE001
+            raise TaskRequestBindingError(
+                f"Invalid worker_handoff_packet on task.request {task_id!r}: {exc}"
+            ) from exc
+        if decoded_handoff_packet is not None:
+            if decoded_handoff_packet.root_task_id != root_task_id:
+                raise TaskRequestBindingError(
+                    f"worker_handoff_packet.root_task_id {decoded_handoff_packet.root_task_id!r} "
+                    f"does not match work.root_task_id {root_task_id!r}"
+                )
+            if parent_task_id is None or decoded_handoff_packet.parent_task_id != parent_task_id:
+                raise TaskRequestBindingError(
+                    f"worker_handoff_packet.parent_task_id {decoded_handoff_packet.parent_task_id!r} "
+                    f"does not match work.parent_task_id {parent_task_id!r}"
+                )
     task = Task(
         task_id=task_id,
         parent_task_id=parent_task_id,
@@ -728,6 +757,7 @@ def decode_task_request_envelope(
         replied_message=decode_replied_message(raw_replied),
         knowledge_view=decoded_knowledge_view,
         referenced_conversations=decoded_referenced_conversations,
+        worker_handoff_packet=decoded_handoff_packet,
         attachments=decoded_attachments,
     )
     raw_schedule_id = getattr(task_context, "schedule_id", None) if task_context is not None else None
@@ -1148,6 +1178,7 @@ def build_task_question_body(
     relays_question_id: Optional[str] = None,
     raw_purpose: Optional[Mapping[str, Any]] = None,
     deadline: Optional[str] = None,
+    peer_edge: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build a protocol 1 ``task.question`` body from an agent's ``TaskQuery`` (no chat fields)."""
 
@@ -1178,6 +1209,10 @@ def build_task_question_body(
         body["conversation_id"] = conversation_id.strip()
     if deadline and deadline.strip():
         body["deadline"] = deadline.strip()
+    if isinstance(peer_edge, Mapping):
+        from custom_agents.protocol1_delegation import sanitize_wire_peer_edge
+
+        body["peer_edge"] = sanitize_wire_peer_edge(peer_edge, swap_endpoints=False)
     return body
 
 
@@ -1238,6 +1273,8 @@ def decode_task_answer_envelope(
         sender_is_gateway=sender_is_gateway,
     )
     raw_replied = wire_optional(body.replied_message)
+    raw_peer_edge = wire_optional(body.peer_edge)
+    peer_edge = wire_dump(raw_peer_edge) if raw_peer_edge is not None else None
     query = TaskQuery(
         task_query_id=question_id,
         query_type=MessageMetaType.RESPONSE,
@@ -1263,6 +1300,15 @@ def decode_task_answer_envelope(
         if sender_is_gateway and verified.authority is not None
         else RequesterType.AGENT_REQUESTER
     )
+    runtime_peer_edge = (
+        {
+            **peer_edge,
+            "answering_peer_question": False,
+            "responder_agent_id": sender_id,
+        }
+        if isinstance(peer_edge, Mapping)
+        else None
+    )
     envelope = MessageEnvelope(
         msg_content=query,
         msg_header=MessageHeader(
@@ -1279,6 +1325,7 @@ def decode_task_answer_envelope(
             requester_type=requester_type,
             is_response_requested=True,
             gateway_context=gateway_context,
+            peer_edge=runtime_peer_edge,
         ),
     )
     return DecodedProtocol1TaskAnswer(
@@ -1294,6 +1341,7 @@ def decode_task_answer_envelope(
         canonical_user_id=canonical_user_id,
         taken_over_from_agent_id=taken_over_from_agent_id,
         stored_at=stored_at,
+        peer_edge=dict(peer_edge) if isinstance(peer_edge, Mapping) else None,
     )
 
 
@@ -2443,7 +2491,9 @@ class AgentProtocol1WorkBridge:
         from custom_agents.protocol1_routing import (
             load_routing_context_async,
             resolve_local_execution_task_id,
+            resolve_open_peer_root_thread_record,
         )
+        from storage.thread_record_sql import ThreadRoutingContext
 
         routing_ctx = routing_context
         if routing_ctx is None:
@@ -2459,11 +2509,31 @@ class AgentProtocol1WorkBridge:
                 if isinstance(raw_corr_q, str) and raw_corr_q.strip():
                     question_id = raw_corr_q.strip()
 
+            thread_store = self._thread_record_store()
             routing_ctx = await load_routing_context_async(
-                self._thread_record_store(),
+                thread_store,
                 task_id=task_id,
                 question_id=question_id,
             )
+            if (
+                routing_ctx.record is None
+                and kind in {"task.question", "task.answer"}
+                and isinstance(body.get("peer_edge"), Mapping)
+                and thread_store is not None
+            ):
+                peer_root_record = await asyncio.to_thread(
+                    resolve_open_peer_root_thread_record,
+                    thread_store,
+                    kind=kind,
+                    peer_edge=body.get("peer_edge"),
+                )
+                if peer_root_record is not None:
+                    routing_ctx = ThreadRoutingContext(
+                        record=peer_root_record,
+                        delegation=routing_ctx.delegation,
+                        question=routing_ctx.question,
+                        parent_topology=routing_ctx.parent_topology,
+                    )
         self._enforce_outbound_before_publish(
             kind=kind,
             body=body,
@@ -4472,6 +4542,7 @@ class AgentProtocol1WorkBridge:
         person_id: Optional[str] = None,
         lifetime_seconds: Optional[int] = None,
         deduplicate_unsent: bool = False,
+        worker_handoff_packet: Optional[WorkerHandoffPacketV1 | Mapping[str, Any]] = None,
     ) -> PublishAttemptResult:
         """Sign once and enqueue a delegated ``task.request`` to a named agent or worker pool.
 
@@ -4539,6 +4610,12 @@ class AgentProtocol1WorkBridge:
             inline_instructions = encoded_root.instructions
             inline_replied = encoded_root.replied_message
             effective_root_blob = encoded_root.root_request_blob
+        effective_parent_task_id = parent_task_id if parent_task_id is not None else task.parent_task_id
+        effective_handoff_packet = (
+            worker_handoff_packet
+            if worker_handoff_packet is not None
+            else (task.worker_handoff_packet if effective_parent_task_id and origin != "person_request" else None)
+        )
         body = build_delegated_task_request_body(
             task_id=task.task_id,
             target_kind=target_kind,
@@ -4548,7 +4625,7 @@ class AgentProtocol1WorkBridge:
             origin=origin,
             reply_target=reply_target,
             reply_id=resolved_reply_id,
-            parent_task_id=parent_task_id if parent_task_id is not None else task.parent_task_id,
+            parent_task_id=effective_parent_task_id,
             conversation_id=conversation_id,
             follows_task_id=follows_task_id,
             objective_id=objective_id,
@@ -4565,6 +4642,7 @@ class AgentProtocol1WorkBridge:
             deadline_at=deadline_at,
             deadline_rule=deadline_rule,
             expected_offline_until=expected_offline_until,
+            worker_handoff_packet=effective_handoff_packet,
         )
         # C03: Persist requester-set deadline and expected_offline_until onto the S<n> stand-in.
         resolved_parent_tid = parent_task_id if parent_task_id is not None else task.parent_task_id
@@ -5091,8 +5169,10 @@ class AgentProtocol1WorkBridge:
         conversation_id: Optional[str] = None,
         sequence: int = 1,
         can_answer: str = "lead",
+        raw_purpose: Optional[Mapping[str, Any]] = None,
+        peer_edge: Optional[Mapping[str, Any]] = None,
     ) -> PublishAttemptResult:
-        """Send an agent-to-agent ``task.question`` (TaskQuery, blocking escalation, or worker setup request)."""
+        """Send an agent-to-agent ``task.question`` (TaskQuery, peer question, blocking escalation, or worker setup request)."""
 
         cleaned_recipient = str(recipient_agent_id or "").strip()
         if not cleaned_recipient:
@@ -5106,6 +5186,8 @@ class AgentProtocol1WorkBridge:
                 sequence=sequence,
                 can_answer=can_answer,
                 require_delivery_ref=False,
+                raw_purpose=raw_purpose,
+                peer_edge=peer_edge,
             )
         elif escalation_task is not None and escalation_context is not None:
             resolved_task_id = str(
@@ -5171,12 +5253,13 @@ class AgentProtocol1WorkBridge:
         wire_attachments: Sequence[Mapping[str, Any]] = (),
         passed_on_from: Optional[str] = None,
         passed_on_message_id: Optional[str] = None,
+        peer_edge: Optional[Mapping[str, Any]] = None,
         authority: Optional[Mapping[str, Any]] = None,
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
     ) -> PublishAttemptResult:
-        """Send a protocol 1 ``task.answer`` reply back to a worker agent."""
+        """Send a protocol 1 ``task.answer`` reply back to a worker or peer agent."""
 
         cleaned_recipient = str(recipient_agent_id or "").strip()
         if not cleaned_recipient:
@@ -5211,6 +5294,7 @@ class AgentProtocol1WorkBridge:
             attachments=encoded_attachments,
             passed_on_from=passed_on_from,
             passed_on_message_id=passed_on_message_id,
+            peer_edge=peer_edge,
         )
         identity = self._identity_provider()
         audience = {
@@ -5233,12 +5317,13 @@ class AgentProtocol1WorkBridge:
                 "recipient_agent_id": cleaned_recipient,
             },
         )
-        await self._apply_outbound_registry_ledger_effect(
-            "task.answer",
-            body,
-            event_id=f"task.answer:out:{question_id}",
-            task_id=task_id,
-        )
+        if not isinstance(peer_edge, Mapping):
+            await self._apply_outbound_registry_ledger_effect(
+                "task.answer",
+                body,
+                event_id=f"task.answer:out:{question_id}",
+                task_id=task_id,
+            )
         return result
 
     async def send_task_progress(
@@ -8292,11 +8377,14 @@ async def _resolve_delegated_task_authority(
             or str(getattr(sched_run, "schedule_id", "") or getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
         )
         task_manager = getattr(agent, "task_manager", None)
-        candidate_root = (
-            task_manager.runtime_operations_coordinator.resolve_root_task_id(task.parent_task_id)
-            if task_manager is not None and task.parent_task_id
-            else task.task_id
-        ) or task.task_id
+        from custom_agents.context_engine.worker_handoff import resolve_delegation_lineage
+
+        candidate_root, _ = resolve_delegation_lineage(
+            task=task,
+            meta=meta,
+            task_manager=task_manager,
+            fail_on_resolver_error=True,
+        )
         permit_matches_schedule = not permit_schedule_id or permit_schedule_id == sched_id
         if is_owner_permit and sched_id and permit_matches_schedule and getattr(agent, "is_team_lead", False):
             from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
@@ -8324,9 +8412,14 @@ async def _resolve_delegated_task_authority(
 
     if not root_task_id:
         task_manager = getattr(agent, "task_manager", None)
-        if task_manager is not None and task.parent_task_id:
-            root_task_id = task_manager.runtime_operations_coordinator.resolve_root_task_id(task.parent_task_id)
-        root_task_id = root_task_id or task.task_id
+        from custom_agents.context_engine.worker_handoff import resolve_delegation_lineage
+
+        root_task_id, _ = resolve_delegation_lineage(
+            task=task,
+            meta=meta,
+            task_manager=task_manager,
+            fail_on_resolver_error=True,
+        )
 
     if authority is None:
         origin = "system_work"
@@ -8609,60 +8702,25 @@ async def dispatch_agent_protocol1_outbound(
             or getattr(agent, "named_agent_type", None) == "TeamArchitect"
         ):
             raise RuntimeError("Only the team lead may attach decisions_ahead to a delegated task.request.")
-        # A4: Propagate the root request's current shared intent (version, text) on delegation.
+        # Propagate the root request's current shared intent (version, text) using the single
+        # shared resolver so wire work.intent and worker_handoff_packet always agree.
+        from custom_agents.delegation_runtime import (
+            assemble_handoff_packet_for_agent,
+            resolve_request_intent_for_agent,
+        )
+
         propagated_intent_version: Optional[int] = None
         propagated_intent_text: Optional[str] = None
         if root_task_id:
-            from custom_messages.contracts.routing_v1 import normalize_intent_text
-
-            bridge_team_id_for_intent = str(
-                getattr(bridge, "team_id", "") or getattr(agent, "team_id", "") or ""
-            ).strip()
-            stores = getattr(agent, "stores", None)
-            custody_repo_for_intent = getattr(bridge, "team_custody_repo", None) or (
-                getattr(stores, "team_custody_repository", None) if stores is not None else None
+            propagated_intent_version, propagated_intent_text = await asyncio.to_thread(
+                resolve_request_intent_for_agent,
+                agent,
+                root_task_id=root_task_id,
+                parent_task_id=content.parent_task_id,
+                work_ledger=bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None,
+                team_custody_repo=getattr(bridge, "team_custody_repo", None),
+                fail_on_ledger_error=False,
             )
-            if (
-                custody_repo_for_intent is not None
-                and bridge_team_id_for_intent
-                and hasattr(custody_repo_for_intent, "get_request_intent")
-            ):
-                try:
-                    intent_rec = await asyncio.to_thread(
-                        custody_repo_for_intent.get_request_intent,
-                        bridge_team_id_for_intent,
-                        root_task_id,
-                    )
-                    if intent_rec is not None:
-                        propagated_intent_version = max(0, int(intent_rec.version))
-                        propagated_intent_text = normalize_intent_text(intent_rec.text)
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.debug("Ignoring custody intent lookup error for root=%s: %s", root_task_id, exc)
-            if propagated_intent_text is None:
-                work_ledger_for_intent = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
-                if work_ledger_for_intent is not None:
-                    try:
-                        ledger_root = await asyncio.to_thread(
-                            work_ledger_for_intent.get_task, root_task_id
-                        )
-                        if ledger_root is not None:
-                            if propagated_intent_version is None or int(ledger_root.intent_version or 0) > propagated_intent_version:
-                                propagated_intent_version = max(0, int(ledger_root.intent_version or 0))
-                            if ledger_root.intent_text:
-                                propagated_intent_text = normalize_intent_text(ledger_root.intent_text)
-                    except Exception as exc:  # noqa: BLE001
-                        _LOGGER.debug("Ignoring work-ledger intent lookup error for root=%s: %s", root_task_id, exc)
-            if propagated_intent_text is None:
-                tm_for_intent = getattr(agent, "task_manager", None)
-                root_info_for_intent = (
-                    tm_for_intent.get_task_info(root_task_id)
-                    if tm_for_intent is not None and callable(getattr(tm_for_intent, "get_task_info", None))
-                    else None
-                )
-                root_stmt = getattr(getattr(root_info_for_intent, "task", None), "problem_statement", None)
-                if isinstance(root_stmt, str) and root_stmt.strip():
-                    propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
-                    propagated_intent_text = normalize_intent_text(root_stmt)
         from custom_agents.work_ledger import resolve_delegation_deadline
 
         _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(agent)
@@ -8679,6 +8737,32 @@ async def dispatch_agent_protocol1_outbound(
             read_existing_standin=True,
             logger=_LOGGER,
         )
+        outbound_handoff_packet = content.worker_handoff_packet
+        if (
+            outbound_handoff_packet is None
+            and content.parent_task_id
+            and origin != "person_request"
+            and getattr(meta, "manager_escalation", None) is None
+        ):
+            parent_info_for_pkt = (
+                get_info(content.parent_task_id)
+                if callable(get_info)
+                else None
+            )
+            outbound_handoff_packet = await asyncio.to_thread(
+                assemble_handoff_packet_for_agent,
+                agent,
+                task=content,
+                meta=meta,
+                parent_task_info=parent_info_for_pkt,
+                target_named_agent_type=getattr(meta, "to_named_agent_type", None) or (
+                    target_id if target_kind == "pool" else None
+                ),
+                resolved_root_task_id=root_task_id,
+                resolved_parent_task_id=content.parent_task_id,
+                resolved_intent_version=propagated_intent_version,
+                resolved_intent_text=propagated_intent_text,
+            )
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -8706,6 +8790,7 @@ async def dispatch_agent_protocol1_outbound(
             schedule_run=schedule_run,
             person_id=person_id,
             lifetime_seconds=lifetime_seconds,
+            worker_handoff_packet=outbound_handoff_packet,
         )
         return True
 
@@ -8852,11 +8937,35 @@ async def dispatch_agent_protocol1_outbound(
             header=header,
             fallback_task_id=content.parent_task_id,
         )
+        outbound_peer_edge = getattr(meta, "peer_edge", None) if meta is not None else None
+        wire_peer_edge = None
+        q_can_answer = "lead"
+        if isinstance(outbound_peer_edge, Mapping) and outbound_peer_edge.get("root_task_id"):
+            from custom_agents.protocol1_delegation import sanitize_wire_peer_edge
+
+            wire_peer_edge = sanitize_wire_peer_edge(outbound_peer_edge, swap_endpoints=False)
+            q_can_answer = "peer"
+            peer_ledger = getattr(agent, "peer_exchange_ledger", None)
+            if peer_ledger is not None:
+                peer_ledger.record_question(
+                    root_task_id=str(wire_peer_edge["root_task_id"]),
+                    question_id=content.task_query_id,
+                    sender_agent_id=str(getattr(agent, "id", "") or ""),
+                    sender_agent_type=str(wire_peer_edge.get("sender_agent_type") or getattr(agent, "named_agent_type", "") or ""),
+                    target_agent_id=recipient_id,
+                    target_agent_type=str(wire_peer_edge.get("target_agent_type") or ""),
+                    question_text=str(content.message or ""),
+                    purpose=str(outbound_peer_edge.get("purpose_type") or "input"),
+                    topology=str(wire_peer_edge.get("topology") or "all_peers"),
+                    finding_refs=wire_peer_edge.get("finding_refs") or (),
+                )
         await bridge.send_agent_task_question(
             recipient_agent_id=recipient_id,
             query=content,
             task_id=content.parent_task_id,
             conversation_id=getattr(meta, "conversation_id", None),
+            can_answer=q_can_answer,
+            peer_edge=wire_peer_edge,
         )
         return True
 
@@ -8868,6 +8977,24 @@ async def dispatch_agent_protocol1_outbound(
             header=header,
             fallback_task_id=content.parent_task_id,
         )
+        from custom_agents.protocol1_delegation import (
+            load_trusted_peer_question_metadata,
+            mark_trusted_peer_question_answered,
+            sanitize_wire_peer_edge,
+        )
+
+        raw_reply_peer = getattr(meta, "peer_edge", None) if meta is not None else None
+        trusted_peer_q = load_trusted_peer_question_metadata(agent, question_id=content.task_query_id)
+        reply_peer_edge: Optional[dict[str, Any]] = None
+        if isinstance(trusted_peer_q, Mapping) and isinstance(trusted_peer_q.get("peer_edge"), Mapping):
+            # Swap sender/target agent types relative to the inbound peer question so the
+            # answer's peer_edge names this responder as sender and the original asker as target.
+            reply_peer_edge = sanitize_wire_peer_edge(trusted_peer_q["peer_edge"], swap_endpoints=True)
+            if not recipient_id and trusted_peer_q.get("sender_agent_id"):
+                recipient_id = str(trusted_peer_q["sender_agent_id"])
+        elif isinstance(raw_reply_peer, Mapping) and raw_reply_peer.get("root_task_id"):
+            swap_needed = bool(raw_reply_peer.get("answering_peer_question"))
+            reply_peer_edge = sanitize_wire_peer_edge(raw_reply_peer, swap_endpoints=swap_needed)
         await bridge.send_task_answer(
             recipient_agent_id=recipient_id,
             question_id=content.task_query_id,
@@ -8876,10 +9003,33 @@ async def dispatch_agent_protocol1_outbound(
             selected_choice_ids=list(content.selected_choice_ids or ()),
             decision=None,
             attachments=list(content.attachments or ()),
+            peer_edge=reply_peer_edge,
             authority=authority,
             schedule_run=schedule_run,
             person_id=person_id,
         )
+        if reply_peer_edge is not None:
+            peer_ledger = getattr(agent, "peer_exchange_ledger", None)
+            if peer_ledger is not None:
+                peer_ledger.record_answer(
+                    root_task_id=str(reply_peer_edge["root_task_id"]),
+                    question_id=content.task_query_id,
+                    answer_text=str(content.message or ""),
+                    responder_agent_id=str(getattr(agent, "id", "") or ""),
+                    responder_agent_type=str(
+                        reply_peer_edge.get("sender_agent_type")
+                        or getattr(agent, "named_agent_type", "")
+                        or ""
+                    ),
+                    topology=str(reply_peer_edge.get("topology") or "all_peers"),
+                    finding_refs=reply_peer_edge.get("finding_refs") or (),
+                )
+            await asyncio.to_thread(
+                mark_trusted_peer_question_answered,
+                agent,
+                question_id=content.task_query_id,
+                answer_text=str(content.message or ""),
+            )
         return True
 
     if is_worker_setup_request:

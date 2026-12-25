@@ -41,6 +41,7 @@ agent_types:
     # memory-review cleanup, model lookup); the defaults below serve tasks
     # TeamArchitect delegates for a person.
     access_role: "system"
+    workload_profile: "operations"
     default_tools:
       - "fn:publishing"
       - "fn:schedules"
@@ -60,6 +61,7 @@ agent_types:
     description: "Gathers current external information, evaluates source quality, resolves conflicts, and returns concise cited findings."
     prompt_ref: "prompts/web_research.md"
     backstory: "hub_and_spoke"
+    workload_profile: "research"
     default_tools:
       - "fn:schedules"
       - "code:python"
@@ -80,6 +82,7 @@ agent_types:
     backstory: "hub_and_spoke"
     # Built-in maintenance agent: fixed duties, runs work with no person.
     access_role: "system"
+    workload_profile: "operations"
     default_tools:
       - "fn:memory_review_inspection"
     skills_enabled: true
@@ -102,6 +105,7 @@ agent_types:
     # run works for nobody. The knowledge_review tool set has a standard grant
     # for this agent type; fn:knowledge comes with agent_runtime.
     access_role: "system"
+    workload_profile: "operations"
     default_tools:
       - "fn:knowledge"
       - "fn:knowledge_curation"

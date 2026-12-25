@@ -233,6 +233,7 @@ def test_conversation_window_review_enqueues_at_configured_unreviewed_turn_count
         task_status="completed",
         memory_config={"review": {"periodic_turn_interval": 15, "sliding_window_overlap_turns": 5}},
         trigger="turn_cadence",
+        is_team_lead=True,
     )
 
     assert job_ref is not None
@@ -261,6 +262,7 @@ def test_conversation_window_review_enqueues_at_configured_unreviewed_turn_count
         task_status="completed",
         memory_config={"review": {"periodic_turn_interval": 15, "sliding_window_overlap_turns": 5}},
         trigger="turn_cadence",
+        is_team_lead=True,
     )
     assert duplicate is None
 
@@ -364,3 +366,163 @@ def test_stale_review_candidates_apply_owner_filter_before_limit(tmp_path: Path)
     assert not conversations.list_conversation_memory_review_candidates(team_id="team_test", canonical_user_id="other_user", limit=1)
     own = conversations.list_conversation_memory_review_candidates(team_id="team_test", canonical_user_id="canonical_user_1", limit=1)
     assert [row["conversation_id"] for row in own] == ["conversation_review"]
+
+
+def test_stale_review_skips_worker_conv_and_scheduled_and_specialist_threads(tmp_path: Path) -> None:
+    """Stale-conversation review excludes >fetch_limit specialist, worker_conv_, and scheduled threads in SQL."""
+    from custom_agents.context_engine.context_profile import make_worker_conversation_id
+    from custom_agents.memory_review_runtime import enqueue_pre_compaction_review_job
+
+    conversation_store, memory_store, _ = _stores(tmp_path)
+
+    # Seed 90 older ineligible threads (exceeding default SQL fetch_limit=80) ahead of the person's chat.
+    ineligible_specs = []
+    for idx in range(30):
+        ineligible_specs.append(
+            (make_worker_conversation_id(f"sub_worker_{idx}"), "TeamArchitect", RequesterType.USER_REQUESTER.value, {"canonical_user_id": "user_a"})
+        )
+        ineligible_specs.append(
+            (f"conv_researcher_{idx}", "WebResearchAgent", RequesterType.USER_REQUESTER.value, {"canonical_user_id": "user_a"})
+        )
+        ineligible_specs.append(
+            (
+                f"conv_scheduled_{idx}",
+                "TeamArchitect",
+                RequesterType.TIMER_REQUESTER.value,
+                {"canonical_user_id": "user_a", "delivery_mode": "cron", "scheduled_job_id": f"sched_{idx}"},
+            )
+        )
+    all_specs = [
+        *ineligible_specs,
+        ("conv_human_lead", "TeamArchitect", RequesterType.USER_REQUESTER.value, {"canonical_user_id": "user_a"}),
+    ]
+    for conv_id, owner_type, req_type, gw_ctx in all_specs:
+        task_id = f"task_{conv_id}"
+        conversation_store.ensure_thread(
+            conversation_id=conv_id,
+            team_id="team_test",
+            owner_canonical_user_id="user_a",
+            owner_agent_id="agent_1",
+            owner_agent_name=owner_type,
+            owner_named_agent_type=owner_type,
+            requester_name="User A",
+            requester_id="user_a",
+            root_task_id=task_id,
+        )
+        conversation_store.append_turn(
+            conversation_id=conv_id,
+            task_id=task_id,
+            followup_to_task_id=None,
+            owner_agent_id="agent_1",
+            owner_named_agent_type=owner_type,
+            requester_name="User A",
+            requester_id="user_a",
+            requester_type=req_type,
+            delivery_mode=gw_ctx.get("delivery_mode"),
+            correlation_id=f"corr_{conv_id}",
+            problem_text="Remember this preference.",
+            gateway_context=gw_ctx,
+            task_status="completed",
+            owner_canonical_user_id="user_a",
+        )
+        conversation_store.update_turn_completion(
+            task_id=task_id,
+            task_status="completed",
+            final_answer_text="Noted.",
+            turn_summary_text="Summary.",
+        )
+
+    with conversation_store._repository._connect() as conn:
+        conn.execute("UPDATE conversation_threads SET updated_at = ?", ("2026-01-01T00:00:00+00:00",))
+        conn.execute(
+            "UPDATE conversation_threads SET updated_at = ? WHERE conversation_id = ?",
+            ("2026-01-01T12:00:00+00:00", "conv_human_lead"),
+        )
+        conn.commit()
+
+    jobs = enqueue_stale_conversation_review_jobs(
+        memory_review_store=memory_store,
+        conversation_store=conversation_store,
+        team_id="team_test",
+        named_agent_type="MemReviewAgent",
+        agent_id="memrev_1",
+        memory_config={
+            "review": {
+                "periodic_turn_interval": 15,
+                "stale_conversation_after_seconds": 60,
+                "max_stale_conversations_per_run": 1,
+            }
+        },
+        canonical_user_id="user_a",
+        now_utc="2026-01-03T00:00:00+00:00",
+    )
+    assert len(jobs) == 1
+    queued_job = memory_store.get_review_job(jobs[0].job_id)
+    assert queued_job is not None
+    assert queued_job.source_payload["conversation_id"] == "conv_human_lead"
+
+    # Mixed pre-compaction batch ending in a one-time cron reminder still enqueues review for person turns.
+    conversation_store.ensure_thread(
+        conversation_id="conv_mixed_batch",
+        team_id="team_test",
+        owner_canonical_user_id="user_a",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="User A",
+        requester_id="user_a",
+        root_task_id="mix_t1",
+    )
+    for idx in range(1, 5):
+        conversation_store.append_turn(
+            conversation_id="conv_mixed_batch",
+            task_id=f"mix_t{idx}",
+            followup_to_task_id=None,
+            owner_agent_id="lead_1",
+            owner_named_agent_type="TeamArchitect",
+            requester_name="User A",
+            requester_id="user_a",
+            requester_type=RequesterType.USER_REQUESTER.value,
+            correlation_id=f"corr_mix_{idx}",
+            problem_text=f"Please remember metric units ({idx}).",
+            gateway_context={"canonical_user_id": "user_a"},
+            task_status="completed",
+            owner_canonical_user_id="user_a",
+        )
+    conversation_store.append_turn(
+        conversation_id="conv_mixed_batch",
+        task_id="mix_cron_5",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Scheduler",
+        requester_id="scheduler",
+        requester_type=RequesterType.TIMER_REQUESTER.value,
+        delivery_mode="cron",
+        correlation_id="corr_mix_5",
+        problem_text="One-time reminder fired.",
+        gateway_context={"canonical_user_id": "user_a", "delivery_mode": "cron"},
+        task_status="completed",
+        owner_canonical_user_id="user_a",
+    )
+    mixed_thread = conversation_store.get_thread("conv_mixed_batch")
+    mixed_turns = conversation_store.get_conversation_turns(conversation_id="conv_mixed_batch", limit=10)
+    assert mixed_thread is not None and len(mixed_turns) == 5
+    mixed_ref = enqueue_pre_compaction_review_job(
+        memory_review_store=memory_store,
+        conversation_store=conversation_store,
+        team_id="team_test",
+        named_agent_type="TeamArchitect",
+        agent_id="lead_1",
+        thread=mixed_thread,
+        turns_to_compact=mixed_turns,
+        memory_config={
+            "review": {"enabled": True},
+            "coremem": {"enabled": True, "automatic_creation_enabled": True},
+            "usermem": {"enabled": True, "automatic_creation_enabled": True},
+        },
+        is_team_lead=True,
+    )
+    assert mixed_ref is not None
+
+

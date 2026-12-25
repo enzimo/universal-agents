@@ -84,8 +84,13 @@ class AssembledContext:
     layer2_delta_rev: int = 0
     layer2_deltas_text: str = ""
     working_brief_text: str = ""
+    research_sources_brief_text: str = ""
     ambient_live_efforts_text: str = ""
     referenced_thread_cards_text: str = ""
+    interaction_class: str = "human_lead"
+    domain_profile: str = "chat"
+    disable_cache_for_run: bool = False
+    effective_conversation_id: Optional[str] = None
     manifest: Optional[ContextManifest] = None
 
 
@@ -106,6 +111,8 @@ class ContextAssemblyRequest:
     recovery_attempt: int = 0
     degraded_sections: tuple[str, ...] = ()
     provider_prompt_suffix: str = ""
+    one_shot_flag: bool = False
+    parent_interaction_class: Optional[str] = None
 
 
 @dataclass

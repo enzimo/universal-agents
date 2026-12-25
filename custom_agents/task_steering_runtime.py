@@ -1656,7 +1656,10 @@ class RuntimeSteeringPlugin:
         resumed = self._paused_calls.start(event)
         agent = self.runtime_agent
         # The task of the turn this tool call belongs to (runtime_context.task_work).
-        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
+        work = TURN_CONTEXT_PORT.require().current_task_work()
+        if work is not None and work.peer_answer_turn:
+            return
+        task_id = work.task_id if work is not None else None
         if not mid_turn_steering_enabled(agent):
             # C02: Even when mid-turn steering is disabled on a worker, session steering
             # (from team_services hold/decision or timeout fallback) must still be delivered.

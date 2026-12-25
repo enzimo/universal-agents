@@ -494,10 +494,22 @@ def _apply_env_overrides(
         _set_compactor_option(
             "trigger_message_count", "context_compaction_trigger_message_count", int(env_value)
         )
-    if env_value := os.getenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE"):
+    env_workload = os.getenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE")
+    env_domain = os.getenv("CONTEXT_DOMAIN_PROFILE")
+    if env_workload and env_domain and env_workload.strip().lower() != env_domain.strip().lower():
+        logger.warning(
+            "Both CONTEXT_COMPACTION_WORKLOAD_PROFILE (%s) and CONTEXT_DOMAIN_PROFILE (%s) are set; "
+            "CONTEXT_COMPACTION_WORKLOAD_PROFILE takes precedence.",
+            env_workload.strip().lower(),
+            env_domain.strip().lower(),
+        )
+    if env_value := (env_workload or env_domain):
         _set_compactor_option(
             "workload_profile", "context_compaction_workload_profile", env_value.strip().lower()
         )
+        comp_opts = config.get("agent", {}).get("conversation_compactor", {}).get("options")
+        if isinstance(comp_opts, dict):
+            comp_opts.pop("domain_profile", None)
         config["agent"]["context_compaction_workload_profile_explicit"] = True
     if env_value := os.getenv("CONTEXT_COMPACTION_MAX_ACTIVE_HISTORY_TOKENS"):
         _set_compactor_option(

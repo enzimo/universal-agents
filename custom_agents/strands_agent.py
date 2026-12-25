@@ -1008,9 +1008,18 @@ class UniversalAgent(BaseModel):
         default=CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
         description="Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
     )
+    context_compaction_workload_profile_explicit: bool = Field(
+        default=False,
+        description="Whether context_compaction_workload_profile was explicitly configured rather than defaulted.",
+    )
     agent_definition_workload_profile: Optional[str] = Field(
         default=None,
         description="Optional workload profile declared on the agent's catalog definition.",
+    )
+    peer_exchange_ledger: Optional[Any] = Field(
+        default=None,
+        exclude=True,
+        description="Root-scoped Protocol 1.3 peer exchange ledger discarded when each root task closes.",
     )
     context_compaction_max_active_history_tokens: Optional[int] = Field(
         default=CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
@@ -1341,7 +1350,12 @@ class UniversalAgent(BaseModel):
                 shared_storage_settings,
                 logger=self.logger,
             )
-        if "context_compaction_workload_profile" not in self.model_fields_set:
+        explicit_workload_profile_override = (
+            bool(self.context_compaction_workload_profile_explicit)
+            if "context_compaction_workload_profile_explicit" in self.model_fields_set
+            else ("context_compaction_workload_profile" in self.model_fields_set)
+        )
+        if not explicit_workload_profile_override:
             from custom_agents.coding_workload_profile import resolve_effective_workload_profile
 
             self.context_compaction_workload_profile = resolve_effective_workload_profile(
@@ -1636,7 +1650,13 @@ class UniversalAgent(BaseModel):
                 review_job_sink=self._dispatch_memory_review_job,
             )
         from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
+        from custom_agents.context_engine.peer_exchange_ledger import PeerExchangeLedger
         from runtime_settings.knowledge import knowledge_settings
+
+        if getattr(self, "peer_exchange_ledger", None) is None:
+            self.peer_exchange_ledger = PeerExchangeLedger()
+        if self.task_manager is not None:
+            self.task_manager.peer_exchange_ledger = self.peer_exchange_ledger
 
         kb_catalog_cfg = KnowledgeCatalogConfig.from_raw(
             knowledge_settings(self.knowledge_config).catalog.model_dump()
@@ -1661,6 +1681,15 @@ class UniversalAgent(BaseModel):
             named_agent_type=self.named_agent_type,
             team_id=self.team_id,
             workload_profile=self.context_compaction_workload_profile,
+            explicit_workload_profile_override=(
+                bool(self.context_compaction_workload_profile_explicit)
+                if "context_compaction_workload_profile_explicit" in self.model_fields_set
+                else ("context_compaction_workload_profile" in self.model_fields_set)
+            ),
+            agent_definition_workload_profile=self.agent_definition_workload_profile,
+            access_role=getattr(self, "access_role", None),
+            peer_exchange_ledger=self.peer_exchange_ledger,
+            artifact_repository=self.stores.artifact_repository,
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),
@@ -2193,6 +2222,16 @@ class UniversalAgent(BaseModel):
         if isinstance(msg_content, Task):
             return msg_content.task_id
         if isinstance(msg_content, TaskQuery):
+            if (
+                msg_content.query_type == MessageMetaType.REQUEST
+                and TURN_CONTEXT_PORT.is_bound()
+            ):
+                work = TURN_CONTEXT_PORT.require().current_task_work()
+                if work is not None and work.task_id and work.task_id != msg_content.parent_task_id:
+                    from custom_agents.protocol1_delegation import load_trusted_peer_question_metadata
+
+                    if load_trusted_peer_question_metadata(self, question_id=msg_content.task_query_id) is not None:
+                        return work.task_id
             return msg_content.parent_task_id
         if isinstance(
             msg_content,
@@ -4120,6 +4159,10 @@ class UniversalAgent(BaseModel):
             or due_record.source_task_id
         )
         coordinator = self.get_runtime_coordinator()
+        is_peer_batch = any(
+            isinstance((getattr(rec, "payload_json", None) or {}).get("peer_question_context"), dict)
+            for rec in records
+        )
         lease = None
         try:
             lease = await self.task_manager.operations_runtime.run(
@@ -4140,14 +4183,19 @@ class UniversalAgent(BaseModel):
                         status="pending",
                     )
                 action = self._turn_action_from_outbox_record(record)
+                retry_content, retry_header, retry_meta = (
+                    await turn_action_outbox_runtime.reconstruct_retry_incoming_context(
+                        self, record, source_info
+                    )
+                )
                 await turn_action_outbox_runtime._execute_turn_action_with_recovery(
                     self,
                     batch_id=batch.batch_id,
                     record_id=record.action_id,
                     action=action,
-                    incoming_content=source_info.task,
-                    incoming_header=source_info.header,
-                    incoming_meta=source_info.meta,
+                    incoming_content=retry_content,
+                    incoming_header=retry_header,
+                    incoming_meta=retry_meta,
                 )
                 await self.task_manager.operations_runtime.run(
                     coordinator.interrupt_if_requested,
@@ -4166,6 +4214,7 @@ class UniversalAgent(BaseModel):
                 root_task_id=root_task_id,
                 batch_id=batch.batch_id,
                 status="completed",
+                project_state=not is_peer_batch,
             )
             return True
         except TurnActionRecoveryScheduled:
@@ -4177,6 +4226,7 @@ class UniversalAgent(BaseModel):
                     batch_id=batch.batch_id,
                     # This attempt failed; the outbox owns the pending retry.
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
             return True
         except RuntimeBatchInterrupted:
@@ -4187,12 +4237,14 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="interrupted",
+                    project_state=not is_peer_batch,
                 )
             return True
         except TurnActionRefused as refused:
             # A refused action (a repeated final answer, ua_kernel.turn_errors)
             # ends its task here as in a turn: re-raised, it left the task RETRYING
-            # with the main slot held, and nobody was told.
+            # with the main slot held, and nobody was told. Peer-reply failures stay
+            # isolated to the peer question and never fail the worker's own task.
             if lease is not None:
                 await self.task_manager.operations_runtime.run(
                     coordinator.complete_batch,
@@ -4200,8 +4252,10 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
-            await fail_task_after_turn_error(self, due_record.source_task_id, source_info, refused)
+            if not is_peer_batch:
+                await fail_task_after_turn_error(self, due_record.source_task_id, source_info, refused)
             return True
         except Exception:
             if lease is not None:
@@ -4211,6 +4265,7 @@ class UniversalAgent(BaseModel):
                     root_task_id=root_task_id,
                     batch_id=batch.batch_id,
                     status="failed",
+                    project_state=not is_peer_batch,
                 )
             raise
         return False

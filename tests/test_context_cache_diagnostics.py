@@ -2576,6 +2576,7 @@ async def test_turn_executor_records_included_task_ids_and_enables_warm_compacti
     turn_state = SimpleNamespace(
         task_id="t3",
         active_task_id="t3",
+        is_peer_answer_turn=False,
         telemetry_turn_id="turn_t3",
         telemetry_context=None,
         span_attributes={},

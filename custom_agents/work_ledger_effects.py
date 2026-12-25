@@ -576,13 +576,38 @@ def _attachment_label_allocations(
     return tuple(allocs)
 
 
+def _bounded_question_answer_patch(body: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """Build a bounded, redacted metadata patch for an answered Q<n> label.
+
+    Stores explicit text/decision in ``answer_text`` and preserves ``selected_choice_ids``
+    separately so downstream readers resolve choice IDs against the stored question's
+    choice labels instead of leaking raw opaque IDs.
+    """
+
+    from ua_kernel.redaction import redact_text
+
+    patch: dict[str, Any] = {}
+    raw_text = _str_opt(body.get("text")) or _str_opt(body.get("decision"))
+    if raw_text:
+        cleaned = " ".join(redact_text(raw_text).split())
+        if cleaned:
+            patch["answer_text"] = cleaned[:240]
+    raw_choices = body.get("selected_choice_ids")
+    if isinstance(raw_choices, list):
+        choice_ids = [str(c).strip() for c in raw_choices if str(c or "").strip()][:20]
+        if choice_ids:
+            patch["selected_choice_ids"] = choice_ids
+    return patch or None
+
+
 def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     question_id = _str_opt(ctx.body.get("question_id")) or ""
     task_id = _resolve_task_id(ctx)
+    answer_patch = _bounded_question_answer_patch(ctx.body)
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if ctx.direction == "outbound":
-        # C26 + F6: Answerer sending task.answer closes its own 'owed_question' wait and inbound Q<n> label.
+        # Answerer sending task.answer closes its own 'owed_question' wait and inbound Q<n> label.
         if question_id:
             label_updates = (
                 WorkLedgerLabelStateUpdate(
@@ -590,6 +615,7 @@ def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                     label_kind=LABEL_KIND_QUESTION,
                     record_id=question_id,
                     state="answered",
+                    metadata_patch=answer_patch,
                     now=ctx.now,
                 ),
             )
@@ -620,6 +646,7 @@ def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 label_kind=LABEL_KIND_QUESTION,
                 record_id=question_id,
                 state="answered",
+                metadata_patch=answer_patch,
                 now=ctx.now,
             ),
         )

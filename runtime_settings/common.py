@@ -39,7 +39,7 @@ _COMPACTOR_TYPE_ALIASES: Final[dict[str, str]] = {
     "noop": "noop",
 }
 VALID_COMPACTION_WORKLOAD_PROFILES: Final[frozenset[str]] = frozenset(
-    {"chat", "objective", "coding"}
+    {"chat", "objective", "coding", "research", "operations"}
 )
 
 
@@ -351,6 +351,73 @@ def _require_non_bool_float(
     return fval
 
 
+def _normalize_compactor_options_domain_alias(
+    opts: dict[str, Any],
+    *,
+    prefix: str,
+) -> None:
+    """Normalize ``domain_profile`` alias to ``workload_profile`` within one options mapping."""
+
+    if opts.get("domain_profile") is None:
+        return
+    raw_domain = opts["domain_profile"]
+    if (
+        not isinstance(raw_domain, str)
+        or raw_domain.strip().lower() not in VALID_COMPACTION_WORKLOAD_PROFILES
+    ):
+        raise ValueError(
+            f"{prefix}.options.domain_profile must be one of "
+            f"{sorted(VALID_COMPACTION_WORKLOAD_PROFILES)} (got {raw_domain!r})."
+        )
+    norm_domain = raw_domain.strip().lower()
+    if opts.get("workload_profile") is not None:
+        raw_wp = opts["workload_profile"]
+        if (
+            not isinstance(raw_wp, str)
+            or raw_wp.strip().lower() not in VALID_COMPACTION_WORKLOAD_PROFILES
+        ):
+            raise ValueError(
+                f"{prefix}.options.workload_profile must be one of "
+                f"{sorted(VALID_COMPACTION_WORKLOAD_PROFILES)} (got {raw_wp!r})."
+            )
+        if raw_wp.strip().lower() != norm_domain:
+            raise ValueError(
+                f"{prefix}.options.workload_profile ({raw_wp!r}) and "
+                f"domain_profile ({raw_domain!r}) disagree."
+            )
+    opts["workload_profile"] = norm_domain
+    opts.pop("domain_profile", None)
+
+
+def normalize_compactor_domain_profile_aliases(raw_config: Any) -> Any:
+    """Normalize ``domain_profile`` -> ``workload_profile`` once per source before merging layers."""
+
+    if not isinstance(raw_config, dict):
+        return raw_config
+    agent_section = raw_config.get("agent")
+    if isinstance(agent_section, dict):
+        comp = agent_section.get("conversation_compactor")
+        if isinstance(comp, dict) and isinstance(comp.get("options"), dict):
+            _normalize_compactor_options_domain_alias(
+                comp["options"], prefix="agent.conversation_compactor"
+            )
+    agent_types = raw_config.get("agent_types")
+    if isinstance(agent_types, dict):
+        for type_name, entry in agent_types.items():
+            if not isinstance(entry, dict):
+                continue
+            t_agent = entry.get("agent")
+            if not isinstance(t_agent, dict):
+                continue
+            t_comp = t_agent.get("conversation_compactor")
+            if isinstance(t_comp, dict) and isinstance(t_comp.get("options"), dict):
+                _normalize_compactor_options_domain_alias(
+                    t_comp["options"],
+                    prefix=f"agent_types.{type_name}.agent.conversation_compactor",
+                )
+    return raw_config
+
+
 def validate_conversation_compactor_config(
     value: Any,
     *,
@@ -381,6 +448,7 @@ def validate_conversation_compactor_config(
     if not isinstance(raw_options, dict):
         raise ValueError(f"{prefix}.options must be a mapping (got {type(raw_options).__name__}).")
     opts = dict(raw_options)
+    _normalize_compactor_options_domain_alias(opts, prefix=prefix)
     if opts.get("workload_profile") is not None:
         raw_profile = opts["workload_profile"]
         if (

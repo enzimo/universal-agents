@@ -9,6 +9,7 @@ from custom_messages.contracts.delegated_work_v1 import TaskFailureV1
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.worker_handoff_v1 import WorkerHandoffPacketV1
 from custom_messages.enums import ExecutionPlanItemStatus
 from custom_messages.enums import ExecutionUnknownStatus
 from custom_messages.enums import MessageMetaType
@@ -364,6 +365,10 @@ class Task(BaseModel):
         default_factory=list,
         max_length=MAX_REFERENCED_CONVERSATIONS,
         description="Optional explicit conversation thread references attached by the person (custom_messages.contracts.conversation_reference_v1). Re-verified fail-closed at TeamLead before rendering Layer-5 Thread Reference Cards.",
+    )
+    worker_handoff_packet: Optional[WorkerHandoffPacketV1] = Field(
+        default=None,
+        description="Optional deterministic handoff packet seeded into a delegated worker's fresh isolated thread (custom_messages.contracts.worker_handoff_v1). Runtime-only at gateway admission (forbidden on person requests).",
     )
     thoughts_info: Optional[Union[List[Any], str, None]] = Field(
         default=None,

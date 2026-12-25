@@ -686,7 +686,7 @@ agent:
       target_ratio: 0.50                        # Target context-window fraction after compaction.
       min_recent_turns: 3                       # Minimum recent raw turns preserved during compaction.
       max_recent_turns: null                    # Optional explicit raw-turn cap; null lets clarity-capped watermark batch compaction decide.
-      workload_profile: "chat"                  # Workload clarity profile: chat, objective, or coding. CodeWritingAgent and definitions declaring workload_profile: coding auto-select coding unless overridden per agent (agent_types.<Type>.agent.conversation_compactor.options.workload_profile) or via CONTEXT_COMPACTION_WORKLOAD_PROFILE.
+      workload_profile: "chat"                  # Domain/workload clarity profile: chat, objective, coding, research, or operations (optional domain_profile alias also accepted). Built-in specialists auto-select their profile (CodeWritingAgent -> coding, WebResearchAgent -> research, InternalImprovementAgent/MemReviewAgent/KnowledgeCuratorAgent -> operations) unless overridden per agent (agent_types.<Type>.agent.conversation_compactor.options.workload_profile) or via CONTEXT_COMPACTION_WORKLOAD_PROFILE / CONTEXT_DOMAIN_PROFILE.
       max_active_history_tokens: null           # Optional explicit active-history token ceiling; null uses the model-tier and workload-profile cap.
       target_active_history_tokens: null        # Optional target active-history token budget after a compaction batch; null uses the workload-profile target.
       target_recent_turns: null                 # Optional target raw turns kept after a compaction batch; null uses the workload-profile target.

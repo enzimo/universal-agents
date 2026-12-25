@@ -329,9 +329,9 @@ def test_agent_installed_member_recurring_schedule_carries_chat_target_via_deliv
     assert imported_sched.payload_meta.gateway_context.delivery_ref == expected_new_ref
 
 
-@pytest.mark.parametrize("source_version", [11, 12])
-def test_schedules_older_exports_upgrade_and_import_to_current_v13(tmp_path: Path, source_version: int) -> None:
-    """Schedules v11 (pre-knowledge_view) and v12 (pre-referenced_conversations) exports upgrade cleanly to v13."""
+@pytest.mark.parametrize("source_version", [11, 12, 13])
+def test_schedules_older_exports_upgrade_and_import_to_current_v14(tmp_path: Path, source_version: int) -> None:
+    """Schedules v11 (pre-knowledge_view), v12 (pre-referenced_conversations), and v13 (pre-worker_handoff_packet) exports upgrade cleanly to v14."""
     from dataclasses import replace as _replace_export
 
     import yaml
@@ -355,7 +355,9 @@ def test_schedules_older_exports_upgrade_and_import_to_current_v13(tmp_path: Pat
                     assert match is not None
                     doc = yaml.safe_load(match.group(1))
                     if isinstance(doc.get("payload"), dict):
-                        doc["payload"].pop("referenced_conversations", None)
+                        doc["payload"].pop("worker_handoff_packet", None)
+                        if source_version <= 12:
+                            doc["payload"].pop("referenced_conversations", None)
                         if source_version <= 11:
                             doc["payload"].pop("knowledge_view", None)
                     entry["markdown"] = (

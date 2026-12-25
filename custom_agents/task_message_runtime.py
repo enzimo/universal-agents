@@ -21,6 +21,7 @@ from custom_messages.records.task_results import TaskResultUpdate
 import asyncio
 import inspect
 import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Awaitable, Callable, Optional, Union
@@ -557,6 +558,11 @@ def _history_has_credential_event(
     )
 
 
+PEER_QUESTION_RETRY_INITIAL_DELAY_SECONDS = 15.0
+PEER_QUESTION_RETRY_MAX_DELAY_SECONDS = 60.0
+PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS = 4
+
+
 def _fetch_archived_task_history(get_entries: Any, parent_task_id: str) -> Any:
     try:
         sig = inspect.signature(get_entries)
@@ -1019,6 +1025,131 @@ async def handle_secure_credential_collection_result(
     )
 
 
+async def _resolve_inbound_peer_query_context(
+    self: Any,
+    task_query_msg: TaskQuery,
+    incoming_msg_header: MessageHeader,
+    incoming_msg_meta: MessageMeta,
+) -> tuple[bool, MessageMeta, Optional[str]]:
+    """Resolve verified inbound peer-question metadata and this worker's own active local task id."""
+
+    if task_query_msg.query_type != MessageMetaType.REQUEST:
+        return False, incoming_msg_meta, None
+    from custom_agents.protocol1_delegation import (
+        load_trusted_peer_question_metadata,
+        sanitize_wire_peer_edge,
+    )
+
+    peer_edge_meta = getattr(incoming_msg_meta, "peer_edge", None)
+    trusted_peer = await asyncio.to_thread(
+        load_trusted_peer_question_metadata,
+        self,
+        question_id=task_query_msg.task_query_id,
+    )
+    is_peer_req = isinstance(peer_edge_meta, dict) and bool(peer_edge_meta.get("answering_peer_question"))
+    effective_meta = incoming_msg_meta
+    preferred_local_id = (
+        str(trusted_peer.get("local_task_id") or "").strip() or None
+        if isinstance(trusted_peer, dict)
+        else None
+    )
+    if not is_peer_req and isinstance(trusted_peer, dict) and isinstance(trusted_peer.get("peer_edge"), dict):
+        restored_edge = {
+            **sanitize_wire_peer_edge(trusted_peer["peer_edge"], swap_endpoints=False),
+            "answering_peer_question": True,
+            "sender_agent_id": str(
+                trusted_peer.get("sender_agent_id")
+                or getattr(incoming_msg_header, "from_agent_id", "")
+                or ""
+            ),
+            "asking_task_id": str(
+                trusted_peer.get("asking_task_id") or task_query_msg.parent_task_id or ""
+            ),
+            "purpose_type": str(trusted_peer.get("purpose_type") or "input"),
+        }
+        effective_meta = incoming_msg_meta.model_copy(update={"peer_edge": restored_edge}, deep=True)
+        peer_edge_meta = restored_edge
+        is_peer_req = True
+    if not is_peer_req:
+        return False, incoming_msg_meta, None
+
+    root_id = str((peer_edge_meta or {}).get("root_task_id") or "").strip()
+    local_task_id: Optional[str] = None
+    if root_id:
+        active_local = await self.task_manager.operations_runtime.run(
+            self.task_manager.list_tasks_for_root,
+            root_id,
+            active_only=True,
+        )
+        if preferred_local_id:
+            for info in active_local or ():
+                if info.task.task_id == preferred_local_id:
+                    local_task_id = preferred_local_id
+                    break
+        if local_task_id is None and active_local:
+            local_task_id = active_local[0].task.task_id
+    return True, effective_meta, local_task_id
+
+
+def _has_existing_peer_reply_outbox_action(task_manager: Any, question_id: str) -> bool:
+    """Return True if an active or completed peer-reply outbox action already exists for ``question_id``."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid or task_manager is None:
+        return False
+    exec_state = getattr(task_manager, "execution_state", None)
+    outbox = getattr(exec_state, "turn_action_outbox", None) if exec_state is not None else None
+    if not isinstance(outbox, Mapping):
+        return False
+    for record in outbox.values():
+        payload = getattr(record, "payload_json", None)
+        peer_ctx = payload.get("peer_question_context") if isinstance(payload, Mapping) else None
+        if not isinstance(peer_ctx, Mapping):
+            continue
+        if str(peer_ctx.get("question_id") or "").strip() != clean_qid:
+            continue
+        status = str(getattr(record, "status", "") or "").strip().lower()
+        if status != "failed":
+            return True
+    return False
+
+
+async def _peer_question_already_handled(self: Any, question_id: str) -> bool:
+    """Return True when a saved peer question is already answered/closed or owns a reply outbox batch."""
+
+    from custom_agents.protocol1_delegation import load_trusted_peer_question_metadata
+
+    stored = await asyncio.to_thread(
+        load_trusted_peer_question_metadata,
+        self,
+        question_id=question_id,
+    )
+    if isinstance(stored, Mapping):
+        state = str(stored.get("state") or "").strip().lower()
+        if state in {"answered", "closed"}:
+            self.logger.info(
+                "Skipped already-settled peer TaskQuery replay. "
+                "event=peer_question_already_settled agent_id=%s question_id=%s state=%s",
+                self.id,
+                question_id,
+                state,
+            )
+            return True
+    has_batch = await self.task_manager.operations_runtime.run(
+        partial(_has_existing_peer_reply_outbox_action, self.task_manager),
+        question_id,
+    )
+    if has_batch:
+        self.logger.info(
+            "Skipped peer TaskQuery replay because a peer-reply outbox batch already exists. "
+            "event=peer_question_reply_batch_exists agent_id=%s question_id=%s",
+            self.id,
+            question_id,
+        )
+        return True
+    return False
+
+
 async def _handle_task_query_message(
     self: Any,
     task_query_msg: TaskQuery,
@@ -1028,7 +1159,37 @@ async def _handle_task_query_message(
     from_runtime_mailbox: bool = False,
     message_stored_at: Optional[datetime] = None,
 ) -> None:
-    """Handle a TaskQuery as the handling of its parent task (``runtime_context.task_work``)."""
+    """Handle a TaskQuery as the handling of its parent task (or local root task for peer questions)."""
+
+    is_peer_req, resolved_meta, local_task_id = await _resolve_inbound_peer_query_context(
+        self,
+        task_query_msg,
+        incoming_msg_header,
+        incoming_msg_meta,
+    )
+    if is_peer_req:
+        if await _peer_question_already_handled(self, task_query_msg.task_query_id):
+            return
+        if not local_task_id:
+            self.logger.warning(
+                "[%s] Discarded inbound peer TaskQuery %s because no active local task remains for root_task_id=%s.",
+                self.id,
+                task_query_msg.task_query_id,
+                (getattr(resolved_meta, "peer_edge", None) or {}).get("root_task_id", "-"),
+            )
+            return
+        with TURN_CONTEXT_PORT.require().task_work(local_task_id) as work:
+            work.peer_answer_turn = True
+            await _handle_task_query_for_parent(
+                self,
+                task_query_msg,
+                incoming_msg_header,
+                resolved_meta,
+                from_runtime_mailbox=from_runtime_mailbox,
+                message_stored_at=message_stored_at,
+                peer_local_task_id=local_task_id,
+            )
+        return
 
     with TURN_CONTEXT_PORT.require().task_work(task_query_msg.parent_task_id):
         await _handle_task_query_for_parent(
@@ -1049,6 +1210,7 @@ async def _handle_task_query_for_parent(
     *,
     from_runtime_mailbox: bool = False,
     message_stored_at: Optional[datetime] = None,
+    peer_local_task_id: Optional[str] = None,
 ):
     """
     Receives and handles a TaskQuery message.
@@ -1095,6 +1257,225 @@ async def _handle_task_query_for_parent(
     parent_task_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, parent_task_id
     )
+    if task_query_msg.query_type == MessageMetaType.REQUEST:
+        is_peer_req, resolved_meta, resolved_local_id = await _resolve_inbound_peer_query_context(
+            self,
+            task_query_msg,
+            incoming_msg_header,
+            incoming_msg_meta,
+        )
+        if is_peer_req:
+            if await _peer_question_already_handled(self, task_query_msg.task_query_id):
+                return
+            effective_local_id = peer_local_task_id or resolved_local_id
+            peer_edge_meta = getattr(resolved_meta, "peer_edge", None) or {}
+            root_id = str(peer_edge_meta.get("root_task_id") or "").strip()
+            if not effective_local_id:
+                self.logger.warning(
+                    "[%s] Discarded inbound peer TaskQuery %s because no active local task remains for root_task_id=%s.",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    root_id or "-",
+                )
+                return
+            from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+            from custom_agents.protocol1_delegation import peer_question_retry_remaining_seconds
+            from ua_kernel.turn_errors import PeerQuestionRetryDeferred
+
+            remaining_delay = await asyncio.to_thread(
+                peer_question_retry_remaining_seconds,
+                self,
+                question_id=task_query_msg.task_query_id,
+            )
+            if remaining_delay > 0.0:
+                try:
+                    PENDING_WORK_RUNTIME_PORT.require().schedule_peer_retry_wake(
+                        self, remaining_delay
+                    )
+                except Exception as wake_exc:  # noqa: BLE001
+                    self.logger.debug(
+                        "Skipped scheduling deferred wake for peer question backoff: %s",
+                        wake_exc,
+                    )
+                raise PeerQuestionRetryDeferred(
+                    delay_seconds=remaining_delay,
+                    message=f"Peer question {task_query_msg.task_query_id} waiting for retry deadline",
+                )
+            peer_ledger = getattr(self, "peer_exchange_ledger", None)
+            if peer_ledger is not None and root_id:
+                peer_ledger.record_question(
+                    root_task_id=root_id,
+                    question_id=task_query_msg.task_query_id,
+                    sender_agent_id=str(
+                        peer_edge_meta.get("sender_agent_id")
+                        or getattr(incoming_msg_header, "from_agent_id", "")
+                        or ""
+                    ),
+                    sender_agent_type=str(peer_edge_meta.get("sender_agent_type") or ""),
+                    target_agent_id=str(getattr(self, "id", "") or ""),
+                    target_agent_type=str(
+                        peer_edge_meta.get("target_agent_type")
+                        or getattr(self, "named_agent_type", "")
+                        or ""
+                    ),
+                    question_text=str(task_query_msg.message or ""),
+                    purpose=str(peer_edge_meta.get("purpose_type") or "input"),
+                    topology=str(peer_edge_meta.get("topology") or "all_peers"),
+                    finding_refs=peer_edge_meta.get("finding_refs") or (),
+                )
+            self.logger.info(
+                "[%s] Processing verified peer TaskQuery REQUEST %s under worker_peer profile "
+                "(root_task_id=%s local_task_id=%s).",
+                self.id,
+                task_query_msg.task_query_id,
+                root_id or "-",
+                effective_local_id,
+            )
+            try:
+                peer_return_query: TaskQuery = await self.process_llm_interaction(
+                    msg_content=task_query_msg,
+                    msg_header=incoming_msg_header,
+                    msg_meta=resolved_meta,
+                )
+            except TurnActionRecoveryScheduled:
+                self.logger.info(
+                    "Peer question reply failed transiently and was scheduled for automatic outbox retry. "
+                    "event=peer_question_reply_retry_scheduled agent_id=%s question_id=%s local_task_id=%s",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    effective_local_id,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - classify peer-turn failure without altering local task
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+                from custom_agents.protocol1_delegation import (
+                    load_trusted_peer_question_metadata,
+                    mark_trusted_peer_question_closed,
+                    record_trusted_peer_question_retry_attempt,
+                )
+                from storage.runtime_custody import RuntimeCustodyLost
+                from ua_kernel.provider_errors import (
+                    ModelStreamTimeoutError,
+                    ProviderConnectivityError,
+                    ProviderTimeoutError,
+                    classify_provider_error,
+                )
+                from ua_kernel.task_errors import AgentStopping
+                from ua_kernel.turn_errors import TurnActionRefused
+
+                if isinstance(exc, (AgentStopping, RuntimeCustodyLost)):
+                    raise
+
+                classified = classify_provider_error(exc)
+                is_transient_provider_error = (
+                    not isinstance(exc, TurnActionRefused)
+                    and (
+                        isinstance(
+                            exc,
+                            (
+                                ProviderConnectivityError,
+                                ProviderTimeoutError,
+                                ModelStreamTimeoutError,
+                                ConnectionError,
+                                TimeoutError,
+                            ),
+                        )
+                        or classified.connectivity
+                        or classified.overload
+                        or classified.timeout
+                    )
+                )
+                if is_transient_provider_error:
+                    outbox_cfg = getattr(self, "turn_action_outbox", None)
+                    raw_max_attempts = (
+                        outbox_cfg.get("max_auto_attempts", PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS)
+                        if isinstance(outbox_cfg, dict)
+                        else PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS
+                    )
+                    try:
+                        max_peer_attempts = max(1, int(raw_max_attempts))
+                    except (TypeError, ValueError):
+                        max_peer_attempts = PEER_QUESTION_RETRY_DEFAULT_MAX_ATTEMPTS
+                    prior_meta = await asyncio.to_thread(
+                        load_trusted_peer_question_metadata,
+                        self,
+                        question_id=task_query_msg.task_query_id,
+                    )
+                    prior_count = (
+                        int(prior_meta.get("turn_retry_attempts") or 0)
+                        if isinstance(prior_meta, dict)
+                        else 0
+                    )
+                    # Fixed 15s -> 30s -> 60s peer-turn retry schedule (105s total wait
+                    # across 4 attempts before closing on the 4th failure) so a 1-minute
+                    # provider rate limit does not close a colleague's question prematurely.
+                    planned_delay = float(
+                        min(
+                            PEER_QUESTION_RETRY_MAX_DELAY_SECONDS,
+                            PEER_QUESTION_RETRY_INITIAL_DELAY_SECONDS * (2 ** max(0, prior_count)),
+                        )
+                    )
+                    attempts, should_retry, retry_delay = await asyncio.to_thread(
+                        record_trusted_peer_question_retry_attempt,
+                        self,
+                        question_id=task_query_msg.task_query_id,
+                        max_attempts=max_peer_attempts,
+                        retry_delay_seconds=planned_delay,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    if should_retry:
+                        self.logger.warning(
+                            "Peer question turn failed transiently; retaining in deferred inbox for retry. "
+                            "event=peer_question_turn_retry_retained agent_id=%s question_id=%s "
+                            "local_task_id=%s attempt=%s max_attempts=%s delay_seconds=%.2f "
+                            "error_type=%s error=%s",
+                            self.id,
+                            task_query_msg.task_query_id,
+                            effective_local_id,
+                            attempts,
+                            max_peer_attempts,
+                            retry_delay,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        try:
+                            PENDING_WORK_RUNTIME_PORT.require().schedule_peer_retry_wake(
+                                self, retry_delay
+                            )
+                        except Exception as wake_exc:  # noqa: BLE001
+                            self.logger.debug(
+                                "Skipped scheduling deferred wake for peer question retry: %s",
+                                wake_exc,
+                            )
+                        raise PeerQuestionRetryDeferred(
+                            delay_seconds=retry_delay,
+                            message=f"Peer question {task_query_msg.task_query_id} deferred after transient error",
+                        ) from exc
+
+                self.logger.warning(
+                    "Peer question turn failed permanently; closing peer question without modifying local task. "
+                    "event=peer_question_turn_failed_closed agent_id=%s question_id=%s local_task_id=%s "
+                    "error_type=%s error=%s",
+                    self.id,
+                    task_query_msg.task_query_id,
+                    effective_local_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                await asyncio.to_thread(
+                    mark_trusted_peer_question_closed,
+                    self,
+                    question_id=task_query_msg.task_query_id,
+                    reason=f"{type(exc).__name__}: {exc}",
+                )
+                return
+            self.logger.info(
+                "[%s] Generated peer TaskQuery RESPONSE: [%s]",
+                self.id,
+                peer_return_query.task_query_id,
+            )
+            return
+
     if not parent_task_info:
         from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 
@@ -2055,6 +2436,18 @@ async def handle_task_request(
             self, task_request, msg_header, normalized_meta, conversation_admitted=not defer_pool_root_turn_admission,
         )
         return await _record_standalone_replay(replay_ledger, replay_admission)
+    if (
+        task_request.worker_handoff_packet is not None
+        and task_request.worker_handoff_packet.inherited_taint.external_content_tainted
+    ):
+        from custom_agents.context_engine.worker_handoff import propagate_handoff_packet_taint
+
+        await asyncio.to_thread(
+            propagate_handoff_packet_taint,
+            self,
+            packet=task_request.worker_handoff_packet,
+            task_id=task_request.task_id,
+        )
     defer_takeover = bool(protocol1_custody and awaiting_custody)
     redispatch_ok = (
         await apply_redispatch_notice(

@@ -18,10 +18,12 @@ from __future__ import annotations
 
 from ua_kernel.agent_constants import LONG_TEXT_MAX
 
+from collections import OrderedDict
 import logging
 import re
+import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Mapping, Optional, Sequence, cast
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
@@ -43,6 +45,10 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
     normalize_intent_text,
+)
+from custom_messages.contracts.worker_handoff_v1 import (
+    WorkerHandoffPacketV1,
+    encode_worker_handoff_packet,
 )
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
@@ -429,6 +435,7 @@ def build_delegated_task_request_body(
     deadline_at: Optional[datetime | str] = None,
     deadline_rule: Optional[str] = None,
     expected_offline_until: Optional[datetime | str] = None,
+    worker_handoff_packet: Optional[WorkerHandoffPacketV1 | Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
 
@@ -524,6 +531,24 @@ def build_delegated_task_request_body(
         body["attachments"] = [dict(item) for item in attachments[:MAX_LIST_ITEMS]]
     if reassignment is not None:
         body["reassignment"] = build_reassignment_body(reassignment)
+    if worker_handoff_packet is not None:
+        if origin == "person_request":
+            raise ValueError("worker_handoff_packet is forbidden on person_request task.request frames.")
+        encoded_packet = encode_worker_handoff_packet(worker_handoff_packet)
+        if encoded_packet is not None:
+            expected_root = work["root_task_id"]
+            expected_parent = work.get("parent_task_id")
+            if encoded_packet["root_task_id"] != expected_root:
+                raise ValueError(
+                    f"worker_handoff_packet.root_task_id {encoded_packet['root_task_id']!r} "
+                    f"does not match work.root_task_id {expected_root!r}."
+                )
+            if not expected_parent or encoded_packet["parent_task_id"] != expected_parent:
+                raise ValueError(
+                    f"worker_handoff_packet.parent_task_id {encoded_packet['parent_task_id']!r} "
+                    f"does not match work.parent_task_id {expected_parent!r}."
+                )
+            body["worker_handoff_packet"] = encoded_packet
     return body
 
 
@@ -1381,6 +1406,467 @@ class DecodedAgentTaskQuestion:
     setup_need: Optional[str] = None
     deadline: Optional[str] = None
     assumption: Optional[dict[str, Any]] = None
+    peer_edge: Optional[dict[str, Any]] = None
+
+
+def sanitize_wire_peer_edge(
+    peer_edge: Mapping[str, Any],
+    *,
+    swap_endpoints: bool = False,
+) -> dict[str, Any]:
+    """Return a schema-valid Protocol 1.3 ``peer_edge`` dict, optionally swapping sender/target types for replies."""
+
+    root_task_id = str(peer_edge.get("root_task_id") or "").strip()
+    topology = str(peer_edge.get("topology") or "").strip()
+    sender_type = str(peer_edge.get("sender_agent_type") or "").strip()
+    target_type = str(peer_edge.get("target_agent_type") or "").strip()
+    if swap_endpoints:
+        sender_type, target_type = target_type, sender_type
+    cleaned: dict[str, Any] = {
+        "root_task_id": root_task_id,
+        "topology": topology,
+        "sender_agent_type": sender_type,
+        "target_agent_type": target_type,
+    }
+    raw_refs = peer_edge.get("finding_refs")
+    if isinstance(raw_refs, Sequence) and not isinstance(raw_refs, (str, bytes)):
+        refs = [dict(item) for item in raw_refs if isinstance(item, Mapping)]
+        if refs:
+            cleaned["finding_refs"] = refs[:MAX_LIST_ITEMS]
+    return cleaned
+
+
+_TRUSTED_PEER_QUESTION_CACHE_LOCK = threading.Lock()
+_TRUSTED_PEER_QUESTION_CACHE: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+_MAX_TRUSTED_PEER_QUESTION_CACHE = 512
+_PRESERVED_PEER_QUESTION_STATE_KEYS = (
+    "state",
+    "turn_retry_attempts",
+    "last_turn_retry_error",
+    "last_turn_retry_at",
+    "next_turn_retry_at",
+    "answer_text",
+    "answered_at",
+    "closed_reason",
+    "closed_at",
+)
+
+
+def _trusted_peer_cache_key(agent: Any, question_id: str) -> tuple[str, str, str]:
+    task_manager = getattr(agent, "task_manager", None)
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    return (team_id, agent_id, str(question_id or "").strip())
+
+
+def clear_trusted_peer_question_cache_for_agent(agent: Any) -> None:
+    """Clear in-memory cached peer-question metadata for ``agent`` (used in restart tests)."""
+
+    task_manager = getattr(agent, "task_manager", None)
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        for key in [k for k in _TRUSTED_PEER_QUESTION_CACHE if k[0] == team_id and k[1] == agent_id]:
+            _TRUSTED_PEER_QUESTION_CACHE.pop(key, None)
+
+
+def build_trusted_peer_question_metadata_and_ledger_changes(
+    *,
+    question_id: str,
+    root_task_id: str,
+    asking_task_id: str,
+    sender_agent_id: str,
+    peer_edge: Mapping[str, Any],
+    purpose_type: str = "input",
+    question_text: str = "",
+    local_task_id: Optional[str] = None,
+) -> tuple[dict[str, Any], Any]:
+    """Build verified peer-question metadata and its atomic ``WorkLedgerChanges`` label allocation."""
+
+    from storage.work_ledger_sql import (
+        LABEL_KIND_QUESTION,
+        WorkLedgerChanges,
+        WorkLedgerLabelAllocation,
+    )
+
+    clean_qid = str(question_id or "").strip()
+    clean_root = str(root_task_id or "").strip()
+    clean_local = str(local_task_id or "").strip() or None
+    label_task_id = clean_local or clean_root
+    wire_edge = sanitize_wire_peer_edge(peer_edge, swap_endpoints=False)
+    record: dict[str, Any] = {
+        "trusted_peer_question": True,
+        "question_id": clean_qid,
+        "root_task_id": clean_root,
+        "local_task_id": clean_local,
+        "label_task_id": label_task_id,
+        "asking_task_id": str(asking_task_id or "").strip(),
+        "sender_agent_id": str(sender_agent_id or "").strip(),
+        "purpose_type": str(purpose_type or "input").strip() or "input",
+        "question_text": str(question_text or "").strip()[:300],
+        "peer_edge": wire_edge,
+    }
+    changes: Any = None
+    if clean_qid and label_task_id:
+        changes = WorkLedgerChanges(
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id=label_task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=clean_qid,
+                    state="open",
+                    summary=record["question_text"] or f"Peer question {clean_qid}",
+                    metadata=record,
+                ),
+            )
+        )
+    return record, changes
+
+
+def cache_trusted_peer_question_metadata(
+    agent: Any,
+    record: Mapping[str, Any],
+) -> None:
+    """Update the in-memory trusted peer-question cache while preserving retry/answer/closed state keys."""
+
+    clean_qid = str(record.get("question_id") or "").strip()
+    if not clean_qid:
+        return
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        merged_cached = dict(record)
+        if isinstance(existing_cached, Mapping):
+            for key in _PRESERVED_PEER_QUESTION_STATE_KEYS:
+                if key in existing_cached:
+                    merged_cached[key] = existing_cached[key]
+        _TRUSTED_PEER_QUESTION_CACHE[cache_key] = merged_cached
+        _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
+        while len(_TRUSTED_PEER_QUESTION_CACHE) > _MAX_TRUSTED_PEER_QUESTION_CACHE:
+            _TRUSTED_PEER_QUESTION_CACHE.popitem(last=False)
+
+
+def mark_trusted_peer_question_answered(
+    agent: Any,
+    *,
+    question_id: str,
+    answer_text: str = "",
+) -> bool:
+    """Mark a durably stored inbound peer question label as answered once the reply is sent."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid:
+        return False
+    stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
+    if stored is None:
+        return False
+    answered_at = datetime.now(timezone.utc).isoformat()
+    safe_answer = str(answer_text or "").strip()[:300]
+    patch = {
+        "answer_text": safe_answer,
+        "answered_at": answered_at,
+    }
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        if isinstance(existing_cached, dict):
+            existing_cached["state"] = "answered"
+            existing_cached.update(patch)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    label_task_id = str(
+        stored.get("label_task_id") or stored.get("local_task_id") or stored.get("root_task_id") or ""
+    ).strip() or None
+    if (
+        team_id
+        and agent_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            row = ledger.get_label_by_record_id(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+                task_id=label_task_id,
+            )
+            target_tid = label_task_id or (row.task_id if row is not None else None)
+            if target_tid:
+                ledger.update_label_state(
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=clean_qid,
+                    task_id=target_tid,
+                    state="answered",
+                    metadata_patch=patch,
+                    durable=True,
+                )
+                return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to mark durable peer-question metadata as answered. "
+                "event=peer_question_metadata_answer_update_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return True
+
+
+def record_trusted_peer_question_retry_attempt(
+    agent: Any,
+    *,
+    question_id: str,
+    max_attempts: int = 4,
+    retry_delay_seconds: float = 15.0,
+    error: str = "",
+    now: Optional[datetime] = None,
+) -> tuple[int, bool, float]:
+    """Increment durable retry attempts for a transient peer-question turn failure.
+
+    Returns ``(attempt_count, should_retry, next_delay_seconds)``. If a wake arrives
+    before ``next_turn_retry_at``, does not burn an attempt and returns the remaining
+    delay so early queue wakes never exhaust retries prematurely.
+    """
+
+    clean_qid = str(question_id or "").strip()
+    limit = max(1, int(max_attempts))
+    delay_s = max(0.0, float(retry_delay_seconds))
+    current_now = now or datetime.now(timezone.utc)
+    if not clean_qid:
+        return (1, 1 < limit, delay_s)
+    stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
+    prior_attempts = 0
+    if isinstance(stored, Mapping):
+        try:
+            prior_attempts = max(0, int(stored.get("turn_retry_attempts") or 0))
+        except (TypeError, ValueError):
+            prior_attempts = 0
+        raw_next_retry = str(stored.get("next_turn_retry_at") or "").strip()
+        if raw_next_retry and prior_attempts > 0:
+            try:
+                due_at = datetime.fromisoformat(raw_next_retry.replace("Z", "+00:00"))
+                if due_at.tzinfo is None:
+                    due_at = due_at.replace(tzinfo=timezone.utc)
+                remaining = (due_at - current_now).total_seconds()
+                if remaining > 0.0:
+                    return (prior_attempts, True, remaining)
+            except ValueError:
+                pass
+    attempts = prior_attempts + 1
+    next_due = (current_now + timedelta(seconds=delay_s)).isoformat()
+    patch = {
+        "turn_retry_attempts": attempts,
+        "last_turn_retry_error": str(error or "")[:200],
+        "last_turn_retry_at": current_now.isoformat(),
+        "next_turn_retry_at": next_due,
+    }
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        if isinstance(existing_cached, dict):
+            existing_cached.update(patch)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    label_task_id = (
+        str(
+            (stored or {}).get("label_task_id")
+            or (stored or {}).get("local_task_id")
+            or (stored or {}).get("root_task_id")
+            or ""
+        ).strip()
+        or None
+    )
+    if (
+        team_id
+        and agent_id
+        and label_task_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            ledger.update_label_state(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+                task_id=label_task_id,
+                state="open",
+                metadata_patch=patch,
+                durable=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to persist peer-question retry attempt count. "
+                "event=peer_question_retry_count_persist_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return (attempts, attempts < limit, delay_s)
+
+
+def mark_trusted_peer_question_closed(
+    agent: Any,
+    *,
+    question_id: str,
+    reason: str = "reply_failed",
+) -> bool:
+    """Mark a durably stored inbound peer question label as closed when reply handling fails terminally."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid:
+        return False
+    stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
+    if stored is None:
+        return False
+    closed_at = datetime.now(timezone.utc).isoformat()
+    safe_reason = str(reason or "reply_failed").strip()[:200]
+    patch = {
+        "closed_reason": safe_reason,
+        "closed_at": closed_at,
+    }
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        existing_cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        if isinstance(existing_cached, dict):
+            existing_cached["state"] = "closed"
+            existing_cached.update(patch)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    label_task_id = str(
+        stored.get("label_task_id") or stored.get("local_task_id") or stored.get("root_task_id") or ""
+    ).strip() or None
+    if (
+        team_id
+        and agent_id
+        and label_task_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            ledger.update_label_state(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+                task_id=label_task_id,
+                state="closed",
+                metadata_patch=patch,
+                durable=True,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning(
+                "Failed to mark durable peer-question metadata as closed. "
+                "event=peer_question_metadata_close_update_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return True
+
+
+def load_trusted_peer_question_metadata(
+    agent: Any,
+    *,
+    question_id: str,
+) -> Optional[dict[str, Any]]:
+    """Load verified inbound peer-question metadata from memory or durable WorkLedger after restart."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid:
+        return None
+    cache_key = _trusted_peer_cache_key(agent, clean_qid)
+    with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+        cached = _TRUSTED_PEER_QUESTION_CACHE.get(cache_key)
+        if isinstance(cached, Mapping) and cached.get("trusted_peer_question") is True:
+            _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
+            return dict(cached)
+
+    task_manager = getattr(agent, "task_manager", None)
+    runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
+    team_id = str(getattr(agent, "team_id", "") or getattr(task_manager, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or getattr(task_manager, "agent_id", "") or "").strip()
+    if (
+        team_id
+        and agent_id
+        and runtime_store is not None
+        and callable(getattr(runtime_store, "apply_work_ledger_changes", None))
+    ):
+        try:
+            from custom_agents.work_ledger import WorkLedger
+            from storage.work_ledger_sql import LABEL_KIND_QUESTION
+
+            ledger = WorkLedger(repository=runtime_store, team_id=team_id, owner_agent_id=agent_id)
+            row = ledger.get_label_by_record_id(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=clean_qid,
+            )
+            meta = dict(row.metadata or {}) if row is not None else {}
+            if meta.get("trusted_peer_question") is True and isinstance(meta.get("peer_edge"), Mapping):
+                if row is not None and getattr(row, "state", None):
+                    meta["state"] = str(row.state)
+                with _TRUSTED_PEER_QUESTION_CACHE_LOCK:
+                    _TRUSTED_PEER_QUESTION_CACHE[cache_key] = dict(meta)
+                    _TRUSTED_PEER_QUESTION_CACHE.move_to_end(cache_key)
+                    while len(_TRUSTED_PEER_QUESTION_CACHE) > _MAX_TRUSTED_PEER_QUESTION_CACHE:
+                        _TRUSTED_PEER_QUESTION_CACHE.popitem(last=False)
+                return meta
+        except Exception as exc:  # noqa: BLE001 - fail closed when durable lookup errors
+            _LOGGER.warning(
+                "Failed to load durable peer-question metadata from WorkLedger. "
+                "event=peer_question_metadata_load_failed agent_id=%s question_id=%s error=%s",
+                agent_id,
+                clean_qid,
+                exc,
+            )
+    return None
+
+
+def peer_question_retry_remaining_seconds(
+    agent: Any,
+    *,
+    question_id: str,
+    now: Optional[datetime] = None,
+) -> float:
+    """Return remaining seconds until a peer question's ``next_turn_retry_at`` deadline, or 0.0 if due."""
+
+    clean_qid = str(question_id or "").strip()
+    if not clean_qid:
+        return 0.0
+    stored = load_trusted_peer_question_metadata(agent, question_id=clean_qid)
+    if not isinstance(stored, Mapping):
+        return 0.0
+    state = str(stored.get("state") or "open").strip().lower()
+    if state in {"answered", "closed"}:
+        return 0.0
+    raw_next = str(stored.get("next_turn_retry_at") or "").strip()
+    if not raw_next:
+        return 0.0
+    current_now = now or datetime.now(timezone.utc)
+    try:
+        due_at = datetime.fromisoformat(raw_next.replace("Z", "+00:00"))
+        if due_at.tzinfo is None:
+            due_at = due_at.replace(tzinfo=timezone.utc)
+        return max(0.0, (due_at - current_now).total_seconds())
+    except ValueError:
+        return 0.0
 
 
 def _decode_choices_from_purpose(purpose: Mapping[str, Any]) -> list[TaskQueryChoiceOption]:
@@ -1433,6 +1919,9 @@ def decode_agent_task_question(
     assumption = wire_dump(raw_assumption) if raw_assumption is not None else None
     raw_conv = wire_optional(body.conversation_id)
     conversation_id = raw_conv.strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
+    raw_peer_edge = wire_optional(body.peer_edge)
+    peer_edge = wire_dump(raw_peer_edge) if raw_peer_edge is not None else None
+    is_peer_question = can_answer == "peer" and isinstance(peer_edge, Mapping)
     purpose_details: dict[str, Any] = {k: v for k, v in purpose.items() if k != "type"}
     if deadline:
         purpose_details["deadline"] = deadline
@@ -1449,7 +1938,50 @@ def decode_agent_task_question(
     setup_service: Optional[str] = None
     setup_need: Optional[str] = None
 
-    if purpose_type in {"input", "runtime_pause", "recovery_checkpoint"}:
+    if is_peer_question and purpose_type in {"input", "coordination"}:
+        choices = _decode_choices_from_purpose(purpose) if purpose_type == "input" else []
+        raw_mode = _optional_str(purpose, "choice_mode") if purpose_type == "input" else None
+        choice_mode: Optional[Literal["single", "multiple"]] = (
+            "single" if raw_mode == "single" else ("multiple" if raw_mode == "multiple" else None)
+        )
+        allow_free_text = bool(purpose.get("allow_free_text", True))
+        query = TaskQuery(
+            task_query_id=question_id,
+            query_type=MessageMetaType.REQUEST,
+            message=text,
+            parent_task_id=task_id,
+            query_reason=TaskQueryReason.CLARIFICATION,
+            choice_mode=choice_mode,
+            choices=choices,
+            allow_free_text=allow_free_text,
+        )
+        runtime_peer_edge = {
+            **sanitize_wire_peer_edge(peer_edge, swap_endpoints=False),
+            "answering_peer_question": True,
+            "sender_agent_id": sender_id,
+            "asking_task_id": task_id,
+            "purpose_type": purpose_type,
+        }
+        task_query_envelope = MessageEnvelope(
+            msg_content=query,
+            msg_header=MessageHeader(
+                message_id=verified.frame.message_id,
+                idempotency_key=verified.frame.idempotency_key,
+                from_agent_id=sender_id,
+                to_routing_path=receiver_agent_id,
+                response_routing_key=sender_id,
+                agent_signature="",
+                verified_issuer_kind="agent",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name=sender_id,
+                conversation_id=conversation_id,
+                requester_type=RequesterType.AGENT_REQUESTER,
+                is_response_requested=True,
+                peer_edge=runtime_peer_edge,
+            ),
+        )
+    elif purpose_type in {"input", "runtime_pause", "recovery_checkpoint"}:
         choices = _decode_choices_from_purpose(purpose)
         raw_mode = _optional_str(purpose, "choice_mode")
         choice_mode: Optional[Literal["single", "multiple"]] = (
@@ -1594,6 +2126,7 @@ def decode_agent_task_question(
         setup_need=setup_need,
         deadline=deadline,
         assumption=assumption,
+        peer_edge=dict(peer_edge) if isinstance(peer_edge, Mapping) else None,
     )
 
 
@@ -1608,8 +2141,9 @@ def build_task_answer_body(
     decision: Optional[str] = None,
     passed_on_from: Optional[str] = None,
     passed_on_message_id: Optional[str] = None,
+    peer_edge: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Build a schema-valid ``task.answer`` body for lead -> worker replies."""
+    """Build a schema-valid ``task.answer`` body for lead -> worker or peer -> peer replies."""
 
     body: dict[str, Any] = {
         "question_id": question_id.strip(),
@@ -1637,6 +2171,8 @@ def build_task_answer_body(
             "from": passed_on_from,
             "original_message_id": passed_on_message_id.strip(),
         }
+    if isinstance(peer_edge, Mapping):
+        body["peer_edge"] = sanitize_wire_peer_edge(peer_edge, swap_endpoints=False)
     if not any(field in body for field in ("text", "text_file", "selected_choice_ids", "decision", "attachments")):
         raise ValueError(
             "task.answer body requires at least one of text, text_file, selected_choice_ids, decision, or attachments"
@@ -1971,6 +2507,9 @@ __all__ = [
     "build_task_handback_body",
     "build_task_progress_body",
     "build_worker_result_report_body",
+    "build_trusted_peer_question_metadata_and_ledger_changes",
+    "cache_trusted_peer_question_metadata",
+    "clear_trusted_peer_question_cache_for_agent",
     "decode_agent_task_question",
     "decode_custody_confirmed",
     "decode_custody_moved",
@@ -1982,6 +2521,12 @@ __all__ = [
     "decode_task_handback",
     "decode_task_progress",
     "decode_task_report",
+    "load_trusted_peer_question_metadata",
+    "mark_trusted_peer_question_answered",
+    "mark_trusted_peer_question_closed",
+    "peer_question_retry_remaining_seconds",
+    "record_trusted_peer_question_retry_attempt",
+    "sanitize_wire_peer_edge",
     "sanitize_wire_tool_id",
     "validate_custody_window_for_connection_class",
     "verify_task_request_target",

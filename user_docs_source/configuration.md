@@ -1627,18 +1627,29 @@ conversation history crosses a clarity ceiling:
   strictly deterministic local compaction with no extra model calls, or
   `"noop"` to disable compaction.
 - `agent.conversation_compactor.options.workload_profile` (default `"chat"`):
-  selects the clarity watermark profile (`"chat"`, `"objective"`, or
-  `"coding"`). Smaller/local models compact around 24K–32K active history
-  tokens and frontier models around 40K–48K tokens unless overridden.
-  - **Automatic `"coding"` selection and override order:** `CodeWritingAgent`
-    and any non-lead agent definition declaring `workload_profile: coding`
-    automatically use `"coding"` when the team-wide setting stays at its
-    default `"chat"`. Explicit overrides take precedence in this order:
-    (1) per-agent `agent_types.<Type>.agent.conversation_compactor.options.workload_profile`
+  selects the domain clarity watermark profile (`"chat"`, `"objective"`,
+  `"coding"`, `"research"`, or `"operations"`). An optional `domain_profile`
+  key (and `CONTEXT_DOMAIN_PROFILE` environment variable) is accepted as a
+  forward-compatible alias and normalized into `workload_profile`. Smaller/local
+  models compact around 24K–32K active history tokens and frontier models
+  around 40K–48K tokens unless overridden.
+  - **Automatic specialist selection and override order:** Built-in specialists
+    and non-lead agent definitions declaring a `workload_profile` (or
+    `domain_profile`) automatically select their profile when the team-wide
+    setting stays at its default `"chat"`: `CodeWritingAgent` -> `"coding"`,
+    `WebResearchAgent` -> `"research"`, and `InternalImprovementAgent`,
+    `MemReviewAgent`, and `KnowledgeCuratorAgent` -> `"operations"`. Conversation
+    compactors use the agent's startup-resolved `workload_profile`, while
+    per-turn context assembly (`DefaultContextEngine`) dynamically selects
+    `"objective"` for unoverridden `"chat"` turns bound to an Objective and
+    inherits a handoff packet's `domain_profile` for delegated workers without
+    an explicit or definition profile. Explicit overrides take precedence in this
+    order: (1) per-agent
+    `agent_types.<Type>.agent.conversation_compactor.options.workload_profile`
     (for example setting `"chat"` under `agent_types.CodeWritingAgent` to opt
-    out), (2) the `CONTEXT_COMPACTION_WORKLOAD_PROFILE` environment variable,
+    out), (2) `CONTEXT_COMPACTION_WORKLOAD_PROFILE` / `CONTEXT_DOMAIN_PROFILE`,
     and (3) a non-default team-wide setting such as `"objective"`. Leaving the
-    team-wide setting at `"chat"` does not opt coding specialists out.
+    team-wide setting at `"chat"` does not opt specialists out.
   - **What `"coding"` enables:** In addition to coding compaction watermarks,
     coding turns append a bounded, pure-Python workspace/git and recent
     verification brief to Layer 4 (`CODING WORKSPACE STATE`, strictly within
@@ -1648,16 +1659,26 @@ conversation history crosses a clarity ceiling:
     `32000` tokens for models with windows above `64000`, and `30000` ->
     `18000` tokens for models at or below `64000`, leaving unseen tool results
     untouched and prompt-cache prefixes unchanged between batches).
-  - **Memory review scope for coding specialists:** `MemReviewAgent` post-turn,
-    pre-compaction, and stale-conversation enqueueing skip turns belonging to
-    non-lead coding specialists (`CodeWritingAgent` and definitions declaring
-    `workload_profile: coding`, including direct person-to-coder turns, without
-    consuming stale-conversation quota). This
-    skip follows the agent's specialist identity rather than the compactor
-    setting, so setting the team-wide compactor to `"coding"` does not silence
-    memory review for non-coding workers or TeamLead, and a per-agent
-    compaction opt-out changes compaction and clearing without re-enabling
-    memory review on coding specialists.
+  - **What `"research"` enables:** In addition to research compaction
+    watermarks, research turns append a bounded, pure-Python Layer-4 Research
+    Sources Brief (`<research_sources_brief read_only="true">`, up to 280
+    tokens within remaining headroom) summarizing sanitized URLs and queries
+    from `fn:web_research` and `crawl4ai_*` tools, the newest owner-scoped
+    active research artifacts with tool-matched inspectable paths
+    (`inspect_tool_result_artifact` manifest paths for offloaded tool results
+    under `state/tool_results` and `web_artifact_inspect` workspace-relative
+    paths for workspace research artifacts), current focus, resolved findings,
+    open unknowns, pending clarifications, and runtime budget pressure while
+    keeping Layers 1–3 byte-identical for prompt caching.
+  - **Interaction classes and personal memory review scope:** Runtime context
+    assembly separates interaction topology (`human_lead`, `lead_worker`,
+    `worker_peer`, `system_automation`) from the domain profile above. Only
+    verified interactive `human_lead` turns enter personal `MemReviewAgent`
+    review; `lead_worker` tasks (each running in an isolated `worker_conv_*`
+    thread seeded with a bounded `WorkerHandoffPacketV1`), `worker_peer`
+    exchanges, `system_automation` runs, and non-lead coding specialists skip
+    personal `MemReviewAgent` enqueueing without consuming stale-conversation
+    review quota.
 - `agent.conversation_compactor.options.max_active_history_tokens` /
   `target_active_history_tokens` (default `null`): optional explicit token
   ceiling and post-batch target; `null` derives both from the active model tier
@@ -2033,12 +2054,13 @@ Validate definitions before restart:
 
 Agent YAML lists the tools a type works with under `default_tools`, as tool
 catalog ids or tool set ids (`ua_definitions/agent_definitions/builtins.yaml`
-has examples); it cannot import arbitrary Python tools. Specialist definitions
-may also set an optional `workload_profile` field (`"chat"`, `"objective"`, or
-`"coding"`); setting `workload_profile: coding` on a team-defined coding
-specialist enables automatic `"coding"` profile selection (Layer-4 workspace
-state, batched stale tool-result clearing, and coding-worker memory review
-exclusion) unless an operator explicitly overrides that type under
+has examples); it cannot import arbitrary Python tools. Specialist definitions may also set an optional `workload_profile` field
+(`"chat"`, `"objective"`, `"coding"`, `"research"`, or `"operations"`; an
+optional `domain_profile` alias is accepted if it does not conflict with
+`workload_profile`). Declaring a specialist profile enables its automatic
+domain policy (for example `"coding"` Layer-4 workspace state and batched
+stale tool-result clearing, or `"research"` Layer-4 research sources brief)
+unless an operator explicitly overrides that type under
 `agent_types.<AgentType>`. With authorization on,
 `default_tools` only tell TeamLead what to give a new type, and the agent's
 tools follow the access it holds; with it off, they are the agent's tools. The

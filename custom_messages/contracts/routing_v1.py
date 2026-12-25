@@ -302,6 +302,15 @@ class MessageMeta(BaseModel):
             "Protocol 1 task.request (work.decisions_ahead)."
         ),
     )
+    peer_edge: SkipJsonSchema[Optional[Dict[str, Any]]] = Field(
+        default=None,
+        exclude=True,
+        description=(
+            "Transient runtime-only verified Protocol 1.3 peer_edge metadata derived from "
+            "signed peer task.question/task.answer frames or durable runtime peer-question records; "
+            "never persisted on wire/transfer schemas or model-supplied."
+        ),
+    )
 
     model_config = ConfigDict(extra="allow")
 

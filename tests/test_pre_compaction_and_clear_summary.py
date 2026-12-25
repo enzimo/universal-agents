@@ -132,6 +132,7 @@ def test_pre_compaction_hook_enqueues_bounded_deduplicated_review_and_fails_open
             thread=thread,
             turns_to_compact=turns_to_compact,
             memory_config=MEMORY_CONFIG,
+            is_team_lead=True,
             logger=log,
         )
         if ref is not None:
@@ -185,6 +186,7 @@ def test_pre_compaction_hook_enqueues_bounded_deduplicated_review_and_fails_open
         thread=thread,
         turns_to_compact=reloaded_turns[:4],
         memory_config=MEMORY_CONFIG,
+        is_team_lead=True,
         logger=log,
     )
     assert dup is None
@@ -214,6 +216,7 @@ def test_pre_compaction_hook_enqueues_bounded_deduplicated_review_and_fails_open
         thread=thread,
         turns_to_compact=all_turns[4:],
         memory_config=MEMORY_CONFIG,
+        is_team_lead=True,
         logger=log,
     )
     assert capped is None
@@ -503,6 +506,7 @@ def test_clear_summary_enforces_stale_digest_and_memreview_job_scoping(
         task_status="completed",
         memory_config=MEMORY_CONFIG,
         trigger="turn_cadence",
+        is_team_lead=True,
         allow_partial=True,
     )
     assert conv_job is not None
