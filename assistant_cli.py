@@ -9,6 +9,7 @@ import contextlib
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import functools
 from importlib import import_module
 import json
 import logging
@@ -134,6 +135,14 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "inject_collector_postgres_dsn": (
         "activity_collector.binary",
         "inject_collector_postgres_dsn",
+    ),
+    "MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION": (
+        "runtime_settings.upgrade_policy",
+        "MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION",
+    ),
+    "UnsupportedUpgradeVersionError": (
+        "runtime_settings.upgrade_policy",
+        "UnsupportedUpgradeVersionError",
     ),
     "inspect_instance_config_version": (
         "runtime_settings.instance_config",
@@ -2908,8 +2917,20 @@ def _resolve_onboarding_seed(args: argparse.Namespace) -> GatewayOnboardingSeed:
             print(f"Unable to use .env file from {source_env_file_path}: {exc}")
 
 
+def _raise_if_unsupported_instance_upgrade(status: Any) -> None:
+    if status.requires_intermediate_upgrade:
+        raise _lazy("UnsupportedUpgradeVersionError")(
+            config_kind="instance_config.yaml",
+            detected_version=status.detected_version,
+            min_supported_version=_lazy("MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION"),
+            latest_version=status.latest_version,
+            path=status.path,
+        )
+
+
 def _migrate_instance_config_interactive(config_path: str) -> None:
     status = _lazy("inspect_instance_config_version")(config_path)
+    _raise_if_unsupported_instance_upgrade(status)
     if not status.needs_migration:
         return
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -5588,6 +5609,7 @@ def _print_operation_levels(store: Any, records: list[Any]) -> None:
 
 def _migrate_config(config_path: str, *, assume_yes: bool) -> None:
     status = _lazy("inspect_instance_config_version")(config_path)
+    _raise_if_unsupported_instance_upgrade(status)
     print(f"Config: {status.path}")
     print(f"Detected schema_version: {status.detected_version}")
     print(f"Latest schema_version: {status.latest_version}")
@@ -6389,6 +6411,20 @@ _DEDICATED_PROCESS_COMMANDS: frozenset[str] = frozenset(
 )
 
 
+def _exit_cleanly_on_unsupported_upgrade(func: Callable[[], None]) -> Callable[[], None]:
+    @functools.wraps(func)
+    def _wrapped() -> None:
+        try:
+            func()
+        except ValueError as exc:
+            if isinstance(exc, _lazy("UnsupportedUpgradeVersionError")):
+                raise SystemExit(str(exc)) from exc
+            raise
+
+    return _wrapped
+
+
+@_exit_cleanly_on_unsupported_upgrade
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()

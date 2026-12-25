@@ -309,7 +309,7 @@ def test_launchers_refuse_plaintext_remote_nats_before_any_disk_change_without_l
         expected_setting = "NATS_URL"
 
     original_yaml = (
-        "schema_version: 12\n"
+        "schema_version: 17\n"
         f"instance_name: legacy-{launcher}-{source}\n"
         f"instance_root: {instance_root}\n"
         "team_id: team_ext\n"

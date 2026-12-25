@@ -189,6 +189,7 @@ class ConfigVersionStatus:
     directly_compatible_versions: tuple[int, ...]
     needs_migration: bool
     is_directly_compatible: bool
+    requires_intermediate_upgrade: bool = False
 
 
 @dataclass(frozen=True)
@@ -319,6 +320,9 @@ def inspect_config_version(path: str | Path) -> ConfigVersionStatus:
         directly_compatible_versions=tuple(sorted(DIRECTLY_COMPATIBLE_CONFIG_VERSIONS)),
         needs_migration=detected_version not in DIRECTLY_COMPATIBLE_CONFIG_VERSIONS,
         is_directly_compatible=detected_version in DIRECTLY_COMPATIBLE_CONFIG_VERSIONS,
+        requires_intermediate_upgrade=(
+            detected_version < MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION
+        ),
     )
 
 
