@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -175,6 +176,14 @@ def _discover_port_consumers() -> list[str]:
     return consumers
 
 
+def _mypy_command() -> list[str]:
+    """Prefer ``sys.executable -m mypy`` so relocated venvs do not rely on console-script shebangs."""
+    if importlib.util.find_spec("mypy") is not None:
+        return [sys.executable, "-m", "mypy"]
+    mypy_exe = Path(sys.executable).with_name("mypy")
+    return [str(mypy_exe) if mypy_exe.is_file() else "mypy"]
+
+
 def _check_consumers(mypy_cmd: list[str]) -> int:
     consumers = _discover_port_consumers()
     assert consumers, "Port-consumer auto-discovery found zero modules"
@@ -221,7 +230,7 @@ def _check_consumers(mypy_cmd: list[str]) -> int:
 
 
 def main() -> int:
-    mypy_cmd = [sys.executable, "-m", "mypy"]
+    mypy_cmd = _mypy_command()
     strict_cmd = [
         *mypy_cmd,
         "--strict",
