@@ -463,7 +463,13 @@ class WorkspaceAuthSupport:
         )
 
     def default_session_key(self, owner: str) -> str | None:
-        """Return the owner's most recent existing Web Chat thread without creating one."""
+        """Return the owner's most recent existing Web Chat thread without creating one.
+
+        Checks active Web Chat threads first; if none exist, falls back to the
+        owner's newest ordinary archived Web Chat thread so archiving the last
+        open thread never makes Objectives or Tasks appear removed. Returns None
+        only when the owner has neither.
+        """
 
         threads = self.application.sessions.list_web_chat_threads(
             owner_canonical_user_id=owner,
@@ -474,6 +480,19 @@ class WorkspaceAuthSupport:
             candidate = str(getattr(thread, "session_key", "") or "").strip()
             if candidate and self._is_owned_web_chat_session(owner, candidate):
                 return candidate
+        list_archived = getattr(
+            self.application.sessions, "list_archived_web_chat_threads", None
+        )
+        if callable(list_archived):
+            archived, _ = list_archived(
+                owner_canonical_user_id=owner,
+                limit=1,
+                include_last_message=False,
+            )
+            for thread in archived:
+                candidate = str(getattr(thread, "session_key", "") or "").strip()
+                if candidate and self._is_owned_web_chat_session(owner, candidate):
+                    return candidate
         return None
 
     def permission_api_context(

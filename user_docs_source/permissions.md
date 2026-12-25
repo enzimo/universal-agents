@@ -2631,6 +2631,17 @@ documented exception to the browser-only Access Inbox rule:
   bearer sessions. Host joins, federation, team links, Access Map writes, and
   grant revocation remain browser-only under `/api/web-chat/*` and continue to
   refuse token headers with HTTP 403.
+- Bearer sessions can also inspect and manage only that user's own Web Chat
+  threads (list active or ordinary archived threads, create, rename, pin,
+  snooze/dismiss, archive, restore, read messages, follow live progress,
+  download Web Chat attachments, and chat with `referenced_conversation_ids`
+  restricted to that user's own conversations), as well as read Objective
+  tracking fields (dates, needs, measurements, and conversational proposals)
+  and run Objective/Task controls. Answering an Objective proposal happens via
+  a normal chat message and never decides an Access Inbox request.
+- The `capabilities` object returned by `POST /api/workspace/auth` and
+  `GET /api/workspace/session` describes what the server supports and never
+  grants permission.
 - Every Inbox decision submitted through `/api/workspace/*` is tagged with
   `source=workspace_api` in gateway audit logs, and underlying Web Chat token
   revocation invalidates derived bearer sessions.

@@ -873,7 +873,7 @@ class WorkspaceEventBroker:
                     )
                 )
             else:
-                # No active Web Chat thread -> clear cached objectives without fabricating a session (C01/F8).
+                # No existing Web Chat thread (active or archived) -> clear cached objectives without fabricating a session (C01/F8/C42).
                 snapshot.objectives = {}
                 snapshot.succeeded_domains.add(DOMAIN_OBJECTIVES)
         if DOMAIN_TASKS in due_domains and not default_session_failed:
@@ -890,7 +890,7 @@ class WorkspaceEventBroker:
                     )
                 )
             else:
-                # No active Web Chat thread -> clear cached tasks without fabricating a session (C01/F8).
+                # No existing Web Chat thread (active or archived) -> clear cached tasks without fabricating a session (C01/F8/C42).
                 snapshot.tasks_by_agent = {}
                 snapshot.succeeded_domains.add(DOMAIN_TASKS)
 

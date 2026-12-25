@@ -246,6 +246,11 @@ def _decode_archived_thread_cursor(cursor: str | None) -> tuple[str, str] | None
         or _ARCHIVED_CURSOR_CONTROL_CHAR_RE.search(session_key)
     ):
         raise ArchivedThreadCursorError("Archived thread cursor values are invalid.")
+    try:
+        updated_at.encode("utf-8")
+        session_key.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ArchivedThreadCursorError("Archived thread cursor values are invalid.") from exc
     return updated_at, session_key
 # A failure to read who works on a person's threads is logged at most this often per person (``_with_agents``).
 AGENTS_FAILURE_LOG_SECONDS = 60.0
