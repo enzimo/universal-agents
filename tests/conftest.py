@@ -40,6 +40,11 @@ _sqlite_connection.SQLITE_SYNCHRONOUS = "NORMAL"
 # immediately instead of drifting silently (Phase 1.5 / C02).
 os.environ.setdefault("UA_VERIFY_SINGLE_TASK_SAVES", "1")
 
+# Never block pytest indefinitely on the port-18090 upgrade-required login splash
+# screen if a test fixture ever drifts below the supported schema floor; tests
+# that explicitly exercise the splash server pass env={} or invoke it directly.
+os.environ.setdefault("TEAM_FAIL_FAST_ON_UNSUPPORTED_UPGRADE", "1")
+
 
 _CHECKOUT_ENTRIES_AT_START: set[str] = set()
 
