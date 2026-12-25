@@ -11135,9 +11135,11 @@ direct database connections or widening trust boundaries:
   caller's default model and disabling prompt caching with
   `clone_model_without_cache_config`), invokes Strands through
   `invoke_with_tool_stop` on a child `ToolStopHandle` linked to the caller's
-  stop signal, enforces hard step/tool-call/token/timeout/summary caps from
-  real Strands per-step usage metadata (reserving the final step for a compact
-  cited summary or returning `status="partial"`), refuses recursion via a
+  stop signal, enforces hard step/tool-call/timeout/summary caps and a token
+  budget with an 85% wrap-up threshold from real Strands per-step usage
+  metadata (reserving ~15% and the final step for a compact cited summary, so
+  the final summary step can exceed the nominal token budget by up to one step,
+  or returning `status="partial"`), refuses recursion via a
   `ContextVar` guard, surfaces `readonly_subagent_usage` in turn telemetry
   metadata, and classifies inner calls consistently with `run_tool_script`
   while flushing durable external-content taint in `finally:` via

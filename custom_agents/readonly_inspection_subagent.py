@@ -610,9 +610,10 @@ class _ReadonlyProxyTool(AgentTool):
             + session.last_step_input_tokens
             + session.pending_step_result_tokens
         )
+        token_wrapup_threshold = int(session.limits.max_total_tokens * _TOKEN_WRAPUP_RATIO)
         if (
             session.run.steps >= session.limits.max_steps - 1
-            or projected_after_result >= session.limits.max_total_tokens
+            or projected_after_result >= token_wrapup_threshold
         ):
             rendered_text = (
                 rendered_text
