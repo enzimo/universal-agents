@@ -47,8 +47,6 @@ from ua_kernel.storage_backends import (
 )
 from default_values import AGENT_DEFAULTS, STORAGE_DEFAULTS
 from config_loader import (
-    MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION,
-    UnsupportedUpgradeVersionError,
     apply_runtime_default_overrides,
     inspect_config_version,
     migrate_config_file,
@@ -68,6 +66,10 @@ from custom_agents.agent_requests import configure_process_host
 from access_control.caller_tokens import CALLER_MANAGER, agent_caller_label, with_own_caller_token
 from runtime_settings.access_cutover import obsolete_binding_data, obsolete_binding_message
 from runtime_settings.legacy_layout import legacy_layout_message, legacy_layout_moves
+from runtime_settings.upgrade_policy import (
+    MIN_UPGRADEABLE_CONFIG_SCHEMA_VERSION,
+    UnsupportedUpgradeVersionError,
+)
 from env_secrets import materialize_secret_file_envs
 from runtime_hosting.process_run import adopt_process_run
 from storage.config import StorageSettings, resolve_storage_settings
