@@ -195,7 +195,7 @@ async def test_protocol1_agent_bridge_reports_own_receivers_but_not_gone_agent_d
             strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
         ),
         team_comms=SimpleNamespace(nats_adapter=adapter),
-        stores=AgentStoreRegistry(memory_graph_degraded_reason=""),
+        stores=AgentStoreRegistry(),
         protocol1=AgentProtocol1Collaborators(),
         worker_pool_state=AgentWorkerPoolState(),
         runtime_housekeeping=AgentRuntimeHousekeepingState(),

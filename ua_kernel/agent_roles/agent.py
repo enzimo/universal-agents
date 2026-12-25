@@ -78,7 +78,6 @@ class AgentStores(Protocol):
     memory_review_store: Any
     pinned_memory_repository: Any
     knowledge_repository: Any
-    memory_graph_repository: Any
 
 
 class PendingWorkState(Protocol):

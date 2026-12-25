@@ -86,10 +86,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "apply_onboarding_template": ("assistant_gateway.onboarding_engine", "apply_onboarding_template"),
     "apply_sealbox_cli_env": ("secure_tool_broker.sealbox_runtime", "apply_sealbox_cli_env"),
     "bootstrap_instance": ("assistant_gateway.bootstrap", "bootstrap_instance"),
-    "build_embedding_profile_spec": (
-        "custom_agents.memory_graph_embedding_profile_runtime",
-        "build_embedding_profile_spec",
-    ),
     "build_interactive_app_catalog": (
         "assistant_gateway.interactive_apps.catalog",
         "build_interactive_app_catalog",
@@ -113,10 +109,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "configure_broker_credential_environment": (
         "secure_tool_broker.credential_state",
         "configure_broker_credential_environment",
-    ),
-    "create_memory_graph_repository": (
-        "storage.memory_graph_repository",
-        "create_memory_graph_repository",
     ),
     "create_objective_repository": ("storage.objective_repository", "create_objective_repository"),
     "default_instance_root": ("assistant_gateway.onboarding_engine", "default_instance_root"),
@@ -146,10 +138,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "inspect_instance_config_version": (
         "runtime_settings.instance_config",
         "inspect_instance_config_version",
-    ),
-    "inspect_memory_graph_embedding_profile": (
-        "custom_agents.memory_graph_embedding_profile_runtime",
-        "inspect_memory_graph_embedding_profile",
     ),
     "launch_env_file_for": ("assistant_gateway.onboarding_engine", "launch_env_file_for"),
     "load_base_onboarding_template": (
@@ -1384,39 +1372,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     deliver.add_argument(
         "--env", default=None, help="Optional .env file to load before connecting"
-    )
-
-    memory_graph_status = subparsers.add_parser(
-        "memory-graph-embedding-status",
-        help="Inspect configured vs stored memory-graph embedding profiles",
-    )
-    memory_graph_status.add_argument(
-        "--config", required=False, default=None, help="Path to instance_config.yaml"
-    )
-    memory_graph_status.add_argument(
-        "--env", default=None, help="Optional .env file to load before connecting"
-    )
-
-    memory_graph_reset = subparsers.add_parser(
-        "memory-graph-embedding-reset",
-        help="Reset stored memory-graph embedding state after a provider/model change",
-    )
-    memory_graph_reset.add_argument(
-        "--config", required=False, default=None, help="Path to instance_config.yaml"
-    )
-    memory_graph_reset.add_argument(
-        "--env", default=None, help="Optional .env file to load before connecting"
-    )
-    reset_group = memory_graph_reset.add_mutually_exclusive_group(required=True)
-    reset_group.add_argument(
-        "--archive",
-        action="store_true",
-        help="Archive the active embedding profile and clear live graph embeddings",
-    )
-    reset_group.add_argument(
-        "--purge",
-        action="store_true",
-        help="Delete all stored graph embeddings and profile history",
     )
 
     codex_status = subparsers.add_parser(
@@ -2819,16 +2774,6 @@ def _consume_headless_startup_notices() -> list[str]:
     )
 
 
-def _load_memory_graph_repository(
-    config_path: str,
-    *,
-    env_path: str | None = None,
-) -> tuple[GatewayInstanceConfig, Any]:
-    config = _load_gateway_instance_config(config_path, env_path=env_path)
-    storage_settings = config.resolve_manager_storage_settings(env=os.environ)
-    return config, _lazy("create_memory_graph_repository")(storage_settings, logger=logger)
-
-
 def _load_objective_repository(
     config_path: str,
     *,
@@ -2853,17 +2798,6 @@ def _resolve_objective_owner_agent_id(
             "Objective commands require a configured manager team/type or --owner-agent-id."
         )
     return resolved
-
-
-def _current_embedding_profile_spec(config: GatewayInstanceConfig) -> dict[str, Any]:
-    return _lazy("build_embedding_profile_spec")(
-        {
-            "provider": config.embedding.provider or _lazy("EMBEDDING_DEFAULTS").provider.value,
-            "model_id": config.embedding.model_id,
-            "api_base": config.embedding.api_base,
-            "dimensions": config.embedding.dimensions,
-        }
-    ).to_dict()
 
 
 def _prompt_optional_path(
@@ -5202,66 +5136,6 @@ async def _deliver_pending(config_path: str, *, env_path: str | None = None) -> 
         await gateway.application.release_due_deliveries()
 
 
-def _memory_graph_embedding_status(
-    config_path: str, *, env_path: str | None = None
-) -> None:
-    config, repository = _load_memory_graph_repository(config_path, env_path=env_path)
-    report = _lazy("inspect_memory_graph_embedding_profile")(
-        repository=repository,
-        profile_spec=_lazy("build_embedding_profile_spec")(
-            _current_embedding_profile_spec(config)
-        ),
-    )
-    print(json.dumps(report, indent=2, sort_keys=True))
-
-
-def _memory_graph_embedding_reset(
-    config_path: str,
-    *,
-    env_path: str | None = None,
-    archive: bool,
-    purge: bool,
-) -> None:
-    _ = purge  # argparse mutual exclusion is already enforced
-    _, repository = _load_memory_graph_repository(config_path, env_path=env_path)
-    if archive:
-        counts_before = repository.count_graph_embedding_rows()
-        archived = repository.archive_active_embedding_profile(
-            metadata={"row_counts_at_archive": counts_before}
-        )
-        cleared = repository.purge_graph_embeddings()
-        payload = {
-            "action": "archive",
-            "archived_profile": {
-                "embedding_profile_id": archived.embedding_profile_id,
-                "provider": archived.provider,
-                "model_id": archived.model_id,
-                "api_base": archived.api_base,
-                "dimensions": archived.dimensions,
-                "archived_at": archived.archived_at,
-            }
-            if archived is not None
-            else None,
-            "cleared_rows": cleared,
-        }
-        print(json.dumps(payload, indent=2, sort_keys=True))
-        return
-
-    cleared = repository.purge_graph_embeddings()
-    repository.purge_embedding_profiles()
-    print(
-        json.dumps(
-            {
-                "action": "purge",
-                "cleared_rows": cleared,
-                "profiles_removed": True,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-    )
-
-
 def _access_list(args: argparse.Namespace, config: Any, service: Any) -> None:
     from access_control.operator_commands import describe_grant, grant_matches, list_grants
 
@@ -6788,19 +6662,6 @@ def main() -> None:
             _deliver_pending(
                 _ensure_instance_config_ready(args.config), env_path=args.env
             )
-        )
-        return
-    if args.command == "memory-graph-embedding-status":
-        _memory_graph_embedding_status(
-            _ensure_instance_config_ready(args.config), env_path=args.env
-        )
-        return
-    if args.command == "memory-graph-embedding-reset":
-        _memory_graph_embedding_reset(
-            _ensure_instance_config_ready(args.config),
-            env_path=args.env,
-            archive=bool(args.archive),
-            purge=bool(args.purge),
         )
         return
     raise SystemExit(f"Unhandled command: {args.command}")

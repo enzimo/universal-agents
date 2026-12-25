@@ -73,7 +73,7 @@ def test_build_instance_env_defaults_uses_instance_runtime_paths(
     assert env_defaults["NATS_NAME"] == "team-test"
     assert env_defaults["DEFAULT_TEAM_ID"] == "team_test"
     assert env_defaults["DEFAULT_REQUEST_TIMEZONE"] == "America/Phoenix"
-    assert env_defaults["MEMORY_GRAPH_ENABLED"] == "false"
+    assert "MEMORY_GRAPH_ENABLED" not in env_defaults
     assert env_defaults["ACTIVITY_COLLECTOR_BASE_URL"] == "http://127.0.0.1:8765"
     assert env_defaults["XAI_OAUTH_BASE_URL"] == "https://api.x.ai/v1"
     assert env_defaults["XAI_OAUTH_AUTH_STORE_PATH"] == "auth/custom_xai.json"

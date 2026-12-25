@@ -77,7 +77,7 @@ class NotAModelAnswer(ValueError):
 
 
 class ConnectionPurpose(StrEnum):
-    """What the endpoint is used for: model turns, or embeddings for memory search."""
+    """What the endpoint is used for: model turns, or optional embedding service calls."""
 
     CHAT = "chat"
     EMBEDDING = "embedding"

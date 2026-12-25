@@ -1552,7 +1552,6 @@ _ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS: frozenset[tuple[str, str, int]] = frozen
         ("storage.gateway_state_repository", "DELETE", 3),
         ("storage.gateway_state_repository", "UPDATE", 1),
         ("storage.knowledge_repository", "INSERT", 1),
-        ("storage.memory_graph_repository", "UPDATE", 1),
         ("storage.thread_record_sql", "DELETE", 1),
         ("storage.work_ledger_sql", "DELETE", 1),
     }
@@ -5510,8 +5509,6 @@ _PHASE3A_ALL_PRIVATE_NAMES: frozenset[str] = frozenset(
         "_local_team_runtime",
         "_logger",
         "_mcp_server_failures",
-        "_memory_graph_degraded_reason",
-        "_memory_graph_repository",
         "_memory_review_store",
         "_new_strands_parts",
         "_notify_context_after_turn",

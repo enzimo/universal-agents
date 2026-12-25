@@ -541,7 +541,6 @@ def test_adopted_twin_repositories_preserve_connection_settings_and_gateway_mro(
     )
     from storage.heartbeat_repository import PostgresHeartbeatRepository, SqliteHeartbeatRepository
     from storage.knowledge_repository import PostgresKnowledgeRepository, SqliteKnowledgeRepository
-    from storage.memory_graph_repository import PostgresMemoryGraphRepository, SqliteMemoryGraphRepository
     from storage.memory_review_repository import PostgresMemoryReviewRepository, SqliteMemoryReviewRepository
     from storage.objective_repository import PostgresObjectiveRepository, SqliteObjectiveRepository
     from storage.objective_work_repository import PostgresObjectiveWorkRepository, SqliteObjectiveWorkRepository
@@ -572,7 +571,6 @@ def test_adopted_twin_repositories_preserve_connection_settings_and_gateway_mro(
         (SqliteConversationRepository, sqlite3.Row, True),
         (SqliteObjectiveRepository, None, False),
         (SqliteKnowledgeRepository, sqlite3.Row, False),
-        (SqliteMemoryGraphRepository, None, False),  # custom _connect passes row_factory=sqlite3.Row & sqlite_module
         (SqliteGatewayStateRepository, sqlite3.Row, False),
         (SqliteRuntimeStateRepository, None, True),
         (SqliteTaskArchiveRepository, None, False),
@@ -597,7 +595,6 @@ def test_adopted_twin_repositories_preserve_connection_settings_and_gateway_mro(
         (PostgresConversationRepository, CONVERSATION_TAG_WRITE_LOCK_KEY),
         (PostgresObjectiveRepository, None),
         (PostgresKnowledgeRepository, None),
-        (PostgresMemoryGraphRepository, None),
         (PostgresGatewayStateRepository, None),
         (PostgresRuntimeStateRepository, None),
         (PostgresTaskArchiveRepository, None),

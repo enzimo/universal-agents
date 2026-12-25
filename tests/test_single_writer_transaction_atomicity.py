@@ -1205,7 +1205,6 @@ def test_table_parameter_helpers_refuse_foreign_tables_at_runtime(tmp_path: Path
     """Own-table helpers taking a table parameter refuse foreign tables at runtime."""
 
     from storage.execution_control_repository import SqliteExecutionControlRepository
-    from storage.memory_graph_repository import SqliteMemoryGraphRepository
 
     exec_repo = SqliteExecutionControlRepository(str(tmp_path / "exec.db"))
     with pytest.raises(ValueError, match="not an allowed immutable execution table"):
@@ -1216,8 +1215,3 @@ def test_table_parameter_helpers_refuse_foreign_tables_at_runtime(tmp_path: Path
             model=None,  # type: ignore[arg-type]
             model_type=object,  # type: ignore[arg-type]
         )
-
-    mg_repo = SqliteMemoryGraphRepository(str(tmp_path / "mg.db"), vector_enabled=False)
-    with connect_sqlite(str(tmp_path / "mg.db")) as conn:
-        with pytest.raises(ValueError, match="not an allowed memory graph migration table"):
-            mg_repo._rename_or_copy_column(conn, "objectives", "old_col", "new_col", "TEXT")

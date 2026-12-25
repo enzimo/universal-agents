@@ -59,15 +59,14 @@ def test_repository_scopes_release_descriptors_without_collection(tmp_path):
 
 
 class _DriverOperationalError(Exception):
-    """A driver's own error class, unrelated to the standard library's, as ``pysqlite3``'s is."""
+    """A driver's own error class, unrelated to the standard library's ``sqlite3.OperationalError``."""
 
 
 def test_a_column_another_process_added_first_is_kept_when_the_driver_has_its_own_error_class(caplog):
-    """Memory graphs on macOS use ``pysqlite3``, whose ``OperationalError`` is not ``sqlite3.OperationalError``.
+    """``ensure_sqlite_column`` catches ``conn.OperationalError`` rather than hardcoding ``sqlite3.OperationalError``.
 
-    Catching the standard library's class let the duplicate column error of a
-    process that lost the race stop its start. CI has no ``pysqlite3``, so this
-    driver is a stand-in.
+    Verify that a connection whose driver defines a distinct error class still
+    treats a concurrent duplicate-column race cleanly.
     """
 
     class _Rows:

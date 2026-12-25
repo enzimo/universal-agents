@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 
@@ -19,10 +19,10 @@ from assistant_gateway.storage_usage import (
     TEAM_STALE_FINDING_ID,
     TEAM_SUMMARY_FINDING_ID,
     StorageUsageNotices,
+    TeamStoredData,
     team_usage_notice_id,
 )
 from custom_agents.storage_usage_runtime import (
-    _memory_graph_text_bytes,
     measure_team_manager_side,
     record_manager_usage,
 )
@@ -34,22 +34,17 @@ from ua_kernel.knowledge.vocabulary import ActorKind
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
-from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
+from storage.config import SqliteStorageSettings, StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
-from storage.memory_graph_repository import create_memory_graph_repository
 from storage.person_storage_usage_repository import (
     AGENTS_WORKSPACE,
     FOLDER,
-    MEMORY_GRAPH,
     TEAM_KNOWLEDGE,
     TEAM_WORKSPACE,
     Announcement,
     PersonStorageUsageRepository,
     StorageSide,
 )
-from storage.postgres_connection import DatabaseRow
-from storage.read_only import repositories_are_read_only
 from tests.knowledge_support import BACKENDS, knowledge_storage
 from custom_agents.agent_runtime_state import AgentStoreRegistry
 
@@ -71,24 +66,24 @@ def test_team_storage_usage_repository_persists_bigint_and_preserves_watermark(b
         big = 6 * GIGABYTE
         store.record_team_usage(
             TEAM,
-            {TEAM_KNOWLEDGE: big, MEMORY_GRAPH: 500, TEAM_WORKSPACE: 100, AGENTS_WORKSPACE: 400},
+            {TEAM_KNOWLEDGE: big, TEAM_WORKSPACE: 100, AGENTS_WORKSPACE: 400},
             measured_at=NOW,
         )
         row = store.team_usage(TEAM)
         assert row is not None
-        assert row.total == big + 1000
+        assert row.total == big + 500
         assert row.announcement == Announcement(0, 0)
 
         assert store.record_team_announcement(TEAM, Announcement(5 * GIGABYTE, 1)) is True
         # Re-recording team usage updates bytes and measured_at while preserving announcement watermark.
         store.record_team_usage(
             TEAM,
-            {TEAM_KNOWLEDGE: big + 200, MEMORY_GRAPH: 500, TEAM_WORKSPACE: 100, AGENTS_WORKSPACE: 400},
+            {TEAM_KNOWLEDGE: big + 200, TEAM_WORKSPACE: 100, AGENTS_WORKSPACE: 400},
             measured_at=NOW + timedelta(days=1),
         )
         refreshed = store.team_usage(TEAM)
         assert refreshed is not None
-        assert refreshed.total == big + 1200
+        assert refreshed.total == big + 700
         assert refreshed.announcement == Announcement(5 * GIGABYTE, 1)
 
         with pytest.raises(ValueError, match="does not measure"):
@@ -97,7 +92,7 @@ def test_team_storage_usage_repository_persists_bigint_and_preserves_watermark(b
             store.record_team_usage(TEAM, {TEAM_KNOWLEDGE: -5}, measured_at=NOW)
 
 
-def test_measure_team_manager_side_counts_all_four_categories_without_following_symlinks(
+def test_measure_team_manager_side_counts_all_three_categories_without_following_symlinks(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     layout = InstanceLayout.at(tmp_path / "instance")
@@ -110,21 +105,7 @@ def test_measure_team_manager_side_counts_all_four_categories_without_following_
     kb_svc.write(actor, "team/handbook", DraftInput(title="Handbook", body=WIDE), base_revision=0)
     kb_svc.write(actor, "personal/diary", DraftInput(title="Diary", body="secret " * 500), base_revision=0)
 
-    # 2. Memory graph (memory_episodes + memory_claims).
-    create_memory_graph_repository(storage)
-    with sqlite3.connect(str(layout.task_database_path)) as conn:
-        conn.execute(
-            """
-            INSERT INTO memory_episodes (
-                episode_id, subject_id, source_kind, request_text, final_answer_text,
-                event_time, created_at, updated_at
-            ) VALUES ('ep_1', 'team', 'chat', ?, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
-            """,
-            (WIDE, "answer"),
-        )
-        conn.commit()
-
-    # 3. workspaces/team and workspaces/agents with real files AND symlinks to large external files.
+    # 2. workspaces/team and workspaces/agents with real files AND symlinks to large external files.
     outside = tmp_path / "outside_secret_blob.bin"
     outside.write_bytes(b"Z" * 50_000)
     layout.team_dir.mkdir(parents=True, exist_ok=True)
@@ -138,9 +119,9 @@ def test_measure_team_manager_side_counts_all_four_categories_without_following_
 
     assert measured[TEAM_KNOWLEDGE] == kb_repo.team_knowledge_text_bytes(team_id=TEAM)
     assert measured[TEAM_KNOWLEDGE] > 0
-    assert measured[MEMORY_GRAPH] == len(WIDE.encode("utf-8")) + len(b"answer")
     assert measured[TEAM_WORKSPACE] == 123
     assert measured[AGENTS_WORKSPACE] == 456
+    assert set(measured) == {TEAM_KNOWLEDGE, TEAM_WORKSPACE, AGENTS_WORKSPACE}
 
     # A symlink replacing workspaces/team itself counts 0 and logs a warning without following it.
     (layout.team_dir / "doc.txt").unlink()
@@ -170,7 +151,7 @@ def test_measure_team_manager_side_and_record_manager_usage_do_not_create_tables
     storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(layout.task_database_path)))
 
     measured = measure_team_manager_side(team_id=TEAM, storage_settings=storage, layout=layout)
-    assert measured == {TEAM_KNOWLEDGE: 0, MEMORY_GRAPH: 0, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0}
+    assert measured == {TEAM_KNOWLEDGE: 0, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0}
 
     with sqlite3.connect(str(layout.task_database_path)) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -248,7 +229,7 @@ def test_team_step_notices_crossing_watermark_reset_off_independence_and_stale_s
     # 1. Below 5 GB -> no notice.
     usage_repo.record_team_usage(
         TEAM,
-        {TEAM_KNOWLEDGE: 2 * GIGABYTE, MEMORY_GRAPH: 1 * GIGABYTE, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
+        {TEAM_KNOWLEDGE: 3 * GIGABYTE, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
         measured_at=clock[0],
     )
     assert loop.check() == 0
@@ -257,8 +238,7 @@ def test_team_step_notices_crossing_watermark_reset_off_independence_and_stale_s
     usage_repo.record_team_usage(
         TEAM,
         {
-            TEAM_KNOWLEDGE: 3 * GIGABYTE,
-            MEMORY_GRAPH: 2 * GIGABYTE,
+            TEAM_KNOWLEDGE: 5 * GIGABYTE,
             TEAM_WORKSPACE: 600_000_000,
             AGENTS_WORKSPACE: 400_000_000,
         },
@@ -273,13 +253,13 @@ def test_team_step_notices_crossing_watermark_reset_off_independence_and_stale_s
     assert notices[0].recipient_roles == ("admin",)
     assert notices[0].recipient_person_id is None
     assert notices[0].title == "Team-owned stored data passed 5 GB"
-    assert "Team knowledge pages and revisions: 3 GB" in notices[0].summary
-    assert "Memory graph (memory_* tables): 2 GB" in notices[0].summary
+    assert "Team knowledge pages and revisions: 5 GB" in notices[0].summary
+    assert "Memory graph" not in notices[0].summary
 
     # 3. Drop below 5 GB -> lowers watermark without emitting a notice.
     usage_repo.record_team_usage(
         TEAM,
-        {TEAM_KNOWLEDGE: 2 * GIGABYTE, MEMORY_GRAPH: 1 * GIGABYTE, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
+        {TEAM_KNOWLEDGE: 3 * GIGABYTE, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
         measured_at=clock[0],
     )
     assert loop.check() == 0
@@ -289,7 +269,7 @@ def test_team_step_notices_crossing_watermark_reset_off_independence_and_stale_s
     # 4. Re-cross 5 GB -> emits a NEW notice with announcement number 2.
     usage_repo.record_team_usage(
         TEAM,
-        {TEAM_KNOWLEDGE: 5 * GIGABYTE + 100, MEMORY_GRAPH: 0, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
+        {TEAM_KNOWLEDGE: 5 * GIGABYTE + 100, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
         measured_at=clock[0],
     )
     assert loop.check() == 1
@@ -299,7 +279,7 @@ def test_team_step_notices_crossing_watermark_reset_off_independence_and_stale_s
     loop.team_step_gb = 0
     usage_repo.record_team_usage(
         TEAM,
-        {TEAM_KNOWLEDGE: 20 * GIGABYTE, MEMORY_GRAPH: 0, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
+        {TEAM_KNOWLEDGE: 20 * GIGABYTE, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
         measured_at=clock[0],
     )
     assert loop.check() == 0
@@ -340,7 +320,6 @@ def test_status_page_displays_team_storage_breakdown(tmp_path: Path) -> None:
         TEAM,
         {
             TEAM_KNOWLEDGE: 1_200_000_000,
-            MEMORY_GRAPH: 800_000_000,
             TEAM_WORKSPACE: 500_000_000,
             AGENTS_WORKSPACE: 100_000_000,
         },
@@ -382,66 +361,51 @@ def test_status_page_displays_team_storage_breakdown(tmp_path: Path) -> None:
     assert TEAM_SUMMARY_FINDING_ID in by_id
     summary_finding = by_id[TEAM_SUMMARY_FINDING_ID]
     assert summary_finding.severity is StatusSeverity.NOTE
-    assert "2.6 GB" in summary_finding.title
+    assert "1.8 GB" in summary_finding.title
     assert "Team knowledge pages and revisions: 1.2 GB" in summary_finding.details
-    assert "Memory graph (memory_* tables): 800 MB" in summary_finding.details
+    assert "Memory graph" not in summary_finding.details
     assert "Team workspace (workspaces/team): 500 MB" in summary_finding.details
     assert "Agents workspace (workspaces/agents): 100 MB" in summary_finding.details
 
 
-def test_memory_graph_text_bytes_postgres_read_only_and_42p01_rollback() -> None:
-    """F6: Postgres memory_* scan enforces read_only_repositories, uses octet_length, and rolls back 42P01."""
-
-    class _MissingTableError(Exception):
-        sqlstate = "42P01"
-
-    class _FakeCursor:
-        def __init__(self, row: DatabaseRow) -> None:
-            self._row = row
-
-        def fetchone(self) -> DatabaseRow:
-            return self._row
-
-    executed_sql: list[str] = []
-    rollbacks = {"count": 0}
-    closed = {"done": False}
-    aborted = {"state": False}
-    read_only_seen: list[bool] = []
-
-    class _FakePgConn:
-        def execute(self, sql: str):
-            if aborted["state"]:
-                raise RuntimeError("25P02: current transaction is aborted")
-            executed_sql.append(sql)
-            if "FROM memory_entities" in sql:
-                aborted["state"] = True
-                raise _MissingTableError('relation "memory_entities" does not exist')
-            return _FakeCursor(DatabaseRow(["total"], (100,)))
-
-        def rollback(self) -> None:
-            rollbacks["count"] += 1
-            aborted["state"] = False
-
-        def close(self) -> None:
-            closed["done"] = True
-
-    def fake_connect(dsn: str):
-        read_only_seen.append(repositories_are_read_only())
-        return _FakePgConn()
-
-    pg_settings = StorageSettings(
-        backend=STORAGE_BACKEND_POSTGRES,
-        postgres=PostgresStorageSettings(dsn="postgresql://user:pass@localhost/ua"),
+def test_pre_upgrade_team_storage_usage_row_with_legacy_memory_graph_key_reads_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Upgraded 0.10.x team_storage_usage rows carrying a legacy memory_graph key stay readable and preserve watermarks."""
+    storage = _storage(tmp_path, "upgraded_usage.db")
+    usage_repo = PersonStorageUsageRepository(storage)
+    with sqlite3.connect(str(storage.sqlite_path)) as conn:
+        conn.execute(
+            "INSERT INTO team_storage_usage "
+            "(schema_version, team_id, bytes_json, total_bytes, measured_at, announced_step_bytes, announcements) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?)",
+            (
+                TEAM,
+                json.dumps(
+                    {
+                        TEAM_KNOWLEDGE: 1_000_000_000,
+                        "memory_graph": 800_000_000,
+                        TEAM_WORKSPACE: 200_000_000,
+                        AGENTS_WORKSPACE: 100_000_000,
+                    }
+                ),
+                2_100_000_000,
+                NOW.isoformat(),
+                5 * GIGABYTE,
+                1,
+            ),
+        )
+        conn.commit()
+    row = usage_repo.team_usage(TEAM)
+    assert row is not None
+    assert row.announcement == Announcement(5 * GIGABYTE, 1)
+    stored = TeamStoredData.of(row.bytes_by_kind)
+    assert stored == TeamStoredData(
+        team_knowledge=1_000_000_000,
+        team_workspace=200_000_000,
+        agents_workspace=100_000_000,
     )
-    with patch("custom_agents.storage_usage_runtime.connect_postgres", side_effect=fake_connect):
-        total = _memory_graph_text_bytes(pg_settings)
-
-    assert read_only_seen == [True]
-    assert rollbacks["count"] == 1
-    assert closed["done"] is True
-    assert all("octet_length(" in sql for sql in executed_sql)
-    # 7 memory_* tables minus 1 missing table = 6 tables * 100 bytes each.
-    assert total == 600
+    assert stored.total == 1_300_000_000
 
 
 def test_team_step_gb_zero_independent_of_person_step_gb_positive(
@@ -465,7 +429,7 @@ def test_team_step_gb_zero_independent_of_person_step_gb_positive(
     usage_repo.record_side(TEAM, StorageSide.MANAGER, {"usr_alice": {FOLDER: 6 * GIGABYTE}}, measured_at=NOW)
     usage_repo.record_team_usage(
         TEAM,
-        {TEAM_KNOWLEDGE: 20 * GIGABYTE, MEMORY_GRAPH: 0, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
+        {TEAM_KNOWLEDGE: 20 * GIGABYTE, TEAM_WORKSPACE: 0, AGENTS_WORKSPACE: 0},
         measured_at=NOW - STALE_AFTER - timedelta(days=1),
     )
 

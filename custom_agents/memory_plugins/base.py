@@ -48,7 +48,6 @@ class MemoryPluginContext:
     current_utc: str
     conversation_id: Optional[str]
     gateway_context: Optional[GatewayContext]
-    memory_graph_repository: Any = None
     pinned_memory_repository: Any = None
     knowledge_repository: Any = None
     conversation_store: Any = None

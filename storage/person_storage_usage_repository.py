@@ -69,10 +69,9 @@ SIDE_KINDS: dict[StorageSide, tuple[str, ...]] = {
 
 # Team-owned stored data categories, measured daily by the manager.
 TEAM_KNOWLEDGE = "team_knowledge"  # team knowledge pages and all their revisions
-MEMORY_GRAPH = "memory_graph"  # memory_* tables in the manager database
 TEAM_WORKSPACE = "team_workspace"  # workspaces/team
 AGENTS_WORKSPACE = "agents_workspace"  # workspaces/agents
-TEAM_KINDS: tuple[str, ...] = (TEAM_KNOWLEDGE, MEMORY_GRAPH, TEAM_WORKSPACE, AGENTS_WORKSPACE)
+TEAM_KINDS: tuple[str, ...] = (TEAM_KNOWLEDGE, TEAM_WORKSPACE, AGENTS_WORKSPACE)
 
 
 @dataclass(frozen=True)
@@ -322,7 +321,6 @@ __all__ = [
     "CHATS",
     "CONVERSATION_FILES",
     "FOLDER",
-    "MEMORY_GRAPH",
     "PERSON_STORAGE_USAGE_SCHEMA_VERSION",
     "PERSON_STORAGE_USAGE_TABLE",
     "SIDE_KINDS",

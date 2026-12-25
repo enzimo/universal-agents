@@ -205,7 +205,7 @@ one-form layout:
   keep the team's models but use your key for your work.
 
 Work for nobody, such as internal maintenance, keeps the team's models and
-keys. Embeddings (memory search) and Grok voice always use the team's keys.
+keys. Optional embedding service calls and Grok voice always use the team's keys.
 If a provider rejects your key, your request stops and you are told; it
 never switches to the team's key, so nobody's spending changes without a
 decision. When a person is removed from the team, their keys and their model

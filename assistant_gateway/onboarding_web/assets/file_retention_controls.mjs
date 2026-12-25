@@ -219,7 +219,7 @@ export function createFileRetentionControls({ container, client, browser = globa
       labeledField(document, "Notice to each person every (GB)", step,
         "An Inbox notice each time the data stored for them passes another step. 0 turns it off."),
       labeledField(document, "Notice to administrators for team data every (GB)", teamStep,
-        "A silent Inbox notice to administrators each time team-owned data (team knowledge, memory graph, team and agents workspaces) passes another step. 0 turns it off."),
+        "A silent Inbox notice to administrators each time team-owned data (team knowledge, team and agents workspaces) passes another step. 0 turns it off."),
       labeledField(document, "Warn administrators at (% full)", nearing,
         "Disks and message storage. Administrators get an Inbox notice."),
       labeledField(document, "Report a problem at (% full)", full, "Above the warning level."),

@@ -201,9 +201,9 @@ tables, as an instance upgraded in place has them. For PostgreSQL schema changes
 run `./scripts/run_tests.sh upgrade-postgres -q` with `LIVE_TEST_POSTGRES_DSN`
 pointing at a PostgreSQL 18 instance (CI runs this in `postgres-live`); after a
 release, refresh the PostgreSQL fixture with `scripts/capture_postgres_schema.py capture`.
-The complete historical
-vector schema and a saved embedding have a dedicated test because embedding
-dimensions vary between tests. Both SQLite drivers are covered. When a test
+An explicit upgrade test also constructs a 0.10.x SQLite database retaining an
+unloadable `vec0` entry and its shadow tables so stores, retention, storage-growth
+checks, and history cleanup are verified against it. When a test
 opens a shared store only in spawned processes, initialize it in the parent
 fixture when `tests.upgrade_schemas.connection_hooks_active` is true: spawned
 interpreters do not inherit the pytest connection hooks, and preparing it in

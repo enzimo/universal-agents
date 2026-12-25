@@ -491,7 +491,6 @@ def build_instance_env_defaults(
         # Local time for every process (log times, local clocks). An ambient
         # TZ overrides it, like every default here (build_process_env).
         "TZ": config.user.timezone,
-        "MEMORY_GRAPH_ENABLED": str(bool(config.agent.memory_graph_enabled)).lower(),
         "STORAGE_BACKEND": manager_storage.backend,
         "NETWORK_PUBLIC_ORIGIN": config.network.public_origin,
         "SECURITY_LAYER_MODE": config.security_layer.mode,

@@ -37,9 +37,15 @@ from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from runtime_settings.common import (
     RETIRED_THREAD_WINDOW_SETTINGS,
+    drop_retired_memory_graph_and_sqlite_vector_settings,
+    drop_retired_thread_window_keys,
+    is_retired_memory_graph_or_sqlite_vector_setting_path,
     is_retired_thread_window_setting_path,
 )
-from runtime_settings.mcp import RETIRED_LEGACY_SSE_SETTINGS
+from runtime_settings.mcp import (
+    RETIRED_LEGACY_SSE_SETTINGS,
+    drop_retired_legacy_sse_setting,
+)
 from runtime_settings.retired_concurrency import RETIRED_CONCURRENCY_SETTING
 from runtime_settings.transport import (
     CREDENTIAL_LIFETIME_SETTING,
@@ -173,7 +179,7 @@ class SettingsSection:
     # 37: agent.knowledge.catalog (enabled, token_budget, max_expanded_pages, max_summary_chars) joined it.
     # 38: agent.inner_loop_context.coding_clarity_clearing (enabled, frontier/small triggers and targets,
     #     small_window_cutoff_tokens, min_batch_reduction_tokens) joined it.
-    schema_version: ClassVar[int] = 39
+    schema_version: ClassVar[int] = 40
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -870,23 +876,81 @@ __all__ = [
 # while explicit choices travel unchanged.
 # V39 lowered agent.max_tool_result_tokens_per_call default from 20000 to 9000; older exports keep any
 # explicit value and inherit the new default when omitted.
+# V40 retired agent.memory_graph_enabled (including per-agent-type overrides) and
+# state.storage.sqlite.vector.* (and storage.sqlite.vector.*); older exports strip those keys on import,
+# both as direct record paths and nested inside mapping records such as ('agent_types',).
+
+
+def _prune_emptied_mappings(before: Any, after: Any) -> Any:
+    """Drop nested mappings that became empty solely because retired keys were removed."""
+
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return after
+    pruned: dict[str, Any] = {}
+    for key, val in after.items():
+        if key in before:
+            cleaned = _prune_emptied_mappings(before[key], val)
+            if isinstance(cleaned, dict) and not cleaned and isinstance(before[key], dict) and before[key]:
+                continue
+            pruned[key] = cleaned
+        else:
+            pruned[key] = val
+    return pruned
+
+
+def _clean_nested_setting_record(record: dict[str, Any], path: tuple[str, ...]) -> dict[str, Any] | None:
+    """Strip retired keys inside a mapping-valued setting record; return None if emptied."""
+
+    value = record.get("value")
+    if not path or not isinstance(value, dict):
+        return record
+    wrapper: dict[str, Any] = {}
+    cursor = wrapper
+    for part in path[:-1]:
+        nxt: dict[str, Any] = {}
+        cursor[part] = nxt
+        cursor = nxt
+    cursor[path[-1]] = copy.deepcopy(value)
+    removed_any = bool(drop_retired_memory_graph_and_sqlite_vector_settings(wrapper))
+    removed_any = bool(drop_retired_thread_window_keys(wrapper)) or removed_any
+    removed_any = bool(drop_retired_legacy_sse_setting(wrapper)) or removed_any
+    if not removed_any:
+        return record
+    extracted: Any = wrapper
+    for part in path:
+        if not isinstance(extracted, dict) or part not in extracted:
+            return None
+        extracted = extracted[part]
+    cleaned = _prune_emptied_mappings(value, extracted)
+    if isinstance(cleaned, dict) and not cleaned and value:
+        return None
+    updated = dict(record)
+    updated["value"] = cleaned
+    return updated
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """Convert v0.10.0+ settings records (v30..v38) to version 39 by dropping retired keys."""
+    """Convert v0.10.0+ settings records (v30..v39) to version 40 by dropping retired keys."""
 
     retired = {
         *RETIRED_LEGACY_SSE_SETTINGS,
         *RETIRED_THREAD_WINDOW_SETTINGS,
     }
-    return [
-        record
-        for record in records
-        if tuple(record.get("path", ())) not in retired
-        and not is_retired_thread_window_setting_path(tuple(record.get("path", ())))
-    ]
+    upgraded: SectionRecords = []
+    for record in records:
+        path = tuple(record.get("path", ()))
+        if (
+            path in retired
+            or is_retired_thread_window_setting_path(path)
+            or is_retired_memory_graph_or_sqlite_vector_setting_path(path)
+        ):
+            continue
+        cleaned = _clean_nested_setting_record(record, path)
+        if cleaned is not None:
+            upgraded.append(cleaned)
+    return upgraded
 
 
-for _source in (30, 31, 32, 33, 34, 35, 36, 37, 38):
+for _source in (30, 31, 32, 33, 34, 35, 36, 37, 38, 39):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

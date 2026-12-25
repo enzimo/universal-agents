@@ -72,7 +72,6 @@ from storage.person_storage_usage_repository import (
     CHATS,
     CONVERSATION_FILES,
     FOLDER,
-    MEMORY_GRAPH,
     TASKS,
     TEAM_KNOWLEDGE,
     TEAM_WORKSPACE,
@@ -154,7 +153,6 @@ class TeamStoredData:
     """Approximate bytes team-owned data takes, by category (measured daily by the manager)."""
 
     team_knowledge: int = 0  # team knowledge pages and all revisions
-    memory_graph: int = 0  # memory_* tables
     team_workspace: int = 0  # workspaces/team
     agents_workspace: int = 0  # workspaces/agents
 
@@ -162,7 +160,6 @@ class TeamStoredData:
     def of(cls, manager: Mapping[str, int]) -> "TeamStoredData":
         return cls(
             team_knowledge=int(manager.get(TEAM_KNOWLEDGE, 0)),
-            memory_graph=int(manager.get(MEMORY_GRAPH, 0)),
             team_workspace=int(manager.get(TEAM_WORKSPACE, 0)),
             agents_workspace=int(manager.get(AGENTS_WORKSPACE, 0)),
         )
@@ -175,7 +172,6 @@ class TeamStoredData:
 # How each team-owned data category is named in notices and on the Status page.
 _TEAM_KIND_LABELS = (
     ("team_knowledge", "Team knowledge pages and revisions"),
-    ("memory_graph", "Memory graph (memory_* tables)"),
     ("team_workspace", "Team workspace (workspaces/team)"),
     ("agents_workspace", "Agents workspace (workspaces/agents)"),
 )

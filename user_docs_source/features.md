@@ -1615,8 +1615,7 @@ disappears once it is fixed:
   more than that room) until the whole instance restarts with enough room.
 - **Warning**: something works, but not as configured, for example a
   variable in `team.env` or the container environment that overrides a saved
-  setting or a key saved with `/auth model`, memory search that stopped
-  working, schedules an administrator needs to check, people who may not
+  setting or a key saved with `/auth model`, schedules an administrator needs to check, people who may not
   use the team's model keys and have no model of their own yet, a disk the
   instance uses, or the message server's storage, nearing its limit (80% by
   default), the bundled message server's disk having too little free space

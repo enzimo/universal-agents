@@ -649,9 +649,9 @@ removing a notice kind — changes take effect immediately without a restart).
 Security-critical notices (`hand_down`, `credential_captured`,
 `credential_expired`, and `account_link_needed`) cannot be muted.
 
-Team-owned data — team knowledge pages and all their revisions, the team memory
-graph (`memory_*` tables), `workspaces/team/`, and `workspaces/agents/`
-(measured without following symbolic links) — is also measured once a day.
+Team-owned data — team knowledge pages and all their revisions,
+`workspaces/team/`, and `workspaces/agents/` (measured without following
+symbolic links) — is also measured once a day.
 Each time the team total passes another multiple of `team_step_gb` (5 GB by
 default, 0 off), administrators receive one silent Inbox notice with the
 category breakdown, and the **Status** page shows the latest breakdown as a
@@ -1101,9 +1101,9 @@ only pinned memories, and also read instances older than the team transfer.
 
 `assistant_cli.py memory export` and `memory import` copy pinned memories from
 an old instance to a new one: the team's memory (`coremem`, the facts every
-agent sees) and each person's memory (`usermem`). The learned memory graph and
-derived summaries of long facts are not included; the new instance builds its
-own. Both work on SQLite or PostgreSQL.
+agent sees) and each person's memory (`usermem`). Derived summaries of long
+facts are not included; the new instance builds its own. Both work on SQLite
+or PostgreSQL.
 
 You run both commands with the new version. The export only reads the old
 instance, and the old instance may run an earlier version:
@@ -1569,9 +1569,6 @@ For `llm.provider: xai-oauth`, omit `llm.model_id` to use `grok-4.5` and run
 the instance-owned auth store. `XAI_OAUTH_ACCESS_TOKEN` and its `_FILE` form
 are ephemeral overrides; `XAI_API_KEY` belongs to API-key workflows and is not
 accepted by the OAuth provider.
-
-If graph memory is enabled, startup fails closed when the configured embedding
-profile drifts from the active persisted graph profile.
 
 ### Prompt caching
 

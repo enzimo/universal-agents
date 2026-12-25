@@ -57,7 +57,6 @@ from storage.delegated_task_repository import (
 )
 from storage.knowledge_repository import SqliteKnowledgeRepository
 from storage.manager_retention import build_manager_retention_handlers
-from storage.memory_graph_repository import SqliteMemoryGraphRepository
 from storage.memory_review_cleanup_repository import MemoryReviewCleanupRepository
 from storage.memory_review_repository import SqliteMemoryReviewRepository
 from storage.retention_rules import (
@@ -116,12 +115,41 @@ def _run_manager_rules(
     )
 
 
+def _seed_legacy_memory_graph_retention_tables(db_path: str) -> None:
+    """Create 0.10.x legacy task_turn_deltas and task_state_snapshots tables without memory_graph_repository."""
+    with connect_sqlite(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_turn_deltas (
+                delta_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                conversation_id TEXT,
+                source_kind TEXT NOT NULL,
+                turn_kind TEXT NOT NULL,
+                extracted_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_state_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                conversation_id TEXT,
+                through_turn_index INTEGER,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
 def test_quiet_scheduled_runs_and_snapshot_cap_preserve_human_and_visible_runs(tmp_path: Path) -> None:
     settings = _settings(tmp_path, "quiet.db")
     db_path = str(settings.sqlite_path)
     SqliteConversationRepository(db_path, artifacts_dir=str(tmp_path / "artifacts"))
     SqliteTaskArchiveRepository(db_path)
-    SqliteMemoryGraphRepository(db_path)
+    _seed_legacy_memory_graph_retention_tables(db_path)
 
     with connect_sqlite(db_path) as conn:
         # Verify the quiet timer retention index exists.
@@ -899,7 +927,7 @@ def test_c13_c14_c15_snapshot_turn_order_owner_effective_roles_and_schedule_occu
 
     settings = _settings(tmp_path, "c13_14_15.db")
     db_path = str(settings.sqlite_path)
-    SqliteMemoryGraphRepository(db_path)
+    _seed_legacy_memory_graph_retention_tables(db_path)
     AccessRepository(settings)
     WorkerHandbackRepository(settings)
     DelegatedTaskRepository(settings)

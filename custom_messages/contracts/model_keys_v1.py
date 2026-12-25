@@ -77,9 +77,9 @@ class ModelKeyLookupV1(ModelKeyContractModel):
     (``custom_tools.secure_cli_tool.trusted_broker_context``), carrying its
     signed task context. The broker verifies it and answers with that
     person's own key when they saved one; without it, the team's key.
-    ``purpose`` says what the call is for: embeddings (memory search) keep
+    ``purpose`` says what the call is for: optional embedding service calls keep
     the team's key even for a person whose work may not use it
-    (``access_control.person_settings``), because they are the team's service.
+    (``access_control.person_settings``), because they are shared at the team level.
     """
 
     address: str = Field(min_length=1, max_length=520)

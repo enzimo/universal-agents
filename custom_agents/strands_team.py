@@ -711,20 +711,6 @@ def create_strands_agent(config: dict):
             "backend": config.get("storage_backend", STORAGE_DEFAULTS.backend.value),
             STORAGE_BACKEND_SQLITE: {
                 "path": config.get("storage_sqlite_path") or task_history_db_path,
-                "vector": {
-                    "enabled": config.get(
-                        "storage_sqlite_vector_enabled",
-                        STORAGE_DEFAULTS.sqlite_vector_enabled.value,
-                    ),
-                    "provider": config.get(
-                        "storage_sqlite_vector_provider",
-                        STORAGE_DEFAULTS.sqlite_vector_provider.value,
-                    ),
-                    "require_extension": config.get(
-                        "storage_sqlite_vector_require_extension",
-                        STORAGE_DEFAULTS.sqlite_vector_require_extension.value,
-                    ),
-                },
             },
             STORAGE_BACKEND_POSTGRES: {"dsn": config.get("storage_postgres_dsn")},
         },
@@ -832,9 +818,6 @@ def create_strands_agent(config: dict):
         "conversation_compactor_type": config.get(
             "conversation_compactor_type",
             CONVERSATION_COMPACTION_DEFAULTS.compactor_type.value,
-        ),
-        "memory_graph_enabled": config.get(
-            "memory_graph_enabled", AGENT_DEFAULTS.memory_graph_enabled.value
         ),
         "memory_config": dict(
             config.get("memory_config", AGENT_DEFAULTS.memory.value) or {}

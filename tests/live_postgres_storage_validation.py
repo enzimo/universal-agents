@@ -81,7 +81,6 @@ from storage.execution_control_repository import (
     StaleExecutionFence,
     create_execution_control_repository,
 )
-from storage.memory_graph_repository import create_memory_graph_repository
 from storage.multi_user_owner_migration import migrate_legacy_null_owner_rows
 from storage.postgres_connection import connect_postgres, redact_postgres_dsn
 from storage.solution_variation_repository import create_solution_variation_repository
@@ -759,122 +758,6 @@ def exercise_memory_review_store(
     record_check(report, "memory_review_store", {"review_job_id": job.review_job_id})
 
 
-def exercise_memory_graph_repository(
-    settings: StorageSettings, report: dict[str, Any]
-) -> None:
-    repo = create_memory_graph_repository(settings, logger=logger)
-    delta = repo.upsert_task_turn_delta(
-        task_id="task_live_pg_archive",
-        conversation_id="conversation_live_pg",
-        turn_id="task_live_pg_archive:turn:1",
-        turn_index=1,
-        source_kind="conversation_turn",
-        actor_id="manager_live_pg",
-        actor_name="TeamArchitect",
-        actor_type="agent_role",
-        turn_kind="status_update",
-        delta={
-            "status": "completed",
-            "next_actions": ["Ship the Postgres-backed memory graph."],
-        },
-        delta_summary="Task completed and the next action is to ship the graph.",
-        extractor_version="live_validation",
-        batch_id="live_validation_batch",
-    )
-    snapshot = repo.create_task_state_snapshot(
-        task_id="task_live_pg_archive",
-        conversation_id="conversation_live_pg",
-        through_turn_index=1,
-        status="completed",
-        assignee_id="TeamArchitect",
-        priority=None,
-        due_at=None,
-        active_blockers=[],
-        active_dependencies=[],
-        open_questions=[],
-        next_actions=["Ship the Postgres-backed memory graph."],
-        current_summary="Live Postgres validation of the graph path completed.",
-        state={"status": "completed"},
-    )
-    episode = repo.ensure_episode(
-        subject_id="memory_graph_subject_live_pg",
-        conversation_id="conversation_live_pg",
-        task_id="task_live_pg_archive",
-        turn_index=1,
-        source_kind="conversation_turn",
-        request_text="Prefer Postgres for shared persistence.",
-        event_time=utc_now_iso(),
-    )
-    owner = repo.ensure_entity(
-        subject_id=episode.subject_id,
-        entity_type="person",
-        canonical_name="Live PG User",
-        aliases=["user:live_pg_user"],
-        source_episode_id=episode.episode_id,
-    )
-    backend = repo.ensure_entity(
-        subject_id=episode.subject_id,
-        entity_type="concept",
-        canonical_name="Postgres",
-        aliases=["postgresql"],
-        source_episode_id=episode.episode_id,
-    )
-    claim = repo.create_claim(
-        subject_id=episode.subject_id,
-        subject_entity_id=owner.entity_id,
-        predicate="prefers_storage_backend",
-        object_entity_id=backend.entity_id,
-        object_literal=None,
-        fact_text="Prefer Postgres for shared persistence.",
-        claim_type="decision",
-        confidence=1.0,
-        valid_from_utc=utc_now_iso(),
-        metadata={"section": "accepted_decisions"},
-    )
-    evidence = repo.add_claim_evidence(
-        claim_id=claim.claim_id,
-        episode_id=episode.episode_id,
-        evidence_text=claim.fact_text,
-        evidence_kind="request",
-        span={"section": "accepted_decisions"},
-    )
-    case_memory = repo.upsert_case_memory(
-        task_id="task_live_pg_archive",
-        conversation_id="conversation_live_pg",
-        project_key=None,
-        case_type="completed_task",
-        summary="Validated the Postgres-backed memory graph path live.",
-        resolution="Storage validation passed.",
-        outcome_quality="successful",
-        key_blockers=[],
-        dependencies=[],
-        tools_used=["psycopg"],
-        lessons_learned=["Validate the task-native path against a real Postgres DSN."],
-    )
-    searched = repo.search_claims(
-        subject_id=episode.subject_id,
-        query_text="postgres persistence",
-        limit=5,
-    )
-    assert searched and searched[0].claim_id == claim.claim_id
-    assert (
-        repo.list_evidence_for_claims([claim.claim_id])[0].claim_evidence_id
-        == evidence.claim_evidence_id
-    )
-    record_check(
-        report,
-        "memory_graph_repository",
-        {
-            "delta_id": delta.delta_id,
-            "snapshot_id": snapshot.snapshot_id,
-            "episode_id": episode.episode_id,
-            "claim_id": claim.claim_id,
-            "evidence_id": evidence.claim_evidence_id,
-            "case_memory_id": case_memory.case_memory_id,
-        },
-    )
-
-
 def exercise_gateway_state_store(
     settings: StorageSettings, report: dict[str, Any]
 ) -> None:
@@ -1424,7 +1307,6 @@ def main() -> None:
         exercise_memory_review_store(settings, report)
         assert_report_person_scoping(create_after_action_report_repository(settings))
         record_check(report, "after_action_report_person_scoping", {"people_and_system_work": True, "owner_changes_refused": True})
-        exercise_memory_graph_repository(settings, report)
         exercise_gateway_state_store(settings, report)
         exercise_gateway_owner_assignment(settings, report)
         exercise_adapter_host_repository(settings, report)

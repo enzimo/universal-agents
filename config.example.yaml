@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 18                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 19                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -133,7 +133,7 @@ gateway:
     removed_data_retention_days: 7              # Days a removed person's folder, personal memory and conversations are held for /user restore; then a maintenance run deletes them.
   storage_warnings:                         # When people hear that the data the team stores for them has grown, and when administrators hear that storage is filling up. Administrators can also change these in Settings > Team.
     person_step_gb: 5                           # One Inbox notice to a person each time their stored data (chats, completed tasks, their files and folder) passes another multiple of this many GB (1 GB = 1,000,000,000 bytes); 0 turns these notices off.
-    team_step_gb: 5                             # One silent Inbox notice to administrators each time team-owned data (team knowledge pages and revisions, memory graph, workspaces/team, workspaces/agents) passes another multiple of this many GB; 0 turns these notices off.
+    team_step_gb: 5                             # One silent Inbox notice to administrators each time team-owned data (team knowledge pages and revisions, workspaces/team, workspaces/agents) passes another multiple of this many GB; 0 turns these notices off.
     nearing_limit_percent: 80                   # The Status page warns, and administrators get one Inbox notice, when a disk the instance uses or the message server's storage is this full.
     nearly_full_percent: 95                     # At this percent full the Status page reports a problem and administrators get another notice; above nearing_limit_percent.
   inbox_muted_notice_kinds: []                  # Operational Inbox notice kinds to hide from the Inbox and unread badge (e.g. queued_message_expiring, storage_usage, work_stuck); logs and Status page stay active. Security-critical notices cannot be muted.
@@ -549,7 +549,6 @@ agent:
   agent_definition_paths: []                    # Additional YAML agent-definition files, catalog directories, or bundle directories. Relative paths resolve under control/. control/agent_definitions/ and control/agent_bundles/ are always scanned at startup.
   prompt_skill_description_exclusions: []       # Skill names hidden from AgentSkills menu/XML prompt content.
   prompt_skill_description_limit: 50            # Maximum deduplicated skill descriptions shown in the prompt menu; omitted skills remain activatable.
-  memory_graph_enabled: false                   # Enable graph-backed memory infrastructure.
   memory:
     plugin_manager:
       enabled: true                             # Coordinate memory hydration before conversation-thread budgeting.
@@ -707,10 +706,6 @@ storage:
   # SQLite backend settings.
   sqlite:
     path: "dbs/task_history.db"                 # Manager/task-history/schedule SQLite DB. Relative paths resolve under agent.instance_root; connections use WAL, synchronous=FULL (an agent's own records flush before it sends), busy_timeout=2500ms.
-    vector:
-      enabled: true                             # Enable sqlite-vec indexes in the manager/task-history store for memory graph vector search.
-      provider: "sqlite_vec"                    # SQLite vector provider; only the non-alpha sqlite-vec package is supported.
-      require_extension: true                   # Fail memory graph startup if sqlite-vec cannot load.
 
   # Postgres backend settings. Keep DSN in POSTGRES_DSN / POSTGRES_DSN_FILE.
   postgres: {}                                  # Manager/task-history/schedule Postgres settings. DSNs are env-owned and not persisted into instance_config.yaml.
@@ -807,7 +802,7 @@ security_layer:
     extra_read_paths: []                        # Extra absolute paths sandboxed code may read (for example a mounted reference-data directory). Never list the instance root.
     extra_write_paths: []                       # Extra absolute paths sandboxed code may read and write.
 
-# Embedding service settings for memory graph ingestion/retrieval.
+# Optional embedding service settings.
 embedding:
   provider: "openai_compatible"                 # Embedding backend: "local" or "openai_compatible".
   model_id: "harrier-oss-v1-0.6b"               # Embedding model id. Required for openai_compatible.

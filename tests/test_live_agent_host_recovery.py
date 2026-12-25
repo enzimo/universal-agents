@@ -263,7 +263,7 @@ async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(t
                 agent = UniversalAgent(id="this_agent", name="Starting agent", team_id=TEAM,
                                        named_agent_type="Researcher", nats_servers=[cluster.nats_url],
                                        task_manager=TaskManager(db_path=db), workspace_dir=str(tmp_path),
-                                       instance_root=str(tmp_path), memory_graph_enabled=False,
+                                       instance_root=str(tmp_path),
                                        activity_collector_base_url=None, tools=[])
                 recover = agent._recover_runtime_after_restart
                 startup_paused, release = asyncio.Event(), asyncio.Event()

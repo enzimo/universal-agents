@@ -1555,7 +1555,6 @@ async def test_f3_resumed_live_turn_releases_live_wait_note_when_decision_keeps_
             task_manager=TaskManager(db_path=str(db_path), storage_settings=storage_settings),
             workspace_dir=str(workspace),
             instance_root=str(workspace),
-            memory_graph_enabled=False,
             activity_collector_base_url=None,
             subtask_watchdog_interval_seconds=3600,
             model_provider="openai",
