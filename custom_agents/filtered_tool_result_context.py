@@ -967,8 +967,11 @@ class FilteredToolResultConversationManager(ConversationManager):
         if not isinstance(raw_root, (str, Path)):
             return None
         try:
+            candidate_raw = Path(raw_path)
+            if not candidate_raw.is_absolute():
+                return None
             artifact_root = Path(raw_root).expanduser().resolve(strict=False)
-            candidate = Path(raw_path).expanduser().resolve(strict=False)
+            candidate = candidate_raw.resolve(strict=False)
             if (
                 candidate.name != "manifest.json"
                 or not candidate.is_relative_to(artifact_root)
@@ -976,7 +979,7 @@ class FilteredToolResultConversationManager(ConversationManager):
             ):
                 return None
             manifest = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
+        except (OSError, ValueError, RuntimeError, RecursionError):
             return None
         if not isinstance(manifest, dict) or str(manifest.get("tool_use_id") or "") != expected_tool_use_id:
             return None

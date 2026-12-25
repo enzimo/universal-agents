@@ -132,7 +132,9 @@ class TaskAwareWorkspaceStorage:
     ) -> tuple[Path, Path]:
         """Compute the exact ``(artifact_dir, manifest_path)`` without writing to disk."""
 
-        digest = hashlib.sha256(_safe_json_dumps(result).encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(
+            _safe_json_dumps(result).encode("utf-8", errors="surrogatepass")
+        ).hexdigest()[:16]
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         task_slug = _safe_slug(str(identity.get("task_id") or "no_active_task"))
         stem = f"{timestamp}_{_safe_slug(tool_use_id)}_{_safe_slug(tool_name)}_{digest}"
@@ -761,7 +763,9 @@ class TaskAwareToolResultOffloader:
         return _safe_json_dumps(result)
 
     def _record_produced_replacement(self, tool_use_id: str, serialized_text: str) -> None:
-        digest = hashlib.sha256(serialized_text.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(
+            serialized_text.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
         key = (tool_use_id, digest)
         with self._produced_replacements_lock:
             self._produced_replacements[key] = None
@@ -772,7 +776,9 @@ class TaskAwareToolResultOffloader:
     def _is_produced_replacement_block(self, block: Any, *, tool_use_id: str) -> bool:
         if not isinstance(block, dict) or not isinstance(block.get("text"), str):
             return False
-        digest = hashlib.sha256(block["text"].encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(
+            block["text"].encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
         with self._produced_replacements_lock:
             return (tool_use_id, digest) in self._produced_replacements
 

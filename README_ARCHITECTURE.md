@@ -1915,10 +1915,10 @@ plus task history:
   deliberately stay broad because real numbers often appear directly adjacent to
   letters (such as `visa4111...`, `SSN123-45-6789`, or `...CVV123`) or right
   after JSON-escaped newlines in telemetry previews; only card candidates whose
-  bounded surrounding token is a full lowercase RFC 4122 UUID or a
-  separator-free lowercase hex ID/digest of length 16, 32, 40, or 64 containing
-  at least one `a-f` letter (and not preceded by `\`) are exempt in both
-  `scan()` and `redact()`. The service scans page names and tags
+  bounded surrounding token is a full lowercase RFC 4122 UUID, a generated
+  `ask_<16 lowercase hex>` ID, or a separator-free lowercase hex ID/digest of
+  length 32, 40, or 64 containing at least one `a-f` letter (and not preceded by
+  `\` or `%`) are exempt in both `scan()` and `redact()`. The service scans page names and tags
   before and after normalization, as well as page text, change descriptions
   and decision reasons, so metadata cannot bypass these rules. A new page the
   person publishes keeps its proposed name, which the Knowledge page shows beside
@@ -7381,8 +7381,10 @@ owner-only, CSRF-protected, serialized per owner).
   atomic repository transaction (taking the `gateway_requests` row lock
   `FOR UPDATE` first on PostgreSQL to preserve the `gateway_requests ->
   gateway_sessions` lock order shared with `record_request_agent` and history
-  clean-up, with bounded retries on transient database errors and a fallback
-  request finish on permanent failure so the thread cannot wedge in `running`).
+  clean-up; bounded retries handle brief lock contention, while a prolonged
+  database outage or cancellation tries one final synchronous atomic commit
+  before falling back to finishing the request alone and logging
+  `reply_omitted=true` so the thread cannot wedge in `running`).
   A save failure leaves the thread unlocked and usable; a retry reuses the same
   deterministic slugs without duplicating pages; an empty conversation skips
   saving and starts fresh (and a missing `session_key` still finds and saves an

@@ -207,7 +207,7 @@ def parse_managed_replacement(text: str) -> Optional[Dict[str, Any]]:
         return None
     try:
         parsed = json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     if isinstance(parsed, dict) and (
         parsed.get("filtered_tool_result")

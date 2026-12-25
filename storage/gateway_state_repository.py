@@ -140,11 +140,15 @@ from .table_columns import ensure_column
 #      read, so it never waits on ``gateway_requests`` row locks.
 #    - ``accept_user_message`` locks ``gateway_sessions`` during transcript
 #      append and then ``INSERT``s a new ``gateway_requests`` row; it never
-#      locks an existing request row, and neither ``lock_request_for_update``
-#      (which locks via ``SELECT ... FOR UPDATE`` without updating ``run_state``
-#      until after it holds ``gateway_sessions``) nor ``record_request_agent``
-#      (which never changes ``run_state``) modifies the ``run_state = 'running'``
-#      partial unique index before holding ``gateway_sessions``.
+#      locks an existing request row. The non-blocking guarantee against
+#      ``accept_user_message`` is specific to ``lock_request_for_update`` using
+#      ``SELECT ... FOR UPDATE`` (``HEAP_XMAX_LOCK_ONLY`` on PostgreSQL, which
+#      locks the existing tuple without creating a new index tuple or mutating
+#      ``run_state`` until after ``gateway_sessions`` is held) and
+#      ``record_request_agent`` (which never changes ``run_state``), so neither
+#      can conflict with ``accept_user_message``'s insert on the
+#      ``run_state = 'running'`` partial unique index before holding
+#      ``gateway_sessions``.
 # 3. Rebuild cost: ``rebuild_thread_trail`` reads every recorded request of the
 #    thread via the session index, running only when a new agent type is added
 #    or after cleanup, never on thread-list page reads.

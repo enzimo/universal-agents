@@ -1746,9 +1746,117 @@ def test_atomic_reply_completion_serializes_with_lock_saved_ask_session_and_agen
     web_sessions, _, transcript_service = _build_services(repo)
     requests_svc = GatewayRequestService(repository=repo, unit_of_work_factory=repo)
 
-    # 1. Racing append_gateway_response(..., finalize_request=...) against lock_saved_ask_session
-    # (with expected_last_session_sequence equal to the user message sequence) must NEVER return LOCKED.
-    for iteration in range(6):
+    # 1. ISS-9: Deterministic forced ordering calling lock_saved_ask_session while
+    # append_gateway_response is inside finalize_request (after transition_with_session_lineage
+    # ran, before transcript_unit_of_work commits). With an atomic transaction,
+    # lock_saved_ask_session blocks until commit and deterministically sees SEQUENCE_ADVANCED
+    # (never LOCKED). If finish-before-reply were split into separate transactions,
+    # lock_saved_ask_session would immediately see run_state='finished' with the stale
+    # sequence and deterministically return LOCKED.
+    import time
+
+    owner_atomic = "alice_atomic_forced"
+    ask_atomic = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id=owner_atomic,
+        display_name="Alice",
+    ).session
+    route_atomic = GatewayRequestRoute(
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id=owner_atomic,
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id=owner_atomic,
+        original_message_id="cid-atomic-forced",
+    )
+    corr_atomic = "corr_atomic_forced"
+    task_atomic = "task_atomic_forced"
+    accepted_atomic = transcript_service.accept_user_message(
+        session=ask_atomic,
+        route=route_atomic,
+        conversation_id=ask_atomic.conversation_id,
+        text="Question forced",
+        attachments=(),
+        request_record=TranscriptRequestRecord(
+            correlation_id=corr_atomic,
+            request_kind="interactive",
+            request_text="Question forced",
+            followup_to_task_id=None,
+            active_task_id=task_atomic,
+            run_state=RUN_STATE_RUNNING,
+            original_message_id="cid-atomic-forced",
+        ),
+    )
+    assert accepted_atomic is not None
+
+    after_transition = threading.Event()
+    forced_errors: list[BaseException] = []
+    forced_lock_outcomes: list[LockSavedAskSessionOutcome] = []
+
+    def _finalize_atomic_with_forced_lock_race() -> None:
+        requests_svc.transition_with_session_lineage(
+            correlation_id=corr_atomic,
+            status="completed",
+            session_key=ask_atomic.session_key,
+            conversation_id=ask_atomic.conversation_id,
+            last_task_id=task_atomic,
+            manager_agent_id="lead_1",
+            finished_task_id=task_atomic,
+        )
+        # Signal Thread 2 while still inside the uncommitted transaction, then pause so
+        # Thread 2 enters lock_saved_ask_session before commit.
+        after_transition.set()
+        time.sleep(0.3)
+
+    def _run_atomic_reply() -> None:
+        try:
+            transcript_service.append_gateway_response(
+                session=ask_atomic,
+                route=route_atomic,
+                response=GatewayApplicationResponse(
+                    text="Answer forced",
+                    conversation_id=ask_atomic.conversation_id,
+                    correlation_id=corr_atomic,
+                    message_type="task",
+                ),
+                reply_to=accepted_atomic,
+                finalize_request=_finalize_atomic_with_forced_lock_race,
+                lock_request_correlation_id=corr_atomic,
+            )
+        except BaseException as exc:
+            forced_errors.append(exc)
+
+    def _run_forced_lock() -> None:
+        try:
+            assert after_transition.wait(timeout=5.0)
+            res = repo.lock_saved_ask_session(
+                ask_atomic.session_key,
+                saved_knowledge_page="personal/ask-20261225-0000-forced",
+                expected_last_session_sequence=accepted_atomic.session_sequence,
+            )
+            forced_lock_outcomes.append(res.outcome)
+        except BaseException as exc:
+            forced_errors.append(exc)
+
+    tf1 = threading.Thread(target=_run_atomic_reply)
+    tf2 = threading.Thread(target=_run_forced_lock)
+    tf1.start()
+    tf2.start()
+    tf1.join(timeout=10.0)
+    tf2.join(timeout=10.0)
+    assert not forced_errors, forced_errors
+    assert forced_lock_outcomes == [LockSavedAskSessionOutcome.SEQUENCE_ADVANCED], (
+        f"Expected SEQUENCE_ADVANCED from atomic commit, got {forced_lock_outcomes}"
+    )
+    msgs_atomic = repo.list_transcript_messages(
+        owner_canonical_user_id=owner_atomic,
+        session_key=ask_atomic.session_key,
+        before_session_sequence=None,
+        limit=20,
+    )
+    assert [m.content for m in msgs_atomic] == ["Question forced", "Answer forced"]
+
+    # 1b. Concurrent barrier races between append_gateway_response and lock_saved_ask_session
+    # (covering both REQUEST_OPEN before reply acquires the lock and SEQUENCE_ADVANCED after).
+    for iteration in range(3):
         ask = web_sessions.find_or_create_knowledge_ask_session(
             owner_canonical_user_id=f"alice_race_{iteration}",
             display_name="Alice",
@@ -1848,7 +1956,6 @@ def test_atomic_reply_completion_serializes_with_lock_saved_ask_session_and_agen
     # (which holds gateway_sessions) and before transition_with_session_lineage (which
     # updates gateway_requests) reliably triggers DeadlockDetected on PostgreSQL if
     # lock_request_for_update is removed, and succeeds cleanly when it is held.
-    import time
 
     owner = "alice_trail_forced"
     ask = web_sessions.find_or_create_knowledge_ask_session(

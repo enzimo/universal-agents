@@ -119,6 +119,12 @@ def test_generated_hex_ids_and_uuids_are_not_blocked_or_redacted(text):
         "_123-45-6789_",
         "card_4111111111111111",
         "ask_4111111111111111",
+        "cc30569309025904",
+        "cc36148900647913",
+        "card%3d30569309025904",
+        "378282246310005a",
+        "4222222222222abc",
+        "task_c36487679880218d",
     ],
     ids=[
         "prefixed_visa",
@@ -129,6 +135,12 @@ def test_generated_hex_ids_and_uuids_are_not_blocked_or_redacted(text):
         "italic_ssn",
         "underscore_card",
         "all_digit_id_outside_validated_front_matter",
+        "cc_prefixed_14_digit_diners_305",
+        "cc_prefixed_14_digit_diners_36",
+        "url_encoded_equals_14_digit_diners",
+        "15_digit_amex_with_hex_suffix",
+        "13_digit_visa_with_hex_suffix",
+        "non_ask_16_char_hex_prefix",
     ],
 )
 def test_real_cards_and_ssns_with_adjacent_letters_or_formatting_remain_blocked(text):

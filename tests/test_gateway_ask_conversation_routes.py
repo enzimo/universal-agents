@@ -2052,7 +2052,12 @@ async def test_terminal_reply_commit_retries_transient_db_error_and_finishes_req
 async def test_clarification_answer_racing_new_ask_conversation_never_misses_last_answer(
     tmp_path: Path,
 ) -> None:
-    """#373 sibling path: answering a pending TaskQuery commits its final answer atomically with finish."""
+    """#373 + ISS-8 sibling path: answering a pending TaskQuery through the real
+    WebsiteConversationHandlers._submit_web_chat_turn -> GatewayRuntimeApplication
+    -> GatewayClarificationApplication path commits its final answer atomically
+    with request completion (dropping commit_terminal_response in conversation.py
+    or runtime_application.py fails this test).
+    """
 
     from contextlib import asynccontextmanager
 
@@ -2061,13 +2066,15 @@ async def test_clarification_answer_racing_new_ask_conversation_never_misses_las
         GatewayLocalResponseFactory,
         GatewayLocalResponseSettings,
     )
-
     from assistant_gateway.application.request_service import GatewayRequestService
     from assistant_gateway.application.response_coordinator import (
         GatewayResponseCoordinator,
         GatewayResponseCoordinatorSettings,
     )
-    from assistant_gateway.application.runtime_application import gateway_response_view
+    from assistant_gateway.application.runtime_application import (
+        GatewayRuntimeApplication,
+        GatewayRuntimeApplicationSettings,
+    )
     from assistant_gateway.runtime_ports import UuidGatewayIdGenerator
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -2102,16 +2109,6 @@ async def test_clarification_answer_racing_new_ask_conversation_never_misses_las
             active_task_id=task_id,
             run_state=RUN_STATE_RUNNING,
         )
-        # User's answer message was accepted into the Web Chat transcript.
-        acceptance = stack.app.application.transcripts.record_local_user_message(
-            owner_canonical_user_id="alice",
-            session_key=ask_key,
-            conversation_id=ask_conv,
-            client_request_id="cid-clarif-373",
-            user_text="Staging environment",
-            attachments=(),
-        )
-        assert acceptance is not None
 
         response_queues: dict[tuple[str, str | None], asyncio.Queue[MessageEnvelope]] = {}
 
@@ -2222,24 +2219,43 @@ async def test_clarification_answer_racing_new_ask_conversation_never_misses_las
                 id_generator=id_gen,
             ),
         )
-
-        def _commit_terminal(terminal_response: Any, finish_request: Any) -> None:
-            stack.app.application.transcripts.record_local_response(
-                owner_canonical_user_id="alice",
-                session_key=ask_key,
-                client_request_id="cid-clarif-373",
-                response=gateway_response_view(terminal_response),
-                finalize_request=finish_request,
-                lock_request_correlation_id=terminal_response.correlation_id,
-            )
-
-        reply = await clarification.reply(
-            session_key=ask_key,
-            task_query_id=query_id,
-            response_text="Staging environment",
-            commit_terminal_response=_commit_terminal,
+        runtime_app = GatewayRuntimeApplication(
+            settings=GatewayRuntimeApplicationSettings(
+                default_session_key="web_chat:default",
+                default_owner_canonical_user_id="alice",
+            ),
+            sessions=SimpleNamespace(),  # type: ignore[arg-type]
+            session_repository=store.session_repository,
+            delivery_repository=store.delivery_repository,
+            request_context=SimpleNamespace(),  # type: ignore[arg-type]
+            manager=_FakeManager(),  # type: ignore[arg-type]
+            commands=SimpleNamespace(),  # type: ignore[arg-type]
+            progress=SimpleNamespace(),  # type: ignore[arg-type]
+            clarification=clarification,
+            schedules=SimpleNamespace(),  # type: ignore[arg-type]
+            deferred_delivery=SimpleNamespace(),  # type: ignore[arg-type]
+            submission=SimpleNamespace(),  # type: ignore[arg-type]
+            access_reviews=SimpleNamespace(),  # type: ignore[arg-type]
         )
+        # Wire the real GatewayRuntimeApplication.reply_to_pending_query underneath
+        # WebsiteConversationHandlers._submit_web_chat_turn so the full production
+        # conversation.py -> runtime_application.py -> clarification.py chain runs.
+        stack.gateway.reply_to_pending_query = runtime_app.reply_to_pending_query
+
+        turn_result = await stack.app.conversation._submit_web_chat_turn(
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            client_request_id="cid-clarif-373",
+            text="Staging environment",
+            task_text="Staging environment",
+            attachments=[],
+            waiting_question_id=query_id,
+        )
+        assert isinstance(turn_result, tuple)
+        reply, messages = turn_result
         assert reply.text == final_answer_text
+        assert [m.content for m in messages] == ["Staging environment", final_answer_text]
         assert race_result["status"] == 200
         assert race_result["body"]["saved"] is True
         saved_page = _read_saved(stack, race_result["body"]["saved_page"])
@@ -2398,9 +2414,12 @@ async def test_terminal_reply_attachment_error_finishes_request_and_runs_cleanup
 @pytest.mark.asyncio
 async def test_terminal_reply_retry_cancellation_and_permanent_failure_close_questions_and_finish(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C16: cancelling during a transient retry backoff or hitting a permanent commit
-    failure still finishes the request, closes task questions, and wakes guidance.
+    """C16 + ISS-5: cancelling during a transient retry backoff tries one final synchronous
+    atomic commit before falling back, logs reply_omitted explicitly when omitted, and on
+    both cancellation and permanent failure finishes the request, closes task questions,
+    and wakes guidance.
     """
 
     import sqlite3
@@ -2508,6 +2527,7 @@ async def test_terminal_reply_retry_cancellation_and_permanent_failure_close_que
     def _permanent_fail(_resp: Any, _finish: Any) -> None:
         raise RuntimeError("permanent disk write error")
 
+    caplog.set_level(logging.WARNING, logger="test.c16_cancel_and_fail")
     with pytest.raises(RuntimeError, match="permanent disk write error"):
         await coordinator.await_terminal_response(
             correlation_id=corr_perm,
@@ -2520,10 +2540,14 @@ async def test_terminal_reply_retry_cancellation_and_permanent_failure_close_que
     assert req_perm is not None and req_perm.run_state == "finished"
     assert finished_questions == [(corr_perm, task_perm)]
     assert woke_guidance == [True]
+    assert "reply_omitted=true" in caplog.text
 
-    # 2. Cancellation during the retry pause still finishes the request and runs cleanup.
+    # 2. Cancellation during the retry pause tries one final synchronous commit;
+    # when that also fails, fallback finishes the request, logs reply_omitted=true,
+    # and runs cleanup.
     finished_questions.clear()
     woke_guidance.clear()
+    caplog.clear()
     corr_cancel = "corr_c16_cancel"
     task_cancel = "task_c16_cancel"
     store.record_request(
@@ -2554,8 +2578,11 @@ async def test_terminal_reply_retry_cancellation_and_permanent_failure_close_que
         )
     )
     entered_retry = asyncio.Event()
+    transient_attempts = 0
 
     def _transient_fail(_resp: Any, _finish: Any) -> None:
+        nonlocal transient_attempts
+        transient_attempts += 1
         entered_retry.set()
         raise sqlite3.OperationalError("database is locked")
 
@@ -2574,7 +2601,76 @@ async def test_terminal_reply_retry_cancellation_and_permanent_failure_close_que
     with pytest.raises(asyncio.CancelledError):
         await waiter
 
+    assert transient_attempts >= 2
     req_cancel = store.get_request(corr_cancel)
     assert req_cancel is not None and req_cancel.run_state == "finished"
     assert finished_questions == [(corr_cancel, task_cancel)]
     assert woke_guidance == [True]
+    assert "event=gateway_terminal_response_final_commit_failed" in caplog.text
+    assert "reply_omitted=true" in caplog.text
+
+    # 3. Cancellation during the retry pause where the final synchronous commit succeeds:
+    # reply is saved atomically with finish, reply_omitted=false, and CancelledError propagates.
+    finished_questions.clear()
+    woke_guidance.clear()
+    caplog.clear()
+    corr_cancel_saved = "corr_c16_cancel_saved"
+    task_cancel_saved = "task_c16_cancel_saved"
+    store.record_request(
+        correlation_id=corr_cancel_saved,
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Cancel during retry then save",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=task_cancel_saved,
+        run_state=RUN_STATE_RUNNING,
+    )
+    q_cancel_saved: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+    queues_by_corr[corr_cancel_saved] = q_cancel_saved
+    await q_cancel_saved.put(
+        MessageEnvelope(
+            msg_content=Task(
+                task_id=task_cancel_saved,
+                task_type=MessageMetaType.RESPONSE,
+                answer="Saved before cancel",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name="lead_1",
+                msg_correlation_id=corr_cancel_saved,
+                conversation_id=session.conversation_id,
+            ),
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw"),
+        )
+    )
+    entered_retry_saved = asyncio.Event()
+    saved_answers: list[str] = []
+
+    def _fail_once_then_save(resp: Any, finish: Any) -> None:
+        if not entered_retry_saved.is_set():
+            entered_retry_saved.set()
+            raise sqlite3.OperationalError("database is locked")
+        saved_answers.append(resp.text)
+        finish()
+
+    waiter_saved = asyncio.create_task(
+        coordinator.await_terminal_response(
+            correlation_id=corr_cancel_saved,
+            session_key=session.session_key,
+            query_handler=None,
+            response_task_id=task_cancel_saved,
+            commit_terminal_response=_fail_once_then_save,
+        )
+    )
+    await asyncio.wait_for(entered_retry_saved.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+    waiter_saved.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter_saved
+
+    assert saved_answers == ["Saved before cancel"]
+    req_cancel_saved = store.get_request(corr_cancel_saved)
+    assert req_cancel_saved is not None and req_cancel_saved.run_state == "finished"
+    assert finished_questions == [(corr_cancel_saved, task_cancel_saved)]
+    assert woke_guidance == [True]
+    assert "reply_omitted=false" in caplog.text

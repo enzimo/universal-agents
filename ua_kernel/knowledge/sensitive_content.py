@@ -108,7 +108,9 @@ _SSN_LABELLED_RE = re.compile(
     r"(?i)\b(?:ssn|social security(?: number| no\.?)?)\b\W{0,5}(?!000|666|9\d\d)\d{3}(?!00)\d{2}(?!0000)\d{4}\b"
 )
 _CARD_CANDIDATE_RE = re.compile(r"(?<![\d-])\d(?:[ -]?\d){12,18}(?![\d-])")
-_HEX_ID_LENGTHS = frozenset({16, 32, 40, 64})
+_ASK_HEX_ID_PREFIX = "ask_"
+_ASK_HEX_ID_LENGTH = 16
+_LONG_HEX_ID_LENGTHS = frozenset({32, 40, 64})
 _LOWER_HEX_WITH_LETTER_RE = re.compile(r"(?=.*[a-f])[0-9a-f]+")
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?\b")
@@ -227,12 +229,15 @@ _MAX_HEX_ID_LENGTH = 64
 
 
 def _is_hex_id_or_uuid_card_false_positive(text: str, match: re.Match[str]) -> bool:
-    """Return True only when a card-regex match is embedded in a lowercase hex digest/ID or full UUID.
+    """Return True only when a card-regex match is embedded in an exempt hex ID/digest or full UUID.
 
-    Keeps real payment cards with adjacent letters or JSON escapes (e.g. ``visa4111...``,
-    ``4111...CVV123``, ``...\\n4111...``) blocked while preventing false positives on
-    random hex IDs (length 16, 32, 40, or 64 with at least one ``a-f``) and RFC 4122 UUIDs.
-    Bounded scan window keeps every call O(1) even on long unbroken alphanumeric strings.
+    Keeps real payment cards with adjacent letters, URL-encoding, or JSON escapes
+    (e.g. ``visa4111...``, ``cc30569309025904``, ``card%3d30569309025904``,
+    ``378282246310005a``, ``4111...CVV123``, ``...\\n4111...``) blocked while
+    preventing false positives on generated ``ask_<16 lowercase hex>`` IDs,
+    longer lowercase hex digests/IDs (length 32, 40, or 64 with at least one
+    ``a-f``), and RFC 4122 UUIDs. Bounded scan windows keep every call O(1) even
+    on long unbroken alphanumeric strings.
     """
 
     start, end = match.start(), match.end()
@@ -253,12 +258,14 @@ def _is_hex_id_or_uuid_card_false_positive(text: str, match: re.Match[str]) -> b
         uuid_end += 1
     if (
         uuid_end - uuid_start == _MAX_UUID_LENGTH
-        and (uuid_start == 0 or text[uuid_start - 1] != "\\")
+        and (uuid_start == 0 or text[uuid_start - 1] not in ("\\", "%"))
         and _UUID_RE.fullmatch(text[uuid_start:uuid_end])
     ):
         return True
 
-    # Separator-free lowercase hex ID/digest check (e.g. ask_<16hex>, md5, sha1, sha256).
+    # Separator-free lowercase hex ID/digest check:
+    # - length 32, 40, or 64 anywhere (md5, sha1, sha256, 32-char hex IDs)
+    # - length 16 ONLY when directly preceded by ``ask_`` (generated Ask thread IDs)
     raw = match.group(0)
     if not raw.isdigit():
         return False
@@ -272,10 +279,27 @@ def _is_hex_id_or_uuid_card_false_positive(text: str, match: re.Match[str]) -> b
         hex_end += 1
     if hex_end - hex_start > _MAX_HEX_ID_LENGTH:
         return False
-    if hex_start > 0 and text[hex_start - 1] == "\\":
+    if hex_start > 0 and text[hex_start - 1] in ("\\", "%"):
         return False
     token = text[hex_start:hex_end]
-    return len(token) in _HEX_ID_LENGTHS and _LOWER_HEX_WITH_LETTER_RE.fullmatch(token) is not None
+    if _LOWER_HEX_WITH_LETTER_RE.fullmatch(token) is None:
+        return False
+    if len(token) in _LONG_HEX_ID_LENGTHS:
+        return True
+    if len(token) == _ASK_HEX_ID_LENGTH:
+        prefix_len = len(_ASK_HEX_ID_PREFIX)
+        return (
+            hex_start >= prefix_len
+            and text[hex_start - prefix_len : hex_start] == _ASK_HEX_ID_PREFIX
+            and (
+                hex_start == prefix_len
+                or not (
+                    text[hex_start - prefix_len - 1].isascii()
+                    and text[hex_start - prefix_len - 1].isalnum()
+                )
+            )
+        )
+    return False
 
 
 def _account_number_findings(text: str) -> Iterator[ContentFinding]:

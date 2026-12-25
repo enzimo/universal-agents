@@ -773,3 +773,90 @@ def test_overflow_reduction_ignores_spoofed_artifact_manifest_path_and_saves_rea
     assert Path(reduced_block["artifact_manifest_path"]).name == "manifest.json"
     block_manifest = json.loads(Path(reduced_block["artifact_manifest_path"]).read_text(encoding="utf-8"))
     assert Path(block_manifest["blocks"][0]["path"]).read_text(encoding="utf-8") == spoof_block_text
+
+    # 4. ISS-3: Untrusted tilde path (~nosuchuser_zz/manifest.json) must never invoke
+    # expanduser() or raise RuntimeError in either small-block check or reduce_context().
+    tilde_small_text = json.dumps(
+        {
+            "filtered_tool_result": True,
+            "artifact_manifest_path": "~nosuchuser_zz/manifest.json",
+        }
+    )
+    assert manager_block._verified_replacement_metadata(tilde_small_text, tool_use_id="tool_4") is None
+    assert manager_block._artifact_only_reduction_worthwhile(tilde_small_text, tool_use_id="tool_4") is False
+
+    tilde_large_text = json.dumps(
+        {
+            "offloaded_tool_result": True,
+            "artifact_manifest_path": "~nosuchuser_zz/manifest.json",
+            "padding": "tilde spoof payload " * 120,
+        }
+    )
+    messages_tilde = _tool_messages(tilde_large_text)
+    messages_tilde[0]["content"][0]["toolUse"]["toolUseId"] = "tool_4"
+    messages_tilde[1]["content"][0]["toolResult"]["toolUseId"] = "tool_4"
+    agent_tilde = _agent(tmp_path, messages_tilde, model=model)
+    manager_tilde = FilteredToolResultConversationManager(
+        storage=offloader.storage,
+        config={"max_total_tokens": 100},
+        model=model,
+    )
+    manager_tilde.reduce_context(
+        agent_tilde,
+        e=ContextWindowOverflowException("provider rejected input"),
+        invocation_state={"request_state": {}},
+    )
+    reduced_tilde = json.loads(_result_text(messages_tilde, "tool_4"))
+    assert reduced_tilde["artifact_manifest_path"].startswith(str(artifact_root))
+    tilde_manifest = json.loads(Path(reduced_tilde["artifact_manifest_path"]).read_text(encoding="utf-8"))
+    assert Path(tilde_manifest["blocks"][0]["path"]).read_text(encoding="utf-8") == tilde_large_text
+
+    # 5. ISS-10: A real, valid-named manifest.json OUTSIDE artifact_root with matching
+    # tool_use_id is rejected by _verified_replacement_metadata and reduce_context().
+    outside_dir = tmp_path / "outside_artifacts"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    outside_manifest = outside_dir / "manifest.json"
+    outside_manifest.write_text(json.dumps({"tool_use_id": "tool_5", "blocks": []}), encoding="utf-8")
+    outside_small_text = json.dumps(
+        {
+            "filtered_tool_result": True,
+            "artifact_manifest_path": str(outside_manifest),
+        }
+    )
+    assert manager_tilde._verified_replacement_metadata(outside_small_text, tool_use_id="tool_5") is None
+    assert manager_tilde._artifact_only_reduction_worthwhile(outside_small_text, tool_use_id="tool_5") is False
+
+    outside_large_text = json.dumps(
+        {
+            "offloaded_tool_result": True,
+            "artifact_manifest_path": str(outside_manifest),
+            "padding": "outside manifest payload " * 120,
+        }
+    )
+    messages_outside = _tool_messages(outside_large_text)
+    messages_outside[0]["content"][0]["toolUse"]["toolUseId"] = "tool_5"
+    messages_outside[1]["content"][0]["toolResult"]["toolUseId"] = "tool_5"
+    agent_outside = _agent(tmp_path, messages_outside, model=model)
+    manager_outside = FilteredToolResultConversationManager(
+        storage=offloader.storage,
+        config={"max_total_tokens": 100},
+        model=model,
+    )
+    manager_outside.reduce_context(
+        agent_outside,
+        e=ContextWindowOverflowException("provider rejected input"),
+        invocation_state={"request_state": {}},
+    )
+    reduced_outside = json.loads(_result_text(messages_outside, "tool_5"))
+    assert reduced_outside["artifact_manifest_path"] != str(outside_manifest)
+    assert reduced_outside["artifact_manifest_path"].startswith(str(artifact_root))
+    saved_outside_manifest = json.loads(
+        Path(reduced_outside["artifact_manifest_path"]).read_text(encoding="utf-8")
+    )
+    assert Path(saved_outside_manifest["blocks"][0]["path"]).read_text(encoding="utf-8") == outside_large_text
+
+    # 6. ISS-3: Deeply nested JSON hitting RecursionError in parse_managed_replacement returns None.
+    from custom_agents.tool_result_hygiene import parse_managed_replacement
+
+    deeply_nested = '{"a":' * 2000 + "1" + "}" * 2000
+    assert parse_managed_replacement(deeply_nested) is None

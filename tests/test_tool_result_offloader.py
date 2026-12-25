@@ -1171,3 +1171,29 @@ def test_readable_html_fragments_stay_inline_when_small_and_offload_when_large(t
     assert explicit_decision is not None
     assert explicit_decision.filter_name == "html_document"
     assert explicit_decision.reason == "large HTML fragment detected"
+
+
+def test_offloader_provenance_and_location_handle_lone_surrogates(tmp_path):
+    """ISS-4: lone UTF-16 surrogates in untrusted tool text must not raise UnicodeEncodeError."""
+
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=_ApproxTokenModel(),
+        artifact_root=_artifact_root(tmp_path),
+    )
+    surrogate_text = "before \ud800 after"
+    result = {"toolUseId": "tu_surr", "status": "success", "content": [{"text": surrogate_text}]}
+
+    assert offloader._is_already_offloaded(result, tool_use_id="tu_surr") is False
+    offloader._record_produced_replacement("tu_surr", surrogate_text)
+    assert offloader._is_already_offloaded(result, tool_use_id="tu_surr") is True
+
+    artifact_dir, manifest_path = offloader.storage.plan_artifact_location(
+        result=result,
+        identity={"task_id": "task_surr"},
+        tool_name="shell",
+        tool_use_id="tu_surr",
+    )
+    assert manifest_path == artifact_dir / "manifest.json"

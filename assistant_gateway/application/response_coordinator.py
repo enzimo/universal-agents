@@ -474,10 +474,13 @@ class GatewayResponseCoordinator:
         """Build, finish, and optionally persist a terminal Task(RESPONSE).
 
         Once a terminal reply is dequeued and claimed, no redelivery follows.
-        Whether building the response (including attachment staging) or
-        committing the transcript fails—or a retry wait is cancelled—the
-        request is still finished, open questions for the task are ended, and
-        the post-finish callback runs so the thread cannot stay stuck running.
+        Transient lock/deadlock errors during atomic commit are retried briefly
+        (handling short contention, not a prolonged database outage). On retry
+        exhaustion or cancellation during backoff sleep, one final synchronous
+        atomic commit is attempted before falling back to finishing the request
+        alone (logging ``reply_omitted=true`` when the reply could not be saved).
+        Open questions for the task are always ended and the post-finish
+        callback always runs so the thread cannot stay stuck running.
         """
 
         manager_agent_id = (
@@ -543,6 +546,7 @@ class GatewayResponseCoordinator:
                     )
 
         request_finished = False
+        built_response: GatewayResponse | None = None
         try:
             if commit_terminal_response is None:
                 _finish_request()
@@ -554,6 +558,7 @@ class GatewayResponseCoordinator:
                     message_type="task",
                     envelope=envelope,
                 )
+                built_response = response
             else:
                 response = self._response(
                     correlation_id=correlation_id,
@@ -562,6 +567,7 @@ class GatewayResponseCoordinator:
                     message_type="task",
                     envelope=envelope,
                 )
+                built_response = response
                 await self._commit_terminal_response_with_retry(
                     commit_terminal_response=commit_terminal_response,
                     response=response,
@@ -572,12 +578,43 @@ class GatewayResponseCoordinator:
                 )
                 request_finished = True
         except BaseException as exc:
+            # On retry exhaustion or cancellation during backoff sleep, try one final
+            # synchronous atomic commit so a reply is not omitted unnecessarily.
+            if (
+                not request_finished
+                and commit_terminal_response is not None
+                and built_response is not None
+                and (
+                    isinstance(exc, asyncio.CancelledError)
+                    or (isinstance(exc, Exception) and _is_transient_db_error(exc))
+                )
+            ):
+                try:
+                    commit_terminal_response(built_response, _finish_request)
+                    request_finished = True
+                except Exception as final_exc:
+                    self._logger.warning(
+                        "Final synchronous terminal reply commit before fallback also failed. "
+                        "event=gateway_terminal_response_final_commit_failed "
+                        "correlation_id=%s task_id=%s session_key=%s error=%s",
+                        correlation_id,
+                        content.task_id or "-",
+                        session_key,
+                        final_exc,
+                    )
+            if request_finished and isinstance(exc, Exception) and _is_transient_db_error(exc):
+                # Final synchronous retry succeeded after transient backoff exhaustion.
+                assert built_response is not None
+                await _notify_request_finished(suppress_errors=False)
+                return built_response
+            reply_omitted = not request_finished and commit_terminal_response is not None
             if isinstance(exc, Exception):
                 self._logger.error(
                     "Failed to build or commit terminal reply with request completion; "
                     "finishing request so the thread does not remain stuck running. "
                     "event=gateway_terminal_response_commit_failed "
-                    "correlation_id=%s task_id=%s session_key=%s error=%s",
+                    "reply_omitted=%s correlation_id=%s task_id=%s session_key=%s error=%s",
+                    "true" if reply_omitted else "false",
                     correlation_id,
                     content.task_id or "-",
                     session_key,
@@ -588,7 +625,8 @@ class GatewayResponseCoordinator:
                     "Terminal reply completion interrupted; finishing request so the "
                     "thread does not remain stuck running. "
                     "event=gateway_terminal_response_commit_interrupted "
-                    "correlation_id=%s task_id=%s session_key=%s error=%s",
+                    "reply_omitted=%s correlation_id=%s task_id=%s session_key=%s error=%s",
+                    "true" if reply_omitted else "false",
                     correlation_id,
                     content.task_id or "-",
                     session_key,
