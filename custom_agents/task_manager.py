@@ -58,7 +58,10 @@ from custom_agents.task_manager_objectives import ObjectiveCoordinator
 from custom_agents.objective_work_config import load_objective_work_execution_config
 from custom_agents.objective_work_sessions import ObjectiveWorkSessionCoordinator
 from custom_agents.solution_variations import SolutionVariationCoordinator
-from custom_agents.task_manager_plans import PlanCoordinator
+from custom_agents.task_manager_plans import (
+    PlanCoordinator,
+    apply_execution_plan_item_upsert,
+)
 from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
 from custom_agents.task_manager_runtime_control import TaskManagerRuntimeControlMixin
 from custom_agents.task_manager_runtime_snapshots import RuntimeSnapshotCoordinator
@@ -313,6 +316,7 @@ class TaskManager(
                 get_task_plan_id=lambda *args, **kwargs: self.plan_coordinator.get_task_plan_id(*args, **kwargs),
                 is_terminal_state=self.is_terminal_state,
                 set_task_plan=self.set_task_plan,
+                upsert_execution_plan_item=self.upsert_execution_plan_item,
             ),
             identity=self.identity,
             objective_state=self.objective_state,
@@ -996,8 +1000,21 @@ class TaskManager(
         agent_id: Optional[str] = None,
         source: TaskHistorySource = TaskHistorySource.AGENT,
     ) -> Optional[ExecutionPlanItem]:
-        return self.plan_coordinator.upsert_plan_item(
-            task_id,
+        if not rationale or not rationale.strip():
+            raise ValueError("Execution plan items require a rationale.")
+
+        task_info = self.get_task_info(task_id)
+        if not task_info:
+            self.logger.warning(
+                "Cannot update execution plan item for unknown task %s.", task_id
+            )
+            return None
+
+        task = task_info.task
+        digest = self._ensure_execution_digest(task)
+        now_ts = datetime.now(timezone.utc).isoformat()
+        item, previous, now_ts, rollback = apply_execution_plan_item_upsert(
+            digest,
             title=title,
             rationale=rationale,
             step_id=step_id,
@@ -1006,10 +1023,38 @@ class TaskManager(
             resolution_summary=resolution_summary,
             expected_start=expected_start,
             expected_end=expected_end,
-            agent_name=agent_name,
-            agent_id=agent_id,
-            source=source,
+            now_ts=now_ts,
         )
+        self.plan_coordinator._ensure_task_plan_link(task_info, create=True)
+        self._touch_execution_digest(task, now_ts)
+        try:
+            self.append_history_entry(
+                task_id,
+                f"Updated plan item `{item.step_id}` ({item.status.value}).",
+                source=source,
+                entry_type=TaskHistoryType.PLAN_EVENT,
+                importance=TaskHistoryImportance.HIGH,
+                timestamp=now_ts,
+                agent_name=agent_name,
+                agent_id=agent_id,
+                plan_step_id=item.step_id,
+                tracks_to_plan=True,
+                details={
+                    "action": "upsert_plan_item",
+                    "step_id": item.step_id,
+                    "title": item.title,
+                    "status": item.status.value,
+                    "rationale": item.rationale,
+                    "status_detail": item.status_detail,
+                    "resolution_summary": item.resolution_summary,
+                    "previous": previous,
+                },
+            )
+        except Exception:
+            rollback()
+            raise
+        self.plan_coordinator._sync_plan_from_task(task_id, create=True)
+        return item
 
     def upsert_execution_unknown(
         self,

@@ -172,6 +172,17 @@ class ObjectiveRepository(Protocol):
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]: ...
 
+    def check_objective_change(
+        self,
+        objective_id: str,
+        *,
+        owner_agent_id: str,
+        planned: Optional[PlannedChange] = None,
+        expected_version: Optional[str] = None,
+        writer: Optional[ObjectiveWriter] = None,
+        now_ts: Optional[str] = None,
+    ) -> Optional[ObjectiveRecord]: ...
+
     def change_objective_plan(
         self,
         objective_id: str,
@@ -180,7 +191,7 @@ class ObjectiveRepository(Protocol):
         plan_id: Optional[str],
         change: Callable[
             [ObjectiveRecord, Optional[PlanRecord]],
-            Optional[tuple[PlanRecord, PlannedChange, str]],
+            Optional[tuple[Optional[PlanRecord], PlannedChange, str]],
         ],
         expected_version: Optional[str] = None,
         writer: Optional[ObjectiveWriter] = None,
@@ -732,6 +743,54 @@ class _RelationalObjectiveRepository:
             self._save_review(refused)
             raise
 
+    def check_objective_change(
+        self,
+        objective_id: str,
+        *,
+        owner_agent_id: str,
+        planned: Optional[PlannedChange] = None,
+        expected_version: Optional[str] = None,
+        writer: Optional[ObjectiveWriter] = None,
+        now_ts: Optional[str] = None,
+    ) -> Optional[ObjectiveRecord]:
+        """Run expected_version and change-ledger checks without committing or consuming approvals."""
+
+        owner_agent_id = self._require_owner_agent_id(owner_agent_id)
+        record_id = f"{owner_agent_id}::{objective_id}"
+        try:
+            with self._connect() as conn:
+                conn.begin_write()
+                row = conn.execute(
+                    f"SELECT objective_data FROM objectives WHERE objective_record_id = {self._dialect.bind}",
+                    (record_id,),
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return None
+                objective = ObjectiveRecord.model_validate_json(row[0])
+                if expected_version is not None and objective_version(objective) != expected_version:
+                    conn.rollback()
+                    self._logger.info(
+                        "Refused an Objective change made from an older read. "
+                        "event=objective_change_refused objective_id=%s reason=%s",
+                        objective_id,
+                        ChangeRefusal.CHANGED_SINCE_READ.value,
+                    )
+                    raise ChangeRefused(
+                        ChangeRefusal.CHANGED_SINCE_READ,
+                        f"Objective {objective_id} changed since you read it, so nothing was changed. "
+                        "Read it again, check that your change still fits, and pass its new version.",
+                        {"objective_id": objective_id},
+                    )
+                if planned is not None and writer is not None and writer.team_id:
+                    now = self._ledger_now(now_ts or objective.updated_at)
+                    self._check_ledger(conn, writer, planned, now=now)
+                conn.rollback()
+                return objective
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
+
     def change_objective_plan(
         self,
         objective_id: str,
@@ -740,12 +799,12 @@ class _RelationalObjectiveRepository:
         plan_id: Optional[str],
         change: Callable[
             [ObjectiveRecord, Optional[PlanRecord]],
-            Optional[tuple[PlanRecord, PlannedChange, str]],
+            Optional[tuple[Optional[PlanRecord], PlannedChange, str]],
         ],
         expected_version: Optional[str] = None,
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[tuple[ObjectiveRecord, PlanRecord]]:
-        """Atomically update an Objective and one linked Plan inside a single ledger-checked transaction (F2)."""
+        """Atomically update an Objective and optionally one linked Plan inside a ledger-checked transaction (F2)."""
 
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
         record_id = f"{owner_agent_id}::{objective_id}"
@@ -808,7 +867,10 @@ class _RelationalObjectiveRepository:
                     record_id=record_id,
                     objective=objective,
                 )
-                updated_plan = save_plan_in_tx(conn, self._dialect, updated_plan)
+                if updated_plan is not None:
+                    saved_plan: Optional[PlanRecord] = save_plan_in_tx(conn, self._dialect, updated_plan)
+                else:
+                    saved_plan = plan
                 if writer is not None and writer.team_id and planned.fields:
                     self._record_ledger(
                         conn,
@@ -818,7 +880,9 @@ class _RelationalObjectiveRepository:
                         now=now,
                     )
                 conn.commit()
-            return objective, updated_plan
+            if saved_plan is None:
+                return None
+            return objective, saved_plan
         except ChangeRefused as refused:
             self._save_review(refused)
             raise

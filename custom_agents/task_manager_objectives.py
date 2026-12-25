@@ -20,7 +20,7 @@ from storage.objective_changes import (
 )
 from storage.objective_repository import ObjectiveRepository, ObjectiveView
 from storage.objective_work_repository import ObjectiveWorkRepository
-from custom_agents.task_manager_plans import PlanCoordinator, apply_plan_step_dates
+from custom_agents.task_manager_plans import PlanCoordinator, advance_step_timestamp
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,11 +34,13 @@ from custom_messages.contracts.common_v1 import (
     format_decimal_string,
     require_record_id,
     validate_calendar_date,
+    validate_date_range,
     validate_finite_number,
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task
+from custom_messages.contracts.task_v1 import ExecutionPlanItem, Task
 from custom_messages.enums import (
+    ChangeRefusal,
     MessageMetaType,
     ObjectiveCompletionPolicy,
     ObjectiveCriterionStatus,
@@ -74,7 +76,7 @@ from custom_messages.records.objectives import (
     ObjectiveScheduleLink,
     ObjectiveSuccessCriterion,
 )
-from custom_messages.records.plans import PlanRecord
+from custom_messages.records.plans import PlanRecord, PlanStepRecord
 from id_generation import new_id
 
 class _UnsetSentinel(Enum):
@@ -102,29 +104,6 @@ class ObjectiveSaveFailed(RuntimeError):
 
 class ObjectiveReadFailed(RuntimeError):
     """A required Objective read failed during a safety check (such as need cycle detection, F6)."""
-
-
-class ObjectiveStepDateSnapshotSaveFailed(RuntimeError):
-    """Plan step dates were saved to the plan store, but persisting the running task snapshot failed (F1, C47)."""
-
-    def __init__(
-        self,
-        *,
-        objective_id: str,
-        plan_id: str,
-        step_id: str,
-        step_updated_at: Optional[str] = None,
-    ) -> None:
-        super().__init__(
-            f"Saved step dates for step '{step_id}' on plan '{plan_id}' (Objective {objective_id}), "
-            "but could not save the running task snapshot. "
-            "Retry the same set_step_dates call (or pass the returned step_updated_at as "
-            "expected_step_updated_at if you supplied one) to finish saving the running task."
-        )
-        self.objective_id = objective_id
-        self.plan_id = plan_id
-        self.step_id = step_id
-        self.step_updated_at = step_updated_at
 
 
 def _deterministic_tracking_id(
@@ -3238,6 +3217,332 @@ class ObjectiveCoordinator:
             )
         return objective, result_box["proposal"], pruned_id
 
+    @staticmethod
+    def _parse_step_date_args(
+        *,
+        step_id: Optional[str],
+        step_order: Optional[int],
+        expected_start: Optional[str],
+        expected_end: Optional[str],
+        expected_step_updated_at: Optional[str],
+    ) -> tuple[str, Optional[int], Optional[str], Optional[str], Optional[str]]:
+        step_id_clean = str(step_id).strip() if step_id is not None else ""
+        if step_order is not None:
+            if isinstance(step_order, bool) or not isinstance(step_order, int) or step_order < 0:
+                raise ObjectiveTrackingRefused("step_order must be a non-negative integer.")
+        if not step_id_clean and step_order is None:
+            raise ObjectiveTrackingRefused("Provide step_id or step_order to identify which step to update.")
+        if expected_start is None and expected_end is None:
+            raise ObjectiveTrackingRefused(
+                "Provide expected_start, expected_end, or both (pass an empty string to clear a date)."
+            )
+        expected_ts_clean: Optional[str] = None
+        if expected_step_updated_at is not None:
+            if not isinstance(expected_step_updated_at, str):
+                raise ObjectiveTrackingRefused("expected_step_updated_at must be a string timestamp.")
+            stripped_ts = expected_step_updated_at.strip()
+            if stripped_ts:
+                expected_ts_clean = stripped_ts
+        try:
+            parsed_start = (
+                None
+                if expected_start in (None, "")
+                else validate_calendar_date(expected_start, field_name="expected_start")
+            )
+            parsed_end = (
+                None
+                if expected_end in (None, "")
+                else validate_calendar_date(expected_end, field_name="expected_end")
+            )
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+        return step_id_clean, step_order, parsed_start, parsed_end, expected_ts_clean
+
+    @staticmethod
+    def _step_item_summary(
+        target_item: ExecutionPlanItem,
+        target_index: int,
+        items: Sequence[ExecutionPlanItem],
+    ) -> Dict[str, Any]:
+        return {
+            "step": {
+                "step_id": target_item.step_id,
+                "order_index": target_index,
+                "title": target_item.title,
+                "status": target_item.status.value,
+                "expected_start": target_item.expected_start,
+                "expected_end": target_item.expected_end,
+                "started_at": target_item.started_at,
+                "ended_at": target_item.ended_at,
+                "updated_at": target_item.updated_at,
+            },
+            "steps": [
+                {
+                    "step_id": item.step_id,
+                    "order_index": idx,
+                    "title": item.title,
+                    "expected_start": item.expected_start,
+                    "expected_end": item.expected_end,
+                    "updated_at": item.updated_at,
+                }
+                for idx, item in enumerate(items)
+            ],
+        }
+
+    @staticmethod
+    def _apply_plan_store_step_dates(
+        plan: PlanRecord,
+        *,
+        step_id_clean: str,
+        step_order: Optional[int],
+        expected_start: Optional[str],
+        expected_end: Optional[str],
+        parsed_start: Optional[str],
+        parsed_end: Optional[str],
+        expected_ts_clean: Optional[str],
+        objective_id: str,
+    ) -> tuple[PlanRecord, Dict[str, Any]]:
+        """Validate and apply step dates onto a deep copy of ``plan`` in the plan store."""
+        updated_plan = plan.model_copy(deep=True)
+        base_ts = datetime.now(timezone.utc).isoformat()
+        plan_id = updated_plan.plan_id
+
+        if updated_plan.plan_steps:
+            ordered_steps = sorted(updated_plan.plan_steps, key=lambda item: item.order_index)
+            target_step: Optional[PlanStepRecord] = None
+            if step_id_clean:
+                target_step = next(
+                    (step for step in ordered_steps if step.step_id == step_id_clean),
+                    None,
+                )
+                if target_step is None:
+                    raise ObjectiveTrackingRefused(
+                        f"Plan step '{step_id_clean}' was not found on plan '{plan_id}'."
+                    )
+                if step_order is not None and target_step.order_index != step_order:
+                    raise ObjectiveTrackingRefused(
+                        f"step_id '{step_id_clean}' has order_index {target_step.order_index}, not {step_order}."
+                    )
+            else:
+                target_step = next(
+                    (step for step in ordered_steps if step.order_index == step_order),
+                    None,
+                )
+                if target_step is None:
+                    raise ObjectiveTrackingRefused(
+                        f"Plan step at order_index {step_order} was not found on plan '{plan_id}' "
+                        f"(valid range: 0..{len(ordered_steps) - 1})."
+                    )
+            old_start = target_step.expected_start
+            old_end = target_step.expected_end
+            new_start = old_start if expected_start is None else parsed_start
+            new_end = old_end if expected_end is None else parsed_end
+            try:
+                validate_date_range(new_start, new_end)
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
+            changed = new_start != old_start or new_end != old_end
+            if (
+                changed
+                and expected_ts_clean is not None
+                and str(target_step.updated_at or "").strip() != expected_ts_clean
+            ):
+                raise ChangeRefused(
+                    ChangeRefusal.CHANGED_SINCE_READ,
+                    f"Plan step '{target_step.step_id}' changed since you read it, so nothing was changed. "
+                    "Read it again, check that your change still fits, and pass its new step timestamp.",
+                    {
+                        "objective_id": objective_id,
+                        "plan_id": plan_id,
+                        "step_id": target_step.step_id,
+                    },
+                )
+            effective_ts = (
+                advance_step_timestamp(base_ts, target_step.updated_at)
+                if changed
+                else target_step.updated_at
+            )
+            if changed:
+                target_step.expected_start = new_start
+                target_step.expected_end = new_end
+                target_step.updated_at = effective_ts
+                updated_plan.updated_at = effective_ts
+            return updated_plan, {
+                "changed": changed,
+                "step_id": target_step.step_id,
+                "step_title": target_step.title,
+                "old_expected_start": old_start,
+                "old_expected_end": old_end,
+                "new_expected_start": target_step.expected_start,
+                "new_expected_end": target_step.expected_end,
+                "summary": {
+                    "step": {
+                        "step_id": target_step.step_id,
+                        "order_index": target_step.order_index,
+                        "title": target_step.title,
+                        "status": target_step.status.value,
+                        "expected_start": target_step.expected_start,
+                        "expected_end": target_step.expected_end,
+                        "started_at": target_step.started_at,
+                        "ended_at": target_step.ended_at,
+                        "updated_at": target_step.updated_at,
+                    },
+                    "steps": [
+                        {
+                            "step_id": s.step_id,
+                            "order_index": s.order_index,
+                            "title": s.title,
+                            "expected_start": s.expected_start,
+                            "expected_end": s.expected_end,
+                            "updated_at": s.updated_at,
+                        }
+                        for s in ordered_steps
+                    ],
+                },
+            }
+
+        if updated_plan.plan_items:
+            target_index: Optional[int] = None
+            if step_id_clean:
+                for idx, item in enumerate(updated_plan.plan_items):
+                    if item.step_id == step_id_clean:
+                        target_index = idx
+                        break
+                if target_index is None:
+                    raise ObjectiveTrackingRefused(
+                        f"Plan item '{step_id_clean}' was not found on plan '{plan_id}'."
+                    )
+                if step_order is not None and target_index != step_order:
+                    raise ObjectiveTrackingRefused(
+                        f"step_id '{step_id_clean}' has order_index {target_index}, not {step_order}."
+                    )
+            else:
+                assert step_order is not None
+                if step_order >= len(updated_plan.plan_items):
+                    raise ObjectiveTrackingRefused(
+                        f"Plan item at order_index {step_order} was not found on plan '{plan_id}' "
+                        f"(valid range: 0..{len(updated_plan.plan_items) - 1})."
+                    )
+                target_index = step_order
+            target_item = updated_plan.plan_items[target_index]
+            old_start = target_item.expected_start
+            old_end = target_item.expected_end
+            new_start = old_start if expected_start is None else parsed_start
+            new_end = old_end if expected_end is None else parsed_end
+            try:
+                validate_date_range(new_start, new_end)
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
+            changed = new_start != old_start or new_end != old_end
+            if (
+                changed
+                and expected_ts_clean is not None
+                and str(target_item.updated_at or "").strip() != expected_ts_clean
+            ):
+                raise ChangeRefused(
+                    ChangeRefusal.CHANGED_SINCE_READ,
+                    f"Plan step '{target_item.step_id}' changed since you read it, so nothing was changed. "
+                    "Read it again, check that your change still fits, and pass its new step timestamp.",
+                    {
+                        "objective_id": objective_id,
+                        "plan_id": plan_id,
+                        "step_id": target_item.step_id,
+                    },
+                )
+            effective_ts = (
+                advance_step_timestamp(base_ts, target_item.updated_at)
+                if changed
+                else target_item.updated_at
+            )
+            if changed:
+                target_item.expected_start = new_start
+                target_item.expected_end = new_end
+                target_item.updated_at = effective_ts
+                updated_plan.updated_at = effective_ts
+            return updated_plan, {
+                "changed": changed,
+                "step_id": target_item.step_id,
+                "step_title": target_item.title,
+                "old_expected_start": old_start,
+                "old_expected_end": old_end,
+                "new_expected_start": target_item.expected_start,
+                "new_expected_end": target_item.expected_end,
+                "summary": ObjectiveCoordinator._step_item_summary(
+                    target_item, target_index, updated_plan.plan_items
+                ),
+            }
+
+        raise ObjectiveTrackingRefused(
+            "The Objective's current plan has no steps yet. "
+            "Add steps with update_execution_plan_step or activate_plan_execution first."
+        )
+
+    def _find_live_task_for_plan_item(
+        self,
+        plan: PlanRecord,
+        *,
+        preferred_task_id: Optional[str],
+        step_id_clean: str,
+        step_order: Optional[int],
+    ) -> Optional[tuple[str, ExecutionPlanItem, int, List[ExecutionPlanItem]]]:
+        """Locate the live materializing task whose execution_digest holds this non-activated step."""
+        candidates: List[str] = []
+        for tid in (
+            plan.source_task_id,
+            plan.root_task_id,
+            preferred_task_id
+            if preferred_task_id and self.operations.get_task_plan_id(preferred_task_id) == plan.plan_id
+            else None,
+            *(plan.related_task_ids or ()),
+        ):
+            if tid and tid not in candidates:
+                candidates.append(tid)
+
+        live_materializing: List[tuple[str, List[ExecutionPlanItem]]] = []
+        for tid in candidates:
+            info = self.operations.get_task_info(tid)
+            if info is None:
+                continue
+            if not self.plan_coordinator._task_materializes_plan_state(tid, info, plan):
+                continue
+            digest = getattr(info.task, "execution_digest", None)
+            items = list(digest.plan_items) if digest is not None else []
+            live_materializing.append((tid, items))
+
+        if not live_materializing:
+            return None
+        if all(not items for _, items in live_materializing):
+            if plan.plan_items:
+                return None
+            raise ObjectiveTrackingRefused(
+                "The Objective's current plan has no steps yet. "
+                "Add steps with update_execution_plan_step or activate_plan_execution first."
+            )
+
+        if step_id_clean:
+            for tid, items in live_materializing:
+                for idx, item in enumerate(items):
+                    if item.step_id == step_id_clean:
+                        if step_order is not None and idx != step_order:
+                            raise ObjectiveTrackingRefused(
+                                f"step_id '{step_id_clean}' has order_index {idx}, not {step_order}."
+                            )
+                        return tid, item, idx, items
+            raise ObjectiveTrackingRefused(
+                f"Plan item '{step_id_clean}' was not found on plan '{plan.plan_id}'."
+            )
+
+        assert step_order is not None
+        for tid, items in live_materializing:
+            if items:
+                if step_order >= len(items):
+                    raise ObjectiveTrackingRefused(
+                        f"Plan item at order_index {step_order} was not found on plan '{plan.plan_id}' "
+                        f"(valid range: 0..{len(items) - 1})."
+                    )
+                return tid, items[step_order], step_order, items
+        return None
+
     def set_objective_plan_step_dates(
         self,
         objective_id: str,
@@ -3253,7 +3558,14 @@ class ObjectiveCoordinator:
         user_visible: bool = True,
         writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[tuple[ObjectiveRecord, PlanRecord, Dict[str, Any]]]:
-        """Update expected dates on a step of an open Objective's plan through the ledger-checked transaction (C01, C31, F1, F2)."""
+        """Update expected dates on a step of an open Objective's plan (C01, C31, F1, F2).
+
+        Non-activated plans keep their steps in the task's own ``execution_digest.plan_items``:
+        request and ledger checks run before the write, and the write goes through
+        ``upsert_execution_plan_item`` (which saves the task's state and copies it to the plan).
+        Activated plans keep their steps in ``PlanRecord.plan_steps`` in the plan store and are
+        updated directly inside the Objective lifecycle lock without touching any task.
+        """
         if (
             not objective_id
             or not self.operations.objectives_enabled()
@@ -3264,134 +3576,317 @@ class ObjectiveCoordinator:
         scope = self.operations.durable_manager_scope_id()
         if not scope:
             return None
+        step_id_clean, parsed_order, parsed_start, parsed_end, expected_ts_clean = (
+            self._parse_step_date_args(
+                step_id=step_id,
+                step_order=step_order,
+                expected_start=expected_start,
+                expected_end=expected_end,
+                expected_step_updated_at=expected_step_updated_at,
+            )
+        )
         explicit_plan_id = (plan_id or "").strip()
         pre_obj = self._get_objective_record(objective_id)
         if pre_obj is None:
             return None
-        lock_team_id = (writer.team_id if writer is not None and writer.team_id else "") or pre_obj.team_id or self.identity.team_id or ""
-        outcome_box: dict[str, Any] = {"info": None}
+        lock_team_id = (
+            (writer.team_id if writer is not None and writer.team_id else "")
+            or pre_obj.team_id
+            or self.identity.team_id
+            or ""
+        )
 
-        def apply_step_dates(
-            objective: ObjectiveRecord,
-            plan: Optional[PlanRecord],
-        ) -> Optional[tuple[PlanRecord, Any, str]]:
-            self._assert_objective_writable_for_tracking(objective)
-            target_plan_id = explicit_plan_id or (objective.current_plan_id or "")
+        with self.objective_repository.objective_lifecycle_lock(lock_team_id, objective_id):
+            stored_obj = self._get_objective_record(objective_id)
+            if stored_obj is None:
+                return None
+            self._assert_objective_writable_for_tracking(stored_obj)
+            target_plan_id = explicit_plan_id or (stored_obj.current_plan_id or "")
             if not target_plan_id:
                 raise ObjectiveTrackingRefused(f"Objective {objective_id} has no current plan.")
             if (
                 explicit_plan_id
-                and target_plan_id != objective.current_plan_id
-                and target_plan_id not in (objective.plan_ids or ())
+                and target_plan_id != stored_obj.current_plan_id
+                and target_plan_id not in (stored_obj.plan_ids or ())
             ):
                 raise ObjectiveTrackingRefused("No plan could be resolved from the supplied context.")
-            if plan is None:
+            stored_plan = self.plan_coordinator.get_plan(target_plan_id)
+            if stored_plan is None:
                 raise ObjectiveTrackingRefused(f"Plan {target_plan_id} was not found.")
-            if plan.status in {PlanStatus.ABANDONED, PlanStatus.CANCELLED}:
+            if stored_plan.status in {PlanStatus.ABANDONED, PlanStatus.CANCELLED}:
                 raise ObjectiveTrackingRefused(
-                    f"Plan {target_plan_id} is {plan.status.value} and cannot update step dates."
+                    f"Plan {target_plan_id} is {stored_plan.status.value} and cannot update step dates."
                 )
-            try:
-                updated_plan, info = apply_plan_step_dates(
-                    plan,
-                    step_id=step_id,
-                    step_order=step_order,
-                    expected_start=expected_start,
-                    expected_end=expected_end,
-                    expected_step_updated_at=expected_step_updated_at,
-                    objective_id=objective_id,
-                )
-            except ValueError as exc:
-                raise ObjectiveTrackingRefused(str(exc)) from exc
-            outcome_box["info"] = info
-            if not info["changed"]:
-                return None
-            planned, after_version = planned_objective_plan_step_dates_update(
-                objective,
-                plan_id=updated_plan.plan_id,
-                step_id=info["step_id"],
-                step_title=info["step_title"],
-                old_expected_start=info["old_expected_start"],
-                old_expected_end=info["old_expected_end"],
-                new_expected_start=info["new_expected_start"],
-                new_expected_end=info["new_expected_end"],
-            )
-            self._append_objective_event(
-                objective,
-                ObjectiveEventType.PROGRESS_UPDATED,
-                (
-                    f"Updated plan step '{info['step_title']}' dates to "
-                    f"expected_start={info['new_expected_start'] or '(none)'}, "
-                    f"expected_end={info['new_expected_end'] or '(none)'}."
-                ),
-                task_id=task_id,
-                plan_id=updated_plan.plan_id,
-                user_visible=user_visible,
-                details={
-                    "tracking_action": "set_step_dates",
-                    "plan_id": updated_plan.plan_id,
-                    "step_id": info["step_id"],
-                    "old_expected_start": info["old_expected_start"],
-                    "old_expected_end": info["old_expected_end"],
-                    "expected_start": info["new_expected_start"],
-                    "expected_end": info["new_expected_end"],
-                },
-            )
-            self._stamp(objective)
-            return updated_plan, planned, after_version
 
-        with self.plan_coordinator.plan_step_lock(
-            objective_id=objective_id,
-            plan_id=explicit_plan_id or None,
-            team_id=lock_team_id,
-        ):
-            try:
-                result = self.objective_repository.change_objective_plan(
-                    objective_id,
-                    owner_agent_id=scope,
-                    plan_id=explicit_plan_id or None,
-                    change=apply_step_dates,
-                    expected_version=expected_version,
-                    writer=writer,
+            live_target = (
+                None
+                if stored_plan.plan_steps or self.operations.upsert_execution_plan_item is None
+                else self._find_live_task_for_plan_item(
+                    stored_plan,
+                    preferred_task_id=task_id,
+                    step_id_clean=step_id_clean,
+                    step_order=parsed_order,
                 )
-            except (ChangeRefused, ObjectiveTrackingRefused):
-                raise
-            except Exception as exc:
-                raise self._save_failed(objective_id, exc) from exc
+            )
 
-            if result is None or outcome_box["info"] is None:
-                return None
-            objective, updated_plan = result
-            info = outcome_box["info"]
-            self._remember_links(objective)
-            # Keep live task digest copies aligned and persisted inside the same
-            # step lock so concurrent step edits cannot interleave between plan
-            # commit and digest refresh (F1, C51).
-            if info["is_plan_item"]:
+            if live_target is not None:
+                owner_task_id, target_item, target_index, current_items = live_target
+                old_start = target_item.expected_start
+                old_end = target_item.expected_end
+                new_start = old_start if expected_start is None else parsed_start
+                new_end = old_end if expected_end is None else parsed_end
                 try:
-                    self.plan_coordinator.sync_live_digests_and_persist_after_step_date_save(
-                        updated_plan,
-                        step_id=info["step_id"],
-                        expected_start=info["new_expected_start"],
-                        expected_end=info["new_expected_end"],
-                        updated_at=info["updated_at"],
+                    validate_date_range(new_start, new_end)
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
+                changed = new_start != old_start or new_end != old_end
+                if (
+                    changed
+                    and expected_ts_clean is not None
+                    and str(target_item.updated_at or "").strip() != expected_ts_clean
+                ):
+                    raise ChangeRefused(
+                        ChangeRefusal.CHANGED_SINCE_READ,
+                        f"Plan step '{target_item.step_id}' changed since you read it, so nothing was changed. "
+                        "Read it again, check that your change still fits, and pass its new step timestamp.",
+                        {
+                            "objective_id": objective_id,
+                            "plan_id": stored_plan.plan_id,
+                            "step_id": target_item.step_id,
+                        },
                     )
+                if not changed:
+                    try:
+                        checked_obj = self.objective_repository.check_objective_change(
+                            objective_id,
+                            owner_agent_id=scope,
+                            planned=None,
+                            expected_version=expected_version,
+                            writer=writer,
+                        )
+                    except ChangeRefused:
+                        raise
+                    except Exception as exc:
+                        raise self._save_failed(objective_id, exc) from exc
+                    if checked_obj is None:
+                        return None
+                    return (
+                        checked_obj,
+                        stored_plan,
+                        self._step_item_summary(target_item, target_index, current_items),
+                    )
+
+                planned, after_version = planned_objective_plan_step_dates_update(
+                    stored_obj,
+                    plan_id=stored_plan.plan_id,
+                    step_id=target_item.step_id,
+                    step_title=target_item.title,
+                    old_expected_start=old_start,
+                    old_expected_end=old_end,
+                    new_expected_start=new_start,
+                    new_expected_end=new_end,
+                )
+                try:
+                    checked_obj = self.objective_repository.check_objective_change(
+                        objective_id,
+                        owner_agent_id=scope,
+                        planned=planned,
+                        expected_version=expected_version,
+                        writer=writer,
+                    )
+                except ChangeRefused:
+                    raise
+                except Exception as exc:
+                    raise self._save_failed(objective_id, exc) from exc
+                if checked_obj is None:
+                    return None
+
+                try:
+                    updated_item = self.operations.upsert_execution_plan_item(
+                        owner_task_id,
+                        title=target_item.title,
+                        rationale=target_item.rationale,
+                        step_id=target_item.step_id,
+                        status=target_item.status,
+                        status_detail=target_item.status_detail,
+                        resolution_summary=target_item.resolution_summary,
+                        expected_start=expected_start,
+                        expected_end=expected_end,
+                        agent_name=self.identity.owner_agent_name,
+                        agent_id=self.identity.owner_agent_id,
+                    )
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
                 except Exception as exc:
                     self._logger.error(
-                        "Saved plan step dates but failed to persist running task snapshot. "
-                        "event=objective_step_date_snapshot_save_failed objective_id=%s plan_id=%s step_id=%s error=%s",
+                        "Failed to save non-activated plan step dates via upsert_execution_plan_item. "
+                        "event=objective_step_date_save_failed objective_id=%s plan_id=%s task_id=%s step_id=%s error=%s",
                         objective_id,
-                        updated_plan.plan_id,
-                        info["step_id"],
+                        stored_plan.plan_id,
+                        owner_task_id,
+                        target_item.step_id,
                         exc,
                     )
-                    raise ObjectiveStepDateSnapshotSaveFailed(
+                    raise ObjectiveSaveFailed(objective_id) from exc
+                if updated_item is None:
+                    raise ObjectiveSaveFailed(objective_id)
+
+                def record_item_step_dates(
+                    objective: ObjectiveRecord,
+                    _plan: Optional[PlanRecord],
+                ) -> Optional[tuple[Optional[PlanRecord], Any, str]]:
+                    self._assert_objective_writable_for_tracking(objective)
+                    self._append_objective_event(
+                        objective,
+                        ObjectiveEventType.PROGRESS_UPDATED,
+                        (
+                            f"Updated plan step '{updated_item.title}' dates to "
+                            f"expected_start={updated_item.expected_start or '(none)'}, "
+                            f"expected_end={updated_item.expected_end or '(none)'}."
+                        ),
+                        task_id=task_id,
+                        plan_id=stored_plan.plan_id,
+                        user_visible=user_visible,
+                        details={
+                            "tracking_action": "set_step_dates",
+                            "plan_id": stored_plan.plan_id,
+                            "step_id": updated_item.step_id,
+                            "old_expected_start": old_start,
+                            "old_expected_end": old_end,
+                            "expected_start": updated_item.expected_start,
+                            "expected_end": updated_item.expected_end,
+                        },
+                    )
+                    self._stamp(objective)
+                    return None, planned, after_version
+
+                try:
+                    recorded = self.objective_repository.change_objective_plan(
+                        objective_id,
+                        owner_agent_id=scope,
+                        plan_id=stored_plan.plan_id,
+                        change=record_item_step_dates,
+                        expected_version=expected_version,
+                        writer=writer,
+                    )
+                except (ChangeRefused, ObjectiveTrackingRefused):
+                    raise
+                except Exception as exc:
+                    raise self._save_failed(objective_id, exc) from exc
+                if recorded is None:
+                    return None
+                objective, updated_plan = recorded
+                self._remember_links(objective)
+                owner_info = self.operations.get_task_info(owner_task_id)
+                updated_items = (
+                    list(owner_info.task.execution_digest.plan_items)
+                    if owner_info is not None and owner_info.task.execution_digest is not None
+                    else list(updated_plan.plan_items)
+                )
+                step_summary = self._step_item_summary(updated_item, target_index, updated_items)
+                info_changed = True
+                event_step_id = updated_item.step_id
+                event_start = updated_item.expected_start
+                event_end = updated_item.expected_end
+            else:
+                outcome_box: dict[str, Any] = {"info": None}
+
+                def apply_step_dates(
+                    objective: ObjectiveRecord,
+                    plan: Optional[PlanRecord],
+                ) -> Optional[tuple[Optional[PlanRecord], Any, str]]:
+                    self._assert_objective_writable_for_tracking(objective)
+                    resolved_plan_id = explicit_plan_id or (objective.current_plan_id or "")
+                    if not resolved_plan_id:
+                        raise ObjectiveTrackingRefused(f"Objective {objective_id} has no current plan.")
+                    if (
+                        explicit_plan_id
+                        and resolved_plan_id != objective.current_plan_id
+                        and resolved_plan_id not in (objective.plan_ids or ())
+                    ):
+                        raise ObjectiveTrackingRefused(
+                            "No plan could be resolved from the supplied context."
+                        )
+                    if plan is None:
+                        raise ObjectiveTrackingRefused(f"Plan {resolved_plan_id} was not found.")
+                    if plan.status in {PlanStatus.ABANDONED, PlanStatus.CANCELLED}:
+                        raise ObjectiveTrackingRefused(
+                            f"Plan {resolved_plan_id} is {plan.status.value} and cannot update step dates."
+                        )
+                    updated_plan_copy, info = self._apply_plan_store_step_dates(
+                        plan,
+                        step_id_clean=step_id_clean,
+                        step_order=parsed_order,
+                        expected_start=expected_start,
+                        expected_end=expected_end,
+                        parsed_start=parsed_start,
+                        parsed_end=parsed_end,
+                        expected_ts_clean=expected_ts_clean,
                         objective_id=objective_id,
-                        plan_id=updated_plan.plan_id,
+                    )
+                    outcome_box["info"] = info
+                    if not info["changed"]:
+                        return None
+                    planned, after_version = planned_objective_plan_step_dates_update(
+                        objective,
+                        plan_id=updated_plan_copy.plan_id,
                         step_id=info["step_id"],
-                        step_updated_at=info["updated_at"],
-                    ) from exc
-        if info["changed"]:
+                        step_title=info["step_title"],
+                        old_expected_start=info["old_expected_start"],
+                        old_expected_end=info["old_expected_end"],
+                        new_expected_start=info["new_expected_start"],
+                        new_expected_end=info["new_expected_end"],
+                    )
+                    self._append_objective_event(
+                        objective,
+                        ObjectiveEventType.PROGRESS_UPDATED,
+                        (
+                            f"Updated plan step '{info['step_title']}' dates to "
+                            f"expected_start={info['new_expected_start'] or '(none)'}, "
+                            f"expected_end={info['new_expected_end'] or '(none)'}."
+                        ),
+                        task_id=task_id,
+                        plan_id=updated_plan_copy.plan_id,
+                        user_visible=user_visible,
+                        details={
+                            "tracking_action": "set_step_dates",
+                            "plan_id": updated_plan_copy.plan_id,
+                            "step_id": info["step_id"],
+                            "old_expected_start": info["old_expected_start"],
+                            "old_expected_end": info["old_expected_end"],
+                            "expected_start": info["new_expected_start"],
+                            "expected_end": info["new_expected_end"],
+                        },
+                    )
+                    self._stamp(objective)
+                    return updated_plan_copy, planned, after_version
+
+                try:
+                    result = self.objective_repository.change_objective_plan(
+                        objective_id,
+                        owner_agent_id=scope,
+                        plan_id=explicit_plan_id or None,
+                        change=apply_step_dates,
+                        expected_version=expected_version,
+                        writer=writer,
+                    )
+                except (ChangeRefused, ObjectiveTrackingRefused):
+                    raise
+                except Exception as exc:
+                    raise self._save_failed(objective_id, exc) from exc
+
+                if result is None or outcome_box["info"] is None:
+                    return None
+                objective, updated_plan = result
+                info = outcome_box["info"]
+                self._remember_links(objective)
+                step_summary = info["summary"]
+                info_changed = bool(info["changed"])
+                event_step_id = info["step_id"]
+                event_start = info["new_expected_start"]
+                event_end = info["new_expected_end"]
+
+        if info_changed:
             self._emit_tracking_updated(
                 objective,
                 summary=f"Objective plan step dates updated: {objective.title}",
@@ -3400,12 +3895,12 @@ class ObjectiveCoordinator:
                 details={
                     "tracking_action": "set_step_dates",
                     "plan_id": updated_plan.plan_id,
-                    "step_id": info["step_id"],
-                    "expected_start": info["new_expected_start"],
-                    "expected_end": info["new_expected_end"],
+                    "step_id": event_step_id,
+                    "expected_start": event_start,
+                    "expected_end": event_end,
                 },
             )
-        return objective, updated_plan, {"step": info["step"], "steps": info["steps"]}
+        return objective, updated_plan, step_summary
 
     def render_objective_markdown(self, objective_id: str, *, max_events: int = 8) -> str:
         objective = self.get_objective(objective_id)

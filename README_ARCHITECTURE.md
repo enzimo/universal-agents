@@ -10583,13 +10583,15 @@ direct database connections or widening trust boundaries:
   `activate_plan_execution` and `update_execution_plan_step`. `objectives` tool
   replies return compact measurement summaries by default (and full points for
   one named series via `objectives(action="get", measurement=...)`), and
-  tracking activity events carry only the changed fields. The durable
-  `PlanRecord` in `PlanRepository` is the single owner of step dates and timing
-  (`Task.execution_digest.plan_items` is a derived copy for tasks that
-  materialize plan state); shared plan step edits take
-  `PlanCoordinator.plan_step_lock` and read existing dates from the plan store
-  inside it, while bookkeeping syncs skip writes on lock timeout instead of
-  failing task lifecycle transitions or restarts. Tracking mutations never alter
+  tracking activity events carry only the changed fields. For plans that are
+  not activated, steps stay in the task's `execution_digest.plan_items` and
+  `set_step_dates` updates them through `upsert_execution_plan_item` (saving
+  the task's runtime state and syncing it to the plan) after running the
+  request and change-ledger checks in the objective coordinator. For activated
+  plans, steps live in `PlanRecord.plan_steps` in the plan store and
+  `set_step_dates` updates the target step inside the existing Objective
+  lifecycle lock without touching any task. Existing task and plan paths take
+  no new locks. Tracking mutations never alter
   `ObjectiveStatus`, never decide access, and never start or stop work.
 - **Additive Protocol `1.9` wire contract and Gateway hydration (`contracts/messages/v1/`, `team_services/objectives.py`, `assistant_gateway/application/operational_control.py`, `assistant_gateway/application/website_services.py`):**
   Bumps Protocol 1 to `1.9` with optional fields only (keeping `1.8` and `1.9`

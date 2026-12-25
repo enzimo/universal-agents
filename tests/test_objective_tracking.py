@@ -1591,34 +1591,13 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
     assert restored_plan is not None
     assert restored_plan.plan_items[0].expected_end == "2027-03-31"
 
-    # Failed plan save in objective_tracking(set_step_dates) must NOT mutate the live task digest.
+    # Failed task state save (persist_task_history) in objective_tracking(set_step_dates)
+    # must NOT mutate the live task digest, plan store, or Objective event/ledger (F1, C47).
     set_agent_ref(_FakeAgent(restarted))
     bind_task("task_root")
     restarted.task_state.current_in_progress_task_id = "task_root"
 
-    import storage.objective_repository as _obj_repo_mod
-
-    def _boom_save_plan_in_tx(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("disk full during plan save")
-
-    monkeypatch.setattr(_obj_repo_mod, "save_plan_in_tx", _boom_save_plan_in_tx)
-    failed_tool = _track(
-        "set_step_dates",
-        objective_id=obj_id,
-        expected_version=_ver(restarted, obj_id),
-        step_id="step_pre_1",
-        expected_end="2027-08-01",
-    )
-    assert "error" in failed_tool
-    assert restored_info.task.execution_digest.plan_items[0].expected_end == "2027-03-31"
-    restarted.plan_coordinator._sync_plan_from_task("task_root", create=False)
-    assert restarted.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-03-31"
-    monkeypatch.undo()
-
-    # C47 (F1 part 2): snapshot save fails once with sqlite3.OperationalError ->
-    # structured retryable error (never uncaught), identical retry persists snapshot,
-    # and restart + sync keeps the new date.
-    def _persisted_snapshot_end(db_path: Path) -> str | None:
+    def _persisted_snapshot_end() -> str | None:
         from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 
         rows = restarted.runtime_snapshot_coordinator.runtime_state_store.load_task_runtime_by_owner(
@@ -1633,18 +1612,18 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
                             return p_item.expected_end
         return None
 
-    real_persist = restarted.runtime_snapshot_coordinator._persist_runtime_state
+    real_persist_history = restarted.runtime_snapshot_coordinator.persist_task_history
     persist_calls = {"count": 0, "fail_remaining": 1}
 
-    def _flaky_persist(*args: Any, **kwargs: Any) -> Any:
+    def _flaky_persist_history(*args: Any, **kwargs: Any) -> bool:
         persist_calls["count"] += 1
         if persist_calls["fail_remaining"] > 0:
             persist_calls["fail_remaining"] -= 1
-            raise sqlite3.OperationalError("database is locked during snapshot save")
-        return real_persist(*args, **kwargs)
+            raise sqlite3.OperationalError("database is locked during task snapshot save")
+        return real_persist_history(*args, **kwargs)
 
     monkeypatch.setattr(
-        restarted.runtime_snapshot_coordinator, "_persist_runtime_state", _flaky_persist
+        restarted.runtime_snapshot_coordinator, "persist_task_history", _flaky_persist_history
     )
     first_try = _track(
         "set_step_dates",
@@ -1653,16 +1632,15 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
         step_id="step_pre_1",
         expected_end="2027-04-10",
     )
-    assert first_try["error_code"] == "snapshot_save_failed"
+    assert first_try["error_code"] == "save_failed"
     assert first_try["retryable"] is True
-    assert first_try["plan_saved"] is True
-    assert "plan" in first_try["error"].lower() and "snapshot" in first_try["error"].lower()
     assert persist_calls["count"] == 1
-    assert restarted.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-04-10"
-    assert _persisted_snapshot_end(tmp_path) == "2027-03-31"
+    assert restored_info.task.execution_digest.plan_items[0].expected_end == "2027-03-31"
+    assert restarted.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-03-31"
+    assert _persisted_snapshot_end() == "2027-03-31"
 
-    # Identical retry: plan already holds 2027-04-10 (changed=False), yet the tool
-    # still aligns and persists the running task snapshot before answering success.
+    # C47: Identical retry after transient sqlite3.OperationalError succeeds and persists
+    # both the task snapshot and the synced plan.
     retry_ok = _track(
         "set_step_dates",
         objective_id=obj_id,
@@ -1673,12 +1651,13 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
     assert "error" not in retry_ok
     assert retry_ok["step"]["expected_end"] == "2027-04-10"
     assert persist_calls["count"] == 2
-    assert _persisted_snapshot_end(tmp_path) == "2027-04-10"
+    assert _persisted_snapshot_end() == "2027-04-10"
+    assert restarted.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end == "2027-04-10"
 
-    # C52: Passing expected_step_updated_at when snapshot save fails still accepts
-    # the identical retry (and also documents passing the returned step_updated_at).
+    # Identical retry with expected_step_updated_at also succeeds cleanly because the
+    # failed first attempt did not advance the step timestamp.
     persist_calls["fail_remaining"] = 1
-    pre_ts = restarted.plan_coordinator.get_plan(plan_id).plan_items[0].updated_at
+    pre_ts = restarted.get_task_info("task_root").task.execution_digest.plan_items[0].updated_at
     first_ts_try = _track(
         "set_step_dates",
         objective_id=obj_id,
@@ -1687,10 +1666,9 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
         expected_end="2027-04-15",
         expected_step_updated_at=pre_ts,
     )
-    assert first_ts_try["error_code"] == "snapshot_save_failed"
-    assert "step_updated_at" in first_ts_try["error"]
-    assert first_ts_try["step_updated_at"] != pre_ts
-    assert _persisted_snapshot_end(tmp_path) == "2027-04-10"
+    assert first_ts_try["error_code"] == "save_failed"
+    assert first_ts_try["retryable"] is True
+    assert _persisted_snapshot_end() == "2027-04-10"
 
     identical_ts_retry = _track(
         "set_step_dates",
@@ -1702,7 +1680,8 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
     )
     assert "error" not in identical_ts_retry
     assert identical_ts_retry["step"]["expected_end"] == "2027-04-15"
-    assert _persisted_snapshot_end(tmp_path) == "2027-04-15"
+    assert _persisted_snapshot_end() == "2027-04-15"
+    monkeypatch.undo()
 
     restarted_after_retry = _task_manager(tmp_path)
     assert restarted_after_retry.runtime_snapshot_coordinator.restore_runtime_state() is not None
@@ -1716,38 +1695,38 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
         == "2027-04-15"
     )
 
-    # Crash between the two writes (NO retry before restart): plan store has 2027-04-25,
-    # persisted task runtime snapshot still has 2027-04-15. On restart, the durable plan
-    # store wins and heals the restored task digest and snapshot.
+    # Crash between the two writes (task snapshot saved 2027-04-25 via upsert_execution_plan_item,
+    # plan store sync failed and still holds 2027-04-15): restart without retry restores the task
+    # and _reconcile_restored_plans copies 2027-04-25 into the plan store.
     set_agent_ref(_FakeAgent(restarted_after_retry))
     bind_task("task_root")
     restarted_after_retry.task_state.current_in_progress_task_id = "task_root"
 
-    def _crash_before_snapshot(*_args: Any, **_kwargs: Any) -> Any:
-        raise sqlite3.OperationalError("simulated crash before task snapshot save")
+    def _boom_save_plan(*_args: Any, **_kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("simulated crash during plan sync")
 
     monkeypatch.setattr(
-        restarted_after_retry.runtime_snapshot_coordinator,
-        "_persist_runtime_state",
-        _crash_before_snapshot,
+        restarted_after_retry.plan_coordinator.plan_repository,
+        "save_plan",
+        _boom_save_plan,
     )
-    crashed_call = _track(
+    synced_fail_call = _track(
         "set_step_dates",
         objective_id=obj_id,
         expected_version=_ver(restarted_after_retry, obj_id),
         step_id="step_pre_1",
         expected_end="2027-04-25",
     )
-    assert crashed_call["error_code"] == "snapshot_save_failed"
-    assert crashed_call["plan_saved"] is True
-    # Confirm durable disagreement on disk before restart.
+    assert "error" not in synced_fail_call
+    assert synced_fail_call["step"]["expected_end"] == "2027-04-25"
+    # Confirm durable disagreement on disk before restart: task snapshot has 2027-04-25, plan has 2027-04-15.
     assert (
         restarted_after_retry.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
-        == "2027-04-25"
+        == "2027-04-15"
     )
-    assert _persisted_snapshot_end(tmp_path) == "2027-04-15"
+    monkeypatch.undo()
 
-    # Restart immediately without retrying set_step_dates: plan store wins at startup.
+    # Restart immediately without retrying set_step_dates: task state heals the plan store on startup.
     restarted_after_crash = _task_manager(tmp_path)
     assert restarted_after_crash.runtime_snapshot_coordinator.restore_runtime_state() is not None
     assert (
@@ -1758,7 +1737,6 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
         restarted_after_crash.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
         == "2027-04-25"
     )
-    assert _persisted_snapshot_end(tmp_path) == "2027-04-25"
     restarted_after_crash.plan_coordinator._sync_plan_from_task("task_root", create=False)
     assert (
         restarted_after_crash.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
@@ -1792,6 +1770,39 @@ def test_f1_set_step_dates_plan_items_survives_restart_and_failed_save_leaves_di
         restarted_final.plan_coordinator.get_plan(plan_id).plan_items[0].expected_end
         == "2027-05-05"
     )
+
+    # Activated plan: failed save_plan_in_tx rolls back cleanly without touching any task.
+    act_dir = tmp_path / "activated_failed_save"
+    act_mgr = _task_manager(act_dir)
+    _add_person_task(act_mgr, "task_act", "alice")
+    set_agent_ref(_FakeAgent(act_mgr))
+    act_created = _create_obj("Activated Failed Save", creation_mode="promote_task")
+    act_obj_id = act_created["objective_id"]
+    act_plan_id = act_created["plan_id"]
+    act_plan = act_mgr.plan_coordinator.activate_plan_execution(
+        "task_act",
+        steps=[{"title": "Step 0", "objective": "Do step 0", "expected_end": "2027-06-01"}],
+        final_review=False,
+    )
+    assert act_plan is not None
+    act_step_id = act_plan.plan_steps[0].step_id
+    import storage.objective_repository as _obj_repo_mod
+
+    def _boom_save_plan_in_tx(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("disk full during activated plan save")
+
+    monkeypatch.setattr(_obj_repo_mod, "save_plan_in_tx", _boom_save_plan_in_tx)
+    act_failed = _track(
+        "set_step_dates",
+        objective_id=act_obj_id,
+        expected_version=_ver(act_mgr, act_obj_id),
+        step_id=act_step_id,
+        expected_end="2027-08-01",
+    )
+    assert act_failed["error_code"] == "save_failed"
+    assert act_failed["retryable"] is True
+    assert act_mgr.plan_coordinator.get_plan(act_plan_id).plan_steps[0].expected_end == "2027-06-01"
+    monkeypatch.undo()
 
 
 def test_f2_set_step_dates_enforces_stopped_request_claims_conflicts_step_timestamp_and_lock(
@@ -3018,7 +3029,13 @@ def test_step_date_single_owner_all_operation_pairs_in_both_orders(
                 assert final_step.ended_at is not None, ctx
                 assert final_step.status == ExecutionPlanItemStatus.COMPLETED, ctx
 
-    # C51: Concurrent overlap (two real threads) AND post-commit crash followed by edit without dates.
+    # C51: Overlapping set_step_dates and update_execution_plan_step without dates on the owner lane.
+    # Changed expectations vs the removed plan_step_lock design (matching base branch behavior for all
+    # other step fields):
+    #   1. A second TaskManager mutating the plan store behind a live owner's back is not read back by
+    #      upsert_execution_plan_item (on base, non-activated steps live in the owning task's digest).
+    #   2. Concurrent tool calls from worker threads serialize through operations_runtime.run_sync (the
+    #      manager's owner lane, as in real UA execution), not a per-step lock inside task_manager_plans.
     overlap_dir = tmp_path / "c51_overlap"
     overlap_dir.mkdir(parents=True, exist_ok=True)
     ov_mgr = _task_manager(overlap_dir)
@@ -3036,22 +3053,15 @@ def test_step_date_single_owner_all_operation_pairs_in_both_orders(
             expected_end="2027-01-20",
         )
     )
-    # 1. Stale in-memory digest (another process/instance committed 2027-03-31 to the plan store
-    # while ov_mgr's in-memory digest still holds 2027-01-20) -> edit without dates on ov_mgr
-    # STILL reads 2027-03-31 from the plan store inside plan_step_lock and preserves it across restart.
-    other_mgr = _task_manager(overlap_dir)
-    assert other_mgr.runtime_snapshot_coordinator.restore_runtime_state() is not None
-    res_other = other_mgr.objective_coordinator.set_objective_plan_step_dates(
-        ov_obj_id,
-        expected_version=_ver(other_mgr, ov_obj_id),
+    # 1. set_step_dates followed by update_execution_plan_step without dates keeps 2027-03-31 across restart.
+    res_set = _track(
+        "set_step_dates",
+        objective_id=ov_obj_id,
+        expected_version=_ver(ov_mgr, ov_obj_id),
         step_id="step_ov",
         expected_end="2027-03-31",
     )
-    assert res_other is not None
-    # ov_mgr's in-memory digest is still stale on 2027-01-20 while plan store holds 2027-03-31.
-    assert ov_mgr.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end == "2027-01-20"
-    assert ov_mgr.plan_coordinator.get_plan(ov_plan_id).plan_items[0].expected_end == "2027-03-31"
-    # Now an edit without dates runs on ov_mgr: it reads 2027-03-31 from the plan store!
+    assert "error" not in res_set
     tool_json(
         update_execution_plan_step(
             title="Overlap step",
@@ -3066,44 +3076,60 @@ def test_step_date_single_owner_all_operation_pairs_in_both_orders(
     assert ov_restarted.plan_coordinator.get_plan(ov_plan_id).plan_items[0].status == ExecutionPlanItemStatus.IN_PROGRESS
     assert ov_restarted.get_task_info("task_root").task.execution_digest.plan_items[0].expected_end == "2027-03-31"
 
-    # 2. Two real threads running set_step_dates and upsert_execution_plan_item concurrently.
-    set_agent_ref(_FakeAgent(ov_restarted))
-    ver_ov = _ver(ov_restarted, ov_obj_id)
-    start_gate = threading.Barrier(2)
-    thread_errors: list[Exception] = []
+    # 2. Two real worker threads calling set_step_dates and upsert_execution_plan_item concurrently
+    # through the manager's owner lane (operations_runtime.run_sync, matching real tool execution).
+    import asyncio
 
-    def _run_a() -> None:
-        try:
-            start_gate.wait(timeout=5.0)
-            ov_restarted.objective_coordinator.set_objective_plan_step_dates(
-                ov_obj_id,
-                expected_version=ver_ov,
-                step_id="step_ov",
-                expected_end="2027-06-30",
-            )
-        except Exception as exc:
-            thread_errors.append(exc)
+    lane_loop = asyncio.new_event_loop()
+    lane_thread = threading.Thread(target=lane_loop.run_forever, daemon=True)
+    lane_thread.start()
+    ov_restarted.operations_runtime.loop = lane_loop
+    try:
+        set_agent_ref(_FakeAgent(ov_restarted))
+        ver_ov = _ver(ov_restarted, ov_obj_id)
+        start_gate = threading.Barrier(2)
+        thread_errors: list[Exception] = []
 
-    def _run_b() -> None:
-        try:
-            start_gate.wait(timeout=5.0)
-            ov_restarted.upsert_execution_plan_item(
-                "task_root",
-                title="Overlap step",
-                rationale="Finish work concurrently",
-                step_id="step_ov",
-                status=ExecutionPlanItemStatus.COMPLETED,
-            )
-        except Exception as exc:
-            thread_errors.append(exc)
+        def _run_a() -> None:
+            try:
+                start_gate.wait(timeout=5.0)
+                ov_restarted.operations_runtime.run_sync(
+                    ov_restarted.objective_coordinator.set_objective_plan_step_dates,
+                    ov_obj_id,
+                    expected_version=ver_ov,
+                    step_id="step_ov",
+                    expected_end="2027-06-30",
+                )
+            except Exception as exc:
+                thread_errors.append(exc)
 
-    ta = threading.Thread(target=_run_a)
-    tb = threading.Thread(target=_run_b)
-    ta.start()
-    tb.start()
-    ta.join(timeout=10.0)
-    tb.join(timeout=10.0)
-    assert not thread_errors
+        def _run_b() -> None:
+            try:
+                start_gate.wait(timeout=5.0)
+                ov_restarted.operations_runtime.run_sync(
+                    ov_restarted.upsert_execution_plan_item,
+                    "task_root",
+                    title="Overlap step",
+                    rationale="Finish work concurrently",
+                    step_id="step_ov",
+                    status=ExecutionPlanItemStatus.COMPLETED,
+                )
+            except Exception as exc:
+                thread_errors.append(exc)
+
+        ta = threading.Thread(target=_run_a)
+        tb = threading.Thread(target=_run_b)
+        ta.start()
+        tb.start()
+        ta.join(timeout=10.0)
+        tb.join(timeout=10.0)
+        assert not thread_errors
+    finally:
+        ov_restarted.operations_runtime.loop = None
+        lane_loop.call_soon_threadsafe(lane_loop.stop)
+        lane_thread.join(timeout=5.0)
+        lane_loop.close()
+
     ov_final = _task_manager(overlap_dir)
     assert ov_final.runtime_snapshot_coordinator.restore_runtime_state() is not None
     assert ov_final.plan_coordinator.get_plan(ov_plan_id).plan_items[0].expected_end == "2027-06-30"
@@ -3438,29 +3464,30 @@ def test_c53_lock_timeout_never_breaks_task_completion_restore_or_tools(
     assert restored.update_main_task_state("task_root", ProgressState.COMPLETED, ts_done) is True
     assert callback_calls == [("task_root", ProgressState.COMPLETED)]
 
-    # 3. Internal record_plan_action and update_plan_status return None without raising on lock timeout.
+    # 3. Existing plan paths take no Objective lifecycle lock, so record_plan_action,
+    # update_plan_status, update_execution_plan_step, and activate_plan_execution all
+    # succeed cleanly while the lock row is held (matching base branch behavior).
     assert (
         restored.plan_coordinator.record_plan_action(
             "task_root",
             PlanActionType.RECORD_FAILURE,
             "Bookkeeping action during lock contention",
         )
-        is None
+        is not None
     )
     assert (
         restored.plan_coordinator.update_plan_status(
             plan_id,
-            PlanStatus.COMPLETED,
+            PlanStatus.ACTIVE,
             summary="Bookkeeping status transition during lock contention",
             task_id="task_root",
         )
-        is None
+        is not None
     )
 
-    # 4. Lead tools return retryable lock_timeout errors instead of raising raw exceptions.
     set_agent_ref(_FakeAgent(restored))
     bind_task("task_root")
-    step_timeout = tool_json(
+    step_ok = tool_json(
         update_execution_plan_step(
             title="Initial step",
             rationale="Edit during contention",
@@ -3468,62 +3495,61 @@ def test_c53_lock_timeout_never_breaks_task_completion_restore_or_tools(
             status="in_progress",
         )
     )
-    assert step_timeout["error_code"] == "lock_timeout"
-    assert step_timeout["retryable"] is True
+    assert "error" not in step_ok
+    assert step_ok["step"]["expected_end"] == "2027-02-10"
 
-    status_timeout = tool_json(
+    status_ok = tool_json(
         update_execution_plan_status(
-            status="completed",
-            summary="Try closing plan during lock contention",
+            status="active",
+            summary="Status update during lock contention",
             plan_id=plan_id,
         )
     )
-    assert status_timeout["error_code"] == "lock_timeout"
-    assert status_timeout["retryable"] is True
+    assert "error" not in status_ok
 
-    action_timeout = tool_json(
+    action_ok = tool_json(
         record_plan_action(
             action_type="record_failure",
-            summary="Try recording action during lock contention",
+            summary="Record action during lock contention",
         )
     )
-    assert action_timeout["error_code"] == "lock_timeout"
-    assert action_timeout["retryable"] is True
+    assert "error" not in action_ok
 
-    activate_timeout = tool_json(
+    # 4. objective_tracking(set_step_dates) DOES take the Objective lifecycle lock and
+    # returns a clean retryable lock_timeout reply while the lock is held.
+    tracking_timeout = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(restored, obj_id),
+        step_id="step_1",
+        expected_end="2027-03-01",
+    )
+    assert tracking_timeout["error_code"] == "lock_timeout"
+    assert tracking_timeout["retryable"] is True
+
+    activate_ok = tool_json(
         activate_plan_execution(
             steps_json=json.dumps(
                 [{"title": "Step A", "objective": "Run step A"}]
             ),
         )
     )
-    assert activate_timeout["error_code"] == "lock_timeout"
-    assert activate_timeout["retryable"] is True
+    assert "error" not in activate_ok
 
-    # 5. Release the lock -> next sync works cleanly, and save_plan error on update_execution_plan_step
-    # returns a retryable save_failed error without mutating the task digest.
+    # 5. Release the lock -> objective_tracking(set_step_dates) from an open request succeeds cleanly.
     _clear_foreign_lock()
-    synced = restored.plan_coordinator._sync_plan_from_task("task_root", create=False)
-    assert synced is not None
-
-    real_save_plan = restored.plan_coordinator.plan_repository.save_plan
-
-    def _boom_save_plan(_plan: Any) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(restored.plan_coordinator.plan_repository, "save_plan", _boom_save_plan)
-    save_err = tool_json(
-        update_execution_plan_step(
-            title="Should not mutate digest",
-            rationale="Simulate save failure",
-            step_id="step_1",
-            status="completed",
-        )
+    _add_person_task(restored, "task_open", "alice", conversation_id="conv_open", bind=True)
+    activated_plan = restored.plan_coordinator.get_plan(plan_id)
+    assert activated_plan is not None and activated_plan.plan_steps
+    after_release = _track(
+        "set_step_dates",
+        objective_id=obj_id,
+        expected_version=_ver(restored, obj_id),
+        step_id=activated_plan.plan_steps[0].step_id,
+        expected_end="2027-03-15",
     )
-    assert save_err["error_code"] == "save_failed"
-    assert save_err["retryable"] is True
-    assert restored.get_task_info("task_root").task.execution_digest.plan_items[0].title == "Initial step"
-    monkeypatch.setattr(restored.plan_coordinator.plan_repository, "save_plan", real_save_plan)
+    assert "error" not in after_release
+    assert after_release["step"]["expected_end"] == "2027-03-15"
 
 
 def test_c53_record_plan_step_started_does_not_raise_on_lock_timeout(
@@ -3579,7 +3605,7 @@ def test_c53_record_plan_step_started_does_not_raise_on_lock_timeout(
         )
         conn.commit()
 
-    # Transitioning the step task to IN_PROGRESS must succeed without raising.
+    # Transitioning the step task to IN_PROGRESS must succeed and record started_at without waiting on the lock.
     assert (
         manager.update_main_task_state(
             step_task_id, ProgressState.IN_PROGRESS, "2027-02-03T09:00:00+00:00"
@@ -3587,7 +3613,10 @@ def test_c53_record_plan_step_started_does_not_raise_on_lock_timeout(
         is True
     )
     assert manager.get_task_info(step_task_id).state == ProgressState.IN_PROGRESS
-    assert manager.plan_coordinator.get_plan(plan.plan_id).plan_steps[0].started_at is None
+    assert (
+        manager.plan_coordinator.get_plan(plan.plan_id).plan_steps[0].started_at
+        == "2027-02-03T09:00:00+00:00"
+    )
 
 
 def test_c54_plan_step_task_and_subtask_keep_local_steps_without_polluting_shared_plan(
@@ -3674,3 +3703,120 @@ def test_c54_plan_step_task_and_subtask_keep_local_steps_without_polluting_share
     ]
     assert subtask_items == ["s1", "s2"]
     assert [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items] == ["root1"]
+
+
+def test_c56_start_isolated_recovery_succeeds_with_objective_lock_held(
+    tmp_path: Path,
+) -> None:
+    """C56: start_isolated_recovery_task takes no Objective lifecycle lock; a held lock never leaks an unrecorded recovery task."""
+    import storage.objective_repository as obj_repo_mod
+    from custom_messages.enums import PlanActionType
+    from custom_tools.providers.objectives import start_isolated_recovery
+
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_root", "alice")
+    set_agent_ref(_FakeAgent(manager))
+
+    created = _create_obj("Isolated Recovery Under Lock", creation_mode="promote_task")
+    obj_id = created["objective_id"]
+    plan_id = created["plan_id"]
+    manager.upsert_execution_plan_item(
+        "task_root",
+        step_id="step_rec_1",
+        title="Run external check",
+        rationale="Initial step",
+    )
+
+    # Hold the Objective lifecycle lock via a foreign row in objective_lifecycle_locks.
+    lock_key = obj_repo_mod._lifecycle_lock_token(manager.identity.team_id, obj_id)
+    now_utc = datetime.now(timezone.utc)
+    expires_at = (now_utc + timedelta(seconds=60)).isoformat()
+    with sqlite3.connect(tmp_path / "runtime" / "task_history.db") as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO objective_lifecycle_locks "
+            "(lock_key, owner_token, acquired_at, expires_at) VALUES (?, ?, ?, ?)",
+            (lock_key, "foreign_holder", now_utc.isoformat(), expires_at),
+        )
+        conn.commit()
+
+    res = tool_json(
+        start_isolated_recovery(
+            failure_type="tool_failure",
+            failure_summary="Downstream API returned 503",
+            recovery_brief="Retry the downstream call in a fresh context.",
+            affected_step_id="step_rec_1",
+            notify_user=False,
+            checkpoint_delay_seconds=0,
+        )
+    )
+    assert "error" not in res
+    assert res.get("queued") is True
+    assert res.get("recovery_started") is True
+
+    # Exactly one recovery task is queued and its plan action is recorded on the plan.
+    recovery_links = list(manager.plan_state.recovery_links.values())
+    assert len(recovery_links) == 1
+    plan = manager.plan_coordinator.get_plan(plan_id)
+    assert plan is not None
+    assert any(
+        action.action_type == PlanActionType.START_ISOLATED_RECOVERY
+        and action.recovery_task_id == recovery_links[0].recovery_task_id
+        for action in plan.plan_actions
+    )
+
+
+def test_c57_two_main_tasks_on_one_objective_keep_recorded_steps(
+    tmp_path: Path,
+) -> None:
+    """C57: With two main tasks on one Objective, syncing t1 never causes t2's subsequent edit to drop t2's prior steps."""
+    manager = _task_manager(tmp_path)
+    _add_person_task(manager, "task_t1", "alice", conversation_id="conv_t1", bind=True)
+    set_agent_ref(_FakeAgent(manager))
+
+    created = _create_obj("Shared Objective Two Main Tasks", creation_mode="promote_task")
+    obj_id = created["objective_id"]
+    plan_id = created["plan_id"]
+
+    # t1 records step a.
+    manager.upsert_execution_plan_item(
+        "task_t1",
+        step_id="a",
+        title="Step A",
+        rationale="Main task 1 initial step",
+    )
+
+    # t2 is a second main task linked to the same Objective and plan.
+    _add_person_task(manager, "task_t2", "alice", conversation_id="conv_t2", bind=False)
+    manager.objective_state.task_to_objective_id["task_t2"] = obj_id
+    manager.plan_state.task_to_plan_id["task_t2"] = plan_id
+
+    # t2 records step a and step x (matching the C57 sequence).
+    manager.upsert_execution_plan_item(
+        "task_t2",
+        step_id="a",
+        title="Step A",
+        rationale="Carried step A",
+    )
+    manager.upsert_execution_plan_item(
+        "task_t2",
+        step_id="x",
+        title="Step X",
+        rationale="Main task 2 step X",
+    )
+    assert [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items] == ["a", "x"]
+
+    # Next sync of t1 writes t1's own list ([a]) to the plan.
+    manager.plan_coordinator._sync_plan_from_task("task_t1", create=False)
+    assert [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items] == ["a"]
+
+    # t2 records step y: t2 keeps [a, x, y] and the plan gets all three back.
+    manager.upsert_execution_plan_item(
+        "task_t2",
+        step_id="y",
+        title="Step Y",
+        rationale="Main task 2 step Y",
+    )
+    t2_ids = [it.step_id for it in manager.get_task_info("task_t2").task.execution_digest.plan_items]
+    plan_ids = [it.step_id for it in manager.plan_coordinator.get_plan(plan_id).plan_items]
+    assert t2_ids == ["a", "x", "y"]
+    assert plan_ids == ["a", "x", "y"]

@@ -49,7 +49,6 @@ from custom_agents.objective_lifecycle import (
 from custom_agents.task_manager_objectives import (
     ObjectiveReadFailed,
     ObjectiveSaveFailed,
-    ObjectiveStepDateSnapshotSaveFailed,
     _UNSET,
 )
 from custom_agents.schedule_store import (
@@ -963,18 +962,6 @@ def update_execution_plan_status(
             task_id=resolved_task_id or None,
             agent_name=agent.name,
             agent_id=agent.id,
-            raise_on_lock_timeout=True,
-        )
-    except ObjectiveLifecycleLockTimeout:
-        return json.dumps(
-            {
-                "error": (
-                    f"Another change to Plan {resolved_plan_id}'s Objective is in progress. "
-                    "Try again shortly."
-                ),
-                "error_code": "lock_timeout",
-                "retryable": True,
-            }
         )
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
@@ -1080,27 +1067,8 @@ def update_execution_plan_step(
             agent_name=agent.name,
             agent_id=agent.id,
         )
-    except ObjectiveLifecycleLockTimeout:
-        return json.dumps(
-            {
-                "error": (
-                    "Another change to this plan's Objective is in progress. "
-                    "Try again shortly."
-                ),
-                "error_code": "lock_timeout",
-                "retryable": True,
-            }
-        )
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
-    except RuntimeError as exc:
-        return json.dumps(
-            {
-                "error": str(exc),
-                "error_code": "save_failed",
-                "retryable": True,
-            }
-        )
 
     if item is None:
         return json.dumps(
@@ -1243,18 +1211,6 @@ def record_plan_action(
             details=details,
             agent_name=agent.name,
             agent_id=agent.id,
-            raise_on_lock_timeout=True,
-        )
-    except ObjectiveLifecycleLockTimeout:
-        return json.dumps(
-            {
-                "error": (
-                    "Another change to this plan's Objective is in progress. "
-                    "Try again shortly."
-                ),
-                "error_code": "lock_timeout",
-                "retryable": True,
-            }
         )
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
@@ -1346,17 +1302,6 @@ def activate_plan_execution(
             final_review=_coerce_tool_bool(final_review),
             agent_name=agent.name,
             agent_id=agent.id,
-        )
-    except ObjectiveLifecycleLockTimeout:
-        return failed(
-            {
-                "error": (
-                    "Another change to this plan's Objective is in progress. "
-                    "Try again shortly."
-                ),
-                "error_code": "lock_timeout",
-                "retryable": True,
-            }
         )
     except ValueError as exc:
         return failed({"error": str(exc)})
@@ -2152,19 +2097,15 @@ def objective_tracking(
                 "retryable": True,
             }
         )
-    except ObjectiveStepDateSnapshotSaveFailed as exc:
-        err_payload: dict[str, Any] = {
-            "error": str(exc),
-            "error_code": "snapshot_save_failed",
-            "retryable": True,
-            "plan_saved": True,
-            "plan_id": exc.plan_id,
-            "step_id": exc.step_id,
-        }
-        if exc.step_updated_at:
-            err_payload["step_updated_at"] = exc.step_updated_at
-        return failed(err_payload)
-    except (ValueError, RuntimeError, json.JSONDecodeError, ObjectiveSaveFailed) as exc:
+    except ObjectiveSaveFailed as exc:
+        return failed(
+            {
+                "error": str(exc),
+                "error_code": "save_failed",
+                "retryable": True,
+            }
+        )
+    except (ValueError, RuntimeError, json.JSONDecodeError) as exc:
         return failed({"error": str(exc)})
 
 
