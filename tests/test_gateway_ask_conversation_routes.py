@@ -1590,6 +1590,7 @@ async def test_new_ask_conversation_racing_reply_write_never_misses_last_answer(
         GatewayLocalResponseSettings,
     )
     from assistant_gateway.application.request_context import GatewayRequestRoute
+
     from assistant_gateway.application.request_service import GatewayRequestService
     from assistant_gateway.application.response_coordinator import (
         GatewayResponseCoordinator,
@@ -1816,6 +1817,7 @@ async def test_terminal_reply_commit_retries_transient_db_error_and_finishes_req
         GatewayLocalResponseSettings,
     )
     from assistant_gateway.application.request_context import GatewayRequestRoute
+
     from assistant_gateway.application.request_service import GatewayRequestService
     from assistant_gateway.application.response_coordinator import (
         GatewayResponseCoordinator,
@@ -2059,6 +2061,7 @@ async def test_clarification_answer_racing_new_ask_conversation_never_misses_las
         GatewayLocalResponseFactory,
         GatewayLocalResponseSettings,
     )
+
     from assistant_gateway.application.request_service import GatewayRequestService
     from assistant_gateway.application.response_coordinator import (
         GatewayResponseCoordinator,
@@ -2251,3 +2254,327 @@ async def test_clarification_answer_racing_new_ask_conversation_never_misses_las
             )
             == []
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_commit_callback", [False, True])
+async def test_terminal_reply_attachment_error_finishes_request_and_runs_cleanup(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    with_commit_callback: bool,
+) -> None:
+    """C13 + C16: an error while building the reply (e.g. OSError staging attachments)
+    still finishes the request, closes task questions, and wakes post-finish callbacks
+    on both the plain and atomic commit paths.
+    """
+
+    import logging
+
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_coordinator import (
+        GatewayResponseCoordinator,
+        GatewayResponseCoordinatorSettings,
+    )
+    from assistant_gateway.application.transcript_service import (
+        TRANSCRIPT_CHANNEL_WEBSITE,
+        TRANSCRIPT_CHAT_WEB,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    stack = _build_ask_stack(tmp_path)
+    store = stack.store
+    session = store.create_session(
+        session_key="sess_c13",
+        conversation_id="conv_c13",
+        manager_agent_id="lead_1",
+        session_alias="Ask",
+        channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=TRANSCRIPT_CHAT_WEB,
+        status="active",
+        owner_canonical_user_id="alice",
+    )
+    corr_id = f"corr_c13_{with_commit_callback}"
+    task_id = f"task_c13_{with_commit_callback}"
+    store.record_request(
+        correlation_id=corr_id,
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Send attachment",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=task_id,
+        run_state=RUN_STATE_RUNNING,
+    )
+
+    finished_questions: list[tuple[str | None, str | None]] = []
+    woke_guidance: list[bool] = []
+
+    class _TrackingQuestions:
+        async def task_finished(
+            self, *, correlation_id: str | None, task_id: str | None
+        ) -> None:
+            finished_questions.append((correlation_id, task_id))
+
+    def _failing_resolve_attachments(*_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+        raise OSError(28, "No space left on device")
+
+    requests_svc = GatewayRequestService(
+        repository=store.request_repository,
+        unit_of_work_factory=store,
+    )
+    queue: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+    await queue.put(
+        MessageEnvelope(
+            msg_content=Task(
+                task_id=task_id,
+                task_type=MessageMetaType.RESPONSE,
+                answer="Here is the file.",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name="lead_1",
+                msg_correlation_id=corr_id,
+                conversation_id=session.conversation_id,
+            ),
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw"),
+        )
+    )
+
+    coordinator = GatewayResponseCoordinator(
+        settings=GatewayResponseCoordinatorSettings(
+            gateway_instance_name="gw_test",
+            user_display_name="Alice",
+            response_route="gw",
+            request_timezone="UTC",
+            request_timeout_seconds=5.0,
+        ),
+        manager_client=SimpleNamespace(
+            manager_id="lead_1",
+            get_response_channel=lambda *_a, **_kw: queue,
+        ),  # type: ignore[arg-type]
+        request_service=requests_svc,
+        session_repository=store.session_repository,
+        credential_workflow=SimpleNamespace(),  # type: ignore[arg-type]
+        credential_handoffs=SimpleNamespace(),  # type: ignore[arg-type]
+        questions=_TrackingQuestions(),  # type: ignore[arg-type]
+        reply_to_task_query=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+        render_envelope=lambda env: str(getattr(env.msg_content, "answer", "")),
+        resolve_attachments=_failing_resolve_attachments,
+        manager_unavailable_text=lambda: "unavailable",
+        on_request_finished=lambda: woke_guidance.append(True),
+        logger=logging.getLogger("test.c13_attachment_error"),
+    )
+
+    commit_called = False
+
+    def _unused_commit(_resp: Any, _finish: Any) -> None:
+        nonlocal commit_called
+        commit_called = True
+
+    caplog.set_level(logging.ERROR, logger="test.c13_attachment_error")
+    with pytest.raises(OSError, match="No space left on device"):
+        await coordinator.await_terminal_response(
+            correlation_id=corr_id,
+            session_key=session.session_key,
+            query_handler=None,
+            response_task_id=task_id,
+            commit_terminal_response=_unused_commit if with_commit_callback else None,
+        )
+
+    assert commit_called is False
+    assert requests_svc.running_request(
+        session_key=session.session_key, conversation_id=session.conversation_id
+    ) is None
+    req_after = store.get_request(corr_id)
+    assert req_after is not None and req_after.run_state == "finished"
+    assert finished_questions == [(corr_id, task_id)]
+    assert woke_guidance == [True]
+    assert "event=gateway_terminal_response_commit_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_terminal_reply_retry_cancellation_and_permanent_failure_close_questions_and_finish(
+    tmp_path: Path,
+) -> None:
+    """C16: cancelling during a transient retry backoff or hitting a permanent commit
+    failure still finishes the request, closes task questions, and wakes guidance.
+    """
+
+    import sqlite3
+
+    import logging
+
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_coordinator import (
+        GatewayResponseCoordinator,
+        GatewayResponseCoordinatorSettings,
+    )
+    from assistant_gateway.application.transcript_service import (
+        TRANSCRIPT_CHANNEL_WEBSITE,
+        TRANSCRIPT_CHAT_WEB,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    stack = _build_ask_stack(tmp_path)
+    store = stack.store
+    session = store.create_session(
+        session_key="sess_c16",
+        conversation_id="conv_c16",
+        manager_agent_id="lead_1",
+        session_alias="Ask",
+        channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=TRANSCRIPT_CHAT_WEB,
+        status="active",
+        owner_canonical_user_id="alice",
+    )
+    requests_svc = GatewayRequestService(
+        repository=store.request_repository,
+        unit_of_work_factory=store,
+    )
+
+    finished_questions: list[tuple[str | None, str | None]] = []
+    woke_guidance: list[bool] = []
+
+    class _TrackingQuestions:
+        async def task_finished(
+            self, *, correlation_id: str | None, task_id: str | None
+        ) -> None:
+            finished_questions.append((correlation_id, task_id))
+
+    queues_by_corr: dict[str, asyncio.Queue[MessageEnvelope]] = {}
+    coordinator = GatewayResponseCoordinator(
+        settings=GatewayResponseCoordinatorSettings(
+            gateway_instance_name="gw_test",
+            user_display_name="Alice",
+            response_route="gw",
+            request_timezone="UTC",
+            request_timeout_seconds=5.0,
+        ),
+        manager_client=SimpleNamespace(
+            manager_id="lead_1",
+            get_response_channel=lambda cid, **_kw: queues_by_corr[cid],
+        ),  # type: ignore[arg-type]
+        request_service=requests_svc,
+        session_repository=store.session_repository,
+        credential_workflow=SimpleNamespace(),  # type: ignore[arg-type]
+        credential_handoffs=SimpleNamespace(),  # type: ignore[arg-type]
+        questions=_TrackingQuestions(),  # type: ignore[arg-type]
+        reply_to_task_query=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+        render_envelope=lambda env: str(getattr(env.msg_content, "answer", "")),
+        resolve_attachments=lambda *_a, **_kw: (),
+        manager_unavailable_text=lambda: "unavailable",
+        on_request_finished=lambda: woke_guidance.append(True),
+        logger=logging.getLogger("test.c16_cancel_and_fail"),
+    )
+
+    # 1. Permanent commit failure runs task_finished and on_request_finished.
+    corr_perm = "corr_c16_perm"
+    task_perm = "task_c16_perm"
+    store.record_request(
+        correlation_id=corr_perm,
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Permanent error",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=task_perm,
+        run_state=RUN_STATE_RUNNING,
+    )
+    q_perm: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+    queues_by_corr[corr_perm] = q_perm
+    await q_perm.put(
+        MessageEnvelope(
+            msg_content=Task(
+                task_id=task_perm,
+                task_type=MessageMetaType.RESPONSE,
+                answer="Final answer",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name="lead_1",
+                msg_correlation_id=corr_perm,
+                conversation_id=session.conversation_id,
+            ),
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw"),
+        )
+    )
+
+    def _permanent_fail(_resp: Any, _finish: Any) -> None:
+        raise RuntimeError("permanent disk write error")
+
+    with pytest.raises(RuntimeError, match="permanent disk write error"):
+        await coordinator.await_terminal_response(
+            correlation_id=corr_perm,
+            session_key=session.session_key,
+            query_handler=None,
+            response_task_id=task_perm,
+            commit_terminal_response=_permanent_fail,
+        )
+    req_perm = store.get_request(corr_perm)
+    assert req_perm is not None and req_perm.run_state == "finished"
+    assert finished_questions == [(corr_perm, task_perm)]
+    assert woke_guidance == [True]
+
+    # 2. Cancellation during the retry pause still finishes the request and runs cleanup.
+    finished_questions.clear()
+    woke_guidance.clear()
+    corr_cancel = "corr_c16_cancel"
+    task_cancel = "task_c16_cancel"
+    store.record_request(
+        correlation_id=corr_cancel,
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Cancel during retry",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=task_cancel,
+        run_state=RUN_STATE_RUNNING,
+    )
+    q_cancel: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+    queues_by_corr[corr_cancel] = q_cancel
+    await q_cancel.put(
+        MessageEnvelope(
+            msg_content=Task(
+                task_id=task_cancel,
+                task_type=MessageMetaType.RESPONSE,
+                answer="Final answer",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name="lead_1",
+                msg_correlation_id=corr_cancel,
+                conversation_id=session.conversation_id,
+            ),
+            msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw"),
+        )
+    )
+    entered_retry = asyncio.Event()
+
+    def _transient_fail(_resp: Any, _finish: Any) -> None:
+        entered_retry.set()
+        raise sqlite3.OperationalError("database is locked")
+
+    waiter = asyncio.create_task(
+        coordinator.await_terminal_response(
+            correlation_id=corr_cancel,
+            session_key=session.session_key,
+            query_handler=None,
+            response_task_id=task_cancel,
+            commit_terminal_response=_transient_fail,
+        )
+    )
+    await asyncio.wait_for(entered_retry.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    req_cancel = store.get_request(corr_cancel)
+    assert req_cancel is not None and req_cancel.run_state == "finished"
+    assert finished_questions == [(corr_cancel, task_cancel)]
+    assert woke_guidance == [True]

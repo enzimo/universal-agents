@@ -127,17 +127,24 @@ from .table_columns import ensure_column
 #    arriving after the request finished. ``first_agent_at`` is written once
 #    when the first agent is recorded and never overwritten.
 # 2. Lock ordering and deadlock freedom: SQLite callers hold ``BEGIN IMMEDIATE``;
-#    PostgreSQL ``record_request_agent`` locks the ``gateway_requests`` row
-#    ``FOR UPDATE`` first and then locks the ``gateway_sessions`` row
-#    ``FOR UPDATE`` inside ``rebuild_thread_trail``. History cleanup deletes
-#    requests before rebuilding sessions, and atomic terminal reply completion
-#    (``append_gateway_response`` with ``finalize_request``) locks the request
-#    row ``FOR UPDATE`` via ``lock_request_for_update`` before locking
-#    ``gateway_sessions`` in ``append_transcript_message`` (without updating
-#    ``run_state`` until finish, so concurrent ``accept_user_message`` inserts
-#    do not block on the partial unique index). Every multi-table writer takes
-#    locks in ``gateway_requests -> gateway_sessions`` order and cannot deadlock;
-#    a request deleted first by cleanup is simply not found.
+#    on PostgreSQL, ``record_request_agent``, history cleanup, and atomic
+#    terminal reply completion (``append_gateway_response`` with
+#    ``finalize_request`` via ``lock_request_for_update``) take locks in
+#    ``gateway_requests -> gateway_sessions`` order, so they cannot deadlock
+#    with each other (a request deleted first by cleanup is simply not found).
+#    Two other multi-table paths are session-first (locking ``gateway_sessions``
+#    before touching ``gateway_requests``) and still cannot deadlock with the
+#    request-first writers:
+#    - ``lock_saved_ask_session`` locks ``gateway_sessions FOR UPDATE`` and only
+#      executes a non-locking ``NOT EXISTS (SELECT ... FROM gateway_requests)``
+#      read, so it never waits on ``gateway_requests`` row locks.
+#    - ``accept_user_message`` locks ``gateway_sessions`` during transcript
+#      append and then ``INSERT``s a new ``gateway_requests`` row; it never
+#      locks an existing request row, and neither ``lock_request_for_update``
+#      (which locks via ``SELECT ... FOR UPDATE`` without updating ``run_state``
+#      until after it holds ``gateway_sessions``) nor ``record_request_agent``
+#      (which never changes ``run_state``) modifies the ``run_state = 'running'``
+#      partial unique index before holding ``gateway_sessions``.
 # 3. Rebuild cost: ``rebuild_thread_trail`` reads every recorded request of the
 #    thread via the session index, running only when a new agent type is added
 #    or after cleanup, never on thread-list page reads.
