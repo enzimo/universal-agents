@@ -457,6 +457,25 @@ tools:
         values: {get: read, list: read, update_progress: write, update_status: write}
         record_kinds: {update_progress: objective, update_status: objective}
         key_inputs: [objective_id, status, progress_summary]
+      objective_tracking:
+        argument: action
+        values:
+          set_target_date: write
+          upsert_need: write
+          remove_need: write
+          record_measurement: write
+          remove_measurement: write
+          upsert_proposal: write
+          set_step_dates: write
+        record_kinds:
+          set_target_date: objective
+          upsert_need: objective
+          remove_need: objective
+          record_measurement: objective
+          remove_measurement: objective
+          upsert_proposal: objective
+          set_step_dates: objective
+        key_inputs: [objective_id, data_json]
       objective_work_sessions:
         argument: action
         values: {suggest: read, enable: write, disable: write, status: read, start: write}

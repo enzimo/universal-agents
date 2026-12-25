@@ -1,0 +1,74 @@
+{
+  "protocol": "1.9",
+  "kind": "objectives.activate_plan",
+  "message_id": "01928f3a-7b2c-7902-8000-000000000902",
+  "idempotency_key": "objectives.activate_plan:7W47KCzuPf-HyA6KgbrOM7v4nPrzpY7Ik_QefMorjys",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7154-9000-000000000154",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "root_task",
+      "id": "task_root_7f",
+      "request_id": "task_context_7f3a9c1e5b2d"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-23T04:29:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "d8kMThqfs-m6uNngZIXzKlXOG8bmAhejyxGbQMeTaOzzHOQE5flOb9RiyVQn2UefqdXerAIxFcA2tia-T6pxBw"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "request_objectives_activate_plan_dates",
+    "task_id": "task_root_7f",
+    "steps": [
+      {
+        "title": {
+          "type": "inline",
+          "text": "Profile checkout queries"
+        },
+        "objective": {
+          "type": "inline",
+          "text": "Capture baseline p95 timings and rank the slowest queries."
+        },
+        "rationale": {
+          "type": "inline",
+          "text": "Measure before choosing an index or caching change."
+        },
+        "expected_start": "2027-01-10",
+        "expected_end": "2027-01-24"
+      }
+    ],
+    "final_review": true
+  },
+  "body_digest": "J89HmZD-0rUh4suOqSSSKu8CczIr2VBRZ4y4YYXMzA8",
+  "signature": "JyJeEy4_IUd1P9kUPs8WgB09LdcgmDZFFnCRE3oMjc3lPCqSvYaRCs4G60TpgDPPKS3lN7saxuxChvMhjuHZCg"
+}

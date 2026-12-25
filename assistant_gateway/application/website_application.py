@@ -39,6 +39,23 @@ from assistant_gateway.application.web_chat_threads import WebChatThread
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
+from custom_messages.records.objectives import (
+    MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS,
+    MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS,
+    MAX_OBJECTIVE_MEASUREMENT_POINTS,
+    MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS,
+    MAX_OBJECTIVE_MEASUREMENTS,
+    MAX_OBJECTIVE_NEED_WHAT_CHARS,
+    MAX_OBJECTIVE_NEEDS,
+    MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS,
+    MAX_OBJECTIVE_PROPOSAL_OPTIONS,
+    MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS,
+    MAX_OBJECTIVE_PROPOSALS,
+    MIN_OBJECTIVE_PROPOSAL_OPTIONS,
+)
 from runtime_settings.appearance import ACCENT_SHARE_RANGE, DARK_INTEGER_RANGES
 from ua_kernel.knowledge.vocabulary import (
     KNOWLEDGE_ASK_THREAD_PREFIX as KNOWLEDGE_ASK_THREAD_PREFIX,
@@ -462,6 +479,78 @@ class WebObjectiveSubgoalV1(WebsiteContractV1):
     status: str
     status_detail: str | None = None
     result_summary: str | None = None
+    order_index: int | None = Field(default=None, ge=0)
+    depends_on_step_ids: tuple[str, ...] = Field(default=(), max_length=50)
+    expected_start: str | None = None
+    expected_end: str | None = None
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class WebObjectiveNeedV1(WebsiteContractV1):
+    """One bounded cross-objective dependency rendered in Objective controls."""
+
+    need_id: str = Field(min_length=1, max_length=128)
+    from_objective_id: str = Field(min_length=1, max_length=128)
+    what: str = Field(min_length=1, max_length=MAX_OBJECTIVE_NEED_WHAT_CHARS)
+    needed_by: str | None = None
+    state: Literal["open", "met"]
+    updated_at: datetime
+    target_missing: bool = False
+
+
+class WebObjectiveMeasurementPointV1(WebsiteContractV1):
+    """One dated observation in an Objective measurement series."""
+
+    date: str
+    value: float
+    note: str | None = Field(default=None, max_length=MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS)
+
+
+class WebObjectiveMeasurementV1(WebsiteContractV1):
+    """One bounded measurement series rendered in Objective controls."""
+
+    measurement_id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS)
+    unit: str = Field(default="", max_length=MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS)
+    target: float | None = None
+    better_direction: Literal["higher", "lower"] = "higher"
+    points: tuple[WebObjectiveMeasurementPointV1, ...] = Field(
+        default=(), max_length=MAX_OBJECTIVE_MEASUREMENT_POINTS
+    )
+    updated_at: datetime
+
+
+class WebObjectiveProposalOptionV1(WebsiteContractV1):
+    """One bounded option in a conversational Objective proposal."""
+
+    option_id: str = Field(min_length=1, max_length=128)
+    label: str = Field(min_length=1, max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS)
+    cost: str = Field(default="", max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS)
+    consequence: str = Field(
+        default="", max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS
+    )
+
+
+class WebObjectiveProposalV1(WebsiteContractV1):
+    """One bounded conversational proposal on an Objective (never an access decision)."""
+
+    proposal_id: str = Field(min_length=1, max_length=128)
+    question: str = Field(min_length=1, max_length=MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS)
+    options: tuple[WebObjectiveProposalOptionV1, ...] = Field(
+        min_length=MIN_OBJECTIVE_PROPOSAL_OPTIONS,
+        max_length=MAX_OBJECTIVE_PROPOSAL_OPTIONS,
+    )
+    recommended_option_id: str | None = None
+    state: Literal["open", "answered", "withdrawn"] = "open"
+    chosen_option_id: str | None = None
+    answer_summary: str | None = Field(
+        default=None, max_length=MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS
+    )
+    created_at: datetime
+    updated_at: datetime
 
 
 class WebObjectiveSuccessCriterionV1(WebsiteContractV1):
@@ -494,6 +583,20 @@ class WebObjectiveV1(WebsiteContractV1):
     schedule_ids: tuple[str, ...] = ()
     heartbeat_item_ids: tuple[str, ...] = ()
     work_policy_status: str | None = None
+    created_at: datetime | None = None
+    satisfied_at: datetime | None = None
+    root_conversation_id: str | None = None
+    root_session_key: str | None = None
+    root_session_status: str | None = Field(default=None, max_length=40)
+    target_date: str | None = None
+    next_scheduled_run: datetime | None = None
+    needs: tuple[WebObjectiveNeedV1, ...] = Field(default=(), max_length=MAX_OBJECTIVE_NEEDS)
+    measurements: tuple[WebObjectiveMeasurementV1, ...] = Field(
+        default=(), max_length=MAX_OBJECTIVE_MEASUREMENTS
+    )
+    proposals: tuple[WebObjectiveProposalV1, ...] = Field(
+        default=(), max_length=MAX_OBJECTIVE_PROPOSALS
+    )
     updated_at: datetime
     deletion_requested_at: datetime | None = None
     deleted_at: datetime | None = None
@@ -1063,6 +1166,10 @@ class GatewayReservedSessionAliasError(ValueError):
     """Raised when a caller manually tries to rename a thread into a reserved prefix."""
 
 
+class ArchivedThreadCursorError(ValueError):
+    """Raised when an archived Web Chat thread pagination cursor is malformed."""
+
+
 @dataclass(frozen=True)
 class KnowledgeAskSessionResult:
     """Result of resolving or creating a signed-in person's Knowledge Ask thread."""
@@ -1209,6 +1316,16 @@ class WebSessionApplication(Protocol):
     ) -> list[WebChatThread]:
         """List a person's archived saved Ask conversation threads, newest first."""
 
+    def list_archived_web_chat_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        limit: int = WEB_CHAT_THREAD_LIST_LIMIT,
+        before_cursor: str | None = None,
+        include_last_message: bool = True,
+    ) -> tuple[list[WebChatThread], str | None]:
+        """List a person's ordinary archived Web Chat threads newest first with pagination."""
+
     def list_saved_ask_session_refs(
         self,
         *,
@@ -1257,6 +1374,15 @@ class WebSessionApplication(Protocol):
     ) -> bool:
         """Fail-closed check that ``owner_canonical_user_id`` may reference ``conversation_id``."""
 
+    def resolve_objective_root_thread(
+        self,
+        *,
+        conversation_id: str | None = None,
+        created_by_task_id: str | None = None,
+        owner_canonical_user_id: str | None,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Resolve an Objective's root thread to ``(visible_conversation_id, web_chat_session_key, web_chat_session_status)``."""
+
     def archive_web_chat_session(
         self,
         *,
@@ -1264,6 +1390,14 @@ class WebSessionApplication(Protocol):
         owner_canonical_user_id: str | None,
     ) -> bool:
         """Archive a Web Chat session when it is visible to the identity."""
+
+    def restore_web_chat_session(
+        self,
+        *,
+        session_key: str,
+        owner_canonical_user_id: str | None,
+    ) -> bool:
+        """Restore an archived non-saved-Ask Web Chat session when it is visible to the identity."""
 
     def rename_web_chat_session(
         self,
@@ -1325,6 +1459,7 @@ class WebSessionApplication(Protocol):
         attachment_id: str,
         owner_canonical_user_id: str | None,
         allow_missing_session: bool = False,
+        require_web_chat_channel: bool = False,
     ) -> GatewayAttachmentContent | None:
         """Return validated content metadata for an accessible attachment."""
 
@@ -1557,6 +1692,8 @@ class WebOperationsApplication(Protocol):
     async def list_web_chat_objectives(
         self,
         context: GatewayRouteContextV1,
+        *,
+        fail_on_root_thread_lookup_error: bool = False,
     ) -> WebObjectiveListV1:
         """List authoritative Objectives for one authenticated user."""
 

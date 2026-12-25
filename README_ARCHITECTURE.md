@@ -1657,33 +1657,39 @@ deleted Objective finds no row and stays undone.
 
 Two kinds of Objective change differ in what they check:
 
-- **Agent edits** (`objectives(action="update_progress")` and
-  `objectives(action="update_status")`) name the version the agent read
-  (`expected_version`). The version (`objective_version` in
-  `custom_messages/records/objectives.py`) is a digest of the fields an agent
+- **Agent edits** (`objectives(action="update_progress")`,
+  `objectives(action="update_status")`, and `objective_tracking`) name the
+  version the agent read (`expected_version`). The version (`objective_version`
+  in `custom_messages/records/objectives.py`) is a digest of the fields an agent
   decides on: title, desired outcome, why, horizon, priority, completion
-  policy, success criteria (without their timestamps), constraints, non-goals
-  and whether the person must confirm. The store checks it in the write
-  transaction and refuses a change from an older read with
-  `changed_since_read`; the tool returns that as a failed result and the
-  agent reads the Objective again. `get`, `list`, `create_objective` and
-  every change return the current version.
-  Progress text, focus and lifecycle status are outside the version: it does
-  not reject two changes to the same such field. Each change updates only its
-  supplied fields on the stored row, under current lifecycle rules. Agent
-  status changes check a person's deletion inside that write transaction;
-  a deletion that began after the tool read the record cannot be reopened.
+  policy, success criteria (without their timestamps), constraints, non-goals,
+  whether the person must confirm, `target_date` (omitted when `None` so
+  pre-upgrade digests stay identical), and `needs` (omitted when empty, without
+  their `updated_at` timestamps). The store checks it in the write transaction
+  and refuses a change from an older read with `changed_since_read`; the tool
+  returns that as a failed result and the agent reads the Objective again.
+  `get`, `list`, `create_objective` and every change return the current
+  version.
+  Progress text, focus, lifecycle status, `measurements`, and `proposals` are
+  outside the version: `measurements` and `proposals` evolve incrementally as
+  scheduled runs report data points or as chat replies arrive and merge by
+  entry id/date in the store while still being tracked per entry in
+  `storage/objective_changes.py` (which detects same-entry concurrent
+  conflicts). Each change updates only its supplied fields on the stored row,
+  under current lifecycle rules. Agent status changes check a person's deletion
+  inside that write transaction; a deletion that began after the tool read the
+  record cannot be reopened.
 - **Trusted bookkeeping** (a task linked when it arrives or as a subtask, the
   review when a linked task ends, a continuation task, plans following their
   tasks, recovery tasks, work-session events, linked schedules and heartbeat
   items, the link flags a lifecycle change records) merges its fields into
   the stored row and names no version, so it is never refused and never
-  erases an edit. The version leaves out exactly these fields, the status and
-  what is recorded with it (satisfaction, confirmation, deletion), owners and
-  timestamps; otherwise every linked task change would refuse the team
-  lead's next edit. Every record field is in one of the two lists
-  (`OBJECTIVE_VERSION_FIELDS`, `OBJECTIVE_BOOKKEEPING_FIELDS`), which a test
-  checks.
+  erases an edit. The version leaves out exactly these fields, `measurements`
+  and `proposals`, the status and what is recorded with it (satisfaction,
+  confirmation, deletion), owners and timestamps; otherwise every linked task
+  change would refuse the team lead's next edit. Every record field is in one
+  of the two lists (`OBJECTIVE_VERSION_FIELDS`, `OBJECTIVE_BOOKKEEPING_FIELDS`),
+  which a test checks.
 
 The version is computed, not stored, so the saved record and the team
 transfer's Objective section are unchanged; it stays the same across restarts
@@ -2105,7 +2111,14 @@ the newer change nor the request's older instruction wins on its own (coordinati
   or `expired`) lifts escalation for earlier conflicts. Repeated conflicts in a single
   request count too.
 - **Creates and notes.** Creating a record and adding a note overwrite
-  nothing, so they are recorded and never refused by this rule.
+  nothing, so they are recorded and never refused by this rule. Objective
+  measurement appends (adding a point or creating a new series) still check
+  for an overlapping change made since the request started—such as removing
+  the series or changing its name, unit, or target—so a concurrent point
+  cannot resurrect a deleted series or apply under changed semantics; plan
+  step date updates are recorded per step (`plan_steps:<plan_id>:<step_id>`)
+  so concurrent edits to different steps do not collide while two requests
+  moving the same step go to a person decision.
 - **Closed requests.** A request that was stopped or has ended changes
   nothing (`request_closed`). This covers a worker still running after its
   request ended.
@@ -10544,6 +10557,67 @@ direct database connections or widening trust boundaries:
   `tests/test_history_cleanup.py`, `tests/test_history_cleanup_gateway.py`,
   `tests/test_step8_people_set_standing.py`, `knowledge_ui/tests/*.test.mjs`,
   and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+
+### Protocol 1.9 Objective Tracking and External Workspace Thread Controls
+
+- **Objective and Plan tracking records (`custom_messages/records/objectives.py`, `custom_messages/records/plans.py`, `custom_messages/contracts/task_v1.py`, `storage/objective_changes.py`, `team_transfer/objectives.py`, `team_transfer/schedules.py`):**
+  `ObjectiveRecord` adds optional bounded fields: `target_date` (`YYYY-MM-DD`),
+  `needs` (up to 25 same-owner cross-objective needs with cycle detection
+  serialized under an owner-scoped lifecycle lock), `measurements` (up to 12
+  series of up to 60 dated finite points; newer points thin the oldest, while
+  dates older than the 60-point window are refused), and `proposals` (up to 12
+  conversational choices with 2–4 options each; pruning oldest closed when full
+  and refusing if all 12 are open). `PlanStepRecord` and `ExecutionPlanItem`
+  add optional `expected_start`, `expected_end` (`YYYY-MM-DD`, never guessed),
+  `started_at` (first real start), and `ended_at` (real terminal time). Team
+  transfer bumps `objectives` to schema version `2` and `schedules` to `15`
+  with identity upgrades from prior versions.
+- **Lead tooling (`custom_tools/providers/objectives.py`, `custom_agents/task_manager_objectives.py`, `custom_agents/task_manager_plans.py`, `ua_definitions/access/tools/functions.yaml`):**
+  Adds `objective_tracking` under `fn:objectives` (`write` level) with actions
+  `set_target_date`, `upsert_need`, `remove_need`, `record_measurement`,
+  `remove_measurement` (whole series or one `point_date`), `upsert_proposal`
+  (deduplicating identical repeated open questions, refusing mismatched edits
+  without `proposal_id`, and allowing withdrawing or answering
+  open proposals on closed Objectives), and `set_step_dates`, plus optional
+  `target_date` on `create_objective` and `expected_start`/`expected_end` on
+  `activate_plan_execution` and `update_execution_plan_step`. `objectives` tool
+  replies return compact measurement summaries by default (and full points for
+  one named series via `objectives(action="get", measurement=...)`), and
+  tracking activity events carry only the changed fields. For plans that are
+  not activated, steps stay in the task's `execution_digest.plan_items` and
+  `set_step_dates` updates them through `upsert_execution_plan_item` (saving
+  the task's runtime state and syncing it to the plan) after running the
+  request and change-ledger checks in the objective coordinator. For activated
+  plans, steps live in `PlanRecord.plan_steps` in the plan store and
+  `set_step_dates` updates the target step inside the existing Objective
+  lifecycle lock without touching any task. Existing task and plan paths take
+  no new locks. Tracking mutations never alter
+  `ObjectiveStatus`, never decide access, and never start or stop work.
+- **Additive Protocol `1.9` wire contract and Gateway hydration (`contracts/messages/v1/`, `team_services/objectives.py`, `assistant_gateway/application/operational_control.py`, `assistant_gateway/application/website_services.py`):**
+  Bumps Protocol 1 to `1.9` with optional fields only (keeping `1.8` and `1.9`
+  mutually compatible; decimal measurement values/targets travel as canonical
+  `decimal_string`). `objectives.list.reply` carries `created_at`,
+  `satisfied_at`, `target_date`, `next_scheduled_run` (derived from enabled
+  linked schedules and active work policy), `needs` (annotated with
+  `target_missing`), `measurements`, `proposals`, and enriched `subgoals[]`
+  (`order_index`, `depends_on_step_ids`, `expected_start`, `expected_end`,
+  `started_at`, `ended_at`, `created_at`, `updated_at`). The gateway resolves
+  `root_session_key` and `root_session_status` from `root_conversation_id` (and
+  `created_by_task_id` for `spawn_task` Objectives) strictly within the same
+  owner and Web Chat channel, failing closed on ownership errors.
+- **External Workspace API thread controls and SSE journal (`assistant_gateway/interactive_apps/website_handlers/workspace_api.py`, `workspace_auth.py`, `workspace_events.py`, `conversation.py`, `docs/workspace-api.md`):**
+  Adds informational `capabilities` to `/api/workspace/auth` and
+  `/api/workspace/session`; `GET /api/workspace/sessions?view=archived`
+  (newest-first keyset-paginated ordinary archived Web Chat threads) with
+  `truncated` always returned (`true` or `false`) on both active and archived
+  session lists; thread
+  `PATCH /api/workspace/sessions/{session_id}`, `POST .../archive`,
+  `POST .../restore`, `GET .../live-progress`, and Web-Chat-scoped
+  `GET /api/workspace/attachments/{attachment_id}`; `default_session_key`
+  skipping empty pinned delivery threads and falling back to the newest
+  ordinary archived Web Chat thread when no active thread exists; and a 1 MiB
+  per-user byte cap (`MAX_STATE_EVENT_BYTES_PER_USER`) alongside the 1000-event
+  cap on the SSE state journal.
 
 ### Protocol 1.8 Dual-Topology Context Profiles, Fresh Seeded Worker Handoff Packets, Peer Exchange Ledger, and Research Sources Brief
 

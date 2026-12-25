@@ -184,6 +184,33 @@
           "minItems": 0,
           "description": "Preserve the complete stored collection. Use the complete JSON file representation when the signed frame would exceed its byte limit."
         },
+        "target_date": {
+          "$ref": "../common.schema.json#/$defs/calendar_date"
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "$ref": "../common.schema.json#/$defs/objective_need"
+          },
+          "minItems": 0,
+          "maxItems": 25
+        },
+        "measurements": {
+          "type": "array",
+          "items": {
+            "$ref": "../common.schema.json#/$defs/objective_measurement"
+          },
+          "minItems": 0,
+          "maxItems": 12
+        },
+        "proposals": {
+          "type": "array",
+          "items": {
+            "$ref": "../common.schema.json#/$defs/objective_proposal"
+          },
+          "minItems": 0,
+          "maxItems": 12
+        },
         "progress_summary": {
           "$ref": "../common.schema.json#/$defs/text_content"
         },

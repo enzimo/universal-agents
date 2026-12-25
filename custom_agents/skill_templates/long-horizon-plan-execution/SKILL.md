@@ -380,6 +380,11 @@ decision.
 - Stop new work and reconcile in-flight effects on cancellation.
 - Preserve useful partial evidence without representing partial success as
   complete success.
+- Record real target dates, step expected dates, cross-objective dependencies,
+  quantitative measurements, and structured decision proposals only from
+  evidence or explicit commitment—leave missing dates unset rather than
+  guessing. Treat a recorded proposal as a conversational choice for the person
+  to answer in chat, never as an access approval or execution trigger.
 
 For ordinary recurring specialist tasks in Universal Agents, follow the automatic
 worker and readiness procedure in `references/universal-agents-runtime-mapping.md`.

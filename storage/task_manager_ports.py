@@ -11,10 +11,11 @@ from ua_kernel.agent_roles import TaskLifecycleCallbacks
 from custom_messages.contracts.runtime_snapshot_v3 import RecoverablePauseRecord
 from storage.task_records import TaskInfo
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import ExecutionDigest, Task, TaskHistoryEntry
+from custom_messages.contracts.task_v1 import ExecutionDigest, ExecutionPlanItem, Task, TaskHistoryEntry
 from custom_messages.records.objectives import ObjectiveEventRecord, ObjectiveRecord
 from custom_messages.records.plans import PlanRecord, PlanStepRecord
 from custom_messages.enums import (
+    ExecutionPlanItemStatus,
     ObjectiveEventType,
     ProgressState,
     TaskActivityStage,
@@ -157,6 +158,25 @@ class ChangeObjectiveOperation(Protocol):
 
 class SavePlanOperation(Protocol):
     def __call__(self, plan: PlanRecord) -> bool: ...
+
+
+class UpsertExecutionPlanItemOperation(Protocol):
+    def __call__(
+        self,
+        task_id: str,
+        *,
+        title: str,
+        rationale: str,
+        step_id: Optional[str] = None,
+        status: ExecutionPlanItemStatus = ExecutionPlanItemStatus.PLANNED,
+        status_detail: Optional[str] = None,
+        resolution_summary: Optional[str] = None,
+        expected_start: Optional[str] = None,
+        expected_end: Optional[str] = None,
+        agent_name: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        source: TaskHistorySource = TaskHistorySource.AGENT,
+    ) -> Optional[ExecutionPlanItem]: ...
 
 
 class SyncPlanFromTaskOperation(Protocol):
@@ -421,6 +441,7 @@ class ObjectiveCoordinatorOperations:
     get_task_plan_id: GetTaskPlanIdOperation
     is_terminal_state: IsTerminalStateOperation
     set_task_plan: SetTaskPlanOperation
+    upsert_execution_plan_item: Optional[UpsertExecutionPlanItemOperation] = None
 
 
 @dataclass(frozen=True, slots=True)

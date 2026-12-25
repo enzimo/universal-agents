@@ -1,6 +1,10 @@
 """task v1 contracts, independent of runtime hosts and SDKs."""
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.common_v1 import (
+    validate_calendar_date,
+    validate_date_range,
+)
 from custom_messages.contracts.conversation_reference_v1 import (
     ConversationReferenceV1,
     MAX_REFERENCED_CONVERSATIONS,
@@ -28,6 +32,8 @@ from datetime import timezone
 from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import Field
+from pydantic import field_validator
+from pydantic import model_validator
 from typing import Any
 from typing import Collection
 from typing import Dict
@@ -213,6 +219,22 @@ class ExecutionPlanItem(BaseModel):
         default=None,
         description="Optional concise summary of how the step was resolved or why it concluded.",
     )
+    expected_start: Optional[str] = Field(
+        default=None,
+        description="Optional ISO calendar date (YYYY-MM-DD) when the step is expected to begin.",
+    )
+    expected_end: Optional[str] = Field(
+        default=None,
+        description="Optional ISO calendar date (YYYY-MM-DD) when the step is expected to finish.",
+    )
+    started_at: Optional[str] = Field(
+        default=None,
+        description="UTC ISO timestamp when the step actually began executing.",
+    )
+    ended_at: Optional[str] = Field(
+        default=None,
+        description="UTC ISO timestamp when the step actually reached a terminal state.",
+    )
     created_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat(),
         description="Timestamp when the plan item was first recorded.",
@@ -221,6 +243,21 @@ class ExecutionPlanItem(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat(),
         description="Timestamp when the plan item was last updated.",
     )
+
+    @field_validator("expected_start", mode="before")
+    @classmethod
+    def _validate_expected_start(cls, value: Any) -> Optional[str]:
+        return validate_calendar_date(value, field_name="expected_start")
+
+    @field_validator("expected_end", mode="before")
+    @classmethod
+    def _validate_expected_end(cls, value: Any) -> Optional[str]:
+        return validate_calendar_date(value, field_name="expected_end")
+
+    @model_validator(mode="after")
+    def _validate_expected_dates(self) -> "ExecutionPlanItem":
+        validate_date_range(self.expected_start, self.expected_end)
+        return self
 
 
 class ExecutionUnknown(BaseModel):

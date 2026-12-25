@@ -1,11 +1,23 @@
 """objectives contracts, independent of runtime hosts and SDKs."""
 
+from custom_messages.contracts.common_v1 import (
+    CALENDAR_DATE_PATTERN,
+    RECORD_ID_MAX_LENGTH,
+    require_calendar_date,
+    require_record_id,
+    validate_calendar_date,
+    validate_finite_number,
+    validate_record_id,
+)
 from custom_messages.enums import ObjectiveCompletionPolicy
 from custom_messages.enums import ObjectiveCriterionStatus
 from custom_messages.enums import ObjectiveEventType
 from custom_messages.enums import ObjectiveHealthDisposition
 from custom_messages.enums import ObjectiveHorizon
+from custom_messages.enums import ObjectiveMeasurementDirection
+from custom_messages.enums import ObjectiveNeedState
 from custom_messages.enums import ObjectivePriority
+from custom_messages.enums import ObjectiveProposalState
 from custom_messages.enums import ObjectiveStatus
 from custom_messages.enums import ObjectiveWorkInstalledProfileStatus
 from custom_messages.enums import ObjectiveWorkPolicyStatus
@@ -19,6 +31,7 @@ from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import field_validator
 from pydantic import model_validator
 from typing import Any
 from typing import Dict
@@ -32,6 +45,59 @@ from zoneinfo import ZoneInfoNotFoundError
 # owns the Objective (the request time zone of the task that installed it),
 # else the instance time zone. Any other value is an IANA time zone.
 OWNER_CADENCE_TIMEZONE = "owner"
+
+# Explicit bounds for Objective tracking fields (reused by coordinator, wire
+# encoding, and gateway hydration so stored records and displays stay bounded).
+MAX_OBJECTIVE_NEEDS = 25
+MAX_OBJECTIVE_NEED_WHAT_CHARS = 300
+MAX_OBJECTIVE_MEASUREMENTS = 12
+MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS = 120
+MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS = 40
+MAX_OBJECTIVE_MEASUREMENT_POINTS = 60
+MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS = 100
+MAX_OBJECTIVE_PROPOSALS = 12
+MIN_OBJECTIVE_PROPOSAL_OPTIONS = 2
+MAX_OBJECTIVE_PROPOSAL_OPTIONS = 4
+MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS = 500
+MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS = 120
+MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS = 300
+MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS = 400
+MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS = 400
+
+
+def _strip_required_text(value: Any, *, field_name: str, max_length: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{field_name} must not be empty")
+    if len(text) > max_length:
+        raise ValueError(f"{field_name} must be at most {max_length} characters")
+    return text
+
+
+def _strip_optional_text(value: Any, *, field_name: str, max_length: int) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > max_length:
+        raise ValueError(f"{field_name} must be at most {max_length} characters")
+    return text
+
+
+def _strip_bounded_text(value: Any, *, field_name: str, max_length: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    text = value.strip()
+    if len(text) > max_length:
+        raise ValueError(f"{field_name} must be at most {max_length} characters")
+    return text
 
 
 def _cadence_timezone(value: str) -> str:
@@ -148,6 +214,341 @@ class ObjectiveHeartbeatLink(BaseModel):
     )
 
 
+class ObjectiveNeedRecord(BaseModel):
+    """A dependency on another Objective owned by the same person."""
+
+    need_id: str = Field(
+        default_factory=lambda: new_id("obj_need"),
+        min_length=1,
+        max_length=RECORD_ID_MAX_LENGTH,
+        description="Stable identifier for this objective dependency.",
+    )
+    message_class: Literal["ObjectiveNeedRecord"] = Field(
+        default="ObjectiveNeedRecord",
+        description="Objective Need Record",
+    )
+    from_objective_id: str = Field(
+        min_length=1,
+        max_length=RECORD_ID_MAX_LENGTH,
+        description="Objective id that provides what this objective needs.",
+    )
+    what: str = Field(
+        min_length=1,
+        max_length=MAX_OBJECTIVE_NEED_WHAT_CHARS,
+        description="Concrete deliverable or condition needed from the other objective.",
+    )
+    needed_by: Optional[str] = Field(
+        default=None,
+        description="Optional ISO calendar date (YYYY-MM-DD) by which the need is required.",
+    )
+    state: ObjectiveNeedState = Field(
+        default=ObjectiveNeedState.OPEN,
+        description="Whether this dependency is currently open or met.",
+    )
+    updated_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat(),
+        description="Timestamp when this dependency was last updated.",
+    )
+
+    @field_validator("need_id", mode="before")
+    @classmethod
+    def _validate_need_id(cls, value: Any) -> str:
+        return require_record_id(value, field_name="need_id")
+
+    @field_validator("from_objective_id", mode="before")
+    @classmethod
+    def _validate_from_objective_id(cls, value: Any) -> str:
+        return require_record_id(value, field_name="from_objective_id")
+
+    @field_validator("what", mode="before")
+    @classmethod
+    def _validate_what(cls, value: Any) -> str:
+        return _strip_required_text(
+            value, field_name="what", max_length=MAX_OBJECTIVE_NEED_WHAT_CHARS
+        )
+
+    @field_validator("needed_by", mode="before")
+    @classmethod
+    def _validate_needed_by(cls, value: Any) -> Optional[str]:
+        return validate_calendar_date(value, field_name="needed_by")
+
+
+class ObjectiveMeasurementPoint(BaseModel):
+    """One dated numeric observation inside an Objective measurement series."""
+
+    date: str = Field(
+        description="ISO calendar date (YYYY-MM-DD) when the value was recorded.",
+    )
+    value: float = Field(
+        description="Finite numeric value recorded for this date.",
+    )
+    note: Optional[str] = Field(
+        default=None,
+        max_length=MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS,
+        description="Optional brief note explaining the measurement point.",
+    )
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def _validate_date(cls, value: Any) -> str:
+        return require_calendar_date(value, field_name="date")
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def _validate_value(cls, value: Any) -> float:
+        validated = validate_finite_number(value, field_name="value", allow_none=False)
+        assert validated is not None
+        return validated
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def _validate_note(cls, value: Any) -> Optional[str]:
+        return _strip_optional_text(
+            value, field_name="note", max_length=MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS
+        )
+
+
+class ObjectiveMeasurementRecord(BaseModel):
+    """A bounded time-series metric tracked on an Objective."""
+
+    measurement_id: str = Field(
+        default_factory=lambda: new_id("obj_meas"),
+        min_length=1,
+        max_length=RECORD_ID_MAX_LENGTH,
+        description="Stable identifier for this measurement series.",
+    )
+    message_class: Literal["ObjectiveMeasurementRecord"] = Field(
+        default="ObjectiveMeasurementRecord",
+        description="Objective Measurement Record",
+    )
+    name: str = Field(
+        min_length=1,
+        max_length=MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS,
+        description="Human-readable measurement name.",
+    )
+    unit: str = Field(
+        default="",
+        max_length=MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS,
+        description="Optional measurement unit (for example ms, %, USD).",
+    )
+    target: Optional[float] = Field(
+        default=None,
+        description="Optional finite numeric target for this measurement.",
+    )
+    better_direction: ObjectiveMeasurementDirection = Field(
+        default=ObjectiveMeasurementDirection.HIGHER,
+        description="Whether higher or lower values represent improvement.",
+    )
+    points: List[ObjectiveMeasurementPoint] = Field(
+        default_factory=list,
+        max_length=MAX_OBJECTIVE_MEASUREMENT_POINTS,
+        description="Dated numeric points with unique dates sorted ascending.",
+    )
+    updated_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat(),
+        description="Timestamp when this measurement was last updated.",
+    )
+
+    @field_validator("measurement_id", mode="before")
+    @classmethod
+    def _validate_measurement_id(cls, value: Any) -> str:
+        record_id = require_record_id(value, field_name="measurement_id")
+        _, sep, suffix = record_id.rpartition(":")
+        if sep and CALENDAR_DATE_PATTERN.match(suffix):
+            raise ValueError(
+                "measurement_id must not end with ':<YYYY-MM-DD>' because that suffix is reserved for measurement point keys."
+            )
+        return record_id
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _validate_name(cls, value: Any) -> str:
+        return _strip_required_text(
+            value, field_name="name", max_length=MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS
+        )
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def _validate_unit(cls, value: Any) -> str:
+        return _strip_bounded_text(
+            value, field_name="unit", max_length=MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS
+        )
+
+    @field_validator("target", mode="before")
+    @classmethod
+    def _validate_target(cls, value: Any) -> Optional[float]:
+        return validate_finite_number(value, field_name="target", allow_none=True)
+
+    @model_validator(mode="after")
+    def _normalize_points(self) -> "ObjectiveMeasurementRecord":
+        seen_dates: set[str] = set()
+        for point in self.points:
+            if point.date in seen_dates:
+                raise ValueError(
+                    f"Measurement {self.measurement_id!r} contains duplicate point date {point.date!r}"
+                )
+            seen_dates.add(point.date)
+        self.points = sorted(self.points, key=lambda point: point.date)
+        return self
+
+
+class ObjectiveProposalOption(BaseModel):
+    """One concrete option inside an Objective choice put to the person."""
+
+    option_id: str = Field(
+        default_factory=lambda: new_id("obj_opt"),
+        min_length=1,
+        max_length=RECORD_ID_MAX_LENGTH,
+        description="Stable identifier for this option within its proposal.",
+    )
+    label: str = Field(
+        min_length=1,
+        max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS,
+        description="Short label naming this option.",
+    )
+    cost: str = Field(
+        default="",
+        max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS,
+        description="Expected effort, time, or cost of choosing this option.",
+    )
+    consequence: str = Field(
+        default="",
+        max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS,
+        description="Expected outcome or trade-off of choosing this option.",
+    )
+
+    @field_validator("option_id", mode="before")
+    @classmethod
+    def _validate_option_id(cls, value: Any) -> str:
+        return require_record_id(value, field_name="option_id")
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _validate_label(cls, value: Any) -> str:
+        return _strip_required_text(
+            value, field_name="label", max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS
+        )
+
+    @field_validator("cost", mode="before")
+    @classmethod
+    def _validate_cost(cls, value: Any) -> str:
+        return _strip_bounded_text(
+            value, field_name="cost", max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS
+        )
+
+    @field_validator("consequence", mode="before")
+    @classmethod
+    def _validate_consequence(cls, value: Any) -> str:
+        return _strip_bounded_text(
+            value,
+            field_name="consequence",
+            max_length=MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS,
+        )
+
+
+class ObjectiveProposalRecord(BaseModel):
+    """A conversational choice put to the person (answered in chat, never an access decision)."""
+
+    proposal_id: str = Field(
+        default_factory=lambda: new_id("obj_prop"),
+        min_length=1,
+        max_length=RECORD_ID_MAX_LENGTH,
+        description="Stable identifier for this proposal.",
+    )
+    message_class: Literal["ObjectiveProposalRecord"] = Field(
+        default="ObjectiveProposalRecord",
+        description="Objective Proposal Record",
+    )
+    question: str = Field(
+        min_length=1,
+        max_length=MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS,
+        description="Clear question naming the decision put to the person.",
+    )
+    options: List[ObjectiveProposalOption] = Field(
+        min_length=MIN_OBJECTIVE_PROPOSAL_OPTIONS,
+        max_length=MAX_OBJECTIVE_PROPOSAL_OPTIONS,
+        description="Two to four structured options.",
+    )
+    recommended_option_id: Optional[str] = Field(
+        default=None,
+        description="Optional option_id recommended by the team lead.",
+    )
+    state: ObjectiveProposalState = Field(
+        default=ObjectiveProposalState.OPEN,
+        description="Whether this proposal is open, answered, or withdrawn.",
+    )
+    chosen_option_id: Optional[str] = Field(
+        default=None,
+        description="Optional option_id chosen by the person when answered.",
+    )
+    answer_summary: Optional[str] = Field(
+        default=None,
+        max_length=MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS,
+        description="Optional summary of the person's chat answer or why the proposal was withdrawn.",
+    )
+    created_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat(),
+        description="Timestamp when this proposal was created.",
+    )
+    updated_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat(),
+        description="Timestamp when this proposal was last updated.",
+    )
+
+    @field_validator("proposal_id", mode="before")
+    @classmethod
+    def _validate_proposal_id(cls, value: Any) -> str:
+        return require_record_id(value, field_name="proposal_id")
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def _validate_question(cls, value: Any) -> str:
+        return _strip_required_text(
+            value, field_name="question", max_length=MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS
+        )
+
+    @field_validator("recommended_option_id", "chosen_option_id", mode="before")
+    @classmethod
+    def _validate_option_ref(cls, value: Any) -> Optional[str]:
+        return validate_record_id(value, field_name="option_id")
+
+    @field_validator("answer_summary", mode="before")
+    @classmethod
+    def _validate_answer_summary(cls, value: Any) -> Optional[str]:
+        return _strip_optional_text(
+            value,
+            field_name="answer_summary",
+            max_length=MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS,
+        )
+
+    @model_validator(mode="after")
+    def _validate_options_and_refs(self) -> "ObjectiveProposalRecord":
+        option_ids = [opt.option_id for opt in self.options]
+        if len(set(option_ids)) != len(option_ids):
+            raise ValueError(
+                f"Proposal {self.proposal_id!r} contains duplicate option_id values"
+            )
+        option_id_set = set(option_ids)
+        if self.recommended_option_id is not None and self.recommended_option_id not in option_id_set:
+            raise ValueError(
+                f"recommended_option_id {self.recommended_option_id!r} does not match any option in proposal {self.proposal_id!r}"
+            )
+        if self.chosen_option_id is not None and self.chosen_option_id not in option_id_set:
+            raise ValueError(
+                f"chosen_option_id {self.chosen_option_id!r} does not match any option in proposal {self.proposal_id!r}"
+            )
+        if self.state is ObjectiveProposalState.ANSWERED:
+            if self.chosen_option_id is None and self.answer_summary is None:
+                raise ValueError(
+                    f"Answered proposal {self.proposal_id!r} must set chosen_option_id or answer_summary"
+                )
+        elif self.chosen_option_id is not None:
+            raise ValueError(
+                f"Proposal {self.proposal_id!r} in state {self.state.value!r} cannot set chosen_option_id"
+            )
+        return self
+
+
 class ObjectiveRecord(BaseModel):
     """Manager-owned durable desired outcome or standing responsibility."""
 
@@ -186,6 +587,25 @@ class ObjectiveRecord(BaseModel):
     )
     non_goals: List[str] = Field(
         default_factory=list, description="Explicitly excluded outcomes."
+    )
+    target_date: Optional[str] = Field(
+        default=None,
+        description="Optional ISO calendar date (YYYY-MM-DD) when the objective is expected to finish.",
+    )
+    needs: List[ObjectiveNeedRecord] = Field(
+        default_factory=list,
+        max_length=MAX_OBJECTIVE_NEEDS,
+        description="Other Objectives of the same owner that this Objective depends on.",
+    )
+    measurements: List[ObjectiveMeasurementRecord] = Field(
+        default_factory=list,
+        max_length=MAX_OBJECTIVE_MEASUREMENTS,
+        description="Bounded numeric measurement series tracked on this Objective.",
+    )
+    proposals: List[ObjectiveProposalRecord] = Field(
+        default_factory=list,
+        max_length=MAX_OBJECTIVE_PROPOSALS,
+        description="Conversational choices put to the person (never access decisions).",
     )
     progress_summary: Optional[str] = Field(
         default=None, description="Current compact progress summary."
@@ -281,11 +701,30 @@ class ObjectiveRecord(BaseModel):
         description="Timestamp when the objective was last updated.",
     )
 
+    @field_validator("target_date", mode="before")
+    @classmethod
+    def _validate_target_date(cls, value: Any) -> Optional[str]:
+        return validate_calendar_date(value, field_name="target_date")
+
+    @model_validator(mode="after")
+    def _validate_tracking_collections(self) -> "ObjectiveRecord":
+        if len({need.need_id for need in self.needs}) != len(self.needs):
+            raise ValueError("Objective needs must have unique need_id values")
+        if len({m.measurement_id for m in self.measurements}) != len(self.measurements):
+            raise ValueError("Objective measurements must have unique measurement_id values")
+        if len({p.proposal_id for p in self.proposals}) != len(self.proposals):
+            raise ValueError("Objective proposals must have unique proposal_id values")
+        return self
+
 
 # What an Objective's version covers: the fields an agent decides on and edits
 # (``objective_version``). An agent's change names the version it read, and the
 # store refuses it with ``changed_since_read`` when these fields changed since
 # (``storage.objective_repository.ObjectiveRepository.change_objective``).
+# ``target_date`` and ``needs`` live here because they are structural
+# commitments and cross-objective dependencies (like ``horizon``, ``priority``,
+# ``constraints``, and ``success_criteria``), so concurrent edits must pass a
+# fresh ``expected_version``.
 OBJECTIVE_VERSION_FIELDS = frozenset(
     {
         "objective_id",
@@ -299,22 +738,30 @@ OBJECTIVE_VERSION_FIELDS = frozenset(
         "constraints",
         "non_goals",
         "requires_user_confirmation",
+        "target_date",
+        "needs",
     }
 )
 # What the version leaves out: what the runtime records as work happens, and
 # who holds the record. Linked tasks, plans, recovery tasks, schedules and
-# heartbeat items, the event log, progress and current focus, the status with
-# what is recorded with it (satisfaction, confirmation, deletion), owners and
-# timestamps. These change whenever a linked task arrives or ends, so a version
-# that covered them would refuse every agent edit made while work runs. Changes
-# to them merge into the stored record instead (trusted bookkeeping). Every
-# field is in exactly one of the two sets (tests/test_objective_versions.py).
+# heartbeat items, the event log, progress and current focus, ``measurements``
+# and ``proposals`` (which evolve incrementally as scheduled runs report data
+# points or as chat answers arrive, and merge by entry id/date in the store
+# while still being tracked per entry in ``storage.objective_changes``), the
+# status with what is recorded with it (satisfaction, confirmation, deletion),
+# owners and timestamps. These change whenever a linked task arrives or ends,
+# so a version that covered them would refuse every agent edit made while work
+# runs. Changes to them merge into the stored record instead (trusted
+# bookkeeping). Every field is in exactly one of the two sets
+# (tests/test_objective_versions.py).
 OBJECTIVE_BOOKKEEPING_FIELDS = frozenset(
     {
         "message_class",
         "status",
         "progress_summary",
         "current_focus",
+        "measurements",
+        "proposals",
         "owner_agent_id",
         "owner_agent_name",
         "owner_canonical_user_id",
@@ -346,10 +793,15 @@ OBJECTIVE_BOOKKEEPING_FIELDS = frozenset(
 def objective_version(objective: ObjectiveRecord) -> str:
     """The version an agent reads with an Objective and names when it changes it.
 
-    A digest of ``OBJECTIVE_VERSION_FIELDS`` (success criteria without their
-    timestamps), never a timestamp or a counter: it changes exactly when what
-    an agent decided on changes, it needs no stored column, and it stays the
-    same across restarts, custody changes and the team transfer.
+    A digest of ``OBJECTIVE_VERSION_FIELDS`` (success criteria and needs without
+    their ``updated_at`` timestamps), never a timestamp or a counter: it changes
+    exactly when what an agent decided on changes, it needs no stored column,
+    and it stays the same across restarts, custody changes and the team
+    transfer.
+
+    ``target_date`` (when ``None``) and ``needs`` (when empty) are omitted from
+    the hashed document so existing Objectives keep their exact pre-upgrade
+    version digest across upgrades (C09).
     """
 
     from custom_messages.contracts.common_v1 import contract_sha256
@@ -359,6 +811,16 @@ def objective_version(objective: ObjectiveRecord) -> str:
         {key: value for key, value in criterion.items() if key != "updated_at"}
         for criterion in document["success_criteria"]
     ]
+    if document.get("target_date") is None:
+        document.pop("target_date", None)
+    raw_needs = document.get("needs") or []
+    if not raw_needs:
+        document.pop("needs", None)
+    else:
+        document["needs"] = [
+            {key: value for key, value in need.items() if key != "updated_at"}
+            for need in raw_needs
+        ]
     return contract_sha256(document)
 
 

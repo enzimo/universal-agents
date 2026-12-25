@@ -1551,12 +1551,38 @@ administrator or in work that runs for no person.
 
 Two of your requests can work on the same Objective at once. When one of them
 changes what the Objective asks for (for example marks a success criterion
-met), Team Architect's other request can't overwrite that change with a
-decision made from what it read earlier: its change is refused, it reads the
-Objective again and decides on what it says now. Recording progress or linking
-work preserves unrelated fields and does not make that version stale. Progress
-text, current focus and lifecycle status follow their own current-state rules;
-the version check does not reject two changes to the same progress field.
+met, updates a target date, or changes what it needs from another Objective),
+Team Architect's other request can't overwrite that change with a decision made
+from what it read earlier: its change is refused, it reads the Objective again
+and decides on what it says now. Recording progress, measurements, proposals,
+or linking work preserves unrelated fields and does not make that version
+stale. Progress text, current focus and lifecycle status follow their own
+current-state rules; the version check does not reject two changes to the same
+progress field.
+
+### Objective tracking: dates, needs, measurements, and choices
+
+Team Architect can record structured tracking details on an Objective and its
+Plan steps so both you and any connected external display see how long-running
+work is progressing:
+
+- **Expected and actual dates:** An Objective can carry a calendar
+  `target_date`, and each Plan step can record `expected_start` and
+  `expected_end` dates alongside when the step actually started and ended.
+  Missing dates stay blank and are never guessed.
+- **Needs between Objectives:** An Objective can record up to 25 things it
+  needs from another of your Objectives (what is needed, by when, and whether
+  it is `open` or `met`). References that would form a cycle, point to a
+  missing Objective, or point to another person's Objective are refused.
+- **Measurements:** An Objective can track up to 12 named numeric series (with
+  unit, optional target, whether higher or lower is better, and up to 60 dated
+  points with optional notes). When a newer date goes past 60 points, the
+  oldest point is dropped; dates older than the 60-point window are refused.
+- **Choices (`proposals`):** Team Architect can record up to 12 choices put to
+  you (a question, 2 to 4 options with cost and consequence, and an optional
+  recommendation). You answer a proposal by replying in normal chat in the
+  Objective's thread; proposals are conversational choices only and never
+  approve access requests or start or stop work on their own.
 
 Heartbeat items linked to an Objective follow the same ownership rules. A
 shared heartbeat runs for its launcher's person and skips an Objective that

@@ -469,6 +469,9 @@ class GatewayStateStore:
     def set_session_status(self, session_key: str, status: str) -> bool:
         return self._repository.set_session_status(session_key, status)
 
+    def restore_archived_session(self, session_key: str) -> bool:
+        return self._repository.restore_archived_session(session_key)
+
     def lock_saved_ask_session(
         self,
         session_key: str,

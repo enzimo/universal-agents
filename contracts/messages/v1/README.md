@@ -9,7 +9,7 @@ These files describe every message that Universal Agents processes exchange over
 They are the source of truth. The Python code follows them, and a remote host, another
 installation or an outside agent can implement them without reading UA's Python code.
 
-The protocol is released as `1.8` (additive over `1.0`, `1.1`, `1.2`, `1.3`, `1.4`, `1.5`, `1.6`, and `1.7`). Hosts accept peers on protocol `1.x` according to the
+The protocol is released as `1.9` (additive over `1.0`, `1.1`, `1.2`, `1.3`, `1.4`, `1.5`, `1.6`, `1.7`, and `1.8`). Hosts accept peers on protocol `1.x` according to the
 minor-version rules in "Versions" (strict on the same or an older minor, ignoring unknown
 optional fields from a newer minor), refuse pre-release labels (`1.0-pre`) and other majors,
 and treat the contract digest as informational while the label has no `-pre` suffix. While
@@ -2310,6 +2310,8 @@ Five rules govern `referenced_conversations`:
 | `1.5` | Gateway-only `knowledge.save_ask_conversation` request/reply, optional `ask_conversation` summary on `knowledge.list` page summaries, and optional `saved_ask_pages_deleted` on `people.set_standing.reply`. |
 | `1.6` | Optional `topic_path` on knowledge page summaries, page details, contributions, `knowledge.write`, and `knowledge.publish_contribution`. |
 | `1.7` | Optional `referenced_conversations` (up to 5 unique thread references) on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
+| `1.8` | Optional `worker_handoff_packet` on `task.request` for delegated worker handoffs. |
+| `1.9` | Optional Objective tracking fields (`target_date`, `needs`, `measurements` with `decimal_string` values, `proposals`), optional `satisfied_at` and `next_scheduled_run`, and optional subgoal ordering, dependencies, and expected/actual timestamps on `objectives.list.reply`, `objectives.get.reply`, `objectives.create`, and `objectives.activate_plan`. |
 
 Within one protocol label:
 - a sender at the same or an older minor is read strictly: an unknown field is a defect;
@@ -2672,9 +2674,25 @@ paging retrieves that listing without requiring one large frame. Lead reads
 keep the store's newest-first order. Receivers may return fewer than `limit`
 to fit the frame; callers continue with `next_offset` until it is absent.
 
-Each row preserves current focus, plan id and summary, subgoals with status
-and result, criteria with evidence and update time, linked ids, work-policy
-status, and update and deletion timestamps. `objectives.get` resolves an
+Each row preserves current focus, plan id and summary, subgoals with status,
+result, ordering (`order_index`), dependencies (`depends_on_step_ids`), expected
+calendar dates (`expected_start`, `expected_end`), and actual/record timestamps
+(`started_at`, `ended_at`, `created_at`, `updated_at`), criteria with evidence
+and update time, linked ids, work-policy status, update, satisfaction
+(`satisfied_at`), next scheduled run (`next_scheduled_run`), and deletion
+timestamps, plus optional Objective tracking fields (`target_date`, `needs`,
+`measurements` with canonical `decimal_string` values, and conversational
+`proposals`). On a need entry, `target_missing` is `true` only when the
+referenced same-owner Objective is missing, deleting, or deleted, and is
+omitted when the target exists or a temporary store read failure prevents
+checking it. `next_scheduled_run` is the earliest qualifying fire time across
+enabled, non-finishing, unexpired linked schedules of the same owner (skipping
+`objective_work_session` schedules unless both the Objective and its work
+policy are `active`) and, if no policy schedule was already checked, an active
+Objective's active work policy `next_run_at`; it is omitted for terminal or
+deleting Objectives or when no run qualifies, uses `paused_until` when later
+than `next_fire_at`, and may lie in the past when an unexpired run is overdue.
+`objectives.get` resolves an
 Objective by its id, task, plan, or current verified task context. It returns
 the full record and rendered Markdown, as today's tool does. A large record
 uses `objective.type: blob` with an `application/json` reference to the same

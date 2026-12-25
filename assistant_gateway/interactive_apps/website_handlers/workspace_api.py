@@ -394,10 +394,31 @@ class WebsiteWorkspaceApiHandlers:
             ("GET", "/api/workspace/access-map", self.handle_access_map),
             ("GET", "/api/workspace/sessions", self.handle_sessions_list),
             ("POST", "/api/workspace/sessions", self.handle_session_create),
+            ("PATCH", "/api/workspace/sessions/{session_id}", self.handle_session_update),
+            (
+                "POST",
+                "/api/workspace/sessions/{session_id}/archive",
+                self.handle_session_archive,
+            ),
+            (
+                "POST",
+                "/api/workspace/sessions/{session_id}/restore",
+                self.handle_session_restore,
+            ),
             (
                 "GET",
                 "/api/workspace/sessions/{session_id}/messages",
                 self.handle_session_messages,
+            ),
+            (
+                "GET",
+                "/api/workspace/sessions/{session_id}/live-progress",
+                self.handle_session_live_progress,
+            ),
+            (
+                "GET",
+                "/api/workspace/attachments/{attachment_id}",
+                self.handle_attachment_download,
             ),
             ("POST", "/api/workspace/chat", self.handle_chat),
             ("GET", "/api/workspace/objectives", self.handle_objectives_list),
@@ -422,6 +443,20 @@ class WebsiteWorkspaceApiHandlers:
         )
 
     # -- auth & session ---------------------------------------------------------
+
+    def _capabilities(self) -> dict[str, bool]:
+        """Describe which workspace API capabilities this server offers (informational only; never grants access)."""
+
+        return {
+            "thread_rename": True,
+            "thread_archive": True,
+            "thread_restore": True,
+            "thread_pin": True,
+            "thread_live_progress": True,
+            "attachment_download": self.runtime is not None,
+            "objective_tracking": True,
+            "thread_archived_list": True,
+        }
 
     async def handle_auth(self, request: web.Request) -> web.Response:
         payload = await self._access._json_payload(request)
@@ -504,6 +539,7 @@ class WebsiteWorkspaceApiHandlers:
                 "display_name": session.display_name,
                 "roles": list(roles),
                 "assistant_name": self.environment.assistant_display_name,
+                "capabilities": self._capabilities(),
             }
         )
 
@@ -519,6 +555,7 @@ class WebsiteWorkspaceApiHandlers:
                 "roles": list(roles),
                 "expires_at": int(web_session.expires_at),
                 "assistant_name": self.environment.assistant_display_name,
+                "capabilities": self._capabilities(),
             }
         )
 
@@ -598,7 +635,20 @@ class WebsiteWorkspaceApiHandlers:
     # -- sessions & chat --------------------------------------------------------
 
     async def handle_sessions_list(self, request: web.Request) -> web.Response:
-        return await self.conversation._handle_web_chat_sessions(request)
+        view = str(request.query.get("view") or "").strip().lower()
+        if view == "archived":
+            return await self.conversation._handle_web_chat_archived_sessions(
+                request, include_truncated=True
+            )
+        if view not in {"", "active"}:
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "view must be 'active' or 'archived'.",
+            )
+        return await self.conversation._handle_web_chat_sessions(
+            request, include_truncated=True
+        )
 
     async def handle_session_create(self, request: web.Request) -> web.Response:
         owner = self.auth.session_person(request) or ""
@@ -607,8 +657,43 @@ class WebsiteWorkspaceApiHandlers:
             self.broker.notify(owner, domains=(DOMAIN_THREAD_STATUS,))
         return response
 
+    async def handle_session_update(self, request: web.Request) -> web.Response:
+        owner = self.auth.session_person(request) or ""
+        response = await self.conversation._handle_web_chat_update_session(request)
+        if response.status == 200 and owner:
+            self.broker.notify(owner, domains=(DOMAIN_THREAD_STATUS,))
+        return response
+
+    async def handle_session_archive(self, request: web.Request) -> web.Response:
+        owner = self.auth.session_person(request) or ""
+        response = await self.conversation._handle_web_chat_archive_session(request)
+        if response.status == 200 and owner:
+            self.broker.notify(
+                owner,
+                domains=(DOMAIN_THREAD_STATUS, DOMAIN_OBJECTIVES, DOMAIN_TASKS),
+            )
+        return response
+
+    async def handle_session_restore(self, request: web.Request) -> web.Response:
+        owner = self.auth.session_person(request) or ""
+        response = await self.conversation._handle_web_chat_restore_session(request)
+        if response.status == 200 and owner:
+            self.broker.notify(
+                owner,
+                domains=(DOMAIN_THREAD_STATUS, DOMAIN_OBJECTIVES, DOMAIN_TASKS),
+            )
+        return response
+
     async def handle_session_messages(self, request: web.Request) -> web.StreamResponse:
         return await self.conversation._handle_web_chat_messages(request)
+
+    async def handle_session_live_progress(self, request: web.Request) -> web.Response:
+        return await self.conversation._handle_web_chat_live_progress(request)
+
+    async def handle_attachment_download(
+        self, request: web.Request
+    ) -> web.StreamResponse:
+        return await self.conversation._handle_web_chat_attachment(request)
 
     async def handle_chat(self, request: web.Request) -> web.Response:
         owner = self.auth.session_person(request) or ""

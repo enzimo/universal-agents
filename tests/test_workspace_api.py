@@ -582,7 +582,7 @@ async def test_stream_broker_shared_poller_probe_isolation_and_no_session_writes
         "counts": {"decidable_requests": 0, "unread_notices": 0},
     }
 
-    async def slow_objectives(_ctx: object) -> object:
+    async def slow_objectives(_ctx: object, **_kw: object) -> object:
         probe_counts["objectives"] += 1
         await asyncio.sleep(2.0)
         return SimpleNamespace(model_dump=lambda **_kw: {"objectives": []})
@@ -767,7 +767,7 @@ async def test_stream_sse_resume_last_event_id_after_restart_and_revocation(
             return None
         return state["decided"].get(req_id)  # type: ignore[attr-defined]
 
-    async def _objectives(ctx: object) -> object:
+    async def _objectives(ctx: object, **_kw: object) -> object:
         items = list(state["objectives"]) if ctx.canonical_user_id == "user_alpha" else []  # type: ignore[attr-defined]
         return SimpleNamespace(model_dump=lambda **_kw: {"objectives": items})
 
@@ -1069,7 +1069,7 @@ async def test_stream_notify_during_probe_blocked_thread_guard_and_coordination_
     thread_gate = threading.Event()
     coordination_calls: list[dict[str, object]] = []
 
-    async def blocking_objectives(_ctx: object) -> object:
+    async def blocking_objectives(_ctx: object, **_kw: object) -> object:
         nonlocal obj_calls
         obj_calls += 1
         if obj_calls == 1:
@@ -1490,10 +1490,10 @@ def _build_workspace_http_harness(
                 if item["objective_id"] == obj_id:
                     item["status"] = (
                         "paused"
-                        if action == "pause"
+                        if action in {"pause", "stop"}
                         else "active"
                         if action == "resume"
-                        else "stopped"
+                        else "abandoned"
                     )
                     item["record_digest"] = ("e" if action == "pause" else "f") * 64
                     return {
@@ -2918,7 +2918,7 @@ async def test_stream_stale_reconnect_preserves_live_subscriber_diffs_and_valida
             ),
         ),
         operations=SimpleNamespace(
-            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+            list_web_chat_objectives=lambda _ctx, **_kw: asyncio.sleep(
                 0, result=SimpleNamespace(model_dump=lambda **_k: {"objectives": []})
             ),
             list_web_chat_tasks=lambda _req: asyncio.sleep(
@@ -3268,10 +3268,10 @@ async def test_stream_tasks_concurrent_per_agent_isolation_departure_and_last_th
             ),
         ),
         operations=SimpleNamespace(
-            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+            list_web_chat_objectives=lambda _ctx, **_kw: asyncio.sleep(
                 0,
                 result=SimpleNamespace(
-                    model_dump=lambda **_kw: {"objectives": list(state["objectives"])}  # type: ignore[arg-type]
+                    model_dump=lambda **_k: {"objectives": list(state["objectives"])}  # type: ignore[arg-type]
                 ),
             ),
             list_web_chat_tasks=_tasks,
@@ -3329,7 +3329,7 @@ async def test_stream_tasks_concurrent_per_agent_isolation_departure_and_last_th
     assert stream.resync_payload()["tasks_by_agent"] == {}
     seq_after_depart = stream.latest_state_seq
 
-    # 4. Last Web Chat thread is archived (default_session_key -> None) -> clears cached objectives and emits removal!
+    # 4. User has no Web Chat thread at all (default_session_key -> None) -> clears cached objectives and emits removal!
     state["has_thread"] = False
     await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
     archive_events = stream.events_after(seq_after_depart)
@@ -3479,10 +3479,10 @@ async def test_stream_objective_subgoal_and_task_blocker_emit_updates() -> None:
             ),
         ),
         operations=SimpleNamespace(
-            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+            list_web_chat_objectives=lambda _ctx, **_kw: asyncio.sleep(
                 0,
                 result=SimpleNamespace(
-                    model_dump=lambda **_kw: {"objectives": list(state["objectives"])}  # type: ignore[arg-type]
+                    model_dump=lambda **_k: {"objectives": list(state["objectives"])}  # type: ignore[arg-type]
                 ),
             ),
             list_web_chat_tasks=lambda _req: asyncio.sleep(
@@ -3800,7 +3800,7 @@ async def test_stream_refresh_owner_no_spin_on_stuck_dirty_domain() -> None:
             ),
         ),
         operations=SimpleNamespace(
-            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+            list_web_chat_objectives=lambda _ctx, **_kw: asyncio.sleep(
                 0, result=SimpleNamespace(model_dump=lambda **_k: {"objectives": []})
             ),
             list_web_chat_tasks=lambda _req: asyncio.sleep(
@@ -3966,7 +3966,7 @@ async def test_stream_waiter_after_cancelled_creator_picks_up_mid_probe_notify()
             ),
         ),
         operations=SimpleNamespace(
-            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+            list_web_chat_objectives=lambda _ctx, **_kw: asyncio.sleep(
                 0, result=SimpleNamespace(model_dump=lambda **_k: {"objectives": []})
             ),
             list_web_chat_tasks=lambda _req: asyncio.sleep(
@@ -4022,3 +4022,3862 @@ async def test_stream_waiter_after_cancelled_creator_picks_up_mid_probe_notify()
     assert inbox_calls == 2
     assert DOMAIN_INBOX not in stream._dirty_domains
     await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_objective_hydration_inline_blob_and_defensive_bounds() -> None:
+    """Checkpoint 4: _hydrate_objective_item decodes Protocol 1.9 tracking fields inline, from details_file blobs, and under Protocol 1.8."""
+
+    from assistant_gateway.application.operational_control import _hydrate_objective_item
+    from custom_messages.records.objectives import (
+        MAX_OBJECTIVE_MEASUREMENT_POINTS,
+        MAX_OBJECTIVE_MEASUREMENTS,
+        MAX_OBJECTIVE_NEEDS,
+        MAX_OBJECTIVE_PROPOSALS,
+    )
+
+    inline_wire = {
+        "objective_id": "obj_track_1",
+        "seen_version": "a" * 64,
+        "title": "Ship Objective Tracking",
+        "desired_outcome": {"type": "inline", "text": "External displays read full state."},
+        "status": "active",
+        "horizon": "long_horizon",
+        "priority": "high",
+        "updated_at": "2026-12-24T10:00:00.000Z",
+        "created_at": "2026-12-01T08:00:00.000Z",
+        "satisfied_at": "2026-12-24T09:55:00.000Z",
+        "root_conversation_id": "conv_root_alpha",
+        "created_by_task_id": "task_root_1",
+        "target_date": "2027-03-31",
+        "next_scheduled_run": "2026-12-25T09:00:00.000Z",
+        "subgoals": [
+            {
+                "step_id": "step_1",
+                "title": {"type": "inline", "text": "Measure latency"},
+                "status": "completed",
+                "order_index": 0,
+                "depends_on_step_ids": [],
+                "expected_start": "2026-12-10",
+                "expected_end": "2026-12-15",
+                "started_at": "2026-12-10T09:00:00.000Z",
+                "ended_at": "2026-12-14T18:00:00.000Z",
+                "created_at": "2026-12-01T08:05:00.000Z",
+                "updated_at": "2026-12-14T18:00:00.000Z",
+            },
+            {
+                "step_id": "step_2",
+                "title": {"type": "inline", "text": "Deploy fix"},
+                "status": "planned",
+                "order_index": 1,
+                "depends_on_step_ids": ["step_1"],
+                "expected_start": "2026-12-16",
+            },
+        ],
+        "needs": [
+            {
+                "need_id": "need_1",
+                "from_objective_id": "obj_upstream",
+                "what": "Schema finalized",
+                "needed_by": "2027-01-15",
+                "state": "open",
+                "updated_at": "2026-12-20T00:00:00.000Z",
+                "target_missing": True,
+            },
+            {
+                "need_id": "need_2",
+                "from_objective_id": "obj_live",
+                "what": "Benchmarks ready",
+                "state": "met",
+                "updated_at": "2026-12-21T00:00:00.000Z",
+            },
+        ],
+        "measurements": [
+            {
+                "measurement_id": "meas_p99",
+                "name": "API p99 latency",
+                "unit": "ms",
+                "target": "100",
+                "better_direction": "lower",
+                "points": [
+                    {"date": "2026-12-20", "value": "142.75", "note": "Before patch"},
+                    {"date": "2026-12-22", "value": "94.5"},
+                ],
+                "updated_at": "2026-12-22T12:00:00.000Z",
+            }
+        ],
+        "proposals": [
+            {
+                "proposal_id": "prop_cache",
+                "question": "Which cache layer should we use?",
+                "options": [
+                    {"option_id": "opt_mem", "label": "In-process", "cost": "Low", "consequence": "Per-node"},
+                    {"option_id": "opt_redis", "label": "Redis", "cost": "Medium", "consequence": "Shared"},
+                ],
+                "recommended_option_id": "opt_mem",
+                "state": "open",
+                "created_at": "2026-12-23T00:00:00.000Z",
+                "updated_at": "2026-12-23T00:00:00.000Z",
+            }
+        ],
+        "available_actions": ["pause", "stop", "abandon", "delete"],
+    }
+
+    hydrated = await _hydrate_objective_item(inline_wire, blobs=None)
+    assert hydrated.created_at == "2026-12-01T08:00:00.000Z"
+    assert hydrated.satisfied_at == "2026-12-24T09:55:00.000Z"
+    assert hydrated.root_conversation_id == "conv_root_alpha"
+    assert hydrated.created_by_task_id == "task_root_1"
+    assert hydrated.target_date == "2027-03-31"
+    assert hydrated.next_scheduled_run == "2026-12-25T09:00:00.000Z"
+    assert len(hydrated.subgoals) == 2
+    assert hydrated.subgoals[0].order_index == 0
+    assert hydrated.subgoals[0].expected_start == "2026-12-10"
+    assert hydrated.subgoals[0].expected_end == "2026-12-15"
+    assert hydrated.subgoals[0].started_at == "2026-12-10T09:00:00.000Z"
+    assert hydrated.subgoals[0].ended_at == "2026-12-14T18:00:00.000Z"
+    assert hydrated.subgoals[1].depends_on_step_ids == ("step_1",)
+    assert hydrated.subgoals[1].expected_end is None
+    assert hydrated.needs[0].target_missing is True
+    assert hydrated.needs[1].target_missing is False
+    assert hydrated.measurements[0].target == 100.0
+    assert [(p.date, p.value, p.note) for p in hydrated.measurements[0].points] == [
+        ("2026-12-20", 142.75, "Before patch"),
+        ("2026-12-22", 94.5, None),
+    ]
+    assert hydrated.proposals[0].recommended_option_id == "opt_mem"
+    assert len(hydrated.proposals[0].options) == 2
+
+    # 2. Details blob hydration + defensive cap enforcement on oversized / malformed inputs.
+    blob_payload = {
+        "desired_outcome": "Hydrated from blob.",
+        "root_conversation_id": "conv_blob",
+        "created_by_task_id": "task_blob_1",
+        "target_date": "2027-06-30",
+        "needs": [
+            {
+                "need_id": f"n_{idx}",
+                "from_objective_id": f"obj_d_{idx}",
+                "what": "Need " + ("x" * 500),
+                "state": "open",
+                "updated_at": "2026-12-24T00:00:00.000Z",
+            }
+            for idx in range(MAX_OBJECTIVE_NEEDS + 5)
+        ],
+        "measurements": [
+            {
+                "measurement_id": f"m_{idx}",
+                "name": f"Series {idx}",
+                "unit": "ms",
+                "target": "NaN" if idx == 0 else "42.5",
+                "better_direction": "lower",
+                "points": [
+                    {"date": f"2026-01-{(d % 28) + 1:02d}", "value": str(d)}
+                    for d in range(MAX_OBJECTIVE_MEASUREMENT_POINTS + 10)
+                ],
+                "updated_at": "2026-12-24T00:00:00.000Z",
+            }
+            for idx in range(MAX_OBJECTIVE_MEASUREMENTS + 4)
+        ],
+        "proposals": [
+            {
+                "proposal_id": f"p_{idx}",
+                "question": f"Choice {idx}?",
+                "options": [
+                    {"option_id": "a", "label": "A"},
+                    {"option_id": "b", "label": "B"},
+                ],
+                "recommended_option_id": "nonexistent",
+                "state": "open",
+                "created_at": "2026-12-24T00:00:00.000Z",
+                "updated_at": "2026-12-24T00:00:00.000Z",
+            }
+            for idx in range(MAX_OBJECTIVE_PROPOSALS + 3)
+        ],
+    }
+
+    class _FakeBlobs:
+        async def get(self, _ref: object) -> bytes:
+            return json.dumps(blob_payload).encode("utf-8")
+
+    compact_wire = {
+        "objective_id": "obj_blob_1",
+        "seen_version": "b" * 64,
+        "title": "Blob Objective",
+        "status": "active",
+        "horizon": "finite",
+        "priority": "normal",
+        "updated_at": "2026-12-24T10:00:00.000Z",
+        "details_file": {"bucket": "UA1_BLOBS", "key": "k1", "sha256": "c" * 64, "bytes": 100},
+    }
+    blob_view = await _hydrate_objective_item(compact_wire, blobs=_FakeBlobs())
+    assert blob_view.root_conversation_id == "conv_blob"
+    assert blob_view.created_by_task_id == "task_blob_1"
+    assert blob_view.target_date == "2027-06-30"
+    assert len(blob_view.needs) == MAX_OBJECTIVE_NEEDS
+    assert len(blob_view.needs[0].what) == 300
+    assert len(blob_view.measurements) == MAX_OBJECTIVE_MEASUREMENTS
+    assert blob_view.measurements[0].target is None
+    assert blob_view.measurements[1].target == 42.5
+    assert len(blob_view.measurements[0].points) == MAX_OBJECTIVE_MEASUREMENT_POINTS
+    assert len(blob_view.proposals) == MAX_OBJECTIVE_PROPOSALS
+    assert blob_view.proposals[0].recommended_option_id is None
+
+    # 3. Protocol 1.8 peer omits all new fields -> defaults stay None / ().
+    legacy_wire = {
+        "objective_id": "obj_18",
+        "seen_version": "d" * 64,
+        "title": "Legacy 1.8",
+        "desired_outcome": {"type": "inline", "text": "Works on 1.8."},
+        "status": "active",
+        "horizon": "finite",
+        "priority": "normal",
+        "updated_at": "2026-12-24T10:00:00.000Z",
+    }
+    legacy_view = await _hydrate_objective_item(legacy_wire, blobs=None)
+    assert legacy_view.created_at is None
+    assert legacy_view.satisfied_at is None
+    assert legacy_view.root_conversation_id is None
+    assert legacy_view.created_by_task_id is None
+    assert legacy_view.target_date is None
+    assert legacy_view.next_scheduled_run is None
+    assert legacy_view.needs == ()
+    assert legacy_view.measurements == ()
+    assert legacy_view.proposals == ()
+
+
+@pytest.mark.asyncio
+async def test_web_objectives_resolve_root_session_key_strict_owner_and_channel_isolation(
+    tmp_path: Path,
+) -> None:
+    """Checkpoint 4 / A6: list_web_chat_objectives maps root_conversation_id to Web Chat root_session_key only for same owner and Web Chat channel."""
+
+    from assistant_gateway.application.operational_control import (
+        GatewayOperationalControlApplication,
+        GatewayOperationalControlSettings,
+    )
+    from assistant_gateway.application.request_context import GatewayCommandPerson
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.website_application import GatewayRouteContextV1
+    from assistant_gateway.application.website_services import (
+        WebsiteOperationsApplication,
+        WebsiteSessionApplication,
+    )
+    from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
+    from assistant_gateway.store import GatewayStateStore
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    _register_user(store, canonical_user_id="user_beta", display_name="User Beta", role="member")
+    repo = store.session_repository
+    authorizer = OwnershipPrivateResourceAuthorizer()
+    class _FakeIds:
+        def new_id(self, prefix: str) -> str:
+            return f"{prefix}_1"
+
+        def new_correlation_id(self) -> str:
+            return "corr_root_1"
+
+    session_service = GatewaySessionService(
+        repository=repo,
+        id_generator=_FakeIds(),  # type: ignore[arg-type]
+        authorizer=authorizer,
+        team_id="team_alpha",
+    )
+
+    # 1. Alice active Web Chat thread.
+    alice_active_key = "website:web-chat:alice-active"
+    store.create_session(
+        session_key=alice_active_key,
+        conversation_id="conv_alice_active",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+
+    # 2. Alice archived Web Chat thread.
+    alice_arch_key = "website:web-chat:alice-archived"
+    store.create_session(
+        session_key=alice_arch_key,
+        conversation_id="conv_alice_archived",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    repo.set_session_status(alice_arch_key, "archived")
+
+    # 3. Alice Web Chat thread that moved on to a newer conversation while keeping conv_alice_earlier registered.
+    alice_moved_key = "website:web-chat:alice-moved"
+    store.create_session(
+        session_key=alice_moved_key,
+        conversation_id="conv_alice_current",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    repo.register_conversation_session(
+        session_key=alice_moved_key,
+        conversation_id="conv_alice_earlier",
+        owner_canonical_user_id="user_alpha",
+    )
+
+    # 4. Alice Telegram thread (same owner, non-Web-Chat channel).
+    store.create_session(
+        session_key="telegram:tg-chat-1",
+        conversation_id="conv_alice_telegram",
+        manager_agent_id="manager_1",
+        channel_name="telegram",
+        user_id="tg_alice",
+        chat_id="tg-chat-1",
+        owner_canonical_user_id="user_alpha",
+    )
+
+    # 5. Bob Web Chat thread (DIFFERENT owner -> must be hidden completely!).
+    bob_key = "website:web-chat:bob-private"
+    store.create_session(
+        session_key=bob_key,
+        conversation_id="conv_bob_private",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_beta",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_beta",
+    )
+
+    # Record creating requests so spawn_task Objectives (whose root_conversation_id is
+    # a synthetic obj_conv_* without a gateway session) resolve via created_by_task_id (C06/C38).
+    req_repo = store.request_repository
+    req_repo.record_request(
+        correlation_id="corr_alice_web_spawn",
+        session_key=alice_active_key,
+        request_kind="interactive",
+        request_text="Start a spawned Objective",
+        conversation_id="conv_alice_active",
+        followup_to_task_id=None,
+        owner_canonical_user_id="user_alpha",
+        active_task_id="task_alice_web_spawn",
+    )
+    req_repo.record_request(
+        correlation_id="corr_alice_arch_spawn",
+        session_key=alice_arch_key,
+        request_kind="interactive",
+        request_text="Start from archived thread",
+        conversation_id="conv_alice_archived",
+        followup_to_task_id=None,
+        owner_canonical_user_id="user_alpha",
+        active_task_id="task_alice_arch_spawn",
+    )
+    req_repo.record_request(
+        correlation_id="corr_alice_tg_spawn",
+        session_key="telegram:tg-chat-1",
+        request_kind="interactive",
+        request_text="Start from Telegram",
+        conversation_id="conv_alice_telegram",
+        followup_to_task_id=None,
+        owner_canonical_user_id="user_alpha",
+        active_task_id="task_alice_tg_spawn",
+    )
+    req_repo.record_request(
+        correlation_id="corr_bob_web_spawn",
+        session_key=bob_key,
+        request_kind="interactive",
+        request_text="Bob request",
+        conversation_id="conv_bob_private",
+        followup_to_task_id=None,
+        owner_canonical_user_id="user_beta",
+        active_task_id="task_bob_web_spawn",
+    )
+
+    wire_objectives = [
+        {
+            "objective_id": "obj_active_web",
+            "seen_version": "a" * 64,
+            "title": "Active Web (promote_task)",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_alice_active",
+            "created_by_task_id": "task_alice_web_spawn",
+            "target_date": "2027-02-01",
+            "needs": [
+                {
+                    "need_id": "n1",
+                    "from_objective_id": "obj_other",
+                    "what": "Input",
+                    "state": "open",
+                    "updated_at": "2026-12-24T10:00:00.000Z",
+                }
+            ],
+        },
+        {
+            "objective_id": "obj_spawn_active_web",
+            "seen_version": "1" * 64,
+            "title": "Active Web (spawn_task)",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "obj_conv_spawn_active",
+            "created_by_task_id": "task_alice_web_spawn",
+        },
+        {
+            "objective_id": "obj_archived_web",
+            "seen_version": "b" * 64,
+            "title": "Archived Web",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "satisfied",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "satisfied_at": "2026-12-23T15:00:00.000Z",
+            "root_conversation_id": "conv_alice_archived",
+        },
+        {
+            "objective_id": "obj_spawn_archived_web",
+            "seen_version": "2" * 64,
+            "title": "Archived Web (spawn_task)",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "obj_conv_spawn_archived",
+            "created_by_task_id": "task_alice_arch_spawn",
+        },
+        {
+            "objective_id": "obj_moved_web",
+            "seen_version": "c" * 64,
+            "title": "Moved Session Web",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_alice_earlier",
+        },
+        {
+            "objective_id": "obj_telegram",
+            "seen_version": "d" * 64,
+            "title": "Telegram Originated",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_alice_telegram",
+        },
+        {
+            "objective_id": "obj_spawn_telegram",
+            "seen_version": "3" * 64,
+            "title": "Telegram Spawned",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "obj_conv_spawn_tg",
+            "created_by_task_id": "task_alice_tg_spawn",
+        },
+        {
+            "objective_id": "obj_foreign_conv",
+            "seen_version": "e" * 64,
+            "title": "Corrupted Foreign Ref",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_bob_private",
+        },
+        {
+            "objective_id": "obj_spawn_foreign_req",
+            "seen_version": "4" * 64,
+            "title": "Foreign Creating Request",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "obj_conv_foreign_req",
+            "created_by_task_id": "task_bob_web_spawn",
+        },
+        {
+            "objective_id": "obj_unknown_conv",
+            "seen_version": "f" * 64,
+            "title": "Unknown Conv",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_never_seen",
+        },
+    ]
+
+    class _FakeTeamCommands:
+        async def request(
+            self,
+            command_name: str,
+            _body: dict[str, object],
+            *,
+            person_id: str,
+        ) -> dict[str, object]:
+            assert command_name == "objectives.list"
+            assert person_id == "user_alpha"
+            return {
+                "outcome": "ok",
+                "objectives": wire_objectives,
+                "total": len(wire_objectives),
+                "next_offset": None,
+            }
+
+    class _FakeRequestContext:
+        users_enabled = True
+
+        def canonical_user_id(self, route: object) -> str | None:
+            return getattr(route, "canonical_user_id", None)
+
+        def requester_presentation_for_session(
+            self, _session: object, route: object
+        ) -> object:
+            return SimpleNamespace(
+                canonical_user_id=getattr(route, "canonical_user_id", None),
+                display_name="User Alpha",
+                timezone="UTC",
+            )
+
+        def manager_principal(self, route: object) -> GatewayCommandPerson:
+            return GatewayCommandPerson(
+                canonical_user_id=str(getattr(route, "canonical_user_id", None) or "user_alpha"),
+                team_id="team_alpha",
+                roles=("member",),
+            )
+
+    ops = GatewayOperationalControlApplication(
+        settings=GatewayOperationalControlSettings(
+            response_route="web",
+            default_session_key=alice_active_key,
+            default_owner_canonical_user_id="user_alpha",
+        ),
+        sessions=session_service,
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        requests=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(manager_agent_id="manager_1"),  # type: ignore[arg-type]
+        id_generator=_FakeIds(),  # type: ignore[arg-type]
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        local_responses=SimpleNamespace(),  # type: ignore[arg-type]
+        private_authorizer=authorizer,
+    )
+    web_sessions = WebsiteSessionApplication(
+        sessions=session_service,
+        session_repository=repo,
+        delivery_repository=store.delivery_repository,
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        private_authorizer=authorizer,
+        manager_agent_id="manager_1",
+        team_id="team_alpha",
+        awaiting_reply_session_keys=lambda: frozenset(),
+        proactive_session_key="website:web-chat:updates",
+        clock=_FixedClock(),  # type: ignore[arg-type]
+        request_repository=req_repo,
+    )
+    web_ops = WebsiteOperationsApplication(
+        team=SimpleNamespace(),  # type: ignore[arg-type]
+        mcp=SimpleNamespace(),  # type: ignore[arg-type]
+        event_output=SimpleNamespace(),  # type: ignore[arg-type]
+        operational_controls=ops,
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        schedules=SimpleNamespace(),  # type: ignore[arg-type]
+        memory_operations=SimpleNamespace(),  # type: ignore[arg-type]
+        workspace_browser=SimpleNamespace(),  # type: ignore[arg-type]
+        sessions=web_sessions,
+    )
+
+    ctx = GatewayRouteContextV1(
+        session_key=alice_active_key,
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id="user_alpha",
+    )
+    listed = await web_ops.list_web_chat_objectives(ctx)
+    by_id = {obj.objective_id: obj for obj in listed.objectives}
+
+    assert by_id["obj_active_web"].root_conversation_id == "conv_alice_active"
+    assert by_id["obj_active_web"].root_session_key == alice_active_key
+    assert by_id["obj_active_web"].root_session_status == "active"
+    assert by_id["obj_active_web"].target_date == "2027-02-01"
+    assert len(by_id["obj_active_web"].needs) == 1
+
+    # C06/C38: spawn_task Objective created from the same active Web Chat thread resolves to the same key + status.
+    assert by_id["obj_spawn_active_web"].root_conversation_id == "obj_conv_spawn_active"
+    assert by_id["obj_spawn_active_web"].root_session_key == alice_active_key
+    assert by_id["obj_spawn_active_web"].root_session_status == "active"
+
+    # C05/C38: archived root thread returns its key AND root_session_status='archived'.
+    assert by_id["obj_archived_web"].root_conversation_id == "conv_alice_archived"
+    assert by_id["obj_archived_web"].root_session_key == alice_arch_key
+    assert by_id["obj_archived_web"].root_session_status == "archived"
+    assert by_id["obj_archived_web"].satisfied_at is not None
+
+    assert by_id["obj_spawn_archived_web"].root_conversation_id == "obj_conv_spawn_archived"
+    assert by_id["obj_spawn_archived_web"].root_session_key == alice_arch_key
+    assert by_id["obj_spawn_archived_web"].root_session_status == "archived"
+
+    assert by_id["obj_moved_web"].root_conversation_id == "conv_alice_earlier"
+    assert by_id["obj_moved_web"].root_session_key == alice_moved_key
+    assert by_id["obj_moved_web"].root_session_status == "active"
+
+    assert by_id["obj_telegram"].root_conversation_id == "conv_alice_telegram"
+    assert by_id["obj_telegram"].root_session_key is None
+    assert by_id["obj_telegram"].root_session_status is None
+
+    assert by_id["obj_spawn_telegram"].root_conversation_id == "obj_conv_spawn_tg"
+    assert by_id["obj_spawn_telegram"].root_session_key is None
+    assert by_id["obj_spawn_telegram"].root_session_status is None
+
+    # Foreign conversation owned by Bob MUST NOT leak root_conversation_id, root_session_key, or root_session_status.
+    assert by_id["obj_foreign_conv"].root_conversation_id is None
+    assert by_id["obj_foreign_conv"].root_session_key is None
+    assert by_id["obj_foreign_conv"].root_session_status is None
+
+    # Creating request owned by Bob MUST NOT leak Bob's session key or status.
+    assert by_id["obj_spawn_foreign_req"].root_conversation_id == "obj_conv_foreign_req"
+    assert by_id["obj_spawn_foreign_req"].root_session_key is None
+    assert by_id["obj_spawn_foreign_req"].root_session_status is None
+
+    assert by_id["obj_unknown_conv"].root_conversation_id == "conv_never_seen"
+    assert by_id["obj_unknown_conv"].root_session_key is None
+    assert by_id["obj_unknown_conv"].root_session_status is None
+
+
+@pytest.mark.asyncio
+async def test_workspace_objectives_http_and_sse_carry_tracking_fields_and_diff_updates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checkpoint 4: GET /api/workspace/objectives and objective.updated SSE transmit bounded tracking fields and root_session_key."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from assistant_gateway.application.website_application import WebObjectiveListV1
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    session_key = "website:web-chat:alpha-obj-track"
+    store.create_session(
+        session_key=session_key,
+        conversation_id="conv_alpha_track",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+
+    objective_v1: dict[str, object] = {
+        "objective_id": "obj_ws_1",
+        "record_digest": "a" * 64,
+        "title": "Q2 Throughput",
+        "desired_outcome": "Double throughput safely.",
+        "status": "active",
+        "horizon": "long_horizon",
+        "priority": "high",
+        "created_at": "2026-12-01T00:00:00Z",
+        "root_conversation_id": "conv_alpha_track",
+        "root_session_key": session_key,
+        "root_session_status": "active",
+        "target_date": "2027-06-30",
+        "next_scheduled_run": "2026-12-26T09:00:00Z",
+        "subgoals": [
+            {
+                "step_id": "step_0",
+                "title": "Profile hot path",
+                "status": "in_progress",
+                "order_index": 0,
+                "depends_on_step_ids": [],
+                "expected_start": "2026-12-20",
+                "expected_end": "2026-12-28",
+                "started_at": "2026-12-20T10:00:00Z",
+            }
+        ],
+        "needs": [
+            {
+                "need_id": "need_db",
+                "from_objective_id": "obj_db_upgrade",
+                "what": "Index migration complete",
+                "needed_by": "2027-01-15",
+                "state": "open",
+                "updated_at": "2026-12-24T00:00:00Z",
+                "target_missing": False,
+            }
+        ],
+        "measurements": [
+            {
+                "measurement_id": "meas_rps",
+                "name": "Requests per second",
+                "unit": "req/s",
+                "target": 2000.0,
+                "better_direction": "higher",
+                "points": [{"date": "2026-12-20", "value": 1050.0, "note": "Baseline"}],
+                "updated_at": "2026-12-20T12:00:00Z",
+            }
+        ],
+        "proposals": [
+            {
+                "proposal_id": "prop_1",
+                "question": "Enable batching before or after index rollout?",
+                "options": [
+                    {"option_id": "before", "label": "Before", "cost": "Low", "consequence": "Earlier win"},
+                    {"option_id": "after", "label": "After", "cost": "None", "consequence": "Lower risk"},
+                ],
+                "recommended_option_id": "after",
+                "state": "open",
+                "created_at": "2026-12-24T00:00:00Z",
+                "updated_at": "2026-12-24T00:00:00Z",
+            }
+        ],
+        "updated_at": "2026-12-24T12:00:00Z",
+        "available_actions": ["pause", "stop", "abandon", "delete"],
+    }
+    current_objectives: list[dict[str, object]] = [objective_v1]
+
+    async def _list_objectives(**_context: object) -> list[dict[str, object]]:
+        return list(current_objectives)
+
+    gateway.list_web_chat_objectives = _list_objectives  # type: ignore[assignment]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        auth = await client.post("/api/workspace/auth", json={"token": tok_alpha.raw_token})  # type: ignore[attr-defined]
+        assert auth.status == 200
+        bearer = (await auth.json())["access_token"]
+        headers = {"Authorization": f"Bearer {bearer}"}
+
+        resp = await client.get("/api/workspace/objectives", headers=headers)
+        assert resp.status == 200
+        body = await resp.json()
+        assert len(body["objectives"]) == 1
+        obj = body["objectives"][0]
+        assert obj["root_conversation_id"] == "conv_alpha_track"
+        assert obj["root_session_key"] == session_key
+        assert obj["root_session_status"] == "active"
+        assert obj["target_date"] == "2027-06-30"
+        assert obj["next_scheduled_run"] == "2026-12-26T09:00:00Z"
+        assert obj["subgoals"][0]["order_index"] == 0
+        assert obj["subgoals"][0]["expected_start"] == "2026-12-20"
+        assert obj["needs"][0]["need_id"] == "need_db"
+        assert obj["measurements"][0]["points"] == [
+            {"schema_version": 1, "date": "2026-12-20", "value": 1050.0, "note": "Baseline"}
+        ]
+        assert obj["proposals"][0]["recommended_option_id"] == "after"
+
+    # SSE broker emits objective.updated when a new measurement point is recorded (even with same digest).
+    validated_v1 = WebObjectiveListV1.model_validate({"objectives": [objective_v1]})
+    objective_v2 = {
+        **objective_v1,
+        "measurements": [
+            {
+                "measurement_id": "meas_rps",
+                "name": "Requests per second",
+                "unit": "req/s",
+                "target": 2000.0,
+                "better_direction": "higher",
+                "points": [
+                    {"date": "2026-12-20", "value": 1050.0, "note": "Baseline"},
+                    {"date": "2026-12-24", "value": 1520.0, "note": "Batching prototype"},
+                ],
+                "updated_at": "2026-12-24T12:00:00Z",
+            }
+        ],
+    }
+    validated_v2 = WebObjectiveListV1.model_validate({"objectives": [objective_v2]})
+    sse_state = {"result": validated_v1}
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(0, result={"decidable_requests": 0, "unread_notices": 0}),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [SimpleNamespace(session_key=session_key)],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx, **_kw: asyncio.sleep(0, result=sse_state["result"]),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+    auth_support = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth_support,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=0.0,
+        objectives_interval_seconds=0.0,
+        tasks_interval_seconds=0.0,
+    )
+    stream = await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+    resync_obj = stream.resync_payload()["objectives"][0]
+    assert resync_obj["root_session_key"] == session_key
+    assert len(resync_obj["measurements"][0]["points"]) == 1
+
+    sse_state["result"] = validated_v2
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    events = [ev for ev in stream.events_after(0) if ev.event_type == "objective.updated"]
+    assert len(events) == 1
+    assert events[0].data["action"] == "upserted"
+    assert len(events[0].data["objective"]["measurements"][0]["points"]) == 2
+    assert events[0].data["objective"]["root_session_key"] == session_key
+    assert events[0].data["objective"]["root_session_status"] == "active"
+    await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_web_objectives_root_thread_lookup_error_fails_closed_and_marks_sse_stale(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C39: Ownership lookup errors fail closed on HTTP reads and fail the objectives SSE probe without emitting false diffs."""
+
+    import sqlite3
+    from assistant_gateway.application.operational_control import (
+        GatewayOperationalControlApplication,
+        GatewayOperationalControlSettings,
+    )
+    from assistant_gateway.application.request_context import GatewayCommandPerson
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.website_application import GatewayRouteContextV1
+    from assistant_gateway.application.website_services import (
+        WebsiteOperationsApplication,
+        WebsiteSessionApplication,
+    )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        DOMAIN_OBJECTIVES,
+        WorkspaceEventBroker,
+    )
+    from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
+    from assistant_gateway.store import GatewayStateStore
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    _register_user(store, canonical_user_id="user_beta", display_name="User Beta", role="member")
+    repo = store.session_repository
+    authorizer = OwnershipPrivateResourceAuthorizer()
+
+    class _FakeIds:
+        def new_id(self, prefix: str) -> str:
+            return f"{prefix}_1"
+
+        def new_correlation_id(self) -> str:
+            return "corr_c39_1"
+
+    session_service = GatewaySessionService(
+        repository=repo,
+        id_generator=_FakeIds(),  # type: ignore[arg-type]
+        authorizer=authorizer,
+        team_id="team_alpha",
+    )
+
+    alice_key = "website:web-chat:alice-c39"
+    store.create_session(
+        session_key=alice_key,
+        conversation_id="conv_alice_c39",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    store.create_session(
+        session_key="website:web-chat:bob-c39",
+        conversation_id="conv_bob_c39",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_beta",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_beta",
+    )
+
+    wire_objectives = [
+        {
+            "objective_id": "obj_alice_c39",
+            "seen_version": "a" * 64,
+            "title": "Alice Objective",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_alice_c39",
+        },
+        {
+            "objective_id": "obj_bob_c39",
+            "seen_version": "b" * 64,
+            "title": "Foreign Ref Objective",
+            "desired_outcome": {"type": "inline", "text": "Goal"},
+            "status": "active",
+            "horizon": "finite",
+            "priority": "normal",
+            "updated_at": "2026-12-24T10:00:00.000Z",
+            "root_conversation_id": "conv_bob_c39",
+        },
+    ]
+
+    class _FakeTeamCommands:
+        async def request(
+            self,
+            command_name: str,
+            _body: dict[str, object],
+            *,
+            person_id: str,
+        ) -> dict[str, object]:
+            assert command_name == "objectives.list"
+            assert person_id == "user_alpha"
+            return {
+                "outcome": "ok",
+                "objectives": wire_objectives,
+                "total": len(wire_objectives),
+                "next_offset": None,
+            }
+
+    class _FakeRequestContext:
+        users_enabled = True
+
+        def canonical_user_id(self, route: object) -> str | None:
+            return getattr(route, "canonical_user_id", None)
+
+        def requester_presentation_for_session(
+            self, _session: object, route: object
+        ) -> object:
+            return SimpleNamespace(
+                canonical_user_id=getattr(route, "canonical_user_id", None),
+                display_name="User Alpha",
+                timezone="UTC",
+            )
+
+        def manager_principal(self, route: object) -> GatewayCommandPerson:
+            return GatewayCommandPerson(
+                canonical_user_id=str(getattr(route, "canonical_user_id", None) or "user_alpha"),
+                team_id="team_alpha",
+                roles=("member",),
+            )
+
+    ops = GatewayOperationalControlApplication(
+        settings=GatewayOperationalControlSettings(
+            response_route="web",
+            default_session_key=alice_key,
+            default_owner_canonical_user_id="user_alpha",
+        ),
+        sessions=session_service,
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        requests=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(manager_agent_id="manager_1"),  # type: ignore[arg-type]
+        id_generator=_FakeIds(),  # type: ignore[arg-type]
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        local_responses=SimpleNamespace(),  # type: ignore[arg-type]
+        private_authorizer=authorizer,
+    )
+    web_sessions = WebsiteSessionApplication(
+        sessions=session_service,
+        session_repository=repo,
+        delivery_repository=store.delivery_repository,
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        private_authorizer=authorizer,
+        manager_agent_id="manager_1",
+        team_id="team_alpha",
+        awaiting_reply_session_keys=lambda: frozenset(),
+        proactive_session_key="website:web-chat:updates",
+        clock=_FixedClock(),  # type: ignore[arg-type]
+        request_repository=store.request_repository,
+    )
+    web_ops = WebsiteOperationsApplication(
+        team=SimpleNamespace(
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            )
+        ),  # type: ignore[arg-type]
+        mcp=SimpleNamespace(),  # type: ignore[arg-type]
+        event_output=SimpleNamespace(),  # type: ignore[arg-type]
+        operational_controls=ops,
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        schedules=SimpleNamespace(),  # type: ignore[arg-type]
+        memory_operations=SimpleNamespace(),  # type: ignore[arg-type]
+        workspace_browser=SimpleNamespace(),  # type: ignore[arg-type]
+        sessions=web_sessions,
+    )
+
+    real_lookup = repo.get_session_by_conversation_id
+    db_locked = {"enabled": False}
+
+    def _flaky_lookup(conversation_id: str) -> object:
+        if db_locked["enabled"]:
+            raise sqlite3.OperationalError("database is locked")
+        return real_lookup(conversation_id)
+
+    monkeypatch.setattr(repo, "get_session_by_conversation_id", _flaky_lookup)
+
+    # 1. Baseline SSE refresh succeeds with Alice's real thread key and hides Bob's foreign conversation.
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(0, result={"decidable_requests": 0, "unread_notices": 0}),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [SimpleNamespace(session_key=alice_key)],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=web_ops,
+        transcripts=SimpleNamespace(),
+    )
+    auth_support = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth_support,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=0.0,
+        objectives_interval_seconds=0.0,
+        tasks_interval_seconds=0.0,
+    )
+    stream = await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+    snap_before = {o["objective_id"]: o for o in stream.resync_payload()["objectives"]}
+    assert snap_before["obj_alice_c39"]["root_session_key"] == alice_key
+    assert snap_before["obj_alice_c39"]["root_session_status"] == "active"
+    assert snap_before["obj_bob_c39"]["root_conversation_id"] is None
+    assert stream.resync_payload()["stale_domains"] == []
+
+    # 2. When lookup raises "database is locked":
+    #    (a) HTTP list_web_chat_objectives fails closed and never leaks an unchecked foreign conversation_id.
+    db_locked["enabled"] = True
+    ctx = GatewayRouteContextV1(
+        session_key=alice_key,
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id="user_alpha",
+    )
+    listed = await web_ops.list_web_chat_objectives(ctx)
+    by_id = {obj.objective_id: obj for obj in listed.objectives}
+    assert by_id["obj_bob_c39"].root_conversation_id is None
+    assert by_id["obj_bob_c39"].root_session_key is None
+    assert by_id["obj_bob_c39"].root_session_status is None
+    assert by_id["obj_alice_c39"].root_conversation_id is None
+    assert by_id["obj_alice_c39"].root_session_key is None
+    assert by_id["obj_alice_c39"].root_session_status is None
+
+    #    (b) SSE probe fails DOMAIN_OBJECTIVES so stale_domains records it, last good values stay,
+    #        and NO false objective.updated diff event is emitted!
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    resync_during_lock = stream.resync_payload()
+    assert DOMAIN_OBJECTIVES in resync_during_lock["stale_domains"]
+    snap_during_lock = {o["objective_id"]: o for o in resync_during_lock["objectives"]}
+    assert snap_during_lock["obj_alice_c39"]["root_session_key"] == alice_key
+    assert snap_during_lock["obj_alice_c39"]["root_session_status"] == "active"
+    assert [ev for ev in stream.events_after(0) if ev.event_type == "objective.updated"] == []
+
+    # 3. Once DB recovers, stale_domains clears and still no spurious diff is emitted.
+    db_locked["enabled"] = False
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    assert DOMAIN_OBJECTIVES not in stream.resync_payload()["stale_domains"]
+    assert [ev for ev in stream.events_after(0) if ev.event_type == "objective.updated"] == []
+    await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_event_journal_byte_limit_eviction_and_cursor_reset_at_full_objective_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C04/C37: Event journal stays under MAX_STATE_EVENT_BYTES_PER_USER at full Objective limits, resets evicted cursors, and replays recent cursors."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from assistant_gateway.application.operational_control import _hydrate_objective_item
+    from assistant_gateway.application.website_application import (
+        WebObjectiveListV1,
+        WebObjectiveV1,
+    )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        MAX_STATE_EVENT_BYTES_PER_USER,
+        UserEventStream,
+        WorkspaceCursorResetRequired,
+        WorkspaceEventBroker,
+        format_workspace_cursor,
+        stream_workspace_events,
+    )
+    from custom_messages.records.objectives import (
+        MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS,
+        MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS,
+        MAX_OBJECTIVE_MEASUREMENT_POINTS,
+        MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS,
+        MAX_OBJECTIVE_MEASUREMENTS,
+        MAX_OBJECTIVE_NEED_WHAT_CHARS,
+        MAX_OBJECTIVE_NEEDS,
+        MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS,
+        MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS,
+        MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS,
+        MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS,
+        MAX_OBJECTIVE_PROPOSAL_OPTIONS,
+        MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS,
+        MAX_OBJECTIVE_PROPOSALS,
+    )
+
+    # Build one Objective filled to EVERY schema limit and pass it through real hydration + WebObjectiveV1.
+    def _full_limit_wire_objective(revision: int) -> dict[str, object]:
+        return {
+            "objective_id": "obj_full_limits",
+            "seen_version": f"{revision:064x}",
+            "title": f"Full Limit Objective rev {revision}",
+            "desired_outcome": {"type": "inline", "text": "Stress test journal bounds."},
+            "status": "active",
+            "horizon": "long_horizon",
+            "priority": "high",
+            "updated_at": "2026-12-24T12:00:00.000Z",
+            "created_at": "2026-12-01T00:00:00.000Z",
+            "root_conversation_id": "conv_full_1",
+            "target_date": "2027-12-31",
+            "needs": [
+                {
+                    "need_id": f"need_{i:02d}",
+                    "from_objective_id": f"obj_dep_{i:02d}",
+                    "what": ("N" * (MAX_OBJECTIVE_NEED_WHAT_CHARS - 6)) + f"_{i:02d}_{revision:02d}",
+                    "needed_by": "2027-06-01",
+                    "state": "open",
+                    "updated_at": "2026-12-24T12:00:00.000Z",
+                }
+                for i in range(MAX_OBJECTIVE_NEEDS)
+            ],
+            "measurements": [
+                {
+                    "measurement_id": f"meas_{m:02d}",
+                    "name": ("M" * (MAX_OBJECTIVE_MEASUREMENT_NAME_CHARS - 4)) + f"_{m:02d}",
+                    "unit": "U" * MAX_OBJECTIVE_MEASUREMENT_UNIT_CHARS,
+                    "target": "999.25",
+                    "better_direction": "higher",
+                    "points": [
+                        {
+                            "date": f"2026-{(d // 28) + 1:02d}-{(d % 28) + 1:02d}",
+                            "value": f"{d + revision}.5",
+                            "note": ("P" * (MAX_OBJECTIVE_MEASUREMENT_NOTE_CHARS - 6)) + f"_{d:02d}_{revision:02d}",
+                        }
+                        for d in range(MAX_OBJECTIVE_MEASUREMENT_POINTS)
+                    ],
+                    "updated_at": "2026-12-24T12:00:00.000Z",
+                }
+                for m in range(MAX_OBJECTIVE_MEASUREMENTS)
+            ],
+            "proposals": [
+                {
+                    "proposal_id": f"prop_{p:02d}",
+                    "question": ("Q" * (MAX_OBJECTIVE_PROPOSAL_QUESTION_CHARS - 6)) + f"_{p:02d}_{revision:02d}",
+                    "options": [
+                        {
+                            "option_id": f"opt_{o}",
+                            "label": ("L" * (MAX_OBJECTIVE_PROPOSAL_OPTION_LABEL_CHARS - 2)) + f"_{o}",
+                            "cost": "C" * MAX_OBJECTIVE_PROPOSAL_OPTION_COST_CHARS,
+                            "consequence": "K" * MAX_OBJECTIVE_PROPOSAL_OPTION_CONSEQUENCE_CHARS,
+                        }
+                        for o in range(MAX_OBJECTIVE_PROPOSAL_OPTIONS)
+                    ],
+                    "recommended_option_id": "opt_0",
+                    "state": "answered" if p == 0 else "open",
+                    "chosen_option_id": "opt_0" if p == 0 else None,
+                    "answer_summary": ("A" * MAX_OBJECTIVE_PROPOSAL_ANSWER_SUMMARY_CHARS) if p == 0 else None,
+                    "created_at": "2026-12-24T12:00:00.000Z",
+                    "updated_at": "2026-12-24T12:00:00.000Z",
+                }
+                for p in range(MAX_OBJECTIVE_PROPOSALS)
+            ],
+            "available_actions": ["pause", "stop", "abandon", "delete"],
+        }
+
+    async def _to_web_objective_list(revision: int) -> WebObjectiveListV1:
+        view = await _hydrate_objective_item(_full_limit_wire_objective(revision), blobs=None)
+        obj = WebObjectiveV1.model_validate(
+            {
+                "objective_id": view.objective_id,
+                "record_digest": view.record_digest,
+                "title": view.title,
+                "desired_outcome": view.desired_outcome,
+                "status": view.status,
+                "horizon": view.horizon,
+                "priority": view.priority,
+                "created_at": view.created_at,
+                "root_conversation_id": view.root_conversation_id,
+                "root_session_key": "website:web-chat:alpha-full",
+                "root_session_status": "active",
+                "target_date": view.target_date,
+                "needs": [
+                    {
+                        "need_id": n.need_id,
+                        "from_objective_id": n.from_objective_id,
+                        "what": n.what,
+                        "needed_by": n.needed_by,
+                        "state": n.state,
+                        "updated_at": n.updated_at,
+                        "target_missing": n.target_missing,
+                    }
+                    for n in view.needs
+                ],
+                "measurements": [
+                    {
+                        "measurement_id": m.measurement_id,
+                        "name": m.name,
+                        "unit": m.unit,
+                        "target": m.target,
+                        "better_direction": m.better_direction,
+                        "points": [
+                            {"date": pt.date, "value": pt.value, "note": pt.note}
+                            for pt in m.points
+                        ],
+                        "updated_at": m.updated_at,
+                    }
+                    for m in view.measurements
+                ],
+                "proposals": [
+                    {
+                        "proposal_id": pr.proposal_id,
+                        "question": pr.question,
+                        "options": [
+                            {
+                                "option_id": opt.option_id,
+                                "label": opt.label,
+                                "cost": opt.cost,
+                                "consequence": opt.consequence,
+                            }
+                            for opt in pr.options
+                        ],
+                        "recommended_option_id": pr.recommended_option_id,
+                        "state": pr.state,
+                        "chosen_option_id": pr.chosen_option_id,
+                        "answer_summary": pr.answer_summary,
+                        "created_at": pr.created_at,
+                        "updated_at": pr.updated_at,
+                    }
+                    for pr in view.proposals
+                ],
+                "updated_at": view.updated_at,
+                "available_actions": list(view.available_actions),
+            }
+        )
+        return WebObjectiveListV1(objectives=(obj,))
+
+    # Build a small HTTP SSE harness backed by WorkspaceEventBroker at its default byte limit.
+    from aiohttp import web
+    from assistant_gateway.application.website_services import (
+        WebsiteTranscriptApplication,
+    )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
+        WorkspaceSessionStore,
+    )
+    from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
+    from assistant_gateway.store import GatewayStateStore
+    from tests.test_gateway_transcript import _service as _transcript_service
+
+    store = GatewayStateStore(str(tmp_path / "c37_gateway.db"))
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    store.create_session(
+        session_key="website:web-chat:alpha-full",
+        conversation_id="conv_full_1",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    web_transcripts = WebsiteTranscriptApplication(
+        credential_actions=lambda _owner: (),
+        transcript=_transcript_service(store),
+        session_repository=store.session_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_test",
+    )
+    baseline_list = await _to_web_objective_list(0)
+    # Confirm one full-limit Objective is large (~190+ KB serialized).
+    single_json_bytes = len(
+        json.dumps(
+            baseline_list.objectives[0].model_dump(mode="json"),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    assert single_json_bytes > 150_000
+
+    sse_state = {"result": baseline_list}
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(0, result={"decidable_requests": 0, "unread_notices": 0}),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [SimpleNamespace(session_key="website:web-chat:alpha-full")],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx, **_kw: asyncio.sleep(0, result=sse_state["result"]),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=web_transcripts,
+    )
+    session_store = WorkspaceSessionStore(ttl_seconds=600)
+    token_alpha, _ = session_store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id="tok_alpha",
+    )
+    auth_support = WorkspaceAuthSupport(
+        application=fake_app,  # type: ignore[arg-type]
+        sessions=session_store,
+    )
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth_support,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=0.0,
+        objectives_interval_seconds=0.0,
+        tasks_interval_seconds=0.0,
+    )
+
+    stream = await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+    # Emit 15 full-limit Objective changes (~3 MB total raw JSON, well above the 1 MiB cap).
+    for rev in range(1, 16):
+        sse_state["result"] = await _to_web_objective_list(rev)
+        await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+        assert stream.retained_bytes <= MAX_STATE_EVENT_BYTES_PER_USER
+        assert stream.retained_bytes == sum(ev.size_bytes for ev in stream._events)
+
+    assert stream.latest_state_seq == 15
+    assert stream.oldest_retained_seq > 1
+    assert len(stream._events) < 15
+
+    # Old evicted cursor raises WorkspaceCursorResetRequired; recent cursor still replays.
+    with pytest.raises(WorkspaceCursorResetRequired):
+        stream.events_after(0)
+    with pytest.raises(WorkspaceCursorResetRequired):
+        stream.events_after(stream.oldest_retained_seq - 2)
+
+    recent_seq = stream.oldest_retained_seq - 1
+    replayed = stream.events_after(recent_seq)
+    assert len(replayed) == (stream.latest_state_seq - recent_seq)
+    assert replayed[-1].state_seq == 15
+    assert replayed[-1].data["objective"]["title"] == "Full Limit Objective rev 15"
+
+    # Also verify over HTTP SSE: evicted cursor -> cursor_reset_required; recent cursor -> objective.updated replay.
+    async def _stream_handler(req: web.Request) -> web.StreamResponse:
+        return await stream_workspace_events(req, auth=auth_support, broker=broker)
+
+    app = web.Application()
+    app.router.add_get("/api/workspace/events/stream", _stream_handler)
+    headers = {"Authorization": f"Bearer {token_alpha}"}
+    tc = web_transcripts.snapshot_cursor()
+    evicted_cursor = format_workspace_cursor(
+        stream_id=stream.stream_id,
+        state_seq=0,
+        transcript_cursor=tc,
+    )
+    recent_cursor = format_workspace_cursor(
+        stream_id=stream.stream_id,
+        state_seq=stream.latest_state_seq - 1,
+        transcript_cursor=tc,
+    )
+
+    async with TestClient(TestServer(app)) as client:
+        stale_resp = await client.get(
+            "/api/workspace/events/stream",
+            headers=headers,
+            params={"after": evicted_cursor},
+        )
+        _sid, stype, spayload = await _read_sse_event(stale_resp)
+        assert stype == "cursor_reset_required"
+        assert "current_cursor" in spayload
+        stale_resp.close()
+
+        recent_resp = await client.get(
+            "/api/workspace/events/stream",
+            headers=headers,
+            params={"after": recent_cursor},
+        )
+        _rid, rtype, rpayload = await _read_sse_event(recent_resp)
+        assert rtype == "objective.updated"
+        assert rpayload["state_seq"] == 15
+        assert rpayload["data"]["objective"]["title"] == "Full Limit Objective rev 15"  # type: ignore[index]
+        recent_resp.close()
+
+    # Single event larger than max_event_bytes is still retained as the newest entry.
+    tiny_stream = UserEventStream("user_tiny", max_events=10, max_event_bytes=128)
+    tiny_stream._append_locked("objective.updated", {"payload": "x" * 1000})
+    assert len(tiny_stream._events) == 1
+    assert tiny_stream.oldest_retained_seq == 1
+    assert len(tiny_stream.events_after(0)) == 1
+    tiny_stream._append_locked("objective.updated", {"payload": "y" * 1000})
+    assert len(tiny_stream._events) == 1
+    assert tiny_stream.oldest_retained_seq == 2
+    with pytest.raises(WorkspaceCursorResetRequired):
+        tiny_stream.events_after(0)
+    assert [ev.state_seq for ev in tiny_stream.events_after(1)] == [2]
+
+    await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_event_stream_large_single_refresh_over_1mib_delivers_all_updates_without_reset(
+    tmp_path: Path,
+) -> None:
+    """Verify C40: one refresh changing >1 MiB of Objectives delivers every update to a connected reader without reset, and a later change trims back under the limit."""
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from assistant_gateway.application.website_application import (
+        WebObjectiveListV1,
+        WebObjectiveMeasurementPointV1,
+        WebObjectiveMeasurementV1,
+        WebObjectiveV1,
+    )
+    from assistant_gateway.application.website_services import (
+        WebsiteTranscriptApplication,
+    )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
+        WorkspaceSessionStore,
+    )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        MAX_STATE_EVENT_BYTES_PER_USER,
+        WorkspaceEventBroker,
+        stream_workspace_events,
+    )
+    from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
+    from tests.test_gateway_transcript import _service as _transcript_service
+
+    store = GatewayStateStore(str(tmp_path / "c40_gateway.db"))
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    store.create_session(
+        session_key="website:web-chat:alpha-shared",
+        conversation_id="conv_shared_1",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    web_transcripts = WebsiteTranscriptApplication(
+        credential_actions=lambda _owner: (),
+        transcript=_transcript_service(store),
+        session_repository=store.session_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_test",
+    )
+
+    # Build 12 Objectives of ~110 KB each (~1.32 MiB total when all change in one refresh).
+    def _make_objectives(*, root_status: str, suffix: str) -> WebObjectiveListV1:
+        items: list[WebObjectiveV1] = []
+        for idx in range(12):
+            measurements = tuple(
+                WebObjectiveMeasurementV1(
+                    measurement_id=f"m_{idx}_{m}",
+                    name=f"Metric {idx}-{m}",
+                    unit="ms",
+                    target=10.0,
+                    better_direction="lower",
+                    points=tuple(
+                        WebObjectiveMeasurementPointV1(
+                            date=f"2026-{(p // 28) + 1:02d}-{(p % 28) + 1:02d}",
+                            value=float(p),
+                            note=f"Note {idx}-{m}-{p} " + ("x" * 60),
+                        )
+                        for p in range(60)
+                    ),
+                    updated_at="2026-12-25T00:00:00Z",
+                )
+                for m in range(12)
+            )
+            items.append(
+                WebObjectiveV1(
+                    objective_id=f"obj_big_{idx:02d}",
+                    record_digest=f"{idx:02x}" * 32,
+                    title=f"Big Objective {idx} {suffix}",
+                    desired_outcome="Track large refresh without dropping connected readers.",
+                    status="active",
+                    horizon="finite",
+                    priority="normal",
+                    root_conversation_id="conv_shared_1",
+                    root_session_key="website:web-chat:alpha-shared",
+                    root_session_status=root_status,
+                    measurements=measurements,
+                    updated_at="2026-12-25T00:00:00Z",
+                    available_actions=("pause",),
+                )
+            )
+        return WebObjectiveListV1(objectives=tuple(items))
+
+    baseline = _make_objectives(root_status="active", suffix="v0")
+    total_batch_bytes = sum(
+        len(json.dumps(obj.model_dump(mode="json"), separators=(",", ":")).encode("utf-8"))
+        for obj in baseline.objectives
+    )
+    assert total_batch_bytes > MAX_STATE_EVENT_BYTES_PER_USER
+
+    sse_state: dict[str, object] = {
+        "objectives": baseline,
+        "threads_revision": "rev0",
+    }
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(0, result={"decidable_requests": 0, "unread_notices": 0}),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [
+                SimpleNamespace(session_key="website:web-chat:alpha-shared")
+            ],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": sse_state["threads_revision"],
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx, **_kw: asyncio.sleep(
+                0, result=sse_state["objectives"]
+            ),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=web_transcripts,
+    )
+    session_store = WorkspaceSessionStore(ttl_seconds=600)
+    token_alpha, _ = session_store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id="tok_alpha",
+    )
+    auth_support = WorkspaceAuthSupport(
+        application=fake_app,  # type: ignore[arg-type]
+        sessions=session_store,
+    )
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth_support,
+        poll_interval_seconds=0.05,
+        thread_status_interval_seconds=60.0,
+        inbox_interval_seconds=60.0,
+        objectives_interval_seconds=60.0,
+        tasks_interval_seconds=60.0,
+    )
+
+    async def _stream_handler(req: web.Request) -> web.StreamResponse:
+        return await stream_workspace_events(req, auth=auth_support, broker=broker)
+
+    app = web.Application()
+    app.router.add_get("/api/workspace/events/stream", _stream_handler)
+    headers = {"Authorization": f"Bearer {token_alpha}"}
+
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.get("/api/workspace/events/stream", headers=headers)
+        assert resp.status == 200
+        _rid, ready_type, _ready_payload = await _read_sse_event(resp)
+        assert ready_type == "ready"
+
+        # 1. Single refresh changes thread_status + all 12 Objectives (> 1 MiB) at once.
+        sse_state["threads_revision"] = "rev1"
+        sse_state["objectives"] = _make_objectives(root_status="archived", suffix="v1")
+        broker.notify("user_alpha")
+
+        received_types: list[str] = []
+        received_objective_ids: list[str] = []
+        for _ in range(13):
+            _eid, etype, epayload = await asyncio.wait_for(
+                _read_sse_event(resp), timeout=5.0
+            )
+            assert etype != "cursor_reset_required"
+            received_types.append(etype)
+            if etype == "objective.updated":
+                data = epayload["data"]
+                assert isinstance(data, dict)
+                obj_payload = data["objective"]
+                assert obj_payload["root_session_status"] == "archived"
+                received_objective_ids.append(obj_payload["objective_id"])
+
+        assert received_types[0] == "thread.status"
+        assert sorted(received_objective_ids) == [f"obj_big_{i:02d}" for i in range(12)]
+        stream = broker.stream_for("user_alpha")
+        assert stream.retained_bytes > MAX_STATE_EVENT_BYTES_PER_USER
+
+        # 2. A further small change evicts older events from Refresh 1 back under 1 MiB.
+        sse_state["threads_revision"] = "rev2"
+        broker.notify("user_alpha")
+        _eid2, etype2, _epayload2 = await asyncio.wait_for(
+            _read_sse_event(resp), timeout=5.0
+        )
+        assert etype2 == "thread.status"
+        assert stream.retained_bytes <= MAX_STATE_EVENT_BYTES_PER_USER
+        assert stream.retained_bytes == sum(ev.size_bytes for ev in stream._events)
+
+        # 3. Another >1 MiB refresh evicts all older events and keeps only the newest refresh.
+        sse_state["objectives"] = _make_objectives(root_status="active", suffix="v2")
+        broker.notify("user_alpha")
+        v2_ids: list[str] = []
+        for _ in range(12):
+            _eid3, etype3, epayload3 = await asyncio.wait_for(
+                _read_sse_event(resp), timeout=5.0
+            )
+            assert etype3 == "objective.updated"
+            v2_ids.append(epayload3["data"]["objective"]["objective_id"])  # type: ignore[index]
+        assert sorted(v2_ids) == [f"obj_big_{i:02d}" for i in range(12)]
+        assert len(stream._events) == 12
+        assert all(ev.data["objective"]["title"].endswith("v2") for ev in stream._events)
+
+        resp.close()
+
+    await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_auth_and_session_include_capabilities_object(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Lead 0003 & 0004: POST /api/workspace/auth and GET /api/workspace/session return capabilities."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    tok_alpha = h["tok_alpha"]
+
+    expected_capabilities = {
+        "thread_rename": True,
+        "thread_archive": True,
+        "thread_restore": True,
+        "thread_pin": True,
+        "thread_live_progress": True,
+        "attachment_download": True,
+        "objective_tracking": True,
+        "thread_archived_list": True,
+    }
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        auth_resp = await client.post(
+            "/api/workspace/auth",
+            json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+        )
+        assert auth_resp.status == 200
+        auth_body = await auth_resp.json()
+        assert auth_body["capabilities"] == expected_capabilities
+
+        sess_resp = await client.get(
+            "/api/workspace/session",
+            headers={"Authorization": f"Bearer {auth_body['access_token']}"},
+        )
+        assert sess_resp.status == 200
+        sess_body = await sess_resp.json()
+        assert sess_body["capabilities"] == expected_capabilities
+
+
+@pytest.mark.asyncio
+async def test_workspace_thread_rename_pin_archive_restore_and_archived_list_http(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Plan Unit 5 + Lead 0004 + C05 + A6 across thread controls, archived list pagination, and isolation."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from assistant_gateway.application.person_maintenance import (
+        person_maintenance_session_key,
+    )
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    # Seed Alpha's Telegram thread (non-Web-Chat), Beta's archived thread, a locked saved Ask thread,
+    # and an empty archived delivery thread to verify strict filtering and isolation.
+    tg_key = "telegram:chat_alpha_tg"
+    store.create_session(
+        session_key=tg_key,
+        conversation_id="conv_tg_alpha",
+        manager_agent_id="manager_1",
+        channel_name="telegram",
+        user_id="user_alpha",
+        chat_id="chat_alpha_tg",
+        owner_canonical_user_id="user_alpha",
+    )
+    store.session_repository.set_session_status(tg_key, "archived")
+
+    saved_ask_key = "website:web-chat:alpha-saved-ask"
+    store.create_session(
+        session_key=saved_ask_key,
+        conversation_id="conv_saved_ask",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+        session_alias="Ask · Knowledge · Saved",
+    )
+    store.session_repository.lock_saved_ask_session(
+        saved_ask_key,
+        saved_knowledge_page="personal/ask-20261225-saved",
+        expected_last_session_sequence=0,
+    )
+
+    empty_delivery_key = person_maintenance_session_key("user_alpha")
+    store.create_session(
+        session_key=empty_delivery_key,
+        conversation_id="conv_maint_empty",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    store.session_repository.set_session_status(empty_delivery_key, "archived")
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        bearer_b = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_beta.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        headers_b = {"Authorization": f"Bearer {bearer_b}"}
+
+        # Create 4 Web Chat threads for Alpha and 1 for Beta.
+        alpha_keys: list[str] = []
+        alpha_convs: list[str] = []
+        for idx in range(4):
+            created = await client.post("/api/workspace/sessions", headers=headers_a)
+            assert created.status == 201
+            sess = (await created.json())["session"]
+            alpha_keys.append(sess["session_key"])
+            alpha_convs.append(sess["conversation_id"])
+
+        beta_created = await client.post("/api/workspace/sessions", headers=headers_b)
+        assert beta_created.status == 201
+        beta_key = (await beta_created.json())["session"]["session_key"]
+
+        # 1. PATCH rename (session_alias and title), pin/unpin, snooze/dismiss/restore placement, parallel_thread.
+        ren = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"session_alias": "Launch Plan"},
+        )
+        assert ren.status == 200
+        assert (await ren.json())["session_alias"] == "Launch Plan"
+
+        ren_title = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[1]}",
+            headers=headers_a,
+            json={"title": "Q1 Metrics"},
+        )
+        assert ren_title.status == 200
+        assert (await ren_title.json())["session_alias"] == "Q1 Metrics"
+
+        # Duplicate alias -> 409; reserved Ask prefix -> 400; multiple changes at once -> 400.
+        dup_ren = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[2]}",
+            headers=headers_a,
+            json={"session_alias": "Launch Plan"},
+        )
+        assert dup_ren.status == 409
+        assert (await dup_ren.json())["code"] == "conflict"
+
+        multi_patch = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"title": "Other", "thread_action": "pin"},
+        )
+        assert multi_patch.status == 400
+        assert (await multi_patch.json())["code"] == "bad_request"
+
+        pin = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"thread_action": "pin"},
+        )
+        assert pin.status == 200
+        assert (await pin.json())["thread_action"] == "pin"
+
+        unpin = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"thread_action": "unpin"},
+        )
+        assert unpin.status == 200
+
+        dismiss = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"thread_action": "dismiss", "seen_sequence": 0},
+        )
+        assert dismiss.status == 200
+
+        restore_place = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"thread_action": "restore"},
+        )
+        assert restore_place.status == 200
+
+        # F12: Exercise snooze and clear_woke through the workspace PATCH route, and verify
+        # archiving a dismissed thread and a snoozed thread then restoring each clears hidden state.
+        from datetime import timezone as _tz
+
+        snooze_target = (datetime.now(_tz.utc) + timedelta(days=7)).isoformat()
+        snooze_resp = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={
+                "thread_action": "snooze",
+                "snooze_until": snooze_target,
+                "seen_sequence": 0,
+            },
+        )
+        assert snooze_resp.status == 200
+        clear_woke_resp = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"thread_action": "clear_woke"},
+        )
+        assert clear_woke_resp.status == 200
+
+        # Dismiss alpha_keys[0] and snooze alpha_keys[1], archive both, then restore both.
+        assert (
+            await client.patch(
+                f"/api/workspace/sessions/{alpha_keys[0]}",
+                headers=headers_a,
+                json={"thread_action": "dismiss", "seen_sequence": 0},
+            )
+        ).status == 200
+        assert (
+            await client.patch(
+                f"/api/workspace/sessions/{alpha_keys[1]}",
+                headers=headers_a,
+                json={
+                    "thread_action": "snooze",
+                    "snooze_until": snooze_target,
+                    "seen_sequence": 0,
+                },
+            )
+        ).status == 200
+        before_arch = {
+            row["session_key"]: row
+            for row in (
+                await (await client.get("/api/workspace/sessions", headers=headers_a)).json()
+            )["sessions"]
+        }
+        assert before_arch[alpha_keys[0]]["list_state"] == "dismissed"
+        assert before_arch[alpha_keys[1]]["list_state"] == "snoozed"
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[0]}/archive", headers=headers_a)
+        ).status == 200
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[1]}/archive", headers=headers_a)
+        ).status == 200
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[0]}/restore", headers=headers_a)
+        ).status == 200
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[1]}/restore", headers=headers_a)
+        ).status == 200
+        active_after_restore = (
+            await (await client.get("/api/workspace/sessions", headers=headers_a)).json()
+        )["sessions"]
+        by_key = {row["session_key"]: row for row in active_after_restore}
+        assert by_key[alpha_keys[0]]["list_state"] is None
+        assert by_key[alpha_keys[1]]["list_state"] is None
+
+        # F12: A PATCH rename wakes an open SSE stream promptly (with polling disabled)
+        # and emits a thread.status frame with an updated threads_revision.
+        prev_poll = website.workspace_api.broker.poll_interval_seconds
+        prev_intervals = dict(website.workspace_api.broker._domain_intervals)
+        website.workspace_api.broker.poll_interval_seconds = 60.0
+        website.workspace_api.broker._domain_intervals = {k: 60.0 for k in prev_intervals}
+        try:
+            async with client.get("/api/workspace/events/stream", headers=headers_a) as sse_resp:
+                ready_ev = await _read_sse_event(sse_resp)
+                assert ready_ev[1] == "ready"
+                wake_ren = await client.patch(
+                    f"/api/workspace/sessions/{alpha_keys[0]}",
+                    headers=headers_a,
+                    json={"session_alias": "Launch Plan Live"},
+                )
+                assert wake_ren.status == 200
+                status_ev = await asyncio.wait_for(_read_sse_event(sse_resp), timeout=3.0)
+                assert status_ev[1] == "thread.status"
+                assert status_ev[2]["data"]["threads_revision"]
+                sse_resp.close()
+        finally:
+            website.workspace_api.broker.poll_interval_seconds = prev_poll
+            website.workspace_api.broker._domain_intervals = prev_intervals
+            await website.workspace_api.broker.close()
+        await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"session_alias": "Launch Plan"},
+        )
+
+        par = await client.patch(
+            f"/api/workspace/sessions/{alpha_keys[0]}",
+            headers=headers_a,
+            json={"parallel_thread": False, "conversation_id": alpha_convs[0]},
+        )
+        assert par.status == 200
+        assert (await par.json())["parallel_thread"] is False
+
+        # Isolation on PATCH: Beta cannot touch Alpha's thread; Alpha cannot touch Telegram or saved Ask.
+        assert (
+            await client.patch(
+                f"/api/workspace/sessions/{alpha_keys[0]}",
+                headers=headers_b,
+                json={"title": "Hijacked"},
+            )
+        ).status == 404
+        assert (
+            await client.patch(
+                f"/api/workspace/sessions/{tg_key}",
+                headers=headers_a,
+                json={"title": "Telegram"},
+            )
+        ).status == 404
+        saved_patch = await client.patch(
+            f"/api/workspace/sessions/{saved_ask_key}",
+            headers=headers_a,
+            json={"title": "Unlock"},
+        )
+        assert saved_patch.status == 409
+        saved_patch_body = await saved_patch.json()
+        assert saved_patch_body["code"] == "thread_saved"
+        assert saved_patch_body["saved_knowledge_page"] == "personal/ask-20261225-saved"
+
+        # 2. Archive 3 of Alpha's threads in order and Beta's thread.
+        for key in alpha_keys[:3]:
+            arch = await client.post(
+                f"/api/workspace/sessions/{key}/archive",
+                headers=headers_a,
+            )
+            assert arch.status == 200
+            assert (await arch.json()) == {"status": "ok"}
+        assert (
+            await client.post(f"/api/workspace/sessions/{beta_key}/archive", headers=headers_b)
+        ).status == 200
+
+        # Isolation on archive: Beta gets 404 on Alpha's thread; Alpha gets 404 on Telegram; 409 on saved Ask.
+        assert (
+            await client.post(f"/api/workspace/sessions/{alpha_keys[3]}/archive", headers=headers_b)
+        ).status == 404
+        assert (
+            await client.post(f"/api/workspace/sessions/{tg_key}/archive", headers=headers_a)
+        ).status == 404
+        saved_arch = await client.post(
+            f"/api/workspace/sessions/{saved_ask_key}/archive", headers=headers_a
+        )
+        assert saved_arch.status == 409
+        assert (await saved_arch.json())["code"] == "thread_saved"
+
+        # 3. Default GET /api/workspace/sessions keeps archived_sessions (saved Ask only) and active thread only.
+        default_resp = await client.get("/api/workspace/sessions", headers=headers_a)
+        assert default_resp.status == 200
+        default_body = await default_resp.json()
+        assert [s["session_key"] for s in default_body["sessions"]] == [alpha_keys[3]]
+        assert [s["session_key"] for s in default_body["archived_sessions"]] == [saved_ask_key]
+        assert default_body["truncated"] is False
+        active_row_keys = set(default_body["sessions"][0].keys())
+
+        # 4. GET /api/workspace/sessions?view=archived returns ordinary archived threads newest first,
+        # in the exact same row shape, paginated via next_before, excluding saved Ask, Telegram, Beta, and empty delivery.
+        page1 = await client.get(
+            "/api/workspace/sessions?view=archived&limit=2",
+            headers=headers_a,
+        )
+        assert page1.status == 200
+        page1_body = await page1.json()
+        assert len(page1_body["sessions"]) == 2
+        assert page1_body["next_before"] is not None
+        assert page1_body["truncated"] is True
+        assert set(page1_body["sessions"][0].keys()) == active_row_keys
+
+        page2 = await client.get(
+            f"/api/workspace/sessions?view=archived&limit=2&before={page1_body['next_before']}",
+            headers=headers_a,
+        )
+        assert page2.status == 200
+        page2_body = await page2.json()
+        assert len(page2_body["sessions"]) == 1
+        assert page2_body["next_before"] is None
+        assert page2_body["truncated"] is False
+
+        all_archived_keys = [
+            s["session_key"] for s in page1_body["sessions"] + page2_body["sessions"]
+        ]
+        # Newest-archived first (reverse of archive order).
+        assert all_archived_keys == list(reversed(alpha_keys[:3]))
+        assert saved_ask_key not in all_archived_keys
+        assert tg_key not in all_archived_keys
+        assert beta_key not in all_archived_keys
+        assert empty_delivery_key not in all_archived_keys
+        assert alpha_keys[3] not in all_archived_keys
+
+        # Beta sees only Beta's archived thread.
+        beta_arch = await (
+            await client.get("/api/workspace/sessions?view=archived", headers=headers_b)
+        ).json()
+        assert [s["session_key"] for s in beta_arch["sessions"]] == [beta_key]
+        assert beta_arch["next_before"] is None
+        assert beta_arch["truncated"] is False
+
+        # Invalid view / before (including lone surrogates) / limit return 400 bad_request.
+        import base64
+
+        surrogate_updated_cursor = (
+            base64.urlsafe_b64encode(
+                b'{"kind":"archived_threads","session_key":"s1","updated_at":"\\ud800","v":1}'
+            )
+            .decode("ascii")
+            .rstrip("=")
+        )
+        surrogate_session_cursor = (
+            base64.urlsafe_b64encode(
+                b'{"kind":"archived_threads","session_key":"\\ud800","updated_at":"2026-12-25T00:00:00Z","v":1}'
+            )
+            .decode("ascii")
+            .rstrip("=")
+        )
+        for bad_url in (
+            "/api/workspace/sessions?view=bogus",
+            "/api/workspace/sessions?view=archived&before=not-valid-base64!!!",
+            f"/api/workspace/sessions?view=archived&before={surrogate_updated_cursor}",
+            f"/api/workspace/sessions?view=archived&before={surrogate_session_cursor}",
+            "/api/workspace/sessions?view=archived&limit=0",
+            "/api/workspace/sessions?view=archived&limit=abc",
+        ):
+            bad_resp = await client.get(bad_url, headers=headers_a)
+            assert bad_resp.status == 400
+            assert (await bad_resp.json())["code"] == "bad_request"
+
+        # 5. Restore an archived thread: idempotent, moves back to active list, accepts chat again.
+        restored = await client.post(
+            f"/api/workspace/sessions/{alpha_keys[0]}/restore",
+            headers=headers_a,
+        )
+        assert restored.status == 200
+        assert (await restored.json()) == {"status": "ok"}
+
+        # Idempotent when already active.
+        restored_again = await client.post(
+            f"/api/workspace/sessions/{alpha_keys[0]}/restore",
+            headers=headers_a,
+        )
+        assert restored_again.status == 200
+
+        # Active list now has alpha_keys[0] and alpha_keys[3]; archived list has only alpha_keys[1], alpha_keys[2].
+        after_active = await (
+            await client.get("/api/workspace/sessions", headers=headers_a)
+        ).json()
+        assert set(s["session_key"] for s in after_active["sessions"]) == {
+            alpha_keys[0],
+            alpha_keys[3],
+        }
+        after_archived = await (
+            await client.get("/api/workspace/sessions?view=archived", headers=headers_a)
+        ).json()
+        assert set(s["session_key"] for s in after_archived["sessions"]) == {
+            alpha_keys[1],
+            alpha_keys[2],
+        }
+
+        # Restored thread can receive chat messages again.
+        chat_resp = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_id": alpha_keys[0],
+                "client_request_id": "req-after-restore-1",
+                "message": "Back in action",
+            },
+        )
+        assert chat_resp.status == 200
+
+        # Restore refuses saved Ask with 409 thread_saved, foreign thread with 404, Telegram with 404.
+        saved_restore = await client.post(
+            f"/api/workspace/sessions/{saved_ask_key}/restore",
+            headers=headers_a,
+        )
+        assert saved_restore.status == 409
+        saved_restore_body = await saved_restore.json()
+        assert saved_restore_body["code"] == "thread_saved"
+        assert saved_restore_body["saved_knowledge_page"] == "personal/ask-20261225-saved"
+
+        assert (
+            await client.post(
+                f"/api/workspace/sessions/{alpha_keys[1]}/restore",
+                headers=headers_b,
+            )
+        ).status == 404
+        assert (
+            await client.post(
+                f"/api/workspace/sessions/{tg_key}/restore",
+                headers=headers_a,
+            )
+        ).status == 404
+
+
+@pytest.mark.asyncio
+async def test_workspace_sessions_default_list_sets_truncated_when_over_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GET /api/workspace/sessions always sends truncated (true when more threads exist past 100, false otherwise)."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from assistant_gateway.application.person_maintenance import (
+        person_maintenance_session_key,
+    )
+    from assistant_gateway.application.website_application import (
+        WEB_CHAT_THREAD_LIST_LIMIT,
+    )
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    config = h["config"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+
+    keys: list[str] = []
+    for idx in range(WEB_CHAT_THREAD_LIST_LIMIT + 1):
+        key = f"website:web-chat:alpha-bulk-{idx:03d}"
+        store.create_session(
+            session_key=key,
+            conversation_id=f"conv_bulk_{idx:03d}",
+            manager_agent_id="manager_1",
+            channel_name="website",
+            user_id="user_alpha",
+            chat_id=WEB_CHAT_CHAT_ID,
+            owner_canonical_user_id="user_alpha",
+        )
+        keys.append(key)
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+
+        # 101 active threads -> returns 100 and sets truncated: true.
+        over_body = await (
+            await client.get("/api/workspace/sessions", headers=headers_a)
+        ).json()
+        assert len(over_body["sessions"]) == WEB_CHAT_THREAD_LIST_LIMIT
+        assert over_body.get("truncated") is True
+
+        # Archive 1 thread -> exactly 100 active threads -> truncated is false.
+        assert (
+            await client.post(f"/api/workspace/sessions/{keys[-1]}/archive", headers=headers_a)
+        ).status == 200
+        exact_body = await (
+            await client.get("/api/workspace/sessions", headers=headers_a)
+        ).json()
+        assert len(exact_body["sessions"]) == WEB_CHAT_THREAD_LIST_LIMIT
+        assert exact_body["truncated"] is False
+
+        # Adding 2 empty pinned delivery threads pushes 2 visible threads past SQL LIMIT 100 -> truncated: true.
+        for dkey in (
+            config.heartbeat.session_key,  # type: ignore[attr-defined]
+            person_maintenance_session_key("user_alpha"),
+        ):
+            store.create_session(
+                session_key=dkey,
+                conversation_id=f"conv_{dkey}",
+                manager_agent_id="manager_1",
+                channel_name="website",
+                user_id="user_alpha",
+                chat_id=WEB_CHAT_CHAT_ID,
+                owner_canonical_user_id="user_alpha",
+            )
+            store.session_repository.set_session_pinned(dkey, pinned=True)
+
+        delivery_body = await (
+            await client.get("/api/workspace/sessions", headers=headers_a)
+        ).json()
+        assert len(delivery_body["sessions"]) == WEB_CHAT_THREAD_LIST_LIMIT - 2
+        assert delivery_body.get("truncated") is True
+
+
+@pytest.mark.asyncio
+async def test_workspace_live_progress_and_attachment_download_channel_and_owner_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Plan Unit 5 + A6 + C05: live-progress and attachment download enforce owner and Web Chat channel checks."""
+
+    import hashlib
+    from aiohttp.test_utils import TestClient, TestServer
+    from ua_kernel.instance_layout import InstanceLayout
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    config = h["config"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    # Create a Telegram session owned by Alpha to verify non-Web-Chat channel refusal.
+    tg_key = "telegram:chat_alpha_files"
+    store.create_session(
+        session_key=tg_key,
+        conversation_id="conv_tg_files",
+        manager_agent_id="manager_1",
+        channel_name="telegram",
+        user_id="user_alpha",
+        chat_id="chat_alpha_files",
+        owner_canonical_user_id="user_alpha",
+    )
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        bearer_b = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_beta.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        headers_b = {"Authorization": f"Bearer {bearer_b}"}
+
+        created = await client.post("/api/workspace/sessions", headers=headers_a)
+        assert created.status == 201
+        sess = (await created.json())["session"]
+        alpha_key = sess["session_key"]
+        alpha_conv = sess["conversation_id"]
+
+        # 1. Live progress: idle Web Chat thread -> 200 active=False; foreign/Telegram -> 404.
+        idle_resp = await client.get(
+            f"/api/workspace/sessions/{alpha_key}/live-progress",
+            headers=headers_a,
+        )
+        assert idle_resp.status == 200
+        idle_body = await idle_resp.json()
+        assert idle_body["status"] == "ok"
+        assert idle_body["active"] is False
+        assert idle_body["source"] == "idle"
+        assert idle_body["session_key"] == alpha_key
+
+        # Mark session as awaiting reply -> active=True.
+        gateway.sessions_awaiting_reply = {alpha_key}  # type: ignore[attr-defined]
+        active_resp = await client.get(
+            f"/api/workspace/sessions/{alpha_key}/live-progress",
+            headers=headers_a,
+        )
+        assert active_resp.status == 200
+        active_body = await active_resp.json()
+        assert active_body["active"] is True
+        gateway.sessions_awaiting_reply = set()  # type: ignore[attr-defined]
+
+        # Foreign user and Telegram thread get 404.
+        assert (
+            await client.get(
+                f"/api/workspace/sessions/{alpha_key}/live-progress",
+                headers=headers_b,
+            )
+        ).status == 404
+        assert (
+            await client.get(
+                f"/api/workspace/sessions/{tg_key}/live-progress",
+                headers=headers_a,
+            )
+        ).status == 404
+
+        # 2. Attachments: stage real bytes inside the gateway staged attachment root.
+        staged_root = InstanceLayout.at(config.instance_root_path).uploads_dir  # type: ignore[attr-defined]
+        staged_root.mkdir(parents=True, exist_ok=True)
+        payload_bytes = b"Objective tracking report contents.\n"
+        payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+        web_file = staged_root / "alpha-report.txt"
+        web_file.write_bytes(payload_bytes)
+        store.delivery_repository.upsert_attachment(
+            attachment_id="att_web_alpha",
+            session_key=alpha_key,
+            conversation_id=alpha_conv,
+            correlation_id="corr_1",
+            filename="alpha-report.txt",
+            content_type="text/plain",
+            kind="document",
+            size_bytes=len(payload_bytes),
+            sha256=payload_sha,
+            local_path=str(web_file),
+            expires_at=None,
+            owner_canonical_user_id="user_alpha",
+        )
+
+        # Attachment on Alpha's Telegram session (same owner, wrong channel).
+        tg_file = staged_root / "tg-secret.txt"
+        tg_file.write_bytes(b"Telegram attachment")
+        store.delivery_repository.upsert_attachment(
+            attachment_id="att_tg_alpha",
+            session_key=tg_key,
+            conversation_id="conv_tg_files",
+            correlation_id="corr_tg",
+            filename="tg-secret.txt",
+            content_type="text/plain",
+            kind="document",
+            size_bytes=19,
+            sha256=hashlib.sha256(b"Telegram attachment").hexdigest(),
+            local_path=str(tg_file),
+            expires_at=None,
+            owner_canonical_user_id="user_alpha",
+        )
+
+        # Attachment with missing session row.
+        orphan_file = staged_root / "orphan.txt"
+        orphan_file.write_bytes(b"orphan")
+        store.delivery_repository.upsert_attachment(
+            attachment_id="att_orphan",
+            session_key="website:web-chat:missing-session",
+            conversation_id=None,
+            correlation_id=None,
+            filename="orphan.txt",
+            content_type="text/plain",
+            kind="document",
+            size_bytes=6,
+            sha256=hashlib.sha256(b"orphan").hexdigest(),
+            local_path=str(orphan_file),
+            expires_at=None,
+            owner_canonical_user_id="user_alpha",
+        )
+
+        # Alpha downloads Web Chat attachment -> 200 with exact bytes & security headers.
+        dl = await client.get(
+            "/api/workspace/attachments/att_web_alpha",
+            headers=headers_a,
+        )
+        assert dl.status == 200
+        assert await dl.read() == payload_bytes
+        assert dl.headers.get("X-Content-Type-Options") == "nosniff"
+        assert "no-store" in dl.headers.get("Cache-Control", "")
+        assert "alpha-report.txt" in dl.headers.get("Content-Disposition", "")
+
+        # Beta cannot download Alpha's attachment -> 404.
+        beta_dl = await client.get(
+            "/api/workspace/attachments/att_web_alpha",
+            headers=headers_b,
+        )
+        assert beta_dl.status == 404
+        assert (await beta_dl.json())["code"] == "not_found"
+
+        # Alpha cannot download own Telegram attachment or orphan attachment via /api/workspace/attachments -> 404.
+        tg_dl = await client.get(
+            "/api/workspace/attachments/att_tg_alpha",
+            headers=headers_a,
+        )
+        assert tg_dl.status == 404
+        assert (await tg_dl.json())["code"] == "not_found"
+
+        orphan_dl = await client.get(
+            "/api/workspace/attachments/att_orphan",
+            headers=headers_a,
+        )
+        assert orphan_dl.status == 404
+        assert (await orphan_dl.json())["code"] == "not_found"
+
+        # Removing the staged file yields 410 gone JSON error envelope.
+        web_file.unlink()
+        gone_dl = await client.get(
+            "/api/workspace/attachments/att_web_alpha",
+            headers=headers_a,
+        )
+        assert gone_dl.status == 410
+        assert (await gone_dl.json())["code"] == "gone"
+
+
+@pytest.mark.asyncio
+async def test_workspace_default_session_key_skips_empty_pinned_delivery_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Plan Unit 5 + A1: empty pinned Updates/Memory review threads never hide a real Web Chat thread."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from assistant_gateway.application.person_maintenance import (
+        person_maintenance_session_key,
+    )
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    config = h["config"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+
+    updates_key = config.heartbeat.session_key  # type: ignore[attr-defined]
+    memory_key = person_maintenance_session_key("user_alpha")
+
+    # Seed empty pinned Updates and Memory review delivery threads (sort first in SQL).
+    for dkey in (updates_key, memory_key):
+        store.create_session(
+            session_key=dkey,
+            conversation_id=f"conv_{dkey}",
+            manager_agent_id="manager_1",
+            channel_name="website",
+            user_id="user_alpha",
+            chat_id=WEB_CHAT_CHAT_ID,
+            owner_canonical_user_id="user_alpha",
+        )
+        store.session_repository.set_session_pinned(dkey, pinned=True)
+
+    # With ONLY empty delivery threads and no real thread, default_session_key stays None (never fabricates).
+    assert website.workspace_api.auth.default_session_key("user_alpha") is None  # type: ignore[attr-defined]
+
+    # Add one real unpinned Web Chat thread.
+    real_key = "website:web-chat:alpha-real-thread"
+    store.create_session(
+        session_key=real_key,
+        conversation_id="conv_real_alpha",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+
+    assert website.workspace_api.auth.default_session_key("user_alpha") == real_key  # type: ignore[attr-defined]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+
+        # GET /api/workspace/objectives and /api/workspace/tasks without session_key succeed via real_key!
+        objs_resp = await client.get("/api/workspace/objectives", headers=headers_a)
+        assert objs_resp.status == 200
+        objs_body = await objs_resp.json()
+        assert [o["objective_id"] for o in objs_body["objectives"]] == ["obj_alpha_1"]
+
+        tasks_resp = await client.get("/api/workspace/tasks", headers=headers_a)
+        assert tasks_resp.status == 200
+        tasks_body = await tasks_resp.json()
+        assert [t["root_task_id"] for t in tasks_body["tasks"]] == ["task_alpha_1"]
+
+
+@pytest.mark.asyncio
+async def test_workspace_archive_and_restore_notify_sse_objectives_and_thread_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify archive and restore wake SSE subscribers for thread.status and objective.updated."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+
+        # Create a keep-alive thread plus an Objective's root thread so default_session_key stays available.
+        keep_created = await client.post("/api/workspace/sessions", headers=headers_a)
+        assert keep_created.status == 201
+        root_created = await client.post("/api/workspace/sessions", headers=headers_a)
+        assert root_created.status == 201
+        root_sess = (await root_created.json())["session"]
+        root_key = root_sess["session_key"]
+        root_conv = root_sess["conversation_id"]
+
+        # Make gateway.list_web_chat_objectives reflect the root session's live DB status.
+        async def _dynamic_objectives(**context: object) -> list[dict[str, object]]:
+            owner = str(context.get("canonical_user_id") or "")
+            if owner != "user_alpha":
+                return []
+            rec = store.session_repository.get_session(root_key)
+            return [
+                {
+                    "objective_id": "obj_alpha_1",
+                    "record_digest": "a" * 64,
+                    "title": "Alpha objective",
+                    "desired_outcome": "Deliver alpha milestone.",
+                    "status": "active",
+                    "horizon": "finite",
+                    "priority": "normal",
+                    "root_conversation_id": root_conv,
+                    "root_session_key": root_key,
+                    "root_session_status": rec.status if rec is not None else None,
+                    "updated_at": "2026-12-23T00:00:00Z",
+                    "available_actions": ["pause"],
+                }
+            ]
+
+        gateway.list_web_chat_objectives = _dynamic_objectives  # type: ignore[attr-defined]
+
+        # Open SSE stream and wait for ready.
+        sse_resp = await client.get("/api/workspace/events/stream", headers=headers_a)
+        assert sse_resp.status == 200
+        _id0, t0, _p0 = await _read_sse_event(sse_resp)
+        assert t0 == "ready"
+
+        # Archive root thread -> SSE emits thread.status and objective.updated(root_session_status='archived').
+        arch = await client.post(
+            f"/api/workspace/sessions/{root_key}/archive",
+            headers=headers_a,
+        )
+        assert arch.status == 200
+        seen_archived_obj = False
+        seen_thread_status = False
+        for _ in range(6):
+            _eid, etype, epayload = await asyncio.wait_for(
+                _read_sse_event(sse_resp), timeout=3.0
+            )
+            if etype == "thread.status":
+                seen_thread_status = True
+            elif etype == "objective.updated":
+                if epayload["data"]["objective"]["root_session_status"] == "archived":  # type: ignore[index]
+                    seen_archived_obj = True
+            if seen_archived_obj and seen_thread_status:
+                break
+        assert seen_thread_status is True
+        assert seen_archived_obj is True
+
+        # Restore root thread -> SSE emits objective.updated(root_session_status='active').
+        rest = await client.post(
+            f"/api/workspace/sessions/{root_key}/restore",
+            headers=headers_a,
+        )
+        assert rest.status == 200
+        seen_active_obj = False
+        for _ in range(6):
+            _eid, etype, epayload = await asyncio.wait_for(
+                _read_sse_event(sse_resp), timeout=3.0
+            )
+            if etype == "objective.updated":
+                if epayload["data"]["objective"]["root_session_status"] == "active":  # type: ignore[index]
+                    seen_active_obj = True
+                    break
+        assert seen_active_obj is True
+        sse_resp.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_archiving_last_thread_keeps_objectives_tasks_control_and_sse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify C42: archiving the sole Web Chat thread falls back to it for Objectives/Tasks/control while chat still refuses."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        bearer_b = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_beta.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        headers_b = {"Authorization": f"Bearer {bearer_b}"}
+
+        # Alpha has ONLY ONE Web Chat thread (no keep-alive thread). Beta has NO thread at all.
+        created = await client.post("/api/workspace/sessions", headers=headers_a)
+        assert created.status == 201
+        sole_sess = (await created.json())["session"]
+        sole_key = sole_sess["session_key"]
+        sole_conv = sole_sess["conversation_id"]
+
+        async def _dynamic_objectives(**context: object) -> list[dict[str, object]]:
+            owner = str(context.get("canonical_user_id") or "")
+            if owner != "user_alpha":
+                return []
+            rec = store.session_repository.get_session(sole_key)
+            return [
+                {
+                    "objective_id": "obj_alpha_1",
+                    "record_digest": "a" * 64,
+                    "title": "Sole thread objective",
+                    "desired_outcome": "Stay visible after archiving the only thread.",
+                    "status": "active",
+                    "horizon": "finite",
+                    "priority": "normal",
+                    "root_conversation_id": sole_conv,
+                    "root_session_key": sole_key,
+                    "root_session_status": rec.status if rec is not None else None,
+                    "updated_at": "2026-12-23T00:00:00Z",
+                    "available_actions": ["pause"],
+                }
+            ]
+
+        gateway.list_web_chat_objectives = _dynamic_objectives  # type: ignore[attr-defined]
+
+        # Open SSE stream for Alpha -> ready.
+        sse_resp = await client.get("/api/workspace/events/stream", headers=headers_a)
+        assert sse_resp.status == 200
+        _id0, t0, _p0 = await _read_sse_event(sse_resp)
+        assert t0 == "ready"
+
+        # Archive Alpha's ONLY thread -> 200.
+        arch = await client.post(
+            f"/api/workspace/sessions/{sole_key}/archive",
+            headers=headers_a,
+        )
+        assert arch.status == 200
+
+        # SSE emits thread.status and objective.updated with root_session_status='archived',
+        # and NEVER emits objective removed or task removed.
+        seen_archived_obj = False
+        seen_thread_status = False
+        received_events: list[tuple[str, dict[str, object]]] = []
+        for _ in range(6):
+            try:
+                _eid, etype, epayload = await asyncio.wait_for(
+                    _read_sse_event(sse_resp), timeout=0.6
+                )
+            except TimeoutError:
+                break
+            received_events.append((etype, epayload))
+            if etype == "thread.status":
+                seen_thread_status = True
+            elif etype == "objective.updated":
+                data = epayload["data"]
+                assert data.get("action") != "removed"  # type: ignore[union-attr]
+                if data["objective"]["root_session_status"] == "archived":  # type: ignore[index]
+                    seen_archived_obj = True
+            elif etype == "task.updated":
+                assert epayload["data"].get("removed") is not True  # type: ignore[union-attr]
+        assert seen_thread_status is True
+        assert seen_archived_obj is True
+        sse_resp.close()
+
+        # Without session_key: objectives & tasks stay filled, and pause succeeds!
+        assert website.workspace_api.auth.default_session_key("user_alpha") == sole_key  # type: ignore[attr-defined]
+
+        objs_resp = await client.get("/api/workspace/objectives", headers=headers_a)
+        assert objs_resp.status == 200
+        objs_body = await objs_resp.json()
+        assert len(objs_body["objectives"]) == 1
+        assert objs_body["objectives"][0]["objective_id"] == "obj_alpha_1"
+        assert objs_body["objectives"][0]["root_session_status"] == "archived"
+
+        tasks_resp = await client.get("/api/workspace/tasks", headers=headers_a)
+        assert tasks_resp.status == 200
+        tasks_body = await tasks_resp.json()
+        assert [t["root_task_id"] for t in tasks_body["tasks"]] == ["task_alpha_1"]
+
+        pause_resp = await client.post(
+            "/api/workspace/objectives/obj_alpha_1/control",
+            headers=headers_a,
+            json={
+                "action": "pause",
+                "expected_record_digest": "a" * 64,
+            },
+        )
+        assert pause_resp.status == 200
+        assert (await pause_resp.json())["success"] is True
+
+        # Chat still refuses an archived thread with 409 thread_archived.
+        chat_resp = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_id": sole_key,
+                "client_request_id": "req-archived-sole-1",
+                "message": "Hello archived thread",
+            },
+        )
+        assert chat_resp.status == 409
+        assert (await chat_resp.json())["code"] == "thread_archived"
+
+        # Beta has no Web Chat thread at all (neither active nor archived) -> empty lists and 409 no_thread.
+        assert website.workspace_api.auth.default_session_key("user_beta") is None  # type: ignore[attr-defined]
+        beta_objs = await client.get("/api/workspace/objectives", headers=headers_b)
+        assert beta_objs.status == 200
+        assert (await beta_objs.json())["objectives"] == []
+        beta_tasks = await client.get("/api/workspace/tasks", headers=headers_b)
+        assert beta_tasks.status == 200
+        assert (await beta_tasks.json())["tasks"] == []
+        beta_ctrl = await client.post(
+            "/api/workspace/objectives/obj_beta_1/control",
+            headers=headers_b,
+            json={"action": "pause", "expected_record_digest": "a" * 64},
+        )
+        assert beta_ctrl.status == 409
+        assert (await beta_ctrl.json())["code"] == "no_thread"
+
+
+def _loads_no_duplicate_keys(raw: str) -> object:
+    """Parse JSON while failing on duplicate object keys."""
+
+    def _pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise AssertionError(f"Duplicate JSON key in docs/workspace-api.md: {key!r}")
+            result[key] = value
+        return result
+
+    return json.loads(raw, object_pairs_hook=_pairs_hook)
+
+
+def _parse_workspace_api_doc_examples(
+    doc_text: str,
+) -> tuple[dict[str, object], dict[str, object], dict[str, tuple[str | None, str, dict[str, object]]]]:
+    """Extract error, REST, and SSE examples from docs/workspace-api.md."""
+    import re
+
+    endpoint_re = re.compile(r"^- `((?:GET|POST|PATCH|DELETE) /api/workspace/[^`]+)`")
+    sub_variant_re = re.compile(r"^\s+- \*\*([^*]+):\*\*")
+    sse_heading_re = re.compile(r"^#### `([^`]+)`(?:\s*\(([^)]+)\))?")
+
+    error_examples: dict[str, object] = {}
+    rest_examples: dict[str, object] = {}
+    sse_examples: dict[str, tuple[str | None, str, dict[str, object]]] = {}
+
+    lines = doc_text.splitlines()
+    in_sse_section = False
+    current_section = ""
+    current_endpoint = ""
+    current_variant = ""
+    current_sse_key = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if line.startswith("## "):
+            current_section = stripped
+        if line.startswith("### Complete SSE Event Examples"):
+            in_sse_section = True
+            current_endpoint = ""
+            current_variant = ""
+        elif not in_sse_section:
+            ep_match = endpoint_re.match(line)
+            if ep_match:
+                current_endpoint = ep_match.group(1)
+                current_variant = ""
+            elif current_endpoint.startswith("PATCH /api/workspace/sessions/"):
+                sub_match = sub_variant_re.match(line)
+                if sub_match:
+                    current_variant = sub_match.group(1).strip().lower()
+        else:
+            sse_match = sse_heading_re.match(line)
+            if sse_match:
+                ev_name = sse_match.group(1)
+                ev_qual = sse_match.group(2)
+                current_sse_key = f"{ev_name} ({ev_qual})" if ev_qual else ev_name
+
+        if stripped == "```json":
+            buf: list[str] = []
+            i += 1
+            while i < len(lines) and lines[i].strip() != "```":
+                buf.append(lines[i])
+                i += 1
+            parsed = _loads_no_duplicate_keys("\n".join(buf))
+            if current_section == "## Error format":
+                error_examples["error_envelope"] = parsed
+            elif current_endpoint:
+                key = (
+                    f"{current_endpoint} ({current_variant})"
+                    if current_variant
+                    else current_endpoint
+                )
+                assert key not in rest_examples, f"Duplicate REST doc example key: {key}"
+                rest_examples[key] = parsed
+        elif in_sse_section and stripped == "```text":
+            buf = []
+            i += 1
+            while i < len(lines) and lines[i].strip() != "```":
+                buf.append(lines[i])
+                i += 1
+            ev_id: str | None = None
+            ev_type = ""
+            data_lines: list[str] = []
+            for frame_line in buf:
+                if frame_line.startswith("id: "):
+                    ev_id = frame_line[4:].strip()
+                elif frame_line.startswith("event: "):
+                    ev_type = frame_line[7:].strip()
+                elif frame_line.startswith("data: "):
+                    data_lines.append(frame_line[6:])
+            parsed_data = _loads_no_duplicate_keys("\n".join(data_lines))
+            assert isinstance(parsed_data, dict)
+            assert current_sse_key not in sse_examples, f"Duplicate SSE example: {current_sse_key}"
+            sse_examples[current_sse_key] = (ev_id, ev_type, parsed_data)
+        i += 1
+
+    return error_examples, rest_examples, sse_examples
+
+
+def _assert_same_json_shape(
+    doc_val: object,
+    real_val: object,
+    *,
+    path: str,
+) -> None:
+    """Recursively verify documented JSON has the exact same keys and value kinds as a real reply."""
+
+    if isinstance(doc_val, dict) and isinstance(real_val, dict):
+        doc_keys = set(doc_val.keys())
+        real_keys = set(real_val.keys())
+        assert doc_keys == real_keys, (
+            f"Key mismatch at {path}: missing_in_doc={sorted(real_keys - doc_keys)}, "
+            f"extra_in_doc={sorted(doc_keys - real_keys)}"
+        )
+        for key in sorted(doc_keys):
+            _assert_same_json_shape(doc_val[key], real_val[key], path=f"{path}.{key}")
+        return
+
+    if isinstance(doc_val, list) and isinstance(real_val, list):
+        if real_val:
+            assert doc_val, (
+                f"Documented list at {path} is empty while real handler returned {len(real_val)} item(s)"
+            )
+            for idx, doc_item in enumerate(doc_val):
+                sample_real = real_val[idx] if idx < len(real_val) else real_val[0]
+                _assert_same_json_shape(doc_item, sample_real, path=f"{path}[{idx}]")
+        return
+
+    if doc_val is None or real_val is None:
+        return
+
+    if isinstance(doc_val, bool) or isinstance(real_val, bool):
+        assert type(doc_val) is type(real_val), f"Type mismatch at {path}: {type(doc_val)} vs {type(real_val)}"
+        return
+
+    if isinstance(doc_val, (int, float)) and isinstance(real_val, (int, float)):
+        return
+
+    assert type(doc_val) is type(real_val), (
+        f"Type mismatch at {path}: doc={type(doc_val).__name__}, real={type(real_val).__name__}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_api_docs_examples_match_real_handlers_and_models(
+    tmp_path: Path,
+) -> None:
+    """Every REST and SSE example in docs/workspace-api.md matches real handlers, models, and views (C45)."""
+
+    from datetime import timezone
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from access_catalog.catalog import load_catalog
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
+    from access_control.inbox import StoredAccessInbox
+    from access_control.requests import AccessRequests
+    from assistant_gateway.access_inbox import (
+        GatewayAccessInbox,
+        GatewayAccessInboxSettings,
+        _CHANGE_CHOICE_TO_STATUS,
+    )
+    from assistant_gateway.access_setup import MembershipRoles
+    from assistant_gateway.application import website_tasks
+    from assistant_gateway.application.access_map_ports import ACCESS_MAP_VIEWS
+    from assistant_gateway.application.route_context import GatewayRouteContextV1
+    from assistant_gateway.application.website_application import (
+        WebObjectiveControlResultV1,
+        WebObjectiveV1,
+        WebTaskControlRequestV1,
+        WebTaskListRequestV1,
+        WebTaskListV1,
+        WebTaskV1,
+    )
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessNoticeKind,
+        AccessNoticeV1,
+        AccessRequestStatus,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+    from storage.change_cases import ChangeCaseRecord
+    from storage.change_ledger import CaseState, ChangeRecordKind
+    from tests.access_workflow_support import BINARY, storage_settings
+    from tests.cedar_test_support import CEDAR_BINARY
+    from tests.shared_test_doubles import RecordingProtocol1Work
+    from tests.test_gateway_website_app import (
+        InternalWebsiteInteractiveApp,
+        _StatefulFakeGateway,
+        _config,
+    )
+
+    if not CEDAR_BINARY.exists():
+        pytest.skip(f"Cedar authorizer binary not built at {CEDAR_BINARY}")
+
+    doc_path = Path(__file__).resolve().parents[1] / "docs" / "workspace-api.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+    error_examples, rest_examples, sse_examples = _parse_workspace_api_doc_examples(doc_text)
+
+    expected_rest_keys = {
+        "POST /api/workspace/auth",
+        "GET /api/workspace/session",
+        "POST /api/workspace/logout",
+        "GET /api/workspace/inbox",
+        "GET /api/workspace/inbox/counts",
+        "GET /api/workspace/inbox/requests/{request_id}",
+        "POST /api/workspace/inbox/requests/{request_id}/decision",
+        "POST /api/workspace/inbox/notices/read",
+        "GET /api/workspace/access-map",
+        "GET /api/workspace/sessions",
+        "GET /api/workspace/sessions?view=archived",
+        "POST /api/workspace/sessions",
+        "PATCH /api/workspace/sessions/{session_id} (rename)",
+        "PATCH /api/workspace/sessions/{session_id} (placement)",
+        "PATCH /api/workspace/sessions/{session_id} (concurrent execution switch)",
+        "POST /api/workspace/sessions/{session_id}/archive",
+        "POST /api/workspace/sessions/{session_id}/restore",
+        "GET /api/workspace/sessions/{session_id}/messages",
+        "GET /api/workspace/sessions/{session_id}/live-progress",
+        "POST /api/workspace/chat",
+        "GET /api/workspace/objectives",
+        "POST /api/workspace/objectives/{objective_id}/control",
+        "GET /api/workspace/tasks",
+        "POST /api/workspace/tasks/control",
+    }
+    expected_sse_keys = {
+        "ready",
+        "thread.message",
+        "thread.status",
+        "inbox.request",
+        "inbox.decision",
+        "inbox.notices",
+        "objective.updated (upserted)",
+        "objective.updated (removed)",
+        "task.updated (active)",
+        "task.updated (agent departed / removed)",
+        "resync",
+        "cursor_reset_required",
+        "unauthorized",
+    }
+    assert set(rest_examples.keys()) == expected_rest_keys
+    assert set(sse_examples.keys()) == expected_sse_keys
+    assert error_examples["error_envelope"] == {
+        "status": "error",
+        "code": "<stable_code>",
+        "message": "<human-readable explanation>",
+    }
+
+    # Verify documented status enums and access-map views match real code.
+    for req_status in AccessRequestStatus:
+        assert f"`{req_status.value}`" in doc_text
+    for view_name in ACCESS_MAP_VIEWS:
+        assert view_name in doc_text
+    assert "view=agents|people|tools|files" in doc_text
+    change_statuses = (
+        {"waiting", "sending"}
+        | set(_CHANGE_CHOICE_TO_STATUS.values())
+        | {s.value for s in CaseState if s not in {CaseState.OPEN, CaseState.ASKED}}
+    )
+    for change_status in change_statuses:
+        assert f"`{change_status}`" in doc_text
+
+    # Compose real GatewayAccessInbox (real Cedar + SQLite), real website_tasks, and real website app.
+    config = _config(tmp_path)
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    config.interactive_apps.internal_website.workspace_api.enabled = True
+    store, identity_svc, _web_id, _clock = _identity_stack(tmp_path)
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    tok_alpha = identity_svc.issue_web_token(canonical_user_id="user_alpha", label="Alpha WS")
+    assert tok_alpha is not None
+    storage = storage_settings(tmp_path)
+    protocol1 = RecordingProtocol1Work()
+
+    class _IdLookup:
+        def get_gateway_user(self, pid: str) -> object | None:
+            if pid == "user_alpha":
+                return SimpleNamespace(status="active", display_name="User Alpha")
+            return None
+
+        def list_team_memberships(self, pid: str, status: str = "active") -> list[object]:
+            if pid == "user_alpha":
+                return [SimpleNamespace(team_id=config.manager.team_id, role="owner")]
+            return []
+
+    async def _noop_emit(_ev: object) -> None:
+        return None
+
+    real_inbox = GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id=config.manager.team_id,
+            instance_name="test",
+            lead_agent_type="TeamArchitect",
+            inbox_url="/webchat",
+            instance_root=None,
+            storage_settings=storage,
+            cedar_binary=str(BINARY),
+            authorization_enabled=True,
+        ),
+        memberships=MembershipRoles(_IdLookup()),
+        session_repository=store.session_repository,
+        proactive_session=lambda: None,
+        emit_delivery_event=_noop_emit,
+        protocol1_work=protocol1,
+        person_ref_resolver={"user_alpha": "p-Alpha00000000000000001"}.get,
+    )
+    access_service = AccessService(
+        store=AccessRepository(storage),
+        catalog=load_catalog(None),
+        cedar=CedarAccessClient(binary=str(BINARY)),
+        team_id=config.manager.team_id,
+        agent_role_of=agent_role_resolver("TeamArchitect"),
+    )
+    stored_inbox = StoredAccessInbox(access_service.store)
+    access_requests = AccessRequests(
+        service=access_service,
+        inbox=stored_inbox,
+        lead_agent_type="TeamArchitect",
+    )
+    owner_p = PersonPrincipal("user_alpha", config.manager.team_id, ("owner",))
+    worker_p = AgentPrincipal(
+        "agent_web", "WebResearchAgent", "worker", config.manager.team_id, work_id="req_work_1"
+    )
+
+    class _DocCheckTeamCommands:
+        def __init__(self) -> None:
+            self.active_tasks: list[dict[str, object]] = [
+                {
+                    "task_id": "task_alpha_1",
+                    "state": "in_progress",
+                    "problem_statement": "Monitor 5% canary error rate",
+                    "is_current": True,
+                    "is_parallel": True,
+                    "queue_position": 0,
+                    "last_updated_at": "2026-12-25T13:05:00Z",
+                    "latest_activity": "Comparing canary error budget against baseline",
+                    "blocker": None,
+                }
+            ]
+            self.queue_digest = "c" * 64
+            self.roots: list[dict[str, object]] = [
+                {
+                    "root_task_id": "task_alpha_1",
+                    "conversation_id": "conv_placeholder",
+                    "claims": [
+                        {
+                            "claim_id": "claim_deploy_window",
+                            "resources": ["deploy:billing-v2"],
+                            "ends_at": "2026-12-25T14:00:00Z",
+                            "extensions_left": 2,
+                            "reason": "Hold billing cutover window",
+                        }
+                    ],
+                    "claims_total": 1,
+                    "waiting_for": None,
+                }
+            ]
+
+        async def request(self, kind: str, body: dict[str, object], *, person_id: str) -> dict[str, object]:
+            _ = person_id
+            if kind == "tasks.list":
+                return {
+                    "outcome": "ok",
+                    "tasks": list(self.active_tasks),
+                    "total": len(self.active_tasks),
+                    "queued_count": sum(1 for t in self.active_tasks if not t.get("is_current")),
+                    "current_count": sum(1 for t in self.active_tasks if t.get("is_current")),
+                    "queue_digest": self.queue_digest,
+                }
+            if kind == "tasks.inventory":
+                return {"outcome": "ok", "roots": list(self.roots), "schedules": [], "total": len(self.roots)}
+            if kind == "tasks.remove":
+                tid = body.get("task_id")
+                self.active_tasks = [t for t in self.active_tasks if t["task_id"] != tid]
+                self.queue_digest = "9" * 64
+                return {
+                    "outcome": "ok",
+                    "receipts": [
+                        {
+                            "root_task_id": str(tid or "task_alpha_1"),
+                            "cancelled_task_count": 1,
+                            "stop_signals_sent": 1,
+                            "unconfirmed_worker_count": 0,
+                            "state": "confirmed",
+                        }
+                    ],
+                    "removed": 1,
+                    "queue_digest": self.queue_digest,
+                    "all_confirmed": True,
+                }
+            raise AssertionError(f"Unexpected team command: {kind}")
+
+    team_commands = _DocCheckTeamCommands()
+
+    class _RealBackedDocGateway(_StatefulFakeGateway):
+        def __init__(self) -> None:
+            super().__init__(store)
+            self.identity_service = identity_svc
+            self.access_inbox = real_inbox
+            self.team_members: list[dict[str, object]] = [
+                {
+                    "agent_id": "agent_architect",
+                    "agent_type": "TeamArchitect",
+                    "display_name": "TeamArchitect",
+                    "is_team_lead": True,
+                    "status": "online",
+                }
+            ]
+            self.objectives: list[dict[str, object]] = []
+
+        def list_web_chat_team_members(self, *, presence_only: bool = False) -> list[dict[str, object]]:
+            _ = presence_only
+            return list(self.team_members)
+
+        async def list_web_chat_objectives(self, **context: object) -> list[dict[str, object]]:
+            _ = context
+            return list(self.objectives)
+
+        async def control_web_chat_objective(self, **request: object) -> WebObjectiveControlResultV1:
+            from assistant_gateway.application.objective_control_text import objective_control_text
+            from team_services.objectives import _CONTROL_TARGETS
+
+            action = str(request["action"])
+            obj_id = str(request["objective_id"])
+            target_status, _ = _CONTROL_TARGETS[action]
+            msg = objective_control_text(
+                action,
+                obj_id,
+                {"outcome": "ok", "status": target_status.value},
+                for_web=True,
+            )
+            assert msg is not None
+            return WebObjectiveControlResultV1(
+                objective_id=obj_id,
+                action=action,
+                status=target_status.value,
+                success=True,
+                message=msg,
+                cancellation_receipts=(),
+            )
+
+        async def list_web_chat_tasks(self, **request: object) -> WebTaskListV1:
+            ctx = GatewayRouteContextV1(
+                session_key=str(request["session_key"]),
+                channel_name=str(request["channel_name"]),
+                user_id=str(request["user_id"]),
+                chat_id=str(request["chat_id"]),
+                canonical_user_id=str(request.get("canonical_user_id") or "") or None,
+            )
+            return await website_tasks.list_tasks(
+                team_commands,  # type: ignore[arg-type]
+                WebTaskListRequestV1(
+                    context=ctx,
+                    agent_id=str(request["agent_id"]),
+                    offset=int(request.get("offset", 0)),
+                    limit=int(request.get("limit", 20)),
+                    view=str(request.get("view", "active")),  # type: ignore[arg-type]
+                ),
+            )
+
+        async def control_web_chat_tasks(self, **request: object) -> object:
+            ctx = GatewayRouteContextV1(
+                session_key=str(request["session_key"]),
+                channel_name=str(request["channel_name"]),
+                user_id=str(request["user_id"]),
+                chat_id=str(request["chat_id"]),
+                canonical_user_id=str(request.get("canonical_user_id") or "") or None,
+            )
+            return await website_tasks.control_tasks(
+                team_commands,  # type: ignore[arg-type]
+                WebTaskControlRequestV1(
+                    context=ctx,
+                    agent_id=str(request["agent_id"]),
+                    action=str(request["action"]),  # type: ignore[arg-type]
+                    task_id=str(request["task_id"]) if request.get("task_id") else None,
+                    inventory_digest=str(request["inventory_digest"]),
+                ),
+            )
+
+    req1 = access_requests.submit(
+        requester=worker_p,
+        person=owner_p,
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+        level=AccessLevel.WRITE,
+        reason="Schedule weekly release checks",
+        task_id="task_alpha_1",
+    ).request
+    assert req1 is not None
+    stored_inbox.send_notice(
+        AccessNoticeV1(
+            notice_id="access_notice_doc_1",
+            team_id=config.manager.team_id,
+            kind=AccessNoticeKind.HAND_DOWN,
+            recipient_person_id="user_alpha",
+            title="TeamArchitect handed read access to WebResearchAgent",
+            summary="WebResearchAgent received read access to Web research for this task.",
+            grant_id="grant_doc_1",
+            created_at_utc=datetime(2026, 12, 25, 13, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    gw = _RealBackedDocGateway()
+    website = InternalWebsiteInteractiveApp(config, gateway=gw, bridge=SimpleNamespace())
+    website.workspace_api.broker.poll_interval_seconds = 0.05
+    website.workspace_api.broker._domain_intervals = {
+        k: 0.02 for k in website.workspace_api.broker._domain_intervals
+    }
+
+    try:
+        async with TestClient(TestServer(website.build_app())) as client:
+            real_rest: dict[str, object] = {}
+
+            auth_resp = await client.post("/api/workspace/auth", json={"token": tok_alpha.raw_token})
+            assert auth_resp.status == 200
+            real_rest["POST /api/workspace/auth"] = await auth_resp.json()
+            headers = {"Authorization": f"Bearer {real_rest['POST /api/workspace/auth']['access_token']}"}  # type: ignore[index]
+
+            sess_resp = await client.get("/api/workspace/session", headers=headers)
+            assert sess_resp.status == 200
+            real_rest["GET /api/workspace/session"] = await sess_resp.json()
+
+            created_resp = await client.post("/api/workspace/sessions", headers=headers)
+            assert created_resp.status == 201
+            real_rest["POST /api/workspace/sessions"] = await created_resp.json()
+            skey = real_rest["POST /api/workspace/sessions"]["session"]["session_key"]  # type: ignore[index]
+            cid = real_rest["POST /api/workspace/sessions"]["session"]["conversation_id"]  # type: ignore[index]
+
+            rename_resp = await client.patch(
+                f"/api/workspace/sessions/{skey}", headers=headers, json={"session_alias": "Q1 Release Plan"}
+            )
+            assert rename_resp.status == 200
+            real_rest["PATCH /api/workspace/sessions/{session_id} (rename)"] = await rename_resp.json()
+
+            pin_resp = await client.patch(
+                f"/api/workspace/sessions/{skey}", headers=headers, json={"thread_action": "pin"}
+            )
+            assert pin_resp.status == 200
+            real_rest["PATCH /api/workspace/sessions/{session_id} (placement)"] = await pin_resp.json()
+
+            par_resp = await client.patch(
+                f"/api/workspace/sessions/{skey}",
+                headers=headers,
+                json={"parallel_thread": False, "conversation_id": cid},
+            )
+            assert par_resp.status == 200
+            real_rest["PATCH /api/workspace/sessions/{session_id} (concurrent execution switch)"] = (
+                await par_resp.json()
+            )
+            await client.patch(
+                f"/api/workspace/sessions/{skey}",
+                headers=headers,
+                json={"parallel_thread": True, "conversation_id": cid},
+            )
+
+            created2 = await (await client.post("/api/workspace/sessions", headers=headers)).json()
+            skey2 = created2["session"]["session_key"]
+            cid2 = created2["session"]["conversation_id"]
+            await client.patch(
+                f"/api/workspace/sessions/{skey2}", headers=headers, json={"session_alias": "Budget Review"}
+            )
+
+            store.create_session(
+                session_key="website:web-chat:alpha-saved-ask-1",
+                conversation_id="conv_saved_ask_1",
+                manager_agent_id=config.manager.manager_agent_id,
+                channel_name="website",
+                user_id="user_alpha",
+                chat_id="web-chat",
+                owner_canonical_user_id="user_alpha",
+                session_alias="Ask: Q2 Rollout",
+            )
+            store.session_repository.lock_saved_ask_session(
+                "website:web-chat:alpha-saved-ask-1",
+                saved_knowledge_page="personal/ask-20261220-q2-rollout",
+                expected_last_session_sequence=0,
+            )
+
+            chat_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": skey,
+                    "client_request_id": "req-doc-chat-1",
+                    "message": "For proposal obj_prop_rollout, go with option obj_opt_canary.",
+                    "referenced_conversation_ids": [cid2],
+                },
+            )
+            assert chat_resp.status == 200
+            real_rest["POST /api/workspace/chat"] = await chat_resp.json()
+
+            # F13: Verify refused referenced_conversation_ids matches documented 403 forbidden.
+            refused_ref_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": skey,
+                    "client_request_id": "req-doc-chat-bad-ref",
+                    "message": "Reference a missing thread.",
+                    "referenced_conversation_ids": ["conv_missing_or_foreign"],
+                },
+            )
+            assert refused_ref_resp.status == 403
+            assert (await refused_ref_resp.json())["code"] == "forbidden"
+            assert "403 forbidden" in doc_text
+
+            msgs_resp = await client.get(f"/api/workspace/sessions/{skey}/messages", headers=headers)
+            assert msgs_resp.status == 200
+            real_rest["GET /api/workspace/sessions/{session_id}/messages"] = await msgs_resp.json()
+
+            lp_resp = await client.get(f"/api/workspace/sessions/{skey}/live-progress", headers=headers)
+            assert lp_resp.status == 200
+            real_rest["GET /api/workspace/sessions/{session_id}/live-progress"] = await lp_resp.json()
+
+            arch_resp = await client.post(f"/api/workspace/sessions/{skey2}/archive", headers=headers)
+            assert arch_resp.status == 200
+            real_rest["POST /api/workspace/sessions/{session_id}/archive"] = await arch_resp.json()
+
+            sessions_resp = await client.get("/api/workspace/sessions", headers=headers)
+            assert sessions_resp.status == 200
+            real_rest["GET /api/workspace/sessions"] = await sessions_resp.json()
+
+            arch_list_resp = await client.get(
+                "/api/workspace/sessions?view=archived&limit=1", headers=headers
+            )
+            assert arch_list_resp.status == 200
+            real_rest["GET /api/workspace/sessions?view=archived"] = await arch_list_resp.json()
+
+            rest_resp = await client.post(f"/api/workspace/sessions/{skey2}/restore", headers=headers)
+            assert rest_resp.status == 200
+            real_rest["POST /api/workspace/sessions/{session_id}/restore"] = await rest_resp.json()
+
+            inbox_resp = await client.get("/api/workspace/inbox", headers=headers)
+            assert inbox_resp.status == 200
+            real_rest["GET /api/workspace/inbox"] = await inbox_resp.json()
+
+            counts_resp = await client.get("/api/workspace/inbox/counts", headers=headers)
+            assert counts_resp.status == 200
+            real_rest["GET /api/workspace/inbox/counts"] = await counts_resp.json()
+
+            review_resp = await client.get(
+                f"/api/workspace/inbox/requests/{req1.request_id}", headers=headers
+            )
+            assert review_resp.status == 200
+            real_rest["GET /api/workspace/inbox/requests/{request_id}"] = await review_resp.json()
+
+            decide_resp = await client.post(
+                f"/api/workspace/inbox/requests/{req1.request_id}/decision",
+                headers=headers,
+                json={"choice": "approve", "note": "Approved for weekly checks", "keep": False},
+            )
+            assert decide_resp.status == 200
+            real_rest["POST /api/workspace/inbox/requests/{request_id}/decision"] = (
+                await decide_resp.json()
+            )
+
+            notices_resp = await client.post(
+                "/api/workspace/inbox/notices/read",
+                headers=headers,
+                json={"notice_ids": ["access_notice_doc_1"]},
+            )
+            assert notices_resp.status == 200
+            real_rest["POST /api/workspace/inbox/notices/read"] = await notices_resp.json()
+
+            amap_resp = await client.get("/api/workspace/access-map?view=agents", headers=headers)
+            assert amap_resp.status == 200
+            real_rest["GET /api/workspace/access-map"] = await amap_resp.json()
+
+            gw.objectives = [
+                {
+                    "objective_id": "obj_launch_q1",
+                    "record_digest": "a" * 64,
+                    "title": "Q1 Service Launch",
+                    "desired_outcome": "Ship v2 billing pipeline.",
+                    "status": "active",
+                    "horizon": "finite",
+                    "priority": "high",
+                    "progress_summary": "Load tests passed.",
+                    "current_focus": "Confirm rollout strategy",
+                    "current_plan_id": "plan_launch_1",
+                    "plan_summary": "Validate shadow traffic.",
+                    "subgoals": [
+                        {
+                            "step_id": "step_shadow",
+                            "title": "Run shadow traffic comparison",
+                            "status": "completed",
+                            "status_detail": "Clean.",
+                            "result_summary": "Clean.",
+                            "order_index": 0,
+                            "depends_on_step_ids": [],
+                            "expected_start": "2026-12-20",
+                            "expected_end": "2026-12-22",
+                            "started_at": "2026-12-20T09:00:00Z",
+                            "ended_at": "2026-12-22T09:15:00Z",
+                            "created_at": "2026-12-19T16:00:00Z",
+                            "updated_at": "2026-12-22T09:15:00Z",
+                        }
+                    ],
+                    "success_criteria": [
+                        {
+                            "criterion_id": "crit_latency",
+                            "description": "p95 under 200ms",
+                            "status": "open",
+                            "evidence_summary": "182.5ms",
+                            "updated_at": "2026-12-24T18:00:00Z",
+                        }
+                    ],
+                    "schedule_ids": ["sched_daily_check"],
+                    "heartbeat_item_ids": ["hb_launch_watch"],
+                    "work_policy_status": "active",
+                    "created_at": "2026-12-19T15:30:00Z",
+                    "satisfied_at": None,
+                    "root_conversation_id": cid,
+                    "root_session_key": skey,
+                    "root_session_status": "active",
+                    "target_date": "2027-01-15",
+                    "next_scheduled_run": "2026-12-26T08:00:00Z",
+                    "needs": [
+                        {
+                            "need_id": "obj_need_schema",
+                            "from_objective_id": "obj_billing_schema",
+                            "what": "Freeze ledger schema",
+                            "needed_by": "2026-12-27",
+                            "state": "met",
+                            "updated_at": "2026-12-23T14:00:00Z",
+                            "target_missing": False,
+                        }
+                    ],
+                    "measurements": [
+                        {
+                            "measurement_id": "obj_meas_p95",
+                            "name": "Checkout p95 latency",
+                            "unit": "ms",
+                            "target": 200.0,
+                            "better_direction": "lower",
+                            "points": [
+                                {"date": "2026-12-21", "value": 245.5, "note": "Before tuning"}
+                            ],
+                            "updated_at": "2026-12-24T18:00:00Z",
+                        }
+                    ],
+                    "proposals": [
+                        {
+                            "proposal_id": "obj_prop_rollout",
+                            "question": "Which rollout pace?",
+                            "options": [
+                                {
+                                    "option_id": "obj_opt_canary",
+                                    "label": "5% canary",
+                                    "cost": "2 days",
+                                    "consequence": "Lower risk",
+                                },
+                                {
+                                    "option_id": "obj_opt_direct",
+                                    "label": "Full cutover",
+                                    "cost": "Higher rollback risk",
+                                    "consequence": "Finishes sooner",
+                                },
+                            ],
+                            "recommended_option_id": "obj_opt_canary",
+                            "state": "open",
+                            "chosen_option_id": None,
+                            "answer_summary": None,
+                            "created_at": "2026-12-24T19:00:00Z",
+                            "updated_at": "2026-12-24T19:00:00Z",
+                        }
+                    ],
+                    "updated_at": "2026-12-25T10:00:00Z",
+                    "available_actions": ["pause", "stop", "abandon", "delete"],
+                }
+            ]
+
+            objs_resp = await client.get("/api/workspace/objectives", headers=headers)
+            assert objs_resp.status == 200
+            real_rest["GET /api/workspace/objectives"] = await objs_resp.json()
+
+            obj_ctrl_resp = await client.post(
+                "/api/workspace/objectives/obj_launch_q1/control",
+                headers=headers,
+                json={"action": "pause", "expected_record_digest": "a" * 64},
+            )
+            assert obj_ctrl_resp.status == 200
+            real_rest["POST /api/workspace/objectives/{objective_id}/control"] = (
+                await obj_ctrl_resp.json()
+            )
+            # F13: Verify documented control status values for stop/resume/abandon match real handler output.
+            for ctrl_action, expected_ctrl_status in (
+                ("stop", "paused"),
+                ("resume", "active"),
+                ("abandon", "abandoned"),
+            ):
+                ctrl_check = await client.post(
+                    "/api/workspace/objectives/obj_launch_q1/control",
+                    headers=headers,
+                    json={"action": ctrl_action, "expected_record_digest": "a" * 64},
+                )
+                assert ctrl_check.status == 200
+                assert (await ctrl_check.json())["status"] == expected_ctrl_status
+
+            tasks_resp = await client.get("/api/workspace/tasks", headers=headers)
+            assert tasks_resp.status == 200
+            real_rest["GET /api/workspace/tasks"] = await tasks_resp.json()
+
+            # Capture real SSE frames for all 13 event types.
+            real_sse: dict[str, tuple[str | None, str, dict[str, object]]] = {}
+            async with client.get("/api/workspace/events/stream", headers=headers) as sse_resp:
+                ready_frame = await _read_sse_event(sse_resp)
+                real_sse["ready"] = ready_frame
+
+                await client.post(
+                    "/api/workspace/chat",
+                    headers=headers,
+                    json={
+                        "session_key": skey,
+                        "client_request_id": "req-doc-sse-1",
+                        "message": "Check status of step_canary.",
+                    },
+                )
+                msg_frame = await _read_sse_event(sse_resp)
+                _ = await _read_sse_event(sse_resp)  # assistant reply
+                real_sse["thread.message"] = msg_frame
+
+                await client.patch(
+                    f"/api/workspace/sessions/{skey2}",
+                    headers=headers,
+                    json={"session_alias": "Budget Review Q1"},
+                )
+                real_sse["thread.status"] = await _read_sse_event(sse_resp)
+
+                req2 = access_requests.submit(
+                    requester=worker_p,
+                    person=owner_p,
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+                    level=AccessLevel.WRITE,
+                    reason="Publish release notes draft",
+                    task_id="task_alpha_1",
+                ).request
+                assert req2 is not None
+                stored_inbox.send_notice(
+                    AccessNoticeV1(
+                        notice_id="access_notice_doc_2",
+                        team_id=config.manager.team_id,
+                        kind=AccessNoticeKind.HAND_DOWN,
+                        recipient_person_id="user_alpha",
+                        title="TeamArchitect handed read access to WebResearchAgent",
+                        summary="WebResearchAgent received read access to Web research.",
+                        grant_id="grant_doc_2",
+                        created_at_utc=datetime(2026, 12, 25, 13, 10, 0, tzinfo=timezone.utc),
+                    )
+                )
+                gw.objectives[0]["current_focus"] = "Canary 5% rollout started"
+                team_commands.active_tasks[0]["latest_activity"] = "Canary error rate 0.01%"
+                team_commands.queue_digest = "d" * 64
+                website.workspace_api.broker.notify("user_alpha")
+
+                for _ in range(4):
+                    frame = await _read_sse_event(sse_resp)
+                    etype = frame[1]
+                    if etype == "objective.updated":
+                        real_sse["objective.updated (upserted)"] = frame
+                    elif etype == "task.updated":
+                        real_sse["task.updated (active)"] = frame
+                    else:
+                        real_sse[etype] = frame
+
+                dec_r = await client.post(
+                    f"/api/workspace/inbox/requests/{req2.request_id}/decision",
+                    headers=headers,
+                    json={"choice": "approve", "keep": False},
+                )
+                assert dec_r.status == 200
+                real_sse["inbox.decision"] = await _read_sse_event(sse_resp)
+
+                saved_obj = gw.objectives.pop(0)
+                gw.team_members = []
+                website.workspace_api.broker.notify("user_alpha")
+                for _ in range(2):
+                    frame = await _read_sse_event(sse_resp)
+                    if frame[1] == "objective.updated":
+                        real_sse["objective.updated (removed)"] = frame
+                    elif frame[1] == "task.updated":
+                        real_sse["task.updated (agent departed / removed)"] = frame
+
+                gw.objectives.append(saved_obj)
+                gw.team_members = [
+                    {
+                        "agent_id": "agent_architect",
+                        "agent_type": "TeamArchitect",
+                        "display_name": "TeamArchitect",
+                        "is_team_lead": True,
+                        "status": "online",
+                    }
+                ]
+                req3 = access_requests.submit(
+                    requester=worker_p,
+                    person=owner_p,
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:memory"),
+                    level=AccessLevel.WRITE,
+                    reason="Record release lessons",
+                    task_id="task_alpha_1",
+                ).request
+                assert req3 is not None
+                website.workspace_api.broker.notify("user_alpha")
+                for _ in range(3):
+                    await _read_sse_event(sse_resp)
+                sse_resp.close()
+
+            ready_id = ready_frame[0]
+            assert ready_id is not None
+            stream_id = str(ready_frame[2]["stream_id"])
+            stale_cursor = ready_id.replace(stream_id, "ws_000000000000")
+            async with client.get(
+                "/api/workspace/events/stream",
+                headers={**headers, "Last-Event-ID": stale_cursor},
+            ) as resync_resp:
+                real_sse["resync"] = await _read_sse_event(resync_resp)
+                resync_resp.close()
+
+            bad_cursor = f"ws1:{stream_id}:0:not_a_real_transcript_cursor"
+            async with client.get(
+                "/api/workspace/events/stream",
+                headers={**headers, "Last-Event-ID": bad_cursor},
+            ) as reset_resp:
+                real_sse["cursor_reset_required"] = await _read_sse_event(reset_resp)
+                reset_resp.close()
+
+            task_ctrl_resp = await client.post(
+                "/api/workspace/tasks/control",
+                headers=headers,
+                json={"action": "cancel", "task_id": "task_alpha_1", "inventory_digest": "d" * 64},
+            )
+            assert task_ctrl_resp.status == 200
+            real_rest["POST /api/workspace/tasks/control"] = await task_ctrl_resp.json()
+
+            async with client.get("/api/workspace/events/stream", headers=headers) as unauth_resp:
+                await _read_sse_event(unauth_resp)
+                logout_resp = await client.post("/api/workspace/logout", headers=headers)
+                assert logout_resp.status == 200
+                real_rest["POST /api/workspace/logout"] = await logout_resp.json()
+                real_sse["unauthorized"] = await _read_sse_event(unauth_resp)
+                unauth_resp.close()
+
+            await website.workspace_api.broker.close()
+
+            # Compare every REST example against real handler output.
+            for key in sorted(expected_rest_keys):
+                _assert_same_json_shape(rest_examples[key], real_rest[key], path=f"REST[{key}]")
+
+            # Compare every SSE example against real stream output.
+            for key in sorted(expected_sse_keys):
+                doc_id, doc_ev, doc_payload = sse_examples[key]
+                real_id, real_ev, real_payload = real_sse[key]
+                assert doc_ev == real_ev, f"SSE event name mismatch for {key}: {doc_ev} vs {real_ev}"
+                assert (doc_id is not None) == (real_id is not None), (
+                    f"SSE id presence mismatch for {key}: doc={doc_id!r}, real={real_id!r}"
+                )
+                _assert_same_json_shape(doc_payload, real_payload, path=f"SSE[{key}]")
+
+            # Explicitly check critical inbox / task / objective invariants from C45 and C46.
+            from custom_messages.enums import ObjectiveStatus, ProgressState
+
+            doc_obj_ctrl = rest_examples["POST /api/workspace/objectives/{objective_id}/control"]
+            real_obj_ctrl = real_rest["POST /api/workspace/objectives/{objective_id}/control"]
+            assert doc_obj_ctrl["status"] == real_obj_ctrl["status"] == ObjectiveStatus.PAUSED.value  # type: ignore[index]
+            assert doc_obj_ctrl["message"] == real_obj_ctrl["message"]  # type: ignore[index]
+
+            doc_rest_dec = rest_examples["POST /api/workspace/inbox/requests/{request_id}/decision"]["review"]  # type: ignore[index]
+            assert doc_rest_dec["status"] == AccessRequestStatus.GRANTED.value  # type: ignore[index]
+            assert doc_rest_dec["can_decide"] is False  # type: ignore[index]
+            assert doc_rest_dec["choices"] == []  # type: ignore[index]
+
+            doc_req_card = sse_examples["inbox.request"][2]["data"]["request"]  # type: ignore[index]
+            doc_dec_card = sse_examples["inbox.decision"][2]["data"]["review"]  # type: ignore[index]
+            assert doc_req_card["status"] == AccessRequestStatus.WAITING.value  # type: ignore[index]
+            assert doc_req_card["can_decide"] is True  # type: ignore[index]
+            assert len(doc_req_card["choices"]) >= 2  # type: ignore[index]
+            assert doc_dec_card["status"] == AccessRequestStatus.GRANTED.value  # type: ignore[index]
+            assert doc_dec_card["can_decide"] is False  # type: ignore[index]
+            assert doc_dec_card["choices"] == []  # type: ignore[index]
+            assert "note" not in doc_dec_card  # type: ignore[operator]
+
+            # Verify change_review_view has exact same fields as review_view plus case_id.
+            sample_case = ChangeCaseRecord(
+                team_id=config.manager.team_id,
+                request_id="req_work_1",
+                record_kind=ChangeRecordKind.OBJECTIVE,
+                record_key="obj_launch_q1",
+                case_id="case_doc_1",
+                shown_position=1,
+                person_id="user_alpha",
+                state=CaseState.ASKED,
+                opened_at_utc="2026-12-25T13:00:00Z",
+                updated_at_utc="2026-12-25T13:00:00Z",
+                version_shown="v1",
+                planned_fields=("title",),
+                planned_digest="a" * 64,
+                record_label="Q1 Service Launch",
+                brief_json="{}",
+                review_request_id="change_req_doc_1",
+                question="Keep current title or use planned change?",
+                task_id="task_alpha_1",
+                requester_agent_id="agent_architect",
+                requester_agent_type="TeamArchitect",
+            )
+            cr_view = real_inbox.change_review_view(sample_case, viewer_id="user_alpha")
+            assert set(cr_view.keys()) == set(doc_req_card.keys()) | {"case_id"}  # type: ignore[union-attr]
+
+            # Verify exact model fields and valid enum states on documented tasks and objectives.
+            doc_task = rest_examples["GET /api/workspace/tasks"]["tasks"][0]  # type: ignore[index]
+            assert set(doc_task.keys()) == set(WebTaskV1.model_fields.keys())
+            assert doc_task["state"] == real_rest["GET /api/workspace/tasks"]["tasks"][0]["state"]  # type: ignore[index]
+            assert doc_task["state"] in {s.value for s in ProgressState}
+            doc_sse_task = sse_examples["task.updated (active)"][2]["data"]["tasks"][0]  # type: ignore[index]
+            assert set(doc_sse_task.keys()) == set(WebTaskV1.model_fields.keys())
+            assert doc_sse_task["state"] in {s.value for s in ProgressState}
+            doc_obj = rest_examples["GET /api/workspace/objectives"]["objectives"][0]  # type: ignore[index]
+            assert set(doc_obj.keys()) == set(WebObjectiveV1.model_fields.keys())
+            assert doc_obj["status"] == real_rest["GET /api/workspace/objectives"]["objectives"][0]["status"]  # type: ignore[index]
+            assert doc_obj["status"] in {s.value for s in ObjectiveStatus}
+    finally:
+        await website.workspace_api.broker.close()
+        real_inbox.close()
+        access_service.cedar.close()

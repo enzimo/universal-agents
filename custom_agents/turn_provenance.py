@@ -276,6 +276,7 @@ TRUSTED_INTERNAL_TOOLS: frozenset[str] = frozenset(
         "enable_heartbeat_item",
         "disable_heartbeat_item",
         "objectives",
+        "objective_tracking",
         "objective_work_sessions",
         "objective_work_profiles",
         "propose_objective_work_profile",

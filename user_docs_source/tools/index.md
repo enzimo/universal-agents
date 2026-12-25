@@ -71,7 +71,9 @@ pools. Plan execution and recovery stay shown.
 
 - TeamLead's prompt lists these groups by name and purpose, which costs far
   less than their full definitions on every call. It loads one with
-  `use_tools` (for example `use_tools(tool_ids=['fn:objectives'])`), and
+  `use_tools` (for example `use_tools(tool_ids=['fn:objectives'])`, which
+  includes `objectives` and `objective_tracking` for dates, needs,
+  measurements, proposals, and plan step dates), and
   `find_tools` says which results load this way, listing the tools that match
   the most words of its search first. Asking to load a group that is always
   shown, such as memory, answers that its functions are already in the list.

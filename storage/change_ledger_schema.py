@@ -296,8 +296,9 @@ def _add_changed_fields(conn: Any) -> None:
     without the column every knowledge page save would fail. Entries from 0.9
     did not record which fields they set, so they count as setting all of
     them (``OLDER_ENTRY_FIELDS``): a request that saw one leaves an
-    overlapping change to the person rather than overwrite it. Note entries
-    are never read for fields. Later opens find the column with a read.
+    overlapping change to the person rather than overwrite it. Older 0.9 note
+    (``append``) entries also receive that default value and remain ignored by
+    ``_counted_changes`` and ``unnoticed_changes``. Later opens find the column with a read.
     """
 
     column_type = f"TEXT NOT NULL DEFAULT '{OLDER_ENTRY_FIELDS}'"

@@ -132,6 +132,18 @@ class SessionRepository(Protocol):
         limit: int,
     ) -> list[WebChatThreadRecord]: ...
 
+    def list_archived_web_chat_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int,
+        before_updated_at: str | None = None,
+        before_session_key: str | None = None,
+        include_last_message: bool = True,
+    ) -> list[WebChatThreadRecord]: ...
+
     def list_saved_ask_session_refs(
         self,
         *,
@@ -242,6 +254,8 @@ class SessionRepository(Protocol):
     ) -> None: ...
 
     def set_session_status(self, session_key: str, status: str) -> bool: ...
+
+    def restore_archived_session(self, session_key: str) -> bool: ...
 
     def lock_saved_ask_session(
         self,

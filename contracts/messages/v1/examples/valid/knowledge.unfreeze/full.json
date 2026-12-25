@@ -1,5 +1,5 @@
 {
-  "protocol": "1.8",
+  "protocol": "1.9",
   "kind": "knowledge.unfreeze",
   "message_id": "01928f3a-7b2c-7491-8000-000000000491",
   "idempotency_key": "knowledge.unfreeze:AuZky5pwNWr-8X9nAUqFWgINNYDZP01gtUkaPO_0tek",
@@ -52,5 +52,5 @@
     "page": "deployment-guide"
   },
   "body_digest": "PfMXVFIImW1YsnxKdGu9KW9v-4EdGTMs6LOIFBssGUA",
-  "signature": "CMIkRqzp4N3y8w8BnfnCYqHM8JpGiIKwLK8KFWm85J96zT9J7m2ozG0e9oo94D390Ykz16cJ9JgXwHQL0xY2CQ"
+  "signature": "BQMacGrtojMm2yuwvoqzmUxrTdyIOCVpAK4iUTp7gwJ1SlNdMKJyMgNTKh5YfVcdNtOiYOph-aCrpBKfuD3rCQ"
 }

@@ -90,6 +90,111 @@ class PlanRepository(Protocol):
     ) -> List[PlanListRecord]: ...
 
 
+def get_plan_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    plan_id: str,
+    *,
+    owner_agent_id: str,
+    for_update: bool = False,
+) -> Optional[PlanRecord]:
+    """Read one Plan row inside an existing repository transaction (optional Postgres row lock)."""
+
+    if not owner_agent_id:
+        raise ValueError("PlanRepository access requires owner_agent_id.")
+    lock = " FOR UPDATE" if for_update and dialect.name == "Postgres" else ""
+    row = conn.execute(
+        f"""
+        SELECT plan_data
+        FROM plans
+        WHERE plan_id = {dialect.bind} AND owner_agent_id = {dialect.bind}
+        ORDER BY updated_at DESC
+        LIMIT 1{lock}
+        """,
+        (plan_id, owner_agent_id),
+    ).fetchone()
+    if not row:
+        return None
+    return PlanRecord.model_validate_json(row[0])
+
+
+def save_plan_in_tx(conn: Any, dialect: SqlDialect, plan: PlanRecord) -> PlanRecord:
+    """Persist one Plan row and synchronize its artifact references inside an existing transaction."""
+
+    plan = PlanRecord.model_validate(plan.model_dump(mode="python"))
+    owner_scope = plan.owner_agent_id or "unknown_agent"
+    record_id = f"{owner_scope}::{plan.plan_id}"
+    conn.execute(
+        f"""
+        INSERT INTO plans
+            (
+                plan_record_id, plan_id, owner_agent_id, owner_agent_name,
+                team_id, owner_named_agent_type, root_task_id,
+                root_conversation_id, objective_id, objective_title,
+                status, plan_data, created_at, updated_at
+            )
+        VALUES ({dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind}, {dialect.bind})
+        ON CONFLICT(plan_record_id) DO UPDATE SET
+            owner_agent_id = excluded.owner_agent_id,
+            owner_agent_name = excluded.owner_agent_name,
+            team_id = excluded.team_id,
+            owner_named_agent_type = excluded.owner_named_agent_type,
+            root_task_id = excluded.root_task_id,
+            root_conversation_id = excluded.root_conversation_id,
+            objective_id = excluded.objective_id,
+            objective_title = excluded.objective_title,
+            status = excluded.status,
+            plan_data = excluded.plan_data,
+            updated_at = excluded.updated_at
+        """,
+        (
+            record_id,
+            plan.plan_id,
+            plan.owner_agent_id,
+            plan.owner_agent_name,
+            plan.team_id,
+            plan.owner_named_agent_type,
+            plan.root_task_id,
+            plan.root_conversation_id,
+            plan.objective_id,
+            plan.objective_title,
+            plan.status.value,
+            plan.model_dump_json(),
+            plan.created_at,
+            plan.updated_at,
+        ),
+    )
+    if str(plan.status.value or "").strip().lower() in {"completed", "failed", "cancelled", "abandoned"}:
+        release_artifact_references_for_targets_in_tx(
+            conn,
+            dialect,
+            ref_kind=REF_KIND_PLAN,
+            ref_ids=[record_id],
+        )
+    else:
+        plan_payload = plan.model_dump(mode="json")
+        paths = extract_artifact_paths_from_payload(plan_payload)
+        task_ids = plan_protected_task_ids_from_dict(plan_payload)
+        plan_owner = resolve_plan_owner_in_tx(
+            conn,
+            dialect,
+            objective_id=plan.objective_id,
+            root_conversation_id=plan.root_conversation_id,
+        )
+        sync_artifact_references_for_target_in_tx(
+            conn,
+            dialect,
+            storage_paths=paths,
+            source_task_ids=task_ids,
+            ref_kind=REF_KIND_PLAN,
+            ref_id=record_id,
+            team_id=str(plan.team_id or ""),
+            owner_canonical_user_id=plan_owner,
+            team_shared_only=(not plan_owner),
+        )
+    return plan
+
+
 class _RelationalPlanRepository:
     """Shared record operations for durable plan persistence."""
 
@@ -165,76 +270,8 @@ class _RelationalPlanRepository:
 
 
     def save_plan(self, plan: PlanRecord) -> None:
-        record_id = self._plan_record_id(plan)
         with self._connect() as conn:
-            conn.execute(
-                f"""
-                INSERT INTO plans
-                    (
-                        plan_record_id, plan_id, owner_agent_id, owner_agent_name,
-                        team_id, owner_named_agent_type, root_task_id,
-                        root_conversation_id, objective_id, objective_title,
-                        status, plan_data, created_at, updated_at
-                    )
-                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
-                ON CONFLICT(plan_record_id) DO UPDATE SET
-                    owner_agent_id = excluded.owner_agent_id,
-                    owner_agent_name = excluded.owner_agent_name,
-                    team_id = excluded.team_id,
-                    owner_named_agent_type = excluded.owner_named_agent_type,
-                    root_task_id = excluded.root_task_id,
-                    root_conversation_id = excluded.root_conversation_id,
-                    objective_id = excluded.objective_id,
-                    objective_title = excluded.objective_title,
-                    status = excluded.status,
-                    plan_data = excluded.plan_data,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    record_id,
-                    plan.plan_id,
-                    plan.owner_agent_id,
-                    plan.owner_agent_name,
-                    plan.team_id,
-                    plan.owner_named_agent_type,
-                    plan.root_task_id,
-                    plan.root_conversation_id,
-                    plan.objective_id,
-                    plan.objective_title,
-                    plan.status.value,
-                    plan.model_dump_json(),
-                    plan.created_at,
-                    plan.updated_at,
-                ),
-            )
-            if str(plan.status.value or "").strip().lower() in {"completed", "failed", "cancelled", "abandoned"}:
-                release_artifact_references_for_targets_in_tx(
-                    conn,
-                    self._dialect,
-                    ref_kind=REF_KIND_PLAN,
-                    ref_ids=[record_id],
-                )
-            else:
-                plan_payload = plan.model_dump(mode="json")
-                paths = extract_artifact_paths_from_payload(plan_payload)
-                task_ids = plan_protected_task_ids_from_dict(plan_payload)
-                plan_owner = resolve_plan_owner_in_tx(
-                    conn,
-                    self._dialect,
-                    objective_id=plan.objective_id,
-                    root_conversation_id=plan.root_conversation_id,
-                )
-                sync_artifact_references_for_target_in_tx(
-                    conn,
-                    self._dialect,
-                    storage_paths=paths,
-                    source_task_ids=task_ids,
-                    ref_kind=REF_KIND_PLAN,
-                    ref_id=record_id,
-                    team_id=str(plan.team_id or ""),
-                    owner_canonical_user_id=plan_owner,
-                    team_shared_only=(not plan_owner),
-                )
+            save_plan_in_tx(conn, self._dialect, plan)
             conn.commit()
 
     def get_plan(

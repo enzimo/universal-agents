@@ -8,7 +8,8 @@ Design invariants:
   message resume survives broker restarts.
 - ``thread.status``, ``inbox.*``, ``objective.updated``, and ``task.updated``
   are snapshot-diffed domains stored in a bounded per-user ring buffer
-  (``MAX_STATE_EVENTS_PER_USER``). They reflect latest state rather than every
+  (bounded by both ``MAX_STATE_EVENTS_PER_USER`` and
+  ``MAX_STATE_EVENT_BYTES_PER_USER``). They reflect latest state rather than every
   intermediate transition. Within a single ``stream_id``, ``seq``
   (``state_seq + transcript_seq``) is strictly monotonic. On a broker restart
   or idle-eviction (new ``stream_id``), the stream replays missed durable
@@ -78,6 +79,7 @@ _EMPTY_TASK_INVENTORY_DIGEST = contract_sha256({"tasks": []})
 
 MAX_USERS_IN_BROKER = 512
 MAX_STATE_EVENTS_PER_USER = 1000
+MAX_STATE_EVENT_BYTES_PER_USER = 1024 * 1024
 MAX_PROBED_TASK_AGENTS = 16
 TRANSCRIPT_PAGE_LIMIT = 100
 MAX_BACKOFF_MULTIPLIER = 4
@@ -169,11 +171,15 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _stable_digest(value: Any) -> str:
+def _stable_digest_and_size(value: Any) -> tuple[str, int]:
     encoded = json.dumps(
         value, sort_keys=True, separators=(",", ":"), default=str
     ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(encoded).hexdigest(), len(encoded)
+
+
+def _stable_digest(value: Any) -> str:
+    return _stable_digest_and_size(value)[0]
 
 
 @dataclass(frozen=True)
@@ -184,6 +190,7 @@ class WorkspaceStateEvent:
     event_type: str
     timestamp: str
     data: dict[str, Any]
+    size_bytes: int = 0
 
 
 @dataclass
@@ -207,14 +214,17 @@ class UserEventStream:
         owner: str,
         *,
         max_events: int = MAX_STATE_EVENTS_PER_USER,
+        max_event_bytes: int = MAX_STATE_EVENT_BYTES_PER_USER,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.owner = owner
         self.stream_id = f"ws_{secrets.token_hex(6)}"
         self._max_events = max(1, int(max_events))
+        self._max_event_bytes = max(1, int(max_event_bytes))
         self._clock = clock
         self._state_lock = asyncio.Lock()
-        self._events: deque[WorkspaceStateEvent] = deque(maxlen=self._max_events)
+        self._events: deque[WorkspaceStateEvent] = deque()
+        self._events_bytes: int = 0
         self._latest_state_seq: int = 0
         self._initialized: bool = False
         self._subscribers: int = 0
@@ -252,6 +262,10 @@ class UserEventStream:
         if not self._events:
             return self._latest_state_seq + 1
         return self._events[0].state_seq
+
+    @property
+    def retained_bytes(self) -> int:
+        return self._events_bytes
 
     @property
     def subscribers(self) -> int:
@@ -358,15 +372,55 @@ class UserEventStream:
             "stale_domains": sorted(self._stale_domains),
         }
 
-    def _append_locked(self, event_type: str, data: dict[str, Any]) -> WorkspaceStateEvent:
+    def _evict_bytes_locked(
+        self,
+        *,
+        protect_from_seq: int | None = None,
+    ) -> None:
+        """Trim oldest retained events until within ``_max_event_bytes``.
+
+        Never evicts the sole newest event, and when ``protect_from_seq`` is
+        given, never evicts events added by the current refresh so a single
+        large snapshot refresh does not disconnect an up-to-date reader (C40).
+        """
+
+        while len(self._events) > 1 and self._events_bytes > self._max_event_bytes:
+            oldest = self._events[0]
+            if protect_from_seq is not None and oldest.state_seq >= protect_from_seq:
+                break
+            evicted = self._events.popleft()
+            self._events_bytes = max(0, self._events_bytes - evicted.size_bytes)
+
+    def _append_locked(
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        size_bytes: int | None = None,
+        evict_bytes: bool = True,
+    ) -> WorkspaceStateEvent:
         self._latest_state_seq += 1
+        measured_bytes = (
+            max(0, int(size_bytes))
+            if size_bytes is not None
+            else len(
+                json.dumps(data, separators=(",", ":"), default=str).encode("utf-8")
+            )
+        )
         event = WorkspaceStateEvent(
             state_seq=self._latest_state_seq,
             event_type=event_type,
             timestamp=_utc_now_iso(),
             data=data,
+            size_bytes=measured_bytes,
         )
+        while len(self._events) >= self._max_events:
+            evicted = self._events.popleft()
+            self._events_bytes = max(0, self._events_bytes - evicted.size_bytes)
         self._events.append(event)
+        self._events_bytes += event.size_bytes
+        if evict_bytes:
+            self._evict_bytes_locked()
         return event
 
 
@@ -380,6 +434,7 @@ class WorkspaceEventBroker:
         auth: WorkspaceAuthSupport,
         max_users: int = MAX_USERS_IN_BROKER,
         max_events_per_user: int = MAX_STATE_EVENTS_PER_USER,
+        max_event_bytes_per_user: int = MAX_STATE_EVENT_BYTES_PER_USER,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         thread_status_interval_seconds: float = DEFAULT_THREAD_STATUS_INTERVAL_SECONDS,
         inbox_interval_seconds: float = DEFAULT_INBOX_INTERVAL_SECONDS,
@@ -395,6 +450,7 @@ class WorkspaceEventBroker:
         self.auth = auth
         self._max_users = max(1, int(max_users))
         self._max_events_per_user = max(1, int(max_events_per_user))
+        self._max_event_bytes_per_user = max(1, int(max_event_bytes_per_user))
         self.poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self._domain_intervals: dict[str, float] = {
             DOMAIN_THREAD_STATUS: max(0.0, float(thread_status_interval_seconds)),
@@ -482,6 +538,7 @@ class WorkspaceEventBroker:
         created = UserEventStream(
             owner,
             max_events=self._max_events_per_user,
+            max_event_bytes=self._max_event_bytes_per_user,
             clock=self._clock,
         )
         self._streams[owner] = created
@@ -816,7 +873,7 @@ class WorkspaceEventBroker:
                     )
                 )
             else:
-                # No active Web Chat thread -> clear cached objectives without fabricating a session (C01/F8).
+                # No existing Web Chat thread (active or archived) -> clear cached objectives without fabricating a session (C01/F8/C42).
                 snapshot.objectives = {}
                 snapshot.succeeded_domains.add(DOMAIN_OBJECTIVES)
         if DOMAIN_TASKS in due_domains and not default_session_failed:
@@ -833,7 +890,7 @@ class WorkspaceEventBroker:
                     )
                 )
             else:
-                # No active Web Chat thread -> clear cached tasks without fabricating a session (C01/F8).
+                # No existing Web Chat thread (active or archived) -> clear cached tasks without fabricating a session (C01/F8/C42).
                 snapshot.tasks_by_agent = {}
                 snapshot.succeeded_domains.add(DOMAIN_TASKS)
 
@@ -928,7 +985,10 @@ class WorkspaceEventBroker:
             chat_id=WEB_CHAT_CHAT_ID,
             canonical_user_id=owner,
         )
-        result = await self.application.operations.list_web_chat_objectives(context)
+        result = await self.application.operations.list_web_chat_objectives(
+            context,
+            fail_on_root_thread_lookup_error=True,
+        )
         dumped = result.model_dump(mode="json")
         objectives: dict[str, dict[str, Any]] = {}
         for item in dumped.get("objectives", ()):
@@ -1015,6 +1075,7 @@ class WorkspaceEventBroker:
         snapshot: _ProbeSnapshot,
         emit_diffs: bool,
     ) -> bool:
+        refresh_start_seq = stream._latest_state_seq + 1
         emitted = False
         if snapshot.thread_status is not None:
             emitted |= self._apply_thread_status_locked(
@@ -1039,6 +1100,8 @@ class WorkspaceEventBroker:
                 failed_agents=snapshot.tasks_failed_agents,
                 emit_diffs=emit_diffs,
             )
+        if emitted:
+            stream._evict_bytes_locked(protect_from_seq=refresh_start_seq)
         return emitted
 
     @staticmethod
@@ -1048,12 +1111,17 @@ class WorkspaceEventBroker:
         *,
         emit_diffs: bool,
     ) -> bool:
-        digest = _stable_digest(status_payload)
+        digest, payload_bytes = _stable_digest_and_size(status_payload)
         changed = stream._thread_status_digest != digest
         stream._thread_status_digest = digest
         stream._thread_status_payload = dict(status_payload)
         if changed and emit_diffs:
-            stream._append_locked("thread.status", dict(status_payload))
+            stream._append_locked(
+                "thread.status",
+                stream._thread_status_payload,
+                size_bytes=payload_bytes,
+                evict_bytes=False,
+            )
             return True
         return False
 
@@ -1069,12 +1137,17 @@ class WorkspaceEventBroker:
         emitted = False
         prev_waiting = stream._inbox_waiting
         prev_counts = stream._inbox_counts
+        new_waiting_info = {
+            req_id: _stable_digest_and_size(card) for req_id, card in waiting.items()
+        }
         new_waiting_digests = {
-            req_id: _stable_digest(card) for req_id, card in waiting.items()
+            req_id: digest for req_id, (digest, _) in new_waiting_info.items()
         }
         if emit_diffs:
+            _, counts_bytes = _stable_digest_and_size(counts)
             for req_id in sorted(waiting.keys()):
-                if prev_waiting.get(req_id) != new_waiting_digests[req_id]:
+                digest, card_bytes = new_waiting_info[req_id]
+                if prev_waiting.get(req_id) != digest:
                     stream._append_locked(
                         "inbox.request",
                         {
@@ -1082,6 +1155,11 @@ class WorkspaceEventBroker:
                             "request": dict(waiting[req_id]),
                             "counts": dict(counts),
                         },
+                        size_bytes=card_bytes
+                        + counts_bytes
+                        + len(req_id.encode("utf-8"))
+                        + 40,
+                        evict_bytes=False,
                     )
                     emitted = True
             for req_id in sorted(set(prev_waiting.keys()) - set(waiting.keys())):
@@ -1092,13 +1170,19 @@ class WorkspaceEventBroker:
                         "review": resolved.get(req_id),
                         "counts": dict(counts),
                     },
+                    evict_bytes=False,
                 )
                 emitted = True
             if (
                 prev_counts is not None
                 and prev_counts.get("unread_notices") != counts.get("unread_notices")
             ):
-                stream._append_locked("inbox.notices", {"counts": dict(counts)})
+                stream._append_locked(
+                    "inbox.notices",
+                    {"counts": dict(counts)},
+                    size_bytes=counts_bytes + 12,
+                    evict_bytes=False,
+                )
                 emitted = True
         stream._inbox_waiting = new_waiting_digests
         stream._inbox_waiting_cards = {
@@ -1119,12 +1203,15 @@ class WorkspaceEventBroker:
         next_map: dict[str, tuple[str, dict[str, Any]]] = {}
         for obj_id in sorted(objectives.keys()):
             obj = objectives[obj_id]
-            digest = _stable_digest(obj)
-            next_map[obj_id] = (digest, dict(obj))
+            digest, obj_bytes = _stable_digest_and_size(obj)
+            obj_copy = dict(obj)
+            next_map[obj_id] = (digest, obj_copy)
             if emit_diffs and (obj_id not in prev or prev[obj_id][0] != digest):
                 stream._append_locked(
                     "objective.updated",
-                    {"action": "upserted", "objective": dict(obj)},
+                    {"action": "upserted", "objective": obj_copy},
+                    size_bytes=obj_bytes + 34,
+                    evict_bytes=False,
                 )
                 emitted = True
         if emit_diffs:
@@ -1132,6 +1219,7 @@ class WorkspaceEventBroker:
                 stream._append_locked(
                     "objective.updated",
                     {"action": "removed", "objective_id": removed_id},
+                    evict_bytes=False,
                 )
                 emitted = True
         stream._objectives = next_map
@@ -1152,10 +1240,16 @@ class WorkspaceEventBroker:
         next_map: dict[str, tuple[str, dict[str, Any]]] = {}
         for agent_id in sorted(tasks_by_agent.keys()):
             payload = tasks_by_agent[agent_id]
-            digest = _stable_digest(payload)
-            next_map[agent_id] = (digest, dict(payload))
+            digest, payload_bytes = _stable_digest_and_size(payload)
+            payload_copy = dict(payload)
+            next_map[agent_id] = (digest, payload_copy)
             if emit_diffs and (agent_id not in prev or prev[agent_id][0] != digest):
-                stream._append_locked("task.updated", dict(payload))
+                stream._append_locked(
+                    "task.updated",
+                    payload_copy,
+                    size_bytes=payload_bytes,
+                    evict_bytes=False,
+                )
                 emitted = True
         # Preserve transiently failed agents' cached entries; emit removal for truly departed agents (F8).
         for prev_agent_id in sorted(set(prev.keys()) - set(next_map.keys())):
@@ -1174,6 +1268,7 @@ class WorkspaceEventBroker:
                         "current_count": 0,
                         "inventory_digest": _EMPTY_TASK_INVENTORY_DIGEST,
                     },
+                    evict_bytes=False,
                 )
                 emitted = True
         stream._tasks_by_agent = next_map
@@ -1741,6 +1836,7 @@ __all__ = [
     "DOMAIN_TASKS",
     "DOMAIN_THREAD_STATUS",
     "MAX_PROBED_TASK_AGENTS",
+    "MAX_STATE_EVENT_BYTES_PER_USER",
     "MAX_STATE_EVENTS_PER_USER",
     "MAX_USERS_IN_BROKER",
     "UserEventStream",

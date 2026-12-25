@@ -13,18 +13,191 @@ from storage.plan_repository import PlanRepository
 
 from collections import deque
 from collections.abc import Collection
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from custom_agents.task_state_transitions import entry_written_by_this_task
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoveryTaskLink
 from storage.task_records import TaskInfo
+from custom_messages.contracts.common_v1 import validate_calendar_date, validate_date_range
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import ExecutionDigest, Task, TaskAnswer
+from custom_messages.contracts.task_v1 import ExecutionDigest, ExecutionPlanItem, Task, TaskAnswer
 from custom_messages.enums import ExecutionPlanItemStatus, ExecutionUnknownStatus, MessageMetaType, ObjectiveEventType, PlanActionStatus, PlanActionType, PlanStatus, PlanStepFailurePolicy, ProgressState, RequesterType, TaskActivityStage, TaskActivityType, TaskHistoryImportance, TaskHistorySource, TaskHistoryType
 from custom_messages.records.objectives import ObjectiveRecord
 from custom_messages.records.plans import PlanActionRecord, PlanRecord, PlanStepRecord
 from id_generation import new_id
+
+
+def _parse_utc_timestamp(ts: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime, or None when absent/invalid."""
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def advance_step_timestamp(now_ts: str, previous_ts: Optional[str]) -> str:
+    """Ensure a modified step's ``updated_at`` strictly moves forward even within the same microsecond."""
+    prev_dt = _parse_utc_timestamp(previous_ts)
+    now_dt = _parse_utc_timestamp(now_ts)
+    if prev_dt is None or now_dt is None:
+        return now_ts
+    if now_dt <= prev_dt:
+        return (prev_dt + timedelta(microseconds=1)).isoformat()
+    return now_ts
+
+
+def resolve_execution_plan_item_dates_and_timing(
+    existing: Any,
+    *,
+    status: ExecutionPlanItemStatus,
+    expected_start: Optional[str],
+    expected_end: Optional[str],
+    now_ts: str,
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], str]:
+    """Validate expected dates and compute actual ``started_at``/``ended_at``/``updated_at`` for an ExecutionPlanItem."""
+    parsed_start = (
+        None
+        if expected_start in (None, "")
+        else validate_calendar_date(expected_start, field_name="expected_start")
+    )
+    parsed_end = (
+        None
+        if expected_end in (None, "")
+        else validate_calendar_date(expected_end, field_name="expected_end")
+    )
+    new_start = (
+        (existing.expected_start if existing is not None else None)
+        if expected_start is None
+        else parsed_start
+    )
+    new_end = (
+        (existing.expected_end if existing is not None else None)
+        if expected_end is None
+        else parsed_end
+    )
+    validate_date_range(new_start, new_end)
+    terminal_statuses = {
+        ExecutionPlanItemStatus.COMPLETED,
+        ExecutionPlanItemStatus.DROPPED,
+    }
+    if existing is None:
+        started_at = now_ts if status == ExecutionPlanItemStatus.IN_PROGRESS else None
+        ended_at = now_ts if status in terminal_statuses else None
+        updated_at = now_ts
+    else:
+        prev_status = existing.status
+        started_at = existing.started_at
+        if (
+            status == ExecutionPlanItemStatus.IN_PROGRESS
+            and prev_status != ExecutionPlanItemStatus.IN_PROGRESS
+            and started_at is None
+        ):
+            started_at = now_ts
+        if status in terminal_statuses:
+            ended_at = (
+                existing.ended_at
+                if prev_status in terminal_statuses
+                else (existing.ended_at or now_ts)
+            )
+        else:
+            ended_at = None
+        updated_at = advance_step_timestamp(now_ts, existing.updated_at)
+    return new_start, new_end, started_at, ended_at, updated_at
+
+
+def apply_execution_plan_item_upsert(
+    digest: ExecutionDigest,
+    *,
+    title: str,
+    rationale: str,
+    step_id: Optional[str],
+    status: ExecutionPlanItemStatus,
+    status_detail: Optional[str],
+    resolution_summary: Optional[str],
+    expected_start: Optional[str],
+    expected_end: Optional[str],
+    now_ts: str,
+) -> tuple[ExecutionPlanItem, Dict[str, Any], str, Any]:
+    """Mutate ``digest.plan_items`` with validated dates/timing and return a rollback callback."""
+    item: Optional[ExecutionPlanItem] = None
+    previous: Dict[str, Any] = {}
+    previous_snapshot: Optional[ExecutionPlanItem] = None
+    for existing in digest.plan_items:
+        if existing.step_id == step_id:
+            item = existing
+            previous = existing.model_dump(mode="json")
+            previous_snapshot = existing.model_copy(deep=True)
+            break
+
+    new_expected_start, new_expected_end, started_at, ended_at, effective_ts = (
+        resolve_execution_plan_item_dates_and_timing(
+            item,
+            status=status,
+            expected_start=expected_start,
+            expected_end=expected_end,
+            now_ts=now_ts,
+        )
+    )
+    previous_digest_updated_at = digest.last_updated_at
+    was_new = item is None
+    if item is None:
+        item = ExecutionPlanItem(
+            step_id=step_id or ("plan_step_" + title.lower().replace(" ", "_")[:24]),
+            title=title,
+            rationale=rationale.strip(),
+            status=status,
+            status_detail=status_detail or None,
+            resolution_summary=resolution_summary or None,
+            expected_start=new_expected_start,
+            expected_end=new_expected_end,
+            started_at=started_at,
+            ended_at=ended_at,
+            created_at=effective_ts,
+            updated_at=effective_ts,
+        )
+        digest.plan_items.append(item)
+    else:
+        item.title = title
+        item.rationale = rationale.strip()
+        item.status = status
+        item.status_detail = status_detail or None
+        item.resolution_summary = resolution_summary or None
+        item.expected_start = new_expected_start
+        item.expected_end = new_expected_end
+        item.started_at = started_at
+        item.ended_at = ended_at
+        item.updated_at = effective_ts
+
+    def rollback() -> None:
+        if was_new:
+            if item in digest.plan_items:
+                digest.plan_items.remove(item)
+        elif previous_snapshot is not None:
+            for field in (
+                "title",
+                "rationale",
+                "status",
+                "status_detail",
+                "resolution_summary",
+                "expected_start",
+                "expected_end",
+                "started_at",
+                "ended_at",
+                "updated_at",
+            ):
+                setattr(item, field, getattr(previous_snapshot, field))
+        digest.last_updated_at = previous_digest_updated_at
+
+    return item, previous, effective_ts, rollback
 
 
 def plan_execution_active(
@@ -771,6 +944,48 @@ class PlanCoordinator:
             **unresolved,
         }
 
+    def _first_in_progress_timestamp(self, step_task_id: Optional[str]) -> Optional[str]:
+        """Return the first ``ProgressState.IN_PROGRESS`` timestamp recorded on ``step_task_id``, or None."""
+        if not step_task_id:
+            return None
+        task_info = self.operations.get_task_info(step_task_id)
+        if task_info is not None:
+            task = task_info.task
+        else:
+            archived = self.operations.get_task_from_db(step_task_id)
+            task = archived.get("main_task") if isinstance(archived, dict) else None
+        if task is None:
+            return None
+        for state, ts in getattr(task, "task_state", ()) or ():
+            state_val = state.value if isinstance(state, ProgressState) else str(state)
+            if state_val == ProgressState.IN_PROGRESS.value and ts:
+                return str(ts)
+        return None
+
+    def record_plan_step_started(self, task_id: str, timestamp: str) -> bool:
+        """Record a ``PlanStepRecord``'s actual ``started_at`` on its step task's first IN_PROGRESS state (C02)."""
+        if not self.operations.plans_enabled():
+            return False
+        link = self.plan_state.plan_step_task_links.get(task_id)
+        if link is None:
+            return False
+        plan = self.get_plan(link.plan_id)
+        if plan is None:
+            return False
+        target_step = next(
+            (step for step in plan.plan_steps if step.step_id == link.step_id),
+            None,
+        )
+        if target_step is None or target_step.started_at is not None:
+            return False
+        started_at = self._first_in_progress_timestamp(task_id) or timestamp
+        if not started_at:
+            return False
+        target_step.started_at = started_at
+        target_step.updated_at = advance_step_timestamp(timestamp or started_at, target_step.updated_at)
+        plan.updated_at = target_step.updated_at
+        return self._save_plan(plan)
+
     def _save_plan(self, plan: PlanRecord) -> bool:
         try:
             if plan.objective_id:
@@ -1002,7 +1217,28 @@ class PlanCoordinator:
             rationale = self.operations.compact_plan_step_text(raw_step.get("rationale"), max_chars=1000) or None
             if not title or not objective:
                 continue
-            semantic_steps.append({"title": title, "objective": objective, "rationale": rationale})
+            raw_expected_start = raw_step.get("expected_start")
+            raw_expected_end = raw_step.get("expected_end")
+            expected_start = (
+                validate_calendar_date(raw_expected_start, field_name="expected_start")
+                if raw_expected_start not in (None, "")
+                else None
+            )
+            expected_end = (
+                validate_calendar_date(raw_expected_end, field_name="expected_end")
+                if raw_expected_end not in (None, "")
+                else None
+            )
+            validate_date_range(expected_start, expected_end)
+            semantic_steps.append(
+                {
+                    "title": title,
+                    "objective": objective,
+                    "rationale": rationale,
+                    "expected_start": expected_start,
+                    "expected_end": expected_end,
+                }
+            )
 
         if final_review:
             titles = {step["title"].strip().lower() for step in semantic_steps}
@@ -1031,6 +1267,8 @@ class PlanCoordinator:
                 order_index=index,
                 depends_on_step_ids=[previous_step_id] if previous_step_id else [],
                 final_response_step=bool(raw_step.get("final_response_step")),
+                expected_start=raw_step.get("expected_start"),
+                expected_end=raw_step.get("expected_end"),
                 created_at=now_ts,
                 updated_at=now_ts,
             )
@@ -1689,6 +1927,10 @@ class PlanCoordinator:
             )
             step.step_task_ids.append(step_task_id)
             step.attempt_count = max(int(step.attempt_count or 0), len(step.step_task_ids))
+            if step.started_at is None:
+                first_started = self._first_in_progress_timestamp(step_task_id)
+                if first_started is not None:
+                    step.started_at = first_started
             if followup_still_active and not step_already_terminal and not step_has_newer_task:
                 step.status = ExecutionPlanItemStatus.IN_PROGRESS
                 step.status_detail = "Internal manager step task is queued."
@@ -1912,17 +2154,28 @@ class PlanCoordinator:
     ) -> tuple[bool, bool]:
         """Record a completed plan step and enqueue the next step if runnable."""
         step_task_id = link.step_task_id
+        first_started = (
+            self._first_in_progress_timestamp(step_task_id)
+            if target_step.started_at is None
+            else None
+        )
         if (
             target_step.status != ExecutionPlanItemStatus.COMPLETED
             or target_step.current_step_task_id == step_task_id
             or target_step.result_summary != result_summary
             or step_task_id not in target_step.step_task_ids
+            or target_step.ended_at is None
+            or first_started is not None
         ):
             if step_task_id not in target_step.step_task_ids:
                 target_step.step_task_ids.append(step_task_id)
                 target_step.attempt_count = max(
                     int(target_step.attempt_count or 0), len(target_step.step_task_ids)
                 )
+            if target_step.started_at is None and first_started is not None:
+                target_step.started_at = first_started
+            if target_step.ended_at is None:
+                target_step.ended_at = timestamp
             target_step.status = ExecutionPlanItemStatus.COMPLETED
             target_step.status_detail = "Internal step task completed."
             target_step.result_summary = result_summary
@@ -2109,6 +2362,10 @@ class PlanCoordinator:
                 target_step.attempt_count = max(
                     int(target_step.attempt_count or 0), len(target_step.step_task_ids)
                 )
+            if target_step.started_at is None:
+                first_started = self._first_in_progress_timestamp(step_task_id)
+                if first_started is not None:
+                    target_step.started_at = first_started
             target_step.status = ExecutionPlanItemStatus.BLOCKED
             target_step.status_detail = f"Internal step task ended in {terminal_state.value}."
             target_step.result_summary = result_summary

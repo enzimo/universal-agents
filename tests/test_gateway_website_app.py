@@ -2413,6 +2413,16 @@ async def test_web_chat_objectives_require_user_session_and_use_manager_authorit
                 "schedule_ids": [],
                 "heartbeat_item_ids": [],
                 "work_policy_status": None,
+                "created_at": None,
+                "satisfied_at": None,
+                "root_conversation_id": None,
+                "root_session_key": None,
+                "root_session_status": None,
+                "target_date": None,
+                "next_scheduled_run": None,
+                "needs": [],
+                "measurements": [],
+                "proposals": [],
                 "updated_at": "2026-08-24T12:00:00Z",
                 "deletion_requested_at": None,
                 "deleted_at": None,
@@ -4144,5 +4154,77 @@ async def test_knowledge_ask_thread_auth_csrf_origin_and_knowledge_off_enforceme
         assert off_post.status == 503
         assert (await off_post.json())["error"]["code"] == "knowledge_off"
         assert store.list_sessions(owner_canonical_user_id="user_alice") == []
+
+
+@pytest.mark.asyncio
+async def test_browser_bootstrap_attachment_route_refuses_orphaned_owned_attachment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C43: Unbound browser bootstrap session gets 404 on an orphaned attachment owned by a registered user."""
+
+    import hashlib
+
+    config = _config(tmp_path)
+    config.user.canonical_user_id = None
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    gateway = _StatefulFakeGateway(store)
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    uploads_dir = config.layout.uploads_dir
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    owned_bytes = b"owned private file"
+    owned_path = uploads_dir / "owned-orphan.txt"
+    owned_path.write_bytes(owned_bytes)
+    store.delivery_repository.upsert_attachment(
+        attachment_id="att_owned_orphan",
+        session_key="website:web-chat:deleted-thread",
+        conversation_id=None,
+        correlation_id=None,
+        filename="owned-orphan.txt",
+        content_type="text/plain",
+        kind="document",
+        size_bytes=len(owned_bytes),
+        sha256=hashlib.sha256(owned_bytes).hexdigest(),
+        local_path=str(owned_path),
+        expires_at=None,
+        owner_canonical_user_id="user_alice",
+    )
+
+    unowned_bytes = b"legacy unowned file"
+    unowned_path = uploads_dir / "unowned-orphan.txt"
+    unowned_path.write_bytes(unowned_bytes)
+    store.delivery_repository.upsert_attachment(
+        attachment_id="att_unowned_orphan",
+        session_key="website:web-chat:deleted-legacy",
+        conversation_id=None,
+        correlation_id=None,
+        filename="unowned-orphan.txt",
+        content_type="text/plain",
+        kind="document",
+        size_bytes=len(unowned_bytes),
+        sha256=hashlib.sha256(unowned_bytes).hexdigest(),
+        local_path=str(unowned_path),
+        expires_at=None,
+        owner_canonical_user_id=None,
+    )
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        bootstrap_headers = await _signed_in(client, "uaweb_test_token")
+        owned_resp = await client.get(
+            "/api/web-chat/attachments/att_owned_orphan",
+            headers=bootstrap_headers,
+        )
+        unowned_resp = await client.get(
+            "/api/web-chat/attachments/att_unowned_orphan",
+            headers=bootstrap_headers,
+        )
+        unowned_body = await unowned_resp.read()
+
+    assert owned_resp.status == 404
+    assert unowned_resp.status == 200
+    assert unowned_body == unowned_bytes
 
 

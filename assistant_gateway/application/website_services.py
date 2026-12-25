@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
+import json
 import logging
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence, Set as AbstractSet
@@ -84,6 +87,7 @@ from ua_kernel.gateway_domain.sessions import (
 from assistant_gateway.application.website_application import (
     KNOWLEDGE_ASK_THREAD_PREFIX,
     WEB_CHAT_THREAD_LIST_LIMIT,
+    ArchivedThreadCursorError,
     AskSessionSaveTarget,
     AskSessionSnapshotV1,
     AskTranscriptAttachmentSnapshotV1,
@@ -170,7 +174,11 @@ from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SOURCE_GATEWAY_LOCAL_RESPONSE,
     GatewayTranscriptMessage,
 )
-from ua_kernel.gateway_domain.repositories import DeliveryRepository, SessionRepository
+from ua_kernel.gateway_domain.repositories import (
+    DeliveryRepository,
+    RequestRepository,
+    SessionRepository,
+)
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST, PinnedMemoryCommandPayload, PinnedMemoryFactPayload
@@ -189,6 +197,61 @@ from assistant_gateway.application.website_tasks import (
 from runtime_settings.appearance import DarkMetalAppearanceSettings, retired_dark_keys
 
 LOGGER = logging.getLogger(__name__)
+_ARCHIVED_THREAD_CURSOR_VERSION = 1
+_ARCHIVED_THREAD_CURSOR_MAX_CHARS = 1000
+_ARCHIVED_CURSOR_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _encode_archived_thread_cursor(*, updated_at: str, session_key: str) -> str:
+    raw = json.dumps(
+        {
+            "kind": "archived_threads",
+            "session_key": session_key,
+            "updated_at": updated_at,
+            "v": _ARCHIVED_THREAD_CURSOR_VERSION,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_archived_thread_cursor(cursor: str | None) -> tuple[str, str] | None:
+    if not cursor:
+        return None
+    text = str(cursor).strip()
+    if not text or len(text) > _ARCHIVED_THREAD_CURSOR_MAX_CHARS:
+        raise ArchivedThreadCursorError("Archived thread cursor is malformed.")
+    try:
+        padded = text + ("=" * (-len(text) % 4))
+        payload = json.loads(
+            base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        )
+    except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ArchivedThreadCursorError("Archived thread cursor is malformed.") from exc
+    if (
+        not isinstance(payload, dict)
+        or payload.get("v") != _ARCHIVED_THREAD_CURSOR_VERSION
+        or payload.get("kind") != "archived_threads"
+    ):
+        raise ArchivedThreadCursorError("Archived thread cursor is unsupported.")
+    updated_at = payload.get("updated_at")
+    session_key = payload.get("session_key")
+    if (
+        not isinstance(updated_at, str)
+        or not updated_at.strip()
+        or _ARCHIVED_CURSOR_CONTROL_CHAR_RE.search(updated_at)
+        or not isinstance(session_key, str)
+        or not session_key.strip()
+        or _ARCHIVED_CURSOR_CONTROL_CHAR_RE.search(session_key)
+    ):
+        raise ArchivedThreadCursorError("Archived thread cursor values are invalid.")
+    try:
+        updated_at.encode("utf-8")
+        session_key.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ArchivedThreadCursorError("Archived thread cursor values are invalid.") from exc
+    return updated_at, session_key
 # A failure to read who works on a person's threads is logged at most this often per person (``_with_agents``).
 AGENTS_FAILURE_LOG_SECONDS = 60.0
 # A failure to read waiting approvals for a person's threads is logged at most this often per person.
@@ -506,6 +569,7 @@ class WebsiteSessionApplication:
         awaiting_reply_session_keys: Callable[[], frozenset[str]],
         proactive_session_key: str,
         clock: GatewayClock,
+        request_repository: RequestRepository | None = None,
         request_agents: GatewayRequestAgents | None = None,
         thread_coordination: ThreadCoordinationCache | None = None,
         waiting_approvals: WebsiteWaitingApprovals | None = None,
@@ -513,6 +577,7 @@ class WebsiteSessionApplication:
         self._sessions = sessions
         self._session_repository = session_repository
         self._delivery_repository = delivery_repository
+        self._request_repository = request_repository
         self._request_context = request_context
         self._private_authorizer = private_authorizer
         self._manager_agent_id = manager_agent_id
@@ -609,6 +674,63 @@ class WebsiteSessionApplication:
             if thread is not None:
                 threads.append(thread)
         return threads
+
+    def list_archived_web_chat_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        limit: int = WEB_CHAT_THREAD_LIST_LIMIT,
+        before_cursor: str | None = None,
+        include_last_message: bool = True,
+    ) -> tuple[list[WebChatThread], str | None]:
+        """List a person's ordinary archived Web Chat threads newest first with keyset pagination."""
+
+        bounded_limit = max(1, min(int(limit), WEB_CHAT_THREAD_LIST_LIMIT))
+        decoded = _decode_archived_thread_cursor(before_cursor)
+        cursor_updated_at = decoded[0] if decoded is not None else None
+        cursor_session_key = decoded[1] if decoded is not None else None
+        now = self._clock.now_utc()
+        visible: list[WebChatThread] = []
+        # Fetch a small lookahead so filtering empty delivery threads never causes a
+        # short page or false end-of-list, while bounding DB reads to at most 2 queries.
+        batch_size = min(bounded_limit + 3, WEB_CHAT_THREAD_LIST_LIMIT + 3)
+        for _ in range(2):
+            rows = self._session_repository.list_archived_web_chat_threads(
+                owner_canonical_user_id=owner_canonical_user_id,
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                chat_id=WEB_CHAT_CHAT_ID,
+                limit=batch_size,
+                before_updated_at=cursor_updated_at,
+                before_session_key=cursor_session_key,
+                include_last_message=include_last_message,
+            )
+            if not rows:
+                break
+            for record in rows:
+                cursor_updated_at = record.updated_at
+                cursor_session_key = record.session_key
+                if not self._owner_allows(record, owner_canonical_user_id):
+                    continue
+                thread = web_chat_thread(
+                    record, proactive_session_key=self._proactive_session_key, now=now
+                )
+                if thread is not None:
+                    visible.append(thread)
+                    if len(visible) > bounded_limit:
+                        break
+            if len(visible) > bounded_limit or len(rows) < batch_size:
+                break
+        has_more = len(visible) > bounded_limit
+        page = visible[:bounded_limit]
+        next_before = (
+            _encode_archived_thread_cursor(
+                updated_at=page[-1].updated_at,
+                session_key=page[-1].session_key,
+            )
+            if has_more and page
+            else None
+        )
+        return self._with_agents(page, owner_canonical_user_id), next_before
 
     def list_saved_ask_session_refs(
         self,
@@ -1013,6 +1135,105 @@ class WebsiteSessionApplication:
             team_id=self._team_id,
         )
 
+    def resolve_objective_root_thread(
+        self,
+        *,
+        conversation_id: str | None = None,
+        created_by_task_id: str | None = None,
+        owner_canonical_user_id: str | None,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Resolve an Objective's root thread for ``owner_canonical_user_id``.
+
+        Returns ``(visible_conversation_id, web_chat_session_key, web_chat_session_status)``:
+        - All three set when ``conversation_id`` (or, when that conversation has
+          no gateway session such as a ``spawn_task`` Objective, the creating
+          request resolved via ``created_by_task_id``) maps to an
+          owner-accessible Web Chat session.
+        - ``(conversation_id, None, None)`` when no accessible Web Chat session
+          applies (for example a non-Web-Chat channel such as Telegram/Discord,
+          an unknown conversation with no creating Web Chat request, or a
+          creating request belonging to another person).
+        - ``(None, None, None)`` when ``conversation_id`` belongs to another
+          person (fail-closed).
+        """
+        clean_cid = str(conversation_id or "").strip() or None
+        clean_task_id = str(created_by_task_id or "").strip() or None
+        clean_owner = str(owner_canonical_user_id or "").strip()
+        if not clean_owner or (clean_cid is None and clean_task_id is None):
+            return None, None, None
+
+        if clean_cid is not None:
+            session = self._session_repository.get_session_by_conversation_id(clean_cid)
+            if session is not None:
+                decision = private_access(
+                    person_id=clean_owner,
+                    owner_id=session.owner_canonical_user_id,
+                    resource_type=RESOURCE_CONVERSATION,
+                    resource_id=clean_cid,
+                    action=PRIVATE_READ,
+                )
+                if not decision.allowed or not self._owner_allows(
+                    session,
+                    clean_owner,
+                    action=PRIVATE_ACTION_READ,
+                ):
+                    return None, None, None
+                if (
+                    session.channel_name == DELIVERY_CHANNEL_WEBSITE
+                    and session.chat_id == WEB_CHAT_CHAT_ID
+                ):
+                    status = str(session.status or "").strip() or None
+                    return clean_cid, session.session_key, status
+                return clean_cid, None, None
+
+            conv_row = self._session_repository.get_session_conversation(clean_cid)
+            if conv_row is not None and conv_row.owner_canonical_user_id:
+                decision = private_access(
+                    person_id=clean_owner,
+                    owner_id=conv_row.owner_canonical_user_id,
+                    resource_type=RESOURCE_CONVERSATION,
+                    resource_id=clean_cid,
+                    action=PRIVATE_READ,
+                )
+                if not decision.allowed:
+                    return None, None, None
+
+        if clean_task_id is not None and self._request_repository is not None:
+            req = self._request_repository.get_request_by_task_id(clean_task_id)
+            if req is not None:
+                if req.owner_canonical_user_id:
+                    req_decision = private_access(
+                        person_id=clean_owner,
+                        owner_id=req.owner_canonical_user_id,
+                        resource_type=RESOURCE_GATEWAY_SESSION,
+                        resource_id=req.session_key,
+                        action=PRIVATE_READ,
+                    )
+                    if not req_decision.allowed:
+                        return clean_cid, None, None
+                req_session = self._session_repository.get_session(req.session_key)
+                if req_session is not None:
+                    session_decision = private_access(
+                        person_id=clean_owner,
+                        owner_id=req_session.owner_canonical_user_id,
+                        resource_type=RESOURCE_GATEWAY_SESSION,
+                        resource_id=req_session.session_key,
+                        action=PRIVATE_READ,
+                    )
+                    if (
+                        session_decision.allowed
+                        and self._owner_allows(
+                            req_session,
+                            clean_owner,
+                            action=PRIVATE_ACTION_READ,
+                        )
+                        and req_session.channel_name == DELIVERY_CHANNEL_WEBSITE
+                        and req_session.chat_id == WEB_CHAT_CHAT_ID
+                    ):
+                        status = str(req_session.status or "").strip() or None
+                        return clean_cid, req_session.session_key, status
+        return clean_cid, None, None
+
     def archive_web_chat_session(
         self,
         *,
@@ -1039,6 +1260,33 @@ class WebsiteSessionApplication:
         return bool(
             self._session_repository.set_session_status(session.session_key, "archived")
         )
+
+    def restore_web_chat_session(
+        self,
+        *,
+        session_key: str,
+        owner_canonical_user_id: str | None,
+    ) -> bool:
+        session = self._session_repository.resolve_session_reference(session_key)
+        if (
+            session is None
+            or session.channel_name != DELIVERY_CHANNEL_WEBSITE
+            or session.chat_id != WEB_CHAT_CHAT_ID
+            or not self._owner_allows(
+                session,
+                owner_canonical_user_id,
+                action=PRIVATE_ACTION_UPDATE,
+            )
+        ):
+            return False
+        if session.saved_knowledge_page is not None:
+            raise SavedAskSessionLockedError(
+                "This Ask conversation was saved to a knowledge page and stays archived.",
+                saved_knowledge_page=session.saved_knowledge_page,
+            )
+        if session.status == "active":
+            return True
+        return bool(self._session_repository.restore_archived_session(session.session_key))
 
     def set_web_chat_session_parallel(
         self,
@@ -1275,8 +1523,7 @@ class WebsiteSessionApplication:
         if existing.status != "active":
             if not self._owner_allows(existing, owner_canonical_user_id, action=PRIVATE_ACTION_UPDATE):
                 raise PermissionError("You cannot reopen another person's Knowledge Ask thread.")
-            self._session_repository.set_session_status(existing.session_key, "active")
-            self._session_repository.clear_session_hidden(existing.session_key)
+            self._session_repository.restore_archived_session(existing.session_key)
             reopened = self._session_repository.get_session(existing.session_key) or existing
             LOGGER.info(
                 "Reopened archived Knowledge Ask thread. event=knowledge_ask_thread_reopened "
@@ -1453,21 +1700,40 @@ class WebsiteSessionApplication:
         attachment_id: str,
         owner_canonical_user_id: str | None,
         allow_missing_session: bool = False,
+        require_web_chat_channel: bool = False,
     ) -> GatewayAttachmentContent | None:
         record = self._delivery_repository.get_attachment(attachment_id)
         if record is None:
             return None
-        session = self._session_repository.resolve_session_reference(record.session_key)
-        if session is None:
-            if not allow_missing_session:
-                return None
-        elif not self._owner_allows(
-            session,
-            owner_canonical_user_id,
-            resource_type=RESOURCE_GATEWAY_ATTACHMENT,
-            resource_id=record.attachment_id,
+        if (
+            record.owner_canonical_user_id is not None
+            and not self._private_authorizer.can_access(
+                actor_canonical_user_id=owner_canonical_user_id,
+                owner_canonical_user_id=record.owner_canonical_user_id,
+                resource_type=RESOURCE_GATEWAY_ATTACHMENT,
+                resource_id=record.attachment_id,
+                action=PRIVATE_ACTION_READ,
+                team_id=self._team_id,
+            )
         ):
             return None
+        session = self._session_repository.resolve_session_reference(record.session_key)
+        if session is None:
+            if not allow_missing_session or require_web_chat_channel:
+                return None
+        else:
+            if require_web_chat_channel and (
+                session.channel_name != DELIVERY_CHANNEL_WEBSITE
+                or session.chat_id != WEB_CHAT_CHAT_ID
+            ):
+                return None
+            if not self._owner_allows(
+                session,
+                owner_canonical_user_id,
+                resource_type=RESOURCE_GATEWAY_ATTACHMENT,
+                resource_id=record.attachment_id,
+            ):
+                return None
         return GatewayAttachmentContent(
             attachment_id=record.attachment_id,
             session_key=record.session_key,
@@ -2000,6 +2266,7 @@ class WebsiteOperationsApplication:
         schedules: GatewayScheduleApplication,
         memory_operations: WebsitePinnedMemoryOperations,
         workspace_browser: WebsiteWorkspaceBrowser,
+        sessions: WebsiteSessionApplication | None = None,
     ) -> None:
         self._team = team
         self._mcp = mcp
@@ -2010,6 +2277,7 @@ class WebsiteOperationsApplication:
         self._schedules = schedules
         self._memory_operations = memory_operations
         self._workspace_browser = workspace_browser
+        self._sessions = sessions
 
     def list_web_chat_team_members(self, *, presence_only: bool = False) -> WebTeamMemberListV1:
         return self._team.list_web_chat_team_members(presence_only=presence_only)
@@ -2278,17 +2546,87 @@ class WebsiteOperationsApplication:
         self._require_task_agent(request.agent_id)
         return await control_tasks(self._team_commands, request)
 
+    def _resolve_root_threads_batch(
+        self,
+        root_keys: tuple[tuple[str | None, str | None], ...],
+        owner_canonical_user_id: str | None,
+        *,
+        raise_on_error: bool = False,
+    ) -> dict[tuple[str | None, str | None], tuple[str | None, str | None, str | None]]:
+        if self._sessions is None or not root_keys:
+            return {}
+        resolved: dict[
+            tuple[str | None, str | None], tuple[str | None, str | None, str | None]
+        ] = {}
+        for cid, created_by_task_id in root_keys:
+            try:
+                resolved[(cid, created_by_task_id)] = (
+                    self._sessions.resolve_objective_root_thread(
+                        conversation_id=cid,
+                        created_by_task_id=created_by_task_id,
+                        owner_canonical_user_id=owner_canonical_user_id,
+                    )
+                )
+            except Exception:
+                LOGGER.exception(
+                    "Could not resolve Web Chat root session for Objective conversation. "
+                    "event=web_objective_root_session_lookup_failed conversation_id=%s "
+                    "created_by_task_id=%s",
+                    cid,
+                    created_by_task_id,
+                )
+                if raise_on_error:
+                    raise
+                # Fail closed: never expose an unchecked conversation_id when ownership could not be verified.
+                resolved[(cid, created_by_task_id)] = (None, None, None)
+        return resolved
+
     async def list_web_chat_objectives(
         self,
         context: GatewayRouteContextV1,
+        *,
+        fail_on_root_thread_lookup_error: bool = False,
     ) -> WebObjectiveListV1:
         objectives = await self._operational_controls.list_objectives(
             session_key=context.session_key,
             route=self._route(context),
             for_web=True,
         )
-        return WebObjectiveListV1(
-            objectives=tuple(
+        unique_root_keys = tuple(
+            dict.fromkeys(
+                (item.root_conversation_id, item.created_by_task_id)
+                for item in objectives
+                if item.root_conversation_id or item.created_by_task_id
+            )
+        )
+        resolved_roots: dict[
+            tuple[str | None, str | None], tuple[str | None, str | None, str | None]
+        ] = (
+            await asyncio.to_thread(
+                self._resolve_root_threads_batch,
+                unique_root_keys,
+                context.canonical_user_id,
+                raise_on_error=fail_on_root_thread_lookup_error,
+            )
+            if self._sessions is not None and unique_root_keys
+            else {}
+        )
+        encoded: list[WebObjectiveV1] = []
+        for item in objectives:
+            root_key = (item.root_conversation_id, item.created_by_task_id)
+            if root_key in resolved_roots:
+                visible_cid, root_session_key, root_session_status = resolved_roots[
+                    root_key
+                ]
+            elif self._sessions is None:
+                visible_cid = item.root_conversation_id
+                root_session_key = None
+                root_session_status = None
+            else:
+                visible_cid = None
+                root_session_key = None
+                root_session_status = None
+            encoded.append(
                 WebObjectiveV1.model_validate(
                     {
                         "objective_id": item.objective_id,
@@ -2309,6 +2647,14 @@ class WebsiteOperationsApplication:
                                 "status": sg.status,
                                 "status_detail": sg.status_detail,
                                 "result_summary": sg.result_summary,
+                                "order_index": sg.order_index,
+                                "depends_on_step_ids": list(sg.depends_on_step_ids),
+                                "expected_start": sg.expected_start,
+                                "expected_end": sg.expected_end,
+                                "started_at": sg.started_at,
+                                "ended_at": sg.ended_at,
+                                "created_at": sg.created_at,
+                                "updated_at": sg.updated_at,
                             }
                             for sg in item.subgoals
                         ],
@@ -2325,6 +2671,66 @@ class WebsiteOperationsApplication:
                         "schedule_ids": list(item.schedule_ids),
                         "heartbeat_item_ids": list(item.heartbeat_item_ids),
                         "work_policy_status": item.work_policy_status,
+                        "created_at": item.created_at,
+                        "satisfied_at": item.satisfied_at,
+                        "root_conversation_id": visible_cid,
+                        "root_session_key": root_session_key,
+                        "root_session_status": root_session_status,
+                        "target_date": item.target_date,
+                        "next_scheduled_run": item.next_scheduled_run,
+                        "needs": [
+                            {
+                                "need_id": need.need_id,
+                                "from_objective_id": need.from_objective_id,
+                                "what": need.what,
+                                "needed_by": need.needed_by,
+                                "state": need.state,
+                                "updated_at": need.updated_at,
+                                "target_missing": need.target_missing,
+                            }
+                            for need in item.needs
+                        ],
+                        "measurements": [
+                            {
+                                "measurement_id": meas.measurement_id,
+                                "name": meas.name,
+                                "unit": meas.unit,
+                                "target": meas.target,
+                                "better_direction": meas.better_direction,
+                                "points": [
+                                    {
+                                        "date": pt.date,
+                                        "value": pt.value,
+                                        "note": pt.note,
+                                    }
+                                    for pt in meas.points
+                                ],
+                                "updated_at": meas.updated_at,
+                            }
+                            for meas in item.measurements
+                        ],
+                        "proposals": [
+                            {
+                                "proposal_id": prop.proposal_id,
+                                "question": prop.question,
+                                "options": [
+                                    {
+                                        "option_id": opt.option_id,
+                                        "label": opt.label,
+                                        "cost": opt.cost,
+                                        "consequence": opt.consequence,
+                                    }
+                                    for opt in prop.options
+                                ],
+                                "recommended_option_id": prop.recommended_option_id,
+                                "state": prop.state,
+                                "chosen_option_id": prop.chosen_option_id,
+                                "answer_summary": prop.answer_summary,
+                                "created_at": prop.created_at,
+                                "updated_at": prop.updated_at,
+                            }
+                            for prop in item.proposals
+                        ],
                         "updated_at": item.updated_at,
                         "deletion_requested_at": item.deletion_requested_at,
                         "deleted_at": item.deleted_at,
@@ -2332,9 +2738,8 @@ class WebsiteOperationsApplication:
                         "available_actions": list(item.available_actions),
                     }
                 )
-                for item in objectives
             )
-        )
+        return WebObjectiveListV1(objectives=tuple(encoded))
 
     async def control_web_chat_objective(
         self,

@@ -23,6 +23,12 @@
           },
           "rationale": {
             "$ref": "../common.schema.json#/$defs/text_content"
+          },
+          "expected_start": {
+            "$ref": "../common.schema.json#/$defs/calendar_date"
+          },
+          "expected_end": {
+            "$ref": "../common.schema.json#/$defs/calendar_date"
           }
         },
         "required": [

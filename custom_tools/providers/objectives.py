@@ -46,7 +46,11 @@ from custom_agents.objective_lifecycle import (
     ObjectiveStatusChange,
     apply_objective_lifecycle,
 )
-from custom_agents.task_manager_objectives import ObjectiveSaveFailed
+from custom_agents.task_manager_objectives import (
+    ObjectiveReadFailed,
+    ObjectiveSaveFailed,
+    _UNSET,
+)
 from custom_agents.schedule_store import (
     schedule_claim_scope_for_agent,
 )
@@ -90,6 +94,7 @@ from custom_agents.change_writers import agent_change_writer
 from storage.change_ledger import ChangeRefused
 from storage.heartbeat_changes import HeartbeatWriter
 from storage.objective_changes import ObjectiveWriter
+from storage.objective_repository import ObjectiveLifecycleLockTimeout
 from storage.schedule_changes import ScheduleWriter
 
 
@@ -128,17 +133,50 @@ from custom_tools.providers.heartbeat import _heartbeat_store
 logger = logging.getLogger(__name__)
 
 
-def _objective_payload(agent: Any, objective: ObjectiveRecord) -> dict[str, Any]:
-    """An Objective as the tools return it: its id, its version, the record and its markdown summary."""
+def _objective_payload(
+    agent: Any,
+    objective: ObjectiveRecord,
+    *,
+    measurement: str = "",
+) -> dict[str, Any]:
+    """An Objective as the tools return it: compact measurement summaries by default, plus one series's points on request (F10)."""
 
-    return {
+    record_dict = objective.model_dump(mode="json")
+    record_dict["measurements"] = [
+        _measurement_compact_summary(item) for item in (objective.measurements or ())
+    ]
+    payload: dict[str, Any] = {
         "objective_id": objective.objective_id,
         "version": objective_version(objective),
-        "objective": objective.model_dump(mode="json"),
+        "objective": record_dict,
         "markdown": agent.task_manager.operations_runtime.run_sync(
             agent.task_manager.objective_coordinator.render_objective_markdown, objective.objective_id
         ),
     }
+    clean_measurement = measurement.strip()
+    if clean_measurement:
+        matched = next(
+            (
+                item
+                for item in (objective.measurements or ())
+                if item.measurement_id == clean_measurement
+                or item.name.strip().lower() == clean_measurement.lower()
+            ),
+            None,
+        )
+        if matched is None:
+            raise ValueError(
+                f"Measurement '{clean_measurement}' was not found on Objective {objective.objective_id}."
+            )
+        payload["measurement_points"] = {
+            "measurement_id": matched.measurement_id,
+            "name": matched.name,
+            "unit": matched.unit,
+            "target": matched.target,
+            "better_direction": matched.better_direction.value,
+            "points": [pt.model_dump(mode="json") for pt in matched.points],
+        }
+    return payload
 
 
 def _refused(refusal: ChangeRefused) -> dict[str, Any]:
@@ -324,6 +362,7 @@ def create_objective(
     requires_user_confirmation: bool = False,
     current_focus: str = "",
     progress_summary: str = "",
+    target_date: str = "",
     creation_mode: str = "promote_task",
     task_id: str = "",
 ) -> str | dict[str, Any]:
@@ -332,6 +371,9 @@ def create_objective(
 
     Use this only when a normal Task or Task+Plan is not enough: long-horizon,
     recurring, standing, research, analysis, or user-visible tracking work.
+
+    `target_date` is an optional ISO calendar date (`YYYY-MM-DD`) when the
+    Objective is expected to finish; omit it when unknown (never guess a date).
 
     creation_mode controls lineage:
     - promote_task: the source task becomes the Objective root work.
@@ -347,8 +389,8 @@ def create_objective(
     The Objective belongs to the person the source task works for, so a
     specified task must work for the same person as the current one.
 
-    The reply includes the Objective's `version`; `objectives` updates need it
-    as `expected_version`.
+    The reply includes the Objective's `version`; `objectives` and
+    `objective_tracking` updates need it as `expected_version`.
     """
     agent = get_agent_ref()
     if agent is None:
@@ -401,6 +443,7 @@ def create_objective(
             requires_user_confirmation=_coerce_tool_bool(requires_user_confirmation),
             current_focus=current_focus or None,
             progress_summary=progress_summary or None,
+            target_date=target_date or None,
             writer=_objective_writer(agent),
         )
     except ChangeRefused as refusal:
@@ -430,7 +473,12 @@ def create_objective(
     )
 
 
-def _get_objective(objective_id: str = "", task_id: str = "", plan_id: str = "") -> str:
+def _get_objective(
+    objective_id: str = "",
+    task_id: str = "",
+    plan_id: str = "",
+    measurement: str = "",
+) -> str:
     """
     Inspect a durable Objective by objective_id, task_id, plan_id, or current task context.
     """
@@ -456,7 +504,11 @@ def _get_objective(objective_id: str = "", task_id: str = "", plan_id: str = "")
     )
     if objective is None:
         return json.dumps({"objective_id": resolved_objective_id, "objective": None})
-    return json.dumps(_objective_payload(agent, objective), default=str)
+    try:
+        payload = _objective_payload(agent, objective, measurement=measurement)
+    except ValueError as exc:
+        return json.dumps({"objective_id": resolved_objective_id, "error": str(exc)})
+    return json.dumps(payload, default=str)
 
 
 def _list_objectives(
@@ -980,11 +1032,17 @@ def update_execution_plan_step(
     status: str = "planned",
     status_detail: str = "",
     resolution_summary: str = "",
+    expected_start: Optional[str] = None,
+    expected_end: Optional[str] = None,
 ) -> str:
     """
     Create or update one durable plan step for the current task.
 
     Every plan step must include rationale so the manager can understand why it exists.
+    Optional `expected_start` and `expected_end` accept ISO calendar dates (`YYYY-MM-DD`);
+    omit them to keep existing dates (never guess unknown dates) or pass an empty string `""`
+    to clear a date. Once `activate_plan_execution` is running, use
+    `objective_tracking(action="set_step_dates")` to update runtime step dates.
     """
     agent = get_agent_ref()
     if agent is None:
@@ -1004,6 +1062,8 @@ def update_execution_plan_step(
             status=_parse_plan_item_status(status),
             status_detail=status_detail or None,
             resolution_summary=resolution_summary or None,
+            expected_start=expected_start,
+            expected_end=expected_end,
             agent_name=agent.name,
             agent_id=agent.id,
         )
@@ -1181,8 +1241,11 @@ def activate_plan_execution(
     Promote the current manager task's plan into runtime-owned step execution.
 
     `steps_json` must be a JSON list of objects with semantic fields only:
-    `title`, `objective`, and optional `rationale`. The runtime creates and
-    persists all task, plan, step, conversation, and dependency identifiers.
+    `title`, `objective`, optional `rationale`, and optional ISO calendar dates
+    `expected_start` and `expected_end` (`YYYY-MM-DD`, with `expected_start <= expected_end`;
+    omit dates when unknown and never guess them). The runtime creates and persists
+    all task, plan, step, conversation, and dependency identifiers. To adjust step
+    dates while a plan is running, use `objective_tracking(action="set_step_dates")`.
     """
     agent = get_agent_ref()
     if agent is None:
@@ -1220,13 +1283,16 @@ def activate_plan_execution(
             return failed(
                 {"error": f"Step {index + 1} requires title and objective"}
             )
-        semantic_steps.append(
-            {
-                "title": title,
-                "objective": objective,
-                "rationale": rationale,
-            }
-        )
+        step_entry: Dict[str, Any] = {
+            "title": title,
+            "objective": objective,
+            "rationale": rationale,
+        }
+        if "expected_start" in raw_step and raw_step.get("expected_start") is not None:
+            step_entry["expected_start"] = raw_step.get("expected_start")
+        if "expected_end" in raw_step and raw_step.get("expected_end") is not None:
+            step_entry["expected_end"] = raw_step.get("expected_end")
+        semantic_steps.append(step_entry)
 
     try:
         plan = agent.task_manager.operations_runtime.run_sync(
@@ -1515,7 +1581,7 @@ ObjectivesAction = Literal["get", "list", "update_progress", "update_status"]
 
 _OBJECTIVE_REF = ("objective_id", "task_id", "plan_id")
 OBJECTIVES_ACTIONS = actions(
-    get=((), _OBJECTIVE_REF),
+    get=((), (*_OBJECTIVE_REF, "measurement")),
     list=((), ("limit", "statuses", "horizons", "include_closed")),
     update_progress=(
         ("expected_version",),
@@ -1534,6 +1600,7 @@ def objectives(
     objective_id: Optional[str] = None,
     task_id: Optional[str] = None,
     plan_id: Optional[str] = None,
+    measurement: Optional[str] = None,
     limit: Optional[int] = None,
     statuses: Optional[str] = None,
     horizons: Optional[str] = None,
@@ -1550,54 +1617,47 @@ def objectives(
 ) -> str | dict[str, Any]:
     """See and update durable Objectives (manager-only).
 
-    A task sees the team's Objectives and those of the person it works for, never another
-    person's. The team's Objectives change only in work for no person or for an administrator.
-    An Objective is found by `objective_id`, `task_id` or `plan_id`, or else from the current task.
+    Sees team Objectives and those of the current person (team Objectives change only for no
+    person or an admin). Resolves by `objective_id`, `task_id`, `plan_id`, or current task.
 
     Actions:
-    - `get`: one Objective, with its `version` and markdown summary.
-    - `list`: Objectives with their `version` (up to `limit`, 20 by default); `statuses` and
-      `horizons` are optional comma-separated values, and closed ones are left out unless
-      `include_closed`.
-    - `update_progress`: its `progress_summary`, `current_focus`, or success criteria
-      (`criterion_updates_json`, a JSON list of criterion update objects).
-    - `update_status`: change its lifecycle `status`, with a `summary`. Marking a user-confirmed
-      Objective satisfied needs `user_confirmation_summary`; `satisfied_by_current_task` records this
-      task as what satisfied it. Pausing or closing it also pauses its bounded work sessions and the
-      schedules and heartbeat items it manages; `active` resumes only what an Objective control
-      paused. `deleting` and `deleted` are refused: only the person deletes an Objective.
+    - `get`: Objective, `version`, compact measurement summaries (pass `measurement` id/name
+      for one series's full points), and markdown.
+    - `list`: up to `limit` (default 20), filtered by comma-separated `statuses`/`horizons`;
+      omits closed unless `include_closed`.
+    - `update_progress`: `progress_summary`, `current_focus`, or `criterion_updates_json`.
+    - `update_status`: change `status` with `summary` (`user_confirmation_summary` required for
+      user-confirmed `satisfied`; `satisfied_by_current_task` records this task; `deleting`/`deleted`
+      refused). Pausing/closing pauses managed work sessions, schedules, and heartbeats.
 
-    Both updates need `expected_version`: the `version` that `get` or `list` returned. If the
-    Objective changed since (another of the person's requests may have changed it), nothing is
-    changed and the reply has `error_code` `changed_since_read`: read it again with `get`, check
-    that your change still fits what it says now, and pass the new version. Each reply that
-    changed it returns its new `version`.
-
-    Updates are shown to the person unless `user_visible` is false.
+    Updates require `expected_version` from `get`/`list` (`changed_since_read` means re-read and
+    retry with the new version). Updates are visible unless `user_visible` is false.
 
     Args:
-        action: What to do; see Actions.
-        objective_id: The Objective.
-        task_id: A task linked to the Objective.
-        plan_id: A plan linked to the Objective.
-        limit: How many Objectives to list at most.
-        statuses: Statuses to list, comma-separated.
-        horizons: Horizons to list, comma-separated.
-        include_closed: List closed Objectives too.
-        progress_summary: What progress was made.
-        current_focus: What the work focuses on now.
-        criterion_updates_json: A JSON list of success criterion updates.
-        status: The new lifecycle status.
-        summary: Why the status changes.
-        user_confirmation_summary: What the person confirmed, to mark a user-confirmed Objective satisfied.
-        satisfied_by_current_task: This task satisfied the Objective.
-        user_visible: Whether the person sees the update (true by default).
-        expected_version: The Objective's version from `get` or `list`; required to update it.
+        action: `get`, `list`, `update_progress`, or `update_status`.
+        objective_id: Objective id.
+        task_id: Linked task id.
+        plan_id: Linked plan id.
+        measurement: For `get`, optional measurement id or name for full points.
+        limit: Max Objectives to list.
+        statuses: Comma-separated statuses to list.
+        horizons: Comma-separated horizons to list.
+        include_closed: Include closed Objectives.
+        progress_summary: Progress summary text.
+        current_focus: Current focus text.
+        criterion_updates_json: JSON list of criterion updates.
+        status: New lifecycle status.
+        summary: Reason for status change.
+        user_confirmation_summary: Person's confirmation for user-confirmed `satisfied`.
+        satisfied_by_current_task: Record this task as satisfying the Objective.
+        user_visible: Show update to person (default true).
+        expected_version: Objective `version` from `get`/`list`; required for updates.
     """
 
     reference = {"objective_id": objective_id, "task_id": task_id, "plan_id": plan_id}
     inputs = {
         **reference,
+        "measurement": measurement,
         "limit": limit,
         "statuses": statuses,
         "horizons": horizons,
@@ -1618,7 +1678,7 @@ def objectives(
     found = {key: value or "" for key, value in reference.items()}
     visible = True if user_visible is None else user_visible
     if action == "get":
-        return _get_objective(**found)
+        return _get_objective(**found, measurement=measurement or "")
     if action == "list":
         return _list_objectives(
             limit=limit or 20, statuses=statuses or "", horizons=horizons or "", include_closed=include_closed
@@ -1647,10 +1707,413 @@ def objectives(
 
 
 
+ObjectiveTrackingAction = Literal[
+    "set_target_date",
+    "upsert_need",
+    "remove_need",
+    "record_measurement",
+    "remove_measurement",
+    "upsert_proposal",
+    "set_step_dates",
+]
+
+OBJECTIVE_TRACKING_ACTIONS = actions(
+    set_target_date=((), ("target_date",)),
+    upsert_need=((), ("need_id", "from_objective_id", "what", "needed_by", "state")),
+    remove_need=(("need_id",), ()),
+    record_measurement=(
+        (),
+        (
+            "measurement_id",
+            "name",
+            "unit",
+            "change_unit",
+            "target",
+            "better_direction",
+            "point_date",
+            "point_value",
+            "point_note",
+        ),
+    ),
+    remove_measurement=((), ("measurement_id", "name", "point_date")),
+    upsert_proposal=(
+        (),
+        (
+            "proposal_id",
+            "question",
+            "options",
+            "recommended_option_id",
+            "state",
+            "chosen_option_id",
+            "answer_summary",
+        ),
+    ),
+    set_step_dates=(
+        (),
+        ("step_id", "step_order", "expected_start", "expected_end", "expected_step_updated_at"),
+    ),
+)
+
+
+def _measurement_compact_summary(measurement: Any) -> dict[str, Any]:
+    return {
+        "measurement_id": measurement.measurement_id,
+        "name": measurement.name,
+        "unit": measurement.unit,
+        "target": measurement.target,
+        "better_direction": measurement.better_direction.value,
+        "point_count": len(measurement.points),
+        "latest_point": (
+            measurement.points[-1].model_dump(mode="json") if measurement.points else None
+        ),
+        "updated_at": measurement.updated_at,
+    }
+
+
+@tool
+def objective_tracking(
+    action: ObjectiveTrackingAction,
+    expected_version: str,
+    data_json: str = "{}",
+    objective_id: str = "",
+    task_id: str = "",
+    plan_id: str = "",
+    user_visible: bool = True,
+) -> str | dict[str, Any]:
+    """Record dates, needs, measurements, proposals, and step dates on an Objective (manager-only).
+
+    Never alters status, access, or work; never guess dates (omit or clear with "").
+    Pass action fields in `data_json`:
+    - `set_target_date`: `target_date` (required key: `YYYY-MM-DD` or `""` to clear).
+    - `upsert_need` / `remove_need`: new need requires `from_objective_id`, `what` (optional
+      `need_id`, `needed_by`, `state` `open`/`met`); existing `need_id` keeps omitted fields (`""`
+      clears `needed_by`). Same-owner; cycles/missing refused. `remove_need`: `need_id`.
+    - `record_measurement` / `remove_measurement`: `measurement_id` or `name` (id cannot end in
+      `:<YYYY-MM-DD>`), optional `unit`, `change_unit`, `target`, `better_direction` (`higher`/`lower`),
+      `point_date`, `point_value`, `point_note` (`remove_measurement` with `point_date` removes one point).
+      Pass existing `unit` when adding points; `change_unit=true` labels a unitless series or changes
+      unit with no other-date points (and converted `target`), else start a new series. Max 12 series,
+      60 points (newer thins oldest; older than window refused).
+    - `upsert_proposal`: chat choice (never access approval). `question`, `options` (2-4: `label`,
+      optional `option_id`, `cost`, `consequence`), optional `proposal_id`, `recommended_option_id`,
+      `state` (`open`/`answered`/`withdrawn`), `chosen_option_id` (answered only), `answer_summary`.
+      Reopening clears choice. Max 12 (prunes oldest closed).
+    - `set_step_dates`: `step_id` or 0-based `step_order`, `expected_start`/`expected_end` (and
+      optional `expected_step_updated_at` to guard against a moved step) on current plan
+      (including running plans).
+
+    Args:
+        action: Tracking action name.
+        expected_version: Objective `version` from `get`, `list`, or prior update.
+        data_json: JSON object of action fields.
+        objective_id: Target Objective id (resolved from context if omitted).
+        task_id: Optional linked task id.
+        plan_id: Optional linked plan id.
+        user_visible: Show update to person (default true).
+    """
+
+    try:
+        raw_data = json.loads(data_json) if data_json and data_json.strip() else {}
+    except json.JSONDecodeError as exc:
+        return failed({"error": f"data_json must be valid JSON: {exc}", "error_code": "invalid_input"})
+    if not isinstance(raw_data, dict):
+        return failed({"error": "data_json must decode to a JSON object.", "error_code": "invalid_input"})
+
+    refusal = input_refusal("objective_tracking", action, OBJECTIVE_TRACKING_ACTIONS, raw_data)
+    if refusal:
+        return refusal
+
+    agent = get_agent_ref()
+    if agent is None:
+        return failed({"error": "Agent reference not set"})
+    manager_error = _require_manager_tool(agent, "objective_tracking")
+    if manager_error:
+        return failed({"error": manager_error, "manager_only": True})
+
+    task_refusal = _named_task_refusal(agent, task_id or "")
+    if task_refusal:
+        return failed({"error": task_refusal})
+    resolved_task_id = task_id or bound_task_id()
+    resolved_objective_id = _resolve_objective_id_for_tool(
+        agent, objective_id or "", task_id or "", plan_id or "", action=PRIVATE_UPDATE
+    )
+    if not resolved_objective_id:
+        return failed({"error": "No objective could be resolved from the supplied context."})
+
+    visible = _coerce_tool_bool(user_visible)
+    writer = _objective_writer(agent)
+    ops = agent.task_manager.operations_runtime
+    coord = agent.task_manager.objective_coordinator
+
+    try:
+        if action == "set_target_date":
+            if "target_date" not in raw_data:
+                return failed(
+                    {
+                        "error": (
+                            "objective_tracking(action='set_target_date') requires 'target_date' in "
+                            "data_json (pass 'YYYY-MM-DD' to set it, or '' / null to clear it)."
+                        ),
+                        "error_code": "invalid_input",
+                    }
+                )
+            objective = ops.run_sync(
+                coord.set_objective_target_date,
+                resolved_objective_id,
+                raw_data.get("target_date"),
+                expected_version=expected_version,
+                task_id=resolved_task_id,
+                plan_id=plan_id or None,
+                user_visible=visible,
+                writer=writer,
+            )
+            if objective is None:
+                return failed({"error": f"Failed to update objective {resolved_objective_id}"})
+            return json.dumps(
+                {
+                    "objective_id": objective.objective_id,
+                    "version": objective_version(objective),
+                    "target_date": objective.target_date,
+                },
+                default=str,
+            )
+
+        if action == "upsert_need":
+            res = ops.run_sync(
+                coord.upsert_objective_need,
+                resolved_objective_id,
+                from_objective_id=(
+                    _UNSET
+                    if "from_objective_id" not in raw_data
+                    else raw_data.get("from_objective_id")
+                ),
+                what=_UNSET if "what" not in raw_data else raw_data.get("what"),
+                needed_by=_UNSET if "needed_by" not in raw_data else raw_data.get("needed_by"),
+                state=_UNSET if "state" not in raw_data else raw_data.get("state"),
+                need_id=raw_data.get("need_id"),
+                expected_version=expected_version,
+                task_id=resolved_task_id,
+                plan_id=plan_id or None,
+                user_visible=visible,
+                writer=writer,
+            )
+            if res is None:
+                return failed({"error": f"Failed to update objective {resolved_objective_id}"})
+            objective, saved_need = res
+            return json.dumps(
+                {
+                    "objective_id": objective.objective_id,
+                    "version": objective_version(objective),
+                    "need": saved_need.model_dump(mode="json"),
+                },
+                default=str,
+            )
+
+        if action == "remove_need":
+            res = ops.run_sync(
+                coord.remove_objective_need,
+                resolved_objective_id,
+                str(raw_data["need_id"]),
+                expected_version=expected_version,
+                task_id=resolved_task_id,
+                plan_id=plan_id or None,
+                user_visible=visible,
+                writer=writer,
+            )
+            if res is None:
+                return failed({"error": f"Failed to update objective {resolved_objective_id}"})
+            objective, removed_need = res
+            return json.dumps(
+                {
+                    "objective_id": objective.objective_id,
+                    "version": objective_version(objective),
+                    "removed_need_id": removed_need.need_id,
+                },
+                default=str,
+            )
+
+        if action == "record_measurement":
+            res = ops.run_sync(
+                coord.record_objective_measurement,
+                resolved_objective_id,
+                measurement_id=raw_data.get("measurement_id"),
+                name=raw_data.get("name"),
+                unit=raw_data.get("unit"),
+                change_unit=_coerce_tool_bool(raw_data.get("change_unit", False)),
+                target=_UNSET if "target" not in raw_data else raw_data.get("target"),
+                better_direction=raw_data.get("better_direction"),
+                point_date=raw_data.get("point_date"),
+                point_value=raw_data.get("point_value"),
+                point_note=raw_data.get("point_note"),
+                expected_version=expected_version,
+                task_id=resolved_task_id,
+                plan_id=plan_id or None,
+                user_visible=visible,
+                writer=writer,
+            )
+            if res is None:
+                return failed({"error": f"Failed to update objective {resolved_objective_id}"})
+            objective, saved_measurement, recorded_point, points_thinned = res
+            payload: dict[str, Any] = {
+                "objective_id": objective.objective_id,
+                "version": objective_version(objective),
+                "measurement": _measurement_compact_summary(saved_measurement),
+                "points_thinned": points_thinned,
+            }
+            if recorded_point is not None:
+                payload["recorded_point"] = recorded_point.model_dump(mode="json")
+            return json.dumps(payload, default=str)
+
+        if action == "remove_measurement":
+            point_date_arg = raw_data.get("point_date")
+            res = ops.run_sync(
+                coord.remove_objective_measurement,
+                resolved_objective_id,
+                measurement_id=raw_data.get("measurement_id"),
+                name=raw_data.get("name"),
+                point_date=point_date_arg,
+                expected_version=expected_version,
+                task_id=resolved_task_id,
+                plan_id=plan_id or None,
+                user_visible=visible,
+                writer=writer,
+            )
+            if res is None:
+                return failed({"error": f"Failed to update objective {resolved_objective_id}"})
+            objective, target_measurement = res
+            if point_date_arg not in (None, ""):
+                return json.dumps(
+                    {
+                        "objective_id": objective.objective_id,
+                        "version": objective_version(objective),
+                        "removed_point_date": str(point_date_arg).strip(),
+                        "measurement": _measurement_compact_summary(target_measurement),
+                    },
+                    default=str,
+                )
+            return json.dumps(
+                {
+                    "objective_id": objective.objective_id,
+                    "version": objective_version(objective),
+                    "removed_measurement_id": target_measurement.measurement_id,
+                    "removed_name": target_measurement.name,
+                },
+                default=str,
+            )
+
+        if action == "upsert_proposal":
+            raw_options = raw_data.get("options")
+            if raw_options is not None and not isinstance(raw_options, list):
+                return failed({"error": "options must be a JSON list of option objects."})
+            res = ops.run_sync(
+                coord.upsert_objective_proposal,
+                resolved_objective_id,
+                proposal_id=raw_data.get("proposal_id"),
+                question=raw_data.get("question"),
+                options=raw_options,
+                recommended_option_id=(
+                    _UNSET
+                    if "recommended_option_id" not in raw_data
+                    else raw_data.get("recommended_option_id")
+                ),
+                state=raw_data.get("state"),
+                chosen_option_id=(
+                    _UNSET
+                    if "chosen_option_id" not in raw_data
+                    else raw_data.get("chosen_option_id")
+                ),
+                answer_summary=(
+                    _UNSET
+                    if "answer_summary" not in raw_data
+                    else raw_data.get("answer_summary")
+                ),
+                expected_version=expected_version,
+                task_id=resolved_task_id,
+                plan_id=plan_id or None,
+                user_visible=visible,
+                writer=writer,
+            )
+            if res is None:
+                return failed({"error": f"Failed to update objective {resolved_objective_id}"})
+            objective, saved_proposal, pruned_id = res
+            payload = {
+                "objective_id": objective.objective_id,
+                "version": objective_version(objective),
+                "proposal": saved_proposal.model_dump(mode="json"),
+            }
+            if pruned_id:
+                payload["pruned_proposal_id"] = pruned_id
+            return json.dumps(payload, default=str)
+
+        # action == "set_step_dates"
+        explicit_plan_id = (plan_id or "").strip()
+        if explicit_plan_id and not _plan_in_view(agent, explicit_plan_id):
+            return failed({"error": "No plan could be resolved from the supplied context."})
+        step_res = ops.run_sync(
+            coord.set_objective_plan_step_dates,
+            resolved_objective_id,
+            expected_version=expected_version,
+            plan_id=explicit_plan_id or None,
+            step_id=raw_data.get("step_id"),
+            step_order=raw_data.get("step_order"),
+            expected_start=raw_data.get("expected_start"),
+            expected_end=raw_data.get("expected_end"),
+            expected_step_updated_at=raw_data.get("expected_step_updated_at"),
+            task_id=resolved_task_id,
+            user_visible=visible,
+            writer=writer,
+        )
+        if step_res is None:
+            return failed({"error": f"Objective {resolved_objective_id} was not found."})
+        objective, updated_plan, step_summary = step_res
+        return json.dumps(
+            {
+                "objective_id": objective.objective_id,
+                "version": objective_version(objective),
+                "plan_id": updated_plan.plan_id,
+                "step": step_summary["step"],
+                "steps": step_summary["steps"],
+            },
+            default=str,
+        )
+    except ChangeRefused as refusal:
+        return _refused(refusal)
+    except ObjectiveLifecycleLockTimeout:
+        return failed(
+            {
+                "error": (
+                    f"Another change to Objective {resolved_objective_id} is in progress. "
+                    "Try again shortly."
+                ),
+                "error_code": "lock_timeout",
+                "retryable": True,
+            }
+        )
+    except ObjectiveReadFailed as exc:
+        return failed(
+            {
+                "error": str(exc),
+                "error_code": "read_failed",
+                "retryable": True,
+            }
+        )
+    except ObjectiveSaveFailed as exc:
+        return failed(
+            {
+                "error": str(exc),
+                "error_code": "save_failed",
+                "retryable": True,
+            }
+        )
+    except (ValueError, RuntimeError, json.JSONDecodeError) as exc:
+        return failed({"error": str(exc)})
+
+
 PROVIDER = ToolProvider(
     name="objectives",
     tools=(
         objectives,
+        objective_tracking,
         objective_work_sessions,
         objective_work_profiles,
         propose_objective_work_profile,

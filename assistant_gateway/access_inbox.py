@@ -120,6 +120,7 @@ from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayProtocol1WorkPort,
     deterministic_access_decision_id,
 )
+from custom_messages.enums import ChangeRecordKind
 from custom_messages.contracts.access_v2 import (
     AccessRequestKind,
     AccessNoticeKind,
@@ -146,7 +147,14 @@ from runtime_settings.services import web_service_urls
 from id_generation import new_id
 from storage.access_repository import AccessRepository
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
-from storage.change_ledger import CaseState
+from storage.change_ledger import (
+    MEASUREMENT_FIELD_PREFIX,
+    MEASUREMENT_NAME_FIELD_PREFIX,
+    PLAN_STEP_FIELD_PREFIX,
+    PROPOSAL_FIELD_PREFIX,
+    CaseState,
+    split_measurement_point_field_key,
+)
 from storage.config import StorageSettings
 
 MAINTENANCE_INTERVAL_SECONDS = 5.0
@@ -923,10 +931,118 @@ class GatewayAccessInbox:
             else:
                 withdrawal_reason = "task_ended"
 
-        item_label = case.record_label or case.record_key or "this item"
+        is_objective_case = case.record_kind is ChangeRecordKind.OBJECTIVE
+        item_label = (
+            case.record_label
+            or ("this objective" if is_objective_case else (case.record_key or "this item"))
+        )
         question = (case.question or f"{item_label} changed since this request started.").strip()
         brief = case.brief_dict()
         raw_changes_val = brief.get("changes")
+        raw_now = brief.get("now") if isinstance(brief.get("now"), Mapping) else {}
+        raw_planned = brief.get("you_planned") if isinstance(brief.get("you_planned"), Mapping) else {}
+
+        def _lookup_sample(field_key: str, primary: Mapping[str, Any], secondary: Mapping[str, Any]) -> str:
+            for source in (primary, secondary):
+                val = str(source.get(field_key) or "").strip()
+                if val:
+                    return val
+                parsed = split_measurement_point_field_key(field_key)
+                if parsed is not None:
+                    val = str(source.get(parsed[0]) or "").strip()
+                    if val:
+                        return val
+                if field_key.startswith(MEASUREMENT_FIELD_PREFIX):
+                    for other_key, other_val in source.items():
+                        other_parsed = split_measurement_point_field_key(str(other_key))
+                        if other_parsed is not None and other_parsed[0] == field_key:
+                            text = str(other_val or "").strip()
+                            if text:
+                                return text
+            return ""
+
+        def _lookup_measurement_display_by_norm_name(norm_name: str) -> str:
+            if not norm_name:
+                return ""
+            for source in (raw_now, raw_planned):
+                for other_key, other_val in source.items():
+                    if not str(other_key).startswith(MEASUREMENT_FIELD_PREFIX):
+                        continue
+                    sample = str(other_val or "").strip()
+                    if not sample:
+                        continue
+                    head = sample.split(" | ", 1)[0].strip()
+                    base = head.rsplit(" (", 1)[0].strip() if head.endswith(")") and " (" in head else head
+                    if (
+                        " ".join(head.lower().split()) == norm_name
+                        or " ".join(base.lower().split()) == norm_name
+                    ):
+                        return head
+            return ""
+
+        def _brief_field_label(field_key: str, *, value_override: str | None = None) -> str:
+            text_key = str(field_key or "").strip()
+            if text_key.startswith(MEASUREMENT_NAME_FIELD_PREFIX):
+                norm_name = text_key[len(MEASUREMENT_NAME_FIELD_PREFIX) :].strip()
+                display = _lookup_measurement_display_by_norm_name(norm_name) or norm_name
+                if display:
+                    if len(display) > 60:
+                        display = display[:59].rstrip() + "…"
+                    return f"measurement ({display})"
+                return "measurement"
+            for prefix, kind_word in (
+                (MEASUREMENT_FIELD_PREFIX, "measurement"),
+                (PROPOSAL_FIELD_PREFIX, "proposal"),
+                (PLAN_STEP_FIELD_PREFIX, "plan step"),
+            ):
+                if text_key.startswith(prefix):
+                    sample = (
+                        str(value_override).strip()
+                        if value_override is not None and str(value_override).strip()
+                        else _lookup_sample(text_key, raw_now, raw_planned)
+                    )
+                    head = sample.split(" | ", 1)[0].strip() if sample else ""
+                    parsed = (
+                        split_measurement_point_field_key(text_key)
+                        if prefix == MEASUREMENT_FIELD_PREFIX
+                        else None
+                    )
+                    point_date = parsed[1] if parsed is not None else ""
+                    if head:
+                        if len(head) > 60:
+                            head = head[:59].rstrip() + "…"
+                        if point_date and value_override is None:
+                            return f"{kind_word} ({head}, {point_date})"
+                        return f"{kind_word} ({head})"
+                    if point_date:
+                        return f"{kind_word} ({point_date})"
+                    return kind_word
+            return text_key
+
+        def _readable_field_labels(raw_fields: Any) -> list[str]:
+            keys = [str(f).strip() for f in raw_fields if str(f).strip()]
+            pairs = [(fk, _brief_field_label(fk)) for fk in keys]
+            has_named_measurement = any(
+                fk.startswith((MEASUREMENT_FIELD_PREFIX, MEASUREMENT_NAME_FIELD_PREFIX))
+                and lbl.startswith("measurement (")
+                for fk, lbl in pairs
+            )
+            seen_lower: set[str] = set()
+            result: list[str] = []
+            for fk, lbl in pairs:
+                if (
+                    has_named_measurement
+                    and fk.startswith(MEASUREMENT_FIELD_PREFIX)
+                    and lbl == "measurement"
+                ):
+                    continue
+                dedup = lbl.lower()
+                if dedup in seen_lower:
+                    continue
+                seen_lower.add(dedup)
+                result.append(lbl)
+            return result
+
         raw_changes: list[Any] = raw_changes_val if isinstance(raw_changes_val, list) else []
         change_lines: list[str] = []
         for entry in raw_changes[:5]:
@@ -936,7 +1052,7 @@ class GatewayAccessInbox:
                 when = str(entry.get("at") or "").strip()
                 raw_fields = entry.get("fields")
                 field_names = (
-                    [str(f).strip() for f in raw_fields if str(f).strip()]
+                    _readable_field_labels(raw_fields)
                     if isinstance(raw_fields, list)
                     else []
                 )
@@ -953,21 +1069,87 @@ class GatewayAccessInbox:
             change_lines.append(f"+{earlier} earlier {'change' if earlier == 1 else 'changes'} not listed")
         summary_text = "; ".join(change_lines)
 
-        def _format_brief_values(raw: Any, *, max_fields: int = 6, max_chars: int = 180) -> str:
+        def _normalize_brief_text(key_str: str, raw_val: Any, *, empty_structured: str = "") -> str:
+            value_str = str(raw_val)
+            is_structured = key_str.startswith(
+                (
+                    MEASUREMENT_FIELD_PREFIX,
+                    MEASUREMENT_NAME_FIELD_PREFIX,
+                    PROPOSAL_FIELD_PREFIX,
+                    PLAN_STEP_FIELD_PREFIX,
+                )
+            )
+            if is_structured and " | " in value_str:
+                head_part, rest_part = value_str.split(" | ", 1)
+                if len(head_part.strip()) <= 60:
+                    value_str = rest_part
+            text = " ".join(value_str.split())
+            if is_structured and not text and empty_structured:
+                text = empty_structured
+            return text
+
+        def _excerpt_diff(text: str, other_text: str | None, *, max_chars: int) -> str:
+            if len(text) <= max_chars:
+                return text
+            if other_text is not None and other_text != text:
+                limit = min(len(text), len(other_text))
+                first_diff = 0
+                while first_diff < limit and text[first_diff] == other_text[first_diff]:
+                    first_diff += 1
+                if first_diff >= max_chars - 30:
+                    start = max(0, first_diff - 24)
+                    if start > 0:
+                        space = text.find(" ", start, min(len(text), first_diff))
+                        if space != -1 and first_diff - (space + 1) >= 10:
+                            start = space + 1
+                        avail = max_chars - 1
+                        window = text[start:]
+                        if len(window) > avail:
+                            window = window[: avail - 1].rstrip() + "…"
+                        return "…" + window
+            return text[: max_chars - 1].rstrip() + "…"
+
+        def _format_brief_values(
+            raw: Any,
+            *,
+            compare_raw: Any = None,
+            max_fields: int = 6,
+            max_chars: int = 180,
+            empty_structured: str = "",
+            compare_empty_structured: str = "",
+        ) -> str:
             if not isinstance(raw, Mapping) or not raw:
                 return ""
+            compare_map = compare_raw if isinstance(compare_raw, Mapping) else {}
             items: list[str] = []
             for key, value in list(raw.items())[:max_fields]:
-                text = " ".join(str(value).split())
-                if len(text) > max_chars:
-                    text = text[: max_chars - 1].rstrip() + "…"
-                items.append(f"{key}: {text}")
+                key_str = str(key)
+                value_str = str(value)
+                label = _brief_field_label(key_str, value_override=value_str if value_str.strip() else None)
+                text = _normalize_brief_text(key_str, value_str, empty_structured=empty_structured)
+                other_text: str | None = None
+                if key_str in compare_map:
+                    other_text = _normalize_brief_text(
+                        key_str, compare_map[key_str], empty_structured=compare_empty_structured
+                    )
+                text = _excerpt_diff(text, other_text, max_chars=max_chars)
+                items.append(f"{label}: {text}")
             if len(raw) > max_fields:
                 items.append(f"+{len(raw) - max_fields} more")
             return "; ".join(items)
 
-        now_text = _format_brief_values(brief.get("now"))
-        planned_text = _format_brief_values(brief.get("you_planned"))
+        now_text = _format_brief_values(
+            brief.get("now"),
+            compare_raw=brief.get("you_planned"),
+            empty_structured="(none)",
+            compare_empty_structured="(removed)",
+        )
+        planned_text = _format_brief_values(
+            brief.get("you_planned"),
+            compare_raw=brief.get("now"),
+            empty_structured="(removed)",
+            compare_empty_structured="(none)",
+        )
         effects: list[str] = []
         if summary_text:
             effects.append(f"What changed: {summary_text}")
@@ -975,12 +1157,20 @@ class GatewayAccessInbox:
             effects.append(f"Current values: {now_text}")
         if planned_text:
             effects.append(f"Planned change: {planned_text}")
-        if case.record_key and case.record_key != item_label:
+        if now_text and planned_text and now_text == planned_text:
+            effects.append(
+                "Note: Current values and Planned change differ beyond the shown excerpt; read the full record."
+            )
+        if is_objective_case:
+            if case.record_label:
+                effects.append(f"Item: {item_label}")
+        elif case.record_key and case.record_key != item_label:
             effects.append(f"Item: {item_label} ({case.record_key})")
         elif case.record_key:
             effects.append(f"Item: {case.record_key}")
         if case.planned_fields:
-            effects.append(f"Fields affected: {', '.join(case.planned_fields)}")
+            readable_fields = _readable_field_labels(case.planned_fields)
+            effects.append(f"Fields affected: {', '.join(readable_fields)}")
         if case.version_shown:
             effects.append(f"Current version: {case.version_shown}")
 
