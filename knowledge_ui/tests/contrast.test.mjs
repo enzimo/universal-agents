@@ -238,6 +238,7 @@ test("workspace.css accent controls and switch thumbs use semantic tokens withou
   const requiredOnAccentForeground = [
     ".kb-ask-bubble",
     ".kb-ask-send-btn",
+    ".kb-badge",
     ".kb-btn-primary",
     ".kb-sel-ask-btn",
     ".kb-ask-avatar",
@@ -507,6 +508,36 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
   assert.equal(sendDisabled.background, "var(--kb-surface)");
   assert.equal(sendDisabled.color, "var(--kb-ink-muted)");
   assert.equal(sendDisabled["border-color"], "var(--kb-border-strong)");
+
+  // Disabled standard/primary/danger buttons follow DESIGN.md full-opacity outlined tokens (AA / AAA in HC).
+  const kbBtnDisabled = extractDeclarations(
+    findBlock(
+      blocks,
+      b =>
+        b.media === null &&
+        b.selector === ".kb-btn:disabled, .kb-btn-primary:disabled, .kb-btn-danger:disabled",
+      ".kb-btn:disabled",
+    ).body,
+  );
+  assert.equal(kbBtnDisabled.opacity, "1");
+  assert.equal(kbBtnDisabled.background, "var(--kb-surface)");
+  assert.equal(kbBtnDisabled.color, "var(--kb-ink-muted)");
+  assert.equal(kbBtnDisabled["border-color"], "var(--kb-border-strong)");
+
+  const vlBtnDisabled = extractDeclarations(
+    findBlock(
+      blocks,
+      b =>
+        b.media === null &&
+        b.selector ===
+          ".kb-canvas[data-vl-style] .kb-btn:disabled, .kb-canvas[data-vl-style] .kb-btn-primary:disabled, .kb-canvas[data-vl-style] .kb-btn-danger:disabled",
+      ".kb-canvas[data-vl-style] .kb-btn:disabled",
+    ).body,
+  );
+  assert.equal(vlBtnDisabled.opacity, "1");
+  assert.equal(vlBtnDisabled.background, "var(--vl-surface)");
+  assert.equal(vlBtnDisabled.color, "var(--vl-muted)");
+  assert.equal(vlBtnDisabled["border-color"], "var(--vl-rule-strong)");
 
   const sendShortcut = extractDeclarations(
     findBlock(blocks, b => b.media === null && b.selector === ".kb-ask-send-shortcut", ".kb-ask-send-shortcut").body,

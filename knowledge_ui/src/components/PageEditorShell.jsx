@@ -198,6 +198,7 @@ export function PageEditorShell({
             type="button"
             className="kb-btn kb-btn-primary kb-btn-sm"
             disabled={busy}
+            aria-busy={busy ? "true" : undefined}
             onClick={() => submitSave({ confirmReview: false })}
             data-testid="save-page-btn"
           >
@@ -331,7 +332,7 @@ export function PageEditorShell({
           </label>
         ) : null}
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <div className="kb-editor-meta-grid">
           <label>
             <span className="kb-brand-sub">Summary</span>
             <input
