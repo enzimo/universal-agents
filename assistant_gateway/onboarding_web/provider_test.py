@@ -10,9 +10,11 @@ rather than from the person.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from custom_agents.openai_codex_auth import (
     DEFAULT_OPENAI_CODEX_BASE_URL,
@@ -100,17 +102,38 @@ def test_provider_connection(
         return ProviderTestResult(
             ok=False, provider=provider, message="Missing required connection fields: " + ", ".join(missing)
         )
-    if not endpoint.startswith(("http://", "https://")):
-        return ProviderTestResult(ok=False, provider=provider, message="API Base URL must start with http:// or https://")
+    endpoint_error = _validate_endpoint_url(endpoint)
+    if endpoint_error is not None:
+        return ProviderTestResult(ok=False, provider=provider, message=endpoint_error)
     if signs_in:
+        try:
+            call_url, headers, payload, provider_label, resolved_secret = _prepare_sign_in_call(
+                provider_key,
+                endpoint,
+                token,
+                model,
+                str(reasoning_effort or "").strip(),
+                reasoning_summary,
+                xai_oauth=xai_oauth,
+                instance_root=instance_root,
+            )
+        except ValueError as exc:
+            message = str(exc)
+            if token:
+                message = message.replace(token, "[redacted]")
+            return ProviderTestResult(ok=False, provider=provider, message=message)
         result = run_provider_call(
-            lambda: _call_sign_in_provider(
-                provider_key, endpoint, token, model, str(reasoning_effort or "").strip(), reasoning_summary,
-                xai_oauth=xai_oauth, instance_root=instance_root,
+            lambda: post_responses_stream(
+                call_url,
+                headers,
+                payload,
+                provider_label=provider_label,
             ),
             label=provider,
-            key=token,
+            key=resolved_secret,
         )
+        if token and token != resolved_secret and token in result.message:
+            result = replace(result, message=result.message.replace(token, "[redacted]"))
         return _onboarding_result(result, provider)
     kind_and_parameters = _KEY_PROVIDERS.get(provider_key)
     if kind_and_parameters is None:
@@ -134,7 +157,36 @@ def _onboarding_result(result: ConnectionTestResult, provider: str) -> ProviderT
     return ProviderTestResult(ok=result.ok, message=result.message, provider=provider, sample=result.sample)
 
 
-def _call_sign_in_provider(
+def _validate_endpoint_url(endpoint: str) -> str | None:
+    if not endpoint.startswith(("http://", "https://")):
+        return "API Base URL must start with http:// or https://"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in endpoint):
+        return "API Base URL must be a valid http:// or https:// URL."
+    parsed = urlsplit(endpoint)
+    try:
+        _ = parsed.port
+    except ValueError:
+        return "API Base URL has an invalid port."
+    if not parsed.hostname:
+        return "API Base URL must include a host name."
+    return None
+
+
+def _validate_codex_sign_in_endpoint(url: str) -> None:
+    """Pin server-stored Codex bearer requests to HTTPS on OpenAI/ChatGPT hosts."""
+
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    allowed_host = host in {"chatgpt.com", "openai.com"} or host.endswith((".chatgpt.com", ".openai.com"))
+    if parsed.scheme != "https" or not allowed_host:
+        raise ValueError(
+            "OpenAI Codex sign-in endpoint must use HTTPS on chatgpt.com or openai.com."
+        )
+    if parsed.username or parsed.password:
+        raise ValueError("OpenAI Codex sign-in endpoint must not contain embedded credentials.")
+
+
+def _prepare_sign_in_call(
     provider_key: str,
     endpoint: str,
     token: str,
@@ -144,32 +196,40 @@ def _call_sign_in_provider(
     *,
     xai_oauth: Mapping[str, Any] | None,
     instance_root: str | Path | None,
-) -> dict[str, object]:
-    """OpenAI Codex or xAI sign-in: the token comes from the instance's sign-in store, never the browser."""
+) -> tuple[str, dict[str, str], dict[str, object], str, str]:
+    """Resolve sign-in credentials and request parameters before sending.
+
+    Returning the resolved bearer token lets ``run_provider_call`` redact it
+    from any error message even when the browser sent no token.
+    """
 
     if is_openai_codex_provider(provider_key):
         access_token = token
         base_url = endpoint.strip() or DEFAULT_OPENAI_CODEX_BASE_URL
         if not access_token:
+            # When using the server's stored Codex token, never send it to an
+            # arbitrary browser-chosen host unless the operator pinned an
+            # explicit OPENAI_CODEX_BASE_URL override in the environment.
+            if not os.environ.get("OPENAI_CODEX_BASE_URL"):
+                _validate_codex_sign_in_endpoint(base_url)
             try:
-                credentials = resolve_openai_codex_credentials({"base_url": base_url})
+                credentials = resolve_openai_codex_credentials(
+                    {"base_url": base_url},
+                    instance_root=instance_root,
+                )
             except OpenAICodexAuthError as exc:
                 raise ValueError(str(exc)) from exc
             access_token = credentials.api_key
             base_url = credentials.base_url
         payload = responses_payload(model, reasoning_effort=reasoning_effort, reasoning_summary=reasoning_summary)
         payload.pop("max_output_tokens", None)
-        return post_responses_stream(
-            responses_url(base_url),
-            {
-                "Authorization": f"Bearer {access_token}",
-                "Accept": "text/event-stream",
-                "Content-Type": "application/json",
-                **codex_backend_headers(access_token),
-            },
-            payload,
-            provider_label="Codex",
-        )
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+            **codex_backend_headers(access_token),
+        }
+        return responses_url(base_url), headers, payload, "Codex", access_token
     raw_settings = dict(xai_oauth or {})
     raw_settings["base_url"] = endpoint.strip() or DEFAULT_XAI_OAUTH_BASE_URL
     try:
@@ -178,13 +238,9 @@ def _call_sign_in_provider(
         raise ValueError(str(exc)) from exc
     payload = responses_payload(model)
     payload["max_output_tokens"] = 10
-    return post_responses_stream(
-        responses_url(xai_credentials.base_url),
-        {
-            "Authorization": f"Bearer {xai_credentials.api_key}",
-            "Accept": "text/event-stream",
-            "Content-Type": "application/json",
-        },
-        payload,
-        provider_label="xAI",
-    )
+    headers = {
+        "Authorization": f"Bearer {xai_credentials.api_key}",
+        "Accept": "text/event-stream",
+        "Content-Type": "application/json",
+    }
+    return responses_url(xai_credentials.base_url), headers, payload, "xAI", xai_credentials.api_key
