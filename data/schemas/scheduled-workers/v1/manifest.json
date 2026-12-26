@@ -32,6 +32,11 @@
       "filename": "WorkerDefinitionRecordV1.schema.json",
       "model": "WorkerDefinitionRecordV1",
       "sha256": "d061e931c4d8fa50bc369b2ef64a822f49c7cc5b29c3e2a2a2532019cf10a009"
+    },
+    {
+      "filename": "ScheduleExecutionRecordV1.schema.json",
+      "model": "ScheduleExecutionRecordV1",
+      "sha256": "46913373b73fd05369ab38defa8e75bbccea9bcdaa07bd814eea528bcbdc65d0"
     }
   ]
 }

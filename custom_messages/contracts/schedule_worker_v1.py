@@ -51,6 +51,11 @@ TEAM_WORKER_CAPACITY_LIMIT = "team_worker_capacity_limit"
 AUTOMATIC_WORKER_CAPACITY_LIMIT = "automatic_worker_capacity_limit"
 WORKER_LAUNCH_RATE_LIMIT = "worker_launch_rate_limit"
 
+# Bounded preview and wire-size limits for persisted execution snapshots and diffs.
+EXECUTION_TEXT_PREVIEW_LIMIT = 4000
+EXECUTION_SCALAR_PREVIEW_LIMIT = 512
+EXECUTION_JSON_MAX_CHARS = 16384
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -296,6 +301,63 @@ class WorkerDefinitionChangesV1(WorkerContract):
     default_tools_removed: tuple[str, ...] = ()
     tools_added: tuple[str, ...] = ()
     tools_removed: tuple[str, ...] = ()
+
+
+class ScheduleExecutionRecordV1(WorkerContract):
+    """The schedule's execution identity as saved with its worker policy.
+
+    Kept beside the binding so a schedule paused with
+    ``schedule_execution_changed_review_required`` can show what changed.
+    It is evidence for review, never authority.
+    """
+
+    schedule_id: str
+    team_id: str
+    # The binding revision this record describes; a stale writer cannot replace
+    # the record of a newer policy.
+    policy_revision: int = Field(ge=1)
+    execution_digest: str
+    owner: str | None = None
+    team: str | None = None
+    agent_type: str | None = None
+    agent_id: str | None = None
+    delivery: dict[str, str | None] = Field(default_factory=dict)
+    response_route: str | None = None
+    problem_statement: str | None = None
+    problem_statement_length: int = Field(default=0, ge=0)
+    problem_statement_digest: str
+    task_digest: str
+    task_field_digests: dict[str, str] = Field(default_factory=dict)
+    recorded_at_utc: datetime = Field(default_factory=utc_now)
+
+
+class ScheduleExecutionChangesV1(WorkerContract):
+    """Structured differences between a saved execution record and the current schedule."""
+
+    requires_review: bool
+    saved_record_available: bool
+    owner_changed: bool = False
+    changed_fields: tuple[str, ...] = ()
+    task_changed: bool = False
+    task_fields_changed: tuple[str, ...] = ()
+    problem_statement_changed: bool = False
+    problem_statement_before: str | None = None
+    problem_statement_after: str | None = None
+    problem_statement_length_before: int | None = None
+    problem_statement_length_after: int | None = None
+    problem_statement_diff_beyond_preview: bool = False
+    owner_before: str | None = None
+    owner_after: str | None = None
+    team_before: str | None = None
+    team_after: str | None = None
+    type_before: str | None = None
+    type_after: str | None = None
+    agent_before: str | None = None
+    agent_after: str | None = None
+    delivery_before: dict[str, str | None] | None = None
+    delivery_after: dict[str, str | None] = Field(default_factory=dict)
+    response_route_before: str | None = None
+    response_route_after: str | None = None
 
 
 class AgentLaunchState(StrEnum):

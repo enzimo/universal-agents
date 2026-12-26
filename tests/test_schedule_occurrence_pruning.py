@@ -233,6 +233,7 @@ async def test_schedule_worker_controller_skips_pruning_when_retention_days_is_z
 
     launch_prune = MagicMock()
     occurrence_prune = MagicMock()
+    orphan_prune = MagicMock()
 
     class _FakeLauncher:
         def __init__(self, _agent) -> None:
@@ -246,13 +247,21 @@ async def test_schedule_worker_controller_skips_pruning_when_retention_days_is_z
     lead = SimpleNamespace(
         team_id=TEAM,
         task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=_run_sync)),
-        stores=AgentStoreRegistry(schedule_store=SimpleNamespace(worker_records=SimpleNamespace(prune=occurrence_prune))),
+        stores=AgentStoreRegistry(
+            schedule_store=SimpleNamespace(
+                worker_records=SimpleNamespace(
+                    prune=occurrence_prune,
+                    prune_orphaned_execution_records=orphan_prune,
+                )
+            )
+        ),
     )
     controller = schedule_worker_controller.ScheduleWorkerController(lead)
     result = await controller.prune_records(limits=ScheduleWorkersConfig(retention_days=0))
     assert result.has_more is False
     launch_prune.assert_not_called()
     occurrence_prune.assert_not_called()
+    orphan_prune.assert_called_once_with(TEAM)
 
 
 def test_legacy_pre_upgrade_rows_are_readable_backfilled_and_pruned(
@@ -710,6 +719,25 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
             "INSERT INTO schedule_worker_definition_records(schedule_id,team_id,payload_json) VALUES (?,?,?)",
             ("sched_deleted", TEAM, deleted_def.model_dump_json()),
         )
+        from custom_messages.contracts.schedule_worker_v1 import ScheduleExecutionRecordV1
+
+        deleted_exec = ScheduleExecutionRecordV1(
+            schedule_id="sched_deleted",
+            team_id=TEAM,
+            policy_revision=1,
+            execution_digest="a" * 64,
+            owner=OWNER,
+            team=TEAM,
+            agent_type="WebResearchAgent",
+            problem_statement="Private deleted task text",
+            problem_statement_length=25,
+            problem_statement_digest="e" * 64,
+            task_digest="f" * 64,
+        )
+        conn.execute(
+            "INSERT INTO schedule_worker_execution_records(schedule_id,team_id,payload_json) VALUES (?,?,?)",
+            ("sched_deleted", TEAM, deleted_exec.model_dump_json()),
+        )
         conn.commit()
 
     # Record attempts: one for a deleted-schedule occurrence, one for an unadmitted live occurrence.
@@ -877,9 +905,10 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
     for gone in (*c_old_finished, *deleted_receipts):
         assert repo.get_occurrence(gone.occurrence_id, TEAM) is None
 
-    # Deleted-schedule cleanup removed bindings/definition records/attempts; unadmitted live attempt stayed.
+    # Deleted-schedule cleanup removed bindings/definition/execution records/attempts; unadmitted live attempt stayed.
     assert repo.get_binding("sched_deleted", team_id=TEAM) is None
     assert repo.get_definition_record("sched_deleted", TEAM) is None
+    assert repo.get_execution_record("sched_deleted", TEAM) is None
     assert repo.attempt(deleted_receipts[0].occurrence_id, TEAM) is None
     assert repo.attempt("occ_unadmitted_live", TEAM) is not None
 
@@ -1374,3 +1403,74 @@ def test_postgres_upgrade_backfill_and_live_schedule_prune() -> None:
         with connect_postgres(dsn) as conn:
             conn.execute(f"DROP SCHEMA {schema} CASCADE")
             conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_f4_and_f7_orphan_execution_records_pruned_with_intact_schedule_and_zero_retention(
+    tmp_path,
+) -> None:
+    """F4 + F7: execution records without a binding are pruned even when scheduled_messages stays intact and retention_days=0."""
+    from types import SimpleNamespace
+
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+    from custom_agents.schedule_worker_controller import ScheduleWorkerController
+    from custom_messages.contracts.schedule_worker_v1 import ScheduleExecutionRecordV1
+    from custom_agents.task_manager import TaskManager
+
+    settings = _settings(tmp_path, "orphan_exec.db")
+    store = ScheduleStore(storage_settings=settings)
+    repo = store.worker_records
+    # Live schedule row exists, but no schedule_worker_bindings row exists for it.
+    store.add(
+        _schedule(
+            "sched_live_no_binding",
+            next_fire_at=(BASE_NOW + timedelta(days=1)).isoformat(),
+        )
+    )
+    orphan_exec = ScheduleExecutionRecordV1(
+        schedule_id="sched_live_no_binding",
+        team_id=TEAM,
+        policy_revision=1,
+        execution_digest="a" * 64,
+        owner=OWNER,
+        team=TEAM,
+        agent_type="WebResearchAgent",
+        problem_statement="Orphaned snapshot text",
+        problem_statement_length=22,
+        problem_statement_digest="b" * 64,
+        task_digest="c" * 64,
+    )
+    with repo._connect() as conn:
+        conn.execute(
+            "INSERT INTO schedule_worker_execution_records(schedule_id,team_id,payload_json) VALUES (?,?,?)",
+            ("sched_live_no_binding", TEAM, orphan_exec.model_dump_json()),
+        )
+        conn.commit()
+    assert repo.get_execution_record("sched_live_no_binding", TEAM) is not None
+
+    # F4: retention_days=0 skips occurrence deletion but still prunes orphaned execution records.
+    manager = TaskManager(db_path=str(tmp_path / "orphan_exec.db"))
+    agent = SimpleNamespace(
+        team_id=TEAM,
+        stores=AgentStoreRegistry(schedule_store=store),
+        task_manager=manager,
+        protocol1=SimpleNamespace(local_team_runtime=None),
+    )
+    controller = ScheduleWorkerController(agent)
+    limits = SimpleNamespace(retention_days=0)
+    await controller.prune_records(now=BASE_NOW, limits=limits)
+    assert repo.get_execution_record("sched_live_no_binding", TEAM) is None
+    assert store.get_scheduled_message("sched_live_no_binding") is not None
+
+    # F7: standard repo.prune() also deletes an execution record whose binding is absent
+    # even when scheduled_messages still exists.
+    with repo._connect() as conn:
+        conn.execute(
+            "INSERT INTO schedule_worker_execution_records(schedule_id,team_id,payload_json) VALUES (?,?,?)",
+            ("sched_live_no_binding", TEAM, orphan_exec.model_dump_json()),
+        )
+        conn.commit()
+    assert repo.get_execution_record("sched_live_no_binding", TEAM) is not None
+    repo.prune(TEAM, before=BASE_NOW - timedelta(days=30), now=BASE_NOW)
+    assert repo.get_execution_record("sched_live_no_binding", TEAM) is None
+    assert store.get_scheduled_message("sched_live_no_binding") is not None

@@ -188,7 +188,8 @@ def prepare_scheduled_job_access(
     requirements_json is {"requirements":[{"capability_id":"<tool catalog id, e.g.
     fn:web_research>","operation":"<one of its operations, e.g. exa_search>",
     "necessity":"required"}],"runtime_discovery":true}; find_tools lists tool ids and
-    operations. Omit it to inspect the saved requirements. missing_access lists each tool the worker type or the schedule's
+    operations. Omit it to inspect the saved requirements (unless the schedule's owner
+    changed, in which case prior-owner requirements are not used). missing_access lists each tool the worker type or the schedule's
     owner does not hold yet (access that outlasts one task); give it with
     authorize_scheduled_job_access. Unknown needs are decided when the tool runs.
     """
@@ -222,10 +223,12 @@ def configure_scheduled_worker(
     expires_at_utc and rules such as claim_wait_seconds, startup_timeout_seconds,
     admission_timeout_seconds, max_launch_attempts_per_occurrence, retry_backoff_seconds,
     launch_when_busy and idle_ttl_seconds. Values remain within operator limits.
-    Leave worker_policy_json empty to keep the saved settings ("{}" resets them to
-    defaults). requirements_json uses the same shape as prepare_scheduled_job_access
+    Leave worker_policy_json empty to keep the saved settings unless the schedule's
+    owner changed ("{}" resets them to defaults; after an owner change, defaults are
+    used instead and turn automatic startup on unless {"enabled": false} is passed).
+    requirements_json uses the same shape as prepare_scheduled_job_access
     and replaces the saved requirements, also while automatic startup is off;
-    leave it empty to keep them. The result's saved_requirements and summary show
+    leave it empty to keep them unless the schedule's owner changed. The result's saved_requirements and summary show
     what was saved and whether it is ready. Re-saving with the
     same target and the current revision repairs a changed team definition after
     the owner agrees; inspect_scheduled_worker returns the values as suggested_refresh. Retargeting
