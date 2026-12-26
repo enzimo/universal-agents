@@ -5068,7 +5068,7 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
     assert res_locked.truncated_by_budget is True
     assert any("dream_consolidation_budget_exhausted_zero_commits" in rec.getMessage() for rec in caplog.records)
 
-    # 3. Restore commit and verify 'Use postgres/pgvector for embeddings' decision is stored intact.
+    # 3. Restore commit and verify 'Use postgres/pgvector for embeddings' and 'Use admin/billing-page for refunds' store intact.
     monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", orig_commit)
     monkeypatch.setattr(dcr_mod.time, "monotonic", lambda: 1000.0)
     res_pgv = runtime.consolidate_conversation(
@@ -5079,6 +5079,72 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
     assert t_pgv is not None
     pgv_decs = [d.decision_text for d in dream_repo.list_decisions(team_id=TEAM, owner_scope_key=BOB, topic_id=t_pgv.topic_id)]
     assert pgv_decs == ["Use postgres/pgvector for embeddings"]
+
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_admin_page",
+        turns=[{"problem_text": "topic: Admin Console\nUse admin/billing-page for refunds."}],
+    )
+    res_adm = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_admin_page", max_seconds=60.0, now_utc=_iso(0)
+    )
+    assert res_adm.episodes_committed == 1
+    t_adm = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=BOB, slug="admin-console")
+    assert t_adm is not None
+    adm_decs = [d.decision_text for d in dream_repo.list_decisions(team_id=TEAM, owner_scope_key=BOB, topic_id=t_adm.topic_id)]
+    assert adm_decs == ["Use admin/billing-page for refunds"]
+
+    # 4. Failing list_topics BEFORE commit still enforces the 0.6s deadline after 2 attempts and logs warning.
+    sim_now["t"] = 2000.0
+    monkeypatch.setattr(dcr_mod.time, "monotonic", lambda: sim_now["t"])
+    list_attempts = {"n": 0}
+    orig_list_topics = dream_repo.list_topics
+
+    def _locked_list_topics(*_a: Any, **_kw: Any) -> Any:
+        list_attempts["n"] += 1
+        sim_now["t"] += 0.5
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(dream_repo, "list_topics", _locked_list_topics)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        res_list_locked = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, max_seconds=0.6, now_utc=_iso(0))
+    monkeypatch.setattr(dream_repo, "list_topics", orig_list_topics)
+    assert list_attempts["n"] == 2
+    assert res_list_locked.episodes_committed == 0 and res_list_locked.truncated_by_budget is True
+    assert any("dream_consolidation_budget_exhausted_zero_commits" in rec.getMessage() for rec in caplog.records)
+
+    # 5. Failing mark_turns_dream_skipped_with_guards on ephemeral turns ('Thanks!') also enforces the deadline.
+    for i in range(1, 13):
+        _seed_raw_turns(
+            settings,
+            art_dir,
+            person="charlie_skip_lock",
+            conversation_id=f"conv_skip_{i:02d}",
+            turns=[{"problem_text": "Thanks!"}],
+            base_offset_hours=-20.0 + i * 0.1,
+        )
+    sim_now["t"] = 3000.0
+    skip_attempts = {"n": 0}
+    orig_skip = dream_repo.mark_turns_dream_skipped_with_guards
+
+    def _locked_skip(*_a: Any, **_kw: Any) -> Any:
+        skip_attempts["n"] += 1
+        sim_now["t"] += 0.5
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(dream_repo, "mark_turns_dream_skipped_with_guards", _locked_skip)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        res_skip_locked = runtime.consolidate_owner(
+            team_id=TEAM, owner_scope_key="charlie_skip_lock", max_seconds=0.6, now_utc=_iso(0)
+        )
+    monkeypatch.setattr(dream_repo, "mark_turns_dream_skipped_with_guards", orig_skip)
+    assert skip_attempts["n"] == 2
+    assert res_skip_locked.episodes_committed == 0 and res_skip_locked.truncated_by_budget is True
+    assert any("dream_consolidation_budget_exhausted_zero_commits" in rec.getMessage() for rec in caplog.records)
 
 
 

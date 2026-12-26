@@ -61,13 +61,19 @@ _USER_SLASH_PASS_RE = re.compile(
     r"[ \t]*/[ \t]*([^\s,;)\]}\"'`]+)"
 )
 _LOGIN_CONTEXT_RE = re.compile(
-    r"(?i)\b(?:log\s*in|login|sign\s*in|connect|connecting|auth|authenticate|credentials?|creds?|ssh|sudo|basic\s+auth|username/password|user/pass)\b"
+    r"(?i)\b(?:log\s+in|(?<!/)login(?!\s*/)|sign\s*in|connect|connecting|auth|authenticate|credentials?|creds?|ssh|sudo|basic\s+auth|username/password|user/pass)\b"
 )
 _CJK_SECRET_LABEL_RE = re.compile(
-    r"(密码|口令|密钥|パスワード|비밀번호)[ \t]*"
+    r"(密码|密碼|口令|密钥|パスワード|비밀번호)[ \t]*"
     r"(?:(?:是|为|は|です|는|은|입니다|=>|->|:=|[:=>：])[ \t]*)"
     r"(?:`[^`\n]+`|\"[^\"\n]+\"|'[^'\n]+'|[^\s,;)\]}\"'`]+)"
 )
+_CJK_SECRET_EOL_RE = re.compile(
+    r"(密码|密碼|口令|密钥|パスワード|비밀번호)[ \t]*"
+    r"(?:是|为|は|です|는|은|입니다|=>|->|:=|[:=>：])[ \t]*$"
+)
+_SHORT_VERSION_SEG_RE = re.compile(r"(?i)^v\d{1,3}(?:\.\d{1,3}){0,2}$")
+_POSSESSIVE_BEFORE_CLAVE = frozenset({"mi", "mis", "tu", "tus", "su", "sus", "nuestra", "nuestro", "vuestra", "vuestro", "my", "our", "your"})
 _SAFE_SLASH_RIGHT_WORDS = frozenset(
     {
         "user",
@@ -152,16 +158,26 @@ _AUTH_HEADER_RE = re.compile(
 _USE_AS_SECRET_RE = re.compile(
     r"(?i)\b(?:use|set|put|enter|type|try|with)[ \t]+['\"]?(\S+?)['\"]?[ \t]+as[ \t]+(?:(?:the|our|my|a|an)[ \t]+)?([A-Za-z][A-Za-z0-9_-]*(?:[ \t]+[A-Za-z][A-Za-z0-9_-]*)?)"
 )
+_SERVICE_LINK_PHRASE = (
+    r"(?:[ \t]+(?:for|of|on|de[ \t]+la|de[ \t]+el|de|del|do|da|dos|das|für|fur|von|vom|pour|du|для|от)"
+    r"[ \t]+(?!(?:equals|lautet|était|etait|were|was|are|war|era|ist|est|это|is|es|é)(?:[ \t:=]|$))[^\s:=>(),;]{1,48}"
+    r"(?:[ \t]+(?!(?:equals|lautet|était|etait|were|was|are|war|era|ist|est|это|is|es|é|should|will|must)(?:[ \t:=]|$))[^\s:=>(),;]{1,48}){0,2}"
+    r"|[ \t]*\([^()\n]{1,32}\))"
+)
 _COPULA_RE = re.compile(
-    r"(?i)^(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
-    r"[ \t]+(?:(?:is|was|are|were)[ \t]+now|(?:(?:is|was|are|were)[ \t]+)?changed[ \t]+to|"
-    r"(?:(?:is|was|are|were)[ \t]+)?set[ \t]+to|(?:(?:is|was|are|were)[ \t]+)?updated[ \t]+to|"
-    r"should[ \t]+be|will[ \t]+be|must[ \t]+be|equals|lautet|était|etait|were|was|are|war|era|ist|est|это|is|es|é)"
-    r"(?:[ \t]*[:=][ \t]*|[ \t]+|$)"
+    r"(?i)^"
+    + _SERVICE_LINK_PHRASE
+    + r"?"
+    + r"[ \t]+(?:(?:is|was|are|were)[ \t]+now|(?:(?:is|was|are|were)[ \t]+)?changed[ \t]+to|"
+    + r"(?:(?:is|was|are|were)[ \t]+)?set[ \t]+to|(?:(?:is|was|are|were)[ \t]+)?updated[ \t]+to|"
+    + r"should[ \t]+be|will[ \t]+be|must[ \t]+be|equals|lautet|était|etait|were|was|are|war|era|ist|est|это|is|es|é)"
+    + r"(?:[ \t]*[:=][ \t]*|[ \t]+|$)"
 )
 _SEP_AFTER_LABEL_RE = re.compile(
-    r"(?i)^['\"`*]{0,2}(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
-    r"[ \t]*(?:=>|->|:=|[:=>：])[ \t]*"
+    r"(?i)^['\"`*]{0,2}"
+    + _SERVICE_LINK_PHRASE
+    + r"?"
+    + r"[ \t]*(?:=>|->|:=|[:=>：])[ \t]*"
 )
 _SECRET_PART_ENDINGS = (
     "password",
@@ -176,6 +192,7 @@ _SECRET_PART_ENDINGS = (
     "contrasena",
     "пароль",
     "密码",
+    "密碼",
     "口令",
     "パスワード",
     "비밀번호",
@@ -236,6 +253,7 @@ _SINGLE_PART_SECRET_WORDS = frozenset(
         "секрет",
         "токен",
         "密码",
+        "密碼",
         "口令",
         "密钥",
         "パスワード",
@@ -834,10 +852,26 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
         cop_m = _COPULA_RE.match(rest)
         if cop_m:
             val_start = label_end + cop_m.end()
-            if is_plural_label:
+            # For Spanish 'clave' without a possessive ('La clave es usar Postgres'), require
+            # a quoted or credential-shaped value (digit/symbol/high-entropy); 'Mi clave es ...' always redacts.
+            require_cred_shape_for_copula = is_plural_label
+            if label_text.casefold() == "clave":
+                has_possessive = False
+                if i > 0:
+                    prev_m = matches[i - 1]
+                    prev_between = line[prev_m.end() : label_start]
+                    if (
+                        prev_between
+                        and prev_between.isspace()
+                        and prev_m.group(0).casefold() in _POSSESSIVE_BEFORE_CLAVE
+                    ):
+                        has_possessive = True
+                if not has_possessive:
+                    require_cred_shape_for_copula = True
+            if require_cred_shape_for_copula:
                 if val_start >= n:
                     cop_m = None
-                elif line[val_start] not in ("'", '"'):
+                elif line[val_start] not in ("'", '"', "`"):
                     peek_end = val_start
                     while (
                         peek_end < n
@@ -926,7 +960,7 @@ def _line_has_secret_label(line: str) -> bool:
         return True
     if "PRIVATE KEY-----" in line or _AUTH_HEADER_RE.search(line) or _BEARER_VALUE_RE.search(line):
         return True
-    if _CJK_SECRET_LABEL_RE.search(line):
+    if _CJK_SECRET_LABEL_RE.search(line) or _CJK_SECRET_EOL_RE.search(line):
         return True
     if _redact_user_slash_pass_on_line(line) != line:
         return True
@@ -947,11 +981,25 @@ def _line_has_secret_label(line: str) -> bool:
                 return True
             cop_m = _COPULA_RE.match(rest)
             if cop_m:
-                if not is_plural_w:
+                strict_copula = is_plural_w
+                if w.casefold() == "clave":
+                    has_poss = False
+                    if i > 0:
+                        prev_m = matches[i - 1]
+                        prev_between = line[prev_m.end() : m.start()]
+                        if (
+                            prev_between
+                            and prev_between.isspace()
+                            and prev_m.group(0).casefold() in _POSSESSIVE_BEFORE_CLAVE
+                        ):
+                            has_poss = True
+                    if not has_poss:
+                        strict_copula = True
+                if not strict_copula:
                     return True
                 after_cop = rest[cop_m.end() :].lstrip(" \t")
                 if after_cop:
-                    if after_cop[0] in ("'", '"'):
+                    if after_cop[0] in ("'", '"', "`"):
                         return True
                     first_tok = after_cop.split(None, 1)[0].rstrip(",;}]")
                     if _looks_like_bare_secret_value(first_tok, strict_symbol_or_digit=True):
@@ -973,6 +1021,26 @@ def _line_has_secret_label(line: str) -> bool:
     return False
 
 
+def _is_plain_slash_path_or_slug(rhs_clean: str) -> bool:
+    """Return True for ordinary filenames, slugs, paths, and short versions like 'billing-page', 'users.py', 'api/v1', 'v2'."""
+
+    if not rhs_clean:
+        return False
+    # Only allow letters, digits, and path/slug separators ('-', '_', '.', '/').
+    if any(not (ch.isalnum() or ch in "-_./") for ch in rhs_clean):
+        return False
+    segs = [s for s in re.split(r"[-_./]+", rhs_clean) if s]
+    if not segs:
+        return False
+    for seg in segs:
+        if is_secret_key_name(seg):
+            return False
+        if seg.isalpha() or _SHORT_VERSION_SEG_RE.match(seg):
+            continue
+        return False
+    return True
+
+
 def _redact_user_slash_pass_on_line(line: str) -> str:
     has_login_ctx = bool(_LOGIN_CONTEXT_RE.search(line))
 
@@ -983,9 +1051,18 @@ def _redact_user_slash_pass_on_line(line: str) -> str:
         rhs_low = rhs_clean.casefold()
         if not rhs_clean or rhs_clean == "[REDACTED]" or rhs_low in _SAFE_SLASH_RIGHT_WORDS:
             return match.group(0)
+        if _is_plain_slash_path_or_slug(rhs_clean):
+            if (
+                acct in _STRONG_SLASH_ACCOUNTS
+                and has_login_ctx
+                and not any(ch in "-_./" for ch in rhs_clean)
+                and not _SHORT_VERSION_SEG_RE.match(rhs_clean)
+            ):
+                return f"{match.group(1)}/[REDACTED]"
+            return match.group(0)
         looks_like_cred = (
             any(ch.isdigit() for ch in rhs_clean)
-            or any(not ch.isalnum() for ch in rhs_clean)
+            or any(not (ch.isalnum() or ch in "-_./") for ch in rhs_clean)
             or is_secret_key_name(rhs_clean)
             or _is_secret_or_random_chunk(rhs_clean)
         )
@@ -1039,11 +1116,17 @@ def redact_dream_text(text: str) -> str:
         # Step A: URI userinfo passwords (handles empty user and '/' inside passwords).
         if "://" in line and "@" in line:
             line = " ".join(_redact_uri_token(tok) for tok in line.split())
-        # Step B: Inline CJK/Japanese/Korean secret labels, slash credentials, and single linear label pass.
-        line = _CJK_SECRET_LABEL_RE.sub("[REDACTED]", line)
+        # Step B: Inline CJK/Japanese/Korean secret labels (plus EOL next-line carry), slash credentials, and linear label pass.
+        cjk_eol_carry = False
+        cjk_replaced = _CJK_SECRET_LABEL_RE.sub("[REDACTED]", line)
+        if cjk_replaced != line:
+            line = cjk_replaced
+        elif _CJK_SECRET_EOL_RE.search(line):
+            line = _CJK_SECRET_EOL_RE.sub("[REDACTED]", line)
+            cjk_eol_carry = True
         line = _redact_user_slash_pass_on_line(line)
         line, next_carry = _redact_secret_labels_on_line(line)
-        carry_secret_next_line = next_carry
+        carry_secret_next_line = next_carry or cjk_eol_carry
         # Step C: Apply system redact_text and knowledge SensitiveContentRules (SSNs, cards, IBANs, tokens).
         line = redact_text(line)
         line, _sensitive_findings = _SENSITIVE_CONTENT_RULES.redact(line, replacement="[REDACTED]")
@@ -1173,7 +1256,8 @@ def harvest_word_cues(
                 continue
             safe_segments.append(clean_part)
         # Carry secret skip to next line if this line ends with a secret label header.
-        _red_line, carry_secret = _redact_secret_labels_on_line(stripped_line)
+        _red_line, label_carry = _redact_secret_labels_on_line(stripped_line)
+        carry_secret = label_carry or bool(_CJK_SECRET_EOL_RE.search(stripped_line))
 
     sanitized_whole = sanitize_text_for_cues("\n".join(safe_segments))
     candidates: set[str] = set()

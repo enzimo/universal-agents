@@ -996,10 +996,10 @@ def _extract_turn_decisions(
         key: str,
         text: str,
         action: Literal["active", "supersede", "retract"],
+        own_key: str,
         retraction_reason: Optional[str] = None,
         target_text: Optional[str] = None,
         deferred_target_fragment: Optional[str] = None,
-        own_key: Optional[str] = None,
     ) -> None:
         if _is_secret_decision_key(key) or _contains_redacted_marker(text):
             return
@@ -1010,15 +1010,7 @@ def _extract_turn_decisions(
         )
         if clean_key != "__pending_retract__" and _is_secret_decision_key(clean_key):
             return
-        clean_own_key = (
-            normalize_dream_slug(own_key, fallback="decision")
-            if own_key
-            else (
-                normalize_dream_slug(deferred_target_fragment or text, fallback="retract")
-                if clean_key == "__pending_retract__"
-                else clean_key
-            )
-        )
+        clean_own_key = normalize_dream_slug(own_key, fallback="decision")
         clean_text = " ".join(str(text or "").split()).strip()[:200]
         if not clean_text or _contains_redacted_marker(clean_text):
             return
@@ -1279,7 +1271,7 @@ def _extract_turn_decisions(
                     act = (
                         "supersede" if prior and _norm_decision_text(prior) != _norm_decision_text(dtext) else "active"
                     )
-                    _emit(key=dkey, text=dtext, action=act)
+                    _emit(key=dkey, text=dtext, action=act, own_key=dkey)
                 continue
 
             # 4a. "instead of <old>, use <new>" and 4b. "[opening] use <new> instead of <old>"
@@ -1362,7 +1354,7 @@ def _extract_turn_decisions(
                     act = (
                         "supersede" if prior and _norm_decision_text(prior) != _norm_decision_text(dtext) else "active"
                     )
-                    _emit(key=dkey, text=dtext, action=act)
+                    _emit(key=dkey, text=dtext, action=act, own_key=dkey)
                 continue
 
             prev_clause_was_change = False
@@ -1402,20 +1394,24 @@ def _extract_turn_decisions(
                     raw_words = [w.casefold() for w in re.findall(r"[A-Za-z0-9_'-]+", stmt)]
                     first_word = raw_words[0] if raw_words else ""
                     matched_key: Optional[str] = None
+                    inherited_from_prior = False
                     if first_word in _POSITIVE_CHOICE_VERBS:
                         matched_key = _resolve_positive_choice_key(
                             stmt, fallback_key=last_retracted_key, require_exact_subset=True
                         )
-                        if matched_key is not None and _already_active_choice(matched_key, stmt):
-                            continue
+                        if matched_key is not None:
+                            if _already_active_choice(matched_key, stmt):
+                                continue
+                            inherited_from_prior = True
+                    stmt_toks = [t for t in tokenize_dream_text(stmt) if t not in _DECISION_KEY_IGNORE_VERBS]
+                    own_stmt_key = normalize_dream_slug(stmt_toks[0] if stmt_toks else stmt, fallback="decision")
                     if matched_key is None:
-                        stmt_toks = [t for t in tokenize_dream_text(stmt) if t not in _DECISION_KEY_IGNORE_VERBS]
                         if len(stmt_toks) >= 2 and (
                             first_word not in _POSITIVE_CHOICE_VERBS or stmt_toks[0] in active_by_key
                         ):
                             matched_key = normalize_dream_slug(f"{stmt_toks[0]}-{stmt_toks[1]}", fallback="decision")
                         else:
-                            matched_key = normalize_dream_slug(stmt_toks[0] if stmt_toks else stmt, fallback="decision")
+                            matched_key = own_stmt_key
                         # Never overwrite an existing active decision key with an unrelated free-form sentence.
                         if matched_key in active_by_key:
                             extra_slug = "-".join(stmt_toks[:2]) if len(stmt_toks) >= 2 else f"{first_word}-{matched_key}"
@@ -1429,7 +1425,12 @@ def _extract_turn_decisions(
                             if prior and _norm_decision_text(prior) != _norm_decision_text(stmt)
                             else "active"
                         )
-                        _emit(key=matched_key, text=stmt, action=act)
+                        _emit(
+                            key=matched_key,
+                            text=stmt,
+                            action=act,
+                            own_key=own_stmt_key if inherited_from_prior else matched_key,
+                        )
                 continue
 
             # 8. Explicit key=value parameters (skipping negated clauses, URL schemes, headers, and secret keys).
@@ -1446,7 +1447,7 @@ def _extract_turn_decisions(
                 dtext = f"{raw_key}={raw_val}"
                 prior = active_by_key.get(dkey)
                 act = "supersede" if prior and _norm_decision_text(prior) != _norm_decision_text(dtext) else "active"
-                _emit(key=dkey, text=dtext, action=act)
+                _emit(key=dkey, text=dtext, action=act, own_key=dkey)
 
     return results
 
@@ -2648,6 +2649,7 @@ class DreamConsolidationRuntime:
                     # Mark skipped ephemeral chatter turns atomically (dream_episode_id=NULL) so they
                     # never starve the 40-turn pass cap across sweeps or long conversations.
                     if ephemeral_turn_indices:
+                        commit_attempted = True
                         ok_skip, skip_reason = self._repo.mark_turns_dream_skipped_with_guards(
                             team_id=clean_team,
                             owner_scope_key=clean_owner,
@@ -2905,6 +2907,7 @@ class DreamConsolidationRuntime:
                         seg_turns_by_key: dict[str, list[dict[str, Any]]] = {}
                         seg_title_by_key: dict[str, str] = {}
                         seg_explicit_alias_title_by_key: dict[str, str] = {}
+                        seg_has_explicit_heading_by_key: dict[str, bool] = {}
                         seg_tokens_by_key: dict[str, set[str]] = {
                             k: set(v) for k, v in in_conv_tokens.items()
                         }
@@ -2970,6 +2973,8 @@ class DreamConsolidationRuntime:
                                 skey = live_stored.slug
                             seg_turns_by_key.setdefault(skey, []).append(turn)
                             seg_title_by_key.setdefault(skey, stitle)
+                            if _is_explicit:
+                                seg_has_explicit_heading_by_key[skey] = True
                             tok_delta = extract_distinctive_tokens(f"{stitle} {user_text}")
                             seg_tokens_by_key.setdefault(skey, set()).update(tok_delta)
                             in_conv_tokens.setdefault(skey, set()).update(tok_delta)
@@ -3279,6 +3284,10 @@ class DreamConsolidationRuntime:
                                         target_decision_text=d.target_decision_text,
                                         deferred_target_fragment=d.deferred_target_fragment,
                                         own_decision_key=d.own_decision_key,
+                                        allow_cross_topic_rebind=bool(
+                                            d.deferred_target_fragment
+                                            and not seg_has_explicit_heading_by_key.get(skey, False)
+                                        ),
                                         source_conversation_id=d.source_conversation_id,
                                         source_turn_index=d.source_turn_index,
                                         external_content_tainted=seg_tainted,
@@ -3428,8 +3437,10 @@ class DreamConsolidationRuntime:
                                     "turn_indices": list(turn_indices),
                                 }
                             )
+                    commit_attempted = True
                 except Exception:
                     # One malformed conversation must never stop other conversations or starve the queue.
+                    commit_attempted = True
                     failed_cids.add(cid)
                     round_had_failure = True
                     self._logger.warning(

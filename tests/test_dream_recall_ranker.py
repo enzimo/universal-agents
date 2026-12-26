@@ -1332,7 +1332,7 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
 
 
 def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensitive_ids() -> None:
-    """Common credential formats, localized separator & sentence labels, SSNs, and cards are redacted without harming prose."""
+    """Common credential formats, localized separator/sentence/service/multiline labels, SSNs, and cards redact cleanly."""
 
     from custom_agents.dream_cue_learning import redact_dream_text
 
@@ -1342,21 +1342,53 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         ("password -> topsecret42", "topsecret42"),
         ("Use admin/secretpass to connect", "secretpass"),
         ("root/toor9988 on staging", "toor9988"),
-        ("contraseña: secreto123", "secreto123"),
-        ("пароль: тайна99", "тайна99"),
+        # English (direct, with service name, multiline)
+        ("The password is hunter2abc", "hunter2abc"),
+        ("The password for Postgres is hunter2abc", "hunter2abc"),
+        ("The password for Postgres is\nhunter2abc", "hunter2abc"),
+        # German (direct, with service name, multiline)
         ("Passwort: geheim12", "geheim12"),
-        ("mot de passe: secret42", "secret42"),
-        ("密码：mima8899", "mima8899"),
-        ("비밀번호: secret77", "secret77"),
         ("Mein Passwort ist geheim123", "geheim123"),
+        ("Das Passwort für Postgres ist geheim123", "geheim123"),
+        ("Das Passwort für Postgres ist\ngeheim123", "geheim123"),
+        # Spanish (direct, with service name, multiline, plus possessive/cred clave)
+        ("contraseña: secreto123", "secreto123"),
         ("La contraseña es perro99", "perro99"),
+        ("La contraseña de Postgres es perro99", "perro99"),
+        ("La contraseña de Postgres es\nperro99", "perro99"),
+        ("Mi clave es secreto", "secreto"),
+        ("La clave es perro99", "perro99"),
+        # Portuguese (direct, with service name, multiline)
         ("A senha é gato77", "gato77"),
+        ("A senha do banco é gato77", "gato77"),
+        ("A senha do banco é\ngato77", "gato77"),
+        # French (direct, with service name, multiline)
+        ("mot de passe: secret42", "secret42"),
         ("Le mot de passe est secret42", "secret42"),
+        ("Le mot de passe pour Postgres est secret42", "secret42"),
+        ("Le mot de passe pour Postgres est\nsecret42", "secret42"),
+        # Russian (direct, with service name, multiline)
+        ("пароль: тайна99", "тайна99"),
         ("Мой пароль это тайна99", "тайна99"),
+        ("Мой пароль для Postgres это тайна99", "тайна99"),
+        ("Мой пароль для Postgres это\nтайна99", "тайна99"),
+        # Simplified Chinese (direct, separator, multiline)
+        ("密码：mima8899", "mima8899"),
         ("我的密码是 hunter2abc", "hunter2abc"),
         ("密码是hunter2abc", "hunter2abc"),
+        ("我的密码是\nhunter2abc", "hunter2abc"),
+        # Traditional Chinese (direct, separator, multiline)
+        ("密碼：mima8899", "mima8899"),
+        ("我的密碼是 hunter2abc", "hunter2abc"),
+        ("我的密碼是\nhunter2abc", "hunter2abc"),
+        # Japanese (direct, multiline)
         ("パスワードは secret99", "secret99"),
+        ("パスワードは\nsecret99", "secret99"),
+        # Korean (direct, separator, multiline)
+        ("비밀번호: secret77", "secret77"),
         ("비밀번호는 secret77", "secret77"),
+        ("비밀번호는\nsecret77", "secret77"),
+        # Sensitive IDs
         ("Customer SSN is 123-45-6789 on file", "123-45-6789"),
         ("Test card 4111-1111-1111-1111 declined", "4111-1111-1111-1111"),
     ]
@@ -1367,12 +1399,15 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         cues = {c.cue_word for c in harvest_word_cues(raw, source_conversation_id="conv_red", source_turn_index=1)}
         assert secret.casefold() not in cues, f"Cue harvester leaked {secret!r} from {raw!r}: {cues!r}"
 
-    # Benign prose, database/tech slash pairs, and Spanish 'Palabra clave' remain intact.
+    # Benign prose, filenames, paths, versions, database/tech slash pairs, and Spanish 'Palabra clave' / 'La clave es' remain intact.
     benign_cases = [
         "Coordinate admin/ops and admin/user permissions for nginx/envoy rollout.",
         "Use postgres/pgvector for embeddings and compare postgres/redis, postgres/mysql, mysql/mariadb, redis/valkey.",
         "Check root/child hierarchy and admin/manager role on the admin/billing page.",
+        "Use admin/billing-page for refunds and admin/users.py for exports.",
+        "Inspect root/child-process, user/profile-page, login/signup-flow, admin/api/v1, and admin/v2.",
         "Palabra clave: presupuesto anual",
+        "La clave es usar Postgres",
     ]
     for benign in benign_cases:
         assert redact_dream_text(benign) == benign

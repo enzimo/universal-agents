@@ -240,6 +240,7 @@ class DreamDecisionRecord:
     target_decision_sha256: Optional[str] = None
     deferred_target_fragment: Optional[str] = None
     own_decision_key: Optional[str] = None
+    allow_cross_topic_rebind: bool = False
 
 
 @dataclass(frozen=True)
@@ -318,6 +319,7 @@ class DreamDecisionMutation:
     target_decision_sha256: Optional[str] = None
     deferred_target_fragment: Optional[str] = None
     own_decision_key: Optional[str] = None
+    allow_cross_topic_rebind: bool = False
 
 
 @dataclass(frozen=True)
@@ -1113,23 +1115,29 @@ def _recompute_decision_timeline_in_tx(
 
 
 def _entity_tags_match(tags_a: Sequence[str], tags_b: Sequence[str]) -> bool:
-    """Return True when two tag sets share an objective or a (repo + pr/issue) entity link."""
+    """Return True when two tag sets share an objective or (repo + pr/issue) without conflicting PR/issue/repo tags."""
 
     set_a = {str(t or "").strip().casefold() for t in (tags_a or ()) if str(t or "").strip()}
     set_b = {str(t or "").strip().casefold() for t in (tags_b or ()) if str(t or "").strip()}
+    repos_a = {t for t in set_a if t.startswith("repo:")}
+    repos_b = {t for t in set_b if t.startswith("repo:")}
+    if repos_a and repos_b and not (repos_a & repos_b):
+        return False
+    prs_a = {t for t in set_a if t.startswith("pr:")}
+    prs_b = {t for t in set_b if t.startswith("pr:")}
+    if prs_a and prs_b and not (prs_a & prs_b):
+        return False
+    issues_a = {t for t in set_a if t.startswith("issue:")}
+    issues_b = {t for t in set_b if t.startswith("issue:")}
+    if issues_a and issues_b and not (issues_a & issues_b):
+        return False
     objs_a = {t for t in set_a if t.startswith("obj:")}
     objs_b = {t for t in set_b if t.startswith("obj:")}
     if objs_a and objs_b and (objs_a & objs_b):
         return True
-    repos_a = {t for t in set_a if t.startswith("repo:")}
-    repos_b = {t for t in set_b if t.startswith("repo:")}
     if repos_a and repos_b and (repos_a & repos_b):
-        prs_a = {t for t in set_a if t.startswith("pr:")}
-        prs_b = {t for t in set_b if t.startswith("pr:")}
         if prs_a and prs_b and (prs_a & prs_b):
             return True
-        issues_a = {t for t in set_a if t.startswith("issue:")}
-        issues_b = {t for t in set_b if t.startswith("issue:")}
         if issues_a and issues_b and (issues_a & issues_b):
             return True
     return False
@@ -1242,6 +1250,7 @@ def _resolve_deferred_decision_links_in_tx(
     deferred_rows = conn.execute(
         f"""
         SELECT decision_id, topic_id, statement_kind, decision_key, decision_text, deferred_target_fragment,
+               target_decision_sha256, allow_cross_topic_rebind,
                valid_from_utc, source_turn_index, statement_order, source_conversation_id
         FROM dream_topic_decisions
         WHERE topic_id IN ({tid_marks}) AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
@@ -1290,6 +1299,9 @@ def _resolve_deferred_decision_links_in_tx(
         dkind = str(drow["statement_kind"] or "assert")
         dkey = str(drow["decision_key"])
         dord = _order_key(drow)
+        moved_topic = src_tid != topic_id
+        if moved_topic and not bool(drow["allow_cross_topic_rebind"]):
+            continue
 
         matched_assert = None
         for arow in assert_rows:
@@ -1304,9 +1316,39 @@ def _resolve_deferred_decision_links_in_tx(
 
         if matched_assert is None:
             continue
+
+        # Once a deferred row is already matched to an earlier assertion on its current topic,
+        # never move it backwards to an older assertion (only move forward to a strictly newer target).
+        if dkey != "__pending_retract__":
+            cur_asserts = conn.execute(
+                f"""
+                SELECT decision_id, decision_key, decision_text,
+                       valid_from_utc, source_turn_index, statement_order, source_conversation_id
+                FROM dream_topic_decisions
+                WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                  AND decision_key = {b} AND statement_kind = 'assert'
+                ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
+                         source_conversation_id ASC, decision_id ASC
+                """,
+                (src_tid, team_id, scope_kind, owner_scope_key, dkey),
+            ).fetchall()
+            cur_target = None
+            cur_sha = str(drow["target_decision_sha256"] or "").strip()
+            for crow in cur_asserts:
+                if str(crow["decision_id"]) == did:
+                    continue
+                if _order_key(crow) >= dord:
+                    break
+                if dkind == "retract" and cur_sha:
+                    if _decision_text_sha256(crow["decision_text"]) == cur_sha:
+                        cur_target = crow
+                elif _deferred_target_matches_assertion(frag, str(crow["decision_key"]), str(crow["decision_text"] or "")):
+                    cur_target = crow
+            if cur_target is not None and _order_key(matched_assert) <= _order_key(cur_target):
+                continue
+
         target_key = str(matched_assert["decision_key"])
         target_sha = _decision_text_sha256(matched_assert["decision_text"])
-        moved_topic = src_tid != topic_id
         if dkind == "retract":
             if moved_topic or dkey != target_key or dkey == "__pending_retract__":
                 conn.execute(
@@ -1767,6 +1809,7 @@ class DreamTopicRepository(DualBackendStore):
                     target_decision_sha256 TEXT,
                     deferred_target_fragment TEXT,
                     own_decision_key TEXT,
+                    allow_cross_topic_rebind INTEGER NOT NULL DEFAULT 0,
                     retraction_reason TEXT,
                     external_content_tainted INTEGER NOT NULL DEFAULT 0,
                     taint_sources_json TEXT NOT NULL DEFAULT '[]',
@@ -1796,6 +1839,13 @@ class DreamTopicRepository(DualBackendStore):
                 "dream_topic_decisions",
                 "own_decision_key",
                 "TEXT",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "dream_topic_decisions",
+                "allow_cross_topic_rebind",
+                "INTEGER NOT NULL DEFAULT 0",
                 logger=self._logger,
             )
             conn.execute(
@@ -2976,6 +3026,7 @@ class DreamTopicRepository(DualBackendStore):
                 )
 
             new_dec_id = new_id("ddec")
+            allow_cross_int = 1 if (deferred_frag and bool(item.allow_cross_topic_rebind)) else 0
             conn.execute(
                 f"""
                 INSERT INTO dream_topic_decisions (
@@ -2983,7 +3034,7 @@ class DreamTopicRepository(DualBackendStore):
                     source_conversation_id, source_turn_index, statement_kind, statement_order,
                     decision_key, decision_text, status, superseded_by_decision_id,
                     retracted_by_decision_id, target_decision_text, target_decision_sha256,
-                    deferred_target_fragment, own_decision_key,
+                    deferred_target_fragment, own_decision_key, allow_cross_topic_rebind,
                     retraction_reason, external_content_tainted, taint_sources_json,
                     valid_from_utc, valid_until_utc, recorded_at_utc, updated_at_utc
                 ) VALUES (
@@ -2991,7 +3042,7 @@ class DreamTopicRepository(DualBackendStore):
                     {b}, {b}, {b}, {b},
                     {b}, {b}, 'active', NULL,
                     NULL, {b}, {b},
-                    {b}, {b},
+                    {b}, {b}, {b},
                     {b}, {b}, {b},
                     {b}, NULL, {b}, {b}
                 )
@@ -3013,6 +3064,7 @@ class DreamTopicRepository(DualBackendStore):
                     target_sha256,
                     deferred_frag,
                     own_key,
+                    allow_cross_int,
                     reason_text,
                     1 if d_tainted else 0,
                     _json_dumps(d_sources),
@@ -5087,7 +5139,7 @@ def restore_held_person_dream_topics_in_tx(
                     source_conversation_id, source_turn_index, statement_kind, statement_order,
                     decision_key, decision_text, status, superseded_by_decision_id,
                     retracted_by_decision_id, target_decision_text, target_decision_sha256,
-                    deferred_target_fragment, own_decision_key,
+                    deferred_target_fragment, own_decision_key, allow_cross_topic_rebind,
                     retraction_reason, external_content_tainted, taint_sources_json,
                     valid_from_utc, valid_until_utc, recorded_at_utc, updated_at_utc
                 ) VALUES (
@@ -5095,7 +5147,7 @@ def restore_held_person_dream_topics_in_tx(
                     {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
                     {b}, {b}, {b},
-                    {b}, {b},
+                    {b}, {b}, {b},
                     {b}, {b}, {b},
                     {b}, {b}, {b}, {b}
                 ) ON CONFLICT DO NOTHING
@@ -5108,7 +5160,8 @@ def restore_held_person_dream_topics_in_tx(
                     data.get("decision_key"), data.get("decision_text"), data.get("status", "active"),
                     data.get("superseded_by_decision_id"), data.get("retracted_by_decision_id"),
                     data.get("target_decision_text"), data.get("target_decision_sha256"),
-                    data.get("deferred_target_fragment"), data.get("own_decision_key"), data.get("retraction_reason"),
+                    data.get("deferred_target_fragment"), data.get("own_decision_key"),
+                    data.get("allow_cross_topic_rebind", 0), data.get("retraction_reason"),
                     data.get("external_content_tainted", 0), data.get("taint_sources_json", "[]"),
                     data.get("valid_from_utc"), data.get("valid_until_utc"),
                     data.get("recorded_at_utc"), data.get("updated_at_utc"),

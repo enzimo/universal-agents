@@ -2901,6 +2901,7 @@ def test_deleted_origin_conversation_leaves_zero_inherited_title_or_retraction_t
         for kind_mode, followup_text in (
             ("replace", "topic: Vendor Work\nUse Adyen instead of Stripe."),
             ("drop", "topic: Vendor Work\nLet's drop Stripe."),
+            ("drop_and_decided", "topic: Vendor Work\nLet's drop Stripe and we decided to use Adyen."),
         ):
             person = f"alice_{order_mode}_{kind_mode}"
             cid_1 = f"conv_delkey_1_{order_mode}_{kind_mode}"
@@ -3003,7 +3004,10 @@ def test_deleted_origin_conversation_leaves_zero_inherited_title_or_retraction_t
                     t_after.summary_text,
                     t_after.pretokenized_text,
                     *(f"{e.episode_title} {e.episode_summary}" for e in eps_v),
-                    *(f"{d.decision_key} {d.decision_text} {d.target_decision_text or ''} {d.retraction_reason or ''}" for d in decs_v),
+                    *(
+                        f"{d.decision_key} {d.own_decision_key or ''} {d.decision_text} {d.target_decision_text or ''} {d.retraction_reason or ''}"
+                        for d in decs_v
+                    ),
                 ]
             ).casefold()
             assert "divorce" not in full_blob
@@ -3013,6 +3017,62 @@ def test_deleted_origin_conversation_leaves_zero_inherited_title_or_retraction_t
                 active_v = [d for d in decs_v if d.statement_kind == "assert" and d.status == "active"]
                 assert [d.decision_text for d in active_v] == ["Use Adyen"]
                 assert [d.decision_key for d in active_v] == ["adyen"]
+            elif kind_mode == "drop_and_decided":
+                active_v = [d for d in decs_v if d.statement_kind == "assert" and d.status == "active"]
+                assert len(active_v) == 1 and "adyen" in active_v[0].decision_text.casefold()
+                assert "divorce" not in active_v[0].decision_key
+
+    # Also test 3-conversation return to Stripe via 'We decided to use Stripe.' and 'Decision: use Stripe.':
+    # deleting conv 1 leaves zero words from 'divorce settlement payments' in decision_key or own_decision_key.
+    for tag_phrase, third_text in (
+        ("decided_return", "topic: Vendor Work\nWe decided to use Stripe."),
+        ("decision_return", "topic: Vendor Work\nDecision: use Stripe."),
+    ):
+        person_3 = f"alice_3conv_{tag_phrase}"
+        c3_1 = f"conv3_1_{tag_phrase}"
+        c3_2 = f"conv3_2_{tag_phrase}"
+        c3_3 = f"conv3_3_{tag_phrase}"
+        del_tids_3 = _seed_for(person_3, c3_1, "topic: Vendor Work\nUse Stripe for divorce settlement payments.", -30.0)
+        _seed_for(person_3, c3_2, "topic: Vendor Work\nUse Adyen instead of Stripe.", -20.0)
+        _seed_for(person_3, c3_3, third_text, -10.0)
+        runtime.consolidate_owner(team_id=TEAM, owner_scope_key=person_3, now_utc=_iso(0.0))
+        t_v3 = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=person_3, slug="vendor-work")
+        assert t_v3 is not None
+        sel_3, _ = select_conversation_turns(
+            cleanup_repo.person_turns(person_3, [c3_1]),
+            limit_at=_iso(24.0),
+            selected_at=_iso(24.0),
+            excluded=("other",),
+        )
+        plan_3 = HistoryCleanupPlanV1(
+            order_id=f"ord_v3_{uuid4().hex[:8]}",
+            team_id=TEAM,
+            person_id=person_3,
+            actor_agent_id="lead_1",
+            actor_agent_type="TeamArchitect",
+            source_task_id=f"src_{c3_1}",
+            authority_mode="agreement",
+            what="conversations",
+            created_at=_iso(0.0),
+            expires_at=_iso(24.0),
+            selected_at=_iso(24.0),
+            conversations=tuple(sel_3),
+        )
+        cleanup_repo.save_plan(plan_3, at=NOW)
+        cleanup_repo.start_deleting(plan_3.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+        cleanup_repo.delete_manager_records(plan_3, task_ids=[], turn_task_ids=del_tids_3)
+        t_v3_after = repo.get_topic(team_id=TEAM, owner_scope_key=person_3, topic_id=t_v3.topic_id)
+        assert t_v3_after is not None
+        decs_v3 = repo.list_decisions(team_id=TEAM, owner_scope_key=person_3, topic_id=t_v3.topic_id)
+        blob_3 = " ".join(
+            [
+                t_v3_after.title,
+                t_v3_after.slug,
+                t_v3_after.pretokenized_text,
+                *(f"{d.decision_key} {d.own_decision_key or ''} {d.decision_text}" for d in decs_v3),
+            ]
+        ).casefold()
+        assert "divorce" not in blob_3 and "settlement" not in blob_3 and "payments" not in blob_3
 
 
 def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_and_postgres(
@@ -3230,6 +3290,76 @@ def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_a
         )
         assert [d.decision_text for d in obj_decs if d.status == "active"] == []
         assert [d.decision_text for d in obj_decs if d.status == "retracted"] == ["Use Stripe for payments"]
+
+    # 6. Explicit headings and different PRs under a shared obj:/repo: NEVER cancel another topic's decision.
+    for mode in ("in_order", "newer_first"):
+        owner_pr = f"eve_pr_{mode}"
+        c_chk = f"conv_chk_{mode}"
+        c_ref = f"conv_ref_{mode}"
+        _seed_one(owner_pr, c_chk, "topic: Checkout PR\nUse Stripe for payments.", -30.0)
+        _seed_one(owner_pr, c_ref, "topic: Refund PR\nLet's drop Stripe.", -10.0)
+        for cid_t, pr_tag in ((c_chk, "pr:12"), (c_ref, "pr:13")):
+            for tname in ("repo:acme/shop", pr_tag, "obj:obj_shared_pr"):
+                conv_repo.tag_turn(
+                    conversation_id=cid_t,
+                    turn_index=1,
+                    tag=tname,
+                    team_id=TEAM,
+                    canonical_user_id=owner_pr,
+                    tag_kind="structural",
+                )
+        if mode == "in_order":
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_pr, conversation_id=c_chk, now_utc=_iso(-20.0))
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_pr, conversation_id=c_ref, now_utc=_iso(-5.0))
+        else:
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_pr, conversation_id=c_ref, now_utc=_iso(-5.0))
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_pr, conversation_id=c_chk, now_utc=_iso(-1.0))
+        t_chk = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_pr, slug="checkout-pr")
+        assert t_chk is not None
+        chk_decs = repo.list_decisions(
+            team_id=TEAM, owner_scope_key=owner_pr, topic_id=t_chk.topic_id, statement_kinds=("assert",)
+        )
+        assert [d.decision_text for d in chk_decs if d.status == "active"] == ["Use Stripe for payments"]
+
+    # 7. Already-matched cross-topic cancellation never moves backwards to an older topic across ALL arrival orders.
+    for order_name, seq in (
+        ("in_order", ("billing", "invoice", "drop")),
+        ("drop_invoice_billing", ("drop", "invoice", "billing")),
+        ("drop_billing_invoice", ("drop", "billing", "invoice")),
+    ):
+        owner_ord = f"frank_ord_{order_name}"
+        cids_map = {
+            "billing": f"conv_ord_bill_{order_name}",
+            "invoice": f"conv_ord_inv_{order_name}",
+            "drop": f"conv_ord_drop_{order_name}",
+        }
+        _seed_one(owner_ord, cids_map["billing"], "topic: Billing Engine\nUse Stripe for payments.", -30.0)
+        _seed_one(owner_ord, cids_map["invoice"], "topic: Invoice Export\nUse Stripe for invoices.", -20.0)
+        _seed_one(owner_ord, cids_map["drop"], "Let's drop Stripe.", -10.0)
+        for cid_t in cids_map.values():
+            conv_repo.tag_turn(
+                conversation_id=cid_t,
+                turn_index=1,
+                tag="obj:obj_multi_stripe",
+                team_id=TEAM,
+                canonical_user_id=owner_ord,
+                tag_kind="structural",
+            )
+        for step_idx, key_name in enumerate(seq):
+            runtime.consolidate_conversation(
+                team_id=TEAM,
+                owner_scope_key=owner_ord,
+                conversation_id=cids_map[key_name],
+                now_utc=_iso(-5.0 + step_idx),
+            )
+        t_b = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_ord, slug="billing-engine")
+        t_i = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_ord, slug="invoice-export")
+        assert t_b is not None and t_i is not None
+        b_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=owner_ord, topic_id=t_b.topic_id, statement_kinds=("assert",))
+        i_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=owner_ord, topic_id=t_i.topic_id, statement_kinds=("assert",))
+        assert [d.decision_text for d in b_decs if d.status == "active"] == ["Use Stripe for payments"]
+        assert [d.decision_text for d in i_decs if d.status == "active"] == []
+        assert [d.decision_text for d in i_decs if d.status == "retracted"] == ["Use Stripe for invoices"]
 
 
 def test_newest_kept_caps_over_500_topics_and_snapshot_read_on_sqlite_and_postgres(
