@@ -647,3 +647,129 @@ async def test_tool_script_answer_preserves_clean_tainted_and_failed_thread_read
                 assert run.calls[0].get("taint_sources")
             else:
                 assert "taint_sources" not in run.calls[0]
+
+
+@pytest.mark.asyncio
+async def test_tool_script_serve_handles_oversized_line_and_broken_reply_pipe() -> None:
+    """Oversized request lines and closed reply pipes set run.error cleanly instead of raising."""
+    import os
+
+    from custom_agents import tool_script_runtime as tsr
+
+    # 1) Oversized line on the request pipe -> ValueError from StreamReader.readline() becomes run.error.
+    req_r, req_w = os.pipe()
+    rep_r, rep_w = os.pipe()
+    limits = tsr.ScriptLimits(wall_seconds=5.0, max_result_chars=64)
+    session = tsr._Session(
+        agent=SimpleNamespace(id="a1"),
+        strands_agent=SimpleNamespace(),
+        invocation_state={},
+        catalog=SimpleNamespace(mcp_prefixes=()),
+        held=set(),
+        run=tsr.ScriptRun(),
+        limits=limits,
+    )
+    os.write(req_w, b"x" * (4 * limits.max_result_chars + 128) + b"\n")
+    os.close(req_w)
+    os.close(rep_r)
+    await tsr._serve(session, req_r, rep_w, tool_stop=None)
+    assert session.run.error and "pipe size limit" in session.run.error
+
+    # 2) Child closes reply pipe before receiving tool reply -> BrokenPipeError becomes run.error.
+    req_r2, req_w2 = os.pipe()
+    rep_r2, rep_w2 = os.pipe()
+    os.close(rep_r2)  # Closing read end guarantees EPIPE on write
+    session2 = tsr._Session(
+        agent=SimpleNamespace(id="a1"),
+        strands_agent=SimpleNamespace(),
+        invocation_state={},
+        catalog=SimpleNamespace(mcp_prefixes=()),
+        held=set(),
+        run=tsr.ScriptRun(),
+        limits=tsr.ScriptLimits(wall_seconds=5.0),
+    )
+    os.write(req_w2, (json.dumps({"kind": "call", "id": 1, "tool": "unknown_tool", "input": {}}) + "\n").encode("utf-8"))
+    os.close(req_w2)
+    await tsr._serve(session2, req_r2, rep_w2, tool_stop=None)
+    assert session2.run.error and "closed its reply pipe" in session2.run.error
+
+
+@pytest.mark.asyncio
+async def test_tool_script_run_in_does_not_double_close_fds_when_serve_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When _serve raises after taking FD ownership, _run_in neither double-closes FDs nor leaks printed task."""
+    import os
+
+    from custom_agents import tool_script_runtime as tsr
+    from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT, TOOL_CALL_SCOPE_PORT
+
+    runner_src = tmp_path / "fake_runner.py"
+    runner_src.write_text("# fake", encoding="utf-8")
+
+    class _FakeProcess:
+        pid = 999999
+        returncode: int | None = None
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self.stdout.feed_eof()
+
+        async def wait(self) -> int:
+            self.returncode = -9
+            self.stdout.feed_eof()
+            return -9
+
+    fake_proc = _FakeProcess()
+    monkeypatch.setattr(
+        TOOL_CALL_SCOPE_PORT.require(),
+        "tool_script_runner_path",
+        lambda: runner_src,
+    )
+    monkeypatch.setattr(
+        SANDBOX_WORKSPACE_IO_PORT.require(),
+        "prepare_sandboxed_command",
+        lambda argv, **_kw: SimpleNamespace(argv=argv, env={}),
+    )
+
+    async def _fake_exec(*_a, **_kw):
+        return fake_proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(tsr, "_end_process", lambda proc: proc.kill())
+
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def _tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "close", _tracking_close)
+
+    async def _failing_serve(_session, req_fd: int, rep_fd: int, _stop) -> None:
+        os.close(req_fd)
+        os.close(rep_fd)
+        raise RuntimeError("serve boom")
+
+    monkeypatch.setattr(tsr, "_serve", _failing_serve)
+
+    session = tsr._Session(
+        agent=SimpleNamespace(id="a1"),
+        strands_agent=SimpleNamespace(),
+        invocation_state={},
+        catalog=SimpleNamespace(mcp_prefixes=()),
+        held=set(),
+        run=tsr.ScriptRun(),
+        limits=tsr.ScriptLimits(wall_seconds=5.0),
+    )
+    scratch_dir = tmp_path / "scratch"
+    scratch_dir.mkdir()
+    with pytest.raises(RuntimeError, match="serve boom"):
+        await tsr._run_in(scratch_dir, session, "return 1", tool_stop=None)
+
+    # Every opened pipe FD (4 total) is closed exactly once.
+    assert len(closed_fds) == len(set(closed_fds)) == 4

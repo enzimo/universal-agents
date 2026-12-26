@@ -114,10 +114,17 @@ async def fetch_and_pin_agent_card(
     owns_session = session is None
     client = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_seconds))
     try:
-        async with client.get(agent_card_url, headers={"Accept": "application/json"}) as resp:
+        async with client.get(
+            agent_card_url,
+            headers={"Accept": "application/json"},
+            allow_redirects=False,
+        ) as resp:
             if resp.status != 200:
                 raise AgentCardError(f"Agent Card fetch failed with HTTP {resp.status} from {agent_card_url}.")
-            card_raw = await resp.json()
+            try:
+                card_raw = await resp.json()
+            except (aiohttp.ContentTypeError, json.JSONDecodeError, ValueError) as exc:
+                raise AgentCardError(f"Agent Card from {agent_card_url} is not valid JSON: {exc}") from exc
     finally:
         if owns_session:
             await client.close()
@@ -197,8 +204,11 @@ def _a2a_task_from_result(result: ExternalTaskResult) -> dict[str, Any]:
 
 
 def _result_from_a2a_task(task_obj: Mapping[str, Any]) -> ExternalTaskResult:
+    if not isinstance(task_obj, Mapping):
+        return ExternalTaskResult(task_id="", state="failed", error="Malformed A2A task result.")
     task_id = str(task_obj.get("id", ""))
-    status = task_obj.get("status") or {}
+    raw_status = task_obj.get("status")
+    status = raw_status if isinstance(raw_status, Mapping) else {}
     raw_state = str(status.get("state", "failed"))
     ua_state = A2A_TO_UA_STATE.get(raw_state, "failed")
     msg_text = _extract_a2a_text(status.get("message"))
@@ -223,6 +233,10 @@ def _result_from_a2a_task(task_obj: Mapping[str, Any]) -> ExternalTaskResult:
 
 InboundTaskHandler = Callable[[ExternalPartyAgreement, str, dict[str, Any]], Awaitable[ExternalTaskResult]]
 InboundCancelHandler = Callable[[ExternalPartyAgreement, str, str], Awaitable[ExternalTaskResult]]
+
+
+def _default_agreement_team(agreement: ExternalPartyAgreement) -> str:
+    return next(iter(sorted(agreement.teams)), "")
 
 
 class A2AEdgeAdapter:
@@ -250,7 +264,7 @@ class A2AEdgeAdapter:
         self._on_inbound_cancel = on_inbound_cancel
         self._verify_card_on_outbound = verify_card_on_outbound
         self._timeout = float(timeout_seconds)
-        self._tasks: dict[str, tuple[str, ExternalTaskResult]] = {}
+        self._tasks: dict[tuple[str, str], ExternalTaskResult] = {}
 
     def register_agreement(self, agreement: ExternalPartyAgreement) -> None:
         self._agreements[agreement.peer_id] = agreement
@@ -302,19 +316,28 @@ class A2AEdgeAdapter:
                 "method": method,
                 "params": dict(params),
             }
-            async with client.post(endpoint, json=rpc_body, headers=headers) as resp:
-                if resp.status >= 400:
+            async with client.post(
+                endpoint,
+                json=rpc_body,
+                headers=headers,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status >= 300:
                     text = await resp.text()
                     raise RuntimeError(f"A2A {method} failed with HTTP {resp.status}: {text[:200]}")
                 payload = await resp.json()
+            if not isinstance(payload, Mapping):
+                raise RuntimeError(f"A2A {method} returned non-object JSON payload.")
             if "error" in payload and payload["error"] is not None:
                 err = payload["error"]
+                err_msg = err.get("message", err) if isinstance(err, Mapping) else err
                 return ExternalTaskResult(
                     task_id=str(params.get("id", "")),
                     state="rejected",
-                    error=str(err.get("message", err)),
+                    error=str(err_msg),
                 )
-            return _result_from_a2a_task(payload.get("result") or {})
+            raw_result = payload.get("result")
+            return _result_from_a2a_task(raw_result if isinstance(raw_result, Mapping) else {})
         finally:
             if owns_session:
                 await client.close()
@@ -349,7 +372,7 @@ class A2AEdgeAdapter:
         team_id: Optional[str] = None,
         session: Optional[aiohttp.ClientSession] = None,
     ) -> ExternalTaskResult:
-        effective_team = team_id or next(iter(agreement.teams), self._default_team_id)
+        effective_team = team_id or _default_agreement_team(agreement) or self._default_team_id
         return await self._outbound_rpc(
             agreement,
             team_id=effective_team,
@@ -366,7 +389,7 @@ class A2AEdgeAdapter:
         team_id: Optional[str] = None,
         session: Optional[aiohttp.ClientSession] = None,
     ) -> ExternalTaskResult:
-        effective_team = team_id or next(iter(agreement.teams), self._default_team_id)
+        effective_team = team_id or _default_agreement_team(agreement) or self._default_team_id
         return await self._outbound_rpc(
             agreement,
             team_id=effective_team,
@@ -410,10 +433,32 @@ class A2AEdgeAdapter:
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}},
                 status=400,
             )
+        if not isinstance(payload, Mapping):
+            return web.json_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: body must be a JSON object"},
+                },
+                status=400,
+            )
         rpc_id = payload.get("id")
         method = str(payload.get("method", ""))
-        params = payload.get("params") or {}
-        team_id = str(request.headers.get("X-UA-Team") or self._default_team_id or next(iter(agreement.teams), ""))
+        raw_params = payload.get("params")
+        if raw_params is None:
+            params: Mapping[str, Any] = {}
+        elif isinstance(raw_params, Mapping):
+            params = raw_params
+        else:
+            return web.json_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32602, "message": "Invalid params: must be a JSON object"},
+                },
+                status=400,
+            )
+        team_id = str(request.headers.get("X-UA-Team") or self._default_team_id or _default_agreement_team(agreement))
 
         access_err = check_outside_party_standing_access(agreement, team_id=team_id)
         if access_err is not None:
@@ -443,23 +488,23 @@ class A2AEdgeAdapter:
                 result = ExternalTaskResult(task_id=task_id, state="queued")
             else:
                 result = await self._on_inbound_task(agreement, team_id, p1_body)
-            self._tasks[task_id] = (agreement.peer_id, result)
+            self._tasks[(agreement.peer_id, task_id)] = result
             return web.json_response({"jsonrpc": "2.0", "id": rpc_id, "result": _a2a_task_from_result(result)})
 
         if method == "tasks/get":
             task_id = str(params.get("id", ""))
-            entry = self._tasks.get(task_id)
-            if entry is None or entry[0] != agreement.peer_id:
+            result = self._tasks.get((agreement.peer_id, task_id))
+            if result is None:
                 return web.json_response(
                     {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32004, "message": "Task not found"}},
                     status=404,
                 )
-            return web.json_response({"jsonrpc": "2.0", "id": rpc_id, "result": _a2a_task_from_result(entry[1])})
+            return web.json_response({"jsonrpc": "2.0", "id": rpc_id, "result": _a2a_task_from_result(result)})
 
         if method == "tasks/cancel":
             task_id = str(params.get("id", ""))
-            entry = self._tasks.get(task_id)
-            if entry is None or entry[0] != agreement.peer_id:
+            existing = self._tasks.get((agreement.peer_id, task_id))
+            if existing is None:
                 return web.json_response(
                     {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32004, "message": "Task not found"}},
                     status=404,
@@ -468,7 +513,7 @@ class A2AEdgeAdapter:
                 result = await self._on_inbound_cancel(agreement, team_id, task_id)
             else:
                 result = ExternalTaskResult(task_id=task_id, state="cancelled", error="Cancelled by caller")
-            self._tasks[task_id] = (agreement.peer_id, result)
+            self._tasks[(agreement.peer_id, task_id)] = result
             return web.json_response({"jsonrpc": "2.0", "id": rpc_id, "result": _a2a_task_from_result(result)})
 
         return web.json_response(
