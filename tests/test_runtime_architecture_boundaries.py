@@ -5961,6 +5961,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.template_version": "Template version checker and updater; stdlib only.",
     "scripts.upgrade_schema_fixture": "SQLite schema fixture upgrader; reaches no PortSlot.",
     "scripts.validate_release_tag": "Release tag validator; stdlib only.",
+    "scripts.verify_skillspector_smoke": "CI SkillSpector smoke-test verifier and diagnostics printer; stdlib only.",
     "scripts.write_nats_mapping_config": "NATS mapping YAML writer; reaches no PortSlot.",
 }
 # Standalone __main__ / python -m library children verified to reach ZERO PortSlot-declaring modules (C14).

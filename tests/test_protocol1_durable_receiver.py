@@ -1691,6 +1691,7 @@ def test_protocol1_durable_receiver_pauses_while_disconnected_exits_on_close_and
     asyncio.run(_run())
 
 
+@pytest.mark.live
 @pytest.mark.postgres
 def test_c03_protocol1_replay_ledger_postgres_atomic_rollback() -> None:
     """Verify transactional protocol1_replay_ledger rollback, duplicate, conflict, and prune on real PostgreSQL."""

@@ -1762,6 +1762,7 @@ def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_he
     assert second.problems == []
 
 
+@pytest.mark.live
 @pytest.mark.postgres
 def test_item3_pg_advisory_lease_held_detects_terminated_closed_and_unlocked_backend_postgres(
     caplog: pytest.LogCaptureFixture,

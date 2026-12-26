@@ -1066,6 +1066,7 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
     assert len(js.stored) == pub_count_before + 1, "TOCTOU loser must NOT publish a second frame"
 
 
+@pytest.mark.live
 @pytest.mark.postgres
 def test_protocol1_durable_outbox_repository_postgres() -> None:
     """Verify Protocol1DurableOutboxRepository full lifecycle on a real PostgreSQL server."""

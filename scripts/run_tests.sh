@@ -57,14 +57,14 @@ run_port_types=false
 case "${profile}" in
     fast)
         run_port_types=true
-        profile_args=(-m "not live and not external")
+        profile_args=(-m "not live and not external and not postgres and not nats")
         ;;
     port-types)
         cd "${ROOT_DIR}"
         exec "${python_command[@]}" scripts/check_port_types.py "$@"
         ;;
     upgrade)
-        profile_args=(-m "not live and not external" --upgrade-from "${UPGRADE_FROM}")
+        profile_args=(-m "not live and not external and not postgres and not nats" --upgrade-from "${UPGRADE_FROM}")
         ;;
     upgrade-postgres)
         profile_args=(-m "live and postgres and not external" tests/test_upgrade_schemas.py)
