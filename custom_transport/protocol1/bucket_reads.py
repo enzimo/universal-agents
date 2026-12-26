@@ -485,6 +485,8 @@ async def _stream_subjects(js: Any, stream: str, subject: str) -> Optional[set[s
         found.update(page)
         if offset + len(page) >= total:  # this page reaches the end of the list it was cut from
             return found
+        if not page:
+            return None
         last = max(page)
         offset += max(len(page) - 1, 1)  # one subject shared, and always forward: a one-subject page cannot join
 

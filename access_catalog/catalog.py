@@ -112,15 +112,20 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 def web_origin(url: str) -> str | None:
     """``scheme://host:port`` of an absolute http(s) URL, the port always written; None otherwise."""
 
-    parts: SplitResult = urlsplit(str(url or ""))
+    try:
+        parts: SplitResult = urlsplit(str(url or ""))
+        port = parts.port
+    except ValueError:
+        return None
     host = (parts.hostname or "").lower()
     if parts.scheme not in _DEFAULT_PORTS or not host:
         return None
-    try:
-        port = parts.port or _DEFAULT_PORTS[parts.scheme]
-    except ValueError:
+    if port is None:
+        port = _DEFAULT_PORTS[parts.scheme]
+    elif port <= 0:
         return None
-    return f"{parts.scheme}://{host}:{port}"
+    shown_host = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{shown_host}:{port}"
 
 
 class CatalogError(ValueError):
@@ -824,8 +829,18 @@ class ToolCatalog:
     def resolve_http(self, method: str, url: str) -> OperationResolutionV1:
         """The web API operation a request needs, found by its host."""
 
-        host = (urlsplit(url).hostname or "").lower()
-        tool_id = self.http_origins.get(web_origin(url) or "") or self.http_hosts.get(host)
+        raw_url = str(url or "")
+        try:
+            host = (urlsplit(raw_url).hostname or "").lower()
+        except ValueError:
+            return OperationResolutionV1(
+                tool_id=UNLISTED_WEB_TOOL,
+                operation=f"{str(method or '').strip().lower() or 'request'}:unrecognized_url",
+                level=AccessLevel.FULL,
+                source=ClassificationSource.UNREVIEWED,
+                detail="The request URL is not valid.",
+            )
+        tool_id = self.http_origins.get(web_origin(raw_url) or "") or self.http_hosts.get(host)
         if tool_id is None:
             return OperationResolutionV1(
                 tool_id=UNLISTED_WEB_TOOL,

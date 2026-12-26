@@ -113,7 +113,10 @@ def prepare_nats_tls_options(
 
 
 def _conf_str(value: str | Path) -> str:
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    text = str(value)
+    if any(ch in text for ch in ("\n", "\r", "\x00")):
+        raise ValueError("NATS configuration strings must not contain newline or NUL characters.")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
 
@@ -177,6 +180,8 @@ def render_remote_leaf_server_config(
     """
 
     require_tls_for_remote_nats_endpoints((hub_leaf_url,), allow_loopback_plaintext=False)
+    if (client_cert_file is None) != (client_key_file is None):
+        raise ValueError("Both client_cert_file and client_key_file are required for mTLS.")
     remote_tls_lines = [f"        ca_file: {_conf_str(ca_file)}"]
     if client_cert_file is not None and client_key_file is not None:
         remote_tls_lines.append(f"        cert_file: {_conf_str(client_cert_file)}")
@@ -256,6 +261,8 @@ def render_federation_leaf_remote_block(
     """
 
     require_tls_for_remote_nats_endpoints((peer_leaf_url,), allow_loopback_plaintext=False)
+    if (client_cert_file is None) != (client_key_file is None):
+        raise ValueError("Both client_cert_file and client_key_file are required for mTLS.")
     tls_lines = [f"      ca_file: {_conf_str(ca_file)}"]
     if client_cert_file is not None and client_key_file is not None:
         tls_lines.append(f"      cert_file: {_conf_str(client_cert_file)}")

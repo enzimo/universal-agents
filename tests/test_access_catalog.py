@@ -908,3 +908,61 @@ def test_gh_api_flag_tables_cover_installed_gh_help() -> None:
             assert short_flag in target, f"{short_flag} missing from expected gh api flag table"
             seen_flags.add(short_flag)
     assert "--method" in seen_flags and "--paginate" in seen_flags
+
+
+def test_classify_http_request_strips_fragments_and_fails_closed_on_malformed_urls() -> None:
+    from access_catalog.http_routes import classify_http_request
+
+    tool = ToolDefinitionV1(
+        tool_id="http:example",
+        kind=ToolKind.HTTP,
+        display_name="Example",
+        hosts=("api.example.test",),
+        routes=(
+            HttpRouteV1(name="admin.reset", method="POST", path="/v1/admin/reset", level=FULL),
+        ),
+    )
+
+    for target in (
+        "/v1/admin/reset#frag",
+        "/v1/admin/reset#frag?ignored=1",
+        "/v1/admin/reset?x=1#frag",
+        "https://api.example.test/v1/admin/reset#frag",
+    ):
+        resolved = classify_http_request(tool, "POST", target)
+        assert (resolved.operation, resolved.level) == ("route:admin.reset", FULL), target
+
+    malformed = classify_http_request(tool, "GET", "https://[::1/v1/admin/reset")
+    assert malformed.tool_id == "http:example"
+    assert malformed.operation == "get:unrecognized_path"
+    assert malformed.level is FULL
+    assert malformed.source is ClassificationSource.UNREVIEWED
+
+
+def test_web_origin_and_resolve_http_handle_malformed_urls_ipv6_and_port_zero(catalog) -> None:
+    from urllib.parse import urlsplit
+
+    from access_catalog.catalog import UNLISTED_WEB_TOOL, web_origin
+
+    assert web_origin("http://[bad/path") is None
+    assert web_origin("http://example.test:0/path") is None
+    assert web_origin("http://example.test:notaport/path") is None
+    ipv6_origin = web_origin("http://[::1]:11235/crawl")
+    assert ipv6_origin == "http://[::1]:11235"
+    assert urlsplit(ipv6_origin).hostname == "::1"
+
+    resolved = catalog.resolve_http("GET", "https://[::1/v1/items")
+    assert resolved.tool_id == UNLISTED_WEB_TOOL
+    assert resolved.operation == "get:unrecognized_url"
+    assert resolved.level is FULL
+    assert resolved.source is ClassificationSource.UNREVIEWED
+
+
+def test_tool_setup_provider_is_not_secure_cli_callable() -> None:
+    from custom_tools.secure_cli_tool import _secure_cli_impl
+
+    assert "tool_setup" in list_providers()
+    assert "tool_setup" not in list_providers(secure_cli_only=True)
+    result = _secure_cli_impl("tool_setup", "status", {"tool_ids": ["cli:github"]}, "test")
+    assert result["status"] == "error"
+    assert "dedicated function tools" in result["content"][0]["text"]
