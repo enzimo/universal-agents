@@ -208,11 +208,14 @@ def build_block_list_body(
         # Agent-created blocks stay scoped to their request and person; people's and
         # administrators' blocks carry no ``request`` and apply team-wide.
         request_scope: Optional[dict[str, str]] = None
-        if (
-            grant.granted_by.kind in {SubjectKind.AGENT, SubjectKind.AGENT_TYPE}
-            and grant.task_id
-            and grant.for_person_id
-        ):
+        if grant.granted_by.kind in {SubjectKind.AGENT, SubjectKind.AGENT_TYPE}:
+            if not grant.task_id or not grant.for_person_id:
+                _LOGGER.warning(
+                    "Skipped agent-created block in team block_list because task_id or for_person_id is missing. "
+                    "event=block_list_agent_block_unscoped grant_id=%s",
+                    grant.grant_id,
+                )
+                continue
             scoped_person = people_by_id.get(grant.for_person_id)
             if scoped_person is None or not scoped_person.person_ref:
                 continue

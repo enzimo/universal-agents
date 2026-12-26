@@ -25,7 +25,7 @@ from typing import Any, Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from custom_messages.contracts.access_v2 import AccessLevel
-from mcp_control.registry import MCPConnectionPaths, MCPOperationDefinitionV1
+from mcp_control.registry import MCPConnectionPaths, MCPOperationDefinitionV1, registry_lock
 
 
 OPERATION_LEVELS_SCHEMA_VERSION = 1
@@ -90,7 +90,20 @@ def operation_levels_dir(paths: MCPConnectionPaths) -> Path:
 
 
 def _levels_path(paths: MCPConnectionPaths, connection_id: str) -> Path:
-    return operation_levels_dir(paths) / f"{connection_id}.json"
+    normalized = str(connection_id or "").strip()
+    if (
+        not normalized
+        or normalized in {".", ".."}
+        or "/" in normalized
+        or "\\" in normalized
+        or "\x00" in normalized
+    ):
+        raise ValueError(f"Invalid MCP connection id: {connection_id!r}")
+    base = operation_levels_dir(paths).resolve()
+    candidate = (base / f"{normalized}.json").resolve(strict=False)
+    if candidate.parent != base:
+        raise ValueError(f"Invalid MCP connection id: {connection_id!r}")
+    return candidate
 
 
 def load_operation_levels(paths: MCPConnectionPaths, connection_id: str) -> MCPOperationLevelsV1:
@@ -121,23 +134,24 @@ def record_discovered_hints(
 ) -> MCPOperationLevelsV1:
     """Store the hints of a discovered catalog, keeping still-valid confirmations."""
 
-    previous = load_operation_levels(paths, connection_id).operations
-    entries: dict[str, MCPOperationLevelV1] = {}
-    for operation in operations:
-        hints = dict(hints_by_operation.get(operation.operation_name) or {})
-        kept = previous.get(operation.operation_name)
-        confirmed = kept if kept is not None and kept.operation_digest == operation.operation_digest else None
-        entries[operation.operation_name] = MCPOperationLevelV1(
-            operation_digest=operation.operation_digest,
-            hints=hints,
-            suggested_level=suggest_level(hints),
-            confirmed_level=confirmed.confirmed_level if confirmed else None,
-            confirmed_by=confirmed.confirmed_by if confirmed else None,
-            confirmed_at_utc=confirmed.confirmed_at_utc if confirmed else None,
-        )
-    levels = MCPOperationLevelsV1(connection_id=connection_id, operations=entries)
-    _save(paths, levels)
-    return levels
+    with registry_lock(paths):
+        previous = load_operation_levels(paths, connection_id).operations
+        entries: dict[str, MCPOperationLevelV1] = {}
+        for operation in operations:
+            hints = dict(hints_by_operation.get(operation.operation_name) or {})
+            kept = previous.get(operation.operation_name)
+            confirmed = kept if kept is not None and kept.operation_digest == operation.operation_digest else None
+            entries[operation.operation_name] = MCPOperationLevelV1(
+                operation_digest=operation.operation_digest,
+                hints=hints,
+                suggested_level=suggest_level(hints),
+                confirmed_level=confirmed.confirmed_level if confirmed else None,
+                confirmed_by=confirmed.confirmed_by if confirmed else None,
+                confirmed_at_utc=confirmed.confirmed_at_utc if confirmed else None,
+            )
+        levels = MCPOperationLevelsV1(connection_id=connection_id, operations=entries)
+        _save(paths, levels)
+        return levels
 
 
 def confirm_operation_levels(
@@ -149,19 +163,20 @@ def confirm_operation_levels(
 ) -> MCPOperationLevelsV1:
     """An operator confirms the level of discovered operations."""
 
-    current = load_operation_levels(paths, connection_id)
-    unknown = sorted(set(levels) - set(current.operations))
-    if unknown:
-        raise KeyError(f"These operations were not discovered for {connection_id}: {', '.join(unknown)}")
-    now = datetime.now(timezone.utc)
-    updated = dict(current.operations)
-    for name, level in levels.items():
-        updated[name] = updated[name].model_copy(
-            update={"confirmed_level": AccessLevel(level), "confirmed_by": confirmed_by, "confirmed_at_utc": now}
-        )
-    result = current.model_copy(update={"operations": updated})
-    _save(paths, result)
-    return result
+    with registry_lock(paths):
+        current = load_operation_levels(paths, connection_id)
+        unknown = sorted(set(levels) - set(current.operations))
+        if unknown:
+            raise KeyError(f"These operations were not discovered for {connection_id}: {', '.join(unknown)}")
+        now = datetime.now(timezone.utc)
+        updated = dict(current.operations)
+        for name, level in levels.items():
+            updated[name] = updated[name].model_copy(
+                update={"confirmed_level": AccessLevel(level), "confirmed_by": confirmed_by, "confirmed_at_utc": now}
+            )
+        result = current.model_copy(update={"operations": updated})
+        _save(paths, result)
+        return result
 
 
 __all__ = [

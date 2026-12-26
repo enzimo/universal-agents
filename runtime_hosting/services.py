@@ -151,36 +151,26 @@ class ManagedServiceReconciler:
                 # keeps no approval. Stopping only reduces what runs, so the
                 # controller stops its workload without one.
                 return await backend.reconcile(service=service, revision=revision, profile=profile)
-            if service.desired_state == ServiceDesiredState.RUNNING:
-                try:
-                    self.authorization_guard.require_service(service, revision)
-                except ExecutionAuthorizationDenied as exc:
-                    stopped = service.model_copy(
-                        update={"desired_state": ServiceDesiredState.STOPPED}
-                    )
-                    stop_observation = await backend.reconcile(
-                        service=stopped,
-                        revision=revision,
-                        profile=profile,
-                    )
-                    return ServiceBackendObservation(
-                        observed_state=ServiceObservedState.AUTHORIZATION_EXPIRED,
-                        workload_id=stop_observation.workload_id,
-                        workload_uid=stop_observation.workload_uid,
-                        error_code="service_authorization_denied",
-                        error_message=str(exc),
-                    )
-            else:
-                try:
-                    self.authorization_guard.require_service(service, revision)
-                except ExecutionAuthorizationDenied as exc:
-                    return ServiceBackendObservation(
-                        observed_state=ServiceObservedState.AUTHORIZATION_EXPIRED,
-                        workload_id=service.backend_workload_id,
-                        workload_uid=service.backend_workload_uid,
-                        error_code="service_authorization_denied",
-                        error_message=str(exc),
-                    )
+            try:
+                self.authorization_guard.require_service(service, revision)
+            except ExecutionAuthorizationDenied as exc:
+                # Authorization expired or was revoked: stop any running workload
+                # regardless of desired_state so an expired service is never left running.
+                stopped = service.model_copy(
+                    update={"desired_state": ServiceDesiredState.STOPPED}
+                )
+                stop_observation = await backend.reconcile(
+                    service=stopped,
+                    revision=revision,
+                    profile=profile,
+                )
+                return ServiceBackendObservation(
+                    observed_state=ServiceObservedState.AUTHORIZATION_EXPIRED,
+                    workload_id=stop_observation.workload_id,
+                    workload_uid=stop_observation.workload_uid,
+                    error_code="service_authorization_denied",
+                    error_message=str(exc),
+                )
             return await backend.reconcile(service=service, revision=revision, profile=profile)
         except Exception as exc:
             self.logger.exception(

@@ -387,6 +387,61 @@ def test_build_block_list_body_expands_sets_roles_operations_and_standing(tmp_pa
     assert sched_blocks[0]["subject"] == {"kind": "schedule", "schedule_id": "sched_9"}
 
 
+def test_build_block_list_body_never_widens_unscoped_agent_created_blocks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    now = _now()
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "access.db")))
+    repo = AccessRepository(storage)
+    team = "team_p5"
+    repo.replace_people(
+        team,
+        [
+            TeamPersonV1(
+                team_id=team,
+                person_id="p_alice",
+                person_ref="p-alice00000000000000001",
+                standing=PersonStanding.ACTIVE,
+                roles=("member",),
+                changed_at_utc=now,
+            ),
+        ],
+        at=now,
+    )
+    people = PeopleDirectory(repo, team)
+    catalog = load_catalog()
+    unscoped_grants = [
+        GrantV1(
+            grant_id="blk_agent_unscoped",
+            team_id=team,
+            kind=GrantKind.BLOCK,
+            subject=SubjectRefV1(kind=SubjectKind.TEAM, id=team),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:files"),
+            level=AccessLevel.WRITE,
+            granted_by=SubjectRefV1(kind=SubjectKind.AGENT, id="agent_1"),
+            created_at_utc=now,
+        ),
+        GrantV1(
+            grant_id="blk_agent_no_person",
+            team_id=team,
+            kind=GrantKind.BLOCK,
+            subject=SubjectRefV1(kind=SubjectKind.TEAM, id=team),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:files"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id="root_req_99",
+            granted_by=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamLead"),
+            created_at_utc=now,
+        ),
+    ]
+
+    with caplog.at_level("WARNING"):
+        body = build_block_list_body(team_id=team, grants=unscoped_grants, people=people, catalog=catalog, now=now)
+
+    assert body["blocks"] == []
+    assert "event=block_list_agent_block_unscoped" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # 3. TaskAccessListBuilder (three lists + one-time separation + local omission)
 # ---------------------------------------------------------------------------

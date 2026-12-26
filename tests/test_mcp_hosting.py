@@ -59,8 +59,10 @@ from tests.task_work_support import set_agent_ref
 from mcp_control.hosting import MCPHostedServerStore, resolve_mcp_hosting_paths
 from custom_messages.contracts.mcp_hosting_v1 import (
     HOSTED_MCP_START_FAILED,
+    HostedMCPBehavior,
     HostedMCPLifecycle,
     HostedMCPStartError,
+    HostedMCPToolDefinitionV1,
     MCPHostedServerDefinitionV1,
 )
 from mcp_control.registry import (
@@ -1531,6 +1533,60 @@ async def test_cancelling_start_during_drainer_eof_propagates_cancellation_and_r
     assert hosted_server_id not in supervisor._failed_starts
     assert supervisor.store.start_failure(hosted_server_id) is None
     assert "event=mcp_host_sidecar_start_cancelled" in caplog.text
+
+
+def test_hosted_server_store_blocks_path_traversal_in_id_lookups_and_mutations(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "instance"
+    config = GatewayInstanceConfig.create(
+        instance_name="mcp-host-path-test",
+        instance_root=str(root),
+        team_id=TEAM,
+        timezone="UTC",
+    )
+    store = MCPHostedServerStore(resolve_mcp_hosting_paths(config))
+    definition = MCPHostedServerDefinitionV1.build(
+        server_name="safe-demo",
+        purpose="Verify path confinement.",
+        owner_canonical_user_id=config.user.canonical_user_id,
+        team_id=config.manager.team_id,
+        target_agent_types=("TeamArchitect",),
+        tools=(
+            HostedMCPToolDefinitionV1(
+                name="ping",
+                description="Ping tool.",
+                behavior=HostedMCPBehavior.STATIC_RESPONSE,
+                static_response={"ok": True},
+            ),
+        ),
+        bind_host="127.0.0.1",
+        port=18944,
+        lifecycle=HostedMCPLifecycle.STOPPED,
+    )
+    store.save(definition)
+    removed = store.remove_recoverably(
+        definition.hosted_server_id, principal_id=config.user.canonical_user_id
+    )
+    # Re-save active definition so definitions/<id>.json exists alongside removed/<id>.json.
+    store.save(definition)
+
+    # Reading from removed/ via traversal must fail as not found.
+    with pytest.raises(FileNotFoundError):
+        store.require(f"../removed/{removed.hosted_server_id}")
+
+    # Clearing or recording start failures with traversal must refuse and never touch definitions/.
+    traversal_id = f"../definitions/{definition.hosted_server_id}"
+    assert store.start_failure(traversal_id) is None
+    with pytest.raises(ValueError, match="Invalid hosted MCP server id"):
+        store.clear_start_failure(traversal_id)
+    with pytest.raises(ValueError, match="Invalid hosted MCP server id"):
+        store.record_start_failure(
+            traversal_id,
+            "should not overwrite definition",
+            at=datetime.now(timezone.utc),
+        )
+    assert store.require(definition.hosted_server_id).hosted_server_id == definition.hosted_server_id
 
 
 @pytest.mark.asyncio
