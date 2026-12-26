@@ -645,7 +645,10 @@ async def test_c29_pending_unsigned_receipts_paginate_past_100_and_flush_late_ro
             now_utc=clock(),
         )
         deadline = asyncio.get_running_loop().time() + 3.0
-        while len(js.published) < 102 and asyncio.get_running_loop().time() < deadline:
+        # Wait for both the published frame and the post-publish background-thread delete.
+        while (
+            len(js.published) < 102 or outbox.list_pending_unsigned_receipts()
+        ) and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.02)
         assert len(js.published) == 102
         assert outbox.list_pending_unsigned_receipts() == []
