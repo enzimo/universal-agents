@@ -848,10 +848,17 @@ class OnboardingWebService:
         content = str(payload.get("source_env_content") or "")
         if not content.strip():
             return self.settings.base_env_file, None
+        raw_filename = str(payload.get("source_env_filename") or "uploaded.env").replace("\\", "/")
+        filename = Path(raw_filename).name.strip()
+        if not filename or filename in {".", ".."} or any(ord(ch) < 32 for ch in filename):
+            filename = "uploaded.env"
         temp_dir = tempfile.TemporaryDirectory(prefix="ua-onboarding-env-")
-        filename = Path(str(payload.get("source_env_filename") or "uploaded.env")).name or "uploaded.env"
-        source_env_path = Path(temp_dir.name) / filename
-        source_env_path.write_text(content, encoding="utf-8")
+        try:
+            source_env_path = Path(temp_dir.name) / filename
+            source_env_path.write_text(content, encoding="utf-8")
+        except BaseException:
+            temp_dir.cleanup()
+            raise
         return str(source_env_path), temp_dir
 
     def _record_team_import(self, completion: dict[str, Any]) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Callable, Optional
 
@@ -15,6 +16,35 @@ from ua_kernel.protocol_features import FEDERATION_INACTIVE_MESSAGE, federation_
 LOGGER = logging.getLogger(__name__)
 ADMIN_ONLY_TEXT = "Administrator role is required to manage federation, team links, and external peers."
 UNAVAILABLE_TEXT = "The installation authority connection is unavailable on this gateway."
+
+
+def _parse_positive_int(raw: Any, *, field_name: str, default: int | None = None) -> int:
+    if raw is None:
+        if default is not None:
+            return default
+        raise web.HTTPBadRequest(text=f"{field_name} must be a positive integer.")
+    if isinstance(raw, bool):
+        raise web.HTTPBadRequest(text=f"{field_name} must be a positive integer.")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text.isascii() or not text.isdigit():
+            raise web.HTTPBadRequest(text=f"{field_name} must be a positive integer.")
+        value = int(text)
+    else:
+        raise web.HTTPBadRequest(text=f"{field_name} must be a positive integer.")
+    if value < 1:
+        raise web.HTTPBadRequest(text=f"{field_name} must be a positive integer.")
+    return value
+
+
+def _parse_string_list(raw: Any, *, field_name: str, default_empty: bool = False) -> list[str]:
+    if raw is None and default_empty:
+        return []
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        raise web.HTTPBadRequest(text=f"{field_name} must be an array of strings.")
+    return list(raw)
 
 
 class WebsiteFederationHandlers(SignedInAccessHandlers):
@@ -34,23 +64,25 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         self._authority_client_fn = authority_client_fn
         self._is_admin_fn = is_admin_fn
 
-    def _require_admin(self, request: web.Request, *, write: bool) -> str:
-        person_id = self._person(request, write=write)
+    def _is_administrator_sync(self, person_id: str) -> bool:
         if self._is_admin_fn is not None:
-            allowed = bool(self._is_admin_fn(person_id))
+            return bool(self._is_admin_fn(person_id))
+        roles: tuple[str, ...] = ()
+        people_fn = getattr(self.application, "person_roles", None)
+        if callable(people_fn):
+            roles = tuple(people_fn(person_id) or ())
         else:
-            roles: tuple[str, ...] = ()
-            people_fn = getattr(self.application, "person_roles", None)
-            if callable(people_fn):
-                roles = tuple(people_fn(person_id) or ())
-            else:
-                access_inbox = getattr(self.application, "access_inbox", None)
-                people = getattr(access_inbox, "people", None)
-                if people is not None and callable(getattr(people, "person", None)):
-                    now_p = people.person(person_id)
-                    roles = tuple(now_p.roles) if now_p.active else ()
-            allowed = is_administrator(roles)
-        if not allowed:
+            access_inbox = getattr(self.application, "access_inbox", None)
+            person_fn = getattr(access_inbox, "person", None)
+            if callable(person_fn):
+                person = person_fn(person_id)
+                if person is not None and getattr(person, "active", True):
+                    roles = tuple(person.roles)
+        return is_administrator(roles)
+
+    async def _require_admin(self, request: web.Request, *, write: bool) -> str:
+        person_id = self._person(request, write=write)
+        if not await asyncio.to_thread(self._is_administrator_sync, person_id):
             raise web.HTTPForbidden(text=ADMIN_ONLY_TEXT)
         return person_id
 
@@ -76,21 +108,29 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
             status = 409
         elif outcome == "runtime_error":
             status = 502
-        return web.json_response(result, status=status)
+        return web.json_response(
+            result,
+            status=status,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
 
     async def list_pairings(self, request: web.Request) -> web.Response:
-        self._require_admin(request, write=False)
+        await self._require_admin(request, write=False)
         raw_states = request.query.get("states", "").strip()
         states = [s.strip() for s in raw_states.split(",") if s.strip()] or None
         raw_limit = request.query.get("limit")
-        limit = int(raw_limit) if raw_limit and raw_limit.isdigit() else None
+        limit = (
+            _parse_positive_int(raw_limit, field_name="limit")
+            if raw_limit is not None and raw_limit.strip() != ""
+            else None
+        )
         return self._json_response(await self._client().list_pairings(states=states, limit=limit))
 
     async def propose_pairing(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
+        person_id = await self._require_admin(request, write=True)
         if not federation_active():
             return self._json_response({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
-        payload = await self._json_payload(request)
+        payload = await self.operations._json_payload(request)
         return self._json_response(
             await self._client().propose_pairing(
                 peer=str(payload.get("peer", "")).strip(),
@@ -105,9 +145,9 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         )
 
     async def decide_pairing(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
+        person_id = await self._require_admin(request, write=True)
         pairing_id = request.match_info["pairing_id"]
-        payload = await self._json_payload(request)
+        payload = await self.operations._json_payload(request)
         decision = str(payload.get("decision", "")).strip()
         if decision not in {"approve", "deny"}:
             raise web.HTTPBadRequest(text="decision must be 'approve' or 'deny'.")
@@ -124,9 +164,9 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         )
 
     async def revoke_peer(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
+        person_id = await self._require_admin(request, write=True)
         peer = request.match_info["peer"]
-        payload = await self._json_payload(request)
+        payload = await self.operations._json_payload(request)
         return self._json_response(
             await self._client().revoke_peer(
                 peer=peer,
@@ -136,30 +176,33 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         )
 
     async def list_invites(self, request: web.Request) -> web.Response:
-        self._require_admin(request, write=False)
+        await self._require_admin(request, write=False)
         raw_states = request.query.get("states", "").strip()
         states = [s.strip() for s in raw_states.split(",") if s.strip()] or None
         return self._json_response(await self._client().list_invites(states=states))
 
     async def create_invite(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
+        person_id = await self._require_admin(request, write=True)
         if not federation_active():
             return self._json_response({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
-        payload = await self._json_payload(request)
+        payload = await self.operations._json_payload(request)
+        ttl_seconds = _parse_positive_int(
+            payload.get("ttl_seconds"), field_name="ttl_seconds", default=3600
+        )
         return self._json_response(
             await self._client().create_invite(
                 actor_person_id=person_id,
                 scope=payload.get("scope") or {},
-                ttl_seconds=int(payload.get("ttl_seconds", 3600)),
+                ttl_seconds=ttl_seconds,
                 pinned_public_key_sha256=payload.get("pinned_public_key_sha256"),
                 note=payload.get("note"),
             )
         )
 
     async def revoke_invite(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
+        person_id = await self._require_admin(request, write=True)
         invite_id = request.match_info["invite_id"]
-        payload = await self._json_payload(request)
+        payload = await self.operations._json_payload(request)
         return self._json_response(
             await self._client().revoke_invite(
                 invite_id=invite_id,
@@ -169,18 +212,22 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         )
 
     async def list_team_links(self, request: web.Request) -> web.Response:
-        self._require_admin(request, write=False)
+        await self._require_admin(request, write=False)
         return self._json_response(await self._client().list_team_links())
 
     async def set_team_link(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
-        payload = await self._json_payload(request)
+        person_id = await self._require_admin(request, write=True)
+        payload = await self.operations._json_payload(request)
+        kinds = _parse_string_list(payload.get("kinds"), field_name="kinds", default_empty=True)
+        ttl_seconds = _parse_positive_int(
+            payload.get("ttl_seconds"), field_name="ttl_seconds", default=86400
+        )
         return self._json_response(
             await self._client().set_team_link(
                 from_team=str(payload.get("from_team", "")).strip(),
                 to_team=str(payload.get("to_team", "")).strip(),
-                kinds=payload.get("kinds") or [],
-                ttl_seconds=int(payload.get("ttl_seconds", 86400)),
+                kinds=kinds,
+                ttl_seconds=ttl_seconds,
                 actor_person_id=person_id,
                 quotas=payload.get("quotas"),
                 note=payload.get("note"),
@@ -188,8 +235,8 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         )
 
     async def revoke_team_link(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
-        payload = await self._json_payload(request)
+        person_id = await self._require_admin(request, write=True)
+        payload = await self.operations._json_payload(request)
         return self._json_response(
             await self._client().revoke_team_link(
                 from_team=str(payload.get("from_team", "")).strip(),
@@ -200,16 +247,17 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         )
 
     async def list_external_peers(self, request: web.Request) -> web.Response:
-        self._require_admin(request, write=False)
+        await self._require_admin(request, write=False)
         raw_states = request.query.get("states", "").strip()
         states = [s.strip() for s in raw_states.split(",") if s.strip()] or None
         return self._json_response(await self._client().list_external_peers(states=states))
 
     async def propose_external_peer(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
+        person_id = await self._require_admin(request, write=True)
         if not federation_active():
             return self._json_response({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
-        payload = await self._json_payload(request)
+        payload = await self.operations._json_payload(request)
+        teams = _parse_string_list(payload.get("teams"), field_name="teams", default_empty=True)
         return self._json_response(
             await self._client().propose_external_peer(
                 adapter_id=str(payload.get("adapter_id", "")).strip(),
@@ -218,7 +266,7 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
                 agent_card_url=str(payload.get("agent_card_url", "")).strip(),
                 agent_card_sha256=str(payload.get("agent_card_sha256", "")).strip(),
                 direction=str(payload.get("direction", "bidirectional")).strip(),
-                teams=payload.get("teams") or [],
+                teams=teams,
                 standing_tools=payload.get("standing_tools"),
                 actor_person_id=person_id,
                 note=payload.get("note"),
@@ -226,9 +274,9 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         )
 
     async def decide_external_peer(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
+        person_id = await self._require_admin(request, write=True)
         peer_id = request.match_info["peer_id"]
-        payload = await self._json_payload(request)
+        payload = await self.operations._json_payload(request)
         decision = str(payload.get("decision", "")).strip()
         if decision not in {"approve", "deny"}:
             raise web.HTTPBadRequest(text="decision must be 'approve' or 'deny'.")
@@ -246,9 +294,9 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         )
 
     async def revoke_external_peer(self, request: web.Request) -> web.Response:
-        person_id = self._require_admin(request, write=True)
+        person_id = await self._require_admin(request, write=True)
         peer_id = request.match_info["peer_id"]
-        payload = await self._json_payload(request)
+        payload = await self.operations._json_payload(request)
         return self._json_response(
             await self._client().revoke_external_peer(
                 peer_id=peer_id,
