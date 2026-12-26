@@ -242,3 +242,41 @@ def test_recall_lists_matching_pages_the_verified_person_may_see(store):
     assert "personal/" not in for_nobody
     assert plugin.hydrate(_context(store, "alice", "unrelated words entirely")) == []
     assert not plugin.enabled({}, _context(None, "alice", "deploy"))
+
+
+def test_resolve_note_handles_beyond_100_open_notes_cross_team_disabled_and_concurrent_resolution(store):
+    from dataclasses import replace
+    from custom_messages.records.knowledge import CODE_DISABLED
+    from runtime_settings.knowledge import KnowledgeSettings
+
+    svc = service(store)
+    alice = person("alice")
+    page = svc.write(alice, "team/busy-page", draft("Body.")).page
+    assert page is not None
+
+    notes = [svc.add_note(alice, "team/busy-page", f"Note #{idx}").note for idx in range(105)]
+    last_note = notes[-1]
+    assert last_note is not None
+
+    # Another team's actor cannot resolve this team's note.
+    other_team_curator = replace(agent("curator"), team_id="team_other")
+    with pytest.raises(KnowledgeError) as wrong_team:
+        svc.resolve_note(other_team_curator, last_note.note_id, merged=True)
+    assert wrong_team.value.code == CODE_NOT_FOUND
+
+    # Resolving note #105 succeeds even when more than 100 open notes exist.
+    svc.resolve_note(agent("curator"), last_note.note_id, merged=True)
+
+    # A second / concurrent resolution of the same note raises CODE_NOT_FOUND rather than silently succeeding.
+    with pytest.raises(KnowledgeError) as already_resolved:
+        svc.resolve_note(agent("curator"), last_note.note_id, merged=True)
+    assert already_resolved.value.code == CODE_NOT_FOUND
+
+    # Disabled knowledge service refuses open_notes and resolve_note.
+    disabled_svc = KnowledgeService(store, settings=KnowledgeSettings(enabled=False))
+    with pytest.raises(KnowledgeError) as disabled_open:
+        disabled_svc.open_notes(agent("curator"), space="team")
+    assert disabled_open.value.code == CODE_DISABLED
+    with pytest.raises(KnowledgeError) as disabled_resolve:
+        disabled_svc.resolve_note(agent("curator"), notes[0].note_id, merged=False)
+    assert disabled_resolve.value.code == CODE_DISABLED
