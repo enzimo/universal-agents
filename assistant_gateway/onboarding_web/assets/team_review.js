@@ -15,7 +15,33 @@
   let importing = false;
   let saveQueue = Promise.resolve();
   const dirty = new Set();
-  const status = text => { byId("status").textContent = text; };
+  const status = (text, isError = false) => {
+    const node = byId("status");
+    const errored = Boolean(text && isError);
+    node.textContent = text || "";
+    node.classList.toggle("is-error", errored);
+    node.setAttribute("role", errored ? "alert" : "status");
+    if (errored) node.removeAttribute("aria-live");
+    else node.setAttribute("aria-live", "polite");
+  };
+  function updateCountSummary(visibleCount) {
+    const selectedCount = records.filter(r => r.selected).length;
+    const dirtyRecords = [...dirty].filter(item => item !== destinationChoice).length;
+    const unconfirmedSchedules = records.filter(
+      r => r.section === "schedules" && r.selected && !r.confirmed_digest
+    ).length;
+    const parts = [`${selectedCount} of ${records.length} records selected.`];
+    if (typeof visibleCount === "number" && visibleCount !== records.length) {
+      parts.push(`Showing ${visibleCount}.`);
+    }
+    if (dirtyRecords > 0) {
+      parts.push(`${dirtyRecords} with unsaved edits.`);
+    }
+    if (unconfirmedSchedules > 0) {
+      parts.push(`${unconfirmedSchedules} selected ${unconfirmedSchedules === 1 ? "schedule needs" : "schedules need"} confirmation.`);
+    }
+    byId("count").textContent = parts.join(" ");
+  }
   function refreshActions() {
     byId("validate").disabled = busy || pendingSaves > 0;
     byId("import").disabled = busy || pendingSaves > 0 || dirty.size > 0 || !digest;
@@ -83,33 +109,53 @@
       && `${sectionTitle(r.section)} ${titleOf(r)} ${r.key}`.toLowerCase().includes(query));
   }
   function renderRecord(record) {
-    const details = node("details", undefined, "review-record"), summary = node("summary");
+    const needsConfirm = record.section === "schedules" && record.selected && !record.confirmed_digest;
+    const isDirtyRecord = dirty.has(record);
+    const details = node(
+      "details",
+      undefined,
+      "review-record" + (isDirtyRecord ? " is-dirty" : "") + (needsConfirm ? " is-needs-confirm" : "")
+    ), summary = node("summary");
     const pick = node("input"); pick.type = "checkbox"; pick.checked = record.selected;
     pick.setAttribute("aria-label", `Import ${sectionTitle(record.section)}: ${titleOf(record)}`);
     pick.addEventListener("click", event => event.stopPropagation());
     pick.addEventListener("change", async () => {
       if (importing) { pick.checked = record.selected; return; }
       record.selected = pick.checked;
-      try { await save(record); render(); } catch (error) { status(error.message); }
+      try { await save(record); render(); } catch (error) { status(error.message, true); }
     });
     summary.append(pick, node("span", titleOf(record))); details.append(summary);
     if (record.title) details.append(node("p", record.key, "review-record-key"));
     if (record.text !== null) {
       if (record.section === "schedules") details.append(node("p", `Runs remaining in backup: ${record.remaining_count ?? "unlimited"}. Changing repeat_count sets a new number of remaining runs.`));
+      const dirtyNote = node("p", "Unsaved edits — select Save edits before validating.", "review-dirty-note");
+      dirtyNote.hidden = !isDirtyRecord;
+      details.append(dirtyNote);
       const label = node("label", record.section === "schedules" ? "Schedule Markdown" : record.section === "settings" ? "Setting value in YAML" : "Memory text");
       const editor = node("textarea"); editor.value = record.text; editor.spellcheck = false;
       editor.setAttribute("aria-label", `${label.textContent}: ${titleOf(record)}`); label.append(editor); details.append(label);
       editor.addEventListener("input", () => {
         if (importing) { editor.value = record.text; return; }
         record.text = editor.value; dirty.add(record); invalidate(); record.confirmed_digest = null;
+        details.classList.add("is-dirty");
+        dirtyNote.hidden = false;
+        if (record.section === "schedules" && record.selected) details.classList.add("is-needs-confirm");
         const checkbox = details.querySelector(".schedule-confirm"); if (checkbox) checkbox.checked = false;
+        updateCountSummary(shown().length);
       });
       const saveButton = node("button", "Save edits", "button secondary"); saveButton.type = "button";
       saveButton.addEventListener("click", async () => {
         if (importing) return;
         record.text = editor.value; record.confirmed_digest = null;
         const checkbox = details.querySelector(".schedule-confirm"); if (checkbox) checkbox.checked = false;
-        try { const current = await save(record); status(current ? `Saved edits to ${titleOf(record)}. Validate before importing.` : "Newer edits are still unsaved. Save them before validating."); } catch (error) { status(error.message); }
+        try {
+          const current = await save(record);
+          details.classList.toggle("is-dirty", !current);
+          dirtyNote.hidden = current;
+          if (record.section === "schedules" && record.selected) details.classList.add("is-needs-confirm");
+          updateCountSummary(shown().length);
+          status(current ? `Saved edits to ${titleOf(record)}. Validate before importing.` : "Newer edits are still unsaved. Save them before validating.");
+        } catch (error) { status(error.message, true); }
       }); details.append(saveButton);
       if (record.section === "schedules") {
         const confirmLabel = node("label"), confirm = node("input", undefined, "schedule-confirm");
@@ -118,7 +164,14 @@
         confirm.addEventListener("change", async () => {
           if (importing) { confirm.checked = !!record.confirmed_digest; return; }
           record.text = editor.value; record.confirmed_digest = confirm.checked ? "confirmed" : null;
-          try { const current = await save(record); status(current ? (confirm.checked ? `Confirmed ${titleOf(record)}.` : `Confirmation removed for ${titleOf(record)}.`) : "Newer edits are still unsaved. Save and confirm them before validating."); } catch (error) { status(error.message); }
+          try {
+            const current = await save(record);
+            details.classList.toggle("is-dirty", !current);
+            dirtyNote.hidden = current;
+            details.classList.toggle("is-needs-confirm", Boolean(record.selected && !record.confirmed_digest));
+            updateCountSummary(shown().length);
+            status(current ? (confirm.checked ? `Confirmed ${titleOf(record)}.` : `Confirmation removed for ${titleOf(record)}.`) : "Newer edits are still unsaved. Save and confirm them before validating.");
+          } catch (error) { status(error.message, true); }
         });
       }
     } else { details.append(node("pre", JSON.stringify(record.details, null, 2))); }
@@ -126,8 +179,13 @@
   }
   function render() {
     byId("records").replaceChildren();
-    byId("count").textContent = `${records.filter(r => r.selected).length} of ${records.length} records selected.`;
     const visible = shown();
+    updateCountSummary(visible.length);
+    if (records.length && !visible.length) {
+      byId("records").append(node("p", "No records match your filter. Clear the search or choose All sections to see everything.", "review-empty"));
+      refreshMutationControls();
+      return;
+    }
     // Grouped under each section's title, in the order the import applies them.
     for (const section of sections) {
       const inSection = visible.filter(r => r.section === section.name);
@@ -140,7 +198,7 @@
   async function action(callback) {
     if (busy) return; busy = true;
     refreshActions();
-    try { await callback(); } catch (error) { status(error.message); }
+    try { await callback(); } catch (error) { status(error.message, true); }
     finally { busy = false; refreshActions(); }
   }
   // Onboarding only: where the new instance's secrets come from (DestinationChoices).
@@ -160,7 +218,7 @@
       try {
         const current = await saveDestination();
         status(current ? "Saved where secrets come from. Validate before importing." : "Where secrets come from changed again. Waiting for the latest choice to save.");
-      } catch (error) { status(error.message); }
+      } catch (error) { status(error.message, true); }
     });
   }
   // Onboarding only: after the import the service restarts into the team.
@@ -193,31 +251,68 @@
     if (dirty.has(destinationChoice)) await saveDestination();
     if (dirty.size || pendingSaves) throw new Error("Save your edits before validating the selected records.");
     const validatingRevision = revision;
-    status("Checking selected records and their dependencies…");
-    const result = await request("/validate", {});
-    if (revision !== validatingRevision || dirty.size || pendingSaves) {
-      status("The review changed while validating. Save your edits and validate again."); return;
+    const validateButton = byId("validate");
+    const previousLabel = validateButton.textContent;
+    validateButton.textContent = "Validating…";
+    validateButton.setAttribute("aria-busy", "true");
+    try {
+      status("Checking selected records and their dependencies…");
+      const result = await request("/validate", {});
+      if (revision !== validatingRevision || dirty.size || pendingSaves) {
+        status("The review changed while validating. Save your edits and validate again.", true); return;
+      }
+      digest = result.digest;
+      byId("results").replaceChildren(...result.records.map(r => node("p", `${sectionTitle(r.section)} · ${r.title || r.key}: ${r.outcome}${r.reason ? ". " + r.reason : ""}`, `review-result ${r.outcome}`)));
+      for (const section of result.unknown_sections || []) byId("results").append(node("p", `This release cannot import section ${section}.`, "review-result refused"));
+      status(
+        result.valid ? `Validated. ${result.skipped} records are unselected or already imported. Review the results, then import.` : "Some selected records were refused. Correct or unselect them and validate again.",
+        !result.valid
+      );
+    } finally {
+      validateButton.textContent = previousLabel;
+      validateButton.removeAttribute("aria-busy");
     }
-    digest = result.digest;
-    byId("results").replaceChildren(...result.records.map(r => node("p", `${sectionTitle(r.section)} · ${r.title || r.key}: ${r.outcome}${r.reason ? ". " + r.reason : ""}`, `review-result ${r.outcome}`)));
-    for (const section of result.unknown_sections || []) byId("results").append(node("p", `This release cannot import section ${section}.`, "review-result refused"));
-    status(result.valid ? `Validated. ${result.skipped} records are unselected or already imported. Review the results, then import.` : "Some selected records were refused. Correct or unselect them and validate again.");
   }));
   byId("import").addEventListener("click", () => action(async () => {
     if (dirty.size || pendingSaves || !digest) throw new Error("Save your edits and validate the current review before importing.");
     // Import applies this digest. Keep the visible review fixed until that
     // request finishes; validation still permits edits.
     importing = true; refreshMutationControls();
+    const importButton = byId("import");
+    const previousLabel = importButton.textContent;
+    importButton.textContent = "Importing…";
+    importButton.setAttribute("aria-busy", "true");
     try {
       status("Importing selected records…"); const result = await request("/import", {digest}); digest = null;
       showImportResult(result);
-    } finally { importing = false; refreshMutationControls(); }
+    } finally {
+      importing = false;
+      importButton.textContent = previousLabel;
+      importButton.removeAttribute("aria-busy");
+      refreshMutationControls();
+    }
   }));
+  function syncThemeButton() {
+    const themeButton = byId("theme");
+    if (!themeButton) return;
+    const isDark = document.documentElement.dataset.colorMode !== "light";
+    themeButton.textContent = isDark ? "Switch to light theme" : "Switch to dark theme";
+    themeButton.setAttribute("aria-pressed", String(!isDark));
+  }
+  syncThemeButton();
   byId("theme").addEventListener("click", () => {
     const mode = document.documentElement.dataset.colorMode === "dark" ? "light" : "dark";
     document.documentElement.dataset.colorMode = mode;
     if (window.UAAppearance) window.UAAppearance.preview({...window.UAAppearance.current(), mode});
+    syncThemeButton();
   });
+  if (!token) {
+    status(
+      "This review link can only be opened once. Reopen it from onboarding or the team review command — any selections and edits you already saved are kept in the review folder.",
+      true
+    );
+    return;
+  }
   request("/review").then(value => {
     records = value.records;
     sections = value.sections || [...new Set(records.map(r => r.section))].map(name => ({name, title: name}));
@@ -228,5 +323,5 @@
     for (const section of sections) { const option = node("option", section.title); option.value = section.name; byId("section").append(option); }
     renderDestination(value.destination);
     render(); status("Select records, review schedules, then validate.");
-  }).catch(error => status(error.message));
+  }).catch(error => status(error.message, true));
 })();

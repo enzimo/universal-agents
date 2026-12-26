@@ -494,6 +494,7 @@
       saving: false,
       escapeHandler: function (event) {
         if (event.key === "Escape") {
+          event.preventDefault();
           cancelCustomizer();
         }
       },

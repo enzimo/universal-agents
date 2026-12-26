@@ -1,3 +1,16 @@
+/** Format a Date as a `datetime-local` input value in the browser's local timezone. */
+export function formatLocalDatetimeInput(date) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const pad = value => String(value).padStart(2, "0");
+  return date.getFullYear()
+    + "-" + pad(date.getMonth() + 1)
+    + "-" + pad(date.getDate())
+    + "T" + pad(date.getHours())
+    + ":" + pad(date.getMinutes());
+}
+
 /** Existing chat runtime_views view behavior with explicit state and callback dependencies. */
 export function createRuntimeViews({ runtime_viewsState, sharedState, operations, lifecycle, requestClient }) {
 function objectiveValue(value, fallback) {
@@ -226,9 +239,17 @@ function objectiveCard(objective) {
   }
 
 function setObjectivesStatus(message, isError) {
+    var hasMessage = Boolean(message);
+    var errored = Boolean(hasMessage && isError);
     runtime_viewsState.objectivesStatus.textContent = String(message || "");
-    runtime_viewsState.objectivesStatus.hidden = !message;
-    runtime_viewsState.objectivesStatus.classList.toggle("is-error", Boolean(isError));
+    runtime_viewsState.objectivesStatus.hidden = !hasMessage;
+    runtime_viewsState.objectivesStatus.classList.toggle("is-error", errored);
+    runtime_viewsState.objectivesStatus.setAttribute("role", errored ? "alert" : "status");
+    if (errored) {
+      runtime_viewsState.objectivesStatus.removeAttribute("aria-live");
+    } else {
+      runtime_viewsState.objectivesStatus.setAttribute("aria-live", "polite");
+    }
   }
 
 function renderObjectives(objectives) {
@@ -391,9 +412,9 @@ function scheduleCard(schedule) {
         pauseInput.type = "datetime-local";
         pauseInput.className = "runtime-pause-input";
         pauseInput.setAttribute("aria-label", "Pause schedule until");
-        pauseInput.value = new Date(Date.now() + 24 * 60 * 60 * 1000)
-          .toISOString()
-          .slice(0, 16);
+        var nowDate = new Date();
+        pauseInput.min = formatLocalDatetimeInput(nowDate);
+        pauseInput.value = formatLocalDatetimeInput(new Date(nowDate.getTime() + 24 * 60 * 60 * 1000));
         controls.appendChild(pauseInput);
       }
       var actionLabels = {
@@ -413,6 +434,12 @@ function scheduleCard(schedule) {
               var parsed = new Date(pauseInput && pauseInput.value || "");
               if (Number.isNaN(parsed.getTime())) {
                 setObjectivesStatus("Choose a valid pause-until time.", true);
+                if (pauseInput) pauseInput.focus();
+                return Promise.resolve();
+              }
+              if (parsed.getTime() <= Date.now()) {
+                setObjectivesStatus("Choose a pause-until time in the future.", true);
+                if (pauseInput) pauseInput.focus();
                 return Promise.resolve();
               }
               until = parsed.toISOString();

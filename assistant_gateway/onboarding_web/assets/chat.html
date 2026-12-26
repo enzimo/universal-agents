@@ -32,7 +32,7 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
             </button>
           </div>
-          <p id="chat-auth-error" class="runtime-test-status is-error" hidden></p>
+          <p id="chat-auth-error" class="runtime-test-status is-error" role="alert" hidden></p>
           <button id="chat-auth-submit" class="button primary" type="submit">Unlock Chat</button>
           <button id="chat-auth-forget" class="chat-auth-forget" type="button" hidden></button>
         </form>
@@ -121,13 +121,14 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"></path></svg>
               </button>
             </div>
-            <textarea id="message-input" class="message-input" rows="3" placeholder="Type your message here... (drag a chat or type @ to reference a thread)" aria-controls="thread-reference-picker" aria-autocomplete="list"></textarea>
-            <button class="button primary send-icon-button" type="submit" aria-label="Send message">
+            <textarea id="message-input" class="message-input" rows="3" placeholder="Type your message here... (drag a chat or type @ to reference a thread)" aria-controls="thread-reference-picker" aria-autocomplete="list" aria-describedby="composer-shortcut-hint"></textarea>
+            <button class="button primary send-icon-button" type="submit" title="Send message (Ctrl+Enter)" aria-label="Send message">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 14-7-7 14-2-5-5-2Z"></path><path d="m12 14 7-9"></path></svg>
             </button>
           </div>
           <p id="thread-reference-status" class="composer-help thread-reference-status" role="status" aria-live="polite" hidden></p>
           <div class="composer-options">
+            <p id="composer-shortcut-hint" class="composer-shortcut-hint">Ctrl+↵ to send · Enter for a new line</p>
             <div class="composer-separate-request">
               <span id="separate-request-label">Run concurrently</span>
               <label class="toggle"><input id="separate-request-toggle" type="checkbox" role="switch" checked aria-labelledby="separate-request-label" aria-describedby="separate-request-message"><span></span></label>
@@ -159,10 +160,10 @@
       <div class="settings-status-slot objectives-status-slot">
         <p id="objectives-status" class="settings-status" role="status" aria-live="polite" hidden></p>
       </div>
-      <nav class="runtime-control-tabs" aria-label="Runtime resource type">
-        <button id="runtime-objectives-tab" class="settings-tab is-active" type="button" aria-selected="true">Objectives</button>
-        <button id="runtime-schedules-tab" class="settings-tab" type="button" aria-selected="false">Schedules</button>
-        <button id="runtime-mcp-tab" class="settings-tab" type="button" aria-selected="false">MCP</button>
+      <nav class="runtime-control-tabs" aria-label="Runtime resource type" role="tablist">
+        <button id="runtime-objectives-tab" class="settings-tab is-active" type="button" role="tab" aria-selected="true">Objectives</button>
+        <button id="runtime-schedules-tab" class="settings-tab" type="button" role="tab" aria-selected="false">Schedules</button>
+        <button id="runtime-mcp-tab" class="settings-tab" type="button" role="tab" aria-selected="false">MCP</button>
       </nav>
       <div id="objectives-content" class="objectives-content"></div>
     </section>

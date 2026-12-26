@@ -34,6 +34,7 @@ import {
   ACCESS_INBOX_API, CONFIRM_REMOVAL_LABEL,
   confirmOnSecondClick, localTimeFormatter, setCardMessage,
 } from "./access_inbox.mjs";
+import { bindTablistKeys } from "./settings_support.mjs";
 
 export const ACCESS_MAP_API = "/api/web-chat/access-map";
 export const ACCESS_MAP_LINK_KEY = "agent";
@@ -1025,6 +1026,7 @@ export function createAccessMap({
     return tab;
   });
   tabs.append(...tabButtons);
+  bindTablistKeys(tabButtons, { orientation: "horizontal" });
   const status = element(document, "p", "settings-status access-map-status");
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");

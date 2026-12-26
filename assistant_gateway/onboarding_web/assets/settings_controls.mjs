@@ -36,7 +36,7 @@ import { createChatAccessReviews } from "./chat_access_review.mjs";
 import { createMemoryControls } from "./memory_controls.mjs";
 import { proposalCountLabel } from "./knowledge_page.mjs";
 import {
-  createAttentionCount, createSettingsClient, failureMessage, nameWithCount, setStatusLine, showCountBadge,
+  bindTablistKeys, createAttentionCount, createSettingsClient, failureMessage, nameWithCount, setStatusLine, showCountBadge,
 } from "./settings_support.mjs";
 import { createTeamControls } from "./team_controls.mjs";
 import { createFileRetentionControls } from "./file_retention_controls.mjs";
@@ -355,6 +355,7 @@ export function createSettingsControls({
   }
 
   VIEW_ORDER.forEach(view => tabs[view].addEventListener("click", () => { selectView(view); }));
+  bindTablistKeys(VIEW_ORDER.map(view => tabs[view]), { orientation: "both" });
   inboxRefresh.addEventListener("click", () => { refreshInbox(); });
   accessRefresh.addEventListener("click", () => { accessMap.load(); });
   accountsRefresh.addEventListener("click", () => { accounts.load(); });
@@ -362,8 +363,43 @@ export function createSettingsControls({
   overlay.addEventListener("click", event => {
     if (event.target === overlay) close();
   });
+  const FOCUSABLE_SELECTOR =
+    'a[href]:not([hidden]), button:not([disabled]):not([hidden]), input:not([disabled]):not([hidden]), '
+    + 'select:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), '
+    + 'summary:not([hidden]), [tabindex]:not([tabindex="-1"]):not([hidden])';
+
+  function visibleFocusables() {
+    if (typeof dialog.querySelectorAll !== "function") return [];
+    return [...dialog.querySelectorAll(FOCUSABLE_SELECTOR)].filter(node => {
+      let current = node;
+      while (current && current !== dialog) {
+        if (current.hidden) return false;
+        current = current.parentElement;
+      }
+      return true;
+    });
+  }
+
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && !overlay.hidden) close();
+    if (overlay.hidden || event.defaultPrevented) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusables = visibleFocusables();
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey && (active === first || active === dialog || !dialog.contains(active))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || !dialog.contains(active))) {
+      event.preventDefault();
+      first.focus();
+    }
   });
 
   return {

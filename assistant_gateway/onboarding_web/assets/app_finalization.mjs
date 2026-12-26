@@ -122,18 +122,33 @@ function renderReview() {
     stack.appendChild(renderDownloadButtons(!sharedState.state.configurationFinalized || sharedState.state.configurationFinalizing));
     var finalizeButton = document.createElement("button");
     finalizeButton.type = "button";
-    finalizeButton.className = "button primary finalize-button";
+    finalizeButton.className = "button primary finalize-button"
+      + (sharedState.state.configurationFinalizing ? " is-action-pending" : "");
     finalizeButton.textContent = sharedState.state.configurationFinalizing
-      ? "Finalizing..."
+      ? "Finalizing…"
       : (sharedState.state.configurationFinalized ? "Regenerate Configuration" : "Finalize Configuration");
     finalizeButton.disabled = sharedState.state.configurationFinalizing;
+    if (sharedState.state.configurationFinalizing) {
+      finalizeButton.setAttribute("aria-busy", "true");
+    }
     lifecycle.listen(finalizeButton, "click", function () {
       finalizeConfiguration();
     });
     stack.appendChild(finalizeButton);
+    if (!sharedState.state.configurationFinalized && !sharedState.state.configurationFinalizing && !sharedState.state.configurationStatus) {
+      var nextHint = document.createElement("p");
+      nextHint.className = "configuration-note review-next-hint";
+      nextHint.textContent = "Finalize your configuration first to unlock file downloads and Launch.";
+      stack.appendChild(nextHint);
+    }
     if (sharedState.state.configurationStatus) {
       var status = document.createElement("p");
       status.className = sharedState.state.configurationStatusKind === "success" ? "configuration-note" : configurationStatusClassName();
+      var isErrorStatus = sharedState.state.configurationStatusKind === "error";
+      status.setAttribute("role", isErrorStatus ? "alert" : "status");
+      if (!isErrorStatus) {
+        status.setAttribute("aria-live", "polite");
+      }
       status.textContent = sharedState.state.configurationStatus;
       stack.appendChild(status);
     }
@@ -412,7 +427,7 @@ function summarizeSkillsRepositoryCompletion(results) {
     });
     var lines = [];
     if (imported.length) {
-      lines.push("Imported skills from " + imported.length + " skills repository" + (imported.length === 1 ? "" : "ies") + ".");
+      lines.push("Imported skills from " + imported.length + " skills " + (imported.length === 1 ? "repository" : "repositories") + ".");
     }
     missing.forEach(function (result) {
       lines.push("No SKILL.md beneath a directory named skills was found in " + result.url + ".");
