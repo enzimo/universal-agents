@@ -45,6 +45,14 @@ from custom_agents.context_engine.kb_catalog import (
     KnowledgeCatalogConfig,
     load_knowledge_catalog_snapshot,
 )
+from custom_agents.context_engine.dream_context import (
+    DEFAULT_DREAM_LAYER4_MAX_TOKENS,
+    DreamTopicMapConfig,
+    MIN_DREAM_LAYER4_HEADROOM_TOKENS,
+    build_dream_layer4_context,
+    collect_active_conversation_topic_ids,
+    load_dream_topic_map_snapshot,
+)
 from custom_agents.context_engine.layer2_snapshot import (
     BankReadStatus,
     Layer2SnapshotManager,
@@ -236,6 +244,9 @@ class DefaultContextEngine:
         saved_outputs: Optional[SavedOutputRetention] = None,
         layer2_snapshot_manager: Optional[Layer2SnapshotManager] = None,
         knowledge_catalog_config: Optional[KnowledgeCatalogConfig] = None,
+        dream_topic_repository: Any = None,
+        dream_recall_ranker: Any = None,
+        dream_topic_map_config: Optional[DreamTopicMapConfig] = None,
     ) -> None:
         self.agent_id = agent_id
         self.logger = logger or logging.getLogger(__name__)
@@ -288,6 +299,9 @@ class DefaultContextEngine:
         )
         self.layer2_snapshot_manager = layer2_snapshot_manager or Layer2SnapshotManager(logger_=self.logger)
         self.knowledge_catalog_config = knowledge_catalog_config or KnowledgeCatalogConfig()
+        self.dream_topic_repository = dream_topic_repository
+        self.dream_recall_ranker = dream_recall_ranker
+        self.dream_topic_map_config = dream_topic_map_config or DreamTopicMapConfig()
         self.working_brief_manager = WorkingBriefManager(
             max_tokens=DEFAULT_WORKING_BRIEF_MAX_TOKENS,
             estimate_tokens_fn=self.estimate_tokens,
@@ -731,8 +745,18 @@ class DefaultContextEngine:
             use_frozen_layer2 = bool(
                 incoming_task is not None
                 and not is_focused
-                and (pinned_repo is not None or knowledge_repo is not None)
-                and getattr(self.memory_plugin_manager, "enabled", True)
+                and (
+                    (
+                        (pinned_repo is not None or knowledge_repo is not None)
+                        and getattr(self.memory_plugin_manager, "enabled", True)
+                    )
+                    or (
+                        self.is_team_lead
+                        and policy.include_usermem
+                        and bool(verified_person)
+                        and self.dream_topic_repository is not None
+                    )
+                )
             )
 
             if use_frozen_layer2:
@@ -1475,6 +1499,37 @@ class DefaultContextEngine:
             dynamic_parts,
             dynamic_prompt,
             estimated_tokens,
+            dream_recall_cards_text,
+        ) = self._attach_layer4_dream_recall(
+            request=request,
+            incoming_task=incoming_task,
+            conversation_id=conversation_id,
+            verified_person=verified_person,
+            is_memory_review_task=is_memory_review_task,
+            is_focused=is_focused,
+            effective_epoch=effective_epoch,
+            post_epoch_terminal_turns=post_epoch_terminal_turns,
+            degraded_sections=degraded_sections,
+            hard_limit=hard_limit,
+            soft_limit=soft_limit,
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_parts=dynamic_parts,
+            dynamic_prompt=dynamic_prompt,
+            estimated_tokens=estimated_tokens,
+            insert_dynamic_idx=brief_dynamic_insert_idx + inserted_layer4_count,
+            insert_section_idx=brief_section_insert_idx + inserted_layer4_count,
+            current_request_context=current_request_context,
+            provider_prompt_suffix=provider_prompt_suffix,
+            sections=sections,
+            allow_dream_recall=policy.include_ambient_live_efforts,
+        )
+        inserted_layer4_count += 1 if dream_recall_cards_text else 0
+        (
+            dynamic_parts,
+            dynamic_prompt,
+            estimated_tokens,
             referenced_thread_cards_text,
         ) = self._attach_layer5_thread_references(
             request=request,
@@ -2110,6 +2165,58 @@ class DefaultContextEngine:
 
             check_removed_kb_pages = _check_removed
 
+        dream_repo = self.dream_topic_repository
+        dream_map_eligible = bool(
+            self.is_team_lead
+            and allow_usermem
+            and verified_person
+            and team_id
+            and dream_repo is not None
+            and self.dream_topic_map_config.enabled
+            and "dream_topic_map" not in degraded_sections
+        )
+
+        def _load_dream_topic_map() -> tuple[Optional[dict[str, Any]], BankReadStatus]:
+            if not dream_map_eligible:
+                return None, "skipped"
+            try:
+                map_doc = load_dream_topic_map_snapshot(
+                    dream_repository=dream_repo,
+                    team_id=str(team_id),
+                    verified_person=verified_person,
+                    config=self.dream_topic_map_config,
+                    estimate_tokens_fn=self.estimate_tokens,
+                )
+                return map_doc, "loaded"
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to load Dream Active Topic Map for Layer-2 snapshot reconciliation. "
+                    "event=layer2_dream_topic_map_load_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
+                return None, "error"
+
+        check_removed_dream_topics = None
+        dream_status_fn = (
+            getattr(dream_repo, "get_topic_statuses", None)
+            if dream_map_eligible
+            else None
+        )
+        if callable(dream_status_fn):
+            def _check_removed_dream(topic_ids: Sequence[str]) -> Mapping[str, tuple[str, bool]]:
+                raw_statuses = dream_status_fn(
+                    team_id=str(team_id),
+                    owner_scope_key=str(verified_person),
+                    topic_ids=topic_ids,
+                )
+                return {
+                    str(tid): (str(info[0]), bool(info[1]))
+                    for tid, info in dict(raw_statuses).items()
+                }
+
+            check_removed_dream_topics = _check_removed_dream
+
         require_coremem = bool(core_enabled and team_id and pinned_repo is not None)
         require_usermem = bool(user_enabled and pinned_repo is not None)
 
@@ -2125,6 +2232,8 @@ class DefaultContextEngine:
             load_kb_catalog=_load_kb_catalog if kb_catalog_eligible else None,
             check_removed_kb_pages=check_removed_kb_pages,
             kb_catalog_disabled=kb_catalog_disabled_by_config,
+            load_dream_topic_map=_load_dream_topic_map if dream_map_eligible else None,
+            check_removed_dream_topics=check_removed_dream_topics,
             require_coremem=require_coremem,
             require_usermem=require_usermem,
             min_summary_chars=fact_summary_min_chars(mem_cfg),
@@ -2981,6 +3090,160 @@ class DefaultContextEngine:
                     task_id=taint_task_id,
                 )
         return candidate_dynamic_parts, candidate_dynamic_prompt, candidate_estimated, hint_text
+
+    def _attach_layer4_dream_recall(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        incoming_task: Optional[Task],
+        conversation_id: Optional[str],
+        verified_person: Optional[str],
+        is_memory_review_task: bool,
+        is_focused: bool,
+        effective_epoch: Optional[Mapping[str, Any]],
+        post_epoch_terminal_turns: Sequence[Mapping[str, Any]],
+        degraded_sections: set[str],
+        hard_limit: Optional[int],
+        soft_limit: Optional[int],
+        stable_prompt: str,
+        history_tokens: int,
+        current_user_block: str,
+        dynamic_parts: list[str],
+        dynamic_prompt: str,
+        estimated_tokens: int,
+        insert_dynamic_idx: int,
+        insert_section_idx: int,
+        current_request_context: str,
+        provider_prompt_suffix: str,
+        sections: list[ContextSection],
+        allow_dream_recall: bool = True,
+    ) -> tuple[list[str], str, int, str]:
+        """Attach Layer-4 Top-3 Dream micro-cards & narrow retraction tripwires within headroom.
+
+        Records durable taint ONLY after confirming the rendered block fits inside the turn's
+        context budget and is inserted into ``dynamic_parts``.
+        """
+        clean_person = str(verified_person or "").strip()
+        clean_team = str(self.team_id or "").strip()
+        if (
+            not allow_dream_recall
+            or not self.is_team_lead
+            or not clean_person
+            or not clean_team
+            or incoming_task is None
+            or is_memory_review_task
+            or is_focused
+            or "dream_recall_cards" in degraded_sections
+            or self.dream_topic_repository is None
+            or self.dream_recall_ranker is None
+        ):
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        query_text = str(getattr(incoming_task, "problem_statement", "") or "").strip()
+        if not query_text:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        reserve_warning = 180 if (hard_limit is not None and soft_limit is not None) else 0
+        warning_headroom = (
+            reserve_warning
+            if (
+                hard_limit is not None
+                and soft_limit is not None
+                and estimated_tokens >= soft_limit
+            )
+            else 0
+        )
+        effective_budget = DEFAULT_DREAM_LAYER4_MAX_TOKENS
+        ref_notice_reserve = 48 if self._collect_turn_referenced_conversation_count(request) > 0 else 0
+        if hard_limit is not None:
+            remaining = max(0, hard_limit - estimated_tokens - warning_headroom - ref_notice_reserve)
+            effective_budget = min(effective_budget, remaining)
+            if effective_budget < MIN_DREAM_LAYER4_HEADROOM_TOKENS:
+                return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        try:
+            active_topic_ids = collect_active_conversation_topic_ids(
+                dream_repository=self.dream_topic_repository,
+                team_id=clean_team,
+                verified_person=clean_person,
+                conversation_id=conversation_id,
+                latest_epoch=effective_epoch,
+                post_epoch_turns=post_epoch_terminal_turns,
+            )
+            dream_result = build_dream_layer4_context(
+                dream_repository=self.dream_topic_repository,
+                dream_ranker=self.dream_recall_ranker,
+                team_id=clean_team,
+                verified_person=clean_person,
+                query_text=query_text,
+                active_topic_ids=active_topic_ids,
+                max_tokens=effective_budget,
+                estimate_tokens_fn=self.estimate_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001 - optional Layer-4 recall must never fail a turn
+            self.logger.warning(
+                "Optional Layer-4 Dream topic recall failed; omitting recall cards for this turn. "
+                "event=dream_layer4_recall_failed agent_id=%s error=%s",
+                self.agent_id,
+                exc,
+            )
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        if not dream_result.text:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        candidate_dynamic_parts = [
+            *dynamic_parts[:insert_dynamic_idx],
+            dream_result.text,
+            *dynamic_parts[insert_dynamic_idx:],
+        ]
+        candidate_dynamic_prompt = self._build_prompt(
+            candidate_dynamic_parts,
+            final_text=current_request_context,
+            suffix_text=provider_prompt_suffix,
+        )
+        candidate_estimated = self._estimate_layered_tokens(
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_prompt=candidate_dynamic_prompt,
+        )
+        effective_ceiling = hard_limit
+        if (
+            effective_ceiling is not None
+            and soft_limit is not None
+            and candidate_estimated >= soft_limit
+        ):
+            effective_ceiling = effective_ceiling - reserve_warning
+        if effective_ceiling is not None and candidate_estimated > effective_ceiling:
+            return dynamic_parts, dynamic_prompt, estimated_tokens, ""
+
+        sections.insert(
+            insert_section_idx,
+            self._section(
+                name="dream_recall_cards",
+                text=dream_result.text,
+                priority=78,
+                pinned=False,
+                source="dream_context.build_dream_layer4_context",
+                volatility="turn",
+            ),
+        )
+        if dream_result.taint_sources:
+            taint_task_id = request.execution_task_id or getattr(incoming_task, "task_id", None)
+            if taint_task_id:
+                record_durable_task_taint(
+                    SimpleNamespace(
+                        conversation_store=self.conversation_store,
+                        task_manager=self.task_manager,
+                        team_id=self.team_id,
+                        logger=self.logger,
+                    ),
+                    tainted=True,
+                    taint_sources=dream_result.taint_sources,
+                    task_id=taint_task_id,
+                )
+        return candidate_dynamic_parts, candidate_dynamic_prompt, candidate_estimated, dream_result.text
 
     def _collect_turn_referenced_conversation_count(self, request: ContextAssemblyRequest) -> int:
         seen: set[str] = set()

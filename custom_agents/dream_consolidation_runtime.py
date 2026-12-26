@@ -2296,7 +2296,6 @@ def make_post_compaction_dream_hook(
         turns_to_compact: Sequence[Mapping[str, Any]],
         epoch: Mapping[str, Any],
     ) -> Optional[DreamConsolidationPassResult]:
-        del turns_to_compact, epoch
         team_id = str(thread.get("team_id") or "").strip()
         owner = str(thread.get("owner_canonical_user_id") or "").strip()
         conv_id = str(thread.get("conversation_id") or "").strip()
@@ -2325,12 +2324,43 @@ def make_post_compaction_dream_hook(
             valid_schedule_ids_loader=sched_loader,
             logger_=log,
         )
-        return runtime.consolidate_conversation(
+        result = runtime.consolidate_conversation(
             team_id=team_id,
             owner_scope_key=owner,
             conversation_id=conv_id,
             allow_llm_synthesis=False,
         )
+        epoch_id = str(epoch.get("context_epoch_id") or "").strip() if isinstance(epoch, Mapping) else ""
+        updater = getattr(store, "update_context_epoch_dream_breadcrumbs", None)
+        if epoch_id and callable(updater):
+            try:
+                crumbs: list[dict[str, Any]] = list(result.breadcrumbs)
+                compacted_turn_indices = {
+                    int(t.get("turn_index") or 0)
+                    for t in (turns_to_compact or ())
+                    if isinstance(t, Mapping) and int(t.get("turn_index") or 0) > 0
+                }
+                conv_episodes = dream_repository.list_episodes(
+                    team_id=team_id,
+                    owner_scope_key=owner,
+                    conversation_id=conv_id,
+                    limit=100,
+                )
+                for ep in conv_episodes:
+                    if not compacted_turn_indices or (set(ep.turn_indices) & compacted_turn_indices):
+                        crumbs.append({"topic_id": ep.topic_id, "episode_id": ep.episode_id})
+                if crumbs:
+                    updater(epoch_id, crumbs)
+            except Exception as exc:
+                log.warning(
+                    "Failed to persist Layer-3 Dream breadcrumbs onto compacted context epoch; "
+                    "continuing without breadcrumbs. event=dream_epoch_breadcrumbs_failed "
+                    "conversation_id=%s context_epoch_id=%s error=%s",
+                    conv_id,
+                    epoch_id,
+                    exc,
+                )
+        return result
 
     return _hook
 

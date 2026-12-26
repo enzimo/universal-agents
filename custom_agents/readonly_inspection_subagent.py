@@ -91,6 +91,7 @@ READONLY_SUBAGENT_ALLOWED_TOOLS: frozenset[str] = frozenset(
         "get_conversation_summary",
         "get_conversation_context_slice",
         "search_past_threads",
+        "recall_topic_history",
         "list_context_epochs",
         "get_context_epoch",
         "read_memory_facts",

@@ -691,6 +691,12 @@ class ConversationRepository(Protocol):
 
     def mark_context_epoch_failed(self, context_epoch_id: str, *, error_text: str) -> Optional[dict[str, Any]]: ...
 
+    def update_context_epoch_dream_breadcrumbs(
+        self,
+        context_epoch_id: str,
+        dream_breadcrumbs: Sequence[Mapping[str, Any]],
+    ) -> bool: ...
+
     def upsert_working_brief(
         self,
         *,
@@ -5636,6 +5642,93 @@ class _RelationalConversationRepository:
                 (context_epoch_id,),
             ).fetchone()
         return self._row_to_context_epoch(row) if row else None
+
+    def update_context_epoch_dream_breadcrumbs(
+        self,
+        context_epoch_id: str,
+        dream_breadcrumbs: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Persist Dream ``topic_id`` / ``episode_ids`` breadcrumbs onto a compacted epoch's rehydration manifest."""
+
+        clean_eid = str(context_epoch_id or "").strip()
+        if not clean_eid or not dream_breadcrumbs:
+            return False
+        grouped: dict[str, set[str]] = {}
+        for item in dream_breadcrumbs:
+            if not isinstance(item, Mapping):
+                continue
+            tid = str(item.get("topic_id") or "").strip()
+            if not tid:
+                continue
+            ep_ids = grouped.setdefault(tid, set())
+            raw_eps = item.get("episode_ids")
+            if isinstance(raw_eps, (list, tuple, set)):
+                for raw_ep in raw_eps:
+                    clean_ep = str(raw_ep or "").strip()
+                    if clean_ep:
+                        ep_ids.add(clean_ep)
+            single_ep = str(item.get("episode_id") or "").strip()
+            if single_ep:
+                ep_ids.add(single_ep)
+        if not grouped:
+            return False
+
+        now_ts = utc_now_iso()
+        bind = self._dialect.bind
+        with self._write() as conn:
+            row = conn.execute(
+                f"""
+                SELECT conversation_id, rehydration_manifest_json
+                FROM conversation_context_epochs
+                WHERE context_epoch_id = {bind}
+                """,
+                (clean_eid,),
+            ).fetchone()
+            if row is None:
+                return False
+            conv_id = str(row["conversation_id"] or "").strip()
+            if conv_id:
+                self._lock_conversation_thread_in_tx(conn, conv_id)
+                row = conn.execute(
+                    f"""
+                    SELECT rehydration_manifest_json
+                    FROM conversation_context_epochs
+                    WHERE context_epoch_id = {bind}
+                    """,
+                    (clean_eid,),
+                ).fetchone()
+                if row is None:
+                    return False
+            manifest = _json_loads(row["rehydration_manifest_json"], {})
+            if not isinstance(manifest, dict):
+                manifest = {}
+            existing_crumbs = manifest.get("dream_breadcrumbs")
+            if isinstance(existing_crumbs, list):
+                for item in existing_crumbs:
+                    if not isinstance(item, Mapping):
+                        continue
+                    tid = str(item.get("topic_id") or "").strip()
+                    if not tid:
+                        continue
+                    ep_ids = grouped.setdefault(tid, set())
+                    for raw_ep in item.get("episode_ids") or ():
+                        clean_ep = str(raw_ep or "").strip()
+                        if clean_ep:
+                            ep_ids.add(clean_ep)
+            manifest["dream_breadcrumbs"] = [
+                {"topic_id": tid, "episode_ids": sorted(ep_ids)}
+                for tid, ep_ids in sorted(grouped.items())
+            ]
+            conn.execute(
+                f"""
+                UPDATE conversation_context_epochs
+                SET rehydration_manifest_json = {bind}, updated_at = {bind}
+                WHERE context_epoch_id = {bind}
+                """,
+                (json.dumps(manifest, sort_keys=True), now_ts, clean_eid),
+            )
+            conn.commit()
+        return True
 
     def mark_context_epoch_failed(self, context_epoch_id: str, *, error_text: str) -> Optional[dict[str, Any]]:
         now_ts = utc_now_iso()

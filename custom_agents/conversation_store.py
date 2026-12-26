@@ -819,6 +819,16 @@ class ConversationStore:
     def mark_context_epoch_failed(self, context_epoch_id: str, *, error_text: str) -> Optional[dict[str, Any]]:
         return self._repository.mark_context_epoch_failed(context_epoch_id, error_text=error_text)
 
+    def update_context_epoch_dream_breadcrumbs(
+        self,
+        context_epoch_id: str,
+        dream_breadcrumbs: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        return self._repository.update_context_epoch_dream_breadcrumbs(
+            context_epoch_id,
+            dream_breadcrumbs,
+        )
+
     def upsert_working_brief(self, **kwargs: Any) -> dict[str, Any]:
         return self._repository.upsert_working_brief(**kwargs)
 

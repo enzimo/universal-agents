@@ -1717,6 +1717,8 @@ class UniversalAgent(BaseModel):
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),
+            dream_topic_repository=self.stores.dream_topic_repository,
+            dream_recall_ranker=self.stores.dream_recall_ranker,
             adapters=ContextEngineAdapters(
                 build_request_time_context=lambda meta: build_request_time_context(
                     meta,

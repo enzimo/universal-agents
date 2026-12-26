@@ -433,12 +433,30 @@ class NativeHistoryProjector:
             summary = "(epoch summary unavailable; use context epoch tools for details)"
         epoch_id = str(epoch.get("context_epoch_id") or "")
         preserved_start = int(epoch.get("preserved_suffix_start_turn") or max(1, through_turn + 1))
-        user_text = "\n".join(
-            [
-                f"[Compacted Conversation Context — Epoch {epoch_id}, through turn {through_turn}, suffix starts at turn {preserved_start}]",
-                render_fenced_message_content(summary, label="CONTEXT EPOCH SUMMARY"),
-            ]
-        )
+        breadcrumb_line = ""
+        manifest = epoch.get("rehydration_manifest")
+        if isinstance(manifest, Mapping):
+            raw_crumbs = manifest.get("dream_breadcrumbs")
+            if isinstance(raw_crumbs, list) and raw_crumbs:
+                crumb_parts: list[str] = []
+                for item in raw_crumbs[:10]:
+                    if not isinstance(item, Mapping):
+                        continue
+                    tid = str(item.get("topic_id") or "").strip()
+                    eps = [str(e).strip() for e in (item.get("episode_ids") or ()) if str(e or "").strip()]
+                    if tid and eps:
+                        crumb_parts.append(f"[{tid}] (episodes: {', '.join(eps[:5])})")
+                    elif tid:
+                        crumb_parts.append(f"[{tid}]")
+                if crumb_parts:
+                    breadcrumb_line = "Topic breadcrumbs: " + "; ".join(crumb_parts)
+        header_lines = [
+            f"[Compacted Conversation Context — Epoch {epoch_id}, through turn {through_turn}, suffix starts at turn {preserved_start}]",
+        ]
+        if breadcrumb_line:
+            header_lines.append(breadcrumb_line)
+        header_lines.append(render_fenced_message_content(summary, label="CONTEXT EPOCH SUMMARY"))
+        user_text = "\n".join(header_lines)
         assistant_text = (
             f"Understood. I will treat compacted context epoch {epoch_id} as the baseline "
             f"through turn {through_turn} and continue from turn {preserved_start}."

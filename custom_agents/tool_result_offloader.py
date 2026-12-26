@@ -173,7 +173,7 @@ class TaskAwareWorkspaceStorage:
         provenance_meta: Dict[str, Any] = {}
         if (
             "external_content_tainted" not in details
-            and tool_name in ("search_past_threads", "get_conversation_turns")
+            and tool_name in ("search_past_threads", "get_conversation_turns", "recall_topic_history")
         ):
             is_tainted, taint_sources = classify_tool_call(tool_name, tool_result=result)
             provenance_meta = {
