@@ -60,19 +60,33 @@ async function main() {
     const bodyBefore = await page.locator('[data-testid="article-body"]').innerText();
     assert.ok(bodyBefore.includes("real gateway restore"), `Unexpected saved body: ${bodyBefore}`);
 
-    await page.click('[data-testid="archive-page-btn"]');
-    await page.click('[data-testid="archive-page-btn"]');
+    // #368: Keyboard Archive and status-only Restore through the real gateway restore focus and announce via live region.
+    await page.locator('[data-testid="archive-page-btn"]').focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
     await page.waitForSelector('[data-testid="restore-page-btn"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "restore-page-btn",
+      "#368: real-gateway keyboard Archive must move focus to restore-page-btn",
+    );
+    assert.match(await page.locator('[data-testid="workspace-status-live"]').innerText(), /Archived "/);
 
     const restoreRespPromise = page.waitForResponse(
       resp =>
         resp.url().includes(`/api/web-chat/knowledge/pages/personal/${savedSlug}/save`) &&
         resp.request().method() === "POST",
     );
-    await page.click('[data-testid="restore-page-btn"]');
+    await page.keyboard.press("Enter");
     const restoreResp = await restoreRespPromise;
     assert.equal(restoreResp.status(), 200, `Expected real gateway restore 200, got ${restoreResp.status()}`);
     await page.waitForSelector('[data-testid="archive-page-btn"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "archive-page-btn",
+      "#368: real-gateway keyboard Restore must move focus to archive-page-btn",
+    );
+    assert.match(await page.locator('[data-testid="workspace-status-live"]').innerText(), /Restored "/);
 
     // Reload /knowledge to confirm persisted active + read-only state from real SQLite store.
     await page.reload({ waitUntil: "load" });

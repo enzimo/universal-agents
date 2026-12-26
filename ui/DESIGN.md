@@ -205,11 +205,10 @@ pages, `/knowledge`, and generated sites:
   crimson (`#b91c1c` / `#b94850`) destructive actions; green reserved for final
   launch or resume actions. Ember (`#f0a35a`) marks active states, slider
   thumbs, and dark-mode hover/focus edges.
-- **Disabled buttons:** for new and changed controls, disabled buttons stay
-  outlined with readable muted text at full opacity (meeting WCAG AA contrast
-  against their surface, and AAA in high-contrast mode) rather than fading a
-  solid accent fill with lowered opacity; older opacity-faded `:disabled` rules
-  in existing stylesheets are being moved over incrementally.
+- **Disabled buttons:** disabled buttons stay outlined with readable muted text
+  at full opacity (meeting WCAG AA contrast against their surface, and AAA in
+  high-contrast mode where supported) rather than fading a solid accent fill
+  with lowered opacity.
 - **Scrollbars and native controls:** root styles set `color-scheme` (`light`
   or `dark`, resolving system mode from `prefers-color-scheme`) so browser
   scrollbars and native form controls match the active theme.
@@ -510,11 +509,13 @@ to the classic view.
     chip labeled **Section: \<title\> · Follows scrolling** when following,
     **Section: \<title\> · From your selection** while a text selection holds
     the section, or **Section: \<title\> · Locked** with a lock icon when
-    locked, with one-line tooltips explaining what clicking or clearing the
-    selection does, ellipsis truncation so long headings never widen the
-    window, and inner padding on the chip row so keyboard focus outlines are
-    never clipped; visible block chips; and a removable selection chip kept
-    highlighted via the CSS Custom Highlight API), a **Share my view** switch,
+    locked, paired with a circular `i` information button that opens a frosted
+    explanation popup with accessible close, Escape dismissal, and focus return
+    (no hover-only `title` tooltip), ellipsis truncation so long headings never
+    widen the window, and inner padding on the chip row so keyboard focus
+    outlines are never clipped; visible block chips; and a removable selection
+    chip kept highlighted via the CSS Custom Highlight API), a **Share my view**
+    switch,
     a **What's sent** JSON preview, quick actions (**Explain this**,
     **Summarize**, **Find sources**, **Suggest an edit**), and a persisted
     **Sent with** stamp on each sent message that survives page reload.

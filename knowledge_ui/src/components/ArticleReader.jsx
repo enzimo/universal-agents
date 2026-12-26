@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { renderMarkdownToSafeHtml } from "../markdown/reader.mjs";
 import {
@@ -15,11 +15,13 @@ import {
   resolveArticleHashTarget,
 } from "../workspace/renderRuntime.mjs";
 import { formatRefusalMessage } from "../workspace/proposals.mjs";
+import { canMoveFocusFrom } from "../workspace/focus.mjs";
 import { extractArticleSelection } from "../workspace/viewContext.mjs";
 import { ReviewFlagList } from "./DiffBlock.jsx";
 
 export function ArticleReader({
   page,
+  titleRef = null,
   theme = "light",
   colorMode = "light",
   effectiveDesign = null,
@@ -48,7 +50,23 @@ export function ArticleReader({
   dompurify = DOMPurify,
 }) {
   const bodyRef = useRef(null);
+  const localTitleRef = useRef(null);
+  const archiveBtnRef = useRef(null);
+  const restoreBtnRef = useRef(null);
+  const pendingStatusFocusRef = useRef(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
+
+  const setTitleNode = useCallback(
+    node => {
+      localTitleRef.current = node;
+      if (typeof titleRef === "function") {
+        titleRef(node);
+      } else if (titleRef && typeof titleRef === "object") {
+        titleRef.current = node;
+      }
+    },
+    [titleRef],
+  );
   const [confirmRevert, setConfirmRevert] = useState(false);
   const [selectionBar, setSelectionBar] = useState(null);
 
@@ -85,6 +103,40 @@ export function ArticleReader({
     setHoverCard(null);
     setSelectionBar(null);
   }, [page?.space, page?.page, page?.revision, page?.shown_revision]);
+
+  // Restore keyboard focus to the replacement action button after Archive or Restore (#368, C02),
+  // falling back to the article heading when no replacement button is rendered.
+  useEffect(() => {
+    const pending = pendingStatusFocusRef.current;
+    if (!pending) return;
+    const currentKey = page ? `${page.space}/${page.page}` : "";
+    if (!currentKey || pending.pageKey !== currentKey) {
+      pendingStatusFocusRef.current = null;
+      return;
+    }
+    if (actionBusy) {
+      pending.sawBusy = true;
+      return;
+    }
+    if (page.status === pending.expectedStatus) {
+      pendingStatusFocusRef.current = null;
+      if (canMoveFocusFrom([archiveBtnRef.current, restoreBtnRef.current])) {
+        const replacement =
+          pending.expectedStatus === "archived"
+            ? restoreBtnRef.current
+            : archiveBtnRef.current;
+        const target =
+          replacement && replacement.isConnected && !replacement.disabled
+            ? replacement
+            : localTitleRef.current;
+        target?.focus?.();
+      }
+      return;
+    }
+    if (pending.sawBusy) {
+      pendingStatusFocusRef.current = null;
+    }
+  }, [page?.space, page?.page, page?.status, page?.revision, page?.shown_revision, actionBusy]);
 
   const isSavedAsk = Boolean(page && isSavedAskPage(page));
   const parsedAsk = useMemo(
@@ -421,10 +473,18 @@ export function ArticleReader({
           </span>
           {!isHistorical ? (
             <button
+              ref={restoreBtnRef}
               type="button"
               className="kb-btn kb-btn-primary kb-btn-sm"
               disabled={actionBusy}
-              onClick={onRestore}
+              onClick={() => {
+                pendingStatusFocusRef.current = {
+                  expectedStatus: "active",
+                  pageKey: `${page.space}/${page.page}`,
+                  sawBusy: false,
+                };
+                onRestore();
+              }}
               data-testid="restore-page-btn"
             >
               {actionBusy ? "Restoring…" : "Restore"}
@@ -489,7 +549,7 @@ export function ArticleReader({
 
       <header className="kb-article-header">
         <div className="kb-article-title-row">
-          <h1 className="kb-article-title" tabIndex={-1} data-testid="article-title">
+          <h1 ref={setTitleNode} className="kb-article-title" tabIndex={-1} data-testid="article-title">
             {page.title || page.page}
           </h1>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -524,6 +584,7 @@ export function ArticleReader({
             </button>
             {!isArchived && !isHistorical ? (
               <button
+                ref={archiveBtnRef}
                 type="button"
                 className={`kb-btn kb-btn-sm${confirmArchive ? " kb-btn-danger" : ""}`}
                 disabled={actionBusy}
@@ -533,6 +594,11 @@ export function ArticleReader({
                     return;
                   }
                   setConfirmArchive(false);
+                  pendingStatusFocusRef.current = {
+                    expectedStatus: "archived",
+                    pageKey: `${page.space}/${page.page}`,
+                    sawBusy: false,
+                  };
                   onArchive();
                 }}
                 data-testid="archive-page-btn"

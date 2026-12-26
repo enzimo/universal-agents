@@ -4,10 +4,11 @@ import { JSDOM } from "jsdom";
 import createDOMPurify from "dompurify";
 import {
   ASK_QUICK_ACTIONS,
-  SECTION_CHIP_TOOLTIP_FOLLOWING,
-  SECTION_CHIP_TOOLTIP_LOCKED,
-  SECTION_CHIP_TOOLTIP_SELECTION,
-  SECTION_CHIP_TOOLTIP_SHARING_OFF,
+  SECTION_CHIP_EXPLANATION_FOLLOWING,
+  SECTION_CHIP_EXPLANATION_LOCKED,
+  SECTION_CHIP_EXPLANATION_SELECTION,
+  SECTION_CHIP_EXPLANATION_SHARING_OFF,
+  SECTION_CHIP_INFO_SUMMARY,
   clampFloatingWindowPosition,
   cleanSearchSnippet,
   findNewPageProposals,
@@ -90,7 +91,7 @@ test("shouldSendAskOnKeyDown matches Web Chat sendModifier, allows newlines on E
   );
 });
 
-test("getSectionChipPresentation returns clear labels, lock-icon state, and exact one-line tooltips", () => {
+test("getSectionChipPresentation returns clear labels, lock-icon state, and non-hover explanation copy (#382)", () => {
   assert.deepEqual(
     getSectionChipPresentation({ title: "Overview", pinned: false, shareView: true }),
     {
@@ -98,13 +99,12 @@ test("getSectionChipPresentation returns clear labels, lock-icon state, and exac
       statusLabel: "Follows scrolling",
       fullLabel: "Section: Overview · Follows scrolling",
       showLockIcon: false,
-      tooltip: SECTION_CHIP_TOOLTIP_FOLLOWING,
+      explanation: SECTION_CHIP_EXPLANATION_FOLLOWING,
+      summary: SECTION_CHIP_INFO_SUMMARY,
     },
   );
-  assert.equal(
-    SECTION_CHIP_TOOLTIP_FOLLOWING,
-    "The agent gets the section you're reading. Click to lock it to this section.",
-  );
+  assert.match(SECTION_CHIP_EXPLANATION_FOLLOWING, /section you're reading/i);
+  assert.match(SECTION_CHIP_EXPLANATION_FOLLOWING, /lock/i);
 
   assert.deepEqual(
     getSectionChipPresentation({ title: "Rollback", pinned: true, shareView: true }),
@@ -113,13 +113,11 @@ test("getSectionChipPresentation returns clear labels, lock-icon state, and exac
       statusLabel: "Locked",
       fullLabel: "Section: Rollback · Locked",
       showLockIcon: true,
-      tooltip: SECTION_CHIP_TOOLTIP_LOCKED,
+      explanation: SECTION_CHIP_EXPLANATION_LOCKED,
+      summary: SECTION_CHIP_INFO_SUMMARY,
     },
   );
-  assert.equal(
-    SECTION_CHIP_TOOLTIP_LOCKED,
-    "Locked to this section while you scroll. Click to follow your scrolling again.",
-  );
+  assert.match(SECTION_CHIP_EXPLANATION_LOCKED, /Locked to this section/i);
 
   assert.deepEqual(
     getSectionChipPresentation({
@@ -133,13 +131,11 @@ test("getSectionChipPresentation returns clear labels, lock-icon state, and exac
       statusLabel: "From your selection",
       fullLabel: "Section: Overview · From your selection",
       showLockIcon: false,
-      tooltip: SECTION_CHIP_TOOLTIP_SELECTION,
+      explanation: SECTION_CHIP_EXPLANATION_SELECTION,
+      summary: SECTION_CHIP_INFO_SUMMARY,
     },
   );
-  assert.equal(
-    SECTION_CHIP_TOOLTIP_SELECTION,
-    "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.",
-  );
+  assert.match(SECTION_CHIP_EXPLANATION_SELECTION, /text you selected/i);
 
   // Locked takes precedence over selection when both are set.
   assert.deepEqual(
@@ -154,7 +150,8 @@ test("getSectionChipPresentation returns clear labels, lock-icon state, and exac
       statusLabel: "Locked",
       fullLabel: "Section: Rollback · Locked",
       showLockIcon: true,
-      tooltip: SECTION_CHIP_TOOLTIP_LOCKED,
+      explanation: SECTION_CHIP_EXPLANATION_LOCKED,
+      summary: SECTION_CHIP_INFO_SUMMARY,
     },
   );
 
@@ -165,7 +162,8 @@ test("getSectionChipPresentation returns clear labels, lock-icon state, and exac
       statusLabel: "Locked",
       fullLabel: "Section: Rollback · Locked",
       showLockIcon: true,
-      tooltip: SECTION_CHIP_TOOLTIP_SHARING_OFF,
+      explanation: SECTION_CHIP_EXPLANATION_SHARING_OFF,
+      summary: SECTION_CHIP_INFO_SUMMARY,
     },
   );
   assert.deepEqual(
@@ -180,7 +178,8 @@ test("getSectionChipPresentation returns clear labels, lock-icon state, and exac
       statusLabel: "From your selection",
       fullLabel: "Section: Overview · From your selection",
       showLockIcon: false,
-      tooltip: SECTION_CHIP_TOOLTIP_SHARING_OFF,
+      explanation: SECTION_CHIP_EXPLANATION_SHARING_OFF,
+      summary: SECTION_CHIP_INFO_SUMMARY,
     },
   );
   assert.deepEqual(
@@ -190,9 +189,11 @@ test("getSectionChipPresentation returns clear labels, lock-icon state, and exac
       statusLabel: "Follows scrolling",
       fullLabel: "Section · Follows scrolling",
       showLockIcon: false,
-      tooltip: "View sharing is off",
+      explanation: SECTION_CHIP_EXPLANATION_SHARING_OFF,
+      summary: SECTION_CHIP_INFO_SUMMARY,
     },
   );
+  assert.match(SECTION_CHIP_EXPLANATION_SHARING_OFF, /View sharing is off/i);
 });
 
 test("shouldKeepAskStreamOpen enforces C09 stream lifecycle strictly", () => {
