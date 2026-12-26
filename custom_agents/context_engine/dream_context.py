@@ -2,22 +2,26 @@
 
 Maintains prompt-cache stability on Layer 2 while surfacing longitudinal personal
 topic recall on Layer 4:
-- Layer 2 (``<dream_topic_map read_only="true">``): renders active, untainted
-  personal topics in stable ``epoch_inserted_seq`` order within a tight token
-  budget (~250 tokens). Entries compare strictly by
-  ``(topic_id, title, active_decisions_sha256)`` — never ``last_active_at_utc``,
-  ``activation_score``, ``touch_count``, or ``summary_text`` — so routine turns
-  produce zero deltas and keep ``diverged_at=none``. Mid-epoch additions and
-  non-retraction decision updates append compact ``<topic_delta rev="k">``
-  entries, while deletion, merge, decision retraction, newly-tainted topics,
-  person departure, or delta-cap overflow force an immediate clean rebake.
+- Layer 2 (``<dream_topic_map read_only="true">``): selects the most active/recent
+  untainted personal topics that fit within the token budget (~250 tokens), then
+  orders those selected topics stably by ``(epoch_inserted_seq ASC, topic_id ASC)``.
+  Entries compare strictly by ``(topic_id, title, active_decisions_sha256)`` — never
+  ``last_active_at_utc``, ``activation_score``, ``touch_count``, or ``summary_text`` —
+  so routine turns produce zero deltas and keep ``diverged_at=none``. Mid-epoch
+  additions and non-retraction decision updates append compact ``<topic_delta rev="k">``
+  entries including the current ``NOW:`` decision summary, while deletion, merge,
+  decision retraction, newly-tainted topics, person departure, or delta-cap overflow
+  force an immediate clean rebake.
 - Layer 4 (``<dream_recall_cards read_only="true">``): on verified
   human-to-TeamLead turns only, ranks up to Top-3 personal topics (with
   Active-Topic Suppression Guard for topics already visible in the active
-  conversation) and appends narrow deterministic Retraction Tripwire Badges
-  read directly from ``dream_topic_decisions``. Tainted topics omit ``NOW:``
-  and return their taint sources so callers record durable taint strictly after
-  budget checks confirm the block is actually rendered.
+  conversation) requiring a distinctive non-common match against topic structure
+  (title/slug, tags, active decisions, or learned cues — strictly title/slug or
+  cues for tainted topics; never summary-only filler words), and appends narrow
+  deterministic Retraction/Supersession Tripwire Badges read directly from
+  ``dream_topic_decisions``. Tainted topics omit ``NOW:`` and return their taint
+  sources so callers record durable taint strictly after budget checks confirm
+  the block is actually rendered.
 """
 
 from __future__ import annotations
@@ -29,8 +33,6 @@ import json
 import logging
 from typing import Any, Optional
 
-from custom_agents.context_engine.base import ContextAssemblyRequest
-from custom_agents.context_engine.live_efforts import is_verified_human_to_lead_turn
 from custom_agents.dream_cue_learning import redact_dream_text
 from custom_agents.turn_provenance import (
     DREAM_RECALL_CARDS_TAG,
@@ -56,64 +58,215 @@ MAX_DREAM_TRIPWIRE_BADGES = 3
 
 TokenEstimator = Callable[[str], int]
 
-_TRIPWIRE_STOPWORDS: frozenset[str] = frozenset(
+# Common conversational and request words excluded from distinctive topic/tripwire matching
+# so everyday prompts ("thanks, please continue", "check the unit tests", "what is on my
+# calendar today?", "write a new poem") never trigger false-positive cards or taint propagation.
+_COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
     {
-        "a",
-        "an",
+        "about",
+        "actually",
+        "add",
+        "after",
+        "all",
+        "also",
+        "already",
+        "always",
         "and",
+        "another",
+        "answer",
+        "any",
+        "app",
         "are",
-        "as",
-        "at",
-        "be",
-        "by",
+        "back",
+        "been",
+        "before",
+        "being",
+        "best",
+        "brief",
+        "build",
+        "but",
+        "can",
+        "change",
+        "changed",
+        "chat",
+        "check",
+        "close",
+        "code",
+        "continue",
+        "conversation",
+        "could",
+        "current",
+        "data",
+        "day",
+        "days",
+        "decided",
+        "decision",
+        "default",
+        "delete",
+        "detail",
+        "details",
+        "did",
+        "different",
+        "does",
+        "doing",
+        "done",
+        "draft",
+        "file",
+        "files",
+        "find",
+        "first",
+        "fix",
         "for",
+        "forward",
         "from",
+        "get",
+        "give",
+        "going",
+        "good",
+        "got",
+        "great",
+        "had",
         "has",
         "have",
-        "in",
+        "help",
+        "here",
+        "how",
+        "info",
+        "information",
+        "instead",
         "into",
-        "is",
-        "it",
+        "item",
+        "items",
         "its",
+        "just",
+        "keep",
+        "know",
+        "last",
+        "latest",
+        "let",
+        "like",
+        "link",
+        "list",
+        "long",
+        "look",
+        "main",
+        "make",
+        "maybe",
+        "message",
+        "month",
+        "more",
+        "need",
+        "new",
+        "next",
         "not",
+        "note",
+        "notes",
         "now",
-        "of",
-        "on",
-        "or",
+        "okay",
+        "one",
+        "only",
+        "onto",
+        "open",
+        "other",
         "our",
+        "out",
+        "over",
+        "page",
+        "plan",
+        "please",
+        "primary",
+        "project",
+        "put",
+        "question",
+        "quick",
+        "read",
+        "ready",
+        "really",
+        "recent",
+        "remove",
+        "reply",
+        "report",
+        "review",
+        "run",
+        "said",
+        "same",
+        "says",
+        "second",
+        "see",
+        "send",
+        "service",
         "set",
+        "shall",
+        "short",
+        "should",
+        "show",
+        "site",
+        "some",
+        "stack",
+        "start",
+        "status",
+        "still",
+        "stop",
+        "store",
+        "summary",
+        "sure",
+        "switch",
+        "system",
+        "take",
+        "task",
+        "tasks",
+        "tell",
+        "test",
+        "tests",
+        "than",
+        "thank",
+        "thanks",
         "that",
         "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "thing",
+        "things",
+        "think",
         "this",
-        "to",
+        "those",
+        "thread",
+        "time",
+        "today",
+        "tomorrow",
+        "tool",
+        "topic",
+        "try",
+        "under",
+        "update",
         "use",
         "used",
         "using",
+        "very",
+        "want",
         "was",
-        "we",
+        "week",
         "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
         "will",
         "with",
+        "work",
+        "working",
         "would",
-        "keep",
-        "switch",
-        "change",
-        "changed",
-        "decided",
-        "decision",
-        "going",
-        "forward",
-        "instead",
-        "default",
-        "primary",
-        "main",
-        "service",
-        "system",
-        "stack",
-        "store",
-        "tool",
-        "app",
-        "build",
+        "write",
+        "year",
+        "yes",
+        "yesterday",
+        "you",
+        "your",
     }
 )
 
@@ -140,6 +293,60 @@ def _short_iso_date(raw_iso: Optional[str]) -> str:
     if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-":
         return text[:10]
     return text[:16] if text else "unknown"
+
+
+def _distinctive_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in tokenize_dream_text(text)
+        if len(tok) >= 3 and tok not in _COMMON_CONVERSATIONAL_WORDS and not tok.isdigit()
+    }
+
+
+def topic_matches_query_distinctively(
+    topic: DreamTopicRecord,
+    *,
+    query_tokens: set[str],
+    active_decisions: Sequence[DreamDecisionRecord] = (),
+    matched_cues: Sequence[str] = (),
+) -> bool:
+    """Relevance gate requiring a distinctive non-common match on topic structure (never summary-only).
+
+    - Untainted topics require at least one distinctive query token matching the
+      topic's title/slug, tags, active decisions, or learned cues.
+    - Tainted topics apply a stricter gate requiring a distinctive query token
+      matching the topic's title/slug or learned cues only, preventing one
+      web-tainted topic from tainting unrelated turns.
+    """
+
+    distinctive_query = {
+        tok
+        for tok in query_tokens
+        if len(tok) >= 3 and tok not in _COMMON_CONVERSATIONAL_WORDS and not tok.isdigit()
+    }
+    if not distinctive_query:
+        return False
+
+    title_tokens = _distinctive_tokens(f"{topic.title} {topic.slug}")
+    cue_tokens: set[str] = set()
+    for cue in matched_cues or ():
+        cue_tokens.update(_distinctive_tokens(str(cue)))
+
+    is_tainted = bool(topic.external_content_tainted) or any(
+        bool(d.external_content_tainted) for d in active_decisions
+    )
+    if is_tainted:
+        return bool(distinctive_query & (title_tokens | cue_tokens))
+
+    tag_tokens: set[str] = set()
+    for tag in topic.tags or ():
+        tag_tokens.update(_distinctive_tokens(str(tag)))
+    dec_tokens: set[str] = set()
+    for dec in active_decisions:
+        if dec.status == "active" and dec.statement_kind == "assert" and not dec.external_content_tainted:
+            dec_tokens.update(_distinctive_tokens(f"{dec.decision_key} {dec.decision_text}"))
+
+    return bool(distinctive_query & (title_tokens | tag_tokens | dec_tokens | cue_tokens))
 
 
 def wrap_dream_topic_map_block(body: str) -> str:
@@ -179,6 +386,16 @@ def compute_active_decisions_sha256(decisions: Sequence[DreamDecisionRecord]) ->
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _format_active_decisions_now_summary(decisions: Sequence[DreamDecisionRecord], *, max_items: int = 2) -> str:
+    parts = [
+        _clean_single_line(d.decision_text, max_chars=96)
+        for d in decisions
+        if d.status == "active" and d.statement_kind == "assert" and not d.external_content_tainted
+    ]
+    parts = [p for p in parts if p][:max_items]
+    return "; ".join(parts)
+
+
 @dataclass(frozen=True)
 class DreamTopicMapConfig:
     """Budget and sizing controls for the Layer-2 Frozen Active Topic Map."""
@@ -188,17 +405,80 @@ class DreamTopicMapConfig:
     max_topics: int = DEFAULT_DREAM_TOPIC_MAP_MAX_TOPICS
 
 
+def _activity_selection_key(topic: DreamTopicRecord) -> tuple[str, float, int, int, str]:
+    """Select most active/recent topics first; tie-break deterministically."""
+
+    return (
+        str(topic.last_active_at_utc or ""),
+        float(topic.activation_score or 0.0),
+        int(topic.touch_count or 0),
+        int(topic.epoch_inserted_seq or 0),
+        str(topic.topic_id or ""),
+    )
+
+
+def _select_topics_for_map(
+    eligible: Sequence[DreamTopicRecord],
+    *,
+    max_topics: int,
+    token_budget: int,
+    pinned_topic_ids: Sequence[str],
+    estimator: TokenEstimator,
+) -> list[DreamTopicRecord]:
+    """Separate selection (most active/recent within budget) from display order (epoch_inserted_seq ASC)."""
+
+    header_lines = [
+        "## Active Personal Topics",
+        'Use recall_topic_history(topic_id="...") for full timeline, decisions, and changes.',
+    ]
+    overhead = estimator(wrap_dream_topic_map_block("\n".join(header_lines))) + 8
+    remaining = max(0, token_budget - overhead)
+
+    by_id = {t.topic_id: t for t in eligible}
+    ranked_by_activity = sorted(eligible, key=_activity_selection_key, reverse=True)
+
+    # Compute the exact budget-capped active/recent set for a fresh bake.
+    fresh_chosen: list[DreamTopicRecord] = []
+    for topic in ranked_by_activity:
+        if len(fresh_chosen) >= max_topics:
+            break
+        title = _clean_single_line(topic.title, max_chars=80) or topic.slug or topic.topic_id
+        line = f"- [{topic.topic_id}] {title}"
+        cost = estimator(line) + 1
+        if fresh_chosen and cost > remaining:
+            continue
+        remaining = max(0, remaining - cost)
+        fresh_chosen.append(topic)
+
+    if not pinned_topic_ids:
+        fresh_chosen.sort(key=lambda t: (int(t.epoch_inserted_seq or 0), str(t.topic_id)))
+        return fresh_chosen
+
+    # Mid-epoch reconciliation: preserve still-active pinned topics from the frozen snapshot AND
+    # union with the current budget-capped most-active/recent set so newly created or busy topics
+    # emit <topic_delta> without causing spurious deltas for already-excluded older topics.
+    selected_ids: set[str] = {tid for tid in pinned_topic_ids if tid in by_id}
+    for topic in fresh_chosen:
+        selected_ids.add(topic.topic_id)
+    chosen = [by_id[tid] for tid in selected_ids]
+    chosen.sort(key=lambda t: (int(t.epoch_inserted_seq or 0), str(t.topic_id)))
+    return chosen
+
+
 def build_dream_topic_map_snapshot(
     *,
     topics: Sequence[DreamTopicRecord],
     active_decisions_by_topic: Mapping[str, Sequence[DreamDecisionRecord]],
     config: Optional[DreamTopicMapConfig] = None,
+    pinned_topic_ids: Sequence[str] = (),
     estimate_tokens_fn: Optional[TokenEstimator] = None,
 ) -> dict[str, Any]:
     """Build a cache-stable Layer-2 Frozen Active Topic Map document.
 
-    Only ``status == 'active'`` and ``external_content_tainted == False`` topics
-    enter the map, ordered stably by ``(epoch_inserted_seq ASC, topic_id ASC)``.
+    Selects the most active/recent untainted ``status == 'active'`` topics within
+    budget, then orders them stably by ``(epoch_inserted_seq ASC, topic_id ASC)``.
+    Each entry carries both a compact frozen ``line`` and an informative
+    ``delta_line`` containing ``| NOW: <decisions>`` for mid-epoch ``<topic_delta>``.
     """
 
     cfg = config or DreamTopicMapConfig()
@@ -211,31 +491,32 @@ def build_dream_topic_map_snapshot(
         for t in topics
         if t.status == "active" and not t.external_content_tainted and not t.merged_into_topic_id
     ]
-    eligible.sort(key=lambda t: (int(t.epoch_inserted_seq or 0), str(t.topic_id)))
-
     if not eligible:
+        return {"topics": [], "rendered_text": ""}
+
+    selected = _select_topics_for_map(
+        eligible,
+        max_topics=max_topics,
+        token_budget=budget,
+        pinned_topic_ids=pinned_topic_ids,
+        estimator=estimator,
+    )
+    if not selected:
         return {"topics": [], "rendered_text": ""}
 
     header_lines = [
         "## Active Personal Topics",
         'Use recall_topic_history(topic_id="...") for full timeline, decisions, and changes.',
     ]
-    overhead = estimator(wrap_dream_topic_map_block("\n".join(header_lines))) + 8
-    remaining = max(0, budget - overhead)
-
     entries: list[dict[str, Any]] = []
     body_lines = list(header_lines)
-    for topic in eligible:
-        if len(entries) >= max_topics:
-            break
+    for topic in selected:
         title = _clean_single_line(topic.title, max_chars=80) or topic.slug or topic.topic_id
         decs = active_decisions_by_topic.get(topic.topic_id, ())
         dec_sha = compute_active_decisions_sha256(decs)
+        now_summary = _format_active_decisions_now_summary(decs)
         line = f"- [{topic.topic_id}] {title}"
-        cost = estimator(line) + 1
-        if entries and cost > remaining:
-            break
-        remaining = max(0, remaining - cost)
+        delta_line = f"{line} | NOW: {now_summary}" if now_summary else line
         body_lines.append(line)
         entries.append(
             {
@@ -243,6 +524,7 @@ def build_dream_topic_map_snapshot(
                 "title": title,
                 "active_decisions_sha256": dec_sha,
                 "line": line,
+                "delta_line": delta_line,
             }
         )
 
@@ -259,9 +541,10 @@ def load_dream_topic_map_snapshot(
     team_id: str,
     verified_person: Optional[str],
     config: Optional[DreamTopicMapConfig] = None,
+    pinned_topic_ids: Sequence[str] = (),
     estimate_tokens_fn: Optional[TokenEstimator] = None,
 ) -> dict[str, Any]:
-    """Load the verified person's active untainted Dream topics for Layer-2 snapshotting."""
+    """Load the verified person's active untainted Dream topics with a single batched decision query."""
 
     clean_team = str(team_id or "").strip()
     clean_person = str(verified_person or "").strip()
@@ -271,13 +554,14 @@ def load_dream_topic_map_snapshot(
     if not cfg.enabled:
         return {"topics": [], "rendered_text": ""}
 
+    estimator = estimate_tokens_fn or _default_estimate_tokens
     topics = list(
         dream_repository.list_topics(
             team_id=clean_team,
             owner_scope_key=clean_person,
             statuses=("active",),
             include_tainted=False,
-            limit=max(cfg.max_topics * 2, 40),
+            limit=200,
             scope_kind=SCOPE_KIND_PERSONAL,
         )
         or ()
@@ -285,23 +569,50 @@ def load_dream_topic_map_snapshot(
     if not topics:
         return {"topics": [], "rendered_text": ""}
 
-    active_decisions_by_topic: dict[str, list[DreamDecisionRecord]] = {}
-    for topic in topics:
-        decs = dream_repository.list_decisions(
-            team_id=clean_team,
-            owner_scope_key=clean_person,
-            topic_id=topic.topic_id,
-            statuses=("active",),
-            statement_kinds=("assert",),
-            scope_kind=SCOPE_KIND_PERSONAL,
+    selected = _select_topics_for_map(
+        topics,
+        max_topics=max(1, int(cfg.max_topics)),
+        token_budget=max(64, int(cfg.token_budget)),
+        pinned_topic_ids=pinned_topic_ids,
+        estimator=estimator,
+    )
+    if not selected:
+        return {"topics": [], "rendered_text": ""}
+
+    selected_ids = [t.topic_id for t in selected]
+    batch_loader = getattr(dream_repository, "list_active_decisions_for_topics", None)
+    if callable(batch_loader):
+        active_decisions_by_topic = dict(
+            batch_loader(
+                team_id=clean_team,
+                owner_scope_key=clean_person,
+                topic_ids=selected_ids,
+                scope_kind=SCOPE_KIND_PERSONAL,
+            )
+            or {}
         )
-        active_decisions_by_topic[topic.topic_id] = list(decs or ())
+    else:
+        active_decisions_by_topic = {
+            tid: list(
+                dream_repository.list_decisions(
+                    team_id=clean_team,
+                    owner_scope_key=clean_person,
+                    topic_id=tid,
+                    statuses=("active",),
+                    statement_kinds=("assert",),
+                    scope_kind=SCOPE_KIND_PERSONAL,
+                )
+                or ()
+            )
+            for tid in selected_ids
+        }
 
     return build_dream_topic_map_snapshot(
-        topics=topics,
+        topics=selected,
         active_decisions_by_topic=active_decisions_by_topic,
         config=cfg,
-        estimate_tokens_fn=estimate_tokens_fn,
+        pinned_topic_ids=pinned_topic_ids,
+        estimate_tokens_fn=estimator,
     )
 
 
@@ -326,7 +637,6 @@ def collect_active_conversation_topic_ids(
                     if tid:
                         found.add(tid)
 
-    # Also check any episodes already consolidated for post-epoch turns (or this conversation).
     if dream_repository is not None and conversation_id:
         post_ep_ids = {
             str(t.get("dream_episode_id") or "").strip()
@@ -351,21 +661,31 @@ def collect_active_conversation_topic_ids(
     return tuple(sorted(found))
 
 
-def _extract_tripwire_choice_tokens(decision: DreamDecisionRecord) -> set[str]:
-    """Extract narrow distinctive choice tokens from a retracted/superseded decision."""
+def _extract_tripwire_choice_tokens(
+    decision: DreamDecisionRecord,
+    *,
+    active_tokens_for_key: set[str] | frozenset[str] = frozenset(),
+) -> set[str]:
+    """Extract narrow distinctive choice tokens not present in the active decision for the same key."""
 
     key_tokens = set(tokenize_dream_text(decision.decision_key))
     text_tokens = tokenize_dream_text(decision.decision_text)
     distinctive: set[str] = set()
     for tok in text_tokens:
-        if len(tok) < 3 or tok in _TRIPWIRE_STOPWORDS or tok in key_tokens or tok.isdigit():
+        if (
+            len(tok) < 3
+            or tok in _COMMON_CONVERSATIONAL_WORDS
+            or tok in key_tokens
+            or tok in active_tokens_for_key
+            or tok.isdigit()
+        ):
             continue
         distinctive.add(tok)
-    if not distinctive:
+    if not distinctive and not active_tokens_for_key:
         distinctive = {
             tok
             for tok in key_tokens
-            if len(tok) >= 4 and tok not in _TRIPWIRE_STOPWORDS and not tok.isdigit()
+            if len(tok) >= 4 and tok not in _COMMON_CONVERSATIONAL_WORDS and not tok.isdigit()
         }
     return distinctive
 
@@ -408,7 +728,7 @@ def _format_tripwire_badge(
     decision: DreamDecisionRecord,
     topic: Optional[DreamTopicRecord],
 ) -> tuple[str, bool]:
-    """Render one narrow deterministic retraction/supersession tripwire badge."""
+    """Render one narrow deterministic retraction or supersession tripwire badge."""
 
     topic_id = decision.topic_id
     title = (
@@ -419,10 +739,11 @@ def _format_tripwire_badge(
     is_tainted = bool(decision.external_content_tainted) or bool(
         topic is not None and topic.external_content_tainted
     )
+    label = "RETRACTED" if decision.status == "retracted" else "SUPERSEDED"
     if is_tainted:
         badge = (
-            f"- [RETRACTED · UNVERIFIED EXTERNAL CONTENT] [{topic_id}] {title}: "
-            "prior retracted decision originates from tainted content; verify via recall_topic_history."
+            f"- [{label} · UNVERIFIED EXTERNAL CONTENT] [{topic_id}] {title}: "
+            f"prior {label.lower()} decision originates from tainted content; verify via recall_topic_history."
         )
         return badge, True
     safe_text = _clean_single_line(decision.decision_text, max_chars=96)
@@ -430,7 +751,7 @@ def _format_tripwire_badge(
     verb = "retracted" if decision.status == "retracted" else "superseded"
     reason = _clean_single_line(decision.retraction_reason, max_chars=60) if decision.retraction_reason else ""
     reason_part = f" — {reason}" if reason else ""
-    badge = f'- [RETRACTED] [{topic_id}] {title}: "{safe_text}" ({verb} {date_label}{reason_part})'
+    badge = f'- [{label}] [{topic_id}] {title}: "{safe_text}" ({verb} {date_label}{reason_part})'
     return badge, False
 
 
@@ -455,7 +776,7 @@ def build_dream_layer4_context(
     max_tokens: int = DEFAULT_DREAM_LAYER4_MAX_TOKENS,
     estimate_tokens_fn: Optional[TokenEstimator] = None,
 ) -> DreamLayer4Result:
-    """Rank Top-3 personal topic micro-cards and narrow retraction tripwires within ``max_tokens``."""
+    """Rank Top-3 personal topic micro-cards and narrow retraction/supersession tripwires within ``max_tokens``."""
 
     clean_team = str(team_id or "").strip()
     clean_person = str(verified_person or "").strip()
@@ -476,46 +797,115 @@ def build_dream_layer4_context(
     estimator = estimate_tokens_fn or _default_estimate_tokens
     budget = max(MIN_DREAM_LAYER4_HEADROOM_TOKENS, int(max_tokens or DEFAULT_DREAM_LAYER4_MAX_TOKENS))
 
-    # 1. Rank up to Top-3 personal topics with Active-Topic Suppression Guard.
+    # 1. Rank candidate personal topics with Active-Topic Suppression Guard, then keep only
+    #    distinctive structural matches (up to Top-3) so common filler words never attach cards.
     recall = dream_ranker.rank(
         team_id=clean_team,
         owner_scope_key=clean_person,
         query=clean_query,
-        limit=MAX_DREAM_LAYER4_CARDS,
+        limit=10,
         active_topic_ids=active_topic_ids,
         include_tainted=True,
         statuses=("active", "dormant"),
         scope_kind=SCOPE_KIND_PERSONAL,
     )
-    ranked_items: list[tuple[str, str, bool]] = []  # (topic_id, rendered_line, is_tainted)
+    cand_topic_ids = [c.topic.topic_id for c in recall.candidates]
+    batch_loader = getattr(dream_repository, "list_active_decisions_for_topics", None)
+    if callable(batch_loader) and cand_topic_ids:
+        active_decs_map = dict(
+            batch_loader(
+                team_id=clean_team,
+                owner_scope_key=clean_person,
+                topic_ids=cand_topic_ids,
+                scope_kind=SCOPE_KIND_PERSONAL,
+            )
+            or {}
+        )
+    else:
+        active_decs_map = {}
+
+    ranked_items: list[tuple[str, str, bool]] = []
     topic_cache: dict[str, DreamTopicRecord] = {}
-    for cand in recall.candidates[:MAX_DREAM_LAYER4_CARDS]:
+    for cand in recall.candidates:
+        if len(ranked_items) >= MAX_DREAM_LAYER4_CARDS:
+            break
         topic = cand.topic
         topic_cache[topic.topic_id] = topic
-        active_decs = dream_repository.list_decisions(
-            team_id=clean_team,
-            owner_scope_key=clean_person,
-            topic_id=topic.topic_id,
-            statuses=("active",),
-            statement_kinds=("assert",),
-            scope_kind=SCOPE_KIND_PERSONAL,
-        )
+        active_decs = active_decs_map.get(topic.topic_id)
+        if active_decs is None:
+            active_decs = list(
+                dream_repository.list_decisions(
+                    team_id=clean_team,
+                    owner_scope_key=clean_person,
+                    topic_id=topic.topic_id,
+                    statuses=("active",),
+                    statement_kinds=("assert",),
+                    scope_kind=SCOPE_KIND_PERSONAL,
+                )
+                or ()
+            )
+            active_decs_map[topic.topic_id] = active_decs
+        if not topic_matches_query_distinctively(
+            topic,
+            query_tokens=query_tokens,
+            active_decisions=active_decs,
+            matched_cues=getattr(cand, "matched_cues", ()),
+        ):
+            continue
         line, is_tainted = _format_micro_card(topic, active_decs)
         ranked_items.append((topic.topic_id, line, is_tainted))
 
-    # 2. Narrow deterministic Retraction Tripwire Badges read directly from dream_topic_decisions.
+    # 2. Narrow deterministic Retraction/Supersession Tripwire Badges read directly from
+    #    dream_topic_decisions, excluding words still used by the active decision for the same key.
     closed_decisions = dream_repository.list_retracted_or_superseded_decisions(
         team_id=clean_team,
         owner_scope_key=clean_person,
         limit=30,
         scope_kind=SCOPE_KIND_PERSONAL,
     )
-    tripwire_items: list[tuple[str, str, str, bool]] = []  # (decision_id, topic_id, rendered_line, is_tainted)
+    missing_dec_topic_ids = sorted({d.topic_id for d in closed_decisions if d.topic_id not in active_decs_map})
+    if missing_dec_topic_ids:
+        if callable(batch_loader):
+            active_decs_map.update(
+                dict(
+                    batch_loader(
+                        team_id=clean_team,
+                        owner_scope_key=clean_person,
+                        topic_ids=missing_dec_topic_ids,
+                        scope_kind=SCOPE_KIND_PERSONAL,
+                    )
+                    or {}
+                )
+            )
+        else:
+            for tid in missing_dec_topic_ids:
+                active_decs_map[tid] = list(
+                    dream_repository.list_decisions(
+                        team_id=clean_team,
+                        owner_scope_key=clean_person,
+                        topic_id=tid,
+                        statuses=("active",),
+                        statement_kinds=("assert",),
+                        scope_kind=SCOPE_KIND_PERSONAL,
+                    )
+                    or ()
+                )
+
+    active_tokens_by_topic_key: dict[tuple[str, str], set[str]] = {}
+    for tid, decs in active_decs_map.items():
+        for adec in decs:
+            if adec.status == "active" and adec.statement_kind == "assert":
+                active_tokens_by_topic_key.setdefault((tid, adec.decision_key), set()).update(
+                    tokenize_dream_text(adec.decision_text)
+                )
+
+    tripwire_items: list[tuple[str, str, str, bool]] = []
     seen_tripwire_keys: set[tuple[str, str]] = set()
     for dec in closed_decisions:
         if len(tripwire_items) >= MAX_DREAM_TRIPWIRE_BADGES:
             break
-        choice_tokens = _extract_tripwire_choice_tokens(dec)
+        active_key_tokens = active_tokens_by_topic_key.get((dec.topic_id, dec.decision_key), set())
+        choice_tokens = _extract_tripwire_choice_tokens(dec, active_tokens_for_key=active_key_tokens)
         if not choice_tokens or not (choice_tokens & query_tokens):
             continue
         dedupe_k = (dec.topic_id, dec.decision_key)
@@ -584,60 +974,6 @@ def build_dream_layer4_context(
     )
 
 
-def build_dream_layer4_for_agent(
-    agent: Any,
-    request: ContextAssemblyRequest,
-    *,
-    max_tokens: int = DEFAULT_DREAM_LAYER4_MAX_TOKENS,
-    latest_epoch: Optional[Mapping[str, Any]] = None,
-    post_epoch_turns: Sequence[Mapping[str, Any]] = (),
-    verified_person: Optional[str] = None,
-    estimate_tokens_fn: Optional[TokenEstimator] = None,
-) -> DreamLayer4Result:
-    """Verified human-to-TeamLead adapter for Layer-4 Dream micro-cards + tripwires."""
-
-    clean_person = str(verified_person or "").strip()
-    if not is_verified_human_to_lead_turn(
-        is_team_lead=bool(getattr(agent, "is_team_lead", False)),
-        verified_person=clean_person,
-        request=request,
-        agent_id=str(getattr(agent, "id", "") or ""),
-    ):
-        return DreamLayer4Result(text="")
-
-    stores = getattr(agent, "stores", None)
-    dream_repo = getattr(stores, "dream_topic_repository", None)
-    dream_ranker = getattr(stores, "dream_recall_ranker", None)
-    team_id = str(getattr(agent, "team_id", "") or "").strip()
-    if dream_repo is None or dream_ranker is None or not team_id:
-        return DreamLayer4Result(text="")
-
-    incoming = request.incoming_content
-    query_text = str(getattr(incoming, "problem_statement", "") or "").strip()
-    if not query_text:
-        return DreamLayer4Result(text="")
-
-    conv_id = str(getattr(request.incoming_meta, "conversation_id", "") or "").strip() or None
-    active_ids = collect_active_conversation_topic_ids(
-        dream_repository=dream_repo,
-        team_id=team_id,
-        verified_person=clean_person,
-        conversation_id=conv_id,
-        latest_epoch=latest_epoch,
-        post_epoch_turns=post_epoch_turns,
-    )
-    return build_dream_layer4_context(
-        dream_repository=dream_repo,
-        dream_ranker=dream_ranker,
-        team_id=team_id,
-        verified_person=clean_person,
-        query_text=query_text,
-        active_topic_ids=active_ids,
-        max_tokens=max_tokens,
-        estimate_tokens_fn=estimate_tokens_fn,
-    )
-
-
 __all__ = [
     "DEFAULT_DREAM_LAYER4_MAX_TOKENS",
     "DEFAULT_DREAM_TOPIC_MAP_MAX_TOPICS",
@@ -648,11 +984,11 @@ __all__ = [
     "MAX_DREAM_TRIPWIRE_BADGES",
     "MIN_DREAM_LAYER4_HEADROOM_TOKENS",
     "build_dream_layer4_context",
-    "build_dream_layer4_for_agent",
     "build_dream_topic_map_snapshot",
     "collect_active_conversation_topic_ids",
     "compute_active_decisions_sha256",
     "load_dream_topic_map_snapshot",
+    "topic_matches_query_distinctively",
     "wrap_dream_recall_cards_block",
     "wrap_dream_topic_map_block",
 ]

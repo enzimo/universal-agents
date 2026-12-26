@@ -686,14 +686,31 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
             continue
 
         # Case 2: Copula phrase ('my password is swordfish', "my password is 'two words'", 'DB_PASSWORD was set to xyz').
-        # For plural labels ('passwords', 'secrets', 'credentials'), redact only on ':'/'=' (Case 1), not 'are'
-        # so 'The passwords are hashed with argon2.' and 'Our secrets are stored in Vault.' stay intact.
+        # For plural labels ('passwords', 'secrets', 'credentials') followed by 'are'/'were', redact ONLY when
+        # the following value is quoted or contains a digit/symbol ('Our passwords are zzsecret9') so ordinary
+        # prose ('The passwords are hashed with argon2.', 'Our secrets are stored in Vault.') stays intact.
         is_plural_label = (
             len(label_text.rstrip("0123456789")) >= 4
             and label_text.rstrip("0123456789").casefold().endswith("s")
             and not label_text.rstrip("0123456789").casefold().endswith("ss")
         )
-        cop_m = None if is_plural_label else _COPULA_RE.match(rest)
+        cop_m = _COPULA_RE.match(rest)
+        if cop_m:
+            val_start = label_end + cop_m.end()
+            if is_plural_label:
+                if val_start >= n:
+                    cop_m = None
+                elif line[val_start] not in ("'", '"'):
+                    peek_end = val_start
+                    while (
+                        peek_end < n
+                        and not line[peek_end].isspace()
+                        and line[peek_end] not in (",", ";", "}", "]")
+                    ):
+                        peek_end += 1
+                    peek_tok = line[val_start:peek_end]
+                    if not _looks_like_bare_secret_value(peek_tok, strict_symbol_or_digit=True):
+                        cop_m = None
         if cop_m:
             val_start = label_end + cop_m.end()
             out.append(line[cursor:label_start])
@@ -780,8 +797,19 @@ def _line_has_secret_label(line: str) -> bool:
             rest = line[m.end() :]
             w_trim = w.rstrip("0123456789").casefold()
             is_plural_w = len(w_trim) >= 4 and w_trim.endswith("s") and not w_trim.endswith("ss")
-            if _SEP_AFTER_LABEL_RE.match(rest) or (not is_plural_w and _COPULA_RE.match(rest)) or rest.startswith("</"):
+            if _SEP_AFTER_LABEL_RE.match(rest) or rest.startswith("</"):
                 return True
+            cop_m = _COPULA_RE.match(rest)
+            if cop_m:
+                if not is_plural_w:
+                    return True
+                after_cop = rest[cop_m.end() :].lstrip(" \t")
+                if after_cop:
+                    if after_cop[0] in ("'", '"'):
+                        return True
+                    first_tok = after_cop.split(None, 1)[0].rstrip(",;}]")
+                    if _looks_like_bare_secret_value(first_tok, strict_symbol_or_digit=True):
+                        return True
             ws_len = len(rest) - len(rest.lstrip(" \t"))
             if ws_len > 0:
                 val_tok = rest[ws_len:].split(None, 1)[0]

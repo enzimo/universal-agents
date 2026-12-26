@@ -65,7 +65,7 @@ BankReadStatus = Literal["loaded", "skipped", "error"]
 MemoryBankLoader = Callable[[], tuple[Sequence[Any], Sequence[Any], Mapping[str, BankReadStatus]]]
 KBCatalogLoader = Callable[[], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
 KBRemovedPagesChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, str, str]]]
-DreamTopicMapLoader = Callable[[], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
+DreamTopicMapLoader = Callable[..., tuple[Optional[Mapping[str, Any]], BankReadStatus]]
 DreamRemovedTopicsChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, bool]]]
 
 _UNSET: Any = object()
@@ -905,6 +905,7 @@ def _diff_against_effective(
 
         for tid, live_entry in sorted(live_dream_by_id.items()):
             prev_entry = eff_dream_topics.get(tid)
+            rendered_delta_line = str(live_entry.get("delta_line") or live_entry.get("line") or "")
             if prev_entry is None:
                 changes.append(
                     {
@@ -913,7 +914,7 @@ def _diff_against_effective(
                         "topic_id": tid,
                         "title": str(live_entry.get("title") or ""),
                         "active_decisions_sha256": str(live_entry.get("active_decisions_sha256") or ""),
-                        "line": str(live_entry.get("line") or ""),
+                        "line": rendered_delta_line,
                     }
                 )
             elif _dream_topic_fingerprint(prev_entry) != _dream_topic_fingerprint(live_entry):
@@ -924,7 +925,7 @@ def _diff_against_effective(
                         "topic_id": tid,
                         "title": str(live_entry.get("title") or ""),
                         "active_decisions_sha256": str(live_entry.get("active_decisions_sha256") or ""),
-                        "line": str(live_entry.get("line") or ""),
+                        "line": rendered_delta_line,
                     }
                 )
 
@@ -978,10 +979,13 @@ class Layer2SnapshotManager:
                 return None, "skipped"
             return load_kb_catalog()
 
-        def _load_dream_map() -> tuple[Optional[Mapping[str, Any]], BankReadStatus]:
+        def _load_dream_map(pinned_topic_ids: Sequence[str] = ()) -> tuple[Optional[Mapping[str, Any]], BankReadStatus]:
             if load_dream_topic_map is None:
                 return None, "skipped"
-            return load_dream_topic_map()
+            try:
+                return load_dream_topic_map(pinned_topic_ids)
+            except TypeError:
+                return load_dream_topic_map()
 
         degraded_set = set(degraded_sections or ())
         resolved_thread = self._resolve_thread(
@@ -1124,9 +1128,16 @@ class Layer2SnapshotManager:
 
             # Always load memory banks, KB catalog, and Dream topic map strictly AFTER reading
             # current_epoch (including on CAS retries) so a conflict retry never writes stale rows.
+            stored_doc_peek = current_epoch.get("base_snapshot_json")
+            stored_deltas_peek = list(current_epoch.get("deltas") or [])
+            is_mid_epoch = isinstance(stored_doc_peek, Mapping) and not bool(current_epoch.get("rebake_required"))
+            pinned_dream_ids: tuple[str, ...] = ()
+            if is_mid_epoch:
+                _eff = _effective_state(stored_doc_peek, stored_deltas_peek)
+                pinned_dream_ids = tuple(_eff[6].keys())
             coremem_rows, usermem_rows, bank_status = load_memory_banks()
             kb_catalog, kb_catalog_status = _load_catalog()
-            dream_map, dream_map_status = _load_dream_map()
+            dream_map, dream_map_status = _load_dream_map(pinned_dream_ids)
             last_coremem_rows = coremem_rows
             last_usermem_rows = usermem_rows
             last_kb_catalog = kb_catalog
@@ -1296,6 +1307,9 @@ class Layer2SnapshotManager:
 
             # Explicit deletion/retraction or delta-cap overflow -> immediate clean rebake.
             effective_reason = rebake_reason or "delta_cap_overflow"
+            rebake_dream_map = dream_map
+            if pinned_dream_ids and dream_map_status == "loaded":
+                rebake_dream_map, _ = _load_dream_map(())
             fresh_doc = self._build_live_doc(
                 agent_type=agent_type,
                 owner_canonical_user_id=live_owner,
@@ -1304,7 +1318,7 @@ class Layer2SnapshotManager:
                 coremem_rows=coremem_rows,
                 usermem_rows=usermem_rows,
                 kb_catalog=kb_catalog if kb_catalog_status == "loaded" else None,
-                dream_topic_map=dream_map if dream_map_status == "loaded" else None,
+                dream_topic_map=rebake_dream_map if dream_map_status == "loaded" else None,
                 min_summary_chars=min_summary_chars,
             )
             fresh_sha = canonical_snapshot_sha256(fresh_doc)

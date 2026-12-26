@@ -67,6 +67,7 @@ from custom_agents.context_engine.ambiguity_router import (
 from custom_agents.context_engine.live_efforts import (
     DEFAULT_AMBIENT_LIVE_EFFORTS_MAX_TOKENS,
     MIN_AMBIENT_LIVE_EFFORTS_HEADROOM_TOKENS,
+    is_verified_human_to_lead_turn,
 )
 from custom_agents.turn_provenance import record_durable_task_taint
 from custom_agents.context_engine.peer_exchange_ledger import (
@@ -2176,7 +2177,9 @@ class DefaultContextEngine:
             and "dream_topic_map" not in degraded_sections
         )
 
-        def _load_dream_topic_map() -> tuple[Optional[dict[str, Any]], BankReadStatus]:
+        def _load_dream_topic_map(
+            pinned_topic_ids: Sequence[str] = (),
+        ) -> tuple[Optional[dict[str, Any]], BankReadStatus]:
             if not dream_map_eligible:
                 return None, "skipped"
             try:
@@ -2185,6 +2188,7 @@ class DefaultContextEngine:
                     team_id=str(team_id),
                     verified_person=verified_person,
                     config=self.dream_topic_map_config,
+                    pinned_topic_ids=pinned_topic_ids,
                     estimate_tokens_fn=self.estimate_tokens,
                 )
                 return map_doc, "loaded"
@@ -3127,8 +3131,6 @@ class DefaultContextEngine:
         clean_team = str(self.team_id or "").strip()
         if (
             not allow_dream_recall
-            or not self.is_team_lead
-            or not clean_person
             or not clean_team
             or incoming_task is None
             or is_memory_review_task
@@ -3136,6 +3138,12 @@ class DefaultContextEngine:
             or "dream_recall_cards" in degraded_sections
             or self.dream_topic_repository is None
             or self.dream_recall_ranker is None
+            or not is_verified_human_to_lead_turn(
+                is_team_lead=self.is_team_lead,
+                verified_person=clean_person,
+                request=request,
+                agent_id=self.agent_id,
+            )
         ):
             return dynamic_parts, dynamic_prompt, estimated_tokens, ""
 

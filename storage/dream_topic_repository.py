@@ -3464,6 +3464,41 @@ class DreamTopicRepository(DualBackendStore):
             ).fetchall()
         return [_row_to_decision(r) for r in rows]
 
+    def list_active_decisions_for_topics(
+        self,
+        *,
+        team_id: str,
+        owner_scope_key: str,
+        topic_ids: Sequence[str],
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+    ) -> dict[str, list[DreamDecisionRecord]]:
+        """Batch-load active assert decisions for multiple topics in one SQL query."""
+
+        clean_team, clean_scope, clean_owner = require_personal_scope(
+            team_id, owner_scope_key, scope_kind=scope_kind
+        )
+        clean_ids = sorted({str(t or "").strip() for t in topic_ids if str(t or "").strip()})
+        if not clean_ids:
+            return {}
+        b = self.dialect.bind
+        marks = ", ".join(b for _ in clean_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM dream_topic_decisions
+                WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                  AND topic_id IN ({marks})
+                  AND status = 'active' AND statement_kind = 'assert'
+                ORDER BY valid_from_utc ASC, decision_id ASC
+                """,
+                (clean_team, clean_scope, clean_owner, *clean_ids),
+            ).fetchall()
+        by_topic: dict[str, list[DreamDecisionRecord]] = {tid: [] for tid in clean_ids}
+        for row in rows:
+            rec = _row_to_decision(row)
+            by_topic.setdefault(rec.topic_id, []).append(rec)
+        return by_topic
+
     def list_retracted_or_superseded_decisions(
         self,
         *,

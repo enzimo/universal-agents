@@ -18,18 +18,20 @@ from access_control.ownership import (
     private_access,
 )
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
+from custom_agents.context_engine.dream_context import topic_matches_query_distinctively
 from custom_agents.context_engine.thread_references import (
     _is_person_standing_active,
     _resolve_people_store_for_agent,
 )
 from custom_agents.dream_cue_learning import redact_dream_text
-from custom_agents.turn_provenance import neutralize_fence_tags, peek_unpersisted_taint
+from custom_agents.turn_provenance import neutralize_fence_tags
 from custom_agents.verified_sender import sanitize_single_line_metadata
 from storage.dream_topic_repository import (
     DreamDecisionRecord,
     DreamEpisodeRecord,
     DreamTopicRecord,
     SCOPE_KIND_PERSONAL,
+    tokenize_dream_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,11 +114,14 @@ def _check_changed_since_authorized(
     owner_id: str,
     linked_ids: Mapping[str, Sequence[str]],
     since_dt: Optional[datetime],
+    max_ep_turn_by_conv: Mapping[str, int] = (),
+    explicit_changed_since: bool = False,
 ) -> tuple[list[dict[str, str]], list[str]]:
     """Verify every linked record against its owning store for ``owner_id`` and return compact deltas.
 
     Missing, deleted, revoked, or foreign records are silently omitted without revealing which.
-    Returns ``(changed_records, taint_sources)``.
+    Returns compact metadata ``(kind, record_id, updated_at_utc)`` only (no body text), so
+    unrelated later turns in a conversation do not taint a clean topic.
     """
 
     if since_dt is None:
@@ -135,8 +140,11 @@ def _check_changed_since_authorized(
     deltas: list[dict[str, str]] = []
     taint_sources: set[str] = set()
 
-    # 1. Conversations
+    # 1. Conversations: report a conversation only when it has a turn strictly newer than
+    #    the topic's latest consolidated turn in that conversation (so a turn finishing its
+    #    answer right after creation never falsely flags the topic's own thread as changed).
     if conv_store is not None and callable(getattr(conv_store, "get_thread_reference_snapshot", None)):
+        get_turns_fn = getattr(conv_store, "get_conversation_turns", None)
         for cid in linked_ids.get("conversation_ids") or ():
             try:
                 snap = conv_store.get_thread_reference_snapshot(cid)
@@ -160,10 +168,35 @@ def _check_changed_since_authorized(
             updated_dt = _parse_iso_utc(updated_raw)
             if updated_dt is None or updated_dt <= since_dt:
                 continue
+            max_consolidated_turn = int(max_ep_turn_by_conv.get(cid, 0) or 0) if isinstance(max_ep_turn_by_conv, Mapping) else 0
+            if max_consolidated_turn > 0 and callable(get_turns_fn):
+                try:
+                    newer_turns = list(
+                        get_turns_fn(
+                            conversation_id=cid,
+                            start_turn=max_consolidated_turn + 1,
+                            limit=20,
+                            include_memory_review_turns=False,
+                        )
+                        or ()
+                    )
+                except Exception as exc:
+                    logger.debug("Ignoring linked conversation turn lookup failure in changed_since: %s", exc)
+                    continue
+                if not newer_turns:
+                    continue
+                if explicit_changed_since:
+                    has_newer_than_since = any(
+                        (
+                            (t_dt := _parse_iso_utc(t.get("updated_at") or t.get("created_at"))) is not None
+                            and t_dt > since_dt
+                        )
+                        for t in newer_turns
+                        if isinstance(t, Mapping)
+                    )
+                    if not has_newer_than_since:
+                        continue
             deltas.append({"kind": "conversation", "record_id": cid, "updated_at_utc": updated_raw})
-            active_tids = [str(tid).strip() for tid in (snap.get("active_turn_task_ids") or ()) if str(tid or "").strip()]
-            if bool(snap.get("external_content_tainted")) or (active_tids and peek_unpersisted_taint(active_tids)):
-                taint_sources.add(f"changed_conversation:{cid}")
 
     # 2. Objectives
     if obj_repo is not None:
@@ -417,12 +450,22 @@ def _render_topic_history_entry(
     since_raw = str(changed_since or "").strip() or str(topic.last_active_at_utc or "").strip()
     since_dt = _parse_iso_utc(since_raw)
     linked_ids = _collect_linked_record_ids(topic, episodes)
+    max_ep_turn_by_conv: dict[str, int] = {}
+    for ep in episodes:
+        ep_cid = str(ep.conversation_id or "").strip()
+        if ep_cid and ep.turn_indices:
+            max_ep_turn_by_conv[ep_cid] = max(
+                max_ep_turn_by_conv.get(ep_cid, 0),
+                max(int(i) for i in ep.turn_indices),
+            )
     changed_records, changed_taint_sources = _check_changed_since_authorized(
         agent=agent,
         team_id=team_id,
         owner_id=owner_id,
         linked_ids=linked_ids,
         since_dt=since_dt,
+        max_ep_turn_by_conv=max_ep_turn_by_conv,
+        explicit_changed_since=bool(str(changed_since or "").strip()),
     )
 
     taint_sources: set[str] = set(changed_taint_sources)
@@ -650,12 +693,16 @@ def enrich_search_past_threads_with_dream_topics(
     if not search_terms:
         return [], []
 
+    query_tokens = set(tokenize_dream_text(search_terms))
+    if not query_tokens:
+        return [], []
+
     try:
         ranked = dream_ranker.rank(
             team_id=team_id,
             owner_scope_key=clean_owner,
             query=search_terms,
-            limit=max(1, min(int(limit or 5), 8)),
+            limit=max(1, min(int(limit or 5) * 2, 12)),
             include_tainted=True,
             statuses=("active", "dormant"),
             scope_kind=SCOPE_KIND_PERSONAL,
@@ -671,25 +718,56 @@ def enrich_search_past_threads_with_dream_topics(
     if not ranked.candidates:
         return [], []
 
+    cand_ids = [c.topic.topic_id for c in ranked.candidates]
+    batch_loader = getattr(dream_repo, "list_active_decisions_for_topics", None)
+    active_decs_by_topic = (
+        dict(
+            batch_loader(
+                team_id=team_id,
+                owner_scope_key=clean_owner,
+                topic_ids=cand_ids,
+                scope_kind=SCOPE_KIND_PERSONAL,
+            )
+            or {}
+        )
+        if callable(batch_loader)
+        else {}
+    )
+
     conv_to_topics: dict[str, list[str]] = {}
     dream_summaries: list[dict[str, Any]] = []
     tainted_topic_ids: list[str] = []
+    max_results = max(1, min(int(limit or 5), 8))
 
     for cand in ranked.candidates:
+        if len(dream_summaries) >= max_results:
+            break
         topic = cand.topic
+        active_decs = active_decs_by_topic.get(topic.topic_id)
+        if active_decs is None:
+            active_decs = list(
+                dream_repo.list_decisions(
+                    team_id=team_id,
+                    owner_scope_key=clean_owner,
+                    topic_id=topic.topic_id,
+                    statuses=("active",),
+                    statement_kinds=("assert",),
+                    scope_kind=SCOPE_KIND_PERSONAL,
+                )
+                or ()
+            )
+        if not topic_matches_query_distinctively(
+            topic,
+            query_tokens=query_tokens,
+            active_decisions=active_decs,
+            matched_cues=getattr(cand, "matched_cues", ()),
+        ):
+            continue
         linked_cids = sorted(
             {str(c).strip() for c in (topic.linked_records.get("conversation_ids") or ()) if str(c or "").strip()}
         )
         for cid in linked_cids:
             conv_to_topics.setdefault(cid, []).append(topic.topic_id)
-        active_decs = dream_repo.list_decisions(
-            team_id=team_id,
-            owner_scope_key=clean_owner,
-            topic_id=topic.topic_id,
-            statuses=("active",),
-            statement_kinds=("assert",),
-            scope_kind=SCOPE_KIND_PERSONAL,
-        )
         is_tainted = bool(topic.external_content_tainted) or any(
             bool(d.external_content_tainted) for d in active_decs
         )

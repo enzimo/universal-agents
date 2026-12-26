@@ -404,13 +404,43 @@ def test_layer2_frozen_topic_map_cache_stability_deltas_and_rebakes(tmp_path: Pa
         div = tracker.record_and_compare("conv_l2_main", _snap(asm_i, f"turn_r_{i}"))
         assert div.diverged_at == "none"
 
-    # Mid-epoch new topic -> appends <topic_delta rev="1"> without mutating frozen Layer-2 snapshot!
-    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_4", problem_text="topic: Alert Pipeline\nAdd pager.")
-    c4 = dream_repo.commit_episode_with_turn_guards(
+    # Mid-epoch decision updates on Billing Engine emit informative <topic_delta> lines with | NOW: <decision>!
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_4a", problem_text="Switch gateway to Adyen.")
+    c4a = dream_repo.commit_episode_with_turn_guards(
         team_id=TEAM,
         owner_scope_key=ALICE,
         conversation_id="conv_t_src",
         turn_indices=[4],
+        topic_id=tid_billing,
+        episode_title="Billing Engine",
+        episode_summary="Switched to Adyen.",
+        decisions=[
+            DreamDecisionMutation(
+                decision_key="gateway",
+                decision_text="Use Adyen for gateway",
+                action="supersede",
+                source_conversation_id="conv_t_src",
+                source_turn_index=4,
+            )
+        ],
+        now_utc=_iso(-1.5),
+    )
+    assert c4a.committed
+    asm_dec1 = engine.assemble(_make_assembly_request(conversation_id="conv_l2_main", task_id="turn_dec1", problem_statement="Anything new?"))
+    assert asm_dec1.stable_prompt == base_stable
+    assert asm_dec1.layer2_delta_rev == 1
+    assert '<topic_delta rev="1">' in asm_dec1.dynamic_prompt
+    assert "Billing Engine | NOW: Use Adyen for gateway" in asm_dec1.dynamic_prompt
+    div_dec1 = tracker.record_and_compare("conv_l2_main", _snap(asm_dec1, "turn_dec1"))
+    assert div_dec1.diverged_at == "none"
+
+    # Mid-epoch new topic -> appends <topic_delta rev="2"> without mutating frozen Layer-2 snapshot!
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_5", problem_text="topic: Alert Pipeline\nAdd pager.")
+    c4 = dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_t_src",
+        turn_indices=[5],
         topic_id=None,
         create_title="Alert Pipeline",
         create_slug="alert-pipeline",
@@ -422,25 +452,21 @@ def test_layer2_frozen_topic_map_cache_stability_deltas_and_rebakes(tmp_path: Pa
     tid_alert = str(c4.topic_id)
     asm_delta = engine.assemble(_make_assembly_request(conversation_id="conv_l2_main", task_id="turn_d1", problem_statement="Anything new?"))
     assert asm_delta.stable_prompt == base_stable
-    assert asm_delta.layer2_delta_rev == 1
-    assert '<topic_delta rev="1">' in asm_delta.dynamic_prompt
+    assert asm_delta.layer2_delta_rev == 2
+    assert '<topic_delta rev="2">' in asm_delta.dynamic_prompt
     assert tid_alert in asm_delta.dynamic_prompt
     div_delta = tracker.record_and_compare("conv_l2_main", _snap(asm_delta, "turn_d1"))
     assert div_delta.diverged_at == "none"
 
-    # Delta-cap overflow (max_deltas=2): add 2 more topics -> rev=2 stays delta, rev=3 forces clean rebake!
-    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_5", problem_text="topic: Cache Layer\nRedis.")
-    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_6", problem_text="topic: Auth Service\nOIDC.")
+    # Delta-cap overflow (max_deltas=2): add 1 more topic -> rev=3 forces clean rebake!
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_6", problem_text="topic: Cache Layer\nRedis.")
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_7", problem_text="topic: Auth Service\nOIDC.")
     c5 = dream_repo.commit_episode_with_turn_guards(
-        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_t_src", turn_indices=[5], topic_id=None,
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_t_src", turn_indices=[6], topic_id=None,
         create_title="Cache Layer", create_slug="cache-layer", episode_title="Cache Layer", episode_summary="Cache.", now_utc=_iso(0),
     )
-    asm_d2 = engine.assemble(_make_assembly_request(conversation_id="conv_l2_main", task_id="turn_d2", problem_statement="Check"))
-    assert asm_d2.layer2_delta_rev == 2
-    assert asm_d2.stable_prompt == base_stable
-
     c6 = dream_repo.commit_episode_with_turn_guards(
-        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_t_src", turn_indices=[6], topic_id=None,
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_t_src", turn_indices=[7], topic_id=None,
         create_title="Auth Service", create_slug="auth-service", episode_title="Auth Service", episode_summary="Auth.", now_utc=_iso(1),
     )
     assert c5.committed and c6.committed
@@ -451,23 +477,23 @@ def test_layer2_frozen_topic_map_cache_stability_deltas_and_rebakes(tmp_path: Pa
     assert tid_auth in asm_cap.stable_prompt and tid_cache in asm_cap.stable_prompt
 
     # Immediate rebake on decision retraction!
-    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_7", problem_text="Drop Stripe.")
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_8", problem_text="Drop Adyen.")
     c_ret = dream_repo.commit_episode_with_turn_guards(
         team_id=TEAM,
         owner_scope_key=ALICE,
         conversation_id="conv_t_src",
-        turn_indices=[7],
+        turn_indices=[8],
         topic_id=tid_billing,
         episode_title="Billing Engine",
-        episode_summary="Dropped Stripe.",
+        episode_summary="Dropped Adyen.",
         decisions=[
             DreamDecisionMutation(
                 decision_key="gateway",
-                decision_text="Drop Stripe",
+                decision_text="Drop Adyen",
                 action="retract",
                 retraction_reason="Switched provider",
                 source_conversation_id="conv_t_src",
-                source_turn_index=7,
+                source_turn_index=8,
             )
         ],
         now_utc=_iso(2),
@@ -478,11 +504,11 @@ def test_layer2_frozen_topic_map_cache_stability_deltas_and_rebakes(tmp_path: Pa
 
     # Immediate rebake on newly-tainted topic (evicts it physically from frozen Layer 2)!
     _seed_turn(
-        settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_8",
+        settings, art_dir, person=ALICE, conversation_id="conv_t_src", task_id="t_src_9",
         problem_text="External taint on cache.", external_content_tainted=True, taint_sources=("mcp:ext",),
     )
     c_taint = dream_repo.commit_episode_with_turn_guards(
-        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_t_src", turn_indices=[8],
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_t_src", turn_indices=[9],
         topic_id=tid_cache, episode_title="Cache Layer", episode_summary="Tainted.",
         external_content_tainted=True, taint_sources=("mcp:ext",), now_utc=_iso(3),
     )
@@ -1178,3 +1204,404 @@ def test_upgraded_search_past_threads_enriches_with_dream_topics_and_taint(
     plain_res = json.loads(search_past_threads(query="Stripe"))
     assert "dream_topics" not in plain_res
     assert plain_res["returned"] >= 1
+
+
+def test_tainted_topic_does_not_match_common_words_or_cascade_taint_across_conversations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One web-tainted topic must never match everyday prompts or cascade taint onto unrelated conversations."""
+
+    settings, art_dir = _make_storage(tmp_path, "taint_no_cascade.db")
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "taint_no_cascade.db"),
+        artifacts_dir=str(art_dir),
+        storage_settings=settings,
+    )
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+
+    # Seed and consolidate one web-tainted topic full of common conversational words.
+    _seed_turn(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_vendor_web",
+        task_id="vendor_t1",
+        problem_text=(
+            "topic: Vendor Research\n"
+            "Please check what the new vendor site says about pricing today and make a short list for me."
+        ),
+        external_content_tainted=True,
+        taint_sources=("web_fetch",),
+        created_at_iso=_iso(-20),
+    )
+    r0 = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(-19))
+    assert r0.episodes_committed == 1
+    vendor_topic = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)[0]
+    assert vendor_topic.external_content_tainted is True
+
+    engine = _make_engine(conv_store=conv_store, dream_repo=dream_repo, ranker=ranker)
+
+    # Four everyday prompts must get ZERO Dream cards and ZERO recorded taint!
+    everyday_prompts = (
+        "What is on my calendar today?",
+        "Can you check the unit tests?",
+        "Write a new poem about autumn",
+        "thanks, please continue",
+    )
+    for idx, prompt_text in enumerate(everyday_prompts, start=1):
+        cid = f"conv_everyday_{idx}"
+        tid = f"ev_t_{idx}"
+        _seed_turn(settings, art_dir, person=ALICE, conversation_id=cid, task_id=f"{tid}_seed", problem_text="Hello")
+        asm = engine.assemble(_make_assembly_request(conversation_id=cid, task_id=tid, problem_statement=prompt_text))
+        assert "<dream_recall_cards" not in asm.dynamic_prompt
+        assert vendor_topic.topic_id not in asm.dynamic_prompt
+        assert conv_store.get_task_provenance_taint(tid) is None
+
+    # Five unrelated conversations assembled through the real engine (copying any durable taint to turn completion)
+    # and consolidated via Dream must ALL remain untainted and appear in the Layer-2 Active Topic Map!
+    unrelated_convs = (
+        ("conv_u1", "topic: Kitchen\nUse oak for cabinets."),
+        ("conv_u2", "topic: Garden Plan\nPlant tomatoes in April."),
+        ("conv_u3", "topic: Bike Repair\nReplace the rear cassette."),
+        ("conv_u4", "topic: Book Club\nRead Dune next Tuesday."),
+        ("conv_u5", "topic: Music Practice\nPractice piano scales daily."),
+    )
+    for idx, (cid, text) in enumerate(unrelated_convs, start=1):
+        tid = f"unrel_t_{idx}"
+        asm = engine.assemble(_make_assembly_request(conversation_id=cid, task_id=tid, problem_statement=text))
+        assert "<dream_recall_cards" not in asm.dynamic_prompt
+        durable = conv_store.get_task_provenance_taint(tid)
+        is_tainted = bool(durable and durable.get("external_content_tainted"))
+        assert is_tainted is False
+        _seed_turn(
+            settings,
+            art_dir,
+            person=ALICE,
+            conversation_id=cid,
+            task_id=tid,
+            problem_text=text,
+            external_content_tainted=is_tainted,
+            taint_sources=tuple((durable or {}).get("taint_sources") or ()),
+            created_at_iso=_iso(-10 + idx),
+        )
+    r_unrel = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(0))
+    assert r_unrel.episodes_committed == 5
+    clean_topics = dream_repo.list_topics(
+        team_id=TEAM, owner_scope_key=ALICE, statuses=("active",), include_tainted=False
+    )
+    assert {t.slug for t in clean_topics} == {"kitchen", "garden-plan", "bike-repair", "book-club", "music-practice"}
+
+    # Layer-2 Active Topic Map on a fresh conversation contains all 5 clean topics and excludes Vendor Research.
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_l2_check", task_id="l2c_0", problem_text="Hi")
+    asm_map = engine.assemble(
+        _make_assembly_request(conversation_id="conv_l2_check", task_id="l2c_1", problem_statement="Check status")
+    )
+    assert "<dream_topic_map" in asm_map.stable_prompt
+    assert "Kitchen" in asm_map.stable_prompt
+    assert vendor_topic.topic_id not in asm_map.stable_prompt
+
+    # search_past_threads with common filler words does NOT attach the tainted Vendor Research topic;
+    # querying its distinctive title ('Vendor Research') DOES match and taint!
+    import custom_tools.providers.context_memory as cm_mod
+
+    monkeypatch.setattr(cm_mod, "_current_private_history_owner", lambda _a: ALICE)
+    set_agent_ref(
+        SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            is_team_lead=True,
+            logger=logging.getLogger("test.taint_search"),
+            stores=SimpleNamespace(
+                conversation_store=conv_store,
+                dream_topic_repository=dream_repo,
+                dream_recall_ranker=ranker,
+            ),
+        )
+    )
+    filler_search = json.loads(search_past_threads(query="please check today"))
+    assert "dream_topics" not in filler_search
+    title_search = json.loads(search_past_threads(query="Vendor Research"))
+    assert title_search["external_content_tainted"] is True
+    assert any(t["topic_id"] == vendor_topic.topic_id for t in title_search.get("dream_topics") or ())
+
+
+def test_layer2_topic_map_selects_most_active_beyond_15_and_batches_decisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With >15 active topics, the map selects most active/recent topics, surfaces new busy topics via delta and fresh bake, and batches decision loads."""
+
+    settings, art_dir = _make_storage(tmp_path, "l2_gt15.db")
+    conv_store = ConversationStore(db_path=str(tmp_path / "l2_gt15.db"), artifacts_dir=str(art_dir), storage_settings=settings)
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+
+    # Seed 18 active topics (older -> newer).
+    for idx in range(1, 19):
+        _seed_turn(
+            settings,
+            art_dir,
+            person=ALICE,
+            conversation_id="conv_seed_18",
+            task_id=f"s18_t_{idx}",
+            problem_text=f"topic: Topic Number {idx}\nNotes for topic {idx}.",
+            created_at_iso=_iso(-50 + idx),
+        )
+        c = dream_repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id="conv_seed_18",
+            turn_indices=[idx],
+            topic_id=None,
+            create_title=f"Topic Number {idx}",
+            create_slug=f"topic-number-{idx}",
+            episode_title=f"Topic Number {idx}",
+            episode_summary=f"Notes {idx}.",
+            now_utc=_iso(-50 + idx),
+        )
+        assert c.committed
+
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_existing", task_id="ex_0", problem_text="Hi")
+    engine = _make_engine(
+        conv_store=conv_store,
+        dream_repo=dream_repo,
+        ranker=ranker,
+        dream_map_config=DreamTopicMapConfig(token_budget=600, max_topics=15),
+    )
+
+    # Spy on per-topic list_decisions vs batched list_active_decisions_for_topics!
+    per_topic_calls = {"n": 0}
+    batch_calls = {"n": 0}
+    orig_list_decs = dream_repo.list_decisions
+    orig_batch_decs = dream_repo.list_active_decisions_for_topics
+
+    def _spy_list_decs(*args: Any, **kwargs: Any) -> Any:
+        per_topic_calls["n"] += 1
+        return orig_list_decs(*args, **kwargs)
+
+    def _spy_batch_decs(*args: Any, **kwargs: Any) -> Any:
+        batch_calls["n"] += 1
+        return orig_batch_decs(*args, **kwargs)
+
+    monkeypatch.setattr(dream_repo, "list_decisions", _spy_list_decs)
+    monkeypatch.setattr(dream_repo, "list_active_decisions_for_topics", _spy_batch_decs)
+
+    asm1 = engine.assemble(_make_assembly_request(conversation_id="conv_existing", task_id="ex_1", problem_statement="Hello"))
+    assert "<dream_topic_map" in asm1.stable_prompt
+    assert per_topic_calls["n"] == 0
+    assert batch_calls["n"] >= 1
+    # Most recent 15 topics (4..18) selected, ordered stably by insertion order (Topic Number 4 before Topic Number 18)!
+    assert "Topic Number 18" in asm1.stable_prompt
+    assert "Topic Number 4" in asm1.stable_prompt
+    assert "Topic Number 1]" not in asm1.stable_prompt
+    assert asm1.stable_prompt.index("Topic Number 4") < asm1.stable_prompt.index("Topic Number 18")
+
+    # Add a 19th busy topic 'Quarterly Review' with 5 fresh turns -> appears in <topic_delta> on existing conv
+    # AND directly in frozen Layer-2 map on a brand-new conversation!
+    q_tid: Optional[str] = None
+    for j in range(1, 6):
+        _seed_turn(
+            settings,
+            art_dir,
+            person=ALICE,
+            conversation_id="conv_qr",
+            task_id=f"qr_t_{j}",
+            problem_text=f"topic: Quarterly Review\nMilestone item {j}.",
+            created_at_iso=_iso(-5 + j),
+        )
+        cq = dream_repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id="conv_qr",
+            turn_indices=[j],
+            topic_id=q_tid,
+            create_title="Quarterly Review" if q_tid is None else None,
+            create_slug="quarterly-review" if q_tid is None else None,
+            episode_title="Quarterly Review",
+            episode_summary=f"Review item {j}.",
+            now_utc=_iso(-5 + j),
+        )
+        assert cq.committed
+        q_tid = cq.topic_id
+
+    asm2 = engine.assemble(_make_assembly_request(conversation_id="conv_existing", task_id="ex_2", problem_statement="Status"))
+    assert asm2.stable_prompt == asm1.stable_prompt
+    assert '<topic_delta rev="1">' in asm2.dynamic_prompt
+    assert "Quarterly Review" in asm2.dynamic_prompt
+
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_brand_new", task_id="bn_0", problem_text="Hi")
+    asm_new = engine.assemble(_make_assembly_request(conversation_id="conv_brand_new", task_id="bn_1", problem_statement="Hi"))
+    assert "Quarterly Review" in asm_new.stable_prompt
+
+
+def test_tripwire_badges_exclude_active_words_and_distinguish_superseded(tmp_path: Path) -> None:
+    """Tripwire badges stay silent when the queried word is still active for the same key and label superseded decisions [SUPERSEDED]."""
+
+    settings, art_dir = _make_storage(tmp_path, "tripwire_narrow.db")
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+
+    # Sequence 1: Postgres 15 -> Postgres 16 -> "Is postgres healthy?" must NOT fire a tripwire!
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_pg", task_id="pg_1", problem_text="Use Postgres 15")
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_pg", task_id="pg_2", problem_text="Use Postgres 16")
+    cp1 = dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_pg", turn_indices=[1], topic_id=None,
+        create_title="Database Upgrade", create_slug="database-upgrade", episode_title="Database Upgrade", episode_summary="PG15.",
+        decisions=[DreamDecisionMutation(decision_key="database", decision_text="Use Postgres 15 for database", action="active", source_conversation_id="conv_pg", source_turn_index=1)],
+        now_utc=_iso(-20),
+    )
+    dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_pg", turn_indices=[2], topic_id=cp1.topic_id,
+        episode_title="Database Upgrade", episode_summary="PG16.",
+        decisions=[DreamDecisionMutation(decision_key="database", decision_text="Use Postgres 16 for database", action="supersede", source_conversation_id="conv_pg", source_turn_index=2)],
+        now_utc=_iso(-15),
+    )
+    r_pg = build_dream_layer4_context(
+        dream_repository=dream_repo, dream_ranker=ranker, team_id=TEAM, verified_person=ALICE, query_text="Is postgres healthy?"
+    )
+    assert "[RETRACTED]" not in r_pg.text and "[SUPERSEDED]" not in r_pg.text
+
+    # Sequence 2: Redis dropped then re-chosen as Redis 7 -> "Check redis" must NOT fire a tripwire!
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_rd", task_id="rd_1", problem_text="Use Redis")
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_rd", task_id="rd_2", problem_text="Drop Redis")
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_rd", task_id="rd_3", problem_text="Use Redis 7")
+    cr1 = dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_rd", turn_indices=[1], topic_id=None,
+        create_title="Cache Tier", create_slug="cache-tier", episode_title="Cache Tier", episode_summary="Redis.",
+        decisions=[DreamDecisionMutation(decision_key="cache", decision_text="Use Redis for cache", action="active", source_conversation_id="conv_rd", source_turn_index=1)],
+        now_utc=_iso(-18),
+    )
+    dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_rd", turn_indices=[2], topic_id=cr1.topic_id,
+        episode_title="Cache Tier", episode_summary="Dropped Redis.",
+        decisions=[DreamDecisionMutation(decision_key="cache", decision_text="Drop Redis", action="retract", source_conversation_id="conv_rd", source_turn_index=2)],
+        now_utc=_iso(-16),
+    )
+    dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_rd", turn_indices=[3], topic_id=cr1.topic_id,
+        episode_title="Cache Tier", episode_summary="Redis 7.",
+        decisions=[DreamDecisionMutation(decision_key="cache", decision_text="Use Redis 7 for cache", action="active", source_conversation_id="conv_rd", source_turn_index=3)],
+        now_utc=_iso(-14),
+    )
+    r_rd = build_dream_layer4_context(
+        dream_repository=dream_repo, dream_ranker=ranker, team_id=TEAM, verified_person=ALICE, query_text="Check redis throughput"
+    )
+    assert "[RETRACTED]" not in r_rd.text and "[SUPERSEDED]" not in r_rd.text
+
+    # Sequence 3: nightly backups -> weekly backups -> "Did the backups run?" must NOT fire!
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_bk", task_id="bk_1", problem_text="Nightly backups")
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_bk", task_id="bk_2", problem_text="Weekly backups")
+    cb1 = dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_bk", turn_indices=[1], topic_id=None,
+        create_title="Backup Policy", create_slug="backup-policy", episode_title="Backup Policy", episode_summary="Nightly.",
+        decisions=[DreamDecisionMutation(decision_key="cadence", decision_text="Run nightly backups", action="active", source_conversation_id="conv_bk", source_turn_index=1)],
+        now_utc=_iso(-12),
+    )
+    dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_bk", turn_indices=[2], topic_id=cb1.topic_id,
+        episode_title="Backup Policy", episode_summary="Weekly.",
+        decisions=[DreamDecisionMutation(decision_key="cadence", decision_text="Run weekly backups", action="supersede", source_conversation_id="conv_bk", source_turn_index=2)],
+        now_utc=_iso(-10),
+    )
+    r_bk = build_dream_layer4_context(
+        dream_repository=dream_repo, dream_ranker=ranker, team_id=TEAM, verified_person=ALICE, query_text="Did the backups run?"
+    )
+    assert "[RETRACTED]" not in r_bk.text and "[SUPERSEDED]" not in r_bk.text
+
+    # Sequence 4: Postgres replaced by MySQL -> "Should we query postgres?" MUST fire [SUPERSEDED] (not [RETRACTED])!
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_sw", task_id="sw_1", problem_text="Use Postgres")
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_sw", task_id="sw_2", problem_text="Use MySQL")
+    cs1 = dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sw", turn_indices=[1], topic_id=None,
+        create_title="Analytics Engine", create_slug="analytics-engine", episode_title="Analytics Engine", episode_summary="PG.",
+        decisions=[DreamDecisionMutation(decision_key="engine", decision_text="Use Postgres for analytics", action="active", source_conversation_id="conv_sw", source_turn_index=1)],
+        now_utc=_iso(-8),
+    )
+    dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sw", turn_indices=[2], topic_id=cs1.topic_id,
+        episode_title="Analytics Engine", episode_summary="MySQL.",
+        decisions=[DreamDecisionMutation(decision_key="engine", decision_text="Use MySQL for analytics", action="supersede", source_conversation_id="conv_sw", source_turn_index=2)],
+        now_utc=_iso(-6),
+    )
+    r_sw = build_dream_layer4_context(
+        dream_repository=dream_repo, dream_ranker=ranker, team_id=TEAM, verified_person=ALICE, query_text="Should we query postgres?"
+    )
+    assert "[SUPERSEDED]" in r_sw.text and "Use Postgres for analytics" in r_sw.text
+    assert "[RETRACTED]" not in r_sw.text
+
+
+def test_recall_topic_history_changed_since_ignores_own_turn_completion_and_later_unrelated_taint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changed-since ignores the topic's own turn finishing later and does not taint a clean topic from a later web turn in the same thread."""
+
+    settings, art_dir = _make_storage(tmp_path, "changed_since_own.db")
+    conv_store = ConversationStore(db_path=str(tmp_path / "changed_since_own.db"), artifacts_dir=str(art_dir), storage_settings=settings)
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+    people_store = _StubPeopleStore()
+    people_store.upsert_person(person_id=ALICE, display_name="Alice", team_id=TEAM, standing=PersonStanding.ACTIVE)
+
+    # Turn 1 created at -10h, completed 10 seconds later (thread.updated_at > turn.created_at).
+    _seed_turn(
+        settings, art_dir, person=ALICE, conversation_id="conv_own_turn", task_id="own_t1",
+        problem_text="topic: Storage Stack\nUse SQLite for database.", created_at_iso=_iso(-10),
+    )
+    conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+    with conv_repo._write() as conn:
+        bind = conv_repo._dialect.bind
+        later_ts = (BASE_TIME - timedelta(hours=10) + timedelta(seconds=10)).isoformat()
+        conn.execute(
+            f"UPDATE conversation_threads SET updated_at = {bind} WHERE conversation_id = {bind}",
+            (later_ts, "conv_own_turn"),
+        )
+        conn.commit()
+
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    res = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(-9))
+    assert res.episodes_committed == 1
+    topic = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)[0]
+
+    import custom_agents.dream_recall_tools as drt_mod
+    import custom_tools.providers.context_memory as cm_mod
+
+    monkeypatch.setattr(drt_mod, "_resolve_people_store_for_agent", lambda _a: people_store)
+    monkeypatch.setattr(cm_mod, "_current_private_history_owner", lambda _a: ALICE)
+    set_agent_ref(
+        SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            is_team_lead=True,
+            logger=logging.getLogger("test.changed_own"),
+            task_manager=SimpleNamespace(),
+            stores=SimpleNamespace(
+                conversation_store=conv_store,
+                dream_topic_repository=dream_repo,
+                dream_recall_ranker=ranker,
+            ),
+        )
+    )
+
+    # 1. Nothing happened after Turn 1 -> own conversation must NOT appear in changed_since!
+    out1 = json.loads(recall_topic_history(topic_id=topic.topic_id))
+    assert out1["external_content_tainted"] is False
+    assert out1["topics"][0]["changed_since"] == []
+
+    # 2. A later web-tainted turn about beach hotels happens in the same conversation ->
+    #    conversation appears in changed_since (metadata only), and clean Storage Stack stays untainted!
+    _seed_turn(
+        settings, art_dir, person=ALICE, conversation_id="conv_own_turn", task_id="own_t2_web",
+        problem_text="Find beach hotels on the web.", external_content_tainted=True,
+        taint_sources=("web_fetch",), created_at_iso=_iso(-2),
+    )
+    out2 = json.loads(recall_topic_history(topic_id=topic.topic_id))
+    assert out2["external_content_tainted"] is False
+    assert any(
+        item["kind"] == "conversation" and item["record_id"] == "conv_own_turn"
+        for item in out2["topics"][0]["changed_since"]
+    )
+    assert classify_tool_call("recall_topic_history", tool_result=out2) == (False, [])
