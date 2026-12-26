@@ -2612,3 +2612,30 @@ TeamLead chooses which enabled topology applies to each request:
   request access, budget, scope changes, or outside help.
 - Cross-team and external-agent traffic still passes only through TeamLead and
   team services.
+
+## External workspace API (`/api/workspace/*`)
+
+Browser `/api/web-chat/*` permission routes always require the signed-in human
+browser session (SameSite cookie, same-origin `Origin`, and
+`X-UA-Permission-CSRF`; token headers are refused with HTTP 403).
+
+When an operator explicitly enables the opt-in external workspace API
+(`interactive_apps.plugins.builtin.internal_website.settings.workspace_api.enabled: true`,
+off by default), the internal website exposes `/api/workspace/*` for a trusted
+external workspace server signing in with a registered user's Web Chat user
+token (host bootstrap tokens are refused with HTTP 403). This is the one
+documented exception to the browser-only Access Inbox rule:
+
+- Only Access Inbox review/decision (`POST /api/workspace/inbox/requests/{request_id}/decision`),
+  marking notices read, and read-only Access Map inspection are exposed over
+  bearer sessions. Host joins, federation, team links, Access Map writes, and
+  grant revocation remain browser-only under `/api/web-chat/*` and continue to
+  refuse token headers with HTTP 403.
+- Every Inbox decision submitted through `/api/workspace/*` is tagged with
+  `source=workspace_api` in gateway audit logs, and underlying Web Chat token
+  revocation invalidates derived bearer sessions.
+- **Security requirement:** Keep registered user Web Chat tokens and derived
+  workspace bearer tokens isolated from coding agents or untrusted processes on
+  the external workspace host, because any process that can read a user's token
+  can approve that user's Access Inbox requests while `workspace_api.enabled`
+  is `true`. See `docs/workspace-api.md` for full endpoint and stream details.

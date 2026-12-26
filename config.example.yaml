@@ -1005,6 +1005,8 @@ interactive_apps:
           - document
           - audio
           - video
+        workspace_api:                          # Optional bearer-authenticated external workspace API (/api/workspace/*); off by default.
+          enabled: false                        # Opt-in: allows a registered user's bearer session to decide Access Inbox requests without browser cookies/CSRF. Keep user tokens isolated from agents; see docs/workspace-api.md.
     builtin.discord:                        # Discord settings.
       execution: "in_process"                   # Use "adapter_host" to run this channel adapter in the external host.
       adapter_instance_id: null                 # Stable adapter instance id; null derives one from instance and plugin ids.

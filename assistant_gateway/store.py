@@ -916,6 +916,16 @@ class GatewayStateStore:
             token_hash=token_hash, now_utc=now_utc
         )
 
+    def list_web_user_tokens(
+        self,
+        canonical_user_id: str,
+        *,
+        status: Optional[str] = None,
+    ) -> list[GatewayUserWebTokenRecord]:
+        return self._repository.list_web_user_tokens(
+            canonical_user_id, status=status
+        )
+
     def activate_web_user_token(
         self,
         *,

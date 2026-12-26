@@ -305,13 +305,71 @@ class WebsiteIdentityApplication:
                 enrollment_label=(invited_user.web_invite_label or "Initial browser"),
             )
         expected = str(self._bootstrap_tokens.read() or "").strip()
-        if not expected or not hmac.compare_digest(str(raw_token or ""), expected):
+        if not expected or not hmac.compare_digest(
+            str(raw_token or "").encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
             return None
         return GatewayWebChatIdentity(
             auth_kind="bootstrap",
             canonical_user_id=self._settings.bootstrap_canonical_user_id,
             display_name=self._settings.bootstrap_display_name,
             credential_kind="bootstrap_token",
+        )
+
+    def authenticate_workspace_token(
+        self,
+        raw_token: str,
+    ) -> GatewayWebChatIdentity | None:
+        """Resolve a registered user's Web Chat token or detect a bootstrap token without burning invites."""
+
+        resolved_pair = self._identity.resolve_web_token_with_id(raw_token)
+        if resolved_pair is not None:
+            resolved_user, token_id = resolved_pair
+            normalized_token_id = str(token_id or "").strip()
+            if not normalized_token_id:
+                LOGGER.warning(
+                    "Refusing workspace token authentication with empty token_id. "
+                    "event=workspace_api_missing_source_token_id canonical_user_id=%s",
+                    resolved_user.user.canonical_user_id,
+                )
+                return None
+            return GatewayWebChatIdentity(
+                auth_kind="user",
+                canonical_user_id=resolved_user.user.canonical_user_id,
+                display_name=resolved_user.user.display_name,
+                credential_kind="user_token",
+                source_token_id=normalized_token_id,
+            )
+        expected = str(self._bootstrap_tokens.read() or "").strip()
+        if not expected or not hmac.compare_digest(
+            str(raw_token or "").encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
+            return None
+        return GatewayWebChatIdentity(
+            auth_kind="bootstrap",
+            canonical_user_id=self._settings.bootstrap_canonical_user_id,
+            display_name=self._settings.bootstrap_display_name,
+            credential_kind="bootstrap_token",
+        )
+
+    def is_workspace_token_active(
+        self,
+        canonical_user_id: str,
+        source_token_id: str,
+    ) -> bool:
+        """Read-only check that both the user and issuing Web Chat token remain active."""
+
+        normalized_token_id = str(source_token_id or "").strip()
+        if not normalized_token_id:
+            return False
+        # GatewayIdentityService.is_web_user_token_active checks resolve_user_by_id
+        # (active user + active team membership) and active unexpired token in one read-only pass.
+        return bool(
+            self._identity.is_web_user_token_active(
+                canonical_user_id, normalized_token_id
+            )
         )
 
     def issue_web_user_enrollment_token(
@@ -1590,6 +1648,20 @@ class WebsiteTranscriptApplication:
     def snapshot_cursor(self) -> str:
         return self._transcript.snapshot_cursor()
 
+    def event_cursor_for_sequence(
+        self,
+        event_sequence: int,
+        *,
+        reference_cursor: str | None = None,
+    ) -> str:
+        return self._transcript.event_cursor_for_sequence(
+            event_sequence,
+            reference_cursor=reference_cursor,
+        )
+
+    def cursor_sequence(self, cursor: str) -> int:
+        return self._transcript.cursor_sequence(cursor)
+
     def list_messages(
         self,
         *,
@@ -2223,6 +2295,7 @@ class WebsiteOperationsApplication:
         objectives = await self._operational_controls.list_objectives(
             session_key=context.session_key,
             route=self._route(context),
+            for_web=True,
         )
         return WebObjectiveListV1(
             objectives=tuple(

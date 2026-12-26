@@ -81,6 +81,14 @@ from assistant_gateway.interactive_apps.website_handlers.sites import (
 from assistant_gateway.interactive_apps.website_handlers.workspace import (
     WebsiteWorkspaceHandlers,
 )
+from assistant_gateway.interactive_apps.website_handlers.workspace_api import (
+    WebsiteWorkspaceApiHandlers,
+    workspace_error_middleware,
+)
+from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
+    WORKSPACE_API_PREFIX,
+    workspace_standing_middleware,
+)
 
 
 class InternalWebsiteInteractiveApp(BaseInteractiveApp):
@@ -202,6 +210,14 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
         )
         self.workspace.operations = operations.WebsiteWorkspaceHandlersOperations(
             _require_web_chat_session=self.access._require_web_chat_session
+        )
+        self.workspace_api = WebsiteWorkspaceApiHandlers(
+            application=application,
+            access=self.access,
+            config=config,
+            environment=environment,
+            runtime=runtime,
+            logger=logger,
         )
 
     @property
@@ -745,6 +761,15 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     ),
                 ]
             )
+        workspace_api_enabled = bool(
+            getattr(getattr(self.settings, "workspace_api", None), "enabled", False)
+        )
+        self._logger.info(
+            "External workspace API configured. "
+            "event=workspace_api_config_loaded enabled=%s",
+            workspace_api_enabled,
+        )
+        extra_routes.extend(self.workspace_api.routes(enabled=workspace_api_enabled))
         managed_skill_root = (
             self.environment.instance_root_path / "runtime" / "skill-installation"
         )
@@ -763,10 +788,23 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
             logger=self._logger,
         )
         app = service.build_app()
-        # Before every handler, so each /api/ request checks the person off the loop.
+        # JSON error envelope for /api/workspace/* only (browser /api/web-chat/* stays unchanged).
+        app.middlewares.append(workspace_error_middleware())
+        if workspace_api_enabled:
+            # Off-loop bearer + token standing check using its own request key (C12).
+            app.middlewares.append(workspace_standing_middleware(self.workspace_api.auth))
+        # Before every non-workspace /api/ handler, check browser sign-in off the loop.
         app.middlewares.append(
-            check_signed_in_person(self.access._session_person, self.application.identity.is_web_chat_user_active)
+            check_signed_in_person(
+                lambda req: (
+                    None
+                    if req.path.startswith(WORKSPACE_API_PREFIX)
+                    else self.access._session_person(req)
+                ),
+                self.application.identity.is_web_chat_user_active,
+            )
         )
+        app.on_shutdown.append(self.workspace_api.broker.close)
         app.on_cleanup.append(self.workspace.close)
         return app
 

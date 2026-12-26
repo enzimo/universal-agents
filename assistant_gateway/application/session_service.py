@@ -66,6 +66,25 @@ class GatewaySessionService:
             owner_canonical_user_id=owner_canonical_user_id,
         )
 
+    def resolve_existing_session_readonly(
+        self,
+        *,
+        requested_session_key: str,
+        owner_canonical_user_id: str | None,
+        enforce_owner_scope: bool = True,
+    ) -> SessionRecord | None:
+        """Resolve an existing session strictly read-only without mutating gateway_sessions or channel pointers."""
+
+        existing = self._repository.resolve_session_reference(requested_session_key)
+        if existing is None:
+            return None
+        if enforce_owner_scope and not self._owner_allows_access(
+            existing,
+            owner_canonical_user_id,
+        ):
+            raise PermissionError("Session not found.")
+        return existing
+
     def resolve_session(
         self,
         *,

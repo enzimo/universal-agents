@@ -533,6 +533,12 @@ class WebChatAttachmentSettings(BaseModel):
         return allowed
 
 
+class WorkspaceApiSettings(BaseModel):
+    """Settings for the optional bearer-authenticated /api/workspace/* API."""
+
+    enabled: bool = INTERACTIVE_APP_DEFAULTS.internal_website_workspace_api_enabled.value
+
+
 class InternalWebsiteAppSettings(BaseModel):
     enabled: bool = INTERACTIVE_APP_DEFAULTS.internal_website_enabled.value
     bind_host: str = INTERACTIVE_APP_DEFAULTS.internal_website_bind_host.value
@@ -552,6 +558,9 @@ class InternalWebsiteAppSettings(BaseModel):
     )
     attachments: WebChatAttachmentSettings = Field(
         default_factory=WebChatAttachmentSettings
+    )
+    workspace_api: WorkspaceApiSettings = Field(
+        default_factory=WorkspaceApiSettings
     )
 
     @field_validator("bind_host", mode="before")

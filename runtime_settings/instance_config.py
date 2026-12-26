@@ -1154,6 +1154,8 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.max_file_bytes": "Maximum accepted Web Chat attachment size in bytes.",
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.retention_days": "Days the gateway keeps a file people send in any chat app (state/uploads and its record) before deleting it; 0 keeps them. Administrators can also change it in Settings > Team.",
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.allowed_kinds": "Attachment kinds accepted by Web Chat.",
+    "interactive_apps.plugins.builtin.internal_website.settings.workspace_api": "Optional external workspace API (/api/workspace/*) settings.",
+    "interactive_apps.plugins.builtin.internal_website.settings.workspace_api.enabled": "Enable the bearer-authenticated /api/workspace/* API (including Inbox decisions) for an external workspace server; off by default. See docs/workspace-api.md.",
     "interactive_apps.plugins.builtin.telegram.settings": "Telegram app settings.",
     "interactive_apps.plugins.builtin.discord.settings": "Discord app settings.",
     "interactive_apps.plugins.builtin.whatsapp.settings": "WhatsApp app settings.",
