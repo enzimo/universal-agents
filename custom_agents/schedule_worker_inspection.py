@@ -8,6 +8,7 @@ from access_control.schedule_execution_identity import (
     bound_execution_inspection_payload,
     execution_changes,
 )
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.agent_instantiation_service import (
     AgentInstantiationService,
     current_worker_limits,
@@ -145,10 +146,29 @@ def _execution_inspection(
     schedule: ScheduledMessage,
     *,
     withhold_prior_owner: bool = False,
+    withhold_current_owner: bool = False,
 ) -> dict[str, Any]:
     """Compare the saved execution snapshot with the current schedule for review."""
+    if withhold_current_owner:
+        # Worker custody belongs to a previous owner after the schedule was reassigned:
+        # report only that the owner changed without exposing the new owner's values.
+        return {
+            "status": "changed",
+            "recorded_at_utc": None,
+            "changes": {
+                "requires_review": True,
+                "saved_record_available": False,
+                "owner_changed": True,
+                "changed_fields": ["owner"],
+            },
+        }
     records = agent.stores.schedule_store.worker_records
     pending = records.get_pending_schedule(binding.schedule_id, binding.team_id)
+    same_pending_owner = (
+        pending is not None
+        and owner_canonical_user_id_for_schedule(pending)
+        == owner_canonical_user_id_for_schedule(schedule)
+    )
     effective_schedule = (
         schedule.model_copy(
             update={
@@ -158,7 +178,7 @@ def _execution_inspection(
                 "payload_meta": pending.payload_meta,
             }
         )
-        if pending is not None
+        if pending is not None and same_pending_owner
         else schedule
     )
     record = records.get_execution_record(binding.schedule_id, binding.team_id)
@@ -205,21 +225,31 @@ def _repair_plan(
 ) -> tuple[str, dict[str, Any] | None]:
     """Instructions for the current blocker plus a ready re-save when it applies."""
     blocker = shown_block_reason(binding.blocked_reason) or reason
-    if definition.get("status") == "changed":
+    definition_changed = definition.get("status") == "changed"
+    execution_changed = execution.get("status") == "changed"
+    if definition_changed:
         blocker = AGENT_DEFINITION_CHANGED
-    elif execution.get("status") == "changed":
+    elif execution_changed:
         blocker = SCHEDULE_EXECUTION_CHANGED
     elif blocker in {SCHEDULE_EXECUTION_CHANGED, SCHEDULE_LAUNCH_INTENT_CHANGED}:
         return (
-            "The schedule matches its saved worker policy now; the recorded block "
-            "clears on the next scheduler scan with no re-save needed.",
+            "The schedule matches its saved worker policy now, so no re-save is "
+            "needed and the leftover block does not stop the next run; it clears "
+            "when a due run next starts a worker.",
             None,
         )
     if blocker not in RESAVE_REPAIR_REASONS:
         return repair_instructions(blocker), None
     if not agent.is_team_lead:
         return "Ask TeamLead to inspect and repair this schedule.", None
-    return repair_instructions(blocker), {
+    instructions = repair_instructions(blocker)
+    if definition_changed and execution_changed:
+        instructions += (
+            " The schedule's own task, owner, target or delivery changed too; "
+            "show execution.changes and get agreement to both before calling "
+            "configure_scheduled_worker, because re-saving accepts both."
+        )
+    return instructions, {
         "tool": "configure_scheduled_worker",
         "schedule_id": binding.schedule_id,
         "target_agent_type": binding.target_agent_type,
@@ -324,15 +354,23 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
 
     if not supports_local_worker(schedule):
         return _protected_schedule_inspection(schedule)
-    # Look up the team's binding without filtering by owner_id: owned_schedule()
-    # (or worker custody) has already confirmed the current owner, and a binding
-    # held by a prior owner must still surface its real revision, block reason,
-    # suggested_refresh, and owner_changed flag while withholding prior-owner details.
+    # Look up the team's binding without filtering by owner_id: on TeamLead's path,
+    # owned_schedule() already verified that schedule belongs to person_id, so a
+    # binding held by a prior owner must still surface its real revision, block
+    # reason, suggested_refresh, and owner_changed while withholding prior-owner
+    # details. On the worker custody path, the schedule's current owner may have
+    # changed since the occurrence started, so compare current_schedule_owner too.
     binding = records.get_binding(schedule_id, team_id=agent.team_id)
-    owner_changed = bool(
+    current_schedule_owner = owner_canonical_user_id_for_schedule(schedule)
+    prior_owner_binding = bool(
         binding is not None
         and person_id
         and binding.owner_canonical_user_id != person_id
+    )
+    reassigned_away_from_viewer = bool(
+        person_id
+        and current_schedule_owner
+        and current_schedule_owner != person_id
     )
     eligibility = _eligibility_diagnostics(
         agent, binding.target_agent_type if binding else schedule.claim_named_agent_type
@@ -399,7 +437,11 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         rules, reason = None, str(exc)
     definition = _definition_inspection(agent, binding)
     execution = _execution_inspection(
-        agent, binding, schedule, withhold_prior_owner=owner_changed
+        agent,
+        binding,
+        schedule,
+        withhold_prior_owner=prior_owner_binding,
+        withhold_current_owner=reassigned_away_from_viewer,
     )
     instructions, suggested_refresh = _repair_plan(
         agent, binding, definition, execution, reason
@@ -416,7 +458,7 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         else None
     )
     latest = records.latest_occurrence(schedule_id, agent.team_id)
-    if owner_changed:
+    if prior_owner_binding or reassigned_away_from_viewer:
         if launch is not None and launch.owner_canonical_user_id != person_id:
             launch = None
         if latest is not None and latest.owner_canonical_user_id != person_id:

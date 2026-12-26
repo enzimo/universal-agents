@@ -57,8 +57,10 @@ reason; read it before acting. For `agent_definition_changed_review_required`:
    or before default tools replaced tool groups); show the current definition
    instead.
 2. Show the owner the differences and ask whether the schedule should run with the
-   new definition. The owner was already told the schedule is stuck; do this in
-   their conversation.
+   new definition. If `execution.status` is also `changed`, show
+   `execution.changes` too and get agreement to both before re-saving, because
+   re-saving accepts both. The owner was already told the schedule is stuck; do
+   this in their conversation.
 3. After the owner agrees, call `configure_scheduled_worker` with the values in
    `suggested_refresh`. Leave `worker_policy_json` empty to keep the saved startup
    settings; `"{}"` resets them to defaults.
@@ -90,7 +92,8 @@ For `schedule_execution_changed_review_required`:
 3. After the owner confirms, call `configure_scheduled_worker` with the values
    in `suggested_refresh` (leave `worker_policy_json` empty to keep the saved
    startup settings). If `execution.status` is already `current`, no re-save is
-   needed; the block clears on the next scheduler scan.
+   needed and the leftover block does not stop the next run; it clears when a
+   due run next starts a worker.
 
 The local scheduler keeps working while the lead is busy or paused. It checks the
 local worker registry; a remote NATS responder does not satisfy a local schedule.

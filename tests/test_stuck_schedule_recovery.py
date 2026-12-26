@@ -375,12 +375,22 @@ async def test_inspect_scheduled_worker_exposes_execution_diffs_fallback_and_sta
     store = lead.stores.schedule_store
     records = bindings(lead)
 
-    # C08: binding carries stale SCHEDULE_EXECUTION_CHANGED while schedule matches current digest.
+    # C08 + C15: binding carries stale SCHEDULE_EXECUTION_CHANGED while schedule matches current
+    # digest, including when the next run is not due yet.
+    future_sched = store.get_scheduled_message("job")
+    original_due = future_sched.next_fire_at
+    future_sched.next_fire_at = (utc_now() + timedelta(days=5)).isoformat()
+    store.add(future_sched)
     records.mark_blocked("job", lead.team_id, SCHEDULE_EXECUTION_CHANGED)
+    await ScheduleWorkerController(lead).reconcile()
+    assert not lead.starts
     stale_view = inspect_schedule_worker(lead, "job")
     assert stale_view["execution"]["status"] == "current"
     assert stale_view["suggested_refresh"] is None
-    assert "next scheduler scan" in stale_view["repair_instructions"]
+    assert "does not stop the next run" in stale_view["repair_instructions"]
+    assert "due run next starts a worker" in stale_view["repair_instructions"]
+    future_sched.next_fire_at = original_due
+    store.add(future_sched)
     records.mark_blocked("job", lead.team_id, None)
 
     # Mutate task, delivery, and response_route outside an authorized path.
@@ -597,6 +607,162 @@ def test_pending_retarget_behind_active_claim_does_not_false_flag_execution_chan
     inspection = inspect_schedule_worker(lead, "job")
     assert inspection["execution"]["status"] == "current"
     assert inspection["execution"]["changes"]["requires_review"] is False
+
+
+def test_pending_retarget_followed_by_owner_change_does_not_leak_prior_owner(lead):
+    """C16(2): queued retarget from old owner never leaks old owner/delivery_ref to new owner."""
+    import json
+
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from tests.task_work_support import bind_task
+    from tests.test_schedule_worker_service import owner_context
+
+    store = lead.stores.schedule_store
+    lead.task_manager.add_task(
+        Task(
+            task_id="req_old_pending",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Configure with prior owner",
+        ),
+        MessageHeader(),
+        MessageMeta(gateway_context=owner_context("usr_old_pending", team_id="team")),
+        owner_person_id="usr_old_pending",
+    )
+    lead.task_manager.update_main_task_state(
+        "req_old_pending", ProgressState.IN_PROGRESS, utc_now().isoformat()
+    )
+    bind_task("req_old_pending")
+    sched = store.get_scheduled_message("job")
+    sched.payload_meta.gateway_context.canonical_user_id = "usr_old_pending"
+    sched.payload_meta.gateway_context.delivery_ref = "dr_" + "O" * 43
+    sched.payload.problem_statement = "Old owner secret pending text"
+    store.add(sched)
+    configure(lead, activate_schedule=True)
+
+    claim = store.claim_next_due(
+        claimer_agent_id="worker-1",
+        claimer_named_agent_type="Worker",
+        claimer_team_id=lead.team_id,
+    )
+    assert claim is not None
+    assert configure(lead, target_agent_type="Replacement", expected_revision=1)["pending_current_claim"]
+
+    # Owner changes while the pending retarget is still queued.
+    reassigned = store.get_scheduled_message("job")
+    reassigned.payload_meta.gateway_context.canonical_user_id = "usr_new_pending"
+    reassigned.payload_meta.gateway_context.delivery_ref = "dr_" + "M" * 43
+    reassigned.payload.problem_statement = "New owner text"
+    store.add(reassigned)
+
+    lead.task_manager.add_task(
+        Task(
+            task_id="req_new_pending",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Inspect as new owner",
+        ),
+        MessageHeader(),
+        MessageMeta(gateway_context=owner_context("usr_new_pending", team_id="team")),
+        owner_person_id="usr_new_pending",
+    )
+    lead.task_manager.update_main_task_state(
+        "req_new_pending", ProgressState.IN_PROGRESS, utc_now().isoformat()
+    )
+    bind_task("req_new_pending")
+
+    inspection = inspect_schedule_worker(lead, "job")
+    changes = inspection["execution"]["changes"]
+    assert inspection["execution"]["status"] == "changed"
+    assert changes["owner_changed"] is True
+    assert changes["owner_after"] == "usr_new_pending"
+    assert changes["delivery_after"]["delivery_ref"] == "dr_" + "M" * 43
+    assert changes["owner_before"] is None
+    assert changes["delivery_before"] is None
+    dumped = json.dumps(inspection)
+    assert "usr_old_pending" not in dumped
+    assert ("dr_" + "O" * 43) not in dumped
+    assert "Old owner secret pending text" not in dumped
+
+
+def test_worker_custody_inspection_after_owner_reassignment_withholds_new_owner_details(
+    lead, monkeypatch
+):
+    """C16(1): a worker holding a previous owner's occurrence sees no new-owner details."""
+    import json
+    from types import SimpleNamespace
+
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+
+    store = lead.stores.schedule_store
+    configure(lead)
+    reassigned = store.get_scheduled_message("job")
+    reassigned.payload_meta.gateway_context.canonical_user_id = "usr_new_secret_owner"
+    reassigned.payload_meta.gateway_context.delivery_ref = "dr_" + "Z" * 43
+    reassigned.payload.problem_statement = "New owner confidential instructions"
+    store.add(reassigned)
+
+    # Simulate a worker still running an occurrence owned by the previous owner ("owner").
+    worker = SimpleNamespace(
+        **{
+            **vars(lead),
+            "id": "worker-old-1",
+            "named_agent_type": "Worker",
+            "is_team_lead": False,
+        }
+    )
+    occ = ScheduleOccurrenceV1(
+        occurrence_id="occ_old_owner",
+        schedule_id="job",
+        due_at=reassigned.next_fire_at,
+        task_id="request",
+        team_id=lead.team_id,
+        owner_canonical_user_id="owner",
+        named_agent_type="Worker",
+        execution_digest="a" * 64,
+        agent_id="worker-old-1",
+        claim_token="claim-1",
+        state="admitted",
+    )
+    monkeypatch.setattr(store.worker_records, "for_task", lambda task_id, team_id: occ)
+
+    inspection = inspect_schedule_worker(worker, "job")
+    assert inspection["execution"] == {
+        "status": "changed",
+        "recorded_at_utc": None,
+        "changes": {
+            "requires_review": True,
+            "saved_record_available": False,
+            "owner_changed": True,
+            "changed_fields": ["owner"],
+        },
+    }
+    dumped = json.dumps(inspection)
+    assert "usr_new_secret_owner" not in dumped
+    assert "New owner confidential instructions" not in dumped
+    assert ("dr_" + "Z" * 43) not in dumped
+
+
+def test_combined_definition_and_execution_change_guidance_names_both(lead):
+    """C17: when both team definition and task change, repair_instructions points at both diffs."""
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from tests.test_schedule_worker_service import edit_declared
+
+    configure(lead)
+    edit_declared(lead, "Worker", own_prompt="Updated team worker prompt.")
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
+    schedule.payload.problem_statement = "Updated scheduled task instructions."
+    lead.stores.schedule_store.add(schedule)
+
+    inspection = inspect_schedule_worker(lead, "job")
+    assert inspection["definition"]["status"] == "changed"
+    assert inspection["execution"]["status"] == "changed"
+    assert "definition.changes" in inspection["repair_instructions"]
+    assert "execution.changes" in inspection["repair_instructions"]
+    assert "accepts both" in inspection["repair_instructions"]
+    assert inspection["suggested_refresh"] is not None
 
 
 def _refresh_with(lead, *, owner_id: str | None = None, delivery_ref: str | None = None, **gateway_fields):
