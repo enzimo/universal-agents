@@ -8370,6 +8370,18 @@ loss", and what the NATS login needs in the Docker guide's "Message host trust".
   watch's stays 5 minutes after its client stops answering, as nats-py sets it. nats-py's
   listings kept theirs 5 minutes too, so a burst of listings could reach the stream's
   consumer limit.
+
+  Watch teardown preserves cancellation through three invariants. Every caller that
+  iterates `watch_keys`, `StateRecords.watch`, or `StateRecords.watch_revisions` wraps
+  the async generator in `contextlib.aclosing(...)` so breaking out or cancelling runs
+  generator cleanup immediately instead of deferring it to garbage collection. In watch
+  retry loops, each `except Exception:` block calls `reraise_if_cancelling(...)` first,
+  before mutating state, detaching connections, or sleeping to retry, so a teardown error
+  raised while `current_task().cancelling() > 0` never replaces `asyncio.CancelledError`.
+  Finally, `_unsubscribe` logs and suppresses unexpected teardown errors while cancelling
+  (`event=bucket_read_unsubscribe_failed_on_cancel`) and always cancels nats-py's
+  ordered-consumer heartbeat and flow-control tasks (`_hbtask`, `_fctask`) in a `finally:`
+  block so failed unsubscribes cannot leak background tasks or reset orphan consumers.
 - **Private files** (`private_files`): keys, the bundle and kept records are written
   whole (a temporary file, flushed, then published and the folder flushed), 0600, in
   folders that are 0700 at every level.

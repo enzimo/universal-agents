@@ -37,6 +37,7 @@ from custom_messages.contracts.access_v2 import AccessLevel
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import VerifiedRecord, fresh as record_is_fresh
 from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.schema_setup import begin_schema_setup
@@ -795,24 +796,33 @@ class RemoteBlockListWatcher:
                     await asyncio.wait_for(stop.wait(), timeout=self._retry_delay)
                 continue
             try:
-                async for key, raw in records.watch("block_list", self._team_id, team=self._team_id):
-                    if stop.is_set():
-                        return
-                    if key != self._team_id or raw is None:
-                        continue
-                    try:
-                        self._state.ingest_bytes(raw, now=self._clock())
-                    except FrameRefused as refused:
-                        self._logger.warning(
-                            "Refused invalid team block_list update. "
-                            "event=remote_block_list_update_refused team=%s code=%s at=%s",
-                            self._team_id,
-                            refused.code,
-                            refused.at,
-                        )
+                async with contextlib.aclosing(
+                    records.watch("block_list", self._team_id, team=self._team_id)
+                ) as changes:
+                    async for key, raw in changes:
+                        if stop.is_set():
+                            return
+                        if key != self._team_id or raw is None:
+                            continue
+                        try:
+                            self._state.ingest_bytes(raw, now=self._clock())
+                        except FrameRefused as refused:
+                            self._logger.warning(
+                                "Refused invalid team block_list update. "
+                                "event=remote_block_list_update_refused team=%s code=%s at=%s",
+                                self._team_id,
+                                refused.code,
+                                refused.at,
+                            )
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                reraise_if_cancelling(
+                    error,
+                    logger=self._logger,
+                    event="remote_block_list_watch_cancelled_with_error",
+                    context=f"team={self._team_id}",
+                )
                 self._logger.warning(
                     "Block list watch disconnected; retrying. "
                     "event=remote_block_list_watch_retrying team=%s error=%s",
