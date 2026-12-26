@@ -1351,16 +1351,18 @@ def _resolve_deferred_decision_links_in_tx(
                     matched_same_conv = arow
 
         if matched_same_conv is not None:
-            # Prefer a newer matching assertion on the same topic as the conversation's own match
-            # (handling interleaved conversations on one topic) without jumping to another topic.
+            # Prefer a newer matching assertion on the same topic AND key as the conversation's own
+            # match (handling interleaved conversations on one timeline) without jumping to another
+            # topic or cancelling a different decision key on the same topic.
             same_conv_tid = matched_same_conv["topic_id"]
+            same_conv_key = matched_same_conv["decision_key"]
             matched_on_same_conv_topic = None
             for arow in assert_entries:
                 if arow["decision_id"] == did:
                     continue
                 if _order_key(arow) >= dord:
                     break
-                if arow["topic_id"] != same_conv_tid:
+                if arow["topic_id"] != same_conv_tid or arow["decision_key"] != same_conv_key:
                     continue
                 if _deferred_target_matches_assertion(frag, arow["decision_key"], arow["decision_text"]):
                     matched_on_same_conv_topic = arow

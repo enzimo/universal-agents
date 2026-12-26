@@ -68,11 +68,14 @@ _LOGIN_CONTEXT_RE = re.compile(
 # followed within 2 words by a topic noun or preceded by 'after'/'before', or 'open'/'edit'/'view'
 # stands directly before the pair.
 _LOGIN_PROXIMITY_WORD_RE = re.compile(
-    r"(?i)\b(?:log[ \t]+in|(?<!/)login(?!\s*/)|sign[ \t]*in|connect(?:ing)?|auth(?:enticat(?:e|ion))?|credentials?|creds?|ssh|sudo|basic[ \t]+auth|username/password|user/pass)\b"
+    r"(?i)\b(?:log(?:ged|ging)?[ \t]+in|(?<!/)logins?(?!\s*/)|sign(?:ed|ing)?[ \t]*in|"
+    r"connect(?:ing)?|auth(?:enticat(?:e|ion))?|credentials?|creds?|ssh|sudo|"
+    r"basic[ \t]+auth|username/password|user/pass)\b"
 )
 _LOGIN_PRECEDED_BY_TEMPORAL_RE = re.compile(r"(?i)\b(?:after|before)[ \t]+(?:the[ \t]+)?$")
 _LOGIN_FOLLOWED_BY_TOPIC_NOUN_RE = re.compile(
-    r"(?i)^(?:[ \t]+[A-Za-z0-9_-]{1,32})?[ \t]+"
+    r"(?i)^(?![ \t]+(?:to|into|in|on|onto|at|as|with|using|via|for|of|from)\b)"
+    r"(?:[ \t]+[A-Za-z0-9_-]{1,32})?[ \t]+"
     r"(?:events?|history|failures?|attempts?|pages?|forms?|flows?|bugs?|branch(?:es)?|"
     r"emails?|keys?|logs?|metrics?|alerts?|audits?|polic(?:y|ies)|settings?|config|"
     r"screens?|modals?|buttons?|banners?|errors?|ui|ux|service|module|handler|middleware|"

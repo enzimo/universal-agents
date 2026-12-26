@@ -4341,6 +4341,95 @@ def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_a
         assert [d.decision_text for d in il_decs if d.status == "active"] == [], mode_il
         assert any(d.status == "retracted" and "adyen" in d.decision_text.casefold() for d in il_decs), mode_il
 
+    # 21. Interleaved conversations on the SAME topic with DIFFERENT decision keys (payments vs invoices):
+    # dropping or replacing Conv A's choice in a consolidate_owner sweep affects only payments, never invoices.
+    for kind_k, conv_a1, conv_b1, conv_a2, exp_active_by_key in (
+        (
+            "drop_own_key",
+            "topic: Billing Engine\nUse Adyen for payments.",
+            "topic: Billing Engine\nUse Adyen for invoices.",
+            "topic: Billing Engine\nLet's drop Adyen.",
+            {"invoices": "Use Adyen for invoices"},
+        ),
+        (
+            "replace_own_key",
+            "topic: Billing Engine\nUse Stripe for payments.",
+            "topic: Billing Engine\nUse Stripe for invoices.",
+            "topic: Billing Engine\nUse Adyen instead of Stripe.",
+            {"invoices": "Use Stripe for invoices", "payments": "Use Adyen"},
+        ),
+    ):
+        owner_sk = f"tina_same_topic_diff_key_{kind_k}"
+        c_a = f"conv_sk_a_{kind_k}"
+        c_b = f"conv_sk_b_{kind_k}"
+        conv_repo.ensure_thread(
+            conversation_id=c_a,
+            team_id=TEAM,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner_sk,
+            requester_id=owner_sk,
+            root_task_id=f"{c_a}_t1",
+            subject_preview="Billing Engine",
+            owner_canonical_user_id=owner_sk,
+        )
+        conv_repo.ensure_thread(
+            conversation_id=c_b,
+            team_id=TEAM,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner_sk,
+            requester_id=owner_sk,
+            root_task_id=f"{c_b}_t1",
+            subject_preview="Billing Engine",
+            owner_canonical_user_id=owner_sk,
+        )
+        for cid_k, t_i, prev_tid, t_txt, t_off in (
+            (c_a, 1, None, conv_a1, -30.0),
+            (c_b, 1, None, conv_b1, -20.0),
+            (c_a, 2, f"{c_a}_t1", conv_a2, -10.0),
+        ):
+            tid_k = f"{cid_k}_t{t_i}"
+            conv_repo.append_turn(
+                conversation_id=cid_k,
+                task_id=tid_k,
+                followup_to_task_id=prev_tid,
+                owner_agent_id="lead_1",
+                owner_named_agent_type="TeamArchitect",
+                requester_name=owner_sk,
+                requester_id=owner_sk,
+                requester_type="user_req",
+                correlation_id=f"corr_{tid_k}",
+                problem_text=t_txt,
+                task_status="completed",
+                owner_canonical_user_id=owner_sk,
+            )
+            conv_repo.update_turn_completion(
+                task_id=tid_k,
+                task_status="completed",
+                final_answer_text="Done.",
+                turn_summary_text="Done.",
+                external_content_tainted=False,
+                origin_class="person",
+            )
+            with conv_repo._write() as conn:
+                b = conv_repo._dialect.bind
+                conn.execute(
+                    f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                    (_iso(t_off), _iso(t_off), tid_k),
+                )
+                conn.commit()
+        runtime.consolidate_owner(team_id=TEAM, owner_scope_key=owner_sk, now_utc=_iso(0.0))
+        t_sk = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_sk, slug="billing-engine")
+        assert t_sk is not None
+        sk_decs = repo.list_decisions(
+            team_id=TEAM, owner_scope_key=owner_sk, topic_id=t_sk.topic_id, statement_kinds=("assert",)
+        )
+        actual_active_by_key = {d.decision_key: d.decision_text for d in sk_decs if d.status == "active"}
+        assert actual_active_by_key == exp_active_by_key, kind_k
+
 
 def test_newest_kept_caps_over_500_topics_and_snapshot_read_on_sqlite_and_postgres(
     storage_settings: StorageSettings,
