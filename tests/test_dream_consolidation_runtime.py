@@ -940,6 +940,12 @@ def test_ephemeral_chatter_and_specialist_turns_do_not_starve_queue_postgres(tmp
         ("Ok, drop Postgres.", None, set(), 1),
         ("We are no longer using Postgres.", None, set(), 1),
         ("We decided to stop using Postgres.", None, set(), 1),
+        ("We're dropping Postgres.", None, set(), 1),
+        ("We are dropping Postgres.", None, set(), 1),
+        ("We have decided to drop Postgres.", None, set(), 1),
+        ("We're cancelling Postgres.", None, set(), 1),
+        ("We're not dropping Postgres.", "Use Postgres for database", set(), 0),
+        ("We are not dropping Postgres.", "Use Postgres for database", set(), 0),
     ],
 )
 def test_decision_extraction_table_driven_questions_negations_reverts_and_switches(
@@ -1040,6 +1046,12 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
         "words888",
         "proddbpw999",
         "toksec99",
+        "prodpass11",
+        "stagepass22",
+        "oldpass33",
+        "passdb44",
+        "swordpw55",
+        "actok99",
     )
 
     _seed_raw_turns(
@@ -1066,6 +1078,8 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
                     "topic: Deploy Pipeline\n"
                     "DB_PASSWORD=swordfish1 MYSQL_ROOT_PASSWORD=rootpw77 OPENAI_API_KEY=abckeyplain\n"
                     "DB_PASS=dbpass88 PGPASSWORD=pgpw111 psql -h db\n"
+                    "DB_PASS_PROD=prodpass11 MYSQL_PASS_STAGING: stagepass22 DB_PASS_OLD=oldpass33 PASS_DB=passdb44\n"
+                    "pw swordpw55 and access_tokens: actok99\n"
                     "dbpassword=dbpw222 password1=pwone666\n"
                     "passwords: pwlist333\n"
                     "secrets: seclist444\n"
@@ -1622,7 +1636,8 @@ def test_same_batch_merge_taint_block_partial_cleanup_and_merge_resilience(
     settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "merge_lifecycle.db")
     runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
 
-    # 1. Same-batch merge: topics created AND merged in ONE single conversation/pass!
+    # 1. Same-batch merge: topics created AND merged in ONE single conversation/pass,
+    # including when the merge instruction's OWN turn first creates the target or source topic!
     _seed_raw_turns(
         settings,
         art_dir,
@@ -1640,7 +1655,74 @@ def test_same_batch_merge_taint_block_partial_cleanup_and_merge_resilience(
     active_a = {t.slug: t for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)}
     assert "beta-store" in active_a and "alpha-db" not in active_a
 
-    # 2. Merge resilience under expired time budget AND transient merge error retry!
+    # Turn 2 creates the target topic AND merges Turn 1's topic into it in the same transaction.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="frank_self_create",
+        conversation_id="conv_self_create_target",
+        turns=[
+            {"problem_text": "topic: Old Cache\nOld cache notes."},
+            {"problem_text": "topic: New Cache\nMerge topic old-cache into new-cache."},
+        ],
+        base_offset_hours=-38.0,
+    )
+    r_sc = runtime.consolidate_owner(team_id=TEAM, owner_scope_key="frank_self_create", now_utc=_iso(-34))
+    assert r_sc.topics_merged == 1
+    frank_slugs = {t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key="frank_self_create")}
+    assert "new-cache" in frank_slugs and "old-cache" not in frank_slugs
+
+    # Turn 2 creates the source topic AND merges it into Turn 1's target topic in the same transaction.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="frank_self_src",
+        conversation_id="conv_self_create_source",
+        turns=[
+            {"problem_text": "topic: Target Hub\nTarget hub notes."},
+            {"problem_text": "topic: Source Hub\nMerge topic source-hub into target-hub."},
+        ],
+        base_offset_hours=-37.0,
+    )
+    r_ss = runtime.consolidate_owner(team_id=TEAM, owner_scope_key="frank_self_src", now_utc=_iso(-33))
+    assert r_ss.topics_merged == 1
+    frank_src_slugs = {t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key="frank_self_src")}
+    assert "target-hub" in frank_src_slugs and "source-hub" not in frank_src_slugs
+
+    # Strict chronological turn order: Turn 2 asserts Redis and merges; Turn 3 retracts Redis -> Redis is retracted!
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="grace_order",
+        conversation_id="conv_grace_order",
+        turns=[
+            {"problem_text": "topic: Old Cache\nInitial legacy cache."},
+            {"problem_text": "topic: New Cache\nUse Redis for the store. Merge topic old-cache into new-cache."},
+            {"problem_text": "topic: New Cache\nDrop Redis."},
+        ],
+        base_offset_hours=-36.0,
+    )
+    r_ord = runtime.consolidate_owner(team_id=TEAM, owner_scope_key="grace_order", now_utc=_iso(-32))
+    assert r_ord.topics_merged == 1
+    grace_topics = {t.slug: t for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key="grace_order")}
+    assert "new-cache" in grace_topics and "old-cache" not in grace_topics
+    grace_active = dream_repo.list_decisions(
+        team_id=TEAM,
+        owner_scope_key="grace_order",
+        topic_id=grace_topics["new-cache"].topic_id,
+        statuses=("active",),
+        statement_kinds=("assert",),
+    )
+    assert grace_active == []
+    grace_retracts = dream_repo.list_decisions(
+        team_id=TEAM,
+        owner_scope_key="grace_order",
+        topic_id=grace_topics["new-cache"].topic_id,
+        statement_kinds=("retract",),
+    )
+    assert len(grace_retracts) == 1
+
+    # 2. Merge resilience when time budget expires BEFORE the second topic is stored AND transient merge retry!
     import time as _time
 
     _seed_raw_turns(
@@ -1660,20 +1742,29 @@ def test_same_batch_merge_taint_block_partial_cleanup_and_merge_resilience(
 
     def _slow_commit(*args: Any, **kwargs: Any) -> Any:
         commit_calls["n"] += 1
-        if commit_calls["n"] == 2:
+        if commit_calls["n"] == 1:
             _time.sleep(0.08)
         return orig_commit(*args, **kwargs)
 
     monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", _slow_commit)
-    r_slow = runtime.consolidate_owner(
-        team_id=TEAM, owner_scope_key="dave_budget", max_seconds=0.05, now_utc=_iso(-25)
+    r_slow1 = runtime.consolidate_owner(
+        team_id=TEAM, owner_scope_key="dave_budget", max_seconds=0.05, now_utc=_iso(-26)
     )
     monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", orig_commit)
-    assert r_slow.topics_merged == 1
+    # Budget ended right after committing Old Cache -> directive turn 3 MUST stay unmarked!
+    assert r_slow1.truncated_by_budget is True
+    assert r_slow1.topics_merged == 0
+    dave_t3 = conv_store.get_conversation_turns(conversation_id="conv_dave_slow", start_turn=3, limit=5)[0]
+    assert dave_t3["dream_consolidated_at_utc"] is None
+    # Next pass commits New Cache + directive turn and completes the merge cleanly!
+    r_slow2 = runtime.consolidate_owner(
+        team_id=TEAM, owner_scope_key="dave_budget", now_utc=_iso(-25)
+    )
+    assert r_slow2.topics_merged == 1
     dave_slugs = {t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key="dave_budget")}
     assert "new-cache" in dave_slugs and "old-cache" not in dave_slugs
 
-    # Transient merge failure leaves the directive turn unmarked so the next sweep retries and merges!
+    # Transient merge failure inside the transaction rolls back BOTH the merge and the directive turn mark!
     _seed_raw_turns(
         settings,
         art_dir,
@@ -1686,16 +1777,16 @@ def test_same_batch_merge_taint_block_partial_cleanup_and_merge_resilience(
         ],
         base_offset_hours=-20.0,
     )
-    orig_merge = dream_repo.merge_topics
+    orig_merge_tx = dream_repo._merge_topics_in_tx
     merge_attempts = {"n": 0}
 
-    def _flaky_merge(*args: Any, **kwargs: Any) -> Any:
+    def _flaky_merge_tx(*args: Any, **kwargs: Any) -> Any:
         merge_attempts["n"] += 1
         if merge_attempts["n"] == 1:
             raise RuntimeError("transient db blip during merge")
-        return orig_merge(*args, **kwargs)
+        return orig_merge_tx(*args, **kwargs)
 
-    monkeypatch.setattr(dream_repo, "merge_topics", _flaky_merge)
+    monkeypatch.setattr(dream_repo, "_merge_topics_in_tx", _flaky_merge_tx)
     r_fail = runtime.consolidate_owner(team_id=TEAM, owner_scope_key="erin_retry", now_utc=_iso(-15))
     assert r_fail.topics_merged == 0
     # Turn 3 (directive turn) MUST still be unmarked so the next sweep retries it!
@@ -1703,7 +1794,7 @@ def test_same_batch_merge_taint_block_partial_cleanup_and_merge_resilience(
     assert t3["dream_consolidated_at_utc"] is None
 
     r_retry = runtime.consolidate_owner(team_id=TEAM, owner_scope_key="erin_retry", now_utc=_iso(-10))
-    monkeypatch.setattr(dream_repo, "merge_topics", orig_merge)
+    monkeypatch.setattr(dream_repo, "_merge_topics_in_tx", orig_merge_tx)
     assert r_retry.topics_merged == 1
     erin_slugs = {t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key="erin_retry")}
     assert "dst-queue" in erin_slugs and "src-queue" not in erin_slugs
@@ -1930,9 +2021,29 @@ def test_explicit_topic_heading_never_hijacked_by_bm25_and_ordinary_words_preser
             },
         ],
     )
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_keep_plurals",
+        turns=[
+            {
+                "problem_text": (
+                    "topic: Token Metrics\n"
+                    "Total tokens: 5000 for the run. output tokens: 500. tokens are cheap."
+                )
+            },
+            {
+                "problem_text": (
+                    "topic: Token Metrics\n"
+                    "The passwords are hashed with argon2. Our secrets are stored in Vault."
+                )
+            },
+        ],
+    )
     runtime.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, now_utc=_iso(0))
     bob_topics = {t.slug: t for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=BOB)}
-    assert "secret-scanning" in bob_topics
+    assert {"secret-scanning", "token-metrics"}.issubset(bob_topics)
     ss_topic = bob_topics["secret-scanning"]
     assert "The secretary is Bob" in ss_topic.summary_text
     assert "Secret Santa budget is 50" in ss_topic.summary_text
@@ -1941,6 +2052,13 @@ def test_explicit_topic_heading_never_hijacked_by_bm25_and_ordinary_words_preser
     assert "Please pass data between services" in ss_topic.summary_text
     assert "Implement token refresh for the gateway" in ss_topic.summary_text
     assert "Pin numpy to 1.26" in ss_topic.summary_text
+    tm_topic = bob_topics["token-metrics"]
+    assert "Total tokens: 5000 for the run" in tm_topic.summary_text
+    assert "output tokens: 500" in tm_topic.summary_text
+    assert "tokens are cheap" in tm_topic.summary_text
+    assert "The passwords are hashed with argon2" in tm_topic.summary_text
+    assert "Our secrets are stored in Vault" in tm_topic.summary_text
+    assert "[REDACTED]" not in tm_topic.summary_text
     ss_decs = {
         d.decision_key: d.decision_text
         for d in dream_repo.list_decisions(

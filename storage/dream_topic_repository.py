@@ -335,6 +335,7 @@ class DreamEpisodeCommitResult:
     decision_ids: tuple[str, ...] = ()
     unmatched_retraction_ids: tuple[str, ...] = ()
     cue_count: int = 0
+    merged_count: int = 0
     layer2_invalidated: bool = False
     index_version: Optional[DreamIndexVersion] = None
 
@@ -2074,6 +2075,245 @@ class DreamTopicRepository(DualBackendStore):
             conn.commit()
         return _row_to_topic(updated) if updated is not None else None
 
+    def _merge_topics_in_tx(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        scope_kind: str,
+        owner_scope_key: str,
+        source_topic_id: str,
+        target_topic_id: str,
+        now_ts: str,
+    ) -> DreamTopicRecord:
+        """Execute topic merge inside an already-open write transaction holding canonical locks."""
+
+        b = self.dialect.bind
+        src_id, _ = _resolve_topic_id_in_tx(
+            conn,
+            self.dialect,
+            team_id=team_id,
+            scope_kind=scope_kind,
+            owner_scope_key=owner_scope_key,
+            topic_id=source_topic_id,
+        )
+        dst_id, _ = _resolve_topic_id_in_tx(
+            conn,
+            self.dialect,
+            team_id=team_id,
+            scope_kind=scope_kind,
+            owner_scope_key=owner_scope_key,
+            topic_id=target_topic_id,
+        )
+        if not src_id or not dst_id:
+            raise KeyError("Both source_topic_id and target_topic_id must exist.")
+        if src_id == dst_id:
+            raise DreamRedirectCycleError(f"Cannot merge topic {src_id!r} into itself.")
+
+        src = _row_to_topic(
+            conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (src_id,)).fetchone()
+        )
+        dst = _row_to_topic(
+            conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (dst_id,)).fetchone()
+        )
+
+        src_ep_row = conn.execute(
+            f"SELECT episode_id FROM dream_topic_episodes WHERE topic_id = {b} ORDER BY ended_at_utc DESC, episode_id DESC LIMIT 1",
+            (src_id,),
+        ).fetchone()
+        src_alias_episode_id = str(src_ep_row["episode_id"]) if src_ep_row is not None else None
+
+        conn.execute(
+            f"""
+            UPDATE dream_topic_threads
+            SET merged_into_topic_id = {b}, updated_at_utc = {b}
+            WHERE merged_into_topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+            """,
+            (dst_id, now_ts, src_id, team_id, scope_kind, owner_scope_key),
+        )
+        conn.execute(
+            f"""
+            UPDATE dream_topic_episodes
+            SET topic_id = {b}, topic_title = NULL, topic_slug = NULL, updated_at_utc = {b}
+            WHERE topic_id = {b}
+            """,
+            (dst_id, now_ts, src_id),
+        )
+        src_dec_keys = {
+            str(r["decision_key"])
+            for r in conn.execute(
+                f"SELECT DISTINCT decision_key FROM dream_topic_decisions WHERE topic_id = {b}",
+                (src_id,),
+            ).fetchall()
+        }
+        conn.execute(
+            f"UPDATE dream_topic_decisions SET topic_id = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
+            (dst_id, now_ts, src_id),
+        )
+        for dkey in sorted(src_dec_keys):
+            _recompute_decision_timeline_in_tx(
+                conn,
+                self.dialect,
+                topic_id=dst_id,
+                team_id=team_id,
+                scope_kind=scope_kind,
+                owner_scope_key=owner_scope_key,
+                decision_key=dkey,
+                now_ts=now_ts,
+            )
+        src_cues = conn.execute(
+            f"SELECT * FROM dream_topic_cues WHERE topic_id = {b}",
+            (src_id,),
+        ).fetchall()
+        for crow in src_cues:
+            exists = conn.execute(
+                f"""
+                SELECT 1 FROM dream_topic_cues
+                WHERE topic_id = {b} AND episode_id = {b}
+                  AND source_conversation_id = {b} AND source_turn_index = {b}
+                  AND cue_word = {b} AND origin = {b}
+                """,
+                (
+                    dst_id,
+                    crow["episode_id"],
+                    crow["source_conversation_id"],
+                    crow["source_turn_index"],
+                    crow["cue_word"],
+                    crow["origin"],
+                ),
+            ).fetchone()
+            if exists is None:
+                conn.execute(
+                    f"UPDATE dream_topic_cues SET topic_id = {b} WHERE cue_id = {b}",
+                    (dst_id, crow["cue_id"]),
+                )
+            else:
+                conn.execute(
+                    f"DELETE FROM dream_topic_cues WHERE cue_id = {b}",
+                    (crow["cue_id"],),
+                )
+        conn.execute(
+            f"UPDATE dream_tag_aliases SET topic_id = {b}, canonical_tag = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
+            (dst_id, dst.slug, now_ts, src_id),
+        )
+        if src.slug and dst.slug and src.slug != dst.slug and src_alias_episode_id:
+            conn.execute(
+                f"""
+                INSERT INTO dream_tag_aliases (
+                    team_id, scope_kind, owner_scope_key, alias_tag, canonical_tag,
+                    topic_id, episode_id, created_at_utc, updated_at_utc
+                ) VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b})
+                ON CONFLICT (team_id, scope_kind, owner_scope_key, alias_tag) DO UPDATE SET
+                    canonical_tag = EXCLUDED.canonical_tag,
+                    topic_id = EXCLUDED.topic_id,
+                    episode_id = CASE
+                        WHEN dream_tag_aliases.topic_id = EXCLUDED.topic_id
+                         AND dream_tag_aliases.episode_id IS NOT NULL
+                        THEN dream_tag_aliases.episode_id
+                        ELSE EXCLUDED.episode_id
+                    END,
+                    updated_at_utc = EXCLUDED.updated_at_utc
+                """,
+                (
+                    team_id,
+                    scope_kind,
+                    owner_scope_key,
+                    src.slug,
+                    dst.slug,
+                    dst_id,
+                    src_alias_episode_id,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+        conn.execute(
+            f"UPDATE dream_topic_edges SET src_topic_id = {b}, updated_at_utc = {b} WHERE src_topic_id = {b} AND dst_topic_id != {b}",
+            (dst_id, now_ts, src_id, dst_id),
+        )
+        conn.execute(
+            f"UPDATE dream_topic_edges SET dst_topic_id = {b}, updated_at_utc = {b} WHERE dst_topic_id = {b} AND src_topic_id != {b}",
+            (dst_id, now_ts, src_id, dst_id),
+        )
+        conn.execute(
+            f"DELETE FROM dream_topic_edges WHERE src_topic_id = {b} OR dst_topic_id = {b}",
+            (src_id, src_id),
+        )
+        merged_tainted = dst.external_content_tainted or src.external_content_tainted
+        merged_sources = (
+            list(_clean_str_tuple([*dst.taint_sources, *src.taint_sources], max_items=64))
+            if merged_tainted
+            else []
+        )
+        merged_tags = list(_clean_str_tuple([*dst.tags, *src.tags], max_items=32))
+        merged_loops = list(_clean_str_tuple([*dst.open_loops, *src.open_loops], max_items=24))
+        merged_linked = _merge_linked_records(dst.linked_records, src.linked_records)
+        first_seen = min(dst.first_seen_at_utc, src.first_seen_at_utc)
+        last_active = max(dst.last_active_at_utc, src.last_active_at_utc)
+
+        conn.execute(
+            f"""
+            UPDATE dream_topic_threads
+            SET status = 'merged',
+                merged_into_topic_id = {b},
+                slug = '',
+                title = '',
+                summary_text = '',
+                open_loops_json = '[]',
+                tags_json = '[]',
+                linked_records_json = '{{}}',
+                external_content_tainted = 0,
+                taint_sources_json = '[]',
+                pretokenized_text = '',
+                card_embedding = NULL,
+                card_embedding_scale = NULL,
+                card_embedding_dim = NULL,
+                updated_at_utc = {b}
+            WHERE topic_id = {b}
+            """,
+            (dst_id, now_ts, src_id),
+        )
+        conn.execute(
+            f"""
+            UPDATE dream_topic_threads
+            SET open_loops_json = {b},
+                tags_json = {b},
+                linked_records_json = {b},
+                external_content_tainted = {b},
+                taint_sources_json = {b},
+                touch_count = {b},
+                needs_resynthesis = 1,
+                first_seen_at_utc = {b},
+                last_active_at_utc = {b},
+                updated_at_utc = {b}
+            WHERE topic_id = {b}
+            """,
+            (
+                _json_dumps(merged_loops),
+                _json_dumps(merged_tags),
+                _json_dumps(merged_linked),
+                1 if merged_tainted else 0,
+                _json_dumps(merged_sources),
+                dst.touch_count + src.touch_count,
+                first_seen,
+                last_active,
+                now_ts,
+                dst_id,
+            ),
+        )
+        _refresh_topic_pretokenized_in_tx(
+            conn,
+            self.dialect,
+            topic_id=dst_id,
+            team_id=team_id,
+            scope_kind=scope_kind,
+            owner_scope_key=owner_scope_key,
+        )
+        out_row = conn.execute(
+            f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}",
+            (dst_id,),
+        ).fetchone()
+        return _row_to_topic(out_row)
+
     def merge_topics(
         self,
         *,
@@ -2090,234 +2330,20 @@ class DreamTopicRepository(DualBackendStore):
             team_id, owner_scope_key, scope_kind=scope_kind
         )
         ts = now_utc or utc_now_iso()
-        b = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
             lock_conversation_threads_for_snapshot_clear_in_tx(
                 conn, self.dialect, owner_canonical_user_id=clean_owner
             )
             acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
-            src_id, _ = _resolve_topic_id_in_tx(
+            merged = self._merge_topics_in_tx(
                 conn,
-                self.dialect,
                 team_id=clean_team,
                 scope_kind=clean_scope,
                 owner_scope_key=clean_owner,
-                topic_id=source_topic_id,
-            )
-            dst_id, _ = _resolve_topic_id_in_tx(
-                conn,
-                self.dialect,
-                team_id=clean_team,
-                scope_kind=clean_scope,
-                owner_scope_key=clean_owner,
-                topic_id=target_topic_id,
-            )
-            if not src_id or not dst_id:
-                raise KeyError("Both source_topic_id and target_topic_id must exist.")
-            if src_id == dst_id:
-                raise DreamRedirectCycleError(f"Cannot merge topic {src_id!r} into itself.")
-
-            src = _row_to_topic(
-                conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (src_id,)).fetchone()
-            )
-            dst = _row_to_topic(
-                conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (dst_id,)).fetchone()
-            )
-
-            src_ep_row = conn.execute(
-                f"SELECT episode_id FROM dream_topic_episodes WHERE topic_id = {b} ORDER BY ended_at_utc DESC, episode_id DESC LIMIT 1",
-                (src_id,),
-            ).fetchone()
-            src_alias_episode_id = str(src_ep_row["episode_id"]) if src_ep_row is not None else None
-
-            conn.execute(
-                f"""
-                UPDATE dream_topic_threads
-                SET merged_into_topic_id = {b}, updated_at_utc = {b}
-                WHERE merged_into_topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                """,
-                (dst_id, ts, src_id, clean_team, clean_scope, clean_owner),
-            )
-            conn.execute(
-                f"""
-                UPDATE dream_topic_episodes
-                SET topic_id = {b}, topic_title = NULL, topic_slug = NULL, updated_at_utc = {b}
-                WHERE topic_id = {b}
-                """,
-                (dst_id, ts, src_id),
-            )
-            src_dec_keys = {
-                str(r["decision_key"])
-                for r in conn.execute(
-                    f"SELECT DISTINCT decision_key FROM dream_topic_decisions WHERE topic_id = {b}",
-                    (src_id,),
-                ).fetchall()
-            }
-            conn.execute(
-                f"UPDATE dream_topic_decisions SET topic_id = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
-                (dst_id, ts, src_id),
-            )
-            for dkey in sorted(src_dec_keys):
-                _recompute_decision_timeline_in_tx(
-                    conn,
-                    self.dialect,
-                    topic_id=dst_id,
-                    team_id=clean_team,
-                    scope_kind=clean_scope,
-                    owner_scope_key=clean_owner,
-                    decision_key=dkey,
-                    now_ts=ts,
-                )
-            src_cues = conn.execute(
-                f"SELECT * FROM dream_topic_cues WHERE topic_id = {b}",
-                (src_id,),
-            ).fetchall()
-            for crow in src_cues:
-                exists = conn.execute(
-                    f"""
-                    SELECT 1 FROM dream_topic_cues
-                    WHERE topic_id = {b} AND episode_id = {b}
-                      AND source_conversation_id = {b} AND source_turn_index = {b}
-                      AND cue_word = {b} AND origin = {b}
-                    """,
-                    (
-                        dst_id,
-                        crow["episode_id"],
-                        crow["source_conversation_id"],
-                        crow["source_turn_index"],
-                        crow["cue_word"],
-                        crow["origin"],
-                    ),
-                ).fetchone()
-                if exists is None:
-                    conn.execute(
-                        f"UPDATE dream_topic_cues SET topic_id = {b} WHERE cue_id = {b}",
-                        (dst_id, crow["cue_id"]),
-                    )
-                else:
-                    conn.execute(
-                        f"DELETE FROM dream_topic_cues WHERE cue_id = {b}",
-                        (crow["cue_id"],),
-                    )
-            conn.execute(
-                f"UPDATE dream_tag_aliases SET topic_id = {b}, canonical_tag = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
-                (dst_id, dst.slug, ts, src_id),
-            )
-            # Record the merged topic's old slug as an episode-attributed alias pointing to the target
-            # so later turns under the old name join the target AND history clean-up removes the alias
-            # cleanly if all episodes using that name are deleted.
-            if src.slug and dst.slug and src.slug != dst.slug and src_alias_episode_id:
-                conn.execute(
-                    f"""
-                    INSERT INTO dream_tag_aliases (
-                        team_id, scope_kind, owner_scope_key, alias_tag, canonical_tag,
-                        topic_id, episode_id, created_at_utc, updated_at_utc
-                    ) VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b})
-                    ON CONFLICT (team_id, scope_kind, owner_scope_key, alias_tag) DO UPDATE SET
-                        canonical_tag = EXCLUDED.canonical_tag,
-                        topic_id = EXCLUDED.topic_id,
-                        episode_id = CASE
-                            WHEN dream_tag_aliases.topic_id = EXCLUDED.topic_id
-                             AND dream_tag_aliases.episode_id IS NOT NULL
-                            THEN dream_tag_aliases.episode_id
-                            ELSE EXCLUDED.episode_id
-                        END,
-                        updated_at_utc = EXCLUDED.updated_at_utc
-                    """,
-                    (
-                        clean_team,
-                        clean_scope,
-                        clean_owner,
-                        src.slug,
-                        dst.slug,
-                        dst_id,
-                        src_alias_episode_id,
-                        ts,
-                        ts,
-                    ),
-                )
-            conn.execute(
-                f"UPDATE dream_topic_edges SET src_topic_id = {b}, updated_at_utc = {b} WHERE src_topic_id = {b} AND dst_topic_id != {b}",
-                (dst_id, ts, src_id, dst_id),
-            )
-            conn.execute(
-                f"UPDATE dream_topic_edges SET dst_topic_id = {b}, updated_at_utc = {b} WHERE dst_topic_id = {b} AND src_topic_id != {b}",
-                (dst_id, ts, src_id, dst_id),
-            )
-            conn.execute(
-                f"DELETE FROM dream_topic_edges WHERE src_topic_id = {b} OR dst_topic_id = {b}",
-                (src_id, src_id),
-            )
-            merged_tainted = dst.external_content_tainted or src.external_content_tainted
-            merged_sources = (
-                list(_clean_str_tuple([*dst.taint_sources, *src.taint_sources], max_items=64))
-                if merged_tainted
-                else []
-            )
-            merged_tags = list(_clean_str_tuple([*dst.tags, *src.tags], max_items=32))
-            merged_loops = list(_clean_str_tuple([*dst.open_loops, *src.open_loops], max_items=24))
-            merged_linked = _merge_linked_records(dst.linked_records, src.linked_records)
-            first_seen = min(dst.first_seen_at_utc, src.first_seen_at_utc)
-            last_active = max(dst.last_active_at_utc, src.last_active_at_utc)
-
-            conn.execute(
-                f"""
-                UPDATE dream_topic_threads
-                SET status = 'merged',
-                    merged_into_topic_id = {b},
-                    slug = '',
-                    title = '',
-                    summary_text = '',
-                    open_loops_json = '[]',
-                    tags_json = '[]',
-                    linked_records_json = '{{}}',
-                    external_content_tainted = 0,
-                    taint_sources_json = '[]',
-                    pretokenized_text = '',
-                    card_embedding = NULL,
-                    card_embedding_scale = NULL,
-                    card_embedding_dim = NULL,
-                    updated_at_utc = {b}
-                WHERE topic_id = {b}
-                """,
-                (dst_id, ts, src_id),
-            )
-            conn.execute(
-                f"""
-                UPDATE dream_topic_threads
-                SET open_loops_json = {b},
-                    tags_json = {b},
-                    linked_records_json = {b},
-                    external_content_tainted = {b},
-                    taint_sources_json = {b},
-                    touch_count = {b},
-                    needs_resynthesis = 1,
-                    first_seen_at_utc = {b},
-                    last_active_at_utc = {b},
-                    updated_at_utc = {b}
-                WHERE topic_id = {b}
-                """,
-                (
-                    _json_dumps(merged_loops),
-                    _json_dumps(merged_tags),
-                    _json_dumps(merged_linked),
-                    1 if merged_tainted else 0,
-                    _json_dumps(merged_sources),
-                    dst.touch_count + src.touch_count,
-                    first_seen,
-                    last_active,
-                    ts,
-                    dst_id,
-                ),
-            )
-            _refresh_topic_pretokenized_in_tx(
-                conn,
-                self.dialect,
-                topic_id=dst_id,
-                team_id=clean_team,
-                scope_kind=clean_scope,
-                owner_scope_key=clean_owner,
+                source_topic_id=source_topic_id,
+                target_topic_id=target_topic_id,
+                now_ts=ts,
             )
             _bump_index_version_in_tx(
                 conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner, now_ts=ts
@@ -2330,12 +2356,8 @@ class DreamTopicRepository(DualBackendStore):
                 reason="dream_topic_merged",
                 threads_already_locked=True,
             )
-            out_row = conn.execute(
-                f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}",
-                (dst_id,),
-            ).fetchone()
             conn.commit()
-        return _row_to_topic(out_row)
+        return merged
 
     def delete_topic(
         self,
@@ -2640,6 +2662,7 @@ class DreamTopicRepository(DualBackendStore):
         decisions: Sequence[DreamDecisionMutation] = (),
         cues: Sequence[DreamCueInput] = (),
         aliases: Sequence[tuple[str, str]] = (),
+        post_commit_merges: Sequence[tuple[str, str]] = (),
         started_at_utc: Optional[str] = None,
         ended_at_utc: Optional[str] = None,
         rebuilt_summary_text: Optional[str] = None,
@@ -2696,13 +2719,18 @@ class DreamTopicRepository(DualBackendStore):
         with self._connect() as conn:
             conn.begin_write()
             ensure_dream_turn_columns_in_tx(conn, self.dialect, logger=self._logger)
-            lock_conversation_threads_for_snapshot_clear_in_tx(
-                conn,
-                self.dialect,
-                conversation_ids=all_conv_ids,
-                owner_canonical_user_id=clean_owner,
-                match_any_scope=True,
-            )
+            if post_commit_merges:
+                lock_conversation_threads_for_snapshot_clear_in_tx(
+                    conn, self.dialect, owner_canonical_user_id=clean_owner
+                )
+            else:
+                lock_conversation_threads_for_snapshot_clear_in_tx(
+                    conn,
+                    self.dialect,
+                    conversation_ids=all_conv_ids,
+                    owner_canonical_user_id=clean_owner,
+                    match_any_scope=True,
+                )
             acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
 
             if expected_index_version is not None:
@@ -3063,14 +3091,82 @@ class DreamTopicRepository(DualBackendStore):
                 scope_kind=clean_scope,
                 owner_scope_key=clean_owner,
             )
+
+            merged_count = 0
+            for raw_src_slug, raw_dst_slug in post_commit_merges:
+                s_slug = normalize_dream_slug(raw_src_slug, fallback="")
+                d_slug = normalize_dream_slug(raw_dst_slug, fallback="")
+                if not s_slug or not d_slug or s_slug == d_slug:
+                    continue
+
+                def _resolve_slug_in_tx(slug_val: str) -> Optional[str]:
+                    row = conn.execute(
+                        f"""
+                        SELECT topic_id FROM dream_topic_threads
+                        WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                          AND slug = {b} AND status IN ('active', 'dormant')
+                        LIMIT 1
+                        """,
+                        (clean_team, clean_scope, clean_owner, slug_val),
+                    ).fetchone()
+                    if row is not None:
+                        return str(row["topic_id"])
+                    arow = conn.execute(
+                        f"""
+                        SELECT topic_id FROM dream_tag_aliases
+                        WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                          AND alias_tag = {b} AND topic_id IS NOT NULL
+                        LIMIT 1
+                        """,
+                        (clean_team, clean_scope, clean_owner, slug_val),
+                    ).fetchone()
+                    if arow is not None and arow["topic_id"]:
+                        res_id, _ = _resolve_topic_id_in_tx(
+                            conn,
+                            self.dialect,
+                            team_id=clean_team,
+                            scope_kind=clean_scope,
+                            owner_scope_key=clean_owner,
+                            topic_id=str(arow["topic_id"]),
+                        )
+                        if res_id:
+                            return res_id
+                    return None
+
+                m_src_id = _resolve_slug_in_tx(s_slug)
+                m_dst_id = _resolve_slug_in_tx(d_slug)
+                if not m_src_id or not m_dst_id or m_src_id == m_dst_id:
+                    self._logger.info(
+                        "event=dream_topic_merge_target_not_found team_id=%s conversation_id=%s",
+                        clean_team,
+                        clean_conv,
+                    )
+                    continue
+                self._merge_topics_in_tx(
+                    conn,
+                    team_id=clean_team,
+                    scope_kind=clean_scope,
+                    owner_scope_key=clean_owner,
+                    source_topic_id=m_src_id,
+                    target_topic_id=m_dst_id,
+                    now_ts=ts,
+                )
+                if resolved_topic_id == m_src_id:
+                    resolved_topic_id = m_dst_id
+                merged_count += 1
+
             ver = _bump_index_version_in_tx(
                 conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner, now_ts=ts
             )
 
             newly_tainted = (not prior_tainted) and final_tainted and (existing_topic is not None)
             layer2_invalidated = False
-            if had_retraction or newly_tainted:
-                reason_str = "dream_decision_retracted" if had_retraction else "dream_topic_tainted"
+            if had_retraction or newly_tainted or merged_count > 0:
+                reason_str = (
+                    "dream_topic_merged"
+                    if merged_count > 0
+                    else ("dream_decision_retracted" if had_retraction else "dream_topic_tainted")
+                )
                 clear_stored_layer2_snapshots_in_tx(
                     conn,
                     self.dialect,
@@ -3089,6 +3185,7 @@ class DreamTopicRepository(DualBackendStore):
             decision_ids=tuple(decision_ids),
             unmatched_retraction_ids=unmatched_retraction_ids,
             cue_count=cue_count,
+            merged_count=merged_count,
             layer2_invalidated=layer2_invalidated,
             index_version=ver,
         )

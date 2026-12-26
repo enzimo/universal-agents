@@ -79,7 +79,12 @@ _SEP_AFTER_LABEL_RE = re.compile(
     r"[ \t]*(?:=>|[:=>])[ \t]*"
 )
 _SECRET_PART_ENDINGS = ("password", "passwd", "passphrase", "passcode", "secret", "apikey")
-_STRICT_BARE_SECRET_LABELS = frozenset({"secret", "pass", "pin", "token", "pw"})
+# With no separator (':' / '=' / 'is'), bare 'secret', 'pass', 'pin', and 'token' require a digit,
+# symbol, or high-entropy chunk so ordinary prose ('Secret Santa', 'Tests pass locally',
+# 'token refresh', 'pin postgres') stays intact. Trade-off: separator-less 'token <plainword>'
+# is intentionally left unredacted while 'token: <val>', 'token=<val>', 'token <with_digit>',
+# and 'pw <word>' are redacted.
+_STRICT_BARE_SECRET_LABELS = frozenset({"secret", "pass", "pin", "token"})
 _TWO_WORD_SECRET_PAIRS = frozenset(
     {
         ("api", "key"),
@@ -461,14 +466,20 @@ def is_secret_key_name(key: str) -> bool:
     """Return True if a key/identifier names a credential via whole-part and suffix matching (O(len(key))).
 
     Matches prefixed/suffixed/joined/plural/numbered credential keys (``PGPASSWORD``, ``dbpassword``,
-    ``DB_PASS``, ``DB_PASSWORD``, ``MYSQL_ROOT_PASSWORD``, ``OPENAI_API_KEY``, ``client_secret``,
-    ``passwords``, ``secrets``, ``api_keys``, ``password1``, ``pass``, ``pw``, ``pin``, ``passcode``,
-    ``passphrase``) while refusing ordinary words or metadata settings (``secretary``, ``passwordless``,
-    ``password_min_length``, ``max_token``, ``token_usage``, ``secret_santa``, ``secret_scanning``).
+    ``DB_PASS``, ``DB_PASS_PROD``, ``MYSQL_PASS_STAGING``, ``PASS_DB``, ``DB_PASSWORD``,
+    ``MYSQL_ROOT_PASSWORD``, ``OPENAI_API_KEY``, ``client_secret``, ``passwords``, ``secrets``,
+    ``api_keys``, ``password1``, ``pass``, ``pw``, ``pin``, ``passcode``, ``passphrase``)
+    while refusing ordinary words, bare plural ``tokens``, or metadata settings (``secretary``,
+    ``passwordless``, ``password_min_length``, ``max_token``, ``token_usage``, ``pin_memory``,
+    ``secret_santa``, ``secret_scanning``).
     """
 
     raw_parts = _split_label_parts(key)
     if not raw_parts:
+        return False
+    # Never treat bare plural 'tokens' (e.g. 'Total tokens: 5000', 'output tokens: 500') as a secret key;
+    # compound forms like 'access_tokens' / 'auth_tokens' are still matched below.
+    if raw_parts == ["tokens"]:
         return False
     if raw_parts[-1] in _NON_SECRET_SUFFIX_WORDS:
         return False
@@ -482,10 +493,16 @@ def is_secret_key_name(key: str) -> bool:
         if (a, b) in _TWO_WORD_SECRET_PAIRS:
             return True
     for idx, part in enumerate(parts):
-        if part in {"pass", "pin"}:
+        if part == "pin":
+            # Keep last-part-only rule for 'pin' so 'pin_memory' / 'pin-postgres' stay unredacted while
+            # 'pin' and 'user_pin' are treated as secret labels.
             if idx == len(parts) - 1:
                 return True
             continue
+        if part == "pass":
+            # Treat 'pass' as secret in any position in multi-part names (DB_PASS_PROD, PASS_DB,
+            # MYSQL_PASS_STAGING) as well as bare 'pass' (separator-less prose guarded separately).
+            return True
         if part in _SINGLE_PART_SECRET_WORDS:
             return True
         if any(part.endswith(ending) for ending in _SECRET_PART_ENDINGS):
@@ -669,7 +686,14 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
             continue
 
         # Case 2: Copula phrase ('my password is swordfish', "my password is 'two words'", 'DB_PASSWORD was set to xyz').
-        cop_m = _COPULA_RE.match(rest)
+        # For plural labels ('passwords', 'secrets', 'credentials'), redact only on ':'/'=' (Case 1), not 'are'
+        # so 'The passwords are hashed with argon2.' and 'Our secrets are stored in Vault.' stay intact.
+        is_plural_label = (
+            len(label_text.rstrip("0123456789")) >= 4
+            and label_text.rstrip("0123456789").casefold().endswith("s")
+            and not label_text.rstrip("0123456789").casefold().endswith("ss")
+        )
+        cop_m = None if is_plural_label else _COPULA_RE.match(rest)
         if cop_m:
             val_start = label_end + cop_m.end()
             out.append(line[cursor:label_start])
@@ -752,9 +776,11 @@ def _line_has_secret_label(line: str) -> bool:
     for i, m in enumerate(matches):
         w = m.group(0)
         if len(w) <= 128 and is_secret_key_name(w):
-            # Only treat as secret context when accompanied by a separator, copula, quote, tag, or value.
+            # Only treat as secret context when accompanied by a separator, copula (singular), quote, tag, or value.
             rest = line[m.end() :]
-            if _SEP_AFTER_LABEL_RE.match(rest) or _COPULA_RE.match(rest) or rest.startswith("</"):
+            w_trim = w.rstrip("0123456789").casefold()
+            is_plural_w = len(w_trim) >= 4 and w_trim.endswith("s") and not w_trim.endswith("ss")
+            if _SEP_AFTER_LABEL_RE.match(rest) or (not is_plural_w and _COPULA_RE.match(rest)) or rest.startswith("</"):
                 return True
             ws_len = len(rest) - len(rest.lstrip(" \t"))
             if ws_len > 0:

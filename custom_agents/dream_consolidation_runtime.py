@@ -189,24 +189,28 @@ _UNICODE_EXPLICIT_TOPIC_RE = re.compile(
     r"(?:^|\n)\s*(?:topic|workstream|project|service|component)\s*[:=]\s*([^\n,;!?]{2,80})",
     re.IGNORECASE,
 )
-# Double-negation keep-decision guard (e.g. "We decided not to drop Postgres", "We won't drop Postgres").
+# Double-negation keep-decision guard (e.g. "We decided not to drop Postgres", "We're not dropping Postgres").
 _KEEP_NEGATED_CANCEL_RE = re.compile(
     r"(?i)^(?:(?:we|i)\s+(?:decided\s+not\s+to|agreed\s+not\s+to|will\s+not|won['’]t|can['’]t|cannot|"
     r"shouldn['’]t|should\s+not|don['’]t\s+want\s+to|do\s+not\s+want\s+to|don['’]t|do\s+not|never|"
-    r"did\s+not|didn['’]t|are\s+not\s+going\s+to|aren['’]t\s+going\s+to)|"
+    r"did\s+not|didn['’]t|are\s+not\s+going\s+to|aren['’]t\s+going\s+to|are\s+not|am\s+not)|"
+    r"(?:we['’]re|i['’]m)\s+not|"
     r"let['’]s\s+not|please\s+(?:don['’]t|do\s+not))\s+"
-    r"(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|abandon(?:ed)?)\b"
+    r"(?:cancel(?:led|ed|ling|ing)?|retract(?:ed|ing)?|withdraw(?:n|ing)?|drop(?:ped|ping)?|scratch(?:ed|ing)?|abandon(?:ed|ing)?)\b"
 )
 _CANCEL_OPENING = (
-    r"(?:(?:(?:we|i)(?:\s+(?:will|shall|are\s+going\s+to|am\s+going\s+to|decided\s+to|agreed\s+to|chose\s+to|plan\s+to|have))?|"
+    r"(?:(?:(?:we|i)(?:\s+(?:will|shall|are\s+going\s+to|am\s+going\s+to|decided\s+to|have\s+decided\s+to|agreed\s+to|chose\s+to|plan\s+to|have))?|"
     r"we['’]re\s+going\s+to|i['’]m\s+going\s+to|we['’]ll|i['’]ll|we['’]ve|i['’]ve|let['’]s|please|"
     r"(?:going\s+forward|decision)\s*[:,]?(?:\s+(?:we\s+will|we['’]ll|we['’]re\s+going\s+to|let['’]s))?)\s+)?"
 )
-# Strictly anchored cancel rule: positive cancel verb with positive allow-listed opening,
+# Strictly anchored cancel rule: positive cancel verb with positive allow-listed opening
+# (including present progressive "We're dropping" / "We are cancelling"),
 # OR negated 'use' / 'stop using' / 'no longer using' with allow-listed first-person/imperative opening.
 _POSITIVE_CANCEL_RE = re.compile(
-    rf"(?i)^{_CANCEL_OPENING}"
-    r"(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|abandon(?:ed)?|never\s+mind)\s+"
+    rf"(?i)^(?:{_CANCEL_OPENING}"
+    r"(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|abandon(?:ed)?|never\s+mind)|"
+    r"(?:(?:we|i)\s+(?:are|am)|we['’]re|i['’]m)\s+"
+    r"(?:dropping|cancelling|canceling|retracting|withdrawing|abandoning))\s+"
     r"([^\n,;!?]{2,140})$"
 )
 _NEGATED_USE_CANCEL_RE = re.compile(
@@ -1567,63 +1571,6 @@ class DreamConsolidationRuntime:
             directives.append((src_slug, dst_slug))
         return directives
 
-    def _apply_explicit_topic_directives(
-        self,
-        *,
-        team_id: str,
-        owner_scope_key: str,
-        conversation_id: str,
-        directives: Sequence[tuple[str, str]],
-        now_utc: str,
-    ) -> int:
-        """Apply collected untainted merge directives in turn order before marking their turns consolidated."""
-
-        merged_count = 0
-        for src_slug, dst_slug in directives:
-            topics = self._repo.list_topics(
-                team_id=team_id,
-                owner_scope_key=owner_scope_key,
-                statuses=("active", "dormant"),
-                limit=500,
-            )
-            by_slug = {t.slug: t for t in topics}
-
-            def _lookup(slug: str) -> Optional[DreamTopicRecord]:
-                if slug in by_slug:
-                    return by_slug[slug]
-                alias = self._repo.resolve_tag_alias(
-                    team_id=team_id, owner_scope_key=owner_scope_key, alias_tag=slug
-                )
-                if alias is not None and alias.topic_id:
-                    cand = self._repo.get_topic(
-                        team_id=team_id,
-                        owner_scope_key=owner_scope_key,
-                        topic_id=alias.topic_id,
-                        resolve_redirect=True,
-                    )
-                    if cand is not None and cand.status in {"active", "dormant"}:
-                        return cand
-                return None
-
-            src_topic = _lookup(src_slug)
-            dst_topic = _lookup(dst_slug)
-            if src_topic is None or dst_topic is None or src_topic.topic_id == dst_topic.topic_id:
-                self._logger.info(
-                    "event=dream_topic_merge_target_not_found team_id=%s conversation_id=%s",
-                    team_id,
-                    conversation_id,
-                )
-                continue
-            self._repo.merge_topics(
-                team_id=team_id,
-                owner_scope_key=owner_scope_key,
-                source_topic_id=src_topic.topic_id,
-                target_topic_id=dst_topic.topic_id,
-                now_utc=now_utc,
-            )
-            merged_count += 1
-        return merged_count
-
     def consolidate_owner(
         self,
         *,
@@ -1814,13 +1761,15 @@ class DreamConsolidationRuntime:
                         batch_turns=eligible_turns,
                     )
 
-                    # Collect explicit merge directives strictly from UNTAINTED turns in turn order.
-                    # Non-directive turns commit first so same-batch topics exist; then directives
-                    # execute unconditionally BEFORE directive turns are marked consolidated so a
-                    # slow commit or transient merge error retries cleanly on the next sweep.
-                    pending_directives: list[tuple[str, str]] = []
-                    non_directive_turns: list[dict[str, Any]] = []
-                    directive_turns: list[dict[str, Any]] = []
+                    # Partition substantive turns in strict chronological turn order into runs that each
+                    # end right after an untainted merge-directive turn. Within a run, non-directive
+                    # segments commit first; the directive turn's segment commits last with
+                    # post_commit_merges inside the SAME transaction (so the turn's own topic exists
+                    # before the merge and any error rolls back both). If the budget expires or any
+                    # earlier commit is refused, stop the conversation immediately so the directive
+                    # turn and later turns stay unmarked for the next sweep.
+                    turn_runs: list[tuple[list[dict[str, Any]], Optional[int], list[tuple[str, str]]]] = []
+                    current_run: list[dict[str, Any]] = []
                     for turn in substantive_turns:
                         t_idx = int(turn.get("turn_index") or 0)
                         t_tainted, _t_src = _is_turn_tainted(turn, earliest_tainted_turn=earliest_tainted)
@@ -1829,28 +1778,29 @@ class DreamConsolidationRuntime:
                             if not t_tainted
                             else []
                         )
+                        current_run.append(turn)
                         if t_dirs:
-                            pending_directives.extend(t_dirs)
-                            directive_turns.append(turn)
-                        else:
-                            non_directive_turns.append(turn)
+                            turn_runs.append((current_run, t_idx, t_dirs))
+                            current_run = []
+                    if current_run:
+                        turn_runs.append((current_run, None, []))
 
-                    def _segment_and_commit_turns(
-                        batch: Sequence[dict[str, Any]],
-                        *,
-                        honor_deadline: bool,
-                    ) -> None:
-                        nonlocal truncated, topics_merged, commit_conflicts, turns_processed
-                        nonlocal episodes_committed, topics_created, topics_updated, topics_resynthesized
-                        nonlocal cues_recorded, decisions_recorded, used_own_model, skipped_team_for_own
+                    conv_aborted = False
+                    for run_turns, dir_turn_idx, run_merges in turn_runs:
+                        if conv_aborted:
+                            break
+                        if time.monotonic() >= deadline:
+                            truncated = True
+                            break
 
                         seg_turns_by_key: dict[str, list[dict[str, Any]]] = {}
                         seg_title_by_key: dict[str, str] = {}
                         seg_explicit_by_key: dict[str, bool] = {}
                         seg_tokens_by_key: dict[str, set[str]] = {}
                         seg_tags_by_key: dict[str, list[str]] = {}
+                        dir_seg_key: Optional[str] = None
 
-                        for turn in batch:
+                        for turn in run_turns:
                             t_idx = int(turn.get("turn_index") or 0)
                             user_text = cleaned_texts[t_idx]
                             t_tags = turn_tags_map.get(t_idx, [])
@@ -1870,6 +1820,8 @@ class DreamConsolidationRuntime:
                             seg_title_by_key.setdefault(skey, stitle)
                             seg_explicit_by_key[skey] = seg_explicit_by_key.get(skey, False) or is_explicit
                             seg_tokens_by_key.setdefault(skey, set()).update(tokenize_dream_text(f"{stitle} {user_text}"))
+                            if dir_turn_idx is not None and t_idx == dir_turn_idx:
+                                dir_seg_key = skey
                             for tag in t_tags:
                                 clean_t = redact_dream_text(str(tag)).strip()
                                 if (
@@ -1881,9 +1833,16 @@ class DreamConsolidationRuntime:
                                     if clean_t not in seg_tags_by_key[skey]:
                                         seg_tags_by_key[skey].append(clean_t)
 
-                        for skey in sorted(seg_turns_by_key):
-                            if honor_deadline and time.monotonic() >= deadline:
+                        # Commit non-directive segments first, then the directive turn's segment last
+                        # so every topic created earlier in this run already exists before the merge.
+                        ordered_keys = sorted(k for k in seg_turns_by_key if k != dir_seg_key)
+                        if dir_seg_key is not None and dir_seg_key in seg_turns_by_key:
+                            ordered_keys.append(dir_seg_key)
+
+                        for skey in ordered_keys:
+                            if time.monotonic() >= deadline:
                                 truncated = True
+                                conv_aborted = True
                                 break
                             sturns = seg_turns_by_key[skey]
                             stitle = seg_title_by_key[skey]
@@ -2132,6 +2091,7 @@ class DreamConsolidationRuntime:
                             if verified_cites.schedule_ids:
                                 linked_records["schedule_ids"] = list(verified_cites.schedule_ids)
 
+                            seg_merges = run_merges if (skey == dir_seg_key and run_merges) else ()
                             needs_ver_guard = (rebuilt_summary_text is not None) or (card_emb is not ...)
                             commit_res = self._repo.commit_episode_with_turn_guards(
                                 team_id=clean_team,
@@ -2158,6 +2118,7 @@ class DreamConsolidationRuntime:
                                 taint_sources=tuple(seg_taint_sources),
                                 decisions=dec_mutations,
                                 cues=cues_to_commit,
+                                post_commit_merges=seg_merges,
                                 rebuilt_summary_text=rebuilt_summary_text,
                                 card_embedding=card_emb,
                                 card_embedding_scale=card_scale,
@@ -2172,10 +2133,14 @@ class DreamConsolidationRuntime:
                                     cid,
                                     commit_res.reason,
                                 )
-                                continue
+                                # Stop this conversation on any refused commit so later turns/directives
+                                # remain strictly ordered and unmarked for the next sweep.
+                                conv_aborted = True
+                                break
 
                             turns_processed += len(turn_indices)
                             episodes_committed += 1
+                            topics_merged += commit_res.merged_count
                             if existing_topic is None:
                                 topics_created += 1
                             else:
@@ -2191,23 +2156,6 @@ class DreamConsolidationRuntime:
                                     "turn_indices": list(turn_indices),
                                 }
                             )
-
-                    # 1. Commit non-directive turns first (creating/updating topics referenced by merges).
-                    if non_directive_turns:
-                        _segment_and_commit_turns(non_directive_turns, honor_deadline=True)
-
-                    # 2. Apply untainted merge directives unconditionally (even if the time budget elapsed),
-                    # BEFORE marking directive_turns as consolidated so any error retries on the next sweep.
-                    if pending_directives:
-                        topics_merged += self._apply_explicit_topic_directives(
-                            team_id=clean_team,
-                            owner_scope_key=clean_owner,
-                            conversation_id=cid,
-                            directives=pending_directives,
-                            now_utc=ts,
-                        )
-                    if directive_turns:
-                        _segment_and_commit_turns(directive_turns, honor_deadline=False)
                 except Exception:
                     # One malformed conversation must never stop other conversations or starve the queue.
                     failed_cids.add(cid)
