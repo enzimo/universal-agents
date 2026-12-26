@@ -33,6 +33,7 @@ from assistant_gateway.application.request_context import (
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_coordinator import (
+    CommitTerminalResponse,
     GatewayResponseCoordinator,
     QueryHandler,
 )
@@ -440,13 +441,55 @@ class GatewayInteractiveSubmissionService:
                 correlation_id,
             )
         parallel_thread = (stored or thread.session).parallel_thread
-        response = await self._submit_new_task(
+        response_recorded = False
+
+        def _commit_terminal_response(
+            terminal_response: GatewayResponse,
+            finish_request: Callable[[], None],
+        ) -> None:
+            nonlocal response_recorded
+            self._append_response(
+                session=thread.session,
+                route=thread.route,
+                response=terminal_response,
+                accepted=accepted,
+                finalize_request=finish_request,
+                lock_request_correlation_id=correlation_id,
+            )
+            response_recorded = True
+
+        response, finish_unsent = await self._submit_new_task(
             thread,
             task=task,
             correlation_id=correlation_id,
             parallel_thread=parallel_thread,
             accepted_message_id=accepted.message_id if accepted is not None else None,
+            commit_terminal_response=(
+                _commit_terminal_response if accepted is not None else None
+            ),
         )
+        if response_recorded:
+            return response
+        if finish_unsent:
+            if accepted is None:
+                self._requests.finish(correlation_id)
+                return response
+
+            def _finish_unsent() -> None:
+                self._requests.finish(correlation_id)
+
+            try:
+                return self._append_response(
+                    session=thread.session,
+                    route=thread.route,
+                    response=response,
+                    accepted=accepted,
+                    finalize_request=_finish_unsent,
+                    lock_request_correlation_id=correlation_id,
+                )
+            except Exception:
+                self._requests.finish(correlation_id)
+                raise
         # Record the reply before this code next pauses (no await in between).
         # Messages still queued when the reply's wait closed are passed on in a
         # task that runs only after that pause (reply_leftovers), so the chat
@@ -517,6 +560,8 @@ class GatewayInteractiveSubmissionService:
         response: GatewayResponse,
         accepted: GatewayTranscriptMessage | None,
         source_kind: str = TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
+        finalize_request: Callable[[], None] | None = None,
+        lock_request_correlation_id: str | None = None,
     ) -> GatewayResponse:
         if accepted is not None:
             self._transcript.append_gateway_response(
@@ -525,7 +570,11 @@ class GatewayInteractiveSubmissionService:
                 response=response,
                 reply_to=accepted,
                 source_kind=source_kind,
+                finalize_request=finalize_request,
+                lock_request_correlation_id=lock_request_correlation_id,
             )
+        elif finalize_request is not None:
+            finalize_request()
         return response
 
     def _resolve_session(
@@ -577,7 +626,8 @@ class GatewayInteractiveSubmissionService:
         correlation_id: str,
         parallel_thread: bool,
         accepted_message_id: str | None = None,
-    ) -> GatewayResponse:
+        commit_terminal_response: CommitTerminalResponse | None = None,
+    ) -> tuple[GatewayResponse, bool]:
         request = thread.request
         session = thread.session
         manager_id = self._manager.manager_id
@@ -600,15 +650,21 @@ class GatewayInteractiveSubmissionService:
                     thread.conversation_id,
                     session.session_key,
                 )
-                # Never sent, so the thread does not run it.
-                self._requests.finish(correlation_id)
-                await self._responses.queue_manager_unavailable(correlation_id)
-                return await self._responses.await_terminal_response(
-                    correlation_id=correlation_id,
-                    session_key=session.session_key,
-                    query_handler=request.query_handler,
-                    response_task_id=task.task_id,
-                )
+                # Never sent: finish atomically with the reply notice (or on error).
+                try:
+                    await self._responses.queue_manager_unavailable(correlation_id)
+                    return (
+                        await self._responses.await_terminal_response(
+                            correlation_id=correlation_id,
+                            session_key=session.session_key,
+                            query_handler=request.query_handler,
+                            response_task_id=task.task_id,
+                        ),
+                        True,
+                    )
+                except BaseException:
+                    self._requests.finish(correlation_id)
+                    raise
             await self._request_context.ensure_signer_ready()
             source_attachments = tuple(request.attachments)
             if task.attachments:
@@ -641,14 +697,20 @@ class GatewayInteractiveSubmissionService:
                     session.session_key,
                     thread.route.canonical_user_id or session.owner_canonical_user_id or "",
                 )
-                self._requests.finish(correlation_id)
-                await self._responses.queue_manager_unavailable(correlation_id, message=str(exc))
-                return await self._responses.await_terminal_response(
-                    correlation_id=correlation_id,
-                    session_key=session.session_key,
-                    query_handler=request.query_handler,
-                    response_task_id=task.task_id,
-                )
+                try:
+                    await self._responses.queue_manager_unavailable(correlation_id, message=str(exc))
+                    return (
+                        await self._responses.await_terminal_response(
+                            correlation_id=correlation_id,
+                            session_key=session.session_key,
+                            query_handler=request.query_handler,
+                            response_task_id=task.task_id,
+                        ),
+                        True,
+                    )
+                except BaseException:
+                    self._requests.finish(correlation_id)
+                    raise
             self._logger.info(
                 "Gateway publishing interactive user request. "
                 "event=gateway_user_request_publish correlation_id=%s task_id=%s "
@@ -677,13 +739,20 @@ class GatewayInteractiveSubmissionService:
                 # Never sent: answer like the no-route branch above, so every
                 # channel replies and the chat history records the reply (Web
                 # Chat's Retry then shows it instead of "still being processed").
-                await self._responses.queue_not_sent_reconnecting(correlation_id)
-                return await self._responses.await_terminal_response(
-                    correlation_id=correlation_id,
-                    session_key=session.session_key,
-                    query_handler=request.query_handler,
-                    response_task_id=task.task_id,
-                )
+                try:
+                    await self._responses.queue_not_sent_reconnecting(correlation_id)
+                    return (
+                        await self._responses.await_terminal_response(
+                            correlation_id=correlation_id,
+                            session_key=session.session_key,
+                            query_handler=request.query_handler,
+                            response_task_id=task.task_id,
+                        ),
+                        True,
+                    )
+                except BaseException:
+                    self._requests.finish(correlation_id)
+                    raise
             # The team lead has the request and works on it first; the agent trail shows that at once.
             if accepted_message_id is not None and task.knowledge_view is not None:
                 task_view = task.knowledge_view
@@ -713,6 +782,7 @@ class GatewayInteractiveSubmissionService:
                 session_key=session.session_key,
                 query_handler=request.query_handler,
                 response_task_id=task.task_id,
+                commit_terminal_response=commit_terminal_response,
             )
             if task.knowledge_view is not None or task.referenced_conversations:
                 response = replace(
@@ -720,7 +790,7 @@ class GatewayInteractiveSubmissionService:
                     knowledge_view_sent=(task.knowledge_view is not None),
                     referenced_conversations_sent=bool(task.referenced_conversations),
                 )
-            return response
+            return response, False
 
     async def _publish_request(
         self,
@@ -773,9 +843,8 @@ class GatewayInteractiveSubmissionService:
             )
         except GatewayMessageServerReconnecting:
             # Raised before the transport accepted the message, so it will not
-            # be delivered late; release the thread so the person's next
-            # message starts a new request.
-            self._requests.finish(correlation_id)
+            # be delivered late; caller finishes the request atomically with
+            # the reconnecting reply notice.
             self._logger.warning(
                 "Gateway did not send interactive user request while the message server is reconnecting. "
                 "event=gateway_user_request_publish_reconnecting correlation_id=%s routing_key=%s",
