@@ -150,3 +150,37 @@ def test_instance_upgrade_registry_rejects_duplicate_step_ids() -> None:
     )
     with pytest.raises(ValueError, match="Duplicate upgrade step id"):
         InstanceUpgradeRegistry((step, step))  # type: ignore[arg-type]
+
+
+def test_telemetry_credentials_propagates_file_companion_and_ignores_blank_raw_token(
+    tmp_path: Path,
+) -> None:
+    """When team.env sets ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_FILE, propagate it into inherited_env."""
+    from instance_upgrades.telemetry_credentials import ensure_agent_query_token_for_launch
+    from internal_credentials import parse_env_file
+
+    config, _config_path = _make_config(tmp_path)
+    env_path = config.instance_root_path / "team.env"
+    env_path.write_text(
+        "ACTIVITY_COLLECTOR_USER_TOKEN=acu_existing\n"
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_FILE=/run/secrets/acq_token\n",
+        encoding="utf-8",
+    )
+    inherited: dict[str, str] = {"ACTIVITY_COLLECTOR_USER_TOKEN": "acu_existing"}
+    assert ensure_agent_query_token_for_launch(config, env_path, inherited) is False
+    assert inherited.get("ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_FILE") == "/run/secrets/acq_token"
+    assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" not in inherited
+    assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" not in parse_env_file(env_path)
+
+    # Whitespace-only raw token alongside a valid _FILE entry must propagate _FILE, not blanks.
+    env_path_blank = config.instance_root_path / "team_blank.env"
+    env_path_blank.write_text(
+        "ACTIVITY_COLLECTOR_USER_TOKEN=acu_existing\n"
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN=   \n"
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_FILE=/run/secrets/acq_token_2\n",
+        encoding="utf-8",
+    )
+    inherited_blank: dict[str, str] = {"ACTIVITY_COLLECTOR_USER_TOKEN": "acu_existing"}
+    assert ensure_agent_query_token_for_launch(config, env_path_blank, inherited_blank) is False
+    assert inherited_blank.get("ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_FILE") == "/run/secrets/acq_token_2"
+    assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" not in inherited_blank

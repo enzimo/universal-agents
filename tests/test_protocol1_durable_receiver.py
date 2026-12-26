@@ -1848,3 +1848,159 @@ def test_c03_protocol1_replay_ledger_postgres_atomic_rollback() -> None:
     finally:
         with psycopg.connect(base_dsn, autocommit=True) as admin:
             admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_top_level_edge_not_allowed_refusal_enqueues_team_services_atomically_with_replay(
+    tmp_path: Path,
+) -> None:
+    """Dual delivery.refused (sender + team_services) shares the replay transaction so conflicts/duplicates leak neither."""
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock)
+    db_path = tmp_path / "atomic_dual_refusal.db"
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    js = _BindOnlyFakeJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: lead_id,
+        clock=clock,
+        partitions=8,
+    )
+    ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:lead")
+    inbox_spec = DurableConsumerSpec.from_queue_consumer(
+        next(qc for qc in agent_consumers(contract_transport(), TEAM, "lead", 8) if qc.name == "agent~lead"),
+        policy=FetchPolicy.CONTINUOUS,
+    )
+    receiver_id = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead")
+
+    body = _load_example_body("task.request", "for-person.json")
+    authority = _signed_root_authority(gw_id, root_task_id=body["work"]["root_task_id"], issued_at=clock.now)
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"}
+    signed = sign_durable_frame(
+        identity=lead_id,
+        kind="task.request",
+        team=TEAM,
+        body=body,
+        audience=audience,
+        agent="lead",
+        issued_at=clock.now,
+        authority=authority,
+    )
+    arrived = arrival_subject(signed.subject, count=8)
+
+    async def _run() -> None:
+        verified = await lead_live.verify(
+            signed.frame_bytes,
+            receiver=receiver_id,
+            arrived_on=signed.subject,
+            now=clock.now,
+            stored_at=clock.now,
+            replay=ledger.lookup,
+            headers=signed.headers,
+        )
+        admission = ReplayAdmission.from_verified(ledger.receiver_scope, verified, now=clock.now)
+
+        # Case 1: Pre-existing conflicting replay row (simulating a concurrent race where the
+        # pre-check lookup returns None) must NOT enqueue or publish the team_services refusal.
+        conflict_admission = ReplayAdmission(**{**admission.__dict__, "frame_digest": "Z" * 43})
+        assert ledger.record_standalone(conflict_admission) is ReplayStatus.NEW
+
+        receiver = Protocol1DurableReceiver(
+            spec=inbox_spec,
+            js=js,
+            live=lead_live,
+            receiver=receiver_id,
+            handler=lambda _d: ReplayStatus.NEW,  # type: ignore[arg-type]
+            replay_ledger=ledger,
+            dead_letter_setter=DeadLetterSetter(lead_live),
+            outbox=outbox,
+            signer_agent_id="lead",
+        )
+        # Simulate a stale/raced pre-check lookup returning None before atomic admit_once.
+        receiver._replay_lookup = lambda _key: None
+        conflict_msg = _FakeJetStreamMsg(
+            subject=arrived,
+            data=signed.frame_bytes,
+            headers=signed.headers,
+            stream=inbox_spec.stream,
+            seq=1,
+        )
+        conflict_delivery = DurableDelivery(
+            verified=verified,
+            admission=admission,
+            message=conflict_msg,
+            stored_at=clock.now,
+            arrived_on=arrived,
+        )
+        await receiver._handle_delivery_refused(
+            conflict_delivery,
+            DeliveryRefused("edge_not_allowed", task_id=body["task_id"], notify_team_services=True),
+        )
+        await receiver.hold_tracker.drain()
+
+        with sqlite3.connect(db_path) as conn:
+            rows_after_conflict = conn.execute(
+                "SELECT primary_subject FROM protocol1_durable_outbox WHERE kind = 'delivery.refused'"
+            ).fetchall()
+        assert rows_after_conflict == []
+        assert js.published == []
+        assert conflict_msg.ack_calls == 1
+        assert any("dlq.notice." in subj for subj, _, _ in nc.dlq_publishes)
+
+        # Case 2: On a clean ledger, both sender and team_services refusals commit atomically and publish.
+        clean_db = tmp_path / "atomic_dual_refusal_clean.db"
+        clean_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(clean_db)))
+        clean_outbox = Protocol1DurableOutbox(
+            Protocol1DurableOutboxRepository(clean_settings),
+            js,
+            owner_scope=f"agent:{TEAM}:lead",
+            identity_provider=lambda: lead_id,
+            clock=clock,
+            partitions=8,
+        )
+        clean_ledger = Protocol1ReplayLedger(clean_settings, receiver_scope=f"agent:{TEAM}:lead")
+        clean_receiver = Protocol1DurableReceiver(
+            spec=inbox_spec,
+            js=js,
+            live=lead_live,
+            receiver=receiver_id,
+            handler=lambda _d: ReplayStatus.NEW,  # type: ignore[arg-type]
+            replay_ledger=clean_ledger,
+            dead_letter_setter=DeadLetterSetter(lead_live),
+            outbox=clean_outbox,
+            signer_agent_id="lead",
+        )
+        clean_msg = _FakeJetStreamMsg(
+            subject=arrived,
+            data=signed.frame_bytes,
+            headers=signed.headers,
+            stream=inbox_spec.stream,
+            seq=2,
+        )
+        clean_delivery = DurableDelivery(
+            verified=verified,
+            admission=admission,
+            message=clean_msg,
+            stored_at=clock.now,
+            arrived_on=arrived,
+        )
+        await clean_receiver._handle_delivery_refused(
+            clean_delivery,
+            DeliveryRefused("edge_not_allowed", task_id=body["task_id"], notify_team_services=True),
+        )
+        with sqlite3.connect(clean_db) as conn:
+            rows = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT primary_subject FROM protocol1_durable_outbox WHERE kind = 'delivery.refused'"
+                ).fetchall()
+            ]
+        assert len(rows) == 2
+        assert any(s.endswith(".work.control.lead") for s in rows)
+        assert any(s.endswith(".work.team") for s in rows)
+        assert clean_ledger.lookup(admission.replay_key) == verified.frame_digest
+
+    asyncio.run(_run())
