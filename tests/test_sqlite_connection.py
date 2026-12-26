@@ -1054,3 +1054,34 @@ def test_f8_storage_compact_fails_closed_when_process_run_lock_is_unproven(tmp_p
     assert "process_run.lock" in output
     with connect_sqlite(str(manager_db)) as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+
+def test_read_only_connect_closes_connection_when_pragma_setup_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from storage.read_only import read_only_repositories
+
+    db_path = tmp_path / "ro.db"
+    with connect_sqlite(str(db_path)) as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        conn.commit()
+
+    closed_flag = {"closed": False}
+
+    class _FailingReadOnlyConn:
+        def __init__(self) -> None:
+            self.row_factory = None
+
+        def execute(self, sql: str, *_args, **_kwargs):
+            if sql == "PRAGMA query_only=ON":
+                raise sqlite3.OperationalError("database is locked")
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+        def close(self) -> None:
+            closed_flag["closed"] = True
+
+    monkeypatch.setattr(sqlite_connection.sqlite3, "connect", lambda *_a, **_kw: _FailingReadOnlyConn())
+
+    with read_only_repositories():
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            connect_sqlite(str(db_path))
+
+    assert closed_flag["closed"] is True

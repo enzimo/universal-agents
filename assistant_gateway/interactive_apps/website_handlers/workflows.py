@@ -38,6 +38,16 @@ UNEXPECTED = "The workflow could not be read or changed. Refresh the page and tr
 BAD_SELECTION = "The decisions were not in the expected form. Refresh the page and try again."
 
 
+def _nonnegative_int_query(request: web.Request, name: str) -> int:
+    raw = request.query.get(name)
+    if raw is None or raw == "":
+        return 0
+    text = str(raw).strip()
+    if not text.isascii() or not text.isdigit():
+        raise web.HTTPBadRequest(text=f"{name} must be a non-negative integer.")
+    return int(text)
+
+
 class WebsiteWorkflowHandlers:
     def __init__(
         self,
@@ -73,17 +83,19 @@ class WebsiteWorkflowHandlers:
         # worker thread, off the loop the chat apps share (website_handlers.off_loop).
         service = self.application.workflows
         if not workflow_id:
+            offset = _nonnegative_int_query(request, "offset")
             return await asyncio.to_thread(
                 lambda: service.list(
                     owner_id=owner,
-                    offset=max(0, int(request.query.get("offset", "0"))),
+                    offset=offset,
                     include_terminal=request.query.get("status") == "resolved",
                 )
             )
         if action == ACTION_DIAGNOSTICS:
             return await asyncio.to_thread(lambda: service.diagnostics(workflow_id, owner_id=owner))
+        event_offset = _nonnegative_int_query(request, "event_offset")
         result = await service.read(
-            workflow_id, owner_id=owner, event_offset=max(0, int(request.query.get("event_offset", "0")))
+            workflow_id, owner_id=owner, event_offset=event_offset
         )
         result["credential_actions"] = await asyncio.to_thread(self._credential_actions, owner, result["workflow"])
         return result

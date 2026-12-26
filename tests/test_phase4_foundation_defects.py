@@ -622,15 +622,27 @@ async def test_c29_pending_unsigned_receipts_paginate_past_100_and_flush_late_ro
 
     # Case (b): Start the drainer with a long poll interval (10s) and simulate a late pre-join
     # save completing AFTER the initial startup flush; wakeup flushes it immediately without restart.
+    initial_tick_done = asyncio.Event()
+    late_saved = False
+    late_tick_done = asyncio.Event()
+
+    async def _on_drain_tick() -> None:
+        await bridge._flush_pending_unsigned_receipts_on_drain()
+        if not initial_tick_done.is_set():
+            initial_tick_done.set()
+        elif late_saved:
+            late_tick_done.set()
+
     stop = asyncio.Event()
     drain_task = asyncio.create_task(
         outbox.run_drainer(
             stop,
             poll_interval_seconds=10.0,
-            on_drain_tick=bridge._flush_pending_unsigned_receipts_on_drain,
+            on_drain_tick=_on_drain_tick,
         )
     )
     try:
+        await asyncio.wait_for(initial_tick_done.wait(), timeout=3.0)
         await asyncio.sleep(0.05)
         outbox.save_pending_unsigned_receipt(
             "rcpt_c29_late",
@@ -644,12 +656,8 @@ async def test_c29_pending_unsigned_receipts_paginate_past_100_and_flush_late_ro
             },
             now_utc=clock(),
         )
-        deadline = asyncio.get_running_loop().time() + 3.0
-        # Wait for both the published frame and the post-publish background-thread delete.
-        while (
-            len(js.published) < 102 or outbox.list_pending_unsigned_receipts()
-        ) and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.02)
+        late_saved = True
+        await asyncio.wait_for(late_tick_done.wait(), timeout=3.0)
         assert len(js.published) == 102
         assert outbox.list_pending_unsigned_receipts() == []
     finally:

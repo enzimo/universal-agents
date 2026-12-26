@@ -105,6 +105,15 @@ def test_quota_tracker_and_peer_person_validation() -> None:
     assert validate_peer_person_ref({"installation": "inst_peer", "person_ref": "p-1"}, expected_installation="inst_peer") is None
     err = validate_peer_person_ref({"installation": "inst_third", "person_ref": "p-1"}, expected_installation="inst_peer")
     assert err is not None and "must match" in err
+    assert validate_peer_person_ref({"installation": "inst_peer", "person_ref": None}, expected_installation="inst_peer") is not None
+    assert validate_peer_person_ref({"installation": None, "person_ref": "p-1"}, expected_installation="inst_peer") is not None
+    assert validate_peer_person_ref({"installation": "inst_peer", "person_ref": 123}, expected_installation="inst_peer") is not None
+    assert validate_peer_person_ref("inst_peer", expected_installation="inst_peer") is not None  # type: ignore[arg-type]
+
+    # Read-only snapshot for an unseen peer does not allocate state entries.
+    snap = tracker.snapshot("inst_unseen")
+    assert snap == {"messages_in_last_hour": 0, "queued_bytes": 0, "dead_letter_copies": 0}
+    assert "inst_unseen" not in tracker._message_times
 
 
 @pytest.mark.asyncio

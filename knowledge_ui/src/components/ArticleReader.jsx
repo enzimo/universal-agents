@@ -477,6 +477,7 @@ export function ArticleReader({
               type="button"
               className="kb-btn kb-btn-primary kb-btn-sm"
               disabled={actionBusy}
+              aria-busy={actionBusy ? "true" : undefined}
               onClick={() => {
                 pendingStatusFocusRef.current = {
                   expectedStatus: "active",
@@ -588,6 +589,7 @@ export function ArticleReader({
                 type="button"
                 className={`kb-btn kb-btn-sm${confirmArchive ? " kb-btn-danger" : ""}`}
                 disabled={actionBusy}
+                aria-busy={actionBusy ? "true" : undefined}
                 onClick={() => {
                   if (!confirmArchive) {
                     setConfirmArchive(true);
@@ -603,7 +605,7 @@ export function ArticleReader({
                 }}
                 data-testid="archive-page-btn"
               >
-                {confirmArchive ? "Confirm archive" : "Archive"}
+                {actionBusy ? "Archiving…" : confirmArchive ? "Confirm archive" : "Archive"}
               </button>
             ) : null}
             <button type="button" className="kb-btn kb-btn-sm" onClick={onRefresh}>

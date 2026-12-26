@@ -327,8 +327,12 @@ def connect_sqlite(
             timeout=normalized_timeout_ms / 1000.0,
             factory=_owned_connection_type(sqlite3.Connection),
         )
-        conn.row_factory = row_factory
-        conn.execute("PRAGMA query_only=ON")
+        try:
+            conn.row_factory = row_factory
+            conn.execute("PRAGMA query_only=ON")
+        except BaseException:
+            conn.close()
+            raise
         return conn
     conn = sqlite3.connect(
         db_path,

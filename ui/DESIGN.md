@@ -77,8 +77,7 @@ constants live in their owning source files.
   Faces stay broad plates (never narrow slivers), lit via corner interpolation
   with chamfered edges, slow drift and smooth edge swaps in Web Chat and
   onboarding, and a static **Basic background** 2D fallback (also used when
-  WebGL2 is unavailable). Geometry bounds are checked by
-  `tests/metallic_mesh_geometry.test.cjs`.
+  WebGL2 is unavailable).
 - **Diffuse light** pairs a four-source diffuse color field with a slow
   grayscale polygonal mesh whose perimeter vertices stay pinned to the viewport
   edges (`assistant_gateway/onboarding_web/assets/appearance.js`).
@@ -858,7 +857,7 @@ opaque alternating record rows.
 
 ## Offline installation guides
 
-`setup-guide.html` embeds the static light mesh, an exact copy of
+`docker-compose-setup.html` embeds the static light mesh, an exact copy of
 `metallic_mesh.js` (verified by tests), and the agent mark so it runs offline
 with zero external assets. Keeps full setup distinct from quickstart, separates
 local vs. hosted paths, uses tinted bordered disclosures with Show/Hide steps

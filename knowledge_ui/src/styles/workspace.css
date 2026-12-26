@@ -327,7 +327,7 @@ a {
   padding: 0 6px;
   border-radius: 999px;
   background: var(--kb-accent);
-  color: var(--kb-surface);
+  color: var(--kb-on-accent);
   font-size: 0.74rem;
   font-weight: 700;
 }
@@ -395,6 +395,7 @@ a {
   font-size: 0.9rem;
   font-weight: 600;
   color: var(--kb-ink);
+  overflow-wrap: anywhere;
 }
 
 .kb-dir-meta {
@@ -799,6 +800,12 @@ a {
   background: var(--kb-surface-muted);
 }
 
+.kb-btn.is-active {
+  border-color: var(--kb-accent);
+  background: var(--kb-accent-soft);
+  color: var(--kb-accent);
+}
+
 .kb-btn-primary {
   background: var(--kb-accent);
   border-color: var(--kb-accent);
@@ -821,8 +828,8 @@ a {
 .kb-btn-danger:disabled {
   opacity: 1;
   background: var(--kb-surface);
-  color: var(--kb-ink-muted);
   border-color: var(--kb-border-strong);
+  color: var(--kb-ink-muted);
   cursor: not-allowed;
 }
 
@@ -1299,6 +1306,10 @@ a {
   outline: none;
 }
 
+.kb-palette-alert {
+  margin: 8px 12px 4px;
+}
+
 .kb-palette-list {
   max-height: 360px;
   overflow-y: auto;
@@ -1327,9 +1338,25 @@ a {
 /* Switch (Publishing without asking) */
 .kb-switch-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.kb-editor-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.kb-health-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 0;
 }
 
 /* Responsive */

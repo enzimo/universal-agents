@@ -163,20 +163,29 @@ def _collect_descendant_task_ids(task_manager, task_id: str) -> list[str]:
 
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _parse_task_state_timestamp(task_payload: dict, fallback_timestamp: str | None) -> datetime:
     task_state = task_payload.get("task_state") or []
     if task_state:
         latest_entry = task_state[-1]
         if isinstance(latest_entry, (list, tuple)) and len(latest_entry) >= 2 and latest_entry[1]:
-            try:
-                return datetime.fromisoformat(latest_entry[1])
-            except ValueError:
-                pass
-    if fallback_timestamp:
-        try:
-            return datetime.fromisoformat(fallback_timestamp)
-        except ValueError:
-            pass
+            parsed = _parse_iso_utc(latest_entry[1])
+            if parsed is not None:
+                return parsed
+    parsed_fallback = _parse_iso_utc(fallback_timestamp)
+    if parsed_fallback is not None:
+        return parsed_fallback
     return datetime.min.replace(tzinfo=timezone.utc)
 
 
@@ -189,7 +198,12 @@ def _resolve_operator_target_task_id(rows, requested_task_id: str | None) -> str
     all_candidates: list[tuple[datetime, str]] = []
 
     for row in rows:
-        snapshot = json.loads(row.runtime_state_json)
+        try:
+            snapshot = json.loads(row.runtime_state_json)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise RuntimeError(f"Failed to parse runtime snapshot: {exc}") from exc
+        if not isinstance(snapshot, dict):
+            raise RuntimeError("Persisted runtime snapshot must be a JSON object.")
         tasks_by_id = {
             item.get("task_id"): item
             for item in snapshot.get("tasks", [])
@@ -925,7 +939,7 @@ def _raise_if_unsupported_config_upgrade(status: Any) -> None:
 
 
 def _migrate_config_interactive(config_path: str | None, *, assume_yes: bool = False) -> None:
-    resolved_path = resolve_config_file_path(config_path, search_default_paths=bool(config_path))
+    resolved_path = resolve_config_file_path(config_path, search_default_paths=True)
     if resolved_path is None:
         raise SystemExit("No config.yaml file found to migrate.")
     status = inspect_config_version(resolved_path)

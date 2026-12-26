@@ -1218,3 +1218,70 @@ def test_offloader_provenance_and_location_handle_lone_surrogates(tmp_path):
     # Re-running _after_tool_call on the produced replacement does not re-offload.
     offloader._after_tool_call(event)
     assert event.result["content"][0]["text"] == replaced
+
+
+def test_offloader_includes_json_outline_for_hygiene_and_per_call_limit_but_not_artifact_only(tmp_path):
+    """Both offload paths show JSON field names and sizes so agents can read target fields directly."""
+    from custom_agents.tool_result_hygiene import build_hygiene_replacement_payload
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    markdown = "# Article\n" + ("Paragraph line.\n" * 120)
+    crawl_json = json.dumps(
+        {
+            "success": True,
+            "results": [
+                {
+                    "url": "https://example.com/post/1",
+                    "html": "<html><body>" + ("<div>post body content</div>" * 6000) + "</body></html>",
+                    "cleaned_html": "<div>" + ("<span>clean text</span>" * 1000) + "</div>",
+                    "screenshot": None,
+                    "pdf": None,
+                    "markdown": {
+                        "raw_markdown": markdown,
+                        "fit_markdown": "",
+                    },
+                }
+            ],
+        }
+    )
+
+    # 1. Ingestion hygiene (html_document or json_large) includes json_outline with raw_markdown size.
+    hygiene_offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=_ApproxTokenModel(),
+        artifact_root=_artifact_root(tmp_path),
+    )
+    bind_task("task_json_outline")
+    hygiene_event = _tool_event("crawl4ai_crawl", crawl_json, tool_use_id="tu_crawl_hyg")
+    hygiene_offloader._after_tool_call(hygiene_event)
+    hygiene_payload = json.loads(hygiene_event.result["content"][0]["text"])
+    assert hygiene_payload["filtered_tool_result"] is True
+    assert hygiene_payload["json_outline"]["results[0].markdown.raw_markdown"] == f"string ({len(markdown)} chars)"
+    assert hygiene_payload["json_outline"]["results[0].html"].startswith("string (")
+
+    # 2. Per-call limit (hygiene disabled) also includes json_outline.
+    limit_offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=100,
+        inner_loop_context={"enabled": False},
+        model=_CountingModel(value=5000),
+        artifact_root=_artifact_root(tmp_path),
+    )
+    limit_event = _event(
+        {"toolUseId": "tu_crawl_lim", "status": "success", "content": [{"text": crawl_json}]},
+        {"request_state": {}},
+    )
+    limit_offloader._after_tool_call(limit_event)
+    limit_payload = json.loads(limit_event.result["content"][0]["text"])
+    assert limit_payload["offloaded_tool_result"] is True
+    assert limit_payload["json_outline"]["results[0].markdown.raw_markdown"] == f"string ({len(markdown)} chars)"
+
+    # 3. artifact_only=True stays minimal and omits json_outline.
+    artifact_only_payload = build_hygiene_replacement_payload(
+        filter_name="artifact_only_context_reduction",
+        reason="overflow",
+        text=crawl_json,
+        artifact_path="/tmp/manifest.json",
+        estimate_tokens=lambda s: max(1, len(s) // 4),
+        artifact_only=True,
+    )
+    assert "json_outline" not in artifact_only_payload

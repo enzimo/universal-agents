@@ -336,3 +336,39 @@ def test_aar_save_lesson_logs_person_mismatch_warning(
     assert "review_id=rev-9" in caplog.text
     assert "report_id=rep-9" in caplog.text
     assert "task_id=task-9" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl [::1]:8080",
+        "nc [::1]:8080",
+        "curl [::]:8080",
+        "curl [0000::1]:8080",
+        "curl [::1%lo]:8080",
+        "ssh user@[::1]:2222",
+        "curl [::ffff:127.0.0.1]:8080",
+        "curl http://[::ffff:127.0.0.1]:8080/health",
+        "curl http://[::ffff:0.0.0.0]:8080/",
+        "curl http://api.localhost:8080/status",
+        "curl api.localhost:8080",
+    ],
+)
+def test_loopback_target_blocks_bracketed_ipv6_mapped_and_localhost_subdomains(command: str) -> None:
+    from access_control.call_arg_rules.shell import loopback_target
+
+    assert loopback_target(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl [2001:db8::1]:443",
+        "curl https://example.com:443/api",
+        "echo http://[::1/malformed",
+    ],
+)
+def test_loopback_target_allows_non_loopback_and_handles_malformed_url(command: str) -> None:
+    from access_control.call_arg_rules.shell import loopback_target
+
+    assert loopback_target(command) == ""

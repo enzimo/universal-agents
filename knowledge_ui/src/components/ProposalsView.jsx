@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { formatLocalTime } from "../workspace/preferences.mjs";
 import {
   TEXT,
@@ -46,6 +46,13 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
     body: "",
   });
   const [reloadTick, setReloadTick] = useState(0);
+  const detailRef = useRef(null);
+
+  useEffect(() => {
+    if (detail && activeId) {
+      detailRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    }
+  }, [detail, activeId]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -387,13 +394,19 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
                 ? `Confirm: publish all ${total}`
                 : `${TEXT.PUBLISH_ALL} (${total})`}
             </button>
-            {bulkProgress ? <span className="kb-brand-sub">{bulkProgress}</span> : null}
+            {bulkProgress ? (
+              <span className="kb-brand-sub" role="status" aria-live="polite">
+                {bulkProgress}
+              </span>
+            ) : null}
           </div>
         </div>
       ) : null}
 
       {loading ? (
-        <p className="kb-brand-sub">Loading waiting proposals…</p>
+        <p className="kb-brand-sub" role="status">
+          Loading waiting proposals…
+        </p>
       ) : rows.length === 0 ? (
         <p className="kb-brand-sub">{TEXT.EMPTY_PROPOSALS}</p>
       ) : (
@@ -428,7 +441,8 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
                   <div>
                     <button
                       type="button"
-                      className="kb-btn kb-btn-sm"
+                      className={`kb-btn kb-btn-sm${activeId === row.contribution_id ? " is-active" : ""}`}
+                      aria-pressed={activeId === row.contribution_id}
                       onClick={() => setActiveId(row.contribution_id)}
                     >
                       {row.title || row.page}
@@ -471,10 +485,14 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
         </div>
       )}
 
-      {detailLoading ? <p className="kb-brand-sub">Loading proposal details…</p> : null}
+      {detailLoading ? (
+        <p className="kb-brand-sub" role="status">
+          Loading proposal details…
+        </p>
+      ) : null}
 
       {detail ? (
-        <div className="kb-card" data-testid="proposal-detail">
+        <div ref={detailRef} className="kb-card" data-testid="proposal-detail">
           <div className="kb-article-title-row">
             <div>
               <h2 style={{ margin: 0, fontSize: "1.2rem" }}>

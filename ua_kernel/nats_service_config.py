@@ -60,7 +60,7 @@ def local_nats_enabled_from_env(env: Mapping[str, str] | None = None, *, default
 
 
 def resolve_nats_service_root(env: Mapping[str, str] | None = None) -> Path:
-    values = dict(env or os.environ)
+    values = os.environ if env is None else env
     return Path(values.get("TEAM_NATS_SERVICE_ROOT") or "/data/services/nats").expanduser().resolve()
 
 

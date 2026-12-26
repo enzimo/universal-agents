@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 import copy
+import math
 from typing import Any, Optional, Dict
 from default_values import AUTHORIZATION_DEFAULTS
 
 
 def _normalize_positive_float(value: Any, *, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a number.")
     try:
         parsed = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{field_name} must be a number.") from exc
-    if parsed <= 0:
-        raise ValueError(f"{field_name} must be greater than 0.")
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"{field_name} must be a finite number greater than 0.")
     return parsed
 
 

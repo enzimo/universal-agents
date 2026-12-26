@@ -259,6 +259,45 @@ async def test_with_authorization_on_a_persons_approval_runs_a_service_and_agree
         assert "Authorization is on now" in (observed.last_error_message or "")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("desired_state", [ServiceDesiredState.STOPPED, ServiceDesiredState.REMOVED])
+async def test_expired_activation_still_stops_workload_when_desired_state_is_not_running(
+    tmp_path: Path, desired_state: ServiceDesiredState
+) -> None:
+    repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
+    profile = _profile()
+    revision = _revision(profile)
+    repository.put_build_attestation(revision.build)
+    repository.put_revision(revision)
+    expired_service = _service(
+        revision,
+        desired_state=desired_state,
+        expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    ).model_copy(
+        update={
+            "observed_state": ServiceObservedState.RUNNING,
+            "backend_workload_id": "deployment-1",
+            "backend_workload_uid": "uid-1",
+        }
+    )
+    repository.create_managed_service(expired_service)
+    backend = _Backend()
+    reconciler = ManagedServiceReconciler(
+        repository=repository,
+        profiles=ExecutionProfileRegistry((profile,)),
+        authorization_guard=_AGREEMENT_GUARD,
+        backends={ExecutionBackendKind.KUBERNETES.value: backend},
+        team_id="team_alpha",
+        reconciler_id="reconciler-a",
+    )
+
+    observed = await reconciler.reconcile_once()
+
+    assert observed is not None
+    assert observed.observed_state is ServiceObservedState.AUTHORIZATION_EXPIRED
+    assert backend.desired_states == [ServiceDesiredState.STOPPED]
+
+
 # -- the managed_execution_service change, end to end ---------------------------
 
 

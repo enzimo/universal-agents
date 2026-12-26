@@ -37,6 +37,7 @@ from custom_agents.tool_result_hygiene import (
     classify_tool_result_text,
     positive_int,
 )
+from custom_agents.tool_result_json import build_json_outline, summarize_json_text
 from storage.artifact_repository import (
     ArtifactRepository,
     REF_KIND_TASK,
@@ -711,7 +712,7 @@ class TaskAwareToolResultOffloader:
         stored: Dict[str, Any],
     ) -> Dict[str, Any]:
         identity = stored.get("identity") if isinstance(stored.get("identity"), dict) else {}
-        return {
+        payload: Dict[str, Any] = {
             "offloaded_tool_result": True,
             "status": "offloaded",
             "message": f"This tool result was larger than the per-call limit. {SAVED_RESULT_MESSAGE}",
@@ -744,10 +745,35 @@ class TaskAwareToolResultOffloader:
                 if isinstance(block, dict)
             ],
             "mitigation_hints": [
-                "Read only bounded excerpts with inspect_tool_result_artifact.",
+                "Read bounded excerpts with inspect_tool_result_artifact (use action='read_json' with json_path for JSON fields, or action='read_chars' with start_char for long lines).",
                 "Rerun the prior tool with narrower parameters when possible.",
             ],
         }
+        outline_info = self._result_json_outline(event.result)
+        if outline_info is not None:
+            block_index, outline, outline_truncated = outline_info
+            payload["json_outline"] = outline
+            payload["json_outline_truncated"] = outline_truncated
+            if block_index != 0:
+                payload["json_outline_block_index"] = block_index
+        return payload
+
+    @staticmethod
+    def _result_json_outline(result: Any) -> Optional[tuple[int, Dict[str, str], bool]]:
+        if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+            return None
+        for index, block in enumerate(result["content"]):
+            if not isinstance(block, dict):
+                continue
+            if isinstance(block.get("text"), str):
+                summarized = summarize_json_text(block["text"], max_chars_budget=2600)
+                if summarized is not None:
+                    return index, summarized[0], summarized[1]
+            elif "json" in block and isinstance(block.get("json"), (dict, list)):
+                outline, truncated = build_json_outline(block["json"], max_chars_budget=2600)
+                if outline:
+                    return index, outline, truncated
+        return None
 
     @staticmethod
     def _preview_source(result: Any) -> str:

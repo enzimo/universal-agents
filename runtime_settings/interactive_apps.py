@@ -25,6 +25,7 @@ from runtime_settings.common import (
     _normalized_optional_string,
     _normalized_string_list,
 )
+from runtime_settings.values import _normalize_positive_float
 
 
 def default_signal_app_config() -> Dict[str, Any]:
@@ -278,17 +279,10 @@ class SignalAppSettings(BaseModel):
     )
     @classmethod
     def _normalize_positive_float(cls, value: Any, info: Any) -> float:
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"interactive_apps.plugins.builtin.signal.settings.{info.field_name} must be a number."
-            ) from exc
-        if parsed <= 0:
-            raise ValueError(
-                f"interactive_apps.plugins.builtin.signal.settings.{info.field_name} must be greater than 0."
-            )
-        return parsed
+        return _normalize_positive_float(
+            value,
+            field_name=f"interactive_apps.plugins.builtin.signal.settings.{info.field_name}",
+        )
 
     @field_validator("max_messages_per_poll", mode="before")
     @classmethod
