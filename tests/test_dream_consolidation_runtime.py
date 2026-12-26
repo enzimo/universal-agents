@@ -3830,6 +3830,8 @@ def test_decision_retraction_tag_hygiene_same_choice_tiebreak_short_title_and_cr
         "stored_earlier_conv_obj_pair_duplicate_redis_drop",
         "explicit_instead_of_cross_repo_pr",
         "explicit_instead_of_same_repo_other_pr",
+        "explicit_from_to_new_choice_mentions_other_issue_choice",
+        "explicit_from_to_with_unrelated_mention_of_other_issue_choice",
         "same_conv_billing_drop_and_lisbon_continuity",
         "cross_topic_return_and_short_porto_guard",
         "shared_obj_retract_and_foreign_retract_tag_hygiene",
@@ -4160,6 +4162,46 @@ def test_unified_filing_matrix_both_sweep_modes(tmp_path: Path, scenario: str) -
         assert forbidden_tag not in cw["tags"]
         assert "NOW: Use Adyen for payments" in r_s["cards"][q]
         assert "NOW: Use Stripe for payments" not in r_s["cards"][q]
+
+    elif scenario in {
+        "explicit_from_to_new_choice_mentions_other_issue_choice",
+        "explicit_from_to_with_unrelated_mention_of_other_issue_choice",
+    }:
+        turn3_text = (
+            "We changed storage from Kafka to Redis Streams"
+            if scenario == "explicit_from_to_new_choice_mentions_other_issue_choice"
+            else "We changed storage from S3 to Minio. Redis is not affected."
+        )
+        expected_issue12_active = (
+            ["Use Redis Streams for storage"]
+            if scenario == "explicit_from_to_new_choice_mentions_other_issue_choice"
+            else ["Use Minio for storage"]
+        )
+        convs = [
+            {
+                "cid": "conv_1",
+                "turns": [
+                    {"text": "Plan the session cache", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "We decided to use Redis for storage", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "Handle receipt uploads", "gh_url": "https://github.com/acme/shop/issues/12"},
+                    {"text": turn3_text, "gh_url": "https://github.com/acme/shop/issues/12", "tainted": True},
+                ],
+            }
+        ]
+        q = "What did we decide about the session cache?"
+        r_s = _run_matrix_case("single_sweep", active_convs=convs, l4_queries=(q,))
+        r_p = _run_matrix_case("per_turn", active_convs=convs, l4_queries=(q,))
+        assert r_s["topics"] == r_p["topics"]
+        assert len(r_s["topics"]) == 2
+        sc = next(v for v in r_s["topics"].values() if "session cache" in v["title"].lower())
+        ru = next(v for v in r_s["topics"].values() if "receipt uploads" in v["title"].lower())
+        assert sc["active"] == ["Use Redis for storage"]
+        assert sc["superseded"] == []
+        assert sc["tainted"] is False
+        assert ru["active"] == expected_issue12_active
+        assert ru["tainted"] is True
+        assert "NOW: Use Redis for storage" in r_s["cards"][q]
+        assert "NOW: Use Redis for storage" in r_p["cards"][q]
 
     elif scenario == "same_conv_billing_drop_and_lisbon_continuity":
         convs = [

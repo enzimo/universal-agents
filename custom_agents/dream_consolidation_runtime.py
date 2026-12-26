@@ -343,9 +343,10 @@ def _has_cross_conv_issue_vs_pr_mismatch(seg: _PartitionedTags, cand: _Partition
     return (seg_only_pr and cand_only_issue) or (seg_only_issue and cand_only_pr)
 
 
-def _has_explicit_old_choice_replacement(user_text: str) -> bool:
-    """Return True when a non-question, non-conditional clause explicitly names an old choice being replaced."""
+def _extract_explicit_replaced_choice_tokens(user_text: str) -> set[str]:
+    """Return distinctive tokens from only the ``<old>`` target of explicit replacement clauses."""
 
+    replaced_tokens: set[str] = set()
     for raw_sentence in _SENTENCE_BREAK_RE.split(str(user_text or "")):
         sent = raw_sentence.strip()
         if not sent or sent.endswith("?") or _INTERROGATIVE_START_RE.match(sent):
@@ -356,13 +357,18 @@ def _has_explicit_old_choice_replacement(user_text: str) -> bool:
             clause = raw_clause.strip(" .,;:")
             if not clause:
                 continue
-            if (
-                _INSTEAD_OF_USE_RE.match(clause)
-                or _USE_INSTEAD_OF_RE.match(clause)
-                or _CHANGED_FROM_TO_RE.match(clause)
-            ):
-                return True
-    return False
+            m = _INSTEAD_OF_USE_RE.match(clause)
+            if m:
+                replaced_tokens.update(extract_distinctive_tokens(m.group(1)))
+                continue
+            m = _USE_INSTEAD_OF_RE.match(clause)
+            if m:
+                replaced_tokens.update(extract_distinctive_tokens(m.group(2)))
+                continue
+            m = _CHANGED_FROM_TO_RE.match(clause)
+            if m:
+                replaced_tokens.update(extract_distinctive_tokens(m.group(2)))
+    return replaced_tokens
 
 
 def _should_skip_entity_tags_for_decision_route(
@@ -410,8 +416,10 @@ def _match_in_conversation_decision_topic(
         return None
     query_distinctive = extract_distinctive_tokens(user_text)
     current_has_active = bool(current_topic_slug and active_decisions_by_slug.get(current_topic_slug))
-    explicit_old_replace = (
-        allow_explicit_old_choice_replace and _has_explicit_old_choice_replacement(user_text)
+    replaced_old_tokens = (
+        _extract_explicit_replaced_choice_tokens(user_text)
+        if allow_explicit_old_choice_replace
+        else set()
     )
     for slug in topic_order:
         active_map = active_decisions_by_slug.get(slug)
@@ -436,11 +444,11 @@ def _match_in_conversation_decision_topic(
             if dec.action in {"active", "supersede"} and dec.decision_text.casefold() != active_map[dec.decision_key].casefold():
                 key_tokens = extract_distinctive_tokens(dec.decision_key)
                 old_choice_tokens = extract_distinctive_tokens(active_map[dec.decision_key]) - key_tokens
-                names_old_choice = bool(query_distinctive & old_choice_tokens)
                 if retractions_only:
-                    if explicit_old_replace and names_old_choice:
+                    if replaced_old_tokens and bool(replaced_old_tokens & old_choice_tokens):
                         return slug, topic_titles.get(slug, slug)
                     continue
+                names_old_choice = bool(query_distinctive & old_choice_tokens)
                 if slug == current_topic_slug:
                     return slug, topic_titles.get(slug, slug)
                 old_topic_tokens = extract_distinctive_tokens(topic_titles.get(slug, slug))
