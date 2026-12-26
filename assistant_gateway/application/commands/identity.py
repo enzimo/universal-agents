@@ -222,8 +222,12 @@ class IdentityCommandHandler:
     async def execute(self, request: IdentityCommandRequest) -> str:
         try:
             parts, choices = take_setup_options(_parse_user_parts(request.command))
-        except SetupOptionProblem as exc:
+        except (SetupOptionProblem, ValueError) as exc:
             return str(exc)
+        if not parts:
+            if request.channel_binding_enabled:
+                return str(USER_HELP_TEXT)
+            return f"{USER_HELP_TEXT}{_WEB_CHAT_USER_HELP_NOTE}"
         actor = request.actor
         if len(parts) == 1:
             if not request.channel_binding_enabled:

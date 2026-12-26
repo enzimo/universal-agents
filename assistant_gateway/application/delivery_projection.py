@@ -184,7 +184,21 @@ class GatewayDeliveryProjection:
             self._resolve_default_target_session is not None
             and (not normalized_owner or not default_owner or normalized_owner == default_owner)
         ):
-            return self._resolve_default_target_session()
+            candidate = self._resolve_default_target_session()
+            if candidate is None:
+                return None
+            candidate_owner = str(getattr(candidate, "owner_canonical_user_id", "") or "").strip()
+            if normalized_owner and candidate_owner and candidate_owner != normalized_owner:
+                self._logger.warning(
+                    "Refused scheduled default-target redirect because the default target belongs to another person. "
+                    "event=gateway_scheduled_delivery_default_target_owner_mismatch "
+                    "person_id=%s target_owner=%s target_session_key=%s",
+                    normalized_owner,
+                    candidate_owner,
+                    candidate.session_key,
+                )
+                return None
+            return candidate
         return None
 
     def _ensure_active_if_archived_web_chat(self, session: SessionRecord) -> SessionRecord:
@@ -238,6 +252,17 @@ class GatewayDeliveryProjection:
         owner = session.owner_canonical_user_id or self._settings.default_owner_canonical_user_id
         default_target = self._resolve_owner_default_target_session(owner)
         if default_target is None:
+            return None
+        target_owner = str(getattr(default_target, "owner_canonical_user_id", "") or "").strip()
+        if owner and target_owner and target_owner != owner:
+            self._logger.warning(
+                "Refused scheduled default-target redirect because the resolved target belongs to another person. "
+                "event=gateway_scheduled_delivery_default_target_owner_mismatch "
+                "person_id=%s target_owner=%s target_session_key=%s",
+                owner,
+                target_owner,
+                default_target.session_key,
+            )
             return None
         default_target = self._ensure_active_if_archived_web_chat(default_target)
         if default_target.session_key == session.session_key:
@@ -481,6 +506,10 @@ class GatewayDeliveryProjection:
                 metadata.conversation_id,
                 session_key,
             )
+        # Never deliver an envelope for one person into another person's session,
+        # regardless of which fallback path (request record, conversation id, or
+        # default session) resolved it.
+        self._refuse_other_persons_session(metadata, session)
         if session is not None and getattr(session, "saved_knowledge_page", None) is not None:
             redirected = self._redirect_locked_saved_ask(session, metadata=metadata)
             if redirected is not None:

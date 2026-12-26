@@ -121,15 +121,27 @@ class GatewaySessionService:
             )
 
         default_session = self._repository.get_session(default_session_key)
+        default_access_owner = (
+            owner_canonical_user_id
+            if owner_canonical_user_id is not None
+            else default_owner_canonical_user_id
+        )
         if default_session is not None and (
             not enforce_owner_scope
             or self._owner_allows_access(
                 default_session,
-                default_owner_canonical_user_id,
+                default_access_owner,
             )
         ):
             return default_session
         if default_session is not None and enforce_owner_scope:
+            raise PermissionError("Session not found.")
+        if (
+            enforce_owner_scope
+            and owner_canonical_user_id is not None
+            and default_owner_canonical_user_id is not None
+            and owner_canonical_user_id != default_owner_canonical_user_id
+        ):
             raise PermissionError("Session not found.")
         return self._repository.create_session(
             session_key=default_session_key,

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
 from assistant_gateway.application.account_links import (
@@ -316,6 +317,15 @@ class GatewayLinkResults:
             name=f"gateway_link_result_{form.session_id[:12]}",
         )
 
+    def _validated_deadline(self, expires_at_utc: str) -> datetime | None:
+        if not str(expires_at_utc or "").strip():
+            return None
+        try:
+            deadline = watch_deadline(expires_at_utc)
+        except ValueError:
+            return None
+        return deadline if deadline.tzinfo is not None else None
+
     def watch_sign_in(
         self,
         *,
@@ -325,9 +335,10 @@ class GatewayLinkResults:
         tool_id: str,
         team_app: bool = False,
     ) -> None:
-        if not page.expires_at_utc:
+        deadline = self._validated_deadline(page.expires_at_utc)
+        if deadline is None:
             self._logger.warning(
-                "The broker gave the sign-in page no expiry, so its result is not watched. "
+                "The broker gave the sign-in page no valid expiry, so its result is not watched. "
                 "event=gateway_link_sign_in_not_watched display_name=%s session_key=%s correlation_id=%s",
                 page.display_name,
                 target.session_key,
@@ -336,22 +347,38 @@ class GatewayLinkResults:
             return
         self._watches.start(
             self._finish_sign_in(
-                page, restart_command, target, tool_id, TOOL_SETUP_TEAM_SIGN_IN_APP if team_app else TOOL_SETUP_SIGN_IN
+                page,
+                restart_command,
+                target,
+                tool_id,
+                TOOL_SETUP_TEAM_SIGN_IN_APP if team_app else TOOL_SETUP_SIGN_IN,
+                deadline=deadline,
             ),
             name=f"gateway_link_sign_in_result_{target.correlation_id[:24]}",
         )
 
     def watch_team_export(self, *, page: BrokerSignInPage, target: LinkResultTarget) -> None:
+        deadline = self._validated_deadline(page.expires_at_utc)
+        if deadline is None:
+            self._logger.warning(
+                "The broker gave the team export page no valid expiry, so its result is not watched. "
+                "event=gateway_team_export_not_watched session_key=%s correlation_id=%s",
+                target.session_key,
+                target.correlation_id,
+            )
+            return
         self._watches.start(
-            self._finish_team_export(page, target),
+            self._finish_team_export(page, target, deadline=deadline),
             name=f"gateway_team_export_result_{target.correlation_id[:24]}",
         )
 
-    async def _finish_team_export(self, page: BrokerSignInPage, target: LinkResultTarget) -> None:
+    async def _finish_team_export(
+        self, page: BrokerSignInPage, target: LinkResultTarget, *, deadline: datetime
+    ) -> None:
         outcome = await watch_broker_session(
             read_status=lambda: self._broker.get_sign_in_status(status_url=page.status_url),
             is_final=team_export_status_is_final,
-            deadline=watch_deadline(page.expires_at_utc),
+            deadline=deadline,
             clock=self._clock,
             poll_interval_seconds=self._poll_interval_seconds,
             on_read_failed=lambda error: self._log_read_failed(_PAGE_TEAM_EXPORT, target, error),
@@ -406,12 +433,19 @@ class GatewayLinkResults:
             await self._tell_waiting_tasks(target, tool_id=tool_id, kind=TOOL_SETUP_ACCOUNT_LINK, owner=owner)
 
     async def _finish_sign_in(
-        self, page: BrokerSignInPage, restart_command: str, target: LinkResultTarget, tool_id: str, kind: str
+        self,
+        page: BrokerSignInPage,
+        restart_command: str,
+        target: LinkResultTarget,
+        tool_id: str,
+        kind: str,
+        *,
+        deadline: datetime,
     ) -> None:
         outcome = await watch_broker_session(
             read_status=lambda: self._broker.get_sign_in_status(status_url=page.status_url),
             is_final=lambda payload: str(payload.get("status") or "") in SIGN_IN_FINAL_STATUSES,
-            deadline=watch_deadline(page.expires_at_utc),
+            deadline=deadline,
             clock=self._clock,
             poll_interval_seconds=self._poll_interval_seconds,
             on_read_failed=lambda error: self._log_read_failed(_PAGE_SIGN_IN, target, error),

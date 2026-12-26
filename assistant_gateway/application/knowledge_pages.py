@@ -94,6 +94,7 @@ CONTINUED_ROWS = {
     KnowledgeCommandAction.LIST_CONTRIBUTIONS: "contributions",
     KnowledgeCommandAction.HISTORY: "revisions",
 }
+_MAX_CONTINUATION_PAGES = 50
 
 
 class KnowledgeEditorReferences(Protocol):
@@ -342,9 +343,30 @@ class GatewayKnowledgePages:
                           reply: dict[str, Any], rows: str) -> dict[str, Any]:
         """The rows the browser asked for, asking again from each ``next_offset`` (module docstring)."""
 
-        end = int(body["offset"]) + int(body["limit"])
-        while reply.get("outcome") == "ok" and int(reply.get("next_offset", end)) < end:
-            start = int(reply["next_offset"])
+        current_offset = int(body["offset"])
+        end = current_offset + int(body["limit"])
+        for _ in range(_MAX_CONTINUATION_PAGES):
+            if reply.get("outcome") != "ok":
+                return reply
+            raw_next = reply.get("next_offset")
+            if raw_next is None or isinstance(raw_next, bool):
+                return reply
+            try:
+                start = int(raw_next)
+            except (TypeError, ValueError):
+                LOGGER.warning("A Knowledge list continuation returned an invalid next_offset; "
+                               "the browser gets the rows so far. "
+                               "event=web_knowledge_continuation_invalid_offset action=%s next_offset=%r",
+                               action.value, raw_next)
+                return reply
+            if start >= end:
+                return reply
+            if start <= current_offset:
+                LOGGER.warning("A Knowledge list continuation did not advance next_offset; "
+                               "the browser gets the rows so far. "
+                               "event=web_knowledge_continuation_stalled action=%s offset=%s next_offset=%s",
+                               action.value, current_offset, start)
+                return reply
             more = await self._request(kind, {**body, "offset": start, "limit": end - start}, person_id, action)
             if more.get("outcome") != "ok":
                 return more
@@ -352,6 +374,7 @@ class GatewayKnowledgePages:
                 LOGGER.warning("A Knowledge list continuation returned no rows; the browser gets the rows so far. "
                                "event=web_knowledge_continuation_empty action=%s offset=%s", action.value, start)
                 return reply
+            current_offset = start
             reply = {**more, rows: [*reply[rows], *more[rows]]}
         return reply
 

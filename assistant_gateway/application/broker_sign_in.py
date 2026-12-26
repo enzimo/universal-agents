@@ -23,8 +23,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Any, Final
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
+from assistant_gateway.application.broker_sessions import (
+    validate_absolute_http_url,
+    validated_user_form_url,
+)
 from assistant_gateway.application.ports import (
     GatewaySecureBroker,
     GatewaySecureBrokerRefusal,
@@ -97,6 +101,11 @@ def _login_url_format(login_url: str) -> str:
     if len(parts) >= 3 and parts[0] == "auth":
         return "signed_v1" if parts[2].startswith("v1.") else "legacy_unsigned"
     return "unknown"
+
+
+def _status_url_for_login_url(broker_login_url: str) -> str:
+    parsed = urlsplit(broker_login_url)
+    return urlunsplit((parsed.scheme, parsed.netloc, f"{parsed.path.rstrip('/')}/status", "", ""))
 
 
 class GatewayBrokerSignIns:
@@ -174,11 +183,22 @@ class GatewayBrokerSignIns:
                 exc.reason_code or "-",
             )
             return f"Could not start {display_name} setup. {exc.message}"
-        broker_login_url = str(payload.get("login_url") or "")
+        broker_login_url = str(payload.get("login_url") or "").strip()
         if not broker_login_url:
             return str(payload.get("message") or f"The {display_name} sign-in page could not be opened.")
         created_method = str(payload.get("method") or method or "").strip().lower()
-        login_url = self._broker.user_form_url(broker_login_url)
+        try:
+            validate_absolute_http_url(broker_login_url, name="login_url")
+            login_url = validated_user_form_url(self._broker.user_form_url(broker_login_url))
+        except ValueError as exc:
+            LOGGER.error(
+                "Broker returned an invalid sign-in address. event=gateway_broker_auth_session_url_invalid "
+                "provider=%s method=%s error=%s",
+                provider,
+                created_method,
+                exc,
+            )
+            return f"The secure tool broker returned an unusable {display_name} sign-in address. Try again later."
         url_format = _login_url_format(broker_login_url)
         LOGGER.info(
             "Broker sign-in page created. event=gateway_broker_auth_session_created provider=%s method=%s "
@@ -217,7 +237,7 @@ class GatewayBrokerSignIns:
                 receipt=receipt,
                 broker_page=True,
             ),
-            status_url=f"{broker_login_url.rstrip('/')}/status",
+            status_url=_status_url_for_login_url(broker_login_url),
             expires_at_utc=expires_at,
             display_name=display_name,
         )

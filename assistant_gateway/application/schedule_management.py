@@ -163,6 +163,7 @@ class GatewayScheduleListing:
 
 # The contract's page size for schedule lists; longer lists are read page by page.
 SCHEDULE_PAGE_SIZE = 50
+_MAX_SCHEDULE_LIST_PAGES = 200
 # Dedicated change kind in ``ua_definitions/access/tools/functions.yaml`` under ``fn:schedule_kind_defaults``.
 SCHEDULE_KIND_DEFAULT_CHANGE_KIND = "schedule_kind_default"
 _LOGGER = logging.getLogger(__name__)
@@ -457,7 +458,7 @@ class GatewayScheduleApplication:
             body["delivery_ref"] = delivery_ref
         listed: list[GatewayScheduleView] = []
         offset = 0
-        while True:
+        for _ in range(_MAX_SCHEDULE_LIST_PAGES):
             reply = await self._team_commands.request(
                 "schedules.list", {**body, "offset": offset, "limit": SCHEDULE_PAGE_SIZE}, person_id=person
             )
@@ -467,13 +468,20 @@ class GatewayScheduleApplication:
                 GatewayScheduleView.from_wire(row, session_key=session_key)
                 for row in reply["schedules"]
             )
-            if "next_offset" not in reply:
+            raw_next_offset = reply.get("next_offset")
+            if raw_next_offset is None:
                 listed.sort(key=lambda item: (max(item.paused_until or "", item.next_fire_at or ""), item.schedule_id))
                 return GatewayScheduleListing(True, "schedule_listed", tuple(listed))
-            following = int(reply["next_offset"])
+            if isinstance(raw_next_offset, bool):
+                return GatewayScheduleListing(False, "The schedule list returned an invalid next page cursor. Try again.")
+            try:
+                following = int(raw_next_offset)
+            except (TypeError, ValueError):
+                return GatewayScheduleListing(False, "The schedule list returned an invalid next page cursor. Try again.")
             if following <= offset:
                 return GatewayScheduleListing(False, "The schedule list did not advance to its next page. Try again.")
             offset = following
+        return GatewayScheduleListing(False, "The schedule list exceeded the maximum page limit. Try again.")
 
     async def pause(
         self,
