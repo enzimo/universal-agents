@@ -125,9 +125,16 @@ class FederationQuotaTracker:
     def snapshot(self, peer_key: str, *, now: Optional[datetime] = None) -> dict[str, int]:
         ts = self._clock() if now is None else now
         with self._lock:
-            bucket = self._prune_window(peer_key, ts)
+            bucket = self._message_times.get(peer_key)
+            if bucket is not None:
+                cutoff = ts - timedelta(hours=1)
+                while bucket and bucket[0] <= cutoff:
+                    bucket.popleft()
+                messages_in_last_hour = len(bucket)
+            else:
+                messages_in_last_hour = 0
             return {
-                "messages_in_last_hour": len(bucket),
+                "messages_in_last_hour": messages_in_last_hour,
                 "queued_bytes": self._queued_bytes.get(peer_key, 0),
                 "dead_letter_copies": self._dlq_copies.get(peer_key, 0),
             }
@@ -142,8 +149,14 @@ def validate_peer_person_ref(
 
     if peer_person is None:
         return None
-    claimed_inst = str(peer_person.get("installation", "")).strip()
-    person_ref = str(peer_person.get("person_ref", "")).strip()
+    if not isinstance(peer_person, Mapping):
+        return "peer_person must be a mapping with installation and person_ref."
+    raw_inst = peer_person.get("installation")
+    raw_person_ref = peer_person.get("person_ref")
+    if not isinstance(raw_inst, str) or not isinstance(raw_person_ref, str):
+        return "peer_person must include both installation and person_ref."
+    claimed_inst = raw_inst.strip()
+    person_ref = raw_person_ref.strip()
     if not claimed_inst or not person_ref:
         return "peer_person must include both installation and person_ref."
     if claimed_inst != expected_installation:

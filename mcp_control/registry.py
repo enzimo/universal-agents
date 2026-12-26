@@ -701,6 +701,23 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _safe_json_path(directory: Path, identifier: str) -> Path | None:
+    normalized = str(identifier or "").strip()
+    if (
+        not normalized
+        or normalized in {".", ".."}
+        or "/" in normalized
+        or "\\" in normalized
+        or "\x00" in normalized
+    ):
+        return None
+    base = directory.resolve()
+    candidate = (base / f"{normalized}.json").resolve(strict=False)
+    if candidate.parent != base:
+        return None
+    return candidate
+
+
 class MCPConnectionStore:
     """File-owned repository for immutable definitions and lifecycle observations."""
 
@@ -719,8 +736,8 @@ class MCPConnectionStore:
         return tuple(records)
 
     def get(self, connection_id: str) -> MCPConnectionRecordV1 | None:
-        path = self.paths.records / f"{str(connection_id or '').strip()}.json"
-        if not path.is_file():
+        path = _safe_json_path(self.paths.records, connection_id)
+        if path is None or not path.is_file():
             return None
         return MCPConnectionRecordV1.model_validate_json(
             path.read_text(encoding="utf-8")
@@ -805,37 +822,38 @@ class MCPConnectionStore:
         connection_id: str,
         operations: Sequence[MCPOperationDefinitionV1],
     ) -> MCPConnectionRecordV1:
-        current = self.require(connection_id)
-        normalized = tuple(sorted(operations, key=lambda item: item.operation_name))
-        if current.operations and current.operations != normalized:
-            payload = current.model_dump(
-                mode="python",
-                exclude={"record_digest", "operation_catalog_sha256"},
-            )
-            payload.update(
-                lifecycle=MCPConnectionLifecycle.DRIFTED,
+        with _registry_lock(self.paths):
+            current = self.require(connection_id)
+            normalized = tuple(sorted(operations, key=lambda item: item.operation_name))
+            if current.operations and current.operations != normalized:
+                payload = current.model_dump(
+                    mode="python",
+                    exclude={"record_digest", "operation_catalog_sha256"},
+                )
+                payload.update(
+                    lifecycle=MCPConnectionLifecycle.DRIFTED,
+                    updated_at_utc=utc_now(),
+                    drift_reason="The discovered MCP operation catalog or schema changed.",
+                )
+                drifted = MCPConnectionRecordV1.build(**payload)
+                self.save(drifted)
+                raise PermissionError("MCP operation catalog drifted and was quarantined.")
+            if current.operations == normalized:
+                return current
+            updated = MCPConnectionRecordV1.build(
+                **current.model_dump(
+                    mode="python",
+                    exclude={
+                        "record_digest",
+                        "operation_catalog_sha256",
+                        "operations",
+                        "updated_at_utc",
+                    },
+                ),
+                operations=normalized,
                 updated_at_utc=utc_now(),
-                drift_reason="The discovered MCP operation catalog or schema changed.",
             )
-            drifted = MCPConnectionRecordV1.build(**payload)
-            self.save(drifted)
-            raise PermissionError("MCP operation catalog drifted and was quarantined.")
-        if current.operations == normalized:
-            return current
-        updated = MCPConnectionRecordV1.build(
-            **current.model_dump(
-                mode="python",
-                exclude={
-                    "record_digest",
-                    "operation_catalog_sha256",
-                    "operations",
-                    "updated_at_utc",
-                },
-            ),
-            operations=normalized,
-            updated_at_utc=utc_now(),
-        )
-        return self.save(updated)
+            return self.save(updated)
 
     def update_lifecycle(
         self,
@@ -845,20 +863,21 @@ class MCPConnectionStore:
         approval: ChangeApprovalRecordV1 | None = None,
         reason: str | None = None,
     ) -> MCPConnectionRecordV1:
-        current = self.require(connection_id)
-        payload = current.model_dump(
-            mode="python",
-            exclude={"record_digest", "operation_catalog_sha256"},
-        )
-        payload.update(
-            lifecycle=lifecycle,
-            approval=approval if approval is not None else current.approval,
-            updated_at_utc=utc_now(),
-            rejection_reason=(
-                reason if lifecycle == MCPConnectionLifecycle.REJECTED else None
-            ),
-        )
-        return self.save(MCPConnectionRecordV1.build(**payload))
+        with _registry_lock(self.paths):
+            current = self.require(connection_id)
+            payload = current.model_dump(
+                mode="python",
+                exclude={"record_digest", "operation_catalog_sha256"},
+            )
+            payload.update(
+                lifecycle=lifecycle,
+                approval=approval if approval is not None else current.approval,
+                updated_at_utc=utc_now(),
+                rejection_reason=(
+                    reason if lifecycle == MCPConnectionLifecycle.REJECTED else None
+                ),
+            )
+            return self.save(MCPConnectionRecordV1.build(**payload))
 
 
 def descriptor_from_server_config(
@@ -1253,29 +1272,31 @@ def validate_mcp_network_target(
         raise PermissionError("MCP endpoint DNS resolution returned no addresses.")
     for raw in addresses:
         address = ipaddress.ip_address(raw)
-        if address.is_loopback and not allow_loopback:
+        effective = (
+            address.ipv4_mapped
+            if isinstance(address, ipaddress.IPv6Address)
+            and address.ipv4_mapped is not None
+            else address
+        )
+        if effective.is_loopback:
+            if not allow_loopback:
+                raise PermissionError(
+                    "MCP endpoint resolves to loopback, which policy forbids."
+                )
+            continue
+        if (
+            effective.is_link_local
+            or effective.is_reserved
+            or effective.is_unspecified
+            or effective.is_multicast
+        ):
             raise PermissionError(
-                "MCP endpoint resolves to loopback, which policy forbids."
+                "MCP endpoint resolves to a link-local, reserved, or non-routable address."
             )
         if (
-            (
-                address.is_private
-                or address.is_link_local
-                or address.is_reserved
-                or address.is_unspecified
-                or address.is_multicast
-            )
-            and not (address.is_loopback and allow_loopback)
+            (effective.is_private or not effective.is_global)
             and not allow_private_networks
-            and not (
-                private_host_allowed
-                and address.is_private
-                and not address.is_loopback
-                and not address.is_link_local
-                and not address.is_reserved
-                and not address.is_unspecified
-                and not address.is_multicast
-            )
+            and not private_host_allowed
         ):
             raise PermissionError(
                 "MCP endpoint resolves to a private, link-local, reserved, or non-routable address."

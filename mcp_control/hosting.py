@@ -138,6 +138,23 @@ def _read_if_present(path: Path, model: type[_Record]) -> _Record | None:
     return model.model_validate_json(text)
 
 
+def _safe_json_path(directory: Path, identifier: str) -> Path | None:
+    normalized = str(identifier or "").strip()
+    if (
+        not normalized
+        or normalized in {".", ".."}
+        or "/" in normalized
+        or "\\" in normalized
+        or "\x00" in normalized
+    ):
+        return None
+    base = directory.resolve()
+    candidate = (base / f"{normalized}.json").resolve(strict=False)
+    if candidate.parent != base:
+        return None
+    return candidate
+
+
 class MCPHostedServerStore:
     def __init__(self, paths: MCPHostingPaths) -> None:
         self.paths = paths
@@ -153,8 +170,12 @@ class MCPHostedServerStore:
         return tuple(definition for definition in found if definition is not None)
 
     def require(self, hosted_server_id: str) -> MCPHostedServerDefinitionV1:
-        path = self.paths.definitions / f"{str(hosted_server_id or '').strip()}.json"
-        definition = _read_if_present(path, MCPHostedServerDefinitionV1)
+        path = _safe_json_path(self.paths.definitions, hosted_server_id)
+        definition = (
+            _read_if_present(path, MCPHostedServerDefinitionV1)
+            if path is not None
+            else None
+        )
         if definition is None:
             raise FileNotFoundError(f"Hosted MCP definition not found: {hosted_server_id}")
         return definition
@@ -175,22 +196,27 @@ class MCPHostedServerStore:
         *,
         principal_id: str,
     ) -> MCPHostedServerDefinitionV1:
-        current = self.require(hosted_server_id)
-        updated = MCPHostedServerDefinitionV1.model_validate(
-            {
-                **current.model_dump(mode="python"),
-                "lifecycle": lifecycle,
-                "updated_at_utc": utc_now(),
-                "installed_by_principal_id": (
-                    principal_id
-                    if lifecycle == HostedMCPLifecycle.STOPPED
-                    and current.lifecycle == HostedMCPLifecycle.PENDING
-                    else current.installed_by_principal_id
-                ),
-                "last_transition_by_principal_id": principal_id,
-            }
-        )
-        return self.save(updated)
+        with _lock(self.paths):
+            current = self.require(hosted_server_id)
+            updated = MCPHostedServerDefinitionV1.model_validate(
+                {
+                    **current.model_dump(mode="python"),
+                    "lifecycle": lifecycle,
+                    "updated_at_utc": utc_now(),
+                    "installed_by_principal_id": (
+                        principal_id
+                        if lifecycle == HostedMCPLifecycle.STOPPED
+                        and current.lifecycle == HostedMCPLifecycle.PENDING
+                        else current.installed_by_principal_id
+                    ),
+                    "last_transition_by_principal_id": principal_id,
+                }
+            )
+            _atomic_json(
+                self.paths.definitions / f"{updated.hosted_server_id}.json",
+                updated,
+            )
+            return updated
 
     def remove_recoverably(
         self,
@@ -198,42 +224,53 @@ class MCPHostedServerStore:
         *,
         principal_id: str,
     ) -> MCPHostedServerDefinitionV1:
-        current = self.require(hosted_server_id)
-        removed = MCPHostedServerDefinitionV1.model_validate(
-            {
-                **current.model_dump(mode="python"),
-                "lifecycle": HostedMCPLifecycle.REMOVED,
-                "updated_at_utc": utc_now(),
-                "last_transition_by_principal_id": principal_id,
-            }
-        )
         with _lock(self.paths):
+            current = self.require(hosted_server_id)
+            removed = MCPHostedServerDefinitionV1.model_validate(
+                {
+                    **current.model_dump(mode="python"),
+                    "lifecycle": HostedMCPLifecycle.REMOVED,
+                    "updated_at_utc": utc_now(),
+                    "last_transition_by_principal_id": principal_id,
+                }
+            )
             destination = self.paths.removed / f"{removed.hosted_server_id}.json"
             _atomic_json(destination, removed)
             (self.paths.definitions / f"{removed.hosted_server_id}.json").unlink()
-        return removed
+            return removed
 
-    def _start_failure_path(self, hosted_server_id: str) -> Path:
-        return self.paths.start_failures / f"{str(hosted_server_id or '').strip()}.json"
+    def _start_failure_path(self, hosted_server_id: str) -> Path | None:
+        return _safe_json_path(self.paths.start_failures, hosted_server_id)
+
+    def _require_start_failure_path(self, hosted_server_id: str) -> Path:
+        path = self._start_failure_path(hosted_server_id)
+        if path is None:
+            raise ValueError(f"Invalid hosted MCP server id: {hosted_server_id!r}")
+        return path
 
     def record_start_failure(self, hosted_server_id: str, reason: str, *, at: datetime) -> HostedMCPStartFailureV1:
         """Keep why the server's sidecar could not start (the broker, for a server set to run)."""
 
+        path = self._require_start_failure_path(hosted_server_id)
         failure = HostedMCPStartFailureV1(hosted_server_id=hosted_server_id, reason=reason[:4000], failed_at=at)
         with _lock(self.paths):
-            _atomic_json(self._start_failure_path(hosted_server_id), failure)
+            _atomic_json(path, failure)
         return failure
 
     def clear_start_failure(self, hosted_server_id: str) -> None:
         """Forget the last start failure: the sidecar started, or the server was stopped."""
 
+        path = self._require_start_failure_path(hosted_server_id)
         with _lock(self.paths):
-            self._start_failure_path(hosted_server_id).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
 
     def start_failure(self, hosted_server_id: str) -> HostedMCPStartFailureV1 | None:
         """Why the server's sidecar last could not start, or ``None`` after a start or a stop cleared it."""
 
-        return _read_if_present(self._start_failure_path(hosted_server_id), HostedMCPStartFailureV1)
+        path = self._start_failure_path(hosted_server_id)
+        if path is None:
+            return None
+        return _read_if_present(path, HostedMCPStartFailureV1)
 
 
 
