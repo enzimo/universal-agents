@@ -11,7 +11,7 @@ from custom_tools.non_interactive_shell import (
     _validate_command_path_tokens,
 )
 from custom_agents.code_access import REASON_NO_AGENT, embedded_commands
-from custom_tools.path_policy import WORKSPACE_PATH_DENIED
+from custom_tools.path_policy import PROTECTED_RUNTIME_CONTROL_DENIED, WORKSPACE_PATH_DENIED
 from ua_kernel.ports.folder_sandbox import PathPolicyError
 from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
 from tests.task_work_support import set_agent_ref
@@ -53,6 +53,33 @@ def test_shell_path_validation_still_rejects_other_outside_paths(
             cwd=str(agents_workspace),
         )
     assert raised.value.reason_code == WORKSPACE_PATH_DENIED
+
+
+def test_shell_path_validation_does_not_fail_open_on_comments_or_unmatched_quotes(
+    agents_workspace: Path,
+) -> None:
+    instance_root = agents_workspace.parent.parent
+    control_file = instance_root / "control" / "SOUL.md"
+
+    with pytest.raises(PathPolicyError) as outside_exc:
+        _validate_command_path_tokens("cat /etc/passwd # '", cwd=str(agents_workspace))
+    assert outside_exc.value.reason_code == WORKSPACE_PATH_DENIED
+
+    with pytest.raises(PathPolicyError) as control_comment_exc:
+        _validate_command_path_tokens(f'cat {control_file} # "', cwd=str(agents_workspace))
+    assert control_comment_exc.value.reason_code == PROTECTED_RUNTIME_CONTROL_DENIED
+
+    with pytest.raises(PathPolicyError) as unclosed_exc:
+        _validate_command_path_tokens(f'cat {control_file} "', cwd=str(agents_workspace))
+    assert unclosed_exc.value.reason_code == PROTECTED_RUNTIME_CONTROL_DENIED
+
+    with pytest.raises(PathPolicyError) as subshell_exc:
+        _validate_command_path_tokens('sh -lc "cat /etc/passwd"', cwd=str(agents_workspace))
+    assert subshell_exc.value.reason_code == WORKSPACE_PATH_DENIED
+
+    # Benign comments with apostrophes and inline hashes stay allowed.
+    _validate_command_path_tokens("echo 'ok' # don't fail", cwd=str(agents_workspace))
+    _validate_command_path_tokens("echo foo#bar", cwd=str(agents_workspace))
 
 
 # --- commands with no agent behind them ---------------------------------------
