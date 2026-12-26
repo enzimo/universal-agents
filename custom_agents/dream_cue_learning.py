@@ -63,32 +63,22 @@ _USER_SLASH_PASS_RE = re.compile(
 _LOGIN_CONTEXT_RE = re.compile(
     r"(?i)\b(?:log\s+in|(?<!/)login(?!\s*/)|sign\s*in|connect|connecting|auth|authenticate|credentials?|creds?|ssh|sudo|basic\s+auth|username/password|user/pass)\b"
 )
-# Bounded pair-adjacent login-action patterns for hyphenated/dotted slugs after admin/ or root/.
-# Every branch requires an explicit login/credential keyword (never a bare ':' or '=') so headings
-# like 'topic: admin/billing-page' and nouns like 'auth events' stay intact while real login
-# sentences ('Connect to staging with admin/...', 'The staging login is root/...', 'login `admin/...`')
-# still redact in linear time.
-_SLUG_LOGIN_KW = (
-    r"(?:log[ \t]+in|(?<!/)login|sign[ \t]*in|connect(?:ing)?|authenticate|ssh|sudo|"
-    r"basic[ \t]+auth|credentials?|creds?|username/password|user/pass)"
+# Single fail-safe proximity rule for admin/root slash credentials: redact when a login/auth
+# word appears within 80 chars before or 48 chars after the pair, unless that login word is
+# followed within 2 words by a topic noun or preceded by 'after'/'before', or 'open'/'edit'/'view'
+# stands directly before the pair.
+_LOGIN_PROXIMITY_WORD_RE = re.compile(
+    r"(?i)\b(?:log[ \t]+in|(?<!/)login(?!\s*/)|sign[ \t]*in|connect(?:ing)?|auth(?:enticat(?:e|ion))?|credentials?|creds?|ssh|sudo|basic[ \t]+auth|username/password|user/pass)\b"
 )
-_SLUG_LOGIN_BEFORE_RE = re.compile(
-    r"(?i)\b"
-    + _SLUG_LOGIN_KW
-    + r"(?:"
-    + r"(?:[ \t]+(?:as|with|using|via))?[ \t]*[:=]?"
-    + r"|(?:[ \t]+(?:to|into|on|at|for|of))?(?:[ \t]+(?!(?:and|or|open|edit|view|check|rename|fix|update|delete)\b)[A-Za-z0-9._-]{1,32}){1,3}[ \t]+(?:with|as|using|via)"
-    + r"|(?:[ \t]+(?:for|on|to|of)(?:[ \t]+[A-Za-z0-9._-]{1,32}){1,3})?(?:[ \t]*(?:[:=]|=>|->)|[ \t]+(?:is|was|are|=))"
-    + r")$"
+_LOGIN_PRECEDED_BY_TEMPORAL_RE = re.compile(r"(?i)\b(?:after|before)[ \t]+(?:the[ \t]+)?$")
+_LOGIN_FOLLOWED_BY_TOPIC_NOUN_RE = re.compile(
+    r"(?i)^(?:[ \t]+[A-Za-z0-9_-]{1,32})?[ \t]+"
+    r"(?:events?|history|failures?|attempts?|pages?|forms?|flows?|bugs?|branch(?:es)?|"
+    r"emails?|keys?|logs?|metrics?|alerts?|audits?|polic(?:y|ies)|settings?|config|"
+    r"screens?|modals?|buttons?|banners?|errors?|ui|ux|service|module|handler|middleware|"
+    r"endpoints?|routes?|tests?|issues?|tickets?|docs?)\b"
 )
-_SLUG_LOGIN_AFTER_RE = re.compile(
-    r"(?i)^[ \t]+(?:"
-    + r"to[ \t]+(?:connect|log[ \t]*in|sign[ \t]*in|auth(?:enticate)?|ssh|sudo|access)\b"
-    + r"|for[ \t]+(?:(?:the|our|my|a)[ \t]+)?(?:[A-Za-z0-9._-]{1,32}[ \t]+){0,2}"
-    + r"(?:ssh|sudo|login|log[ \t]*in|sign[ \t]*in|authentication|basic[ \t]+auth|credentials?|creds?)\b"
-    + r"|(?:credentials?|creds?)\b"
-    + r")"
-)
+_UI_ACTION_BEFORE_PAIR_RE = re.compile(r"(?i)\b(?:open|edit|view)[ \t]+[`'\"]?$")
 _CJK_SEP = r"(?:(?:是|为|は|です|는|은|입니다)(?:[ \t]*[:：=])?|=>|->|:=|[:=>：])"
 _CJK_SECRET_LABEL_RE = re.compile(
     r"(密码|密碼|口令|密钥|パスワード|비밀번호)[ \t]*"
@@ -1111,6 +1101,23 @@ def _is_filename_with_known_ext(rhs_clean: str) -> bool:
     return ext in _CODE_FILE_EXTS
 
 
+def _has_proximity_login_context(line: str, start: int, end: int) -> bool:
+    """Return True when a qualifying login/auth word appears near ``line[start:end]``."""
+
+    before = line[max(0, start - 80) : start]
+    if _UI_ACTION_BEFORE_PAIR_RE.search(before):
+        return False
+    after = line[end : min(len(line), end + 48)]
+    for win in (before, after):
+        for lm in _LOGIN_PROXIMITY_WORD_RE.finditer(win):
+            if _LOGIN_PRECEDED_BY_TEMPORAL_RE.search(win[: lm.start()]):
+                continue
+            if _LOGIN_FOLLOWED_BY_TOPIC_NOUN_RE.match(win[lm.end() :]):
+                continue
+            return True
+    return False
+
+
 def _redact_user_slash_pass_on_line(line: str) -> str:
     has_login_ctx = bool(_LOGIN_CONTEXT_RE.search(line))
 
@@ -1122,19 +1129,12 @@ def _redact_user_slash_pass_on_line(line: str) -> str:
         if not rhs_clean or rhs_clean == "[REDACTED]" or rhs_low in _SAFE_SLASH_RIGHT_WORDS:
             return match.group(0)
         if _is_plain_slash_path_or_slug(rhs_clean):
-            has_sep = any(ch in "-_." for ch in rhs_clean)
-            if has_sep:
-                before = line[max(0, match.start() - 80) : match.start()].rstrip(" \t`'\"(")
-                after = line[match.end() : min(len(line), match.end() + 48)].lstrip("`'\"")
-                pair_login_ctx = bool(_SLUG_LOGIN_BEFORE_RE.search(before) or _SLUG_LOGIN_AFTER_RE.search(after))
-            else:
-                pair_login_ctx = has_login_ctx
             if (
                 acct in _STRONG_SLASH_ACCOUNTS
-                and pair_login_ctx
                 and "/" not in rhs_clean
                 and not _SHORT_VERSION_SEG_RE.match(rhs_clean)
                 and not _is_filename_with_known_ext(rhs_clean)
+                and _has_proximity_login_context(line, match.start(), match.end())
             ):
                 return f"{match.group(1)}/[REDACTED]"
             return match.group(0)

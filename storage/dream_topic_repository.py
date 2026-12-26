@@ -1350,7 +1350,23 @@ def _resolve_deferred_decision_links_in_tx(
                 if d_conv and arow["source_conversation_id"] == d_conv:
                     matched_same_conv = arow
 
-        matched_assert = matched_same_conv if matched_same_conv is not None else matched_any
+        if matched_same_conv is not None:
+            # Prefer a newer matching assertion on the same topic as the conversation's own match
+            # (handling interleaved conversations on one topic) without jumping to another topic.
+            same_conv_tid = matched_same_conv["topic_id"]
+            matched_on_same_conv_topic = None
+            for arow in assert_entries:
+                if arow["decision_id"] == did:
+                    continue
+                if _order_key(arow) >= dord:
+                    break
+                if arow["topic_id"] != same_conv_tid:
+                    continue
+                if _deferred_target_matches_assertion(frag, arow["decision_key"], arow["decision_text"]):
+                    matched_on_same_conv_topic = arow
+            matched_assert = matched_on_same_conv_topic if matched_on_same_conv_topic is not None else matched_same_conv
+        else:
+            matched_assert = matched_any
         if matched_assert is None:
             continue
 
@@ -1389,8 +1405,14 @@ def _resolve_deferred_decision_links_in_tx(
 
         target_key = matched_assert["decision_key"]
         target_sha = _decision_text_sha256(matched_assert["decision_text"])
+        cur_sha_existing = str(drow["target_decision_sha256"] or "").strip()
         if dkind == "retract":
-            if moved_topic or dkey != target_key or dkey == PENDING_RETRACT_DECISION_KEY:
+            if (
+                moved_topic
+                or dkey != target_key
+                or dkey == PENDING_RETRACT_DECISION_KEY
+                or (target_sha and cur_sha_existing != target_sha)
+            ):
                 conn.execute(
                     f"""
                     UPDATE dream_topic_decisions

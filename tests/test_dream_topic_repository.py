@@ -4260,6 +4260,87 @@ def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_a
             assert b_act == exp_bill_active, tag_v
             assert i_act == ["Use Adyen for invoices"], tag_v
 
+    # 20. Interleaved conversations on the SAME topic where Conv B re-adopts Adyen in different wording
+    # between Conv A's initial assertion and Conv A's final drop retracts Adyen both in one sweep and step-by-step.
+    for mode_il in ("single_sweep", "message_by_message"):
+        owner_il = f"sam_interleaved_{mode_il}"
+        c_a = f"conv_il_a_{mode_il}"
+        c_b = f"conv_il_b_{mode_il}"
+        conv_repo.ensure_thread(
+            conversation_id=c_a,
+            team_id=TEAM,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner_il,
+            requester_id=owner_il,
+            root_task_id=f"{c_a}_t1",
+            subject_preview="Billing Engine",
+            owner_canonical_user_id=owner_il,
+        )
+        conv_repo.ensure_thread(
+            conversation_id=c_b,
+            team_id=TEAM,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner_il,
+            requester_id=owner_il,
+            root_task_id=f"{c_b}_t1",
+            subject_preview="Billing Engine",
+            owner_canonical_user_id=owner_il,
+        )
+        steps_il = (
+            (c_a, 1, None, "topic: Billing Engine\nUse Adyen for payments.", -40.0),
+            (c_b, 1, None, "topic: Billing Engine\nUse Stripe instead of Adyen.", -30.0),
+            (c_b, 2, f"{c_b}_t1", "topic: Billing Engine\nUse Adyen instead of Stripe.", -20.0),
+            (c_a, 2, f"{c_a}_t1", "topic: Billing Engine\nLet's drop Adyen.", -10.0),
+        )
+        for cid_k, t_i, prev_tid, t_txt, t_off in steps_il:
+            tid_k = f"{cid_k}_t{t_i}"
+            conv_repo.append_turn(
+                conversation_id=cid_k,
+                task_id=tid_k,
+                followup_to_task_id=prev_tid,
+                owner_agent_id="lead_1",
+                owner_named_agent_type="TeamArchitect",
+                requester_name=owner_il,
+                requester_id=owner_il,
+                requester_type="user_req",
+                correlation_id=f"corr_{tid_k}",
+                problem_text=t_txt,
+                task_status="completed",
+                owner_canonical_user_id=owner_il,
+            )
+            conv_repo.update_turn_completion(
+                task_id=tid_k,
+                task_status="completed",
+                final_answer_text="Done.",
+                turn_summary_text="Done.",
+                external_content_tainted=False,
+                origin_class="person",
+            )
+            with conv_repo._write() as conn:
+                b = conv_repo._dialect.bind
+                conn.execute(
+                    f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                    (_iso(t_off), _iso(t_off), tid_k),
+                )
+                conn.commit()
+            if mode_il == "message_by_message":
+                runtime.consolidate_conversation(
+                    team_id=TEAM, owner_scope_key=owner_il, conversation_id=cid_k, now_utc=_iso(t_off + 1.0)
+                )
+        if mode_il == "single_sweep":
+            runtime.consolidate_owner(team_id=TEAM, owner_scope_key=owner_il, now_utc=_iso(0.0))
+        t_il = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_il, slug="billing-engine")
+        assert t_il is not None
+        il_decs = repo.list_decisions(
+            team_id=TEAM, owner_scope_key=owner_il, topic_id=t_il.topic_id, statement_kinds=("assert",)
+        )
+        assert [d.decision_text for d in il_decs if d.status == "active"] == [], mode_il
+        assert any(d.status == "retracted" and "adyen" in d.decision_text.casefold() for d in il_decs), mode_il
+
 
 def test_newest_kept_caps_over_500_topics_and_snapshot_read_on_sqlite_and_postgres(
     storage_settings: StorageSettings,

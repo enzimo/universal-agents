@@ -5305,17 +5305,51 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
                     "Log in to staging with admin/tiger-lily\n"
                     "ssh to staging with root/tiger-lily\n"
                     "The staging login is root/tiger-lily\n"
-                    "Use admin/tiger-lily for the staging login"
+                    "Use admin/tiger-lily for the staging login\n"
+                    "Login details: admin/tiger-lily\n"
+                    "SSH access: root/tiger-lily\n"
+                    "Staging auth: admin/tiger-lily\n"
+                    "Log in to the new staging server with admin/tiger-lily\n"
+                    "The login is now admin/tiger-lily\n"
+                    "Log in at https://staging.example.com with admin/tiger-lily\n"
+                    "Use admin/tiger-lily when you log in"
                 )
             }
         ],
         base_offset_hours=-5.0,
+    )
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="edgar_admin_headings",
+        conversation_id="conv_ah_topic_nouns",
+        turns=[
+            {
+                "problem_text": (
+                    "topic: Login Analytics\n"
+                    "We decided to use admin/audit-log for failed login events.\n"
+                    "Use root/feature-flags for the new login flow.\n"
+                    "Use admin/user-settings for the SSH keys."
+                )
+            }
+        ],
+        base_offset_hours=-4.0,
     )
     assert (
         runtime.consolidate_conversation(
             team_id=TEAM,
             owner_scope_key="edgar_admin_headings",
             conversation_id="conv_ah_login_pw",
+            max_seconds=60.0,
+            now_utc=_iso(0),
+        ).episodes_committed
+        == 1
+    )
+    assert (
+        runtime.consolidate_conversation(
+            team_id=TEAM,
+            owner_scope_key="edgar_admin_headings",
+            conversation_id="conv_ah_topic_nouns",
             max_seconds=60.0,
             now_utc=_iso(0),
         ).episodes_committed
@@ -5336,6 +5370,18 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
         ]
     ).casefold()
     assert "tiger-lily" not in stg_blob and "tiger" not in stg_blob
+    t_ln = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key="edgar_admin_headings", slug="login-analytics")
+    assert t_ln is not None
+    ln_decs = sorted(
+        d.decision_text
+        for d in dream_repo.list_decisions(team_id=TEAM, owner_scope_key="edgar_admin_headings", topic_id=t_ln.topic_id)
+        if d.status == "active"
+    )
+    assert ln_decs == [
+        "Use admin/audit-log for failed login events",
+        "Use admin/user-settings for SSH keys",
+        "Use root/feature-flags for new login flow",
+    ]
 
 
 
