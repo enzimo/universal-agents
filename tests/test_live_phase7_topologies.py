@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 import json
 from pathlib import Path
-import shutil
+from tests.live_nats_support import find_nats_server_binary
 from typing import Any, Optional
 
 import nats
@@ -58,7 +58,7 @@ from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM
 from tests.test_protocol1_trust_kernel import example_identity
 
 NOW = fixtures.NOW
-NATS_SERVER = shutil.which("nats-server")
+NATS_SERVER = find_nats_server_binary()
 
 
 @dataclass

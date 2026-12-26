@@ -20,7 +20,7 @@ import functools
 import logging
 import os
 import re
-import shutil
+from tests.live_nats_support import find_nats_server_binary, require_nats_server_binary
 import signal
 import socket
 import subprocess
@@ -37,7 +37,7 @@ from tests.owned_processes import record_started_processes, stop_owned_process, 
 _LOGGER = logging.getLogger("test_local_nats_start")
 _LISTENING = re.compile(r"Listening for client connections on 127\.0\.0\.1:(\d+)")
 _MONITORING = re.compile(r"Starting http monitor on 127\.0\.0\.1:(\d+)")
-needs_nats_server = pytest.mark.skipif(shutil.which("nats-server") is None, reason="nats-server binary is not installed")
+needs_nats_server = pytest.mark.skipif(find_nats_server_binary() is None, reason="nats-server binary is not installed")
 
 
 def _start(tmp_path: Path) -> subprocess.Popen[bytes]:
@@ -91,7 +91,9 @@ def other_server(tmp_path: Path) -> Iterator[tuple[int, subprocess.Popen[bytes]]
 
     folder = tmp_path / "other"
     folder.mkdir()
-    with own_nats_server_process(shutil.which("nats-server") or "nats-server", folder) as (url, process):
+    with own_nats_server_process(
+        require_nats_server_binary(skip_reason="nats-server binary is not installed"), folder
+    ) as (url, process):
         yield int(url.rsplit(":", 1)[1]), process
 
 

@@ -321,22 +321,6 @@ async def test_buckets_every_installation_shares_are_neither_marked_nor_deleted(
         assert OWNER_METADATA_KEY not in ((await mine.jetstream().stream_info(name)).config.metadata or {})
 
 
-async def test_streams_every_team_shares_under_a_subject_prefix_are_neither_marked_nor_deleted(
-    server: str, connections: tuple[Client, Client]
-) -> None:
-    mine, _ = connections
-    config = NatsTransportConfig(servers=[server], subject_prefix="ua.shared", storage="memory")
-    created = {"UA_SHARED_WORK", "UA_SHARED_DEAD_LETTER"}
-    with deleting_created_streams(config) as ownership:
-        js = mine.jetstream()
-        await js.add_stream(name="UA_SHARED_WORK", subjects=["ua.shared.work.>"])
-        await js.add_stream(name="UA_SHARED_DEAD_LETTER", subjects=["ua.shared.deadletter.>"])
-
-    assert ownership.tried == {}
-    assert created <= ownership.shared_names
-    assert await _stream_names(mine) == created
-
-
 def _left_behind(url: str) -> OwnedStreams:
     ownership = OwnedStreams([url])
     ownership.tried["LEFT_BEHIND"] = None

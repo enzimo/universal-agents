@@ -217,6 +217,10 @@ class MessageHost:
     on_credential: Optional[Callable[[dict[str, Any], frozenset[int], bool], Any]] = None
 
     @property
+    def started_at(self) -> Optional[datetime]:
+        return self._started_at
+
+    @property
     def identity(self) -> HostIdentity:
         """The one identity this host signs frames and records with (``live.identity``)."""
 
