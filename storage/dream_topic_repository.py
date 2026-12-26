@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 import unicodedata
 
 from id_generation import new_id
@@ -1797,9 +1797,16 @@ class DreamTopicRepository(DualBackendStore):
         statuses: Sequence[str] = ("active", "dormant"),
         include_tainted: bool = True,
         limit: int = 100,
+        order_by: Literal["insertion", "recent"] = "insertion",
+        include_topic_ids: Sequence[str] = (),
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> list[DreamTopicRecord]:
-        """List an owner's topics ordered stably by ``(epoch_inserted_seq ASC, topic_id ASC)``."""
+        """List an owner's topics ordered by insertion sequence or recent activity.
+
+        When ``include_topic_ids`` is supplied, any matching still-eligible topics from
+        that set not already returned by the top-``limit`` query are also fetched so
+        pinned Layer-2 topics stay visible even when an owner has >200 active topics.
+        """
 
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
@@ -1811,6 +1818,11 @@ class DreamTopicRepository(DualBackendStore):
         b = self.dialect.bind
         marks = ", ".join(b for _ in valid_statuses)
         taint_clause = "" if include_tainted else " AND external_content_tainted = 0"
+        order_clause = (
+            "ORDER BY last_active_at_utc DESC, activation_score DESC, touch_count DESC, epoch_inserted_seq DESC, topic_id ASC"
+            if order_by == "recent"
+            else "ORDER BY epoch_inserted_seq ASC, topic_id ASC"
+        )
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
@@ -1818,12 +1830,32 @@ class DreamTopicRepository(DualBackendStore):
                 FROM dream_topic_threads
                 WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
                   AND status IN ({marks}){taint_clause}
-                ORDER BY epoch_inserted_seq ASC, topic_id ASC
+                {order_clause}
                 LIMIT {b}
                 """,
                 (clean_team, clean_scope, clean_owner, *valid_statuses, safe_limit),
             ).fetchall()
-        return [_row_to_topic(r) for r in rows]
+            topics = [_row_to_topic(r) for r in rows]
+            if include_topic_ids:
+                seen_ids = {t.topic_id for t in topics}
+                missing_pinned = sorted(
+                    {str(tid or "").strip() for tid in include_topic_ids if str(tid or "").strip()} - seen_ids
+                )
+                if missing_pinned:
+                    pin_marks = ", ".join(b for _ in missing_pinned)
+                    extra_rows = conn.execute(
+                        f"""
+                        SELECT *
+                        FROM dream_topic_threads
+                        WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                          AND status IN ({marks}){taint_clause}
+                          AND topic_id IN ({pin_marks})
+                        ORDER BY epoch_inserted_seq ASC, topic_id ASC
+                        """,
+                        (clean_team, clean_scope, clean_owner, *valid_statuses, *missing_pinned),
+                    ).fetchall()
+                    topics.extend(_row_to_topic(r) for r in extra_rows)
+        return topics
 
     def get_topic_statuses(
         self,

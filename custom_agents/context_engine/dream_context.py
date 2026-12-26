@@ -295,12 +295,31 @@ def _short_iso_date(raw_iso: Optional[str]) -> str:
     return text[:16] if text else "unknown"
 
 
+def _is_nonspaced_script_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3040 <= code <= 0x30FF  # Hiragana & Katakana
+        or 0x3400 <= code <= 0x4DBF  # CJK Extension A
+        or 0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
+        or 0xAC00 <= code <= 0xD7AF  # Hangul Syllables
+        or 0x0E00 <= code <= 0x0E7F  # Thai
+    )
+
+
+def _is_nonspaced_token(tok: str) -> bool:
+    return any(_is_nonspaced_script_char(ch) for ch in tok)
+
+
+def _is_distinctive_token(tok: str) -> bool:
+    if not tok or tok.isdigit():
+        return False
+    if _is_nonspaced_token(tok):
+        return len(tok) >= 2
+    return len(tok) >= 3 and tok not in _COMMON_CONVERSATIONAL_WORDS
+
+
 def _distinctive_tokens(text: str) -> set[str]:
-    return {
-        tok
-        for tok in tokenize_dream_text(text)
-        if len(tok) >= 3 and tok not in _COMMON_CONVERSATIONAL_WORDS and not tok.isdigit()
-    }
+    return {tok for tok in tokenize_dream_text(text) if _is_distinctive_token(tok)}
 
 
 def topic_matches_query_distinctively(
@@ -309,24 +328,31 @@ def topic_matches_query_distinctively(
     query_tokens: set[str],
     active_decisions: Sequence[DreamDecisionRecord] = (),
     matched_cues: Sequence[str] = (),
+    strict_tainted: bool = True,
 ) -> bool:
-    """Relevance gate requiring a distinctive non-common match on topic structure (never summary-only).
+    """Relevance gate requiring a distinctive structural match (never summary-only filler words).
 
-    - Untainted topics require at least one distinctive query token matching the
-      topic's title/slug, tags, active decisions, or learned cues.
-    - Tainted topics apply a stricter gate requiring a distinctive query token
-      matching the topic's title/slug or learned cues only, preventing one
-      web-tainted topic from tainting unrelated turns.
+    - Non-spaced scripts (CJK/Thai) keep 2-character tokens; space-delimited scripts
+      require >=3 characters and exclude common conversational words.
+    - Exact title or exact tag token containment is always accepted (supporting short
+      or common-word titles such as 'Code Review', 'Project Plan', 'CI', 'Go UI',
+      and CJK titles).
+    - Tainted topics under automatic Layer-4 injection (``strict_tainted=True``)
+      require a strong match: a learned cue, exact title containment, or at least
+      two distinctive title tokens (all of them when the title has only one).
     """
 
-    distinctive_query = {
-        tok
-        for tok in query_tokens
-        if len(tok) >= 3 and tok not in _COMMON_CONVERSATIONAL_WORDS and not tok.isdigit()
-    }
-    if not distinctive_query:
+    if not query_tokens:
         return False
 
+    title_all_tokens = set(tokenize_dream_text(topic.title))
+    exact_title_match = bool(title_all_tokens) and title_all_tokens.issubset(query_tokens)
+    exact_tag_match = any(
+        bool(tt := set(tokenize_dream_text(str(tag)))) and tt.issubset(query_tokens)
+        for tag in (topic.tags or ())
+    )
+
+    distinctive_query = {tok for tok in query_tokens if _is_distinctive_token(tok)}
     title_tokens = _distinctive_tokens(f"{topic.title} {topic.slug}")
     cue_tokens: set[str] = set()
     for cue in matched_cues or ():
@@ -336,7 +362,19 @@ def topic_matches_query_distinctively(
         bool(d.external_content_tainted) for d in active_decisions
     )
     if is_tainted:
-        return bool(distinctive_query & (title_tokens | cue_tokens))
+        if bool(distinctive_query & cue_tokens) or exact_title_match:
+            return True
+        if strict_tainted:
+            overlap = distinctive_query & title_tokens
+            if len(title_tokens) == 1:
+                return len(overlap) >= 1
+            return len(overlap) >= 2
+        return exact_tag_match or bool(distinctive_query & title_tokens)
+
+    if exact_title_match or exact_tag_match:
+        return True
+    if not distinctive_query:
+        return False
 
     tag_tokens: set[str] = set()
     for tag in topic.tags or ():
@@ -555,17 +593,33 @@ def load_dream_topic_map_snapshot(
         return {"topics": [], "rendered_text": ""}
 
     estimator = estimate_tokens_fn or _default_estimate_tokens
-    topics = list(
-        dream_repository.list_topics(
-            team_id=clean_team,
-            owner_scope_key=clean_person,
-            statuses=("active",),
-            include_tainted=False,
-            limit=200,
-            scope_kind=SCOPE_KIND_PERSONAL,
+    fetch_limit = max(int(cfg.max_topics) * 3, 60)
+    try:
+        topics = list(
+            dream_repository.list_topics(
+                team_id=clean_team,
+                owner_scope_key=clean_person,
+                statuses=("active",),
+                include_tainted=False,
+                limit=fetch_limit,
+                order_by="recent",
+                include_topic_ids=pinned_topic_ids,
+                scope_kind=SCOPE_KIND_PERSONAL,
+            )
+            or ()
         )
-        or ()
-    )
+    except TypeError:
+        topics = list(
+            dream_repository.list_topics(
+                team_id=clean_team,
+                owner_scope_key=clean_person,
+                statuses=("active",),
+                include_tainted=False,
+                limit=200,
+                scope_kind=SCOPE_KIND_PERSONAL,
+            )
+            or ()
+        )
     if not topics:
         return {"topics": [], "rendered_text": ""}
 
@@ -672,20 +726,14 @@ def _extract_tripwire_choice_tokens(
     text_tokens = tokenize_dream_text(decision.decision_text)
     distinctive: set[str] = set()
     for tok in text_tokens:
-        if (
-            len(tok) < 3
-            or tok in _COMMON_CONVERSATIONAL_WORDS
-            or tok in key_tokens
-            or tok in active_tokens_for_key
-            or tok.isdigit()
-        ):
+        if not _is_distinctive_token(tok) or tok in key_tokens or tok in active_tokens_for_key:
             continue
         distinctive.add(tok)
     if not distinctive and not active_tokens_for_key:
         distinctive = {
             tok
             for tok in key_tokens
-            if len(tok) >= 4 and tok not in _COMMON_CONVERSATIONAL_WORDS and not tok.isdigit()
+            if _is_distinctive_token(tok) and (_is_nonspaced_token(tok) or len(tok) >= 4)
         }
     return distinctive
 
@@ -908,10 +956,6 @@ def build_dream_layer4_context(
         choice_tokens = _extract_tripwire_choice_tokens(dec, active_tokens_for_key=active_key_tokens)
         if not choice_tokens or not (choice_tokens & query_tokens):
             continue
-        dedupe_k = (dec.topic_id, dec.decision_key)
-        if dedupe_k in seen_tripwire_keys:
-            continue
-        seen_tripwire_keys.add(dedupe_k)
         topic = topic_cache.get(dec.topic_id)
         if topic is None:
             topic = dream_repository.get_topic(
@@ -923,6 +967,26 @@ def build_dream_layer4_context(
             )
             if topic is not None:
                 topic_cache[dec.topic_id] = topic
+        # Apply the same strict tainted-topic gate to tripwires originating from tainted topics/decisions
+        # so one shared word (e.g. 'email' or 'customer') never attaches a tainted badge to unrelated turns.
+        dec_or_topic_tainted = bool(dec.external_content_tainted) or bool(
+            topic is not None and topic.external_content_tainted
+        )
+        if dec_or_topic_tainted:
+            if topic is None:
+                continue
+            strong_topic_match = topic_matches_query_distinctively(
+                topic,
+                query_tokens=query_tokens,
+                active_decisions=active_decs_map.get(dec.topic_id, ()),
+                strict_tainted=True,
+            )
+            if not strong_topic_match:
+                continue
+        dedupe_k = (dec.topic_id, dec.decision_key)
+        if dedupe_k in seen_tripwire_keys:
+            continue
+        seen_tripwire_keys.add(dedupe_k)
         badge_line, is_tainted = _format_tripwire_badge(dec, topic)
         tripwire_items.append((dec.decision_id, dec.topic_id, badge_line, is_tainted))
 

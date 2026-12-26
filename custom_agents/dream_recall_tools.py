@@ -141,9 +141,11 @@ def _check_changed_since_authorized(
     taint_sources: set[str] = set()
 
     # 1. Conversations: report a conversation only when it has a turn strictly newer than
-    #    the topic's latest consolidated turn in that conversation (so a turn finishing its
-    #    answer right after creation never falsely flags the topic's own thread as changed).
+    #    the topic's latest consolidated turn in that conversation (checking the newest turn
+    #    in SQL via get_recent_turns(..., limit=1, after_turn_index=...) so >20 newer turns
+    #    are never missed and a turn finishing its answer never flags its own thread).
     if conv_store is not None and callable(getattr(conv_store, "get_thread_reference_snapshot", None)):
+        get_recent_fn = getattr(conv_store, "get_recent_turns", None)
         get_turns_fn = getattr(conv_store, "get_conversation_turns", None)
         for cid in linked_ids.get("conversation_ids") or ():
             try:
@@ -169,32 +171,42 @@ def _check_changed_since_authorized(
             if updated_dt is None or updated_dt <= since_dt:
                 continue
             max_consolidated_turn = int(max_ep_turn_by_conv.get(cid, 0) or 0) if isinstance(max_ep_turn_by_conv, Mapping) else 0
-            if max_consolidated_turn > 0 and callable(get_turns_fn):
+            if max_consolidated_turn > 0:
+                latest_newer: Optional[Mapping[str, Any]] = None
                 try:
-                    newer_turns = list(
-                        get_turns_fn(
-                            conversation_id=cid,
-                            start_turn=max_consolidated_turn + 1,
-                            limit=20,
-                            include_memory_review_turns=False,
+                    if callable(get_recent_fn):
+                        recent_rows = list(
+                            get_recent_fn(
+                                cid,
+                                limit=1,
+                                include_pending_delivery=False,
+                                include_memory_review_turns=False,
+                                after_turn_index=max_consolidated_turn,
+                            )
+                            or ()
                         )
-                        or ()
-                    )
+                        if recent_rows and isinstance(recent_rows[-1], Mapping):
+                            latest_newer = recent_rows[-1]
+                    elif callable(get_turns_fn):
+                        rows = list(
+                            get_turns_fn(
+                                conversation_id=cid,
+                                start_turn=max_consolidated_turn + 1,
+                                limit=200,
+                                include_memory_review_turns=False,
+                            )
+                            or ()
+                        )
+                        if rows and isinstance(rows[-1], Mapping):
+                            latest_newer = rows[-1]
                 except Exception as exc:
                     logger.debug("Ignoring linked conversation turn lookup failure in changed_since: %s", exc)
                     continue
-                if not newer_turns:
+                if latest_newer is None:
                     continue
                 if explicit_changed_since:
-                    has_newer_than_since = any(
-                        (
-                            (t_dt := _parse_iso_utc(t.get("updated_at") or t.get("created_at"))) is not None
-                            and t_dt > since_dt
-                        )
-                        for t in newer_turns
-                        if isinstance(t, Mapping)
-                    )
-                    if not has_newer_than_since:
+                    t_dt = _parse_iso_utc(latest_newer.get("updated_at") or latest_newer.get("created_at"))
+                    if t_dt is None or t_dt <= since_dt:
                         continue
             deltas.append({"kind": "conversation", "record_id": cid, "updated_at_utc": updated_raw})
 
@@ -761,6 +773,7 @@ def enrich_search_past_threads_with_dream_topics(
             query_tokens=query_tokens,
             active_decisions=active_decs,
             matched_cues=getattr(cand, "matched_cues", ()),
+            strict_tainted=False,
         ):
             continue
         linked_cids = sorted(

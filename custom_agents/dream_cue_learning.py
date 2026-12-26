@@ -70,8 +70,9 @@ _USE_AS_SECRET_RE = re.compile(
 )
 _COPULA_RE = re.compile(
     r"(?i)^(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
-    r"[ \t]+(?:(?:is|was)[ \t]+now|(?:was[ \t]+)?changed[ \t]+to|(?:was[ \t]+)?set[ \t]+to|"
-    r"(?:was[ \t]+)?updated[ \t]+to|should[ \t]+be|will[ \t]+be|must[ \t]+be|is|was|are|equals)"
+    r"[ \t]+(?:(?:is|was|are|were)[ \t]+now|(?:(?:is|was|are|were)[ \t]+)?changed[ \t]+to|"
+    r"(?:(?:is|was|are|were)[ \t]+)?set[ \t]+to|(?:(?:is|was|are|were)[ \t]+)?updated[ \t]+to|"
+    r"should[ \t]+be|will[ \t]+be|must[ \t]+be|is|was|are|were|equals)"
     r"(?:[ \t]*[:=])?[ \t]*"
 )
 _SEP_AFTER_LABEL_RE = re.compile(

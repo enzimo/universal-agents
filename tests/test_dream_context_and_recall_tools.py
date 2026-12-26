@@ -1605,3 +1605,294 @@ def test_recall_topic_history_changed_since_ignores_own_turn_completion_and_late
         for item in out2["topics"][0]["changed_since"]
     )
     assert classify_tool_call("recall_topic_history", tool_result=out2) == (False, [])
+
+    # 3. With >20 newer turns (30 later turns) and an explicit changed_since older than only the newest 6,
+    #    changed_since still detects the recent conversation activity via newest-turn SQL lookup!
+    for k in range(3, 33):
+        _seed_turn(
+            settings,
+            art_dir,
+            person=ALICE,
+            conversation_id="conv_own_turn",
+            task_id=f"own_t_{k}",
+            problem_text=f"Follow-up turn {k}.",
+            created_at_iso=_iso(-1.0 + k * 0.05),
+        )
+    cutoff_iso = _iso(-1.0 + 26.5 * 0.05)
+    out3 = json.loads(recall_topic_history(topic_id=topic.topic_id, changed_since=cutoff_iso))
+    assert any(
+        item["kind"] == "conversation" and item["record_id"] == "conv_own_turn"
+        for item in out3["topics"][0]["changed_since"]
+    )
+
+
+def test_headingless_web_tainted_topics_and_tainted_tripwires_do_not_taint_everyday_turns(
+    tmp_path: Path,
+) -> None:
+    """Headingless web-tainted topics and tainted tripwires never attach to unrelated everyday messages."""
+
+    settings, art_dir = _make_storage(tmp_path, "headingless_taint.db")
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "headingless_taint.db"),
+        artifacts_dir=str(art_dir),
+        storage_settings=settings,
+    )
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+
+    # Consolidate 3 web-tainted requests with NO explicit topic heading.
+    headingless_web = (
+        ("conv_hw1", "hw1", "Search the web for cheap flights to Lisbon in March and email me the best options"),
+        ("conv_hw2", "hw2", "Look up the customer reviews for this laptop and give me a summary"),
+        ("conv_hw3", "hw3", "Find a good recipe for dinner with chicken online"),
+    )
+    for idx, (cid, tid, text) in enumerate(headingless_web, start=1):
+        _seed_turn(
+            settings,
+            art_dir,
+            person=ALICE,
+            conversation_id=cid,
+            task_id=tid,
+            problem_text=text,
+            external_content_tainted=True,
+            taint_sources=("web_fetch",),
+            created_at_iso=_iso(-30 + idx),
+        )
+    r_hw = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(-25))
+    assert r_hw.episodes_committed == 3
+
+    # Also seed a tainted superseded decision ('Use Mailchimp for customer email' -> 'Use Sendgrid').
+    _seed_turn(
+        settings, art_dir, person=ALICE, conversation_id="conv_mc", task_id="mc_1",
+        problem_text="topic: Mailchimp Vendor\nUse Mailchimp for customer email.",
+        external_content_tainted=True, taint_sources=("web_fetch",), created_at_iso=_iso(-24),
+    )
+    _seed_turn(
+        settings, art_dir, person=ALICE, conversation_id="conv_mc", task_id="mc_2",
+        problem_text="topic: Mailchimp Vendor\nUse Sendgrid for customer email.",
+        external_content_tainted=True, taint_sources=("web_fetch",), created_at_iso=_iso(-23),
+    )
+    cm1 = dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_mc", turn_indices=[1], topic_id=None,
+        create_title="Mailchimp Vendor", create_slug="mailchimp-vendor", episode_title="Mailchimp Vendor",
+        episode_summary="Mailchimp.", external_content_tainted=True, taint_sources=("web_fetch",),
+        decisions=[
+            DreamDecisionMutation(
+                decision_key="email", decision_text="Use Mailchimp for customer email", action="active",
+                source_conversation_id="conv_mc", source_turn_index=1,
+                external_content_tainted=True, taint_sources=("web_fetch",),
+            )
+        ],
+        now_utc=_iso(-24),
+    )
+    dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_mc", turn_indices=[2], topic_id=cm1.topic_id,
+        episode_title="Mailchimp Vendor", episode_summary="Sendgrid.",
+        external_content_tainted=True, taint_sources=("web_fetch",),
+        decisions=[
+            DreamDecisionMutation(
+                decision_key="email", decision_text="Use Sendgrid for customer email", action="supersede",
+                source_conversation_id="conv_mc", source_turn_index=2,
+                external_content_tainted=True, taint_sources=("web_fetch",),
+            )
+        ],
+        now_utc=_iso(-23),
+    )
+
+    engine = _make_engine(conv_store=conv_store, dream_repo=dream_repo, ranker=ranker)
+
+    # All 9 everyday messages must receive ZERO cards, ZERO badges, and ZERO recorded taint!
+    nine_messages = (
+        "Which customer signed up last?",
+        "Is the web server up?",
+        "Book dinner with Anna on Friday",
+        "Remind me in March to renew the passport",
+        "Restart my laptop backup job",
+        "Send an email to Bob",
+        "What is on my calendar today?",
+        "Can you check the unit tests?",
+        "Write a new poem about autumn",
+    )
+    for idx, msg in enumerate(nine_messages, start=1):
+        cid = f"conv_nine_{idx}"
+        tid = f"nine_t_{idx}"
+        asm = engine.assemble(_make_assembly_request(conversation_id=cid, task_id=tid, problem_statement=msg))
+        assert "<dream_recall_cards" not in asm.dynamic_prompt, f"Unexpected recall card for {msg!r}: {asm.dynamic_prompt}"
+        assert "[RETRACTED]" not in asm.dynamic_prompt and "[SUPERSEDED]" not in asm.dynamic_prompt
+        durable = conv_store.get_task_provenance_taint(tid)
+        assert durable is None, f"Unexpected durable taint for {msg!r}: {durable}"
+        _seed_turn(
+            settings, art_dir, person=ALICE, conversation_id=cid, task_id=tid,
+            problem_text=msg, external_content_tainted=False, created_at_iso=_iso(-10 + idx * 0.5),
+        )
+
+    r_clean = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(0))
+    assert r_clean.episodes_committed >= 1
+    clean_only = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=False)
+    assert len(clean_only) >= 1
+    assert all(t.external_content_tainted is False for t in clean_only)
+
+
+def test_cjk_and_short_or_common_word_titles_recall_in_layer4_and_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CJK titles and short/common-word English titles recall cleanly in both Layer-4 cards and search_past_threads."""
+
+    settings, art_dir = _make_storage(tmp_path, "cjk_and_common_titles.db")
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "cjk_and_common_titles.db"),
+        artifacts_dir=str(art_dir),
+        storage_settings=settings,
+    )
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+
+    titles = (
+        ("数据库迁移", "cjk-db-migration"),
+        ("東京旅行", "jp-tokyo-trip"),
+        ("결제 시스템", "kr-payment-sys"),
+        ("Code Review", "code-review"),
+        ("Project Plan", "project-plan"),
+        ("Status Report", "status-report"),
+        ("CI", "ci"),
+        ("Go UI", "go-ui"),
+    )
+    created_by_title: dict[str, str] = {}
+    for idx, (title, slug) in enumerate(titles, start=1):
+        cid = f"conv_title_{idx}"
+        _seed_turn(
+            settings, art_dir, person=ALICE, conversation_id=cid, task_id=f"tt_{idx}",
+            problem_text=f"topic: {title}\nWork details for {title}.", created_at_iso=_iso(-20 + idx),
+        )
+        c = dream_repo.commit_episode_with_turn_guards(
+            team_id=TEAM, owner_scope_key=ALICE, conversation_id=cid, turn_indices=[1], topic_id=None,
+            create_title=title, create_slug=slug, episode_title=title, episode_summary=f"Notes for {title}.",
+            now_utc=_iso(-20 + idx),
+        )
+        assert c.committed and c.topic_id
+        created_by_title[title] = str(c.topic_id)
+
+    import custom_tools.providers.context_memory as cm_mod
+
+    monkeypatch.setattr(cm_mod, "_current_private_history_owner", lambda _a: ALICE)
+    set_agent_ref(
+        SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            is_team_lead=True,
+            logger=logging.getLogger("test.cjk_titles"),
+            stores=SimpleNamespace(
+                conversation_store=conv_store,
+                dream_topic_repository=dream_repo,
+                dream_recall_ranker=ranker,
+            ),
+        )
+    )
+
+    for title, expected_tid in created_by_title.items():
+        l4 = build_dream_layer4_context(
+            dream_repository=dream_repo,
+            dream_ranker=ranker,
+            team_id=TEAM,
+            verified_person=ALICE,
+            query_text=title,
+        )
+        assert expected_tid in l4.rendered_topic_ids, f"Layer-4 missed exact title {title!r}: {l4.text!r}"
+
+        search_out = json.loads(search_past_threads(query=title))
+        found_tids = [t["topic_id"] for t in (search_out.get("dream_topics") or ())]
+        assert expected_tid in found_tids, f"search_past_threads missed exact title {title!r}: {search_out!r}"
+
+    # Everyday filler query still returns zero cards and zero dream_topics!
+    filler_l4 = build_dream_layer4_context(
+        dream_repository=dream_repo, dream_ranker=ranker, team_id=TEAM, verified_person=ALICE, query_text="please check today"
+    )
+    assert filler_l4.text == ""
+    filler_search = json.loads(search_past_threads(query="please check today"))
+    assert "dream_topics" not in filler_search
+
+
+def test_layer2_topic_map_handles_over_200_active_topics_and_rebake_read_failure(
+    tmp_path: Path,
+) -> None:
+    """With >200 active topics, SQL recent selection finds the newest ones; a failed second rebake read never saves an empty map."""
+
+    from custom_agents.context_engine.dream_context import load_dream_topic_map_snapshot
+
+    settings, art_dir = _make_storage(tmp_path, "l2_gt200.db")
+    conv_store = ConversationStore(db_path=str(tmp_path / "l2_gt200.db"), artifacts_dir=str(art_dir), storage_settings=settings)
+    dream_repo = create_dream_topic_repository(settings)
+
+    # Seed 203 active topics directly in SQL via one conversation with 203 turns.
+    for idx in range(1, 204):
+        _seed_turn(
+            settings, art_dir, person=ALICE, conversation_id="conv_203", task_id=f"t203_{idx}",
+            problem_text=f"Subject{idx}", created_at_iso=_iso(-250 + idx),
+        )
+        c = dream_repo.commit_episode_with_turn_guards(
+            team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_203", turn_indices=[idx], topic_id=None,
+            create_title=f"Subject{idx}", create_slug=f"subject-{idx}", episode_title=f"Subject{idx}",
+            episode_summary=f"Notes {idx}.", now_utc=_iso(-250 + idx),
+        )
+        assert c.committed
+
+    snap = load_dream_topic_map_snapshot(
+        dream_repository=dream_repo,
+        team_id=TEAM,
+        verified_person=ALICE,
+        config=DreamTopicMapConfig(token_budget=600, max_topics=15),
+    )
+    shown_titles = {item["title"] for item in snap["topics"]}
+    assert {"Subject201", "Subject202", "Subject203"}.issubset(shown_titles)
+    assert "Subject1" not in shown_titles
+
+    # Failed second Dream map read during delta-cap rebake reuses already-loaded map (never saves empty map!).
+    _seed_turn(settings, art_dir, person=ALICE, conversation_id="conv_rebake_fail", task_id="rf_0", problem_text="Hi")
+    mgr = Layer2SnapshotManager(config=Layer2SnapshotConfig(max_deltas_per_epoch=1, small_model_max_deltas_per_epoch=1))
+
+    # First reconcile bakes snapshot with initial topics; second adds 1 delta; third overflows delta cap -> rebake.
+    call_log = {"n": 0}
+    map_v1 = {"topics": [{"topic_id": "t1", "title": "Alpha", "active_decisions_sha256": "a", "line": "- [t1] Alpha", "delta_line": "- [t1] Alpha"}], "rendered_text": "<dream_topic_map>Alpha</dream_topic_map>"}
+    map_v2 = {"topics": [*map_v1["topics"], {"topic_id": "t2", "title": "Beta", "active_decisions_sha256": "b", "line": "- [t2] Beta", "delta_line": "- [t2] Beta"}], "rendered_text": "<dream_topic_map>Alpha\nBeta</dream_topic_map>"}
+    map_v3 = {"topics": [*map_v2["topics"], {"topic_id": "t3", "title": "Gamma", "active_decisions_sha256": "c", "line": "- [t3] Gamma", "delta_line": "- [t3] Gamma"}], "rendered_text": "<dream_topic_map>Alpha\nBeta\nGamma</dream_topic_map>"}
+
+    def _loader_v1(_pinned: Any) -> tuple[Any, Any]:
+        return map_v1, "loaded"
+
+    def _loader_v2(_pinned: Any) -> tuple[Any, Any]:
+        return map_v2, "loaded"
+
+    def _loader_v3_fail_second(pinned: Any) -> tuple[Any, Any]:
+        call_log["n"] += 1
+        if not pinned:
+            # Second read during rebake fails!
+            return None, "error"
+        return map_v3, "loaded"
+
+    empty_banks = lambda: ([], [], {"coremem": "loaded", "usermem": "loaded"})  # noqa: E731
+    r1 = mgr.reconcile(
+        store=conv_store, conversation_id="conv_rebake_fail", latest_epoch=None, agent_type="TeamArchitect",
+        owner_canonical_user_id=ALICE, request_timezone="UTC", sections={}, load_memory_banks=empty_banks,
+        load_dream_topic_map=_loader_v1,
+    )
+    assert r1.persisted and len(r1.snapshot_doc["dream_topic_map"]["topics"]) == 1
+
+    ep1 = conv_store.get_latest_context_epoch("conv_rebake_fail")
+    r2 = mgr.reconcile(
+        store=conv_store, conversation_id="conv_rebake_fail", latest_epoch=ep1, agent_type="TeamArchitect",
+        owner_canonical_user_id=ALICE, request_timezone="UTC", sections={}, load_memory_banks=empty_banks,
+        load_dream_topic_map=_loader_v2,
+    )
+    assert r2.delta_rev == 1
+
+    ep2 = conv_store.get_latest_context_epoch("conv_rebake_fail")
+    r3 = mgr.reconcile(
+        store=conv_store, conversation_id="conv_rebake_fail", latest_epoch=ep2, agent_type="TeamArchitect",
+        owner_canonical_user_id=ALICE, request_timezone="UTC", sections={}, load_memory_banks=empty_banks,
+        load_dream_topic_map=_loader_v3_fail_second,
+    )
+    assert r3.rebaked is True
+    assert len(r3.snapshot_doc["dream_topic_map"]["topics"]) == 3
+    assert "Gamma" in r3.snapshot_text

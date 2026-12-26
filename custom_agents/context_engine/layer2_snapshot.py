@@ -65,7 +65,7 @@ BankReadStatus = Literal["loaded", "skipped", "error"]
 MemoryBankLoader = Callable[[], tuple[Sequence[Any], Sequence[Any], Mapping[str, BankReadStatus]]]
 KBCatalogLoader = Callable[[], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
 KBRemovedPagesChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, str, str]]]
-DreamTopicMapLoader = Callable[..., tuple[Optional[Mapping[str, Any]], BankReadStatus]]
+DreamTopicMapLoader = Callable[[Sequence[str]], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
 DreamRemovedTopicsChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, bool]]]
 
 _UNSET: Any = object()
@@ -982,10 +982,7 @@ class Layer2SnapshotManager:
         def _load_dream_map(pinned_topic_ids: Sequence[str] = ()) -> tuple[Optional[Mapping[str, Any]], BankReadStatus]:
             if load_dream_topic_map is None:
                 return None, "skipped"
-            try:
-                return load_dream_topic_map(pinned_topic_ids)
-            except TypeError:
-                return load_dream_topic_map()
+            return load_dream_topic_map(pinned_topic_ids)
 
         degraded_set = set(degraded_sections or ())
         resolved_thread = self._resolve_thread(
@@ -1309,7 +1306,16 @@ class Layer2SnapshotManager:
             effective_reason = rebake_reason or "delta_cap_overflow"
             rebake_dream_map = dream_map
             if pinned_dream_ids and dream_map_status == "loaded":
-                rebake_dream_map, _ = _load_dream_map(())
+                fresh_dream_map, fresh_dream_status = _load_dream_map(())
+                if fresh_dream_status == "loaded":
+                    rebake_dream_map = fresh_dream_map
+                else:
+                    self.logger.warning(
+                        "Second Dream topic map read failed during Layer-2 rebake; "
+                        "reusing already-loaded topic map to preserve cache stability. "
+                        "event=layer2_dream_rebake_read_fallback conversation_id=%s",
+                        conversation_id,
+                    )
             fresh_doc = self._build_live_doc(
                 agent_type=agent_type,
                 owner_canonical_user_id=live_owner,

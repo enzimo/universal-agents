@@ -1053,6 +1053,9 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
         "swordpw55",
         "actok99",
         "zzsecret9",
+        "werepw11",
+        "arenowpw22",
+        "aresetpw33",
     )
 
     _seed_raw_turns(
@@ -1082,6 +1085,7 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
                     "DB_PASS_PROD=prodpass11 MYSQL_PASS_STAGING: stagepass22 DB_PASS_OLD=oldpass33 PASS_DB=passdb44\n"
                     "pw swordpw55 and access_tokens: actok99\n"
                     "Our passwords are zzsecret9 and other\n"
+                    "Our passwords were werepw11. Our passwords are now arenowpw22. Our passwords are set to aresetpw33.\n"
                     "dbpassword=dbpw222 password1=pwone666\n"
                     "passwords: pwlist333\n"
                     "secrets: seclist444\n"
