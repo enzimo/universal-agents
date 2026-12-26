@@ -226,6 +226,7 @@ def _repair_plan(
     reason: str | None,
     *,
     readiness: Any = None,
+    prior_owner_binding: bool = False,
 ) -> tuple[str, dict[str, Any] | None]:
     """Instructions for the current blocker plus a ready re-save when it applies."""
     blocker = shown_block_reason(binding.blocked_reason) or reason
@@ -257,13 +258,37 @@ def _repair_plan(
         return repair_instructions(blocker), None
     if not agent.is_team_lead:
         return "Ask TeamLead to inspect and repair this schedule.", None
-    instructions = repair_instructions(blocker)
-    if definition_changed and execution_changed:
-        instructions += (
-            " The schedule's own task, owner, target or delivery changed too; "
-            "show execution.changes and get agreement to both before calling "
-            "configure_scheduled_worker, because re-saving accepts both."
-        )
+    if prior_owner_binding:
+        if definition_changed:
+            instructions = (
+                "Someone changed the team-written definition this schedule starts and "
+                "the schedule's owner also changed. Show definition.changes and "
+                "execution.changes (prior-owner private details are withheld) and get "
+                "agreement to both before calling configure_scheduled_worker with the "
+                "values in suggested_refresh. The previous owner's startup settings "
+                "and requirements are not carried over (leaving worker_policy_json or "
+                "requirements_json empty uses defaults), so state any startup settings "
+                "and requirements this owner wants, then run prepare_scheduled_job_access."
+            )
+        else:
+            instructions = (
+                "The schedule's owner changed after its worker policy was saved. "
+                "execution.changes lists what changed (prior-owner private details are "
+                "withheld). Show the owner those changes and confirm that the change "
+                "was intended, then call configure_scheduled_worker with the values in "
+                "suggested_refresh. The previous owner's startup settings and "
+                "requirements are not carried over (leaving worker_policy_json or "
+                "requirements_json empty uses defaults), so state any startup settings "
+                "and requirements this owner wants."
+            )
+    else:
+        instructions = repair_instructions(blocker)
+        if definition_changed and execution_changed:
+            instructions += (
+                " The schedule's own task, owner, target or delivery changed too; "
+                "show execution.changes and get agreement to both before calling "
+                "configure_scheduled_worker, because re-saving accepts both."
+            )
     return instructions, {
         "tool": "configure_scheduled_worker",
         "schedule_id": binding.schedule_id,
@@ -486,7 +511,13 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         withhold_current_owner=reassigned_away_from_viewer,
     )
     instructions, suggested_refresh = _repair_plan(
-        agent, binding, definition, execution, reason, readiness=readiness
+        agent,
+        binding,
+        definition,
+        execution,
+        reason,
+        readiness=readiness,
+        prior_owner_binding=prior_owner_binding,
     )
     occurrence_id = (
         occurrence_identity(schedule_id, schedule.next_fire_at)

@@ -855,16 +855,27 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
 
     review_cleanup = ReviewCleanupController(agent)
     pr411_conversion_done = False
+    pr411_retry_schedule_ids: set[str] | None = None
+    pr411_logged_failures: set[str] = set()
     while not agent.get_exit_event().is_set():
         try:
             if not pr411_conversion_done and agent.team_id:
                 try:
                     conversion = await agent.task_manager.operations_runtime.run(
-                        convert_pr411_empty_referenced_conversations_pass,
-                        agent.stores.schedule_store,
-                        agent.team_id,
+                        partial(
+                            convert_pr411_empty_referenced_conversations_pass,
+                            agent.stores.schedule_store,
+                            agent.team_id,
+                            schedule_ids=pr411_retry_schedule_ids,
+                            logged_failures=pr411_logged_failures,
+                        )
                     )
                     pr411_conversion_done = conversion.complete
+                    pr411_retry_schedule_ids = (
+                        set(conversion.retry_schedule_ids)
+                        if not conversion.complete
+                        else None
+                    )
                 except Exception:
                     agent.logger.exception(
                         "Could not run one-time PR #411 schedule execution digest conversion. "

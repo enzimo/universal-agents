@@ -82,6 +82,15 @@ class ScheduleWorkerService:
 
         return "held_access" if runtime_access(self.agent).enabled else "agreement"
 
+    @staticmethod
+    def _same_owner_binding(
+        existing: ScheduleWorkerBindingV1 | None, owner_id: str | None
+    ) -> ScheduleWorkerBindingV1 | None:
+        """Return ``existing`` only when it belongs to the schedule's current owner."""
+        if existing is None or not owner_id or existing.owner_canonical_user_id != owner_id:
+            return None
+        return existing
+
     def prepare(
         self,
         schedule_id: str,
@@ -92,8 +101,12 @@ class ScheduleWorkerService:
         """Readiness of the target worker, including access it and the owner lack."""
 
         schedule = self.owned_schedule(schedule_id, action=PRIVATE_READ)
-        binding = self.store.worker_records.get_binding(
-            schedule_id, team_id=self.agent.team_id
+        owner_id = owner_canonical_user_id_for_schedule(schedule)
+        binding = self._same_owner_binding(
+            self.store.worker_records.get_binding(
+                schedule_id, team_id=self.agent.team_id
+            ),
+            owner_id,
         )
         requirements = capabilities or (
             effective_requirements(binding)
@@ -134,8 +147,11 @@ class ScheduleWorkerService:
         system_timer = local_system_timer_spec(schedule)
         if system_timer is not None and request.target_agent_type != system_timer.agent_type:
             raise ValueError(f"{system_timer.name_family}_requires_{system_timer.agent_type}")
-        existing = self.store.worker_records.get_binding(
-            request.schedule_id, team_id=self.agent.team_id
+        existing = self._same_owner_binding(
+            self.store.worker_records.get_binding(
+                request.schedule_id, team_id=self.agent.team_id
+            ),
+            owner_id,
         )
         policy, capabilities = self._saved_unless_given(existing, request.policy, request.capabilities)
         candidate = self._target_candidate(schedule, request.target_agent_type)
@@ -174,9 +190,12 @@ class ScheduleWorkerService:
         from custom_agents.access_runtime import acting_agent, runtime_requests
 
         schedule = self.owned_schedule(schedule_id)
+        owner_id = owner_canonical_user_id_for_schedule(schedule)
         binding = self.store.worker_records.get_binding(schedule_id, team_id=self.agent.team_id)
         if binding is None or binding.revision != expected_revision:
             raise ValueError("schedule_worker_policy_revision_conflict")
+        if self._same_owner_binding(binding, owner_id) is None:
+            raise ValueError("schedule_worker_owner_changed_reconfigure_required")
         check = self._access_check(binding.target_agent_type, schedule_id)
         if check is None:
             return {

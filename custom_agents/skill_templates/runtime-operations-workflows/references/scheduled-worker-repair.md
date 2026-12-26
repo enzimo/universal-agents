@@ -86,14 +86,19 @@ For `schedule_execution_changed_review_required`:
      instead.
    - `owner_changed=true` means the schedule's owner changed; prior-owner
      private details (`owner_before`, `problem_statement_before`,
-     `delivery_before`, `response_route_before`) are withheld.
+     `delivery_before`, `response_route_before`) are withheld, and the previous
+     owner's startup settings and requirements are not carried over.
 2. Show the owner what changed (or the current execution details when no saved
    record exists) and ask whether the change was intended.
 3. After the owner confirms, call `configure_scheduled_worker` with the values
-   in `suggested_refresh` (leave `worker_policy_json` empty to keep the saved
-   startup settings). If `execution.status` is already `current`, no re-save is
-   needed and the leftover block does not stop the next run; it clears when a
-   due run next starts a worker.
+   in `suggested_refresh`. For the same owner, leave `worker_policy_json` empty
+   to keep the saved startup settings. When `owner_changed=true`, the previous
+   owner's startup settings and requirements are not carried over (leaving
+   `worker_policy_json` or `requirements_json` empty uses defaults), so state
+   the startup settings and requirements this owner wants. If
+   `execution.status` is already `current`, no re-save is needed and the
+   leftover block does not stop the next run; it clears when a due run next
+   starts a worker.
 
 The local scheduler keeps working while the lead is busy or paused. It checks the
 local worker registry; a remote NATS responder does not satisfy a local schedule.

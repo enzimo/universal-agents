@@ -81,10 +81,13 @@ _REPAIR_BY_REASON = {
         "policy was saved. execution.changes lists what changed since the policy "
         "was saved (when saved_record_available is false, no earlier copy exists "
         "and the current execution fields are shown instead; when owner_changed is "
-        "true, prior-owner private details are withheld). Show the owner those "
-        "changes and confirm that the change was intended, then call "
-        "configure_scheduled_worker with the values in suggested_refresh "
-        "(leave worker_policy_json empty to keep the saved startup settings)."
+        "true, prior-owner private details are withheld and the previous owner's "
+        "startup settings and requirements are not carried over). Show the owner "
+        "those changes and confirm that the change was intended, then call "
+        "configure_scheduled_worker with the values in suggested_refresh (for the "
+        "same owner, leave worker_policy_json empty to keep the saved startup "
+        "settings; when owner_changed is true, state the startup settings and "
+        "requirements this owner wants, or leave them empty for defaults)."
     ),
     WORKER_POLICY_EXPIRED: (
         "The worker policy's expiry passed. If the owner wants the schedule to "

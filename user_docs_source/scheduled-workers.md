@@ -240,7 +240,8 @@ For `schedule_execution_changed_review_required`, the schedule's task, owner,
 target or delivery changed outside an authorized path: `inspect_scheduled_worker`
 reports structured before/after differences under `execution.changes` (or the
 current execution details when no earlier snapshot exists, with prior-owner
-private details withheld on an owner change), and the assistant re-saves the
+private details withheld and the previous owner's startup settings and
+requirements not carried over on an owner change), and the assistant re-saves the
 policy once you confirm.
 Recreating the timer is not the normal repair. When you change a schedule
 yourself (through your assistant), or a person approves a change to a schedule

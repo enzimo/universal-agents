@@ -210,7 +210,7 @@ async def test_pr411_startup_conversion_converts_once_isolates_errors_and_keeps_
 ):
     """C02 + C09 + C13: one-time startup conversion rewrites PR #411 bindings only when refs are empty."""
     from access_control.schedule_execution_identity import (
-        convert_pr411_empty_referenced_conversations_bindings,
+        convert_pr411_empty_referenced_conversations_pass,
         pr411_empty_referenced_conversations_digest,
     )
     from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
@@ -248,7 +248,9 @@ async def test_pr411_startup_conversion_converts_once_isolates_errors_and_keeps_
         ConversationReferenceV1(conversation_id="conv_added_later")
     ]
     store.add(with_ref)
-    assert convert_pr411_empty_referenced_conversations_bindings(store, lead.team_id) == 0
+    non_empty_result = convert_pr411_empty_referenced_conversations_pass(store, lead.team_id)
+    assert non_empty_result.converted == 0
+    assert non_empty_result.complete is True
     await ScheduleWorkerController(lead).reconcile()
     assert not lead.starts
     assert binding(lead).execution_digest == pr411_digest
@@ -293,16 +295,21 @@ async def test_pr411_startup_conversion_converts_once_isolates_errors_and_keeps_
 
     monkeypatch.setattr(store, "get_scheduled_message", fail_only_broken)
     with caplog.at_level(logging.INFO):
-        converted_count = convert_pr411_empty_referenced_conversations_bindings(
+        pass_result = convert_pr411_empty_referenced_conversations_pass(
             store, lead.team_id
         )
-    assert converted_count == 1
+    assert pass_result.converted == 1
+    assert pass_result.failed == 1
+    assert pass_result.complete is False
+    assert pass_result.retry_schedule_ids == ("aaa_broken",)
     assert "event=schedule_worker_pr411_digest_conversion_failed" in caplog.text
     assert "event=schedule_worker_pr411_digest_converted" in caplog.text
 
-    # Second startup conversion run is a no-op (idempotent).
+    # Second startup conversion run is a no-op (idempotent) and completes cleanly.
     monkeypatch.setattr(store, "get_scheduled_message", original_get)
-    assert convert_pr411_empty_referenced_conversations_bindings(store, lead.team_id) == 0
+    second_result = convert_pr411_empty_referenced_conversations_pass(store, lead.team_id)
+    assert second_result.converted == 0
+    assert second_result.complete is True
 
     converted = binding(lead)
     assert converted.execution_digest == execution_digest(schedule, converted.definition_digest)
@@ -797,7 +804,7 @@ def test_f2_and_f7_cross_owner_worker_after_resave_and_launch_occurrence_redacti
     assert "fn:new_owner_secret_tool" not in worker_dumped
     assert "usr_new_owner_f2" not in worker_dumped
     assert "New owner confidential task" not in worker_dumped
-    assert "77" not in worker_dumped
+    assert "claim_wait_seconds" not in worker_dumped
 
 
 def test_f3_stale_leftover_execution_block_does_not_hide_active_blockers(lead):
@@ -841,6 +848,184 @@ def test_f3_stale_leftover_execution_block_does_not_hide_active_blockers(lead):
         assert "no longer registered" in unavailable_view["repair_instructions"]
     finally:
         lead.definitions["Worker"] = saved_def
+
+    # 3. C19: expired worker policy takes precedence over stale execution block.
+    configure(lead, expected_revision=2, capabilities=ScheduleCapabilityRequirementsV1())
+    expired_binding = binding(lead).model_copy(
+        update={
+            "policy": binding(lead).policy.model_copy(
+                update={"expires_at_utc": utc_now() - timedelta(minutes=5)}
+            ),
+            "blocked_reason": SCHEDULE_EXECUTION_CHANGED,
+        }
+    )
+    with records._connect() as conn:
+        conn.execute(
+            "UPDATE schedule_worker_bindings SET payload_json=? WHERE schedule_id='job'",
+            (expired_binding.model_dump_json(),),
+        )
+        conn.commit()
+    expired_view = inspect_schedule_worker(lead, "job")
+    assert expired_view["execution"]["status"] == "current"
+    assert "does not stop the next run" not in expired_view["repair_instructions"]
+    assert "expiry passed" in expired_view["repair_instructions"]
+
+
+def test_c18_owner_change_resave_with_omitted_policy_and_capabilities_does_not_copy_prior_owner_settings(
+    lead,
+):
+    """C18: after owner reassignment, prepare/authorize/configure(policy=None, capabilities=None) never copy or disclose prior-owner settings."""
+    import json
+
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from custom_agents.schedule_worker_service import ScheduleWorkerService
+    from custom_agents.system_schedule_changes import configure_worker
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_worker_v1 import (
+        ScheduleCapabilityRequirementV1,
+        ScheduleCapabilityRequirementsV1,
+        ScheduleWorkerPolicySpecV1,
+    )
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from storage.schedule_change_types import WorkerConfigurationRequestV1
+    from tests.task_work_support import bind_task
+    from tests.test_schedule_worker_service import owner_context
+
+    store = lead.stores.schedule_store
+    records = bindings(lead)
+    lead.task_manager.add_task(
+        Task(
+            task_id="req_prev_c18",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Setup prior owner settings",
+        ),
+        MessageHeader(),
+        MessageMeta(gateway_context=owner_context("usr_prev_c18", team_id="team")),
+        owner_person_id="usr_prev_c18",
+    )
+    lead.task_manager.update_main_task_state(
+        "req_prev_c18", ProgressState.IN_PROGRESS, utc_now().isoformat()
+    )
+    bind_task("req_prev_c18")
+    sched = store.get_scheduled_message("job")
+    sched.payload_meta.gateway_context.canonical_user_id = "usr_prev_c18"
+    store.add(sched)
+
+    # Prior owner saves a secret resource-constrained requirement (which blocks readiness),
+    # a custom rule (claim_wait_seconds=77), and an observed capability.
+    configure(
+        lead,
+        policy=ScheduleWorkerPolicySpecV1(rules={"claim_wait_seconds": 77}),
+        capabilities=ScheduleCapabilityRequirementsV1(
+            requirements=(
+                ScheduleCapabilityRequirementV1(
+                    capability_id="fn:prior_folder_tool",
+                    operation="read",
+                    resource_constraints={"path": "prior-secret-folder"},
+                ),
+            )
+        ),
+    )
+    prior_binding = binding(lead).model_copy(
+        update={
+            "observed_capabilities": (
+                ScheduleCapabilityRequirementV1(
+                    capability_id="fn:prior_observed_secret",
+                    operation="observe",
+                ),
+            )
+        }
+    )
+    with records._connect() as conn:
+        conn.execute(
+            "UPDATE schedule_worker_bindings SET payload_json=? WHERE schedule_id='job'",
+            (prior_binding.model_dump_json(),),
+        )
+        conn.commit()
+
+    # Reassign schedule to a new owner.
+    moved = store.get_scheduled_message("job")
+    moved.payload_meta.gateway_context.canonical_user_id = "usr_new_c18"
+    store.add(moved)
+
+    lead.task_manager.add_task(
+        Task(
+            task_id="req_new_c18",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Inspect and re-save reassigned schedule",
+        ),
+        MessageHeader(),
+        MessageMeta(gateway_context=owner_context("usr_new_c18", team_id="team")),
+        owner_person_id="usr_new_c18",
+    )
+    lead.task_manager.update_main_task_state(
+        "req_new_c18", ProgressState.IN_PROGRESS, utc_now().isoformat()
+    )
+    bind_task("req_new_c18")
+
+    # 1. prepare_scheduled_job_access ignores the prior owner's requirements.
+    prep = ScheduleWorkerService(lead).prepare("job")
+    assert prep["status"] == "provisional"
+    assert prep["checks"] == []
+    prep_dumped = json.dumps(prep)
+    assert "prior-secret-folder" not in prep_dumped
+    assert "fn:prior_folder_tool" not in prep_dumped
+    assert "fn:prior_observed_secret" not in prep_dumped
+
+    # 2. authorize_access refuses until the new owner saves their own binding.
+    with pytest.raises(ValueError, match="schedule_worker_owner_changed_reconfigure_required"):
+        ScheduleWorkerService(lead).authorize_access("job", expected_revision=1)
+
+    # 3. Inspection hides prior settings and explains they are not carried over.
+    inspection = inspect_schedule_worker(lead, "job")
+    assert inspection["policy"] is None
+    assert inspection["requirements"] is None
+    assert inspection["observed_requirements"] == []
+    assert "not carried over" in inspection["repair_instructions"]
+    assert "leave worker_policy_json empty to keep" not in inspection["repair_instructions"]
+    refresh = inspection["suggested_refresh"]
+    assert refresh is not None
+
+    # 4. Re-save with policy=None and capabilities=None (matching real tool empty strings)
+    # uses defaults instead of copying prior owner's hidden policy/requirements/observed.
+    resave = configure_worker(
+        lead,
+        WorkerConfigurationRequestV1(
+            schedule_id="job",
+            target_agent_type=refresh["target_agent_type"],
+            expected_revision=refresh["expected_revision"],
+            activate_schedule=True,
+            policy=None,
+            capabilities=None,
+        ),
+    )
+    assert resave["configured"] is True
+    assert resave["enabled"] is True
+    assert resave["readiness"]["status"] == "provisional"
+    assert resave["worker_policy"]["rules"] == {}
+    assert resave["saved_requirements"]["requirements"] == []
+    resave_dumped = json.dumps(resave)
+    assert "prior-secret-folder" not in resave_dumped
+    assert "fn:prior_folder_tool" not in resave_dumped
+    assert "fn:prior_observed_secret" not in resave_dumped
+    assert "claim_wait_seconds" not in resave_dumped
+
+    saved = binding(lead)
+    assert saved.owner_canonical_user_id == "usr_new_c18"
+    assert saved.blocked_reason is None
+    assert saved.policy.rules == {}
+    assert saved.capabilities.requirements == ()
+    assert saved.observed_capabilities == ()
+
+    after_inspection = inspect_schedule_worker(lead, "job")
+    after_dumped = json.dumps(after_inspection)
+    assert after_inspection["execution"]["status"] == "current"
+    assert after_inspection["requested_rules"] == {}
+    assert after_inspection["effective_rules"]["claim_wait_seconds"] != 77
+    assert "prior-secret-folder" not in after_dumped
+    assert "fn:prior_folder_tool" not in after_dumped
+    assert "fn:prior_observed_secret" not in after_dumped
 
 
 def test_f7_inspect_schedule_worker_bounds_oversized_multibyte_execution_diff(lead):
@@ -932,13 +1117,13 @@ async def test_f5_and_f6_local_schedule_runtime_loop_retries_pr411_conversion_ac
 
     lead.get_exit_event = lambda: lead.should_exit
     ticks = 0
-    conversion_calls = 0
+    list_calls = 0
     original_list = records.list_bindings
 
     def list_bindings_with_tick1_error(team_id: str):
-        nonlocal conversion_calls
-        conversion_calls += 1
-        if conversion_calls == 1:
+        nonlocal list_calls
+        list_calls += 1
+        if list_calls == 1:
             raise RuntimeError("transient startup db lock")
         return original_list(team_id)
 
@@ -977,10 +1162,11 @@ async def test_f5_and_f6_local_schedule_runtime_loop_retries_pr411_conversion_ac
     monkeypatch.setattr(asyncio, "sleep", fake_sleep)
     await asyncio.wait_for(local_schedule_runtime_loop(lead), timeout=10.0)
 
-    # Tick 1 errored, tick 2 saw pending retarget, tick 3 applied pending + converted cleanly,
-    # and tick 4 did NOT re-run conversion (conversion_calls == 3, not 4).
+    # Tick 1 errored in list_bindings, tick 2 ran full scan and saw pending retarget,
+    # tick 3 retried only the pending schedule_id without re-calling list_bindings,
+    # and tick 4 did not run conversion at all.
     assert ticks == 4
-    assert conversion_calls == 3
+    assert list_calls == 2
     converted = binding(lead)
     current_sched = store.get_scheduled_message("job")
     assert current_sched.claim_named_agent_type == "Replacement"
@@ -989,6 +1175,185 @@ async def test_f5_and_f6_local_schedule_runtime_loop_retries_pr411_conversion_ac
     )
     assert converted.blocked_reason is None
     assert records.get_execution_record("job", lead.team_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_c19_pr411_single_binding_failure_retries_only_unresolved_and_logs_traceback_once(
+    lead, caplog, monkeypatch
+):
+    """C19: transient single-binding read failure retries and converts on next tick; permanent failures log traceback once and do not re-read healthy bindings."""
+    import asyncio
+
+    from access_control.schedule_execution_identity import (
+        pr411_empty_referenced_conversations_digest,
+    )
+    from custom_agents.schedule_worker_controller import local_schedule_runtime_loop
+    from custom_agents.system_schedule_changes import configure_worker
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerPolicySpecV1
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ScheduleManagementClass
+    from storage.schedule_change_types import WorkerConfigurationRequestV1
+
+    store = lead.stores.schedule_store
+    records = bindings(lead)
+    configure(lead, activate_schedule=True)
+
+    for sid, stmt in (
+        ("job_flaky", "Flaky schedule"),
+        ("job_perm_broken", "Permanently unreadable schedule"),
+    ):
+        store.add(
+            ScheduledMessage(
+                schedule_id=sid,
+                management_class=ScheduleManagementClass.USER,
+                payload=Task(task_type=MessageMetaType.REQUEST, problem_statement=stmt),
+                payload_meta=MessageMeta(
+                    gateway_context=GatewayContext(canonical_user_id="owner")
+                ),
+                claim_team_id=lead.team_id,
+                claim_named_agent_type="Worker",
+                interval_ms=60_000,
+                enabled=False,
+                next_fire_at=(utc_now() - timedelta(minutes=2)).isoformat(),
+            )
+        )
+        configure_worker(
+            lead,
+            WorkerConfigurationRequestV1(
+                schedule_id=sid,
+                target_agent_type="Worker",
+                expected_revision=0,
+                activate_schedule=True,
+                policy=ScheduleWorkerPolicySpecV1(),
+            ),
+        )
+
+    # Put both 'job' and 'job_flaky' into PR #411 digest state.
+    for sid in ("job", "job_flaky"):
+        sched = store.get_scheduled_message(sid)
+        saved = binding(lead, sid)
+        pr411_digest = pr411_empty_referenced_conversations_digest(
+            sched, saved.definition_digest
+        )
+        assert pr411_digest is not None
+        with records._connect() as conn:
+            conn.execute(
+                "UPDATE schedule_worker_bindings SET payload_json=? WHERE schedule_id=?",
+                (
+                    saved.model_copy(
+                        update={
+                            "execution_digest": pr411_digest,
+                            "blocked_reason": SCHEDULE_EXECUTION_CHANGED,
+                        }
+                    ).model_dump_json(),
+                    sid,
+                ),
+            )
+            conn.commit()
+    with records._connect() as conn:
+        conn.execute("DELETE FROM schedule_worker_execution_records")
+        conn.commit()
+
+    list_calls = 0
+    original_list = records.list_bindings
+
+    def counted_list(team_id: str):
+        nonlocal list_calls
+        list_calls += 1
+        return original_list(team_id)
+
+    monkeypatch.setattr(records, "list_bindings", counted_list)
+
+    # Track calls made during conversion vs the rest of the loop by counting
+    # convert_pr411_binding / get_scheduled_message calls per schedule.
+    original_get = store.get_scheduled_message
+    flaky_attempts = 0
+    conversion_get_counts: dict[str, int] = {}
+    in_conversion = False
+    from access_control import schedule_execution_identity as exec_mod
+
+    orig_pass = exec_mod.convert_pr411_empty_referenced_conversations_pass
+
+    def wrapped_pass(*args, **kwargs):
+        nonlocal in_conversion
+        in_conversion = True
+        try:
+            return orig_pass(*args, **kwargs)
+        finally:
+            in_conversion = False
+
+    monkeypatch.setattr(
+        "custom_agents.schedule_worker_controller.convert_pr411_empty_referenced_conversations_pass",
+        wrapped_pass,
+    )
+
+    def flaky_get(schedule_id: str):
+        nonlocal flaky_attempts
+        if in_conversion:
+            conversion_get_counts[schedule_id] = conversion_get_counts.get(schedule_id, 0) + 1
+            if schedule_id == "job_flaky":
+                flaky_attempts += 1
+                if flaky_attempts == 1:
+                    raise RuntimeError("transient single-binding read error")
+            if schedule_id == "job_perm_broken":
+                raise RuntimeError("permanently unreadable schedule row")
+        return original_get(schedule_id)
+
+    monkeypatch.setattr(store, "get_scheduled_message", flaky_get)
+
+    async def fake_reconcile_schedule_workers(_agent):
+        return None
+
+    async def fake_reconcile_worker_pools(_agent):
+        return None
+
+    monkeypatch.setattr(
+        "custom_agents.schedule_worker_controller.reconcile_schedule_workers",
+        fake_reconcile_schedule_workers,
+    )
+    monkeypatch.setattr(
+        "custom_agents.worker_pool_controller.reconcile_worker_pools",
+        fake_reconcile_worker_pools,
+    )
+
+    lead.get_exit_event = lambda: lead.should_exit
+    ticks = 0
+
+    async def fake_sleep(_delay: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks >= 4:
+            lead.should_exit.set()
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    with caplog.at_level(logging.DEBUG, logger="access_control.schedule_execution_identity"):
+        await asyncio.wait_for(local_schedule_runtime_loop(lead), timeout=10.0)
+
+    assert ticks == 4
+    # Initial full scan ran once; retries never called list_bindings or re-read healthy 'job'.
+    assert list_calls == 1
+    assert conversion_get_counts["job"] == 1
+    # 'job_flaky' failed on tick 1 and converted cleanly on tick 2 (not re-read on ticks 3-4).
+    assert conversion_get_counts["job_flaky"] == 2
+    assert binding(lead, "job").blocked_reason is None
+    assert binding(lead, "job_flaky").blocked_reason is None
+    assert binding(lead, "job_flaky").execution_digest == execution_digest(
+        original_get("job_flaky"), binding(lead, "job_flaky").definition_digest
+    )
+    # 'job_perm_broken' was retried each tick, but its full traceback was logged ONLY once.
+    assert conversion_get_counts["job_perm_broken"] == 4
+    perm_error_records = [
+        rec
+        for rec in caplog.records
+        if rec.levelno >= logging.ERROR
+        and "event=schedule_worker_pr411_digest_conversion_failed" in rec.getMessage()
+        and "schedule_id=job_perm_broken" in rec.getMessage()
+    ]
+    assert len(perm_error_records) == 1
+    assert perm_error_records[0].exc_info is not None
 
 
 def test_pending_retarget_behind_active_claim_does_not_false_flag_execution_changed(lead):
