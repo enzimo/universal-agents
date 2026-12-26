@@ -11290,16 +11290,16 @@ TeamLead-only read-only `recall_topic_history` tool.
   across single-sweep and per-turn sweeps (reading newest-first conversation
   episodes via `list_episodes(..., order_by="newest")`, resolving each turn to
   its stored topic and loading that topic's decisions immediately, routing
-  retractions to the topic holding the named choice and replacements back to an
+  retractions first to the topic holding the named choice regardless of shared
+  tags, resolving entity tags without switching away from a current topic that
+  already carries the tag and disambiguating prose-derived slugs that collide
+  with a different issue/PR in the same repo, routing replacements back to an
   older topic only when naming the old choice/topic or replacing a non-generic
-  key after the current topic already has its own decision, while letting
-  explicit headings, exact `obj:`/same-repo `pr:`/`issue:` matches, disjoint
-  same-repo issue/PR splits, and strict cross-conversation subject matches
-  switch topics per turn), and requires distinctive non-common subject-word
-  overlap and >=50% shorter-text coverage before cross-conversation headingless
-  attach (skipping word-overlap attach for scripts without a common-word list
-  such as Arabic, Thai, or Hindi), resolves `merged_into_topic_id` redirects,
-  verifies all
+  key after the current topic already has its own decision, and requiring >=2/3
+  coverage of a stored topic's title words before switching mid-conversation vs
+  >=50% shorter-text coverage on opening messages while skipping word-overlap
+  attach for scripts without a common-word list such as Arabic, Thai, or
+  Hindi), resolves `merged_into_topic_id` redirects, verifies all
   cited conversation, turn, artifact, objective, knowledge-page, and schedule
   references via Gate-1 checks, applies explicit untainted merge directives
   chronologically inside `commit_episode_with_turn_guards`, propagates monotonic

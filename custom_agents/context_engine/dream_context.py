@@ -1138,14 +1138,18 @@ def texts_share_distinctive_subject(
     *,
     min_units: int = 2,
     min_coverage: float = 0.50,
+    coverage_denominator: str = "shorter",
 ) -> bool:
-    """Return True only when two texts share real non-common subject words covering the shorter text.
+    """Return True only when two texts share real non-common subject words with sufficient coverage.
 
     Requires BOTH at least ``min_units`` non-overlapping distinctive word units AND shared
-    distinctive tokens covering at least ``min_coverage`` of the shorter text's distinctive
-    tokens. For scripts without a common-word list (e.g. Arabic, Thai, Hindi), returns
-    ``False`` so headingless filing creates a new topic instead of merging on unindexed
-    request phrasing; slug, alias, tag, and same-conversation continuity still apply.
+    distinctive tokens covering at least ``min_coverage`` of either the shorter text's
+    distinctive tokens (``coverage_denominator='shorter'``, used for opening messages) or
+    the candidate topic's distinctive tokens (``coverage_denominator='candidate'``, used
+    for mid-conversation topic switches). For scripts without a common-word list (e.g.
+    Arabic, Thai, Hindi), returns ``False`` so headingless filing creates a new topic
+    instead of merging on unindexed request phrasing; slug, alias, tag, and same-conversation
+    continuity still apply.
     """
 
     if _has_unsupported_filing_script(text_a) or _has_unsupported_filing_script(text_b):
@@ -1157,10 +1161,10 @@ def texts_share_distinctive_subject(
     overlap = toks_a & toks_b
     if not overlap:
         return False
-    shorter = min(len(toks_a), len(toks_b))
-    if shorter <= 0:
+    denom = len(toks_b) if coverage_denominator == "candidate" else min(len(toks_a), len(toks_b))
+    if denom <= 0:
         return False
-    if (float(len(overlap)) / float(shorter)) < float(min_coverage):
+    if (float(len(overlap)) / float(denom)) < float(min_coverage):
         return False
     units = min(
         _count_effective_word_units(overlap, text_a),

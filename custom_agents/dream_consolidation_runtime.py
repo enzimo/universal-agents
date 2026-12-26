@@ -184,7 +184,13 @@ def _classify_tag_records(raw_items: Sequence[Any]) -> _ClassifiedTurnTags:
     )
 
 
-def _topic_shares_distinctive_subject(query_text: str, topic: DreamTopicRecord) -> bool:
+def _topic_shares_distinctive_subject(
+    query_text: str,
+    topic: DreamTopicRecord,
+    *,
+    min_coverage: float = 0.50,
+    coverage_denominator: str = "shorter",
+) -> bool:
     """Require real distinctive subject-word overlap and coverage before attaching a headingless turn."""
 
     title_text = str(topic.title or "").strip()
@@ -202,7 +208,8 @@ def _topic_shares_distinctive_subject(query_text: str, topic: DreamTopicRecord) 
         query_text,
         cand_subject,
         min_units=2,
-        min_coverage=0.50,
+        min_coverage=min_coverage,
+        coverage_denominator=coverage_denominator,
     )
 
 
@@ -327,6 +334,7 @@ def _match_in_conversation_decision_topic(
     active_decisions_by_slug: Mapping[str, Mapping[str, str]],
     known_decisions_by_slug: Mapping[str, Mapping[str, set[str]]],
     current_topic_slug: Optional[str] = None,
+    retractions_only: bool = False,
 ) -> Optional[tuple[str, str]]:
     """Route a retraction or qualifying decision replacement to the topic holding the matching decision.
 
@@ -362,6 +370,8 @@ def _match_in_conversation_decision_topic(
                 continue
             if dec.action == "retract":
                 return slug, topic_titles.get(slug, slug)
+            if retractions_only:
+                continue
             if dec.action in {"active", "supersede"} and dec.decision_text.casefold() != active_map[dec.decision_key].casefold():
                 if slug == current_topic_slug:
                     return slug, topic_titles.get(slug, slug)
@@ -379,14 +389,14 @@ def _match_in_conversation_decision_topic(
     return None
 
 
-def _pick_best_entity_topic_match(
+def _collect_entity_topic_matches(
     seg_parts: _PartitionedTags,
     topics: Sequence[DreamTopicRecord],
-) -> Optional[DreamTopicRecord]:
-    """Return the strongest exact ``obj:`` or same-repo ``pr:``/``issue:`` stored topic match."""
+) -> list[tuple[int, DreamTopicRecord]]:
+    """Return all stored topics matching exact ``obj:`` or same-repo ``pr:``/``issue:`` tags, ranked deterministically."""
 
     if not (seg_parts.objs or (seg_parts.repos and (seg_parts.prs or seg_parts.issues))):
-        return None
+        return []
     matches: list[tuple[int, tuple[int, ...], str, DreamTopicRecord]] = []
     for topic in topics:
         cand_parts = _partition_tags_for_attach(topic.tags)
@@ -400,10 +410,56 @@ def _pick_best_entity_topic_match(
                     topic,
                 )
             )
-    if not matches:
-        return None
     matches.sort(key=lambda item: (item[0], item[1], item[2]))
-    return matches[0][3]
+    return [(-item[0], item[3]) for item in matches]
+
+
+def _disambiguate_slug_for_disjoint_entity(
+    raw_slug: str,
+    raw_title: str,
+    *,
+    t_parts: _PartitionedTags,
+    owner_by_slug: Mapping[str, DreamTopicRecord],
+    in_conv_entity_tags: Mapping[str, Collection[str]],
+    resolve_slug_fn: Optional[Callable[[str], Optional[DreamTopicRecord]]] = None,
+) -> tuple[str, str]:
+    """Disambiguate a prose-derived slug/title when it collides with a different issue or PR in the same repo."""
+
+    if not (t_parts.repos and (t_parts.prs or t_parts.issues)):
+        return raw_slug, raw_title
+
+    def _collides(candidate_slug: str) -> bool:
+        stored = owner_by_slug.get(candidate_slug)
+        if stored is None and callable(resolve_slug_fn):
+            stored = resolve_slug_fn(candidate_slug)
+        if stored is not None:
+            if _has_disjoint_same_repo_work(t_parts, _partition_tags_for_attach(stored.tags)):
+                return True
+        if candidate_slug in in_conv_entity_tags:
+            if _has_disjoint_same_repo_work(
+                t_parts,
+                _partition_tags_for_attach(list(in_conv_entity_tags.get(candidate_slug, ()))),
+            ):
+                return True
+        return False
+
+    if not _collides(raw_slug):
+        return raw_slug, raw_title
+
+    if t_parts.prs:
+        num = sorted(t_parts.prs)[0].split(":", 1)[1]
+        label = f"PR {num}"
+    else:
+        num = sorted(t_parts.issues)[0].split(":", 1)[1]
+        label = f"Issue {num}"
+    candidate_title = f"{raw_title[:66].rstrip()} ({label})"
+    candidate_slug = normalize_dream_slug(candidate_title)
+    if not _collides(candidate_slug):
+        return candidate_slug, candidate_title
+
+    repo_short = sorted(t_parts.repos)[0].split(":", 1)[1].split("/")[-1]
+    candidate_title = f"{raw_title[:52].rstrip()} ({repo_short} {label})"
+    return normalize_dream_slug(candidate_title), candidate_title
 _DECISION_KEY_IGNORE_VERBS = frozenset(
     {
         "use", "using", "used", "keep", "keeping", "adopt", "adopted", "pick", "picked",
@@ -1334,6 +1390,7 @@ def _resolve_turn_segment_key(
     in_conv_entity_tags: Mapping[str, Collection[str]] = {},
     owner_topics: Sequence[DreamTopicRecord] = (),
     resolve_slug_fn: Optional[Callable[[str], Optional[DreamTopicRecord]]] = None,
+    load_topic_decisions_fn: Optional[Callable[[DreamTopicRecord], tuple[dict[str, str], dict[str, set[str]]]]] = None,
 ) -> tuple[str, str, bool]:
     """Resolve ``(topic_key, display_title, is_explicit)`` for one substantive turn by deterministic priority."""
 
@@ -1345,6 +1402,7 @@ def _resolve_turn_segment_key(
         thread_tags if isinstance(thread_tags, _ClassifiedTurnTags) else _classify_tag_records(thread_tags)
     )
     t_parts = _partition_tags_for_attach(classified_turn.topic_tags)
+    owner_by_slug_local = {t.slug: t for t in owner_topics}
 
     def _resolve_or_keep(raw_slug: str, raw_title: str, is_exp: bool) -> tuple[str, str, bool]:
         if callable(resolve_slug_fn):
@@ -1360,10 +1418,19 @@ def _resolve_turn_segment_key(
         clean_line = " ".join(str(user_text or "").splitlines()).strip()
         clean_no_marker = re.sub(r"(?i)\[redacted\]", "", clean_line).strip(" .,;:-")
         if clean_line and clean_no_marker:
-            return normalize_dream_slug(clean_no_marker), clean_line[:80]
-        first_toks = [t for t in tokenize_dream_text(user_text) if t != "redacted"][:4]
-        fallback_title = " ".join(first_toks) if first_toks else "general"
-        return normalize_dream_slug(fallback_title), fallback_title
+            raw_s, raw_t = normalize_dream_slug(clean_no_marker), clean_line[:80]
+        else:
+            first_toks = [t for t in tokenize_dream_text(user_text) if t != "redacted"][:4]
+            fallback_title = " ".join(first_toks) if first_toks else "general"
+            raw_s, raw_t = normalize_dream_slug(fallback_title), fallback_title
+        return _disambiguate_slug_for_disjoint_entity(
+            raw_s,
+            raw_t,
+            t_parts=t_parts,
+            owner_by_slug=owner_by_slug_local,
+            in_conv_entity_tags=in_conv_entity_tags,
+            resolve_slug_fn=resolve_slug_fn,
+        )
 
     # Priority 1a: Person's explicit Unicode "topic:/workstream:/project:/service:" heading on the turn
     # always ranks ahead of every automatic tag.
@@ -1422,26 +1489,92 @@ def _resolve_turn_segment_key(
             False,
         )
 
-    # Priority 3c: Exact obj: or same-repo (pr:/issue:) entity match against stored topics or
-    # open segments in this conversation; and split when this turn names a different issue/PR
-    # in the same repository as the current topic (must run before decision-key routing so
-    # different issues sharing a generic key like 'storage' never merge).
-    matched_entity_topic = _pick_best_entity_topic_match(t_parts, owner_topics)
-    if matched_entity_topic is not None:
-        return matched_entity_topic.slug, matched_entity_topic.title, False
-    if t_parts.objs or (t_parts.repos and (t_parts.prs or t_parts.issues)):
+    # Priority 3c-1: A retraction naming an active choice held by a topic in this conversation
+    # always routes to that topic first, regardless of shared objective or issue tags.
+    retract_match = _match_in_conversation_decision_topic(
+        turn_index=t_idx,
+        user_text=user_text,
+        topic_order=in_conv_topic_order,
+        topic_titles=in_conv_topic_titles,
+        active_decisions_by_slug=in_conv_active_decisions,
+        known_decisions_by_slug=in_conv_known_decisions,
+        current_topic_slug=last_turn_topic[0] if last_turn_topic is not None else None,
+        retractions_only=True,
+    )
+    if retract_match is not None:
+        return _resolve_or_keep(retract_match[0], retract_match[1], False)
+
+    # Priority 3c-2: Exact obj: or same-repo (pr:/issue:) entity tag match.
+    # - If the current topic already carries the matching tag, treat it as no evidence of a
+    #   switch and continue with decision replacement routing and continuity.
+    # - If multiple other topics match, let decision routing pick among them, then prefer a
+    #   topic already active in this conversation, and only then the most recently active one.
+    has_entity_key = bool(t_parts.objs or (t_parts.repos and (t_parts.prs or t_parts.issues)))
+    cur_slug = last_turn_topic[0] if last_turn_topic is not None else None
+    cur_parts = (
+        _partition_tags_for_attach(list(in_conv_entity_tags.get(cur_slug, ())))
+        if cur_slug is not None
+        else _PartitionedTags()
+    )
+    current_carries_entity = (
+        cur_slug is not None
+        and has_entity_key
+        and _compute_effective_tag_overlap(t_parts, cur_parts, subject_overlap=False) >= 1
+    )
+    if has_entity_key and not current_carries_entity:
+        stored_matches = _collect_entity_topic_matches(t_parts, owner_topics)
+        matched_by_slug: dict[str, tuple[str, Optional[DreamTopicRecord]]] = {
+            topic.slug: (topic.title, topic) for _ov, topic in stored_matches
+        }
         for open_slug in in_conv_topic_order:
+            if open_slug in matched_by_slug:
+                continue
             open_parts = _partition_tags_for_attach(list(in_conv_entity_tags.get(open_slug, ())))
             if _compute_effective_tag_overlap(t_parts, open_parts, subject_overlap=False) >= 1:
-                return open_slug, in_conv_topic_titles.get(open_slug, open_slug), False
-    if last_turn_topic is not None:
-        cur_parts = _partition_tags_for_attach(list(in_conv_entity_tags.get(last_turn_topic[0], ())))
-        if _has_disjoint_same_repo_work(t_parts, cur_parts):
-            new_slug, new_title = _own_turn_title()
-            return new_slug, new_title, False
+                matched_by_slug[open_slug] = (in_conv_topic_titles.get(open_slug, open_slug), None)
+        if len(matched_by_slug) == 1:
+            only_slug, (only_title, _only_topic) = next(iter(matched_by_slug.items()))
+            return only_slug, only_title, False
+        if len(matched_by_slug) > 1:
+            # Order candidates: topics already touched in this conversation first (most recent first),
+            # followed by stored entity matches in their deterministic rank order.
+            ordered_cands: list[str] = [s for s in in_conv_topic_order if s in matched_by_slug]
+            for _ov, topic in stored_matches:
+                if topic.slug not in ordered_cands:
+                    ordered_cands.append(topic.slug)
+            cand_titles = {s: matched_by_slug[s][0] for s in ordered_cands}
+            cand_active: dict[str, Mapping[str, str]] = {}
+            cand_known: dict[str, Mapping[str, set[str]]] = {}
+            for s in ordered_cands:
+                if s in in_conv_active_decisions:
+                    cand_active[s] = in_conv_active_decisions[s]
+                    cand_known[s] = in_conv_known_decisions.get(s, {})
+                elif matched_by_slug[s][1] is not None and callable(load_topic_decisions_fn):
+                    act_m, kn_m = load_topic_decisions_fn(matched_by_slug[s][1])
+                    cand_active[s] = act_m
+                    cand_known[s] = kn_m
+            dec_pick = _match_in_conversation_decision_topic(
+                turn_index=t_idx,
+                user_text=user_text,
+                topic_order=ordered_cands,
+                topic_titles=cand_titles,
+                active_decisions_by_slug=cand_active,
+                known_decisions_by_slug=cand_known,
+                current_topic_slug=None,
+            )
+            if dec_pick is not None:
+                return _resolve_or_keep(dec_pick[0], dec_pick[1], False)
+            best_slug = ordered_cands[0]
+            return best_slug, cand_titles[best_slug], False
 
-    # Priority 3d: Route a retraction or qualifying decision replacement to the topic in this
-    # conversation that holds the matching active decision (excluding disjoint same-repo issues/PRs).
+    # Priority 3c-3: Split when this turn names a different issue or PR in the same repository
+    # as the current topic (before replacement routing so two issues sharing 'storage' stay apart).
+    if cur_slug is not None and _has_disjoint_same_repo_work(t_parts, cur_parts):
+        new_slug, new_title = _own_turn_title()
+        return new_slug, new_title, False
+
+    # Priority 3d: Route a qualifying decision replacement to the topic in this conversation that
+    # holds the matching active decision (excluding disjoint same-repo issues/PRs).
     eligible_dec_order = [
         slug
         for slug in in_conv_topic_order
@@ -1457,7 +1590,7 @@ def _resolve_turn_segment_key(
         topic_titles=in_conv_topic_titles,
         active_decisions_by_slug=in_conv_active_decisions,
         known_decisions_by_slug=in_conv_known_decisions,
-        current_topic_slug=last_turn_topic[0] if last_turn_topic is not None else None,
+        current_topic_slug=cur_slug,
     )
     if dec_match is not None:
         return _resolve_or_keep(dec_match[0], dec_match[1], False)
@@ -1483,9 +1616,10 @@ def _resolve_turn_segment_key(
                 False,
             )
 
-    # Priority 4b: Strict match against the person's other stored topics (BM25 >= threshold +
-    # distinctive subject-word overlap/coverage, or kb: + subject overlap) BEFORE continuity,
-    # so a message that clearly returns to another stored topic is filed there cleanly.
+    # Priority 4b: Strict match against the person's other stored topics BEFORE continuity.
+    # - When a current topic already exists in this conversation, require covering at least 2/3
+    #   of the stored topic's title words so a follow-up sharing a few ordinary words never jumps.
+    # - On the opening message of a conversation, keep the >=50% shorter-text rule.
     if distinctive_turn_tokens:
         recall = ranker.rank(
             team_id=team_id,
@@ -1493,11 +1627,18 @@ def _resolve_turn_segment_key(
             query=user_text[:300],
             limit=5,
         )
+        req_cov = (2.0 / 3.0) if last_turn_topic is not None else 0.50
+        cov_denom = "candidate" if last_turn_topic is not None else "shorter"
         for cand in recall.candidates:
             cand_parts = _partition_tags_for_attach(cand.topic.tags)
             if _has_disjoint_same_repo_work(t_parts, cand_parts):
                 continue
-            subject_match = _topic_shares_distinctive_subject(user_text, cand.topic)
+            subject_match = _topic_shares_distinctive_subject(
+                user_text,
+                cand.topic,
+                min_coverage=req_cov,
+                coverage_denominator=cov_denom,
+            )
             if not subject_match:
                 continue
             kb_match = bool(t_parts.kbs & cand_parts.kbs)
@@ -1509,13 +1650,22 @@ def _resolve_turn_segment_key(
     if last_turn_topic is not None:
         return _resolve_or_keep(last_turn_topic[0], last_turn_topic[1], False)
 
-    # Priority 5: Non-structural thread tag, redacted subject_preview, or readable turn text.
+    # Priority 5: Non-structural thread tag, redacted subject_preview, or readable turn text
+    # (disambiguating prose-derived slugs that collide with a different issue/PR in the same repo).
     for clean in classified_thread.naming_tags:
         return _resolve_or_keep(normalize_dream_slug(clean), clean, False)
     subj = redact_dream_text(str(thread.get("subject_preview") or "")).strip()
     subj_no_marker = re.sub(r"(?i)\[redacted\]", "", subj).strip(" .,;:-")
     if subj and subj_no_marker:
-        return _resolve_or_keep(normalize_dream_slug(subj_no_marker), subj[:80], False)
+        dis_slug, dis_title = _disambiguate_slug_for_disjoint_entity(
+            normalize_dream_slug(subj_no_marker),
+            subj[:80],
+            t_parts=t_parts,
+            owner_by_slug=owner_by_slug_local,
+            in_conv_entity_tags=in_conv_entity_tags,
+            resolve_slug_fn=resolve_slug_fn,
+        )
+        return _resolve_or_keep(dis_slug, dis_title, False)
     new_slug, new_title = _own_turn_title()
     return new_slug, new_title, False
 
@@ -2393,6 +2543,24 @@ class DreamConsolidationRuntime:
                             t_idx = int(turn.get("turn_index") or 0)
                             user_text = cleaned_texts[t_idx]
                             t_tags = turn_tags_map.get(t_idx, _ClassifiedTurnTags())
+                            def _load_topic_decs_for_probe(
+                                topic_rec: DreamTopicRecord,
+                            ) -> tuple[dict[str, str], dict[str, set[str]]]:
+                                act_m: dict[str, str] = {}
+                                kn_m: dict[str, set[str]] = {}
+                                for pdec in self._repo.list_decisions(
+                                    team_id=clean_team,
+                                    owner_scope_key=clean_owner,
+                                    topic_id=topic_rec.topic_id,
+                                    statement_kinds=("assert",),
+                                ):
+                                    kn_m.setdefault(pdec.decision_key, set()).update(
+                                        _content_tokens(f"{pdec.decision_key} {pdec.decision_text}")
+                                    )
+                                    if pdec.status == "active":
+                                        act_m[pdec.decision_key] = pdec.decision_text
+                                return act_m, kn_m
+
                             skey, stitle, _is_explicit = _resolve_turn_segment_key(
                                 turn=turn,
                                 user_text=user_text,
@@ -2412,6 +2580,7 @@ class DreamConsolidationRuntime:
                                 in_conv_entity_tags=in_conv_entity_tags,
                                 owner_topics=owner_topics,
                                 resolve_slug_fn=_resolve_stored_slug,
+                                load_topic_decisions_fn=_load_topic_decs_for_probe,
                             )
                             stored_for_turn = _resolve_stored_slug(skey)
                             if stored_for_turn is not None:
