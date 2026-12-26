@@ -14,13 +14,14 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from custom_agents.token_estimation import truncate_to_token_budget
+from custom_agents.tool_result_json import summarize_json_text
 
 # Saved results live in state/tool_results, which file tools and the sandbox
 # cannot reach; inspect_tool_result_artifact is the one way an agent reads them.
 SAVED_RESULT_MESSAGE = (
-    "The full result is saved. Read the parts you need with inspect_tool_result_artifact("
-    'manifest_path=<artifact_manifest_path>, action="head", "grep" or "read_range"); '
-    "do not read all of it back into context."
+    "Full result saved. Read parts with inspect_tool_result_artifact("
+    'manifest_path=<artifact_manifest_path>, action="read_json", "json_outline", '
+    '"read_chars", "head", "grep" or "read_range").'
 )
 
 DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS = 6250
@@ -583,6 +584,13 @@ def build_hygiene_replacement_payload(
         payload["tool_use_id"] = tool_use_id
     if artifact_dir is not None:
         payload["artifact_dir"] = str(artifact_dir)
+    if not artifact_only and resolved_original_tokens >= 400:
+        outline_budget = min(2600, max(250, resolved_original_chars // 12))
+        outline_result = summarize_json_text(text, max_chars_budget=outline_budget)
+        if outline_result is not None:
+            outline, outline_truncated = outline_result
+            payload["json_outline"] = outline
+            payload["json_outline_truncated"] = outline_truncated
     return payload
 
 

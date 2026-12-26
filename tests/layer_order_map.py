@@ -502,6 +502,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.tool_loading": "DP7a",
     "custom_agents.tool_presentation": "DP7a",
     "custom_agents.tool_result_hygiene": "DP2t",
+    "custom_agents.tool_result_json": "DP2t",
     "custom_agents.tool_result_offloader": "DP7a",
     "custom_agents.tool_script_runtime": "DP7a",
     "custom_agents.tool_setup_run_runtime": "DP7a",
