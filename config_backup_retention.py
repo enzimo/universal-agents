@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -69,13 +70,13 @@ def prune_config_backups(
         )
 
     for backup_path in siblings:
-        if (
-            not backup_path.name.startswith(backup_prefix)
-            or not backup_path.is_file()
-        ):
+        if not backup_path.name.startswith(backup_prefix):
             continue
         try:
-            modified_ns = backup_path.stat().st_mtime_ns
+            backup_stat = backup_path.lstat()
+        except FileNotFoundError:
+            # Another updater removed this sibling while we scanned the directory.
+            continue
         except OSError as exc:
             errors.append((backup_path, str(exc)))
             selected_logger.warning(
@@ -87,6 +88,9 @@ def prune_config_backups(
                 exc,
             )
             continue
+        if not stat.S_ISREG(backup_stat.st_mode):
+            continue
+        modified_ns = backup_stat.st_mtime_ns
         candidates.append(
             (
                 backup_path.resolve() in preserved,

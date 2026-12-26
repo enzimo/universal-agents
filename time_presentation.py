@@ -93,7 +93,7 @@ def resolve_user_timezone(timezone_name: str | None) -> ZoneInfo:
     normalized = str(timezone_name or "UTC").strip() or "UTC"
     try:
         return ZoneInfo(normalized)
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
         LOGGER.warning(
             "Falling back to UTC for an invalid user timezone. "
             "event=user_timezone_invalid timezone=%r",
