@@ -920,3 +920,19 @@ async def test_f1_delete_blob_skips_chunk_purge_when_another_live_metadata_alias
     assert await get_blob(js, victim_team, victim_put.sha256) == victim_data
     with pytest.raises(BlobDeleted):
         await get_blob(js, attacker_team, forged_sha2)
+
+
+@pytest.mark.asyncio
+async def test_list_stream_subjects_empty_page_with_nonzero_total_raises_shifted() -> None:
+    js = FakeJetStream()
+    calls = 0
+
+    def empty_but_nonzero(_req_subject: str, _req: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"state": {"subjects": {}}, "total": 3}
+
+    js.on_api_request = empty_but_nonzero
+    with pytest.raises(BlobSubjectListShifted):
+        await list_stream_subjects(js, f"{CHUNK_SUBJECT_PREFIX}>")
+    assert calls == 3

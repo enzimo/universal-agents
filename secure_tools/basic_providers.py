@@ -399,6 +399,7 @@ class ToolSetupProvider(DeclaredProvider):
     """
 
     name = "tool_setup"
+    secure_cli_callable = False
     actions = {
         "status": ActionSpec(
             "status",

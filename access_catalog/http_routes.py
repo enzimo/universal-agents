@@ -72,7 +72,20 @@ def classify_http_request(tool: ToolDefinitionV1, method: str, url_or_path: str)
     """The operation and level one request to ``tool`` needs."""
 
     normalized_method = str(method or "").strip().upper()
-    path = urlsplit(url_or_path).path if "://" in url_or_path else url_or_path.split("?", 1)[0]
+    raw_target = str(url_or_path or "")
+    if "://" in raw_target:
+        try:
+            path = urlsplit(raw_target).path
+        except ValueError:
+            return OperationResolutionV1(
+                tool_id=tool.tool_id,
+                operation=f"{normalized_method.lower() or 'request'}:unrecognized_path",
+                level=AccessLevel.FULL,
+                source=ClassificationSource.UNREVIEWED,
+                detail="The request URL is not valid.",
+            )
+    else:
+        path = raw_target.split("#", 1)[0].split("?", 1)[0]
     segments = canonical_path_segments(path or "/")
     if segments is None:
         return OperationResolutionV1(

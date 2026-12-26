@@ -680,3 +680,13 @@ async def test_kv_read_timeout_retry_exhausts_after_one_retry_and_skips_closed_o
             await list_keys(js_closing, BUCKET)
         assert len(js_closing.asked) == 1
         assert "event=protocol1_kv_timeout_retry" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_empty_subject_page_with_nonzero_total_raises_shifted_instead_of_value_error() -> None:
+    empty_with_total = {"total": 5, "offset": 0, "limit": 0, "state": {"subjects": {}}}
+    connection = FakeConnection(*(empty_with_total for _ in range(bucket_reads.PAGE_ATTEMPTS)))
+    js = nats.js.JetStreamContext(connection)  # type: ignore[arg-type]
+    with pytest.raises(BucketKeyListShifted):
+        await bucket_reads._held_keys(js, BUCKET, f"{PREFIX}>")
+    assert len(connection.requests) == bucket_reads.PAGE_ATTEMPTS
