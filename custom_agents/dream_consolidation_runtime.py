@@ -284,6 +284,40 @@ def _compute_effective_tag_overlap(
     return overlap
 
 
+_GENERIC_REPLACEMENT_DECISION_KEYS = frozenset(
+    {
+        "storage",
+        "database",
+        "cache",
+        "backend",
+        "frontend",
+        "auth",
+        "api",
+        "service",
+        "decision",
+        "default",
+        "config",
+        "setting",
+        "plan",
+        "option",
+        "choice",
+    }
+)
+
+
+def _has_disjoint_same_repo_work(seg: _PartitionedTags, cand: _PartitionedTags) -> bool:
+    """Return True when both sides reference the same repo with strictly disjoint issue or PR numbers."""
+
+    shared_repos = seg.repos & cand.repos
+    if not shared_repos:
+        return False
+    return (
+        bool(seg.issues) and bool(cand.issues) and not (seg.issues & cand.issues)
+    ) or (
+        bool(seg.prs) and bool(cand.prs) and not (seg.prs & cand.prs)
+    )
+
+
 def _match_in_conversation_decision_topic(
     *,
     turn_index: int,
@@ -292,11 +326,22 @@ def _match_in_conversation_decision_topic(
     topic_titles: Mapping[str, str],
     active_decisions_by_slug: Mapping[str, Mapping[str, str]],
     known_decisions_by_slug: Mapping[str, Mapping[str, set[str]]],
+    current_topic_slug: Optional[str] = None,
 ) -> Optional[tuple[str, str]]:
-    """Route a retraction or decision replacement to the topic in this conversation holding the matching decision."""
+    """Route a retraction or qualifying decision replacement to the topic holding the matching decision.
+
+    - Retractions always route to the topic in this conversation that holds the named active choice.
+    - Replacements targeting the current topic stay there.
+    - Replacements targeting an older topic in this conversation route back only when the message
+      names the old choice or that older topic, OR when the current topic already has its own active
+      decision and the replacement key is not a generic catch-all (such as ``storage``). Otherwise
+      the new decision stays with the current topic.
+    """
 
     if not topic_order or not active_decisions_by_slug:
         return None
+    query_distinctive = extract_distinctive_tokens(user_text)
+    current_has_active = bool(current_topic_slug and active_decisions_by_slug.get(current_topic_slug))
     for slug in topic_order:
         active_map = active_decisions_by_slug.get(slug)
         if not active_map:
@@ -318,8 +363,47 @@ def _match_in_conversation_decision_topic(
             if dec.action == "retract":
                 return slug, topic_titles.get(slug, slug)
             if dec.action in {"active", "supersede"} and dec.decision_text.casefold() != active_map[dec.decision_key].casefold():
-                return slug, topic_titles.get(slug, slug)
+                if slug == current_topic_slug:
+                    return slug, topic_titles.get(slug, slug)
+                key_tokens = extract_distinctive_tokens(dec.decision_key)
+                old_choice_tokens = extract_distinctive_tokens(active_map[dec.decision_key]) - key_tokens
+                old_topic_tokens = extract_distinctive_tokens(topic_titles.get(slug, slug))
+                names_old_choice = bool(query_distinctive & old_choice_tokens)
+                names_old_topic = bool(query_distinctive & old_topic_tokens)
+                distinct_key_after_decided_current = (
+                    current_has_active
+                    and dec.decision_key not in _GENERIC_REPLACEMENT_DECISION_KEYS
+                )
+                if names_old_choice or names_old_topic or distinct_key_after_decided_current:
+                    return slug, topic_titles.get(slug, slug)
     return None
+
+
+def _pick_best_entity_topic_match(
+    seg_parts: _PartitionedTags,
+    topics: Sequence[DreamTopicRecord],
+) -> Optional[DreamTopicRecord]:
+    """Return the strongest exact ``obj:`` or same-repo ``pr:``/``issue:`` stored topic match."""
+
+    if not (seg_parts.objs or (seg_parts.repos and (seg_parts.prs or seg_parts.issues))):
+        return None
+    matches: list[tuple[int, tuple[int, ...], str, DreamTopicRecord]] = []
+    for topic in topics:
+        cand_parts = _partition_tags_for_attach(topic.tags)
+        overlap = _compute_effective_tag_overlap(seg_parts, cand_parts, subject_overlap=False)
+        if overlap >= 1:
+            matches.append(
+                (
+                    -overlap,
+                    tuple(-ord(c) for c in str(topic.last_active_at_utc or "")),
+                    topic.topic_id,
+                    topic,
+                )
+            )
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (item[0], item[1], item[2]))
+    return matches[0][3]
 _DECISION_KEY_IGNORE_VERBS = frozenset(
     {
         "use", "using", "used", "keep", "keeping", "adopt", "adopted", "pick", "picked",
@@ -1247,6 +1331,9 @@ def _resolve_turn_segment_key(
     in_conv_topic_titles: Mapping[str, str] = {},
     in_conv_active_decisions: Mapping[str, Mapping[str, str]] = {},
     in_conv_known_decisions: Mapping[str, Mapping[str, set[str]]] = {},
+    in_conv_entity_tags: Mapping[str, Collection[str]] = {},
+    owner_topics: Sequence[DreamTopicRecord] = (),
+    resolve_slug_fn: Optional[Callable[[str], Optional[DreamTopicRecord]]] = None,
 ) -> tuple[str, str, bool]:
     """Resolve ``(topic_key, display_title, is_explicit)`` for one substantive turn by deterministic priority."""
 
@@ -1257,6 +1344,26 @@ def _resolve_turn_segment_key(
     classified_thread = (
         thread_tags if isinstance(thread_tags, _ClassifiedTurnTags) else _classify_tag_records(thread_tags)
     )
+    t_parts = _partition_tags_for_attach(classified_turn.topic_tags)
+
+    def _resolve_or_keep(raw_slug: str, raw_title: str, is_exp: bool) -> tuple[str, str, bool]:
+        if callable(resolve_slug_fn):
+            stored = resolve_slug_fn(raw_slug)
+            if stored is not None:
+                # Preserve an explicit alias heading as the episode title so partial history
+                # cleanup can re-anchor surviving alias episodes onto the canonical topic.
+                ep_title = raw_title if (is_exp and raw_slug != stored.slug) else stored.title
+                return stored.slug, ep_title, is_exp
+        return raw_slug, raw_title, is_exp
+
+    def _own_turn_title() -> tuple[str, str]:
+        clean_line = " ".join(str(user_text or "").splitlines()).strip()
+        clean_no_marker = re.sub(r"(?i)\[redacted\]", "", clean_line).strip(" .,;:-")
+        if clean_line and clean_no_marker:
+            return normalize_dream_slug(clean_no_marker), clean_line[:80]
+        first_toks = [t for t in tokenize_dream_text(user_text) if t != "redacted"][:4]
+        fallback_title = " ".join(first_toks) if first_toks else "general"
+        return normalize_dream_slug(fallback_title), fallback_title
 
     # Priority 1a: Person's explicit Unicode "topic:/workstream:/project:/service:" heading on the turn
     # always ranks ahead of every automatic tag.
@@ -1264,15 +1371,15 @@ def _resolve_turn_segment_key(
     if hdr:
         raw_title = hdr.group(1).strip(" .,;:-")
         if raw_title and not _contains_redacted_marker(raw_title):
-            return normalize_dream_slug(raw_title), raw_title, True
+            return _resolve_or_keep(normalize_dream_slug(raw_title), raw_title, True)
 
     # Priority 1b: Explicit manual turn tag set by the person ranks beside an explicit heading.
     for clean in classified_turn.manual:
-        return normalize_dream_slug(clean), clean, True
+        return _resolve_or_keep(normalize_dream_slug(clean), clean, True)
 
     # Priority 2: Automatic semantic turn tag (non-structural, non-generic) ranks after headings.
     for clean in classified_turn.semantic:
-        return normalize_dream_slug(clean), clean, False
+        return _resolve_or_keep(normalize_dream_slug(clean), clean, False)
 
     # Priority 3a: Compacted StructuredTopicCheckpoint topic covering turn_index.
     if checkpoint is not None and checkpoint.topics:
@@ -1292,7 +1399,7 @@ def _resolve_turn_segment_key(
                     and not _contains_redacted_marker(raw_ck_key)
                     and not _contains_redacted_marker(raw_ck_title)
                 ):
-                    return normalize_dream_slug(raw_ck_key), raw_ck_title, False
+                    return _resolve_or_keep(normalize_dream_slug(raw_ck_key), raw_ck_title, False)
 
     # Priority 3b: Deterministic explicit topic extraction from topic_state on redacted text only
     # (never pass structural tags into extract_topic_key).
@@ -1309,43 +1416,76 @@ def _resolve_turn_segment_key(
     )
     if ts_key and ts_key != DEFAULT_TOPIC_KEY and not _is_secret_decision_key(ts_key):
         norm_ts = normalize_dream_slug(ts_key)
-        return norm_ts, in_conv_topic_titles.get(norm_ts, ts_key.replace("-", " ").title()), False
+        return _resolve_or_keep(
+            norm_ts,
+            in_conv_topic_titles.get(norm_ts, ts_key.replace("-", " ").title()),
+            False,
+        )
 
-    # Priority 3c: Route a retraction or decision replacement to the topic in this conversation
-    # that holds the matching active decision (consistent across single-sweep and per-turn sweeps).
+    # Priority 3c: Exact obj: or same-repo (pr:/issue:) entity match against stored topics or
+    # open segments in this conversation; and split when this turn names a different issue/PR
+    # in the same repository as the current topic (must run before decision-key routing so
+    # different issues sharing a generic key like 'storage' never merge).
+    matched_entity_topic = _pick_best_entity_topic_match(t_parts, owner_topics)
+    if matched_entity_topic is not None:
+        return matched_entity_topic.slug, matched_entity_topic.title, False
+    if t_parts.objs or (t_parts.repos and (t_parts.prs or t_parts.issues)):
+        for open_slug in in_conv_topic_order:
+            open_parts = _partition_tags_for_attach(list(in_conv_entity_tags.get(open_slug, ())))
+            if _compute_effective_tag_overlap(t_parts, open_parts, subject_overlap=False) >= 1:
+                return open_slug, in_conv_topic_titles.get(open_slug, open_slug), False
+    if last_turn_topic is not None:
+        cur_parts = _partition_tags_for_attach(list(in_conv_entity_tags.get(last_turn_topic[0], ())))
+        if _has_disjoint_same_repo_work(t_parts, cur_parts):
+            new_slug, new_title = _own_turn_title()
+            return new_slug, new_title, False
+
+    # Priority 3d: Route a retraction or qualifying decision replacement to the topic in this
+    # conversation that holds the matching active decision (excluding disjoint same-repo issues/PRs).
+    eligible_dec_order = [
+        slug
+        for slug in in_conv_topic_order
+        if not _has_disjoint_same_repo_work(
+            t_parts,
+            _partition_tags_for_attach(list(in_conv_entity_tags.get(slug, ()))),
+        )
+    ]
     dec_match = _match_in_conversation_decision_topic(
         turn_index=t_idx,
         user_text=user_text,
-        topic_order=in_conv_topic_order,
+        topic_order=eligible_dec_order,
         topic_titles=in_conv_topic_titles,
         active_decisions_by_slug=in_conv_active_decisions,
         known_decisions_by_slug=in_conv_known_decisions,
+        current_topic_slug=last_turn_topic[0] if last_turn_topic is not None else None,
     )
     if dec_match is not None:
-        return dec_match[0], dec_match[1], False
+        return _resolve_or_keep(dec_match[0], dec_match[1], False)
 
-    # Priority 4a: Distinctive subject-word overlap against topics already active in this conversation.
+    # Priority 4a: Distinctive subject-word overlap against topics already active in this conversation
+    # (skipping any topic that carries a disjoint issue/PR in the same repository).
     distinctive_turn_tokens = extract_distinctive_tokens(user_text)
     if distinctive_turn_tokens and open_segments:
         best_seg: Optional[str] = None
         best_jac = 0.0
         for skey in sorted(open_segments):
+            seg_parts = _partition_tags_for_attach(list(in_conv_entity_tags.get(skey, ())))
+            if _has_disjoint_same_repo_work(t_parts, seg_parts):
+                continue
             jac = _jaccard(distinctive_turn_tokens, open_segments[skey])
             if jac >= SEGMENT_JACCARD_THRESHOLD and jac > best_jac:
                 best_jac = jac
                 best_seg = skey
         if best_seg is not None:
-            return best_seg, in_conv_topic_titles.get(best_seg, best_seg.replace("-", " ").title()), False
+            return _resolve_or_keep(
+                best_seg,
+                in_conv_topic_titles.get(best_seg, best_seg.replace("-", " ").title()),
+                False,
+            )
 
-    # Priority 4b: Same-conversation continuity — a follow-up turn without its own heading, tag,
-    # or explicit topic switch stays in the previous substantive turn's topic (identical whether
-    # consolidated in one batch or one sweep per turn).
-    if last_turn_topic is not None:
-        return last_turn_topic[0], last_turn_topic[1], False
-
-    # Priority 4c: For the opening turn of a conversation, match an existing owner topic across
-    # conversations via DreamRecallRanker, requiring BOTH BM25 >= threshold AND genuine distinctive
-    # subject-word overlap/coverage (skipped automatically for unsupported scripts).
+    # Priority 4b: Strict match against the person's other stored topics (BM25 >= threshold +
+    # distinctive subject-word overlap/coverage, or kb: + subject overlap) BEFORE continuity,
+    # so a message that clearly returns to another stored topic is filed there cleanly.
     if distinctive_turn_tokens:
         recall = ranker.rank(
             team_id=team_id,
@@ -1354,25 +1494,30 @@ def _resolve_turn_segment_key(
             limit=5,
         )
         for cand in recall.candidates:
-            if cand.bm25_score < ATTACH_BM25_THRESHOLD:
+            cand_parts = _partition_tags_for_attach(cand.topic.tags)
+            if _has_disjoint_same_repo_work(t_parts, cand_parts):
                 continue
-            if _topic_shares_distinctive_subject(user_text, cand.topic):
+            subject_match = _topic_shares_distinctive_subject(user_text, cand.topic)
+            if not subject_match:
+                continue
+            kb_match = bool(t_parts.kbs & cand_parts.kbs)
+            if cand.bm25_score >= ATTACH_BM25_THRESHOLD or kb_match:
                 return cand.topic.slug, cand.topic.title, False
+
+    # Priority 4c: Same-conversation continuity — a follow-up turn with no heading, tag, entity
+    # split, or strong match to another stored topic stays in the previous substantive turn's topic.
+    if last_turn_topic is not None:
+        return _resolve_or_keep(last_turn_topic[0], last_turn_topic[1], False)
 
     # Priority 5: Non-structural thread tag, redacted subject_preview, or readable turn text.
     for clean in classified_thread.naming_tags:
-        return normalize_dream_slug(clean), clean, False
+        return _resolve_or_keep(normalize_dream_slug(clean), clean, False)
     subj = redact_dream_text(str(thread.get("subject_preview") or "")).strip()
     subj_no_marker = re.sub(r"(?i)\[redacted\]", "", subj).strip(" .,;:-")
     if subj and subj_no_marker:
-        return normalize_dream_slug(subj_no_marker), subj[:80], False
-    clean_line = " ".join(str(user_text or "").splitlines()).strip()
-    clean_no_marker = re.sub(r"(?i)\[redacted\]", "", clean_line).strip(" .,;:-")
-    if clean_line and clean_no_marker:
-        return normalize_dream_slug(clean_no_marker), clean_line[:80], False
-    first_toks = [t for t in tokenize_dream_text(user_text) if t != "redacted"][:4]
-    fallback_title = " ".join(first_toks) if first_toks else "general"
-    return normalize_dream_slug(fallback_title), fallback_title, False
+        return _resolve_or_keep(normalize_dream_slug(subj_no_marker), subj[:80], False)
+    new_slug, new_title = _own_turn_title()
+    return new_slug, new_title, False
 
 
 def _build_deterministic_episode_summary(
@@ -2096,20 +2241,93 @@ class DreamConsolidationRuntime:
                     if current_run:
                         turn_runs.append((current_run, None, []))
 
-                    # Load prior consolidated episodes for this conversation so follow-up turns
-                    # keep the exact same topic continuity and decision-retraction routing whether
-                    # consolidated in one batch or one sweep per turn.
+                    # Load the owner's stored topics and the newest prior episodes for this
+                    # conversation so every turn resolves to its canonical stored topic and loads
+                    # that topic's active/known decisions identically across single-sweep and
+                    # per-turn sweeps (even after >100 episodes in a long-lived conversation).
+                    owner_topics: list[DreamTopicRecord] = list(
+                        self._repo.list_topics(
+                            team_id=clean_team,
+                            owner_scope_key=clean_owner,
+                            statuses=("active", "dormant"),
+                            limit=500,
+                        )
+                    )
+                    owner_by_slug: dict[str, DreamTopicRecord] = {t.slug: t for t in owner_topics}
+
+                    def _resolve_stored_slug(raw_slug: str) -> Optional[DreamTopicRecord]:
+                        if raw_slug in owner_by_slug:
+                            return owner_by_slug[raw_slug]
+                        alias_rec = self._repo.resolve_tag_alias(
+                            team_id=clean_team,
+                            owner_scope_key=clean_owner,
+                            alias_tag=raw_slug,
+                        )
+                        if alias_rec is None:
+                            return None
+                        if alias_rec.topic_id:
+                            aliased = self._repo.get_topic(
+                                team_id=clean_team,
+                                owner_scope_key=clean_owner,
+                                topic_id=alias_rec.topic_id,
+                                resolve_redirect=True,
+                            )
+                            if aliased is not None and aliased.status in {"active", "dormant"}:
+                                owner_by_slug[aliased.slug] = aliased
+                                return aliased
+                        if alias_rec.canonical_tag in owner_by_slug:
+                            return owner_by_slug[alias_rec.canonical_tag]
+                        return None
+
                     prior_last_topic: Optional[tuple[str, str]] = None
                     in_conv_topic_order: list[str] = []
                     in_conv_titles: dict[str, str] = {}
                     in_conv_tokens: dict[str, set[str]] = {}
+                    in_conv_entity_tags: dict[str, set[str]] = {}
                     in_conv_active_decs: dict[str, dict[str, str]] = {}
                     in_conv_known_decs: dict[str, dict[str, set[str]]] = {}
+                    loaded_stored_decision_slugs: set[str] = set()
+
+                    def _register_stored_topic_in_conv(topic: DreamTopicRecord) -> DreamTopicRecord:
+                        resolved = self._repo.get_topic(
+                            team_id=clean_team,
+                            owner_scope_key=clean_owner,
+                            topic_id=topic.topic_id,
+                            resolve_redirect=True,
+                        )
+                        live = resolved if (resolved is not None and resolved.status in {"active", "dormant"}) else topic
+                        owner_by_slug[live.slug] = live
+                        in_conv_titles[live.slug] = live.title
+                        in_conv_tokens.setdefault(live.slug, set()).update(
+                            extract_distinctive_tokens(f"{live.title} {live.summary_text[:200]}")
+                        )
+                        in_conv_entity_tags.setdefault(live.slug, set()).update(
+                            str(t).strip() for t in live.tags if _is_entity_structural_tag(str(t))
+                        )
+                        if live.slug not in loaded_stored_decision_slugs:
+                            loaded_stored_decision_slugs.add(live.slug)
+                            prior_decs = self._repo.list_decisions(
+                                team_id=clean_team,
+                                owner_scope_key=clean_owner,
+                                topic_id=live.topic_id,
+                                statement_kinds=("assert",),
+                            )
+                            active_map = in_conv_active_decs.setdefault(live.slug, {})
+                            known_map = in_conv_known_decs.setdefault(live.slug, {})
+                            for pdec in prior_decs:
+                                known_map.setdefault(pdec.decision_key, set()).update(
+                                    _content_tokens(f"{pdec.decision_key} {pdec.decision_text}")
+                                )
+                                if pdec.status == "active":
+                                    active_map[pdec.decision_key] = pdec.decision_text
+                        return live
+
                     prior_episodes = self._repo.list_episodes(
                         team_id=clean_team,
                         owner_scope_key=clean_owner,
                         conversation_id=cid,
                         limit=100,
+                        order_by="newest",
                     )
                     if prior_episodes:
                         ordered_prior = sorted(
@@ -2136,32 +2354,11 @@ class DreamConsolidationRuntime:
                                     prior_topics_by_id[ep.topic_id] = resolved
                                     prior_topics_by_id[resolved.topic_id] = resolved
                             if resolved is not None and resolved.status in {"active", "dormant"}:
-                                prior_last_topic = (resolved.slug, resolved.title)
-                                in_conv_titles[resolved.slug] = resolved.title
-                                in_conv_tokens.setdefault(resolved.slug, set()).update(
-                                    extract_distinctive_tokens(f"{resolved.title} {resolved.summary_text[:200]}")
-                                )
-                                if resolved.slug in in_conv_topic_order:
-                                    in_conv_topic_order.remove(resolved.slug)
-                                in_conv_topic_order.insert(0, resolved.slug)
-                        unique_prior_topics = {
-                            t.topic_id: t for t in prior_topics_by_id.values() if t.status in {"active", "dormant"}
-                        }
-                        if unique_prior_topics:
-                            prior_decs_by_tid = self._repo.list_active_decisions_for_topics(
-                                team_id=clean_team,
-                                owner_scope_key=clean_owner,
-                                topic_ids=sorted(unique_prior_topics.keys()),
-                            )
-                            for ptid, ptopic in unique_prior_topics.items():
-                                for pdec in prior_decs_by_tid.get(ptid, ()):
-                                    if pdec.status == "active" and pdec.statement_kind == "assert":
-                                        in_conv_active_decs.setdefault(ptopic.slug, {})[
-                                            pdec.decision_key
-                                        ] = pdec.decision_text
-                                        in_conv_known_decs.setdefault(ptopic.slug, {}).setdefault(
-                                            pdec.decision_key, set()
-                                        ).update(_content_tokens(f"{pdec.decision_key} {pdec.decision_text}"))
+                                live_prior = _register_stored_topic_in_conv(resolved)
+                                prior_last_topic = (live_prior.slug, live_prior.title)
+                                if live_prior.slug in in_conv_topic_order:
+                                    in_conv_topic_order.remove(live_prior.slug)
+                                in_conv_topic_order.insert(0, live_prior.slug)
 
                     conv_aborted = False
                     last_turn_topic: Optional[tuple[str, str]] = prior_last_topic
@@ -2172,9 +2369,20 @@ class DreamConsolidationRuntime:
                             truncated = True
                             break
 
+                        # Refresh stored topics at the start of each run so commits/merges from an
+                        # earlier run in the same sweep are immediately visible.
+                        owner_topics = list(
+                            self._repo.list_topics(
+                                team_id=clean_team,
+                                owner_scope_key=clean_owner,
+                                statuses=("active", "dormant"),
+                                limit=500,
+                            )
+                        )
+                        owner_by_slug = {t.slug: t for t in owner_topics}
+
                         seg_turns_by_key: dict[str, list[dict[str, Any]]] = {}
                         seg_title_by_key: dict[str, str] = {}
-                        seg_explicit_by_key: dict[str, bool] = {}
                         seg_tokens_by_key: dict[str, set[str]] = {
                             k: set(v) for k, v in in_conv_tokens.items()
                         }
@@ -2185,7 +2393,7 @@ class DreamConsolidationRuntime:
                             t_idx = int(turn.get("turn_index") or 0)
                             user_text = cleaned_texts[t_idx]
                             t_tags = turn_tags_map.get(t_idx, _ClassifiedTurnTags())
-                            skey, stitle, is_explicit = _resolve_turn_segment_key(
+                            skey, stitle, _is_explicit = _resolve_turn_segment_key(
                                 turn=turn,
                                 user_text=user_text,
                                 turn_tags=t_tags,
@@ -2201,20 +2409,29 @@ class DreamConsolidationRuntime:
                                 in_conv_topic_titles=in_conv_titles,
                                 in_conv_active_decisions=in_conv_active_decs,
                                 in_conv_known_decisions=in_conv_known_decs,
+                                in_conv_entity_tags=in_conv_entity_tags,
+                                owner_topics=owner_topics,
+                                resolve_slug_fn=_resolve_stored_slug,
                             )
+                            stored_for_turn = _resolve_stored_slug(skey)
+                            if stored_for_turn is not None:
+                                live_stored = _register_stored_topic_in_conv(stored_for_turn)
+                                if not _is_explicit or normalize_dream_slug(stitle) == live_stored.slug:
+                                    stitle = live_stored.title
+                                skey = live_stored.slug
                             seg_turns_by_key.setdefault(skey, []).append(turn)
                             seg_title_by_key.setdefault(skey, stitle)
-                            seg_explicit_by_key[skey] = seg_explicit_by_key.get(skey, False) or is_explicit
                             tok_delta = extract_distinctive_tokens(f"{stitle} {user_text}")
                             seg_tokens_by_key.setdefault(skey, set()).update(tok_delta)
                             in_conv_tokens.setdefault(skey, set()).update(tok_delta)
                             in_conv_titles.setdefault(skey, stitle)
+                            in_conv_entity_tags.setdefault(skey, set()).update(t_tags.entity)
                             last_turn_topic = (skey, in_conv_titles[skey])
                             if skey in in_conv_topic_order:
                                 in_conv_topic_order.remove(skey)
                             in_conv_topic_order.insert(0, skey)
-                            # Keep in-flight conversation decisions synchronized with prior sweeps so
-                            # a retraction or replacement later in the same batch matches identically.
+                            # Keep in-flight conversation decisions synchronized with stored/prior sweeps
+                            # so a retraction or replacement later in the same batch matches identically.
                             seg_active_map = in_conv_active_decs.setdefault(skey, {})
                             seg_known_map = in_conv_known_decs.setdefault(skey, {})
                             _extract_turn_decisions(
@@ -2245,7 +2462,6 @@ class DreamConsolidationRuntime:
                                 break
                             sturns = seg_turns_by_key[skey]
                             stitle = seg_title_by_key[skey]
-                            s_explicit = seg_explicit_by_key.get(skey, False)
                             stags = tuple(seg_tags_by_key.get(skey, ()))
                             turn_indices = tuple(sorted(int(t["turn_index"]) for t in sturns))
 
@@ -2285,7 +2501,7 @@ class DreamConsolidationRuntime:
                                 team_id=clean_team,
                                 owner_scope_key=clean_owner,
                                 segment=pre_segment,
-                                explicit_heading=s_explicit,
+                                explicit_heading=True,
                             )
 
                             active_by_key: dict[str, str] = {}
@@ -2548,6 +2764,40 @@ class DreamConsolidationRuntime:
                                 topics_resynthesized += 1
                             cues_recorded += commit_res.cue_count
                             decisions_recorded += len(commit_res.decision_ids)
+                            # Synchronize in-sweep conversation maps with the committed canonical
+                            # topic slug so subsequent runs in this sweep continue it identically.
+                            if commit_res.topic_id:
+                                committed_topic = self._repo.get_topic(
+                                    team_id=clean_team,
+                                    owner_scope_key=clean_owner,
+                                    topic_id=commit_res.topic_id,
+                                    resolve_redirect=True,
+                                )
+                                if committed_topic is not None and committed_topic.status in {"active", "dormant"}:
+                                    c_slug = committed_topic.slug
+                                    owner_by_slug[c_slug] = committed_topic
+                                    if c_slug != skey:
+                                        in_conv_titles[c_slug] = committed_topic.title
+                                        in_conv_tokens.setdefault(c_slug, set()).update(
+                                            in_conv_tokens.pop(skey, set())
+                                        )
+                                        in_conv_entity_tags.setdefault(c_slug, set()).update(
+                                            in_conv_entity_tags.pop(skey, set())
+                                        )
+                                        in_conv_active_decs.setdefault(c_slug, {}).update(
+                                            in_conv_active_decs.pop(skey, {})
+                                        )
+                                        for dk, dvals in in_conv_known_decs.pop(skey, {}).items():
+                                            in_conv_known_decs.setdefault(c_slug, {}).setdefault(dk, set()).update(dvals)
+                                        if skey in in_conv_topic_order:
+                                            in_conv_topic_order = [
+                                                c_slug if x == skey else x for x in in_conv_topic_order
+                                            ]
+                                        if last_turn_topic is not None and last_turn_topic[0] == skey:
+                                            last_turn_topic = (c_slug, committed_topic.title)
+                                    loaded_stored_decision_slugs.discard(c_slug)
+                                    in_conv_active_decs[c_slug] = {}
+                                    _register_stored_topic_in_conv(committed_topic)
                             breadcrumbs.append(
                                 {
                                     "topic_id": commit_res.topic_id,

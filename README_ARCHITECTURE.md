@@ -11286,12 +11286,20 @@ TeamLead-only read-only `recall_topic_history` tool.
   displaying entity tags such as `obj:*`/`repo:*`/`kb:*` as topic titles;
   `repo:*` alone never attaches, `pr:*`/`issue:*` require a matching `repo:*`,
   `kb:*` requires distinctive subject overlap, and exact `obj:*` attaches),
-  keeps same-conversation follow-ups and decision retractions/replacements in
-  their conversation's topic identically across single-sweep and per-turn
-  sweeps, and requires distinctive non-common subject-word overlap and >=50%
-  shorter-text coverage before cross-conversation headingless attach (skipping
-  word-overlap attach for scripts without a common-word list such as Arabic,
-  Thai, or Hindi), resolves `merged_into_topic_id` redirects, verifies all
+  keeps same-conversation follow-ups in their conversation's topic identically
+  across single-sweep and per-turn sweeps (reading newest-first conversation
+  episodes via `list_episodes(..., order_by="newest")`, resolving each turn to
+  its stored topic and loading that topic's decisions immediately, routing
+  retractions to the topic holding the named choice and replacements back to an
+  older topic only when naming the old choice/topic or replacing a non-generic
+  key after the current topic already has its own decision, while letting
+  explicit headings, exact `obj:`/same-repo `pr:`/`issue:` matches, disjoint
+  same-repo issue/PR splits, and strict cross-conversation subject matches
+  switch topics per turn), and requires distinctive non-common subject-word
+  overlap and >=50% shorter-text coverage before cross-conversation headingless
+  attach (skipping word-overlap attach for scripts without a common-word list
+  such as Arabic, Thai, or Hindi), resolves `merged_into_topic_id` redirects,
+  verifies all
   cited conversation, turn, artifact, objective, knowledge-page, and schedule
   references via Gate-1 checks, applies explicit untainted merge directives
   chronologically inside `commit_episode_with_turn_guards`, propagates monotonic

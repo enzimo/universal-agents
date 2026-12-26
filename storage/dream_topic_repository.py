@@ -3299,6 +3299,7 @@ class DreamTopicRepository(DualBackendStore):
         topic_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         limit: int = 100,
+        order_by: Literal["oldest", "newest"] = "oldest",
         scope_kind: str = SCOPE_KIND_PERSONAL,
     ) -> list[DreamEpisodeRecord]:
         clean_team, clean_scope, clean_owner = require_personal_scope(
@@ -3314,12 +3315,17 @@ class DreamTopicRepository(DualBackendStore):
             clauses.append(f"conversation_id = {b}")
             params.append(str(conversation_id).strip())
         safe_limit = max(1, min(int(limit or 100), 500))
+        order_sql = (
+            "ORDER BY ended_at_utc DESC, created_at_utc DESC, episode_id DESC"
+            if order_by == "newest"
+            else "ORDER BY ended_at_utc ASC, episode_id ASC"
+        )
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM dream_topic_episodes
                 WHERE {' AND '.join(clauses)}
-                ORDER BY ended_at_utc ASC, episode_id ASC
+                {order_sql}
                 LIMIT {b}
                 """,
                 (*params, safe_limit),

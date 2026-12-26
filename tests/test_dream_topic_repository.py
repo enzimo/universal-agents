@@ -2525,3 +2525,111 @@ def test_returned_decision_not_reported_as_closed_and_unmatched_retraction_is_lo
         if d.statement_kind == "assert" and d.status == "active"
     ]
     assert [d.decision_text for d in active_after] == ["Use Postgres"]
+
+
+def test_long_conversation_over_100_episodes_continues_newest_topic_and_retracts_on_sqlite_and_postgres(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+) -> None:
+    """After >100 episodes in one conversation, list_episodes(order_by='newest') keeps follow-ups on the newest topic."""
+
+    from custom_agents.conversation_store import ConversationStore
+    from custom_agents.dream_consolidation_runtime import DreamConsolidationRuntime
+    from custom_agents.dream_recall_ranker import DreamRecallRanker
+
+    art_dir = tmp_path / "artifacts_101"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    conv_repo = create_conversation_repository(storage_settings, artifacts_dir=art_dir)
+    conv_store = ConversationStore(
+        db_path=str(storage_settings.sqlite.path) if storage_settings.backend == "sqlite" else "",
+        artifacts_dir=str(art_dir),
+        storage_settings=storage_settings,
+    )
+    repo = create_dream_topic_repository(storage_settings)
+    ranker = DreamRecallRanker(repo)
+    runtime = DreamConsolidationRuntime(
+        dream_repository=repo,
+        ranker=ranker,
+        conversation_store=conv_store,
+    )
+
+    cid = "conv_long_104"
+    conv_repo.ensure_thread(
+        conversation_id=cid,
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id=f"{cid}_t1",
+        subject_preview="Long lived chat",
+        owner_canonical_user_id=ALICE,
+    )
+
+    def _add_and_sweep(idx: int, text: str) -> None:
+        tid = f"{cid}_t{idx}"
+        conv_repo.append_turn(
+            conversation_id=cid,
+            task_id=tid,
+            followup_to_task_id=None,
+            owner_agent_id="lead_1",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=ALICE,
+            requester_id=ALICE,
+            requester_type="user_req",
+            correlation_id=f"corr_{tid}",
+            problem_text=text,
+            task_status="completed",
+            owner_canonical_user_id=ALICE,
+        )
+        conv_repo.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text="Done.",
+            turn_summary_text="Done.",
+            external_content_tainted=False,
+            origin_class="person",
+        )
+        res = runtime.consolidate_conversation(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id=cid,
+            now_utc=_iso(-200.0 + idx * 0.5),
+        )
+        assert res.episodes_committed == 1
+
+    # Consolidate 101 episodes of Alpha Garden, then switch to Billing Engine and follow up!
+    for i in range(1, 102):
+        _add_and_sweep(i, f"topic: Alpha Garden\nWater bed number {i} in the greenhouse.")
+
+    _add_and_sweep(102, "topic: Billing Engine\nWe decided to use Stripe for payments")
+    _add_and_sweep(103, "Compare the fees for European cards")
+    _add_and_sweep(104, "Let's drop Stripe")
+
+    newest_eps = repo.list_episodes(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id=cid,
+        limit=100,
+        order_by="newest",
+    )
+    assert len(newest_eps) == 100
+    assert max(newest_eps[0].turn_indices) == 104
+
+    topics_by_slug = {
+        t.slug: t for t in repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True)
+    }
+    assert set(topics_by_slug.keys()) == {"alpha-garden", "billing-engine"}
+    assert topics_by_slug["alpha-garden"].touch_count == 101
+    assert topics_by_slug["billing-engine"].touch_count == 3
+
+    billing_decs = repo.list_decisions(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        topic_id=topics_by_slug["billing-engine"].topic_id,
+        statement_kinds=("assert",),
+    )
+    assert [d.decision_text for d in billing_decs if d.status == "active"] == []
+    assert [d.decision_text for d in billing_decs if d.status == "retracted"] == ["Use Stripe for payments"]
+
