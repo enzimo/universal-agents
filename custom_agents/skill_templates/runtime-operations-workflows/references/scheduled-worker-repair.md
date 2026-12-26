@@ -94,8 +94,10 @@ For `schedule_execution_changed_review_required`:
    in `suggested_refresh`. For the same owner, leave `worker_policy_json` empty
    to keep the saved startup settings. When `owner_changed=true`, the previous
    owner's startup settings and requirements are not carried over (leaving
-   `worker_policy_json` or `requirements_json` empty uses defaults), so state
-   the startup settings and requirements this owner wants. If
+   `worker_policy_json` or `requirements_json` empty uses defaults, which turn
+   automatic startup on; when `automation_enabled` is false, ask the new owner
+   and pass `{"enabled": false}` to keep it off), so state the startup settings
+   and requirements this owner wants. If
    `execution.status` is already `current`, no re-save is needed and the
    leftover block does not stop the next run; it clears when a due run next
    starts a worker.

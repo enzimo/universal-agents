@@ -1,6 +1,6 @@
 {
   "files": {
-    "contracts/messages/v1/README.md": "80a1cf78a4791c2068ff80aea2a83670132307824b163a3bed25cb07f07235d8",
+    "contracts/messages/v1/README.md": "2c50305e18be681ffd3cdf778d20440647cf8f313168338a907fd1e974f72d63",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-on-a-denial.json": "8ef26ac07badc16650e629c38dc5e1d71986abb4389e94dd353722e23832e394",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-over-seven-days.json": "0145cf2ae65f59219add059036924464a9627b2cdc90f6ede58f001a3539ab36",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-tool-twice.json": "0abb884181855efa370079bbeba72a7165de1b1f6592909a2856fdced43e9caf",
@@ -1925,7 +1925,7 @@
     "contracts/messages/v1/examples/valid/wait.ended/record-removed.json": "170d4250c78db028e8360670d4f22e11a44aaf9eed7da3702b96430aaeea9528",
     "contracts/messages/v1/examples/valid/wait.ended/request-ended.json": "6b452ebd111b3d7d117574bf4edcc64fc7457c2fe8189600e49149cb5df4ab31",
     "contracts/messages/v1/generated/asyncapi.json": "e14663ef9e93cb510f0a91dae9a847c67c1b092f784cd10f09928cb12b01c699",
-    "contracts/messages/v1/generated/compatibility.json": "ea03ae850c9de5420b671aaed998d0aecc1733c506094ae19efaf9e9216c71f3",
+    "contracts/messages/v1/generated/compatibility.json": "3d1844f2344d25701da311f0fe0699b59a3d0ad21d1ae023d855d6ded908b914",
     "contracts/messages/v1/generated/permissions/edge_adapter.json": "fa76539b1afd854b14c96be865828c3c9392a51239693be22fd8c6a471018019",
     "contracts/messages/v1/generated/permissions/gateway.json": "6917a7bd2b8428dc3da099331334a4c02c4f4458feddfdc9249c362408718c00",
     "contracts/messages/v1/generated/permissions/installation_authority.json": "cb849eaedb77e9e5dc55e9c9aa76f54faf465b5034f8b7dab12ebc80051d7ece",
@@ -2244,7 +2244,7 @@
     "contracts/messages/v1/signing-vectors/vectors.json": "879d3a45e7df05ed3378b6e07a02f2be47fb7378fae7e81ac47e14c8ed630512",
     "contracts/messages/v1/team-topologies.yaml": "4139ee37792d767fc7cdd2f1c35e7ceab0550d737dfbae37d4ddf6f29926d6f7",
     "contracts/messages/v1/transport.yaml": "522a2543abc34aca358ef4cd356c8ca85ca9b214c086ed4527120d0e2449874b",
-    "custom_messages/wire/kinds.py": "98cade5e3f8a91e885a4b55c50716e5c6b75bcee457fefcb38ae8d7d55e006c0",
+    "custom_messages/wire/kinds.py": "38028175b7a35d16d1b3b3b47dd2762acd3c82314e81c4df33adf3d1459eb1ae",
     "custom_messages/wire/models.py": "4c00f36360cc0d3ec767ffe287978bcfc091f2db61fc63975dfc292e386eb9d9"
   },
   "protocol": "1.8"

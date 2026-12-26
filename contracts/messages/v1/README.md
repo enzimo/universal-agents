@@ -3036,7 +3036,9 @@ removed. Expiry removal and explicit removal both remain successful outcomes.
 `schedules.set_worker` saves `target_agent_type`, startup `policy`, capability
 requirements, `activate_schedule` and `convert_exact_target`. It clears an exact agent
 target only with explicit conversion. Omitted policy or capabilities keep the saved
-ones; an empty object resets that part to runtime defaults. Policy retains `enabled`,
+ones unless the schedule's owner changed (in which case prior-owner settings and
+requirements are not carried over and runtime defaults apply); an empty object resets
+that part to runtime defaults. Policy retains `enabled`,
 `profile_id: local`, `expires_at_utc` and typed rules. Fractional runtime seconds become
 integer `*_ms` fields: claim wait and interrupted-run skip window allow 0..86,400,000;
 startup and admission timeouts 1..3,600,000; retry backoff 1..300,000; optional idle TTL

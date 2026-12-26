@@ -267,7 +267,9 @@ def _repair_plan(
                 "agreement to both before calling configure_scheduled_worker with the "
                 "values in suggested_refresh. The previous owner's startup settings "
                 "and requirements are not carried over (leaving worker_policy_json or "
-                "requirements_json empty uses defaults), so state any startup settings "
+                "requirements_json empty uses defaults, which turn automatic startup "
+                "on; when automation_enabled is false, ask the new owner and pass "
+                "{\"enabled\": false} to keep it off), so state any startup settings "
                 "and requirements this owner wants, then run prepare_scheduled_job_access."
             )
         else:
@@ -278,7 +280,9 @@ def _repair_plan(
                 "was intended, then call configure_scheduled_worker with the values in "
                 "suggested_refresh. The previous owner's startup settings and "
                 "requirements are not carried over (leaving worker_policy_json or "
-                "requirements_json empty uses defaults), so state any startup settings "
+                "requirements_json empty uses defaults, which turn automatic startup "
+                "on; when automation_enabled is false, ask the new owner and pass "
+                "{\"enabled\": false} to keep it off), so state any startup settings "
                 "and requirements this owner wants."
             )
     else:
