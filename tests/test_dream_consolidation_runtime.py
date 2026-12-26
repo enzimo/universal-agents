@@ -3819,6 +3819,457 @@ def test_decision_retraction_tag_hygiene_same_choice_tiebreak_short_title_and_cr
     assert "issue:9" in bug_t["tags"] and "pr:99" in bug_t["tags"]
 
 
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "first_issue_tag_on_replace_and_followup_conv",
+        "first_obj_tag_on_drop_and_followup_conv",
+        "first_issue_tag_on_replace_then_tainted_issue12_split",
+        "first_pr_opened_on_current_issue_replace",
+        "stored_earlier_conv_issue_pair_duplicate_redis_drop",
+        "stored_earlier_conv_obj_pair_duplicate_redis_drop",
+        "explicit_instead_of_cross_repo_pr",
+        "explicit_instead_of_same_repo_other_pr",
+        "same_conv_billing_drop_and_lisbon_continuity",
+        "cross_topic_return_and_short_porto_guard",
+        "shared_obj_retract_and_foreign_retract_tag_hygiene",
+        "cross_repo_identical_pr_split_and_taint_isolation",
+    ],
+)
+def test_unified_filing_matrix_both_sweep_modes(tmp_path: Path, scenario: str) -> None:
+    """Unified table-driven matrix verifying deterministic filing, tags, decisions, taint, and Layer-4 cards across both sweep modes."""
+
+    from custom_agents.context_engine.dream_context import build_dream_layer4_context
+    from custom_agents.structural_turn_tagging import (
+        INTERACTION_CLASS_HUMAN_LEAD,
+        persist_structural_tags_for_turn,
+    )
+
+    def _gh_msg(url: str) -> list[dict[str, Any]]:
+        return [{"role": "assistant", "content": [{"toolUse": {"name": "github_get_issue", "input": {"url": url}}}]}]
+
+    def _run_matrix_case(
+        mode: str,
+        *,
+        prior_convs: Sequence[dict[str, Any]] = (),
+        active_convs: Sequence[dict[str, Any]],
+        l4_queries: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        sd = tmp_path / f"{scenario}_{mode}"
+        sd.mkdir(parents=True, exist_ok=True)
+        settings, art_dir, conv_store, dream_repo, ranker = _make_env(sd, f"{scenario}_{mode}.db")
+        runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+        conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+        clock = [-60.0]
+
+        def _play_conv(spec: dict[str, Any], *, sweep_per_turn: bool) -> None:
+            cid = str(spec["cid"])
+            turns = list(spec["turns"])
+            conv_repo.ensure_thread(
+                conversation_id=cid,
+                team_id=TEAM,
+                owner_agent_id="lead_1",
+                owner_agent_name="TeamArchitect",
+                owner_named_agent_type="TeamArchitect",
+                requester_name=ALICE,
+                requester_id=ALICE,
+                root_task_id=f"{cid}_t1",
+                subject_preview=str(spec.get("subject") or turns[0]["text"].splitlines()[0][:80]),
+                owner_canonical_user_id=ALICE,
+            )
+            for idx, tspec in enumerate(turns, start=1):
+                clock[0] += 0.5
+                tid = f"{cid}_t{idx}"
+                tainted = bool(tspec.get("tainted", False))
+                conv_repo.append_turn(
+                    conversation_id=cid,
+                    task_id=tid,
+                    followup_to_task_id=None,
+                    owner_agent_id="lead_1",
+                    owner_named_agent_type="TeamArchitect",
+                    requester_name=ALICE,
+                    requester_id=ALICE,
+                    requester_type="user_req",
+                    correlation_id=f"corr_{tid}",
+                    problem_text=str(tspec["text"]),
+                    task_status="completed",
+                    owner_canonical_user_id=ALICE,
+                )
+                conv_repo.update_turn_completion(
+                    task_id=tid,
+                    task_status="completed",
+                    final_answer_text="Done.",
+                    turn_summary_text="Done.",
+                    external_content_tainted=tainted,
+                    origin_class="external_tainted" if tainted else "person",
+                )
+                gh_url = tspec.get("gh_url")
+                obj_id = tspec.get("obj_id")
+                labels = [{"label_kind": "objective", "metadata": {"objective_id": obj_id}}] if obj_id else []
+                msgs = _gh_msg(str(gh_url)) if gh_url else []
+                if labels or msgs:
+                    persist_structural_tags_for_turn(
+                        conversation_store=conv_store,
+                        conversation_id=cid,
+                        turn_index=idx,
+                        expected_owner_canonical_user_id=ALICE,
+                        interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+                        team_id=TEAM,
+                        agent_id="lead_1",
+                        from_tainted_turn=tainted,
+                        strands_messages=msgs,
+                        work_ledger_labels=labels,
+                        expected_task_id=tid,
+                    )
+                if sweep_per_turn:
+                    runtime.consolidate_conversation(
+                        team_id=TEAM,
+                        owner_scope_key=ALICE,
+                        conversation_id=cid,
+                        now_utc=_iso(clock[0] + 0.1),
+                    )
+            if not sweep_per_turn:
+                runtime.consolidate_conversation(
+                    team_id=TEAM,
+                    owner_scope_key=ALICE,
+                    conversation_id=cid,
+                    now_utc=_iso(clock[0] + 0.1),
+                )
+
+        for pspec in prior_convs:
+            _play_conv(pspec, sweep_per_turn=False)
+        for aspec in active_convs:
+            _play_conv(aspec, sweep_per_turn=(mode == "per_turn"))
+
+        snap: dict[str, dict[str, Any]] = {}
+        for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True, limit=100):
+            decs = dream_repo.list_decisions(
+                team_id=TEAM, owner_scope_key=ALICE, topic_id=t.topic_id, statement_kinds=("assert",)
+            )
+            snap[t.slug] = {
+                "title": t.title,
+                "tags": tuple(sorted(t.tags)),
+                "tainted": bool(t.external_content_tainted),
+                "active": sorted(d.decision_text for d in decs if d.status == "active"),
+                "retracted": sorted(d.decision_text for d in decs if d.status == "retracted"),
+                "superseded": sorted(d.decision_text for d in decs if d.status == "superseded"),
+            }
+        cards = {
+            q: build_dream_layer4_context(
+                dream_repository=dream_repo,
+                dream_ranker=ranker,
+                team_id=TEAM,
+                verified_person=ALICE,
+                query_text=q,
+            ).text
+            for q in l4_queries
+        }
+        return {"topics": snap, "cards": cards}
+
+    if scenario == "first_issue_tag_on_replace_and_followup_conv":
+        convs = [
+            {
+                "cid": "conv_1",
+                "turns": [
+                    {"text": "Plan the session cache"},
+                    {"text": "We decided to use Redis for storage"},
+                    {"text": "We decided to use Memcached instead of Redis for storage", "gh_url": "https://github.com/acme/shop/issues/11"},
+                ],
+            },
+            {
+                "cid": "conv_2",
+                "subject": "Check the latest comments",
+                "turns": [
+                    {"text": "Check the latest comments", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "We decided to use Valkey instead of Memcached for storage", "gh_url": "https://github.com/acme/shop/issues/11"},
+                ],
+            },
+        ]
+        q = "What did we decide about the session cache?"
+        r_s = _run_matrix_case("single_sweep", active_convs=convs, l4_queries=(q,))
+        r_p = _run_matrix_case("per_turn", active_convs=convs, l4_queries=(q,))
+        assert r_s["topics"] == r_p["topics"]
+        assert len(r_s["topics"]) == 1
+        sc = next(iter(r_s["topics"].values()))
+        assert "issue:11" in sc["tags"] and "repo:acme/shop" in sc["tags"]
+        assert sc["active"] == ["Use Valkey for storage"]
+        assert "NOW: Use Valkey for storage" in r_s["cards"][q]
+        assert "NOW: Use Valkey for storage" in r_p["cards"][q]
+
+    elif scenario == "first_obj_tag_on_drop_and_followup_conv":
+        convs = [
+            {
+                "cid": "conv_1",
+                "turns": [
+                    {"text": "Plan the session cache"},
+                    {"text": "We decided to use Redis for storage"},
+                    {"text": "Let's drop Redis", "obj_id": "obj-cache"},
+                ],
+            },
+            {
+                "cid": "conv_2",
+                "subject": "Follow up on cache decision",
+                "turns": [
+                    {"text": "We decided to use Valkey for storage", "obj_id": "obj-cache"},
+                ],
+            },
+        ]
+        r_s = _run_matrix_case("single_sweep", active_convs=convs)
+        r_p = _run_matrix_case("per_turn", active_convs=convs)
+        assert r_s["topics"] == r_p["topics"]
+        assert len(r_s["topics"]) == 1
+        sc = next(iter(r_s["topics"].values()))
+        assert "obj:obj-cache" in sc["tags"]
+        assert sc["active"] == ["Use Valkey for storage"]
+        assert sc["retracted"] == ["Use Redis for storage"]
+
+    elif scenario == "first_issue_tag_on_replace_then_tainted_issue12_split":
+        convs = [
+            {
+                "cid": "conv_1",
+                "turns": [
+                    {"text": "Plan the session cache"},
+                    {"text": "We decided to use Redis for storage"},
+                    {"text": "We decided to use Memcached instead of Redis for storage", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "Handle receipt uploads", "gh_url": "https://github.com/acme/shop/issues/12", "tainted": True},
+                    {"text": "We decided to use Minio for storage", "gh_url": "https://github.com/acme/shop/issues/12", "tainted": True},
+                ],
+            }
+        ]
+        q = "What did we decide about the session cache?"
+        r_s = _run_matrix_case("single_sweep", active_convs=convs, l4_queries=(q,))
+        r_p = _run_matrix_case("per_turn", active_convs=convs, l4_queries=(q,))
+        assert r_s["topics"] == r_p["topics"]
+        assert len(r_s["topics"]) == 2
+        sc = next(v for v in r_s["topics"].values() if "session cache" in v["title"].lower())
+        ru = next(v for v in r_s["topics"].values() if "receipt uploads" in v["title"].lower())
+        assert "issue:11" in sc["tags"] and "issue:12" not in sc["tags"]
+        assert sc["active"] == ["Use Memcached for storage"] and sc["tainted"] is False
+        assert "issue:12" in ru["tags"] and ru["active"] == ["Use Minio for storage"] and ru["tainted"] is True
+        assert "NOW: Use Memcached for storage" in r_s["cards"][q]
+
+    elif scenario == "first_pr_opened_on_current_issue_replace":
+        convs = [
+            {
+                "cid": "conv_1",
+                "turns": [
+                    {"text": "Plan the session cache", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "We decided to use Redis for storage", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "We decided to use Memcached instead of Redis for storage", "gh_url": "https://github.com/acme/shop/pull/55"},
+                ],
+            },
+            {
+                "cid": "conv_2",
+                "subject": "PR 55 follow-up",
+                "turns": [
+                    {"text": "We decided to use Valkey instead of Memcached for storage", "gh_url": "https://github.com/acme/shop/pull/55"},
+                ],
+            },
+        ]
+        r_s = _run_matrix_case("single_sweep", active_convs=convs)
+        r_p = _run_matrix_case("per_turn", active_convs=convs)
+        assert r_s["topics"] == r_p["topics"]
+        assert len(r_s["topics"]) == 1
+        sc = next(iter(r_s["topics"].values()))
+        assert "issue:11" in sc["tags"] and "pr:55" in sc["tags"]
+        assert sc["active"] == ["Use Valkey for storage"]
+
+    elif scenario == "stored_earlier_conv_issue_pair_duplicate_redis_drop":
+        prior = [
+            {
+                "cid": "conv_a",
+                "turns": [
+                    {"text": "Handle receipt uploads", "gh_url": "https://github.com/acme/shop/issues/12"},
+                    {"text": "We decided to use Redis for storage", "gh_url": "https://github.com/acme/shop/issues/12"},
+                ],
+            }
+        ]
+        active = [
+            {
+                "cid": "conv_b",
+                "turns": [
+                    {"text": "Plan the session cache", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "We decided to use Redis for storage", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "Let's drop Redis", "gh_url": "https://github.com/acme/shop/issues/12"},
+                ],
+            }
+        ]
+        q = "What did we decide about receipt uploads?"
+        r_s = _run_matrix_case("single_sweep", prior_convs=prior, active_convs=active, l4_queries=(q,))
+        r_p = _run_matrix_case("per_turn", prior_convs=prior, active_convs=active, l4_queries=(q,))
+        assert r_s["topics"] == r_p["topics"]
+        sc = next(v for v in r_s["topics"].values() if "session cache" in v["title"].lower())
+        ru = next(v for v in r_s["topics"].values() if "receipt uploads" in v["title"].lower())
+        assert sc["active"] == ["Use Redis for storage"] and sc["retracted"] == []
+        assert ru["active"] == [] and ru["retracted"] == ["Use Redis for storage"]
+        ru_lines = [ln for ln in r_s["cards"][q].splitlines() if "receipt uploads" in ln.lower()]
+        assert all("NOW: Use Redis for storage" not in ln for ln in ru_lines)
+
+    elif scenario == "stored_earlier_conv_obj_pair_duplicate_redis_drop":
+        prior = [
+            {
+                "cid": "conv_a",
+                "turns": [
+                    {"text": "topic: Receipt Uploads\nHandle receipt uploads", "obj_id": "obj-b"},
+                    {"text": "We decided to use Redis for storage", "obj_id": "obj-b"},
+                ],
+            }
+        ]
+        active = [
+            {
+                "cid": "conv_b",
+                "turns": [
+                    {"text": "topic: Session Cache\nPlan the session cache", "obj_id": "obj-a"},
+                    {"text": "We decided to use Redis for storage", "obj_id": "obj-a"},
+                    {"text": "Let's drop Redis", "obj_id": "obj-b"},
+                ],
+            }
+        ]
+        r_s = _run_matrix_case("single_sweep", prior_convs=prior, active_convs=active)
+        r_p = _run_matrix_case("per_turn", prior_convs=prior, active_convs=active)
+        assert r_s["topics"] == r_p["topics"]
+        assert r_s["topics"]["session-cache"]["active"] == ["Use Redis for storage"]
+        assert r_s["topics"]["receipt-uploads"]["active"] == []
+        assert r_s["topics"]["receipt-uploads"]["retracted"] == ["Use Redis for storage"]
+
+    elif scenario in {"explicit_instead_of_cross_repo_pr", "explicit_instead_of_same_repo_other_pr"}:
+        other_url = (
+            "https://github.com/acme/site/pull/5"
+            if scenario == "explicit_instead_of_cross_repo_pr"
+            else "https://github.com/acme/shop/pull/22"
+        )
+        forbidden_tag = "repo:acme/site" if scenario == "explicit_instead_of_cross_repo_pr" else "pr:22"
+        convs = [
+            {
+                "cid": "conv_1",
+                "turns": [
+                    {"text": "topic: Checkout Rewrite\nPlan the provider change", "gh_url": "https://github.com/acme/shop/pull/21"},
+                    {"text": "We decided to use Stripe for payments", "gh_url": "https://github.com/acme/shop/pull/21"},
+                    {"text": "We decided to use Adyen instead of Stripe for payments", "gh_url": other_url},
+                ],
+            }
+        ]
+        q = "What did we decide about Checkout Rewrite?"
+        r_s = _run_matrix_case("single_sweep", active_convs=convs, l4_queries=(q,))
+        r_p = _run_matrix_case("per_turn", active_convs=convs, l4_queries=(q,))
+        assert r_s["topics"] == r_p["topics"]
+        assert list(r_s["topics"].keys()) == ["checkout-rewrite"]
+        cw = r_s["topics"]["checkout-rewrite"]
+        assert cw["active"] == ["Use Adyen for payments"]
+        assert cw["superseded"] == ["Use Stripe for payments"]
+        assert forbidden_tag not in cw["tags"]
+        assert "NOW: Use Adyen for payments" in r_s["cards"][q]
+        assert "NOW: Use Stripe for payments" not in r_s["cards"][q]
+
+    elif scenario == "same_conv_billing_drop_and_lisbon_continuity":
+        convs = [
+            {
+                "cid": "conv_b",
+                "turns": [
+                    {"text": "topic: Billing Engine\nWe decided to use Stripe for payments"},
+                    {"text": "Compare the fees for European cards"},
+                    {"text": "Let's drop Stripe"},
+                ],
+            },
+            {
+                "cid": "conv_l",
+                "turns": [
+                    {"text": "Help me plan a trip to Lisbon next month"},
+                    {"text": "What neighborhoods are quiet?"},
+                    {"text": "Can you make the budget 2000 euros"},
+                    {"text": "Add a day trip to Sintra"},
+                ],
+            },
+        ]
+        r_s = _run_matrix_case("single_sweep", active_convs=convs)
+        r_p = _run_matrix_case("per_turn", active_convs=convs)
+        assert r_s["topics"] == r_p["topics"]
+        assert len(r_s["topics"]) == 2
+        assert r_s["topics"]["billing-engine"]["active"] == []
+        assert r_s["topics"]["billing-engine"]["retracted"] == ["Use Stripe for payments"]
+
+    elif scenario == "cross_topic_return_and_short_porto_guard":
+        prior = [
+            {"cid": "p1", "turns": [{"text": "topic: Billing Engine\nWe decided to use Stripe for payments"}]},
+            {"cid": "p2", "turns": [{"text": "Book a hotel in Porto"}, {"text": "We decided to use Booking for reservations"}]},
+            {"cid": "p3", "turns": [{"text": "Order hypoallergenic cat kibble before Friday"}]},
+            {"cid": "p4", "turns": [{"text": "Calculate quarterly electricity tariffs for office"}]},
+        ]
+        active = [
+            {
+                "cid": "conv_mix",
+                "turns": [
+                    {"text": "topic: Lisbon Trip\nPlan the flights"},
+                    {"text": "Book a hotel near the beach"},
+                    {"text": "We decided to use Airbnb for reservations"},
+                    {"text": "For the billing engine, we decided to use Adyen for payments"},
+                ],
+            }
+        ]
+        r_s = _run_matrix_case("single_sweep", prior_convs=prior, active_convs=active)
+        r_p = _run_matrix_case("per_turn", prior_convs=prior, active_convs=active)
+        assert r_s["topics"] == r_p["topics"]
+        assert r_s["topics"]["billing-engine"]["active"] == ["Use Adyen for payments"]
+        assert r_s["topics"]["lisbon-trip"]["active"] == ["Use Airbnb for reservations"]
+        porto = next(v for v in r_s["topics"].values() if "porto" in v["title"].lower())
+        assert porto["active"] == ["Use Booking for reservations"]
+
+    elif scenario == "shared_obj_retract_and_foreign_retract_tag_hygiene":
+        convs = [
+            {
+                "cid": "conv_obj",
+                "turns": [
+                    {"text": "topic: Billing Engine\nWe decided to use Stripe for payments", "obj_id": "obj-launch"},
+                    {"text": "topic: Shipping Service\nWe decided to use FedEx for shipping", "obj_id": "obj-launch"},
+                    {"text": "Let's drop Stripe", "obj_id": "obj-launch"},
+                ],
+            },
+            {
+                "cid": "conv_hyg",
+                "turns": [
+                    {"text": "Plan the session cache", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "We decided to use Redis for storage", "gh_url": "https://github.com/acme/shop/issues/11"},
+                    {"text": "Handle receipt uploads", "gh_url": "https://github.com/acme/shop/issues/12"},
+                    {"text": "We decided to use Minio for storage", "gh_url": "https://github.com/acme/shop/issues/12"},
+                    {"text": "Let's drop Redis", "gh_url": "https://github.com/acme/shop/issues/12"},
+                    {"text": "We decided to use Ceph for storage", "gh_url": "https://github.com/acme/shop/issues/12"},
+                ],
+            },
+        ]
+        r_s = _run_matrix_case("single_sweep", active_convs=convs)
+        r_p = _run_matrix_case("per_turn", active_convs=convs)
+        assert r_s["topics"] == r_p["topics"]
+        assert r_s["topics"]["billing-engine"]["active"] == []
+        assert r_s["topics"]["shipping-service"]["active"] == ["Use FedEx for shipping"]
+        sc = next(v for v in r_s["topics"].values() if "session cache" in v["title"].lower())
+        ru = next(v for v in r_s["topics"].values() if "receipt uploads" in v["title"].lower())
+        assert sc["active"] == [] and "issue:12" not in sc["tags"]
+        assert ru["active"] == ["Use Ceph for storage"]
+
+    elif scenario == "cross_repo_identical_pr_split_and_taint_isolation":
+        convs = [
+            {
+                "cid": "conv_pr",
+                "turns": [
+                    {"text": "Review this pull request", "gh_url": "https://github.com/acme/shop/pull/21"},
+                    {"text": "We decided to use Redis for storage", "gh_url": "https://github.com/acme/shop/pull/21"},
+                    {"text": "Review this pull request", "gh_url": "https://github.com/acme/site/pull/5", "tainted": True},
+                    {"text": "We decided to use Minio for storage", "gh_url": "https://github.com/acme/site/pull/5", "tainted": True},
+                ],
+            }
+        ]
+        r_s = _run_matrix_case("single_sweep", active_convs=convs)
+        r_p = _run_matrix_case("per_turn", active_convs=convs)
+        assert r_s["topics"] == r_p["topics"]
+        assert len(r_s["topics"]) == 2
+        shop_t = next(v for v in r_s["topics"].values() if "repo:acme/shop" in v["tags"])
+        site_t = next(v for v in r_s["topics"].values() if "repo:acme/site" in v["tags"])
+        assert shop_t["active"] == ["Use Redis for storage"] and shop_t["tainted"] is False
+        assert site_t["active"] == ["Use Minio for storage"] and site_t["tainted"] is True
+        assert "(site PR 5)" in site_t["title"]
+
+
+
 
 
 

@@ -343,6 +343,46 @@ def _has_cross_conv_issue_vs_pr_mismatch(seg: _PartitionedTags, cand: _Partition
     return (seg_only_pr and cand_only_issue) or (seg_only_issue and cand_only_pr)
 
 
+def _has_explicit_old_choice_replacement(user_text: str) -> bool:
+    """Return True when a non-question, non-conditional clause explicitly names an old choice being replaced."""
+
+    for raw_sentence in _SENTENCE_BREAK_RE.split(str(user_text or "")):
+        sent = raw_sentence.strip()
+        if not sent or sent.endswith("?") or _INTERROGATIVE_START_RE.match(sent):
+            continue
+        if _CONDITIONAL_START_RE.match(sent) or _CONDITIONAL_TAIL_RE.search(sent):
+            continue
+        for raw_clause in _CLAUSE_SPLIT_RE.split(sent):
+            clause = raw_clause.strip(" .,;:")
+            if not clause:
+                continue
+            if (
+                _INSTEAD_OF_USE_RE.match(clause)
+                or _USE_INSTEAD_OF_RE.match(clause)
+                or _CHANGED_FROM_TO_RE.match(clause)
+            ):
+                return True
+    return False
+
+
+def _should_skip_entity_tags_for_decision_route(
+    *,
+    matched_slug: str,
+    current_slug: Optional[str],
+    turn_parts: _PartitionedTags,
+    target_parts: _PartitionedTags,
+) -> bool:
+    """Skip copying a turn's entity tags only when decision routing moves to another topic or disjoint work."""
+
+    if current_slug is not None and matched_slug != current_slug:
+        return True
+    if _has_disjoint_repo_work(turn_parts, target_parts):
+        return True
+    if turn_parts.objs and target_parts.objs and not (turn_parts.objs & target_parts.objs):
+        return True
+    return False
+
+
 def _match_in_conversation_decision_topic(
     *,
     turn_index: int,
@@ -353,21 +393,26 @@ def _match_in_conversation_decision_topic(
     known_decisions_by_slug: Mapping[str, Mapping[str, set[str]]],
     current_topic_slug: Optional[str] = None,
     retractions_only: bool = False,
+    allow_explicit_old_choice_replace: bool = False,
 ) -> Optional[tuple[str, str]]:
     """Route a retraction or qualifying decision replacement to the topic holding the matching decision.
 
-    - Retractions always route to the topic in this conversation that holds the named active choice.
-    - Replacements targeting the current topic stay there.
-    - Replacements targeting an older topic in this conversation route back only when the message
-      names the old choice or that older topic, OR when the current topic already has its own active
-      decision and the replacement key is not a generic catch-all (such as ``storage``). Otherwise
-      the new decision stays with the current topic.
+    - Retractions always route to the topic holding the named active choice.
+    - When ``allow_explicit_old_choice_replace=True`` (used in Priority 3c-1 alongside
+      retractions), explicit ``instead of <old>`` / ``from <old> to <new>`` replacements that
+      name an active choice also route directly to the topic holding that old choice.
+    - Regular replacements targeting the current topic stay there; replacements targeting an
+      older topic route back only when naming the old choice or older topic, or replacing a
+      non-generic key after the current topic already has its own active decision.
     """
 
     if not topic_order or not active_decisions_by_slug:
         return None
     query_distinctive = extract_distinctive_tokens(user_text)
     current_has_active = bool(current_topic_slug and active_decisions_by_slug.get(current_topic_slug))
+    explicit_old_replace = (
+        allow_explicit_old_choice_replace and _has_explicit_old_choice_replacement(user_text)
+    )
     for slug in topic_order:
         active_map = active_decisions_by_slug.get(slug)
         if not active_map:
@@ -388,15 +433,17 @@ def _match_in_conversation_decision_topic(
                 continue
             if dec.action == "retract":
                 return slug, topic_titles.get(slug, slug)
-            if retractions_only:
-                continue
             if dec.action in {"active", "supersede"} and dec.decision_text.casefold() != active_map[dec.decision_key].casefold():
-                if slug == current_topic_slug:
-                    return slug, topic_titles.get(slug, slug)
                 key_tokens = extract_distinctive_tokens(dec.decision_key)
                 old_choice_tokens = extract_distinctive_tokens(active_map[dec.decision_key]) - key_tokens
-                old_topic_tokens = extract_distinctive_tokens(topic_titles.get(slug, slug))
                 names_old_choice = bool(query_distinctive & old_choice_tokens)
+                if retractions_only:
+                    if explicit_old_replace and names_old_choice:
+                        return slug, topic_titles.get(slug, slug)
+                    continue
+                if slug == current_topic_slug:
+                    return slug, topic_titles.get(slug, slug)
+                old_topic_tokens = extract_distinctive_tokens(topic_titles.get(slug, slug))
                 names_old_topic = bool(query_distinctive & old_topic_tokens)
                 distinct_key_after_decided_current = (
                     current_has_active
@@ -1529,23 +1576,45 @@ def _resolve_turn_segment_key(
             False,
         )
 
-    # Priority 3c-1: A retraction naming an active choice held by a topic in this conversation
-    # routes to that topic first, preferring topics that share the turn's obj: or same-repo
-    # pr:/issue: tag before falling back to other topics in this conversation (each newest first).
+    # Priority 3c-1: A retraction or explicit 'instead of <old>' / 'from <old> to <new>'
+    # replacement naming an active choice routes to the topic holding that choice first:
+    # 1) topics in this conversation sharing the turn's obj: or same-repo pr:/issue: tag,
+    # 2) stored topics matching the turn's tag (from earlier conversations),
+    # 3) remaining topics in this conversation (each newest first).
+    # Entity tags are skipped ONLY when routing moves to another topic or disjoint work.
     has_entity_key = bool(t_parts.objs or (t_parts.repos and (t_parts.prs or t_parts.issues)))
+    cur_slug = last_turn_topic[0] if last_turn_topic is not None else None
+    stored_entity_matches = _collect_entity_topic_matches(t_parts, owner_topics) if has_entity_key else []
+    retract_titles: dict[str, str] = dict(in_conv_topic_titles)
+    retract_active: dict[str, Mapping[str, str]] = dict(in_conv_active_decisions)
+    retract_known: dict[str, Mapping[str, set[str]]] = dict(in_conv_known_decisions)
+    retract_entity_parts: dict[str, _PartitionedTags] = {
+        slug: _partition_tags_for_attach(list(in_conv_entity_tags.get(slug, ())))
+        for slug in in_conv_topic_order
+    }
     if has_entity_key:
-        tagged_retract_order = [
+        tagged_in_conv = [
             slug
             for slug in in_conv_topic_order
-            if _compute_effective_tag_overlap(
-                t_parts,
-                _partition_tags_for_attach(list(in_conv_entity_tags.get(slug, ()))),
-                subject_overlap=False,
-            )
-            >= 1
+            if _compute_effective_tag_overlap(t_parts, retract_entity_parts[slug], subject_overlap=False) >= 1
         ]
-        other_retract_order = [slug for slug in in_conv_topic_order if slug not in tagged_retract_order]
-        retract_order = tagged_retract_order + other_retract_order
+        tagged_stored: list[str] = []
+        for _ov, st_topic in stored_entity_matches:
+            if st_topic.slug in tagged_in_conv or st_topic.slug in tagged_stored:
+                continue
+            tagged_stored.append(st_topic.slug)
+            retract_titles.setdefault(st_topic.slug, st_topic.title)
+            retract_entity_parts[st_topic.slug] = _partition_tags_for_attach(st_topic.tags)
+            if st_topic.slug not in retract_active and callable(load_topic_decisions_fn):
+                act_m, kn_m = load_topic_decisions_fn(st_topic)
+                retract_active[st_topic.slug] = act_m
+                retract_known[st_topic.slug] = kn_m
+        other_in_conv = [
+            slug
+            for slug in in_conv_topic_order
+            if slug not in tagged_in_conv and slug not in tagged_stored
+        ]
+        retract_order = tagged_in_conv + tagged_stored + other_in_conv
     else:
         retract_order = list(in_conv_topic_order)
 
@@ -1553,21 +1622,29 @@ def _resolve_turn_segment_key(
         turn_index=t_idx,
         user_text=user_text,
         topic_order=retract_order,
-        topic_titles=in_conv_topic_titles,
-        active_decisions_by_slug=in_conv_active_decisions,
-        known_decisions_by_slug=in_conv_known_decisions,
-        current_topic_slug=last_turn_topic[0] if last_turn_topic is not None else None,
+        topic_titles=retract_titles,
+        active_decisions_by_slug=retract_active,
+        known_decisions_by_slug=retract_known,
+        current_topic_slug=cur_slug,
         retractions_only=True,
+        allow_explicit_old_choice_replace=True,
     )
     if retract_match is not None:
-        return _resolve_or_keep(retract_match[0], retract_match[1], False, from_decision=True)
+        m_slug, m_title = retract_match
+        m_parts = retract_entity_parts.get(m_slug, _PartitionedTags())
+        skip_tags = _should_skip_entity_tags_for_decision_route(
+            matched_slug=m_slug,
+            current_slug=cur_slug,
+            turn_parts=t_parts,
+            target_parts=m_parts,
+        )
+        return _resolve_or_keep(m_slug, m_title, False, from_decision=skip_tags)
 
     # Priority 3c-2: Exact obj: or same-repo (pr:/issue:) entity tag match.
     # - If the current topic already carries the matching tag, treat it as no evidence of a
     #   switch and continue with decision replacement routing and continuity.
     # - If multiple other topics match, let decision routing pick among them, then prefer a
     #   topic already active in this conversation, and only then the most recently active one.
-    cur_slug = last_turn_topic[0] if last_turn_topic is not None else None
     cur_parts = (
         _partition_tags_for_attach(list(in_conv_entity_tags.get(cur_slug, ())))
         if cur_slug is not None
@@ -1579,7 +1656,7 @@ def _resolve_turn_segment_key(
         and _compute_effective_tag_overlap(t_parts, cur_parts, subject_overlap=False) >= 1
     )
     if has_entity_key and not current_carries_entity:
-        stored_matches = _collect_entity_topic_matches(t_parts, owner_topics)
+        stored_matches = stored_entity_matches
         matched_by_slug: dict[str, tuple[str, Optional[DreamTopicRecord]]] = {
             topic.slug: (topic.title, topic) for _ov, topic in stored_matches
         }
@@ -1650,7 +1727,15 @@ def _resolve_turn_segment_key(
         current_topic_slug=cur_slug,
     )
     if dec_match is not None:
-        return _resolve_or_keep(dec_match[0], dec_match[1], False, from_decision=True)
+        d_slug, d_title = dec_match
+        d_parts = _partition_tags_for_attach(list(in_conv_entity_tags.get(d_slug, ())))
+        skip_tags = _should_skip_entity_tags_for_decision_route(
+            matched_slug=d_slug,
+            current_slug=cur_slug,
+            turn_parts=t_parts,
+            target_parts=d_parts,
+        )
+        return _resolve_or_keep(d_slug, d_title, False, from_decision=skip_tags)
 
     # Priority 4a: Distinctive subject-word overlap against topics already active in this conversation
     # (skipping any topic that carries disjoint same-repo or cross-repo issue/PR work).
