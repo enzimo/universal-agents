@@ -722,7 +722,29 @@ a {
 .kb-pref-switch[aria-disabled="true"],
 .kb-pref-switch.is-locked {
   cursor: default;
-  opacity: 0.85;
+  opacity: 1;
+}
+
+.kb-pref-switch:disabled .kb-pref-switch-copy,
+.kb-pref-switch:disabled .kb-pref-switch-copy strong,
+.kb-pref-switch[aria-disabled="true"] .kb-pref-switch-copy,
+.kb-pref-switch[aria-disabled="true"] .kb-pref-switch-copy strong,
+.kb-pref-switch.is-locked .kb-pref-switch-copy,
+.kb-pref-switch.is-locked .kb-pref-switch-copy strong {
+  color: var(--kb-ink-muted);
+}
+
+.kb-pref-switch:disabled .kb-pref-switch-track,
+.kb-pref-switch[aria-disabled="true"] .kb-pref-switch-track,
+.kb-pref-switch.is-locked .kb-pref-switch-track {
+  background: var(--kb-surface);
+  box-shadow: inset 0 0 0 1.5px var(--kb-border-strong);
+}
+
+.kb-pref-switch:disabled .kb-pref-switch-track::after,
+.kb-pref-switch[aria-disabled="true"] .kb-pref-switch-track::after,
+.kb-pref-switch.is-locked .kb-pref-switch-track::after {
+  background: var(--kb-ink-muted);
 }
 
 .kb-prefs-hint {
@@ -777,11 +799,6 @@ a {
   background: var(--kb-surface-muted);
 }
 
-.kb-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
 .kb-btn-primary {
   background: var(--kb-accent);
   border-color: var(--kb-accent);
@@ -797,6 +814,16 @@ a {
   color: var(--kb-danger);
   border-color: var(--kb-danger);
   background: var(--kb-danger-bg);
+}
+
+.kb-btn:disabled,
+.kb-btn-primary:disabled,
+.kb-btn-danger:disabled {
+  opacity: 1;
+  background: var(--kb-surface);
+  color: var(--kb-ink-muted);
+  border-color: var(--kb-border-strong);
+  cursor: not-allowed;
 }
 
 .kb-btn-sm {
@@ -1760,6 +1787,16 @@ a {
   color: var(--vl-ink);
 }
 
+.kb-canvas[data-vl-style] .kb-btn:disabled,
+.kb-canvas[data-vl-style] .kb-btn-primary:disabled,
+.kb-canvas[data-vl-style] .kb-btn-danger:disabled {
+  opacity: 1;
+  background: var(--vl-surface);
+  border-color: var(--vl-rule-strong);
+  color: var(--vl-muted);
+  cursor: not-allowed;
+}
+
 /* Style-specific article personalities (11 styles, light + dark via --vl-* tokens) */
 .kb-canvas[data-vl-style="editorial"] .kb-article-header {
   border-bottom: 2px solid var(--vl-rule-strong);
@@ -2537,8 +2574,9 @@ a {
 }
 
 .kb-ask-header-btn:disabled {
+  opacity: 1;
   background: var(--kb-surface);
-  border-color: var(--kb-border);
+  border-color: var(--kb-border-strong);
   color: var(--kb-ink-muted);
   cursor: not-allowed;
 }
@@ -2762,6 +2800,104 @@ a {
   background: var(--kb-accent-soft);
 }
 
+.kb-ask-section-chip-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.kb-ask-section-chip-group .kb-ask-chip-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.kb-ask-info-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--kb-border-strong);
+  background: var(--kb-surface);
+  color: var(--kb-ink);
+  font-family: var(--kb-font-sans);
+  font-size: 0.74rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.kb-ask-info-btn:hover,
+.kb-ask-info-btn.is-active {
+  border-color: var(--kb-accent);
+  background: var(--kb-accent-soft);
+  color: var(--kb-accent);
+}
+
+.kb-ask-section-info-popover {
+  position: absolute;
+  top: 52px;
+  left: 14px;
+  right: 14px;
+  max-height: calc(100% - 68px);
+  overflow-y: auto;
+  z-index: 30;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--kb-border-strong);
+  background: var(--kb-surface);
+  background: color-mix(in srgb, var(--kb-surface) 90%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: var(--kb-shadow);
+  color: var(--kb-ink);
+}
+
+:root[data-vl-contrast="high"] .kb-ask-section-info-popover {
+  background: var(--kb-surface);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.kb-ask-section-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.kb-ask-section-info-title {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--kb-ink);
+}
+
+.kb-ask-section-info-close {
+  border-color: var(--kb-border-strong);
+  background: var(--kb-surface);
+  color: var(--kb-ink);
+}
+
+.kb-ask-section-info-copy {
+  margin: 0 0 6px;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--kb-ink);
+}
+
+.kb-ask-section-info-summary {
+  margin: 0;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: var(--kb-ink-muted);
+}
+
 .kb-ask-chip-text {
   min-width: 0;
   flex: 0 1 auto;
@@ -2858,6 +2994,7 @@ a {
 .kb-ask-history,
 .kb-ask-history-list,
 .kb-ask-chips,
+.kb-ask-section-info-popover,
 .kb-ask-sent-preview,
 .kb-ask-input,
 .kb-ask-msg-html pre,
@@ -2874,6 +3011,7 @@ a {
 .kb-ask-history::-webkit-scrollbar,
 .kb-ask-history-list::-webkit-scrollbar,
 .kb-ask-chips::-webkit-scrollbar,
+.kb-ask-section-info-popover::-webkit-scrollbar,
 .kb-ask-sent-preview::-webkit-scrollbar,
 .kb-ask-input::-webkit-scrollbar,
 .kb-ask-msg-html pre::-webkit-scrollbar,
@@ -2890,6 +3028,7 @@ a {
 .kb-ask-history::-webkit-scrollbar-track,
 .kb-ask-history-list::-webkit-scrollbar-track,
 .kb-ask-chips::-webkit-scrollbar-track,
+.kb-ask-section-info-popover::-webkit-scrollbar-track,
 .kb-ask-sent-preview::-webkit-scrollbar-track,
 .kb-ask-input::-webkit-scrollbar-track,
 .kb-ask-msg-html pre::-webkit-scrollbar-track,
@@ -2905,6 +3044,7 @@ a {
 .kb-ask-history::-webkit-scrollbar-thumb,
 .kb-ask-history-list::-webkit-scrollbar-thumb,
 .kb-ask-chips::-webkit-scrollbar-thumb,
+.kb-ask-section-info-popover::-webkit-scrollbar-thumb,
 .kb-ask-sent-preview::-webkit-scrollbar-thumb,
 .kb-ask-input::-webkit-scrollbar-thumb,
 .kb-ask-msg-html pre::-webkit-scrollbar-thumb,
@@ -2921,6 +3061,7 @@ a {
 .kb-ask-history::-webkit-scrollbar-thumb:hover,
 .kb-ask-history-list::-webkit-scrollbar-thumb:hover,
 .kb-ask-chips::-webkit-scrollbar-thumb:hover,
+.kb-ask-section-info-popover::-webkit-scrollbar-thumb:hover,
 .kb-ask-sent-preview::-webkit-scrollbar-thumb:hover,
 .kb-ask-input::-webkit-scrollbar-thumb:hover,
 .kb-ask-msg-html pre::-webkit-scrollbar-thumb:hover,
@@ -3286,6 +3427,14 @@ a {
 .kb-ask-quick-btn:hover:not(:disabled) {
   border-color: var(--kb-accent);
   background: var(--kb-accent-soft);
+}
+
+.kb-ask-quick-btn:disabled {
+  opacity: 1;
+  background: var(--kb-surface);
+  border-color: var(--kb-border-strong);
+  color: var(--kb-ink-muted);
+  cursor: not-allowed;
 }
 
 .kb-ask-form {

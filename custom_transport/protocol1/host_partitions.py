@@ -26,6 +26,7 @@ decisions 96 to 100 (acceptance criteria A3 and A4):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import secrets
@@ -43,6 +44,7 @@ from custom_messages.wire.partitions import (
     partition_owner_key,
 )
 from custom_messages.wire.refusals import FrameRefused
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_messages.wire.trust import VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.state_records import require_record_key
@@ -335,24 +337,33 @@ class HostPartitionTracker:
 
             ready_task = asyncio.create_task(_on_caught_up())
             try:
-                async for key, raw in records.watch(PARTITION_OWNER, pattern, team=self.team, caught_up=caught_up):
-                    if stop.is_set():
-                        return
-                    if raw is not None and key.startswith(prefix):
-                        suffix = key[len(prefix):]
-                        if suffix.isdigit():
-                            seen.add(int(suffix))
-                    result = await self._apply_raw(key, raw)
-                    pruned = self._prune_rejected()
-                    # F12/CR-6: Hold snapshots, has_usable, and listener notifications during initial
-                    # watch catch-up until caught_up sets ready, so coordinators never renew on partial state.
-                    if self.ready.is_set() and ((result is not None and result[1]) or pruned):
-                        self._recompute_snapshots(notify=True)
+                async with contextlib.aclosing(
+                    records.watch(PARTITION_OWNER, pattern, team=self.team, caught_up=caught_up)
+                ) as changes:
+                    async for key, raw in changes:
+                        if stop.is_set():
+                            return
+                        if raw is not None and key.startswith(prefix):
+                            suffix = key[len(prefix):]
+                            if suffix.isdigit():
+                                seen.add(int(suffix))
+                        result = await self._apply_raw(key, raw)
+                        pruned = self._prune_rejected()
+                        # F12/CR-6: Hold snapshots, has_usable, and listener notifications during initial
+                        # watch catch-up until caught_up sets ready, so coordinators never renew on partial state.
+                        if self.ready.is_set() and ((result is not None and result[1]) or pruned):
+                            self._recompute_snapshots(notify=True)
                 if caught_up.is_set() and not stop.is_set():
                     await ready_task
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - reconnect watch on transient NATS failure
+                reraise_if_cancelling(
+                    error,
+                    logger=self.logger,
+                    event="host_partition_watch_cancelled_with_error",
+                    context=f"runtime={self.runtime} team={self.team}",
+                )
                 self.logger.warning(
                     "Watching partition ownership records failed; watching again. "
                     "event=host_partition_watch_failed runtime=%s team=%s error=%s: %s",

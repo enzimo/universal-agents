@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
@@ -55,6 +56,30 @@ from custom_messages.presentation.task_query import render_task_query_text
 QueryHandler = Callable[[TaskQuery], Awaitable[str] | str]
 ReplyToTaskQuery = Callable[..., Awaitable[None]]
 RenderEnvelope = Callable[[MessageEnvelope], str]
+CommitTerminalResponse = Callable[[GatewayResponse, Callable[[], None]], None]
+
+_TERMINAL_COMMIT_ATTEMPTS = 3
+_TERMINAL_COMMIT_RETRY_DELAYS = (0.02, 0.05)
+_TRANSIENT_POSTGRES_SQLSTATES = frozenset({"40P01", "40001", "55P03"})
+_TRANSIENT_POSTGRES_ERROR_NAMES = frozenset(
+    {"DeadlockDetected", "SerializationFailure", "LockNotAvailable", "OperationalError"}
+)
+
+
+def _is_transient_db_error(exc: BaseException) -> bool:
+    """Whether ``exc`` is a transient SQLite/PostgreSQL lock or serialization error."""
+
+    if isinstance(exc, sqlite3.OperationalError):
+        detail = str(exc).lower()
+        return "locked" in detail or "busy" in detail
+    sqlstate = getattr(exc, "sqlstate", None)
+    if isinstance(sqlstate, str) and sqlstate in _TRANSIENT_POSTGRES_SQLSTATES:
+        return True
+    exc_type = type(exc)
+    return (
+        exc_type.__module__.startswith("psycopg")
+        and exc_type.__name__ in _TRANSIENT_POSTGRES_ERROR_NAMES
+    )
 
 
 class ResolveAttachments(Protocol):
@@ -128,6 +153,7 @@ class GatewayResponseCoordinator:
         session_key: str,
         query_handler: QueryHandler | None,
         response_task_id: str | None = None,
+        commit_terminal_response: CommitTerminalResponse | None = None,
     ) -> GatewayResponse:
         queue = self._manager_client.get_response_channel(correlation_id, task_id=response_task_id)
         timeout_seconds = self._settings.request_timeout_seconds
@@ -157,29 +183,13 @@ class GatewayResponseCoordinator:
                 isinstance(content, Task)
                 and content.task_type == MessageMetaType.RESPONSE
             ):
-                manager_agent_id = (
-                    envelope.msg_header.from_agent_id or self._manager_client.manager_id
-                )
-                self._request_service.transition_with_session_lineage(
-                    correlation_id=correlation_id,
-                    status="completed",
-                    session_key=session_key,
-                    conversation_id=conversation_id,
-                    last_task_id=content.task_id,
-                    manager_agent_id=manager_agent_id,
-                    finished_task_id=content.task_id,
-                )
-                await self._questions.task_finished(
-                    correlation_id=correlation_id, task_id=content.task_id
-                )
-                if self._on_request_finished is not None:
-                    self._on_request_finished()
-                return self._response(
-                    correlation_id=correlation_id,
-                    conversation_id=conversation_id,
-                    task_id=content.task_id,
-                    message_type="task",
+                return await self._complete_terminal_task_response(
                     envelope=envelope,
+                    content=content,
+                    correlation_id=correlation_id,
+                    conversation_id=conversation_id,
+                    session_key=session_key,
+                    commit_terminal_response=commit_terminal_response,
                 )
 
             if (
@@ -450,6 +460,219 @@ class GatewayResponseCoordinator:
             ),
             route=ArrivalRoute.GATEWAY,
         )
+
+    async def _complete_terminal_task_response(
+        self,
+        *,
+        envelope: MessageEnvelope,
+        content: Task,
+        correlation_id: str,
+        conversation_id: str | None,
+        session_key: str,
+        commit_terminal_response: CommitTerminalResponse | None,
+    ) -> GatewayResponse:
+        """Build, finish, and optionally persist a terminal Task(RESPONSE).
+
+        Once a terminal reply is dequeued and claimed, no redelivery follows.
+        Transient lock/deadlock errors during atomic commit are retried briefly
+        (handling short contention, not a prolonged database outage). On retry
+        exhaustion or cancellation during backoff sleep, one final synchronous
+        atomic commit is attempted before falling back to finishing the request
+        alone (logging ``reply_omitted=true`` when the reply could not be saved).
+        Open questions for the task are always ended and the post-finish
+        callback always runs so the thread cannot stay stuck running.
+        """
+
+        manager_agent_id = (
+            envelope.msg_header.from_agent_id or self._manager_client.manager_id
+        )
+
+        def _finish_request() -> None:
+            self._request_service.transition_with_session_lineage(
+                correlation_id=correlation_id,
+                status="completed",
+                session_key=session_key,
+                conversation_id=conversation_id,
+                last_task_id=content.task_id,
+                manager_agent_id=manager_agent_id,
+                finished_task_id=content.task_id,
+            )
+
+        def _run_fallback_finish() -> None:
+            try:
+                _finish_request()
+            except Exception as finish_exc:
+                self._logger.error(
+                    "Fallback request completion failed after terminal reply error. "
+                    "event=gateway_terminal_response_fallback_finish_failed "
+                    "correlation_id=%s task_id=%s session_key=%s error=%s",
+                    correlation_id,
+                    content.task_id or "-",
+                    session_key,
+                    finish_exc,
+                )
+
+        async def _notify_request_finished(*, suppress_errors: bool) -> None:
+            try:
+                await self._questions.task_finished(
+                    correlation_id=correlation_id, task_id=content.task_id
+                )
+            except (Exception, asyncio.CancelledError) as notify_exc:
+                if not suppress_errors:
+                    raise
+                self._logger.error(
+                    "Closing task questions failed after terminal reply error. "
+                    "event=gateway_terminal_response_cleanup_failed "
+                    "correlation_id=%s task_id=%s session_key=%s error=%s",
+                    correlation_id,
+                    content.task_id or "-",
+                    session_key,
+                    notify_exc,
+                )
+            if self._on_request_finished is not None:
+                try:
+                    self._on_request_finished()
+                except Exception as callback_exc:
+                    if not suppress_errors:
+                        raise
+                    self._logger.error(
+                        "Post-finish callback failed after terminal reply error. "
+                        "event=gateway_terminal_response_cleanup_failed "
+                        "correlation_id=%s task_id=%s session_key=%s error=%s",
+                        correlation_id,
+                        content.task_id or "-",
+                        session_key,
+                        callback_exc,
+                    )
+
+        request_finished = False
+        built_response: GatewayResponse | None = None
+        try:
+            if commit_terminal_response is None:
+                _finish_request()
+                request_finished = True
+                response = self._response(
+                    correlation_id=correlation_id,
+                    conversation_id=conversation_id,
+                    task_id=content.task_id,
+                    message_type="task",
+                    envelope=envelope,
+                )
+                built_response = response
+            else:
+                response = self._response(
+                    correlation_id=correlation_id,
+                    conversation_id=conversation_id,
+                    task_id=content.task_id,
+                    message_type="task",
+                    envelope=envelope,
+                )
+                built_response = response
+                await self._commit_terminal_response_with_retry(
+                    commit_terminal_response=commit_terminal_response,
+                    response=response,
+                    finish_request=_finish_request,
+                    correlation_id=correlation_id,
+                    task_id=content.task_id,
+                    session_key=session_key,
+                )
+                request_finished = True
+        except BaseException as exc:
+            # On retry exhaustion or cancellation during backoff sleep, try one final
+            # synchronous atomic commit so a reply is not omitted unnecessarily.
+            final_commit_succeeded = False
+            if (
+                not request_finished
+                and commit_terminal_response is not None
+                and built_response is not None
+                and (
+                    isinstance(exc, asyncio.CancelledError)
+                    or (isinstance(exc, Exception) and _is_transient_db_error(exc))
+                )
+            ):
+                try:
+                    commit_terminal_response(built_response, _finish_request)
+                    request_finished = True
+                    final_commit_succeeded = True
+                except Exception as final_exc:
+                    self._logger.warning(
+                        "Final synchronous terminal reply commit before fallback also failed. "
+                        "event=gateway_terminal_response_final_commit_failed "
+                        "correlation_id=%s task_id=%s session_key=%s error=%s",
+                        correlation_id,
+                        content.task_id or "-",
+                        session_key,
+                        final_exc,
+                    )
+            if final_commit_succeeded and built_response is not None and isinstance(exc, Exception):
+                # Final synchronous retry succeeded after transient backoff exhaustion.
+                await _notify_request_finished(suppress_errors=False)
+                return built_response
+            reply_omitted = not request_finished and commit_terminal_response is not None
+            if isinstance(exc, Exception):
+                self._logger.error(
+                    "Failed to build or commit terminal reply with request completion; "
+                    "finishing request so the thread does not remain stuck running. "
+                    "event=gateway_terminal_response_commit_failed "
+                    "reply_omitted=%s correlation_id=%s task_id=%s session_key=%s error=%s",
+                    "true" if reply_omitted else "false",
+                    correlation_id,
+                    content.task_id or "-",
+                    session_key,
+                    exc,
+                )
+            else:
+                self._logger.warning(
+                    "Terminal reply completion interrupted; finishing request so the "
+                    "thread does not remain stuck running. "
+                    "event=gateway_terminal_response_commit_interrupted "
+                    "reply_omitted=%s correlation_id=%s task_id=%s session_key=%s error=%s",
+                    "true" if reply_omitted else "false",
+                    correlation_id,
+                    content.task_id or "-",
+                    session_key,
+                    type(exc).__name__,
+                )
+            if not request_finished:
+                _run_fallback_finish()
+            await _notify_request_finished(suppress_errors=True)
+            raise
+
+        await _notify_request_finished(suppress_errors=False)
+        return response
+
+    async def _commit_terminal_response_with_retry(
+        self,
+        *,
+        commit_terminal_response: CommitTerminalResponse,
+        response: GatewayResponse,
+        finish_request: Callable[[], None],
+        correlation_id: str,
+        task_id: str | None,
+        session_key: str,
+    ) -> None:
+        """Persist reply + finish atomically with bounded retries on transient lock/deadlock errors."""
+
+        for attempt in range(1, _TERMINAL_COMMIT_ATTEMPTS + 1):
+            try:
+                commit_terminal_response(response, finish_request)
+                return
+            except Exception as exc:
+                if attempt < _TERMINAL_COMMIT_ATTEMPTS and _is_transient_db_error(exc):
+                    self._logger.warning(
+                        "Transient database error committing terminal reply; retrying. "
+                        "event=gateway_terminal_response_commit_retry attempt=%d attempts=%d "
+                        "correlation_id=%s task_id=%s session_key=%s error=%s",
+                        attempt,
+                        _TERMINAL_COMMIT_ATTEMPTS,
+                        correlation_id,
+                        task_id or "-",
+                        session_key,
+                        exc,
+                    )
+                    await asyncio.sleep(_TERMINAL_COMMIT_RETRY_DELAYS[attempt - 1])
+                    continue
+                raise
 
     def _response(
         self,

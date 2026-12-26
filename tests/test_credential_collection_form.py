@@ -1147,3 +1147,54 @@ async def test_c29_failed_dropped_sealbox_delete_shows_red_warning_and_queues_re
         scope=OWNER_SCOPE
     )
     assert [entry.item_key for entry in pending] == ["old-item:api_token"]
+
+
+@pytest.mark.asyncio
+async def test_credential_collection_session_refuses_foreign_team_id_and_defaults_to_broker_team() -> None:
+    service = SecureToolBrokerService(
+        token=BROKER_ROOT,
+        access_gate=open_gate(),
+        web_chat_origin=WEB_CHAT_ORIGIN,
+    )
+    async with TestClient(TestServer(service.build_app())) as client:
+        for owner_scope_kind in ("user", "team"):
+            resp = await client.post(
+                "/v1/credential-collection/sessions",
+                headers=gateway_headers(),
+                json={
+                    "context": {
+                        **_trusted_context(),
+                        "team_id": "other-team",
+                        "person_roles": ["admin"],
+                    },
+                    "request": {
+                        **_collection_request(credential_key=f"cross_team_{owner_scope_kind}"),
+                        "owner_scope_kind": owner_scope_kind,
+                    },
+                },
+            )
+            assert resp.status == 403
+
+        # Omitting team_id binds a team-scoped session to the broker's own team
+        # so rendering the form does not fail with an empty team scope.
+        omitted = await client.post(
+            "/v1/credential-collection/sessions",
+            headers=gateway_headers(),
+            json={
+                "context": {
+                    "canonical_user_id": USER_ID,
+                    "principal_type": "user",
+                    "person_roles": ["admin"],
+                },
+                "request": {
+                    **_collection_request(credential_key="default_team_scope_key"),
+                    "owner_scope_kind": "team",
+                },
+            },
+        )
+        assert omitted.status == 200, await omitted.text()
+        created = await omitted.json()
+        form_resp = await client.get(_form_path(created))
+        assert form_resp.status == 200
+        session = service._credential_collection_sessions[created["session_id"]]
+        assert session.tool_context.team_id == TEST_TEAM

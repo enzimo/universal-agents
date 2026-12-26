@@ -24,7 +24,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION, GatewayInstanceConfig
+from runtime_settings.instance_config import (
+    INSTANCE_CONFIG_SCHEMA_VERSION,
+    MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION,
+    GatewayInstanceConfig,
+)
 from runtime_settings.deployment_environment import apply_deployment_environment
 from assistant_gateway.nats_manager_runtime import (
     NatsGatewayManagerRuntime,
@@ -308,8 +312,11 @@ def test_launchers_refuse_plaintext_remote_nats_before_any_disk_change_without_l
         env_contents = f"TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL={bad_url}\n"
         expected_setting = "NATS_URL"
 
+    # Use the oldest upgradeable schema version so the launchers would otherwise
+    # migrate instance_config.yaml on disk if precheck_launch_nats_policy did
+    # not refuse plaintext remote NATS first.
     original_yaml = (
-        "schema_version: 17\n"
+        f"schema_version: {MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION}\n"
         f"instance_name: legacy-{launcher}-{source}\n"
         f"instance_root: {instance_root}\n"
         "team_id: team_ext\n"
@@ -329,12 +336,22 @@ def test_launchers_refuse_plaintext_remote_nats_before_any_disk_change_without_l
         "TEAM_LOCAL_NATS_ENABLED",
     ):
         monkeypatch.delenv(var, raising=False)
+    # Fail fast instead of binding the port-18090 upgrade splash screen if a
+    # fixture ever triggers the upgrade-order guard.
+    monkeypatch.setenv("TEAM_FAIL_FAST_ON_UNSUPPORTED_UPGRADE", "1")
     monkeypatch.setattr(
         sys, "argv", [f"{launcher}.py", "--config", str(config_path), "--env", str(env_path)]
     )
 
     caplog.set_level(logging.ERROR)
     if launcher == "launch_headless":
+        # launch_headless locates ua-telemetry before precheck_launch_nats_policy;
+        # provide a non-executed stub outside instance_root so fresh checkouts
+        # without a Rust build still reach and verify the NATS TLS refusal.
+        stub_telemetry = tmp_path / "ua-telemetry"
+        stub_telemetry.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub_telemetry.chmod(0o755)
+        monkeypatch.setenv("UA_TELEMETRY_BIN", str(stub_telemetry))
         rc = launch_headless.main()
     else:
         monkeypatch.setattr(

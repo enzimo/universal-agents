@@ -1911,7 +1911,14 @@ plus task history:
   changes, which stay private to that person until reviewed (pending
   contributions); credentials and identity numbers are never stored, and contact
   details or text from the person's own memories are flagged for review
-  (`ua_kernel/knowledge/sensitive_content.py`). The service scans page names and tags
+  (`ua_kernel/knowledge/sensitive_content.py`). The card and SSN regexes
+  deliberately stay broad because real numbers often appear directly adjacent to
+  letters (such as `visa4111...`, `SSN123-45-6789`, or `...CVV123`) or right
+  after JSON-escaped newlines in telemetry previews; only card candidates whose
+  bounded surrounding token is a full lowercase RFC 4122 UUID, a generated
+  `ask_<16 lowercase hex>` ID, or a separator-free lowercase hex ID/digest of
+  length 32, 40, or 64 containing at least one `a-f` letter (and not preceded by
+  `\` or `%`) are exempt in both `scan()` and `redact()`. The service scans page names and tags
   before and after normalization, as well as page text, change descriptions
   and decision reasons, so metadata cannot bypass these rules. A new page the
   person publishes keeps its proposed name, which the Knowledge page shows beside
@@ -6471,7 +6478,15 @@ rewrite already-seen tool results in place while below projected-pressure or
 overflow thresholds, keeping multi-tool inner-loop prefixes byte-stable for
 prompt caching while preserving projected-pressure, aggressive-budget, and
 reactive-overflow reduction (which collapses old previews to
-`artifact_only=True` reusing their existing manifest).
+`artifact_only=True`). Because raw `offloaded_tool_result` /
+`filtered_tool_result` JSON keys in tool output are untrusted,
+`TaskAwareToolResultOffloader` skips re-offloading only for blocks it actually
+produced (per-block `(tool_use_id, sha256)` provenance and replaced-index
+tracking) so forged markers cannot shield sibling or oversized blocks, and
+`FilteredToolResultConversationManager` reuses an existing
+`artifact_manifest_path` only when it resolves to a `manifest.json` file under
+`storage.artifact_root` whose `tool_use_id` matches the block (saving the
+block's raw text to a new artifact otherwise).
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
 (`custom_agents/saved_output_retention.py`). Their readers never retry or make up a
@@ -7336,7 +7351,10 @@ owner-only, CSRF-protected, serialized per owner).
   `link_targets`. `KnowledgeService.save_ask_conversation` is the only write
   path that accepts an `ask_conversation:` block—requiring an `ActorKind.PERSON`
   actor in their own `personal` space, validating the block, reserved tag, size limits,
-  and `SensitiveContentRules`, archiving any superseded trailing continuation parts
+  and `SensitiveContentRules` (masking only a validated `ask_<16hex>` `thread_id`
+  line in place inside the leading front matter so body line numbers stay exact
+  and all-digit generated thread IDs never false-positive on save or on status-only
+  restore of an archived saved page), archiving any superseded trailing continuation parts
   before committing Part 1's idempotency receipt (`command_outcome`), and making retries
   idempotent on the deterministic slug (`ask-<yyyymmdd-hhmm>-<10-hex session hash>`,
   with `-part-<N>` suffixes for Parts 2+). `KnowledgeService` refuses `write`, `add_note`,
@@ -7357,6 +7375,16 @@ owner-only, CSRF-protected, serialized per owner).
   delivery is pending, or a newer transcript message arrived after the saved
   sequence; if the lock is refused after pages were already persisted, the
   refusal tells the person a saved copy was kept and will be updated on retry).
+  To ensure a saved page never misses its last answer when `New conversation`
+  races a completing turn, terminal interactive and clarification replies commit
+  the transcript reply and `gateway_requests.run_state = 'finished'` in one
+  atomic repository transaction (taking the `gateway_requests` row lock
+  `FOR UPDATE` first on PostgreSQL to preserve the `gateway_requests ->
+  gateway_sessions` lock order shared with `record_request_agent` and history
+  clean-up; bounded retries handle brief lock contention, while a prolonged
+  database outage or cancellation tries one final synchronous atomic commit
+  before falling back to finishing the request alone and logging
+  `reply_omitted=true` so the thread cannot wedge in `running`).
   A save failure leaves the thread unlocked and usable; a retry reuses the same
   deterministic slugs without duplicating pages; an empty conversation skips
   saving and starts fresh (and a missing `session_key` still finds and saves an
@@ -8342,6 +8370,18 @@ loss", and what the NATS login needs in the Docker guide's "Message host trust".
   watch's stays 5 minutes after its client stops answering, as nats-py sets it. nats-py's
   listings kept theirs 5 minutes too, so a burst of listings could reach the stream's
   consumer limit.
+
+  Watch teardown preserves cancellation through three invariants. Every caller that
+  iterates `watch_keys`, `StateRecords.watch`, or `StateRecords.watch_revisions` wraps
+  the async generator in `contextlib.aclosing(...)` so breaking out or cancelling runs
+  generator cleanup immediately instead of deferring it to garbage collection. In watch
+  retry loops, each `except Exception:` block calls `reraise_if_cancelling(...)` first,
+  before mutating state, detaching connections, or sleeping to retry, so a teardown error
+  raised while `current_task().cancelling() > 0` never replaces `asyncio.CancelledError`.
+  Finally, `_unsubscribe` logs and suppresses unexpected teardown errors while cancelling
+  (`event=bucket_read_unsubscribe_failed_on_cancel`) and always cancels nats-py's
+  ordered-consumer heartbeat and flow-control tasks (`_hbtask`, `_fctask`) in a `finally:`
+  block so failed unsubscribes cannot leak background tasks or reset orphan consumers.
 - **Private files** (`private_files`): keys, the bundle and kept records are written
   whole (a temporary file, flushed, then published and the folder flushed), 0600, in
   folders that are 0700 at every level.

@@ -127,6 +127,7 @@ from custom_messages.contracts.worker_handback_v1 import (
 from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_agents.stable_agent_identity import agent_host_runtime as agent_host_runtime
 from custom_transport.protocol1.host_partitions import (
@@ -1136,7 +1137,13 @@ class AgentProcessHost:
                     raise
                 self.logger.warning("An agent host step was interrupted; trying again. "
                                     "event=agent_host_step_interrupted runtime=%s step=%s", self.profile.runtime, what)
-            except Exception:
+            except Exception as error:
+                reraise_if_cancelling(
+                    error,
+                    logger=self.logger,
+                    event="agent_host_step_cancelled_with_error",
+                    context=f"runtime={self.profile.runtime} step={what}",
+                )
                 self.logger.exception("An agent host step failed; trying again. "
                                       "event=agent_host_step_failed runtime=%s step=%s", self.profile.runtime, what)
             delay = RETRY_SECONDS[min(attempt, len(RETRY_SECONDS) - 1)]

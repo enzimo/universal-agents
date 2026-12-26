@@ -9,6 +9,13 @@ const UI_DIR = path.resolve(TESTS_DIR, "..");
 const REPO_ROOT = path.resolve(UI_DIR, "..");
 
 const WORKSPACE_CSS_PATH = path.join(UI_DIR, "src", "styles", "workspace.css");
+const ONBOARDING_CSS_PATH = path.join(
+  REPO_ROOT,
+  "assistant_gateway",
+  "onboarding_web",
+  "assets",
+  "styles.css",
+);
 const VL_CSS_PATH = path.join(REPO_ROOT, "visual_language", "visual_language.css");
 const REGISTRY_PATH = path.join(REPO_ROOT, "visual_language", "registry.json");
 
@@ -445,6 +452,31 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
   assert.equal(chipsDecls.padding, "4px", "F5: .kb-ask-chips must leave room for focus outlines");
   assert.equal(chipsDecls.margin, "-4px", "F5: .kb-ask-chips must offset focus padding cleanly");
 
+  // #382 (C03): Circular info button + frosted section-context popup bounded inside Ask window.
+  const infoBtnDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-info-btn", ".kb-ask-info-btn").body,
+  );
+  assert.equal(infoBtnDecls["border-radius"], "50%");
+  assert.equal(infoBtnDecls.background, "var(--kb-surface)");
+  assert.equal(infoBtnDecls.color, "var(--kb-ink)");
+
+  const infoPopoverDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-section-info-popover", ".kb-ask-section-info-popover").body,
+  );
+  assert.equal(infoPopoverDecls.position, "absolute");
+  assert.equal(infoPopoverDecls["overflow-y"], "auto");
+  assert.ok(infoPopoverDecls["max-height"]?.includes("calc(100%"), "C03: popover must clamp height inside Ask window");
+  assert.ok(infoPopoverDecls["backdrop-filter"]?.includes("blur("), "#382: popover must use frosted backdrop-filter");
+  const hcInfoPopoverDecls = extractDeclarations(
+    findBlock(
+      blocks,
+      b => b.selector === ':root[data-vl-contrast="high"] .kb-ask-section-info-popover',
+      "high-contrast section info popover",
+    ).body,
+  );
+  assert.equal(hcInfoPopoverDecls.background, "var(--kb-surface)");
+  assert.equal(hcInfoPopoverDecls["backdrop-filter"], "none");
+
   const vlCompDecls = extractDeclarations(
     findBlock(
       blocks,
@@ -750,4 +782,260 @@ test("visual_language.css passes WCAG AA (4.5:1) across all 11 styles x 13 accen
       }
     }
   }
+});
+
+test("#381 (C04/C05/C13/C15/C16): zero disabled button styles rely on lowered opacity (< 1) and final disabled rules meet WCAG AA/AAA", () => {
+  const wsBlocks = parseRuleBlocks(fs.readFileSync(WORKSPACE_CSS_PATH, "utf8"));
+  const obBlocks = parseRuleBlocks(fs.readFileSync(ONBOARDING_CSS_PATH, "utf8"));
+  const vlBlocks = parseRuleBlocks(fs.readFileSync(VL_CSS_PATH, "utf8"));
+
+  // Non-button disabled/locked rules explicitly audited and out of scope for disabled buttons.
+  const ALLOWED_NON_BUTTON_DISABLED_SELECTORS = [
+    ".single-range:disabled",
+    ".toggle input:disabled + span",
+    ".agent-row.is-locked .toggle",
+  ];
+
+  // Split selector lists at top-level commas (outside parentheses) so allow-list checks apply per selector (C15).
+  function splitSelectors(selectorText) {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let idx = 0; idx < selectorText.length; idx += 1) {
+      const ch = selectorText[idx];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      else if (ch === "," && depth === 0) {
+        parts.push(selectorText.slice(start, idx).trim());
+        start = idx + 1;
+      }
+    }
+    parts.push(selectorText.slice(start).trim());
+    return parts.filter(Boolean);
+  }
+
+  function resolveTokenValue(rawValue, tokens) {
+    let value = String(rawValue || "").trim();
+    for (let guard = 0; guard < 5; guard += 1) {
+      const m = value.match(/^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*([^)]+))?\s*\)$/i);
+      if (!m) break;
+      const resolved = tokens[m[1]];
+      if (resolved !== undefined) {
+        value = resolved.trim();
+      } else if (m[2] !== undefined) {
+        value = m[2].trim();
+      } else {
+        break;
+      }
+    }
+    return value;
+  }
+
+  function assertNoFadedDisabledButtons(blocks, fileLabel) {
+    for (const block of blocks) {
+      const decls = extractDeclarations(block.body);
+      if (decls.opacity === undefined) continue;
+      const num = Number(decls.opacity);
+      if (Number.isFinite(num) && num >= 1) continue;
+      for (const singleSel of splitSelectors(block.selector)) {
+        if (
+          !singleSel.includes(":disabled") &&
+          !singleSel.includes("[disabled]") &&
+          !singleSel.includes('aria-disabled="true"') &&
+          !singleSel.includes(".is-locked") &&
+          !singleSel.includes("is-action-pending") &&
+          !singleSel.includes("channel-item.is-unavailable")
+        ) {
+          continue;
+        }
+        if (ALLOWED_NON_BUTTON_DISABLED_SELECTORS.some(allowed => singleSel.includes(allowed))) {
+          continue;
+        }
+        assert.fail(
+          `${fileLabel} disabled button selector '${singleSel}' must not lower opacity (got opacity: ${decls.opacity})`,
+        );
+      }
+    }
+  }
+
+  assertNoFadedDisabledButtons(wsBlocks, "workspace.css");
+  assertNoFadedDisabledButtons(obBlocks, "onboarding styles.css");
+  assertNoFadedDisabledButtons(vlBlocks, "visual_language.css");
+
+  // workspace.css disabled buttons use full-opacity outlined tokens (AA in light/dark, AAA in HC).
+  const kbBtnDisabled = extractDeclarations(
+    findBlock(
+      wsBlocks,
+      b =>
+        b.selector.includes(".kb-btn:disabled") &&
+        b.selector.includes(".kb-btn-primary:disabled") &&
+        b.selector.includes(".kb-btn-danger:disabled") &&
+        !b.selector.includes("[data-vl-style]"),
+      "workspace.css .kb-btn:disabled",
+    ).body,
+  );
+  assert.equal(kbBtnDisabled.opacity, "1");
+  assert.equal(kbBtnDisabled.background, "var(--kb-surface)");
+  assert.equal(kbBtnDisabled.color, "var(--kb-ink-muted)");
+  assert.equal(kbBtnDisabled["border-color"], "var(--kb-border-strong)");
+
+  const vlCanvasBtnDisabled = extractDeclarations(
+    findBlock(
+      wsBlocks,
+      b => b.selector.includes(".kb-canvas[data-vl-style] .kb-btn-primary:disabled"),
+      "workspace.css [data-vl-style] .kb-btn-primary:disabled",
+    ).body,
+  );
+  assert.equal(vlCanvasBtnDisabled.opacity, "1");
+  assert.equal(vlCanvasBtnDisabled.background, "var(--vl-surface)");
+  assert.equal(vlCanvasBtnDisabled.color, "var(--vl-muted)");
+
+  // C13 + PR-6: Locked /knowledge preference switch uses full opacity (1) with muted strong text and non-accent outlined track.
+  const lockedSwitchRoot = extractDeclarations(
+    findBlock(
+      wsBlocks,
+      b =>
+        b.selector.includes(".kb-pref-switch:disabled") &&
+        b.selector.includes('.kb-pref-switch[aria-disabled="true"]') &&
+        b.selector.includes(".kb-pref-switch.is-locked") &&
+        !b.selector.includes(".kb-pref-switch-copy") &&
+        !b.selector.includes(".kb-pref-switch-track"),
+      "workspace.css locked pref switch root",
+    ).body,
+  );
+  assert.equal(lockedSwitchRoot.opacity, "1");
+
+  const lockedSwitchTrack = extractDeclarations(
+    findBlock(
+      wsBlocks,
+      b => b.selector.includes(".kb-pref-switch.is-locked .kb-pref-switch-track") && !b.selector.includes("::after"),
+      "workspace.css locked pref switch track",
+    ).body,
+  );
+  assert.equal(lockedSwitchTrack.background, "var(--kb-surface)");
+
+  // visual_language.css button:disabled uses full opacity with --vl-muted on --vl-surface.
+  const vlBtnDisabled = extractDeclarations(
+    findBlock(vlBlocks, b => b.selector === "html[data-vl-style] button:disabled", "visual_language button:disabled").body,
+  );
+  assert.equal(vlBtnDisabled.opacity, "1");
+  assert.equal(vlBtnDisabled.background, "var(--vl-surface)");
+  assert.equal(vlBtnDisabled.color, "var(--vl-muted)");
+
+  // C15: Read actual declarations from onboarding styles.css final unified light & dark disabled blocks,
+  // resolve var(...) against :root tokens, and assert computed WCAG AA contrast directly.
+  const obLightTokens = extractCustomProps(
+    findBlock(obBlocks, b => b.media === null && b.selector === ":root", "onboarding styles.css :root").body,
+  );
+  const obDarkTokens = {
+    ...obLightTokens,
+    ...extractCustomProps(
+      findBlock(obBlocks, b => b.media === null && b.selector === ':root[data-color-mode="dark"]', "onboarding styles.css dark :root").body,
+    ),
+  };
+
+  const unifiedLightDisabled = extractDeclarations(
+    findBlock(
+      obBlocks,
+      b =>
+        !b.selector.startsWith(':root[data-color-mode="dark"]') &&
+        b.selector.includes(".button.primary:not(.is-refreshing)") &&
+        b.selector.includes(".send-icon-button") &&
+        b.selector.includes(":disabled"),
+      "onboarding unified light disabled buttons",
+    ).body,
+  );
+  assert.equal(unifiedLightDisabled.opacity, "1");
+  assert.ok(unifiedLightDisabled["border-color"], "Light disabled buttons must declare border-color");
+  const lightDisabledBg = parseCssColor(
+    resolveTokenValue(unifiedLightDisabled.background, obLightTokens),
+    [255, 255, 255],
+  );
+  const lightDisabledFg = parseCssColor(
+    resolveTokenValue(unifiedLightDisabled.color, obLightTokens),
+    lightDisabledBg,
+  );
+  const lightRatio = contrastRatio(lightDisabledFg, lightDisabledBg);
+  assert.ok(
+    lightRatio >= WCAG_AA_TEXT,
+    `onboarding styles.css light disabled button rule contrast ${lightRatio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+  );
+
+  const unifiedDarkDisabled = extractDeclarations(
+    findBlock(
+      obBlocks,
+      b =>
+        b.selector.startsWith(':root[data-color-mode="dark"]') &&
+        b.selector.includes(".button.primary:not(.is-refreshing)") &&
+        b.selector.includes(".send-icon-button") &&
+        b.selector.includes(":disabled"),
+      "onboarding unified dark disabled buttons",
+    ).body,
+  );
+  assert.equal(unifiedDarkDisabled.opacity, "1");
+  assert.ok(unifiedDarkDisabled["border-color"], "Dark disabled buttons must declare border-color");
+  const darkDisabledBg = parseCssColor(
+    resolveTokenValue(unifiedDarkDisabled.background, obDarkTokens),
+    [11, 21, 27],
+  );
+  const darkDisabledFg = parseCssColor(
+    resolveTokenValue(unifiedDarkDisabled.color, obDarkTokens),
+    darkDisabledBg,
+  );
+  const darkRatio = contrastRatio(darkDisabledFg, darkDisabledBg);
+  assert.ok(
+    darkRatio >= WCAG_AA_TEXT,
+    `onboarding styles.css dark disabled button rule contrast ${darkRatio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+  );
+
+  // C13 + C15: Verify step-button locked/disabled, channel-item.is-unavailable + channel-title:disabled, and thread-ref-chip-remove:disabled rules directly.
+  const lightStepDisabled = extractDeclarations(
+    findBlock(obBlocks, b => b.selector === ".step-button.is-locked, .step-button:disabled", "light .step-button:disabled").body,
+  );
+  assert.equal(lightStepDisabled.opacity, "1");
+  assert.equal(lightStepDisabled.background, "transparent");
+  const lightStepFg = parseCssColor(resolveTokenValue(lightStepDisabled.color, obLightTokens), [246, 254, 251]);
+  assert.ok(contrastRatio(lightStepFg, [246, 254, 251]) >= WCAG_AA_TEXT);
+
+  const channelUnavailable = extractDeclarations(
+    findBlock(obBlocks, b => b.selector === ".channel-item.is-unavailable", ".channel-item.is-unavailable").body,
+  );
+  assert.equal(channelUnavailable.opacity, "1");
+  const channelUnavailableBg = parseCssColor(
+    resolveTokenValue(channelUnavailable.background, obLightTokens),
+    [255, 255, 255],
+  );
+  const channelTitleDisabled = extractDeclarations(
+    findBlock(obBlocks, b => b.selector.includes(".channel-title:disabled") && !b.selector.includes("dark"), ".channel-title:disabled").body,
+  );
+  assert.equal(channelTitleDisabled.opacity, "1");
+  const channelTitleFg = parseCssColor(resolveTokenValue(channelTitleDisabled.color, obLightTokens), channelUnavailableBg);
+  assert.ok(contrastRatio(channelTitleFg, channelUnavailableBg) >= WCAG_AA_TEXT);
+
+  const threadRefRemoveLight = extractDeclarations(
+    findBlock(
+      obBlocks,
+      b => b.selector.includes(".thread-ref-chip-remove:disabled") && !b.selector.includes("dark"),
+      "light .thread-ref-chip-remove:disabled",
+    ).body,
+  );
+  assert.equal(threadRefRemoveLight.opacity, "1");
+  const threadRefRemoveDark = extractDeclarations(
+    findBlock(
+      obBlocks,
+      b => b.selector.includes(".thread-ref-chip-remove:disabled") && b.selector.includes("dark"),
+      "dark .thread-ref-chip-remove:disabled",
+    ).body,
+  );
+  assert.equal(threadRefRemoveDark.opacity, "1");
+
+  const refreshingRule = extractDeclarations(
+    findBlock(
+      obBlocks,
+      b => b.selector.includes(".button.is-refreshing:disabled"),
+      ".button.is-refreshing:disabled",
+    ).body,
+  );
+  assert.equal(refreshingRule.color, "transparent");
+  assert.equal(refreshingRule.opacity, "1");
 });

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import DOMPurify from "dompurify";
 import {
   NOT_REGISTERED_MESSAGE,
   PERSON_CHANGED_MESSAGE,
@@ -28,6 +29,7 @@ import {
 } from "./workspace/preferences.mjs";
 import { handleWorkspaceKeydown } from "./workspace/shortcuts.mjs";
 import { formatRefusalMessage } from "./workspace/proposals.mjs";
+import { canMoveFocusFrom } from "./workspace/focus.mjs";
 import {
   buildKnowledgeViewPayload,
   collectVisibleBlocksInSection,
@@ -51,7 +53,29 @@ import { PageEditorShell } from "./components/PageEditorShell.jsx";
 import { PreferencesPopover } from "./components/PreferencesPopover.jsx";
 import { QuietMarkdownEditor } from "./editor/QuietMarkdownEditor.jsx";
 
-export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {}) {
+function pageMatchesSlug(pageObj, expectedSpace, expectedSlug) {
+  if (!pageObj || pageObj.space !== expectedSpace) return false;
+  if (pageObj.page === expectedSlug) return true;
+  const redirectedFrom = String(pageObj.redirected_from || "").trim();
+  return Boolean(
+    redirectedFrom &&
+      (redirectedFrom === expectedSlug || redirectedFrom === `${expectedSpace}/${expectedSlug}`),
+  );
+}
+
+function preserveRedirectedFrom(nextPage, previousPage) {
+  if (!nextPage) return nextPage;
+  if (!nextPage.redirected_from && previousPage?.redirected_from) {
+    return { ...nextPage, redirected_from: previousPage.redirected_from };
+  }
+  return nextPage;
+}
+
+export function KnowledgeApp({
+  VisualEditorComponent = QuietMarkdownEditor,
+  apiClient: providedApiClient = null,
+  dompurify = DOMPurify,
+} = {}) {
   const [prefs, setPrefs] = useState(() => applyPreferencesToDocument(loadPreferences()));
   const [bootState, setBootState] = useState({ status: "loading", session: null, error: "" });
   const [sessionBanner, setSessionBanner] = useState(null);
@@ -119,6 +143,14 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const previewCacheRef = useRef(new Map());
   const canvasRef = useRef(null);
   const articleBodyRef = useRef(null);
+  const articleTitleRef = useRef(null);
+  const missingPageTitleRef = useRef(null);
+  const pageErrorRetryRef = useRef(null);
+  const loadInFlightRef = useRef(false);
+  const skipNextArticleLoadKeyRef = useRef("");
+  const pendingTitleFocusTargetRef = useRef(null);
+  const pendingStatusErrorFocusRef = useRef(null);
+  const [titleFocusTick, setTitleFocusTick] = useState(0);
   const pendingFragmentRef = useRef("");
   const flashTimerRef = useRef(null);
   const flashTargetRef = useRef(null);
@@ -136,11 +168,16 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     revision: initialLoc.revision,
   });
   activeNavRef.current = { view, space, slug: selectedSlug, revision: selectedRevision };
+  const articleStateRef = useRef({ page: null, pageError: "", pageNotFound: false });
+  articleStateRef.current = { page, pageError, pageNotFound };
   const latestActionRef = useRef(0);
 
   const markNavigation = useCallback(nextNav => {
     latestActionRef.current += 1;
     activeNavRef.current = nextNav;
+    skipNextArticleLoadKeyRef.current = "";
+    pendingTitleFocusTargetRef.current = null;
+    pendingStatusErrorFocusRef.current = null;
     setActionBusy(false);
   }, []);
 
@@ -171,6 +208,9 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       // proposal lists, or background timers survive an account switch (C69, C72).
       latestActionRef.current += 1;
       activeNavRef.current = { view: "none", space: "", slug: "", revision: null };
+      pendingTitleFocusTargetRef.current = null;
+      pendingStatusErrorFocusRef.current = null;
+      loadInFlightRef.current = false;
       subModeRef.current = "read";
       previewCacheRef.current.clear();
       editorDirtyRef.current = false;
@@ -217,11 +257,12 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
 
   const apiClient = useMemo(
     () =>
+      providedApiClient ||
       createKnowledgeApiClient({
         onUnauthorized: handleUnauthorized,
         onSessionRestored: handleSessionRestored,
       }),
-    [handleUnauthorized, handleSessionRestored],
+    [providedApiClient, handleUnauthorized, handleSessionRestored],
   );
 
   // Sync preferences to DOM + localStorage
@@ -708,9 +749,23 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
 
   // Load current article (subMode intentionally excluded so entering Edit never refetches and flips isDirty, F6).
   useEffect(() => {
-    if (bootState.status !== "ready" || view !== "article") return undefined;
-    if (subModeRef.current === "create") return undefined;
+    if (bootState.status !== "ready" || view !== "article") {
+      loadInFlightRef.current = false;
+      return undefined;
+    }
+    if (subModeRef.current === "create") {
+      loadInFlightRef.current = false;
+      return undefined;
+    }
+    const loadKey = `${space}/${selectedSlug}/${selectedRevision ?? "null"}`;
+    if (skipNextArticleLoadKeyRef.current === loadKey) {
+      skipNextArticleLoadKeyRef.current = "";
+      loadInFlightRef.current = false;
+      setLoadingPage(false);
+      return undefined;
+    }
     const ac = new AbortController();
+    loadInFlightRef.current = true;
     setLoadingPage(true);
     setPageError("");
     setPageNotFound(false);
@@ -734,10 +789,85 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         }
       })
       .finally(() => {
-        if (!ac.signal.aborted) setLoadingPage(false);
+        if (!ac.signal.aborted) {
+          loadInFlightRef.current = false;
+          setLoadingPage(false);
+        }
       });
-    return () => ac.abort();
+    return () => {
+      ac.abort();
+      loadInFlightRef.current = false;
+    };
   }, [bootState.status, apiClient, view, space, selectedSlug, selectedRevision, pageTick]);
+
+  // Deferred post-load keyboard focus onto the newly loaded article heading (#374, C01, C02).
+  // Declared after the article-load effect so loadInFlightRef is already set synchronously
+  // whenever this commit starts a fetch (e.g., returning from Wiki health or switching revisions).
+  useEffect(() => {
+    const pending = pendingTitleFocusTargetRef.current;
+    if (!pending) return;
+    if (pending.navId !== latestActionRef.current) {
+      pendingTitleFocusTargetRef.current = null;
+      return;
+    }
+    if (loadInFlightRef.current || loadingPage) {
+      return;
+    }
+    if (pageNotFound) {
+      pendingTitleFocusTargetRef.current = null;
+      if (pending.focusMissingOnNotFound && canMoveFocusFrom(pending.allowedOrigins)) {
+        missingPageTitleRef.current?.focus?.();
+      }
+      return;
+    }
+    if (pageError || view !== "article" || subMode !== "read") {
+      pendingTitleFocusTargetRef.current = null;
+      return;
+    }
+    if (!pageMatchesSlug(page, pending.space, pending.slug)) {
+      return;
+    }
+    const shownRev = Number(page.shown_revision || page.revision || 0);
+    const currentRev = Number(page.revision || 0);
+    const revisionMatches =
+      pending.revision === null
+        ? shownRev === currentRev
+        : shownRev === Number(pending.revision);
+    if (!revisionMatches) {
+      return;
+    }
+    pendingTitleFocusTargetRef.current = null;
+    if (canMoveFocusFrom(pending.allowedOrigins)) {
+      articleTitleRef.current?.focus?.();
+    }
+  }, [
+    view,
+    subMode,
+    loadingPage,
+    pageError,
+    pageNotFound,
+    page?.space,
+    page?.page,
+    page?.redirected_from,
+    page?.revision,
+    page?.shown_revision,
+    titleFocusTick,
+  ]);
+
+  // Move focus to the error banner's Retry button when Archive/Restore or Retry fails (#368, C02, C07).
+  useEffect(() => {
+    const pending = pendingStatusErrorFocusRef.current;
+    if (!pending) return;
+    if (loadInFlightRef.current || loadingPage || actionBusy) return;
+    if (pending.actionId !== latestActionRef.current || !pageError) {
+      pendingStatusErrorFocusRef.current = null;
+      return;
+    }
+    pendingStatusErrorFocusRef.current = null;
+    if (canMoveFocusFrom()) {
+      pageErrorRetryRef.current?.focus?.();
+    }
+  }, [pageError, loadingPage, actionBusy, pageTick]);
 
   const headings = useMemo(() => {
     if (view !== "article" || subMode !== "read" || !page?.body) return [];
@@ -768,20 +898,43 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   }, [headings, page?.space, page?.page, page?.revision, page?.shown_revision]);
 
   const openPage = useCallback(
-    (targetSpace, targetSlug, revision = null) => {
+    (targetSpace, targetSlug, revision = null, { focusTitle = false, focusOrigin = null } = {}) => {
       if (!confirmDiscardDraft()) return;
       const nextSpace = targetSpace === "personal" ? "personal" : "team";
       const nextSlug = String(targetSlug || "home").trim() || "home";
       const wasCreate = subModeRef.current === "create";
+      const prevNav = activeNavRef.current;
+      const sameTarget =
+        prevNav.view === "article" &&
+        prevNav.space === nextSpace &&
+        prevNav.slug === nextSlug &&
+        (prevNav.revision ?? null) === (revision ?? null);
+      const needsRetryAfterFailure =
+        sameTarget &&
+        Boolean(
+          articleStateRef.current.pageError ||
+            articleStateRef.current.pageNotFound ||
+            !articleStateRef.current.page,
+        );
       subModeRef.current = "read";
       markNavigation({ view: "article", space: nextSpace, slug: nextSlug, revision });
+      if (focusTitle) {
+        pendingTitleFocusTargetRef.current = {
+          space: nextSpace,
+          slug: nextSlug,
+          revision,
+          navId: latestActionRef.current,
+          allowedOrigins: focusOrigin ? [focusOrigin] : [],
+        };
+        setTitleFocusTick(t => t + 1);
+      }
       setView("article");
       setSpace(nextSpace);
       setSelectedSlug(nextSlug);
       setSelectedRevision(revision);
       setSubMode("read");
       setStatusNotice("");
-      if (wasCreate) setPageTick(t => t + 1);
+      if (wasCreate || needsRetryAfterFailure) setPageTick(t => t + 1);
       pushUrl({ view: "article", space: nextSpace, page: nextSlug, revision });
     },
     [pushUrl, confirmDiscardDraft, markNavigation],
@@ -838,26 +991,40 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     if (!page) return;
     const targetSpace = page.space;
     const targetSlug = page.page;
+    const requestedSlug = activeNavRef.current.slug;
     const targetTitle = page.title;
+    const startedRevision = activeNavRef.current.revision ?? null;
     const actionId = ++latestActionRef.current;
     setActionBusy(true);
     setPageError("");
+    setStatusNotice("");
     try {
       const res = await apiClient.archivePage(targetSpace, targetSlug, {
         base_revision: page.revision,
       });
       setListTick(t => t + 1);
-      if (!isSameActiveArticle(targetSpace, targetSlug)) return;
-      if (res?.page) setPage(res.page);
+      if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
+      if (res?.page) {
+        setPage(preserveRedirectedFrom(res.page, page));
+      }
+      if (startedRevision !== null && (activeNavRef.current.revision ?? null) !== null) {
+        skipNextArticleLoadKeyRef.current = `${targetSpace}/${requestedSlug}/null`;
+        setSelectedRevision(null);
+        pushUrl(
+          { view: "article", space: targetSpace, page: requestedSlug, revision: null },
+          { replace: true },
+        );
+      }
       setStatusNotice(`Archived "${targetTitle}".`);
     } catch (err) {
-      if (isSameActiveArticle(targetSpace, targetSlug)) {
+      if (isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) {
+        pendingStatusErrorFocusRef.current = { actionId };
         setPageError(formatRefusalMessage(err, "The page was not archived."));
       }
     } finally {
       if (latestActionRef.current === actionId) setActionBusy(false);
     }
-  }, [apiClient, page, isSameActiveArticle]);
+  }, [apiClient, page, pushUrl, isSameActiveArticle]);
 
   const handleRestore = useCallback(async () => {
     if (!page) return;
@@ -866,10 +1033,13 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     if (isHistorical) return;
     const targetSpace = page.space;
     const targetSlug = page.page;
+    const requestedSlug = activeNavRef.current.slug;
     const targetTitle = page.title;
+    const startedRevision = activeNavRef.current.revision ?? null;
     const actionId = ++latestActionRef.current;
     setActionBusy(true);
     setPageError("");
+    setStatusNotice("");
     try {
       const res = await apiClient.savePage(targetSpace, targetSlug, {
         title: page.title,
@@ -879,44 +1049,63 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         base_revision: page.revision,
       });
       setListTick(t => t + 1);
-      if (!isSameActiveArticle(targetSpace, targetSlug)) return;
-      if (res?.page) setPage(res.page);
+      if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
+      if (res?.page) {
+        setPage(preserveRedirectedFrom(res.page, page));
+      }
+      if (startedRevision !== null && (activeNavRef.current.revision ?? null) !== null) {
+        skipNextArticleLoadKeyRef.current = `${targetSpace}/${requestedSlug}/null`;
+        setSelectedRevision(null);
+        pushUrl(
+          { view: "article", space: targetSpace, page: requestedSlug, revision: null },
+          { replace: true },
+        );
+      }
       setDirStatus("active");
       setStatusNotice(`Restored "${targetTitle}".`);
     } catch (err) {
-      if (isSameActiveArticle(targetSpace, targetSlug)) {
+      if (isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) {
+        pendingStatusErrorFocusRef.current = { actionId };
         setPageError(formatRefusalMessage(err, "The page was not restored."));
       }
     } finally {
       if (latestActionRef.current === actionId) setActionBusy(false);
     }
-  }, [apiClient, page, isSameActiveArticle]);
+  }, [apiClient, page, pushUrl, isSameActiveArticle]);
 
   const handleRevert = useCallback(
     async targetRevision => {
       if (!page) return;
       const targetSpace = page.space;
       const targetSlug = page.page;
+      const requestedSlug = activeNavRef.current.slug;
       const startedRevision = activeNavRef.current.revision ?? null;
       const actionId = ++latestActionRef.current;
       setActionBusy(true);
       setPageError("");
+      setStatusNotice("");
       try {
         const res = await apiClient.revertPage(targetSpace, targetSlug, {
           revision: targetRevision,
           base_revision: page.revision,
         });
         setListTick(t => t + 1);
-        if (!isSameActiveArticle(targetSpace, targetSlug, startedRevision)) return;
-        const nextPage = res?.page || page;
+        if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
+        const nextPage = preserveRedirectedFrom(res?.page || page, page);
         setPage(nextPage);
+        if (startedRevision !== null && (activeNavRef.current.revision ?? null) !== null) {
+          skipNextArticleLoadKeyRef.current = `${targetSpace}/${requestedSlug}/null`;
+        }
         setSelectedRevision(null);
         subModeRef.current = "read";
         setSubMode("read");
-        pushUrl({ view: "article", space: nextPage.space, page: nextPage.page, revision: null }, { replace: true });
+        pushUrl(
+          { view: "article", space: targetSpace, page: requestedSlug, revision: null },
+          { replace: true },
+        );
         setStatusNotice(`Reverted "${nextPage.title}" to revision r${targetRevision}.`);
       } catch (err) {
-        if (isSameActiveArticle(targetSpace, targetSlug, startedRevision)) {
+        if (isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) {
           setPageError(formatRefusalMessage(err, "The page was not reverted."));
         }
       } finally {
@@ -1005,6 +1194,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
 
       const targetSpace = page.space;
       const targetSlug = page.page;
+      const requestedSlug = activeNavRef.current.slug;
       let updatedBody;
       try {
         updatedBody = rewriteDesignFrontMatter(page.body || "", nextDesignOrNull);
@@ -1035,10 +1225,11 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           confirm_review: confirmReview,
         });
         setListTick(t => t + 1);
-        if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+        if (!isSameActiveArticle(targetSpace, requestedSlug)) return;
         if (res?.page) {
-          setPage(res.page);
-          previewCacheRef.current.set(`${res.page.space}/${res.page.page}`, res.page);
+          const nextPage = preserveRedirectedFrom(res.page, page);
+          setPage(nextPage);
+          previewCacheRef.current.set(`${nextPage.space}/${nextPage.page}`, nextPage);
         }
         if (nextDesignOrNull === null) {
           setDesignOpen(false);
@@ -1046,7 +1237,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         }
         showToast(nextDesignOrNull ? "Saved page design." : "Cleared page design.");
       } catch (err) {
-        if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+        if (!isSameActiveArticle(targetSpace, requestedSlug)) return;
         const code = String(err?.code || "");
         const flags = err?.payload?.review_flags || err?.payload?.sensitive_flags || [];
         setDesignError(formatRefusalMessage(err, "The page design was not saved."));
@@ -1080,9 +1271,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     !loadingPage &&
     !pageError &&
     !pageNotFound &&
-    Boolean(page) &&
-    page.space === space &&
-    page.page === selectedSlug;
+    pageMatchesSlug(page, space, selectedSlug);
   const designPanelOpen = activeArticleRead && designOpen && !pageIsSavedAsk;
   const askIsOpen = askMode === "open";
   const askIsDocked = askIsOpen && askDocked;
@@ -1282,11 +1471,19 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             </div>
           ) : null}
 
-          {statusNotice ? (
-            <div className="kb-banner kb-banner-ok" role="status">
-              <span>{statusNotice}</span>
-            </div>
-          ) : null}
+          <div
+            className="kb-status-live"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid="workspace-status-live"
+          >
+            {statusNotice ? (
+              <div className="kb-banner kb-banner-ok" data-testid="status-notice-banner">
+                <span>{statusNotice}</span>
+              </div>
+            ) : null}
+          </div>
 
           {view === "health" ? (
             <WikiHealthView
@@ -1360,22 +1557,51 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
                 subModeRef.current = "read";
                 setSubMode("read");
               }}
-              onOpenRevision={rev => openPage(page.space, page.page, rev)}
+              onOpenRevision={rev =>
+                openPage(
+                  page.space,
+                  page.page,
+                  Number(rev) === Number(page.revision) ? null : rev,
+                )
+              }
               onRevert={handleRevert}
               actionBusy={actionBusy}
             />
           ) : loadingPage ? (
             <p className="kb-brand-sub">Loading article…</p>
           ) : pageError ? (
-            <div className="kb-banner kb-banner-error" role="alert">
+            <div className="kb-banner kb-banner-error" role="alert" data-testid="page-error-banner">
               <span>{pageError}</span>
-              <button type="button" className="kb-btn kb-btn-sm" onClick={() => setPageTick(t => t + 1)}>
+              <button
+                ref={pageErrorRetryRef}
+                type="button"
+                className="kb-btn kb-btn-sm"
+                data-testid="page-error-retry-btn"
+                onClick={() => {
+                  const navId = latestActionRef.current;
+                  pendingTitleFocusTargetRef.current = {
+                    space,
+                    slug: selectedSlug,
+                    revision: selectedRevision,
+                    navId,
+                    focusMissingOnNotFound: true,
+                    allowedOrigins: pageErrorRetryRef.current ? [pageErrorRetryRef.current] : [],
+                  };
+                  pendingStatusErrorFocusRef.current = { actionId: navId };
+                  setPageTick(t => t + 1);
+                }}
+              >
                 Retry
               </button>
             </div>
           ) : pageNotFound ? (
             <div className="kb-card" data-testid="missing-page-card">
-              <h1 style={{ marginTop: 0, fontSize: "1.45rem" }}>
+              <h1
+                ref={missingPageTitleRef}
+                tabIndex={-1}
+                data-testid="missing-page-title"
+                style={{ marginTop: 0, fontSize: "1.45rem" }}
+              >
                 {selectedSlug === "home"
                   ? `No ${space === "personal" ? "Personal" : "Team"} Home page yet`
                   : `Page "${selectedSlug}" does not exist yet`}
@@ -1397,7 +1623,9 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           ) : (
             <ArticleReader
               page={page}
+              titleRef={articleTitleRef}
               theme={mermaidTheme}
+              dompurify={dompurify}
               colorMode={colorMode}
               effectiveDesign={effectiveDesign}
               designOpen={designPanelOpen}
@@ -1439,17 +1667,19 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               onArchive={handleArchive}
               onRestore={handleRestore}
               onRevertToShown={handleRevert}
-              onRefresh={() => setPageTick(t => t + 1)}
+              onRefresh={() => {
+                setStatusNotice("");
+                setPageTick(t => t + 1);
+              }}
               onOpenProposals={() => handleSelectView("proposals")}
               onNoteAdded={updated => {
-                if (
-                  updated &&
-                  activeNavRef.current.view === "article" &&
-                  activeNavRef.current.space === updated.space &&
-                  activeNavRef.current.slug === updated.page
-                ) {
-                  setPage(updated);
-                }
+                if (!updated || activeNavRef.current.view !== "article") return;
+                const navSpace = activeNavRef.current.space;
+                const navSlug = activeNavRef.current.slug;
+                setPage(prev => {
+                  const nextPage = preserveRedirectedFrom(updated, prev);
+                  return pageMatchesSlug(nextPage, navSpace, navSlug) ? nextPage : prev;
+                });
               }}
               actionBusy={actionBusy}
             />
@@ -1558,9 +1788,9 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           syncSelectionHighlight(null);
         }}
         onNavigateCitation={handleNavigateCitation}
-        onOpenPage={(s, slug, rev = null, fragment = "") => {
+        onOpenPage={(s, slug, rev = null, fragment = "", options = {}) => {
           pendingFragmentRef.current = fragment || "";
-          openPage(s, slug, rev);
+          openPage(s, slug, rev, options);
         }}
         onOpenProposals={() => handleSelectView("proposals")}
         onSavedConversation={() => setListTick(t => t + 1)}
@@ -1574,6 +1804,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             })
             .catch(() => {});
         }}
+        dompurify={dompurify}
       />
 
       {toastMessage ? (

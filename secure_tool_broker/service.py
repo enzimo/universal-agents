@@ -1675,7 +1675,7 @@ class SecureToolBrokerService:
             conversation_id=str(context_payload.get("conversation_id") or "") or None,
             canonical_user_id=str(context_payload.get("canonical_user_id") or "")
             or None,
-            team_id=str(context_payload.get("team_id") or "") or None,
+            team_id=_auth_session_team(context_payload, self._access_gate.team_id),
             principal_type=str(context_payload.get("principal_type") or "") or None,
             reason="gateway credential collection",
         )

@@ -228,7 +228,7 @@ textarea {
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
-  color: var(--muted);
+  color: var(--ink);
   cursor: pointer;
   padding: 9px 8px;
   text-align: left;
@@ -243,9 +243,11 @@ textarea {
 
 .step-button.is-locked,
 .step-button:disabled {
-  color: rgba(51, 73, 66, 0.46);
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
   cursor: not-allowed;
-  opacity: 0.56;
+  opacity: 1;
 }
 
 .step-button.is-locked:hover,
@@ -253,7 +255,8 @@ textarea {
 .step-button:disabled:hover,
 .step-button:disabled:focus-visible {
   border-color: transparent;
-  color: rgba(51, 73, 66, 0.46);
+  background: transparent;
+  color: var(--muted);
   outline: none;
 }
 
@@ -282,8 +285,9 @@ textarea {
 
 .step-button.is-locked .step-index,
 .step-button:disabled .step-index {
-  background: rgba(71, 85, 105, 0.10);
-  color: rgba(51, 65, 85, 0.48);
+  border: 1px solid rgba(28, 69, 60, 0.24);
+  background: rgba(28, 69, 60, 0.06);
+  color: var(--muted);
 }
 
 .step-label {
@@ -768,8 +772,13 @@ h1 {
   text-align: left;
 }
 
-.channel-title:disabled {
+.channel-title:disabled,
+.channel-title:disabled:hover,
+.channel-title:disabled:focus-visible {
+  color: var(--muted);
   cursor: not-allowed;
+  opacity: 1;
+  outline: none;
 }
 
 .channel-title:focus-visible {
@@ -778,7 +787,10 @@ h1 {
 }
 
 .channel-item.is-unavailable {
-  opacity: 0.58;
+  border-color: rgba(28, 69, 60, 0.24);
+  background: rgba(244, 248, 247, 0.88);
+  color: var(--muted);
+  opacity: 1;
 }
 
 .channel-item.is-unavailable .toggle {
@@ -1230,11 +1242,6 @@ h1 {
   color: var(--green-dark);
 }
 
-.token-icon-button:disabled {
-  cursor: default;
-  opacity: 0.42;
-}
-
 .token-mini-button {
   min-height: 42px;
   border: 1px solid rgba(7, 89, 133, 0.34);
@@ -1245,11 +1252,6 @@ h1 {
   font-size: 0.78rem;
   font-weight: 800;
   padding: 0 10px;
-}
-
-.token-mini-button:disabled {
-  opacity: 0.42;
-  cursor: default;
 }
 
 .generated-token-message {
@@ -2206,14 +2208,6 @@ h1 {
   outline: none;
 }
 
-:root[data-color-mode="dark"] .button.runtime-secondary:disabled,
-:root[data-color-mode="dark"] .token-mini-button:disabled {
-  border-color: #34434a;
-  background: var(--dark-disabled);
-  color: var(--dark-disabled-text);
-  opacity: 1;
-}
-
 :root[data-color-mode="dark"] .channel-item.is-unavailable,
 :root[data-color-mode="dark"] .agent-row.is-locked {
   border-color: #34434a;
@@ -2329,14 +2323,6 @@ h1 {
 
 :root[data-color-mode="dark"] .message-form.is-read-only .message-input {
   color: var(--muted);
-}
-
-:root[data-color-mode="dark"] .message-form.is-read-only .composer-icon-button:disabled,
-:root[data-color-mode="dark"] .message-form.is-read-only .send-icon-button:disabled {
-  background: #10232d;
-  border-color: #264d5d;
-  color: #8aa3ad;
-  opacity: 1;
 }
 
 :root[data-color-mode="dark"] .message-transient-notice {
@@ -2899,13 +2885,6 @@ h1 {
   color: var(--dark-danger-ink);
 }
 
-:root[data-color-mode="dark"] .runtime-control-button:disabled {
-  border-color: #34434a;
-  background: var(--dark-disabled);
-  color: var(--dark-disabled-text);
-  opacity: 1;
-}
-
 :root[data-color-mode="dark"] .runtime-pause-input {
   border-color: var(--dark-border);
   background: var(--dark-pane);
@@ -3357,16 +3336,11 @@ body.is-theme-customizing {
   box-shadow: none;
 }
 
-.button:disabled {
-  opacity: 0.42;
-  cursor: default;
-}
-
 .button.is-action-pending,
 .runtime-control-button.is-action-pending {
   cursor: progress;
   gap: 8px;
-  opacity: 0.82;
+  opacity: 1;
 }
 
 .button.is-action-pending::before,
@@ -3378,7 +3352,7 @@ body.is-theme-customizing {
   border-right-color: transparent;
   border-radius: 999px;
   content: "";
-  opacity: 0.78;
+  opacity: 1;
   animation: ua-standby-spin 850ms linear infinite;
 }
 
@@ -5448,11 +5422,6 @@ body.is-theme-customizing {
   border-color: rgba(185, 28, 28, 0.34);
   background: rgba(254, 242, 242, 0.76);
   color: #991b1b;
-}
-
-.runtime-control-button:disabled {
-  cursor: wait;
-  opacity: 0.58;
 }
 
 .runtime-pause-input {
@@ -9016,15 +8985,6 @@ body.is-theme-customizing {
   cursor: not-allowed;
 }
 
-.message-form.is-read-only .composer-icon-button:disabled,
-.message-form.is-read-only .send-icon-button:disabled {
-  background: rgba(215, 228, 224, 0.9);
-  border-color: rgba(28, 69, 60, 0.2);
-  color: var(--muted);
-  cursor: not-allowed;
-  opacity: 1;
-}
-
 .message-form.is-drag-over,
 .message-form.is-thread-drag-over {
   border-color: rgba(7, 89, 133, 0.58);
@@ -9098,6 +9058,22 @@ body.is-theme-customizing {
 .thread-ref-chip-remove:hover,
 .thread-ref-chip-remove:focus-visible {
   opacity: 1;
+}
+
+.thread-ref-chip-remove:disabled,
+.thread-ref-chip-remove:disabled:hover,
+.thread-ref-chip-remove:disabled:focus-visible {
+  opacity: 1;
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+:root[data-color-mode="dark"] .thread-ref-chip-remove:disabled,
+:root[data-color-mode="dark"] .thread-ref-chip-remove:disabled:hover,
+:root[data-color-mode="dark"] .thread-ref-chip-remove:disabled:focus-visible {
+  opacity: 1;
+  color: var(--dark-disabled-text);
+  cursor: not-allowed;
 }
 
 .thread-reference-picker {
@@ -9253,10 +9229,81 @@ body.is-theme-customizing {
   cursor: pointer;
 }
 
-.composer-icon-button:disabled,
-.send-icon-button:disabled {
-  cursor: default;
-  opacity: 0.48;
+/* Unified outlined full-opacity disabled button styles (#381, C04, C05, C17).
+   Placed after all enabled variant and hover rules so disabled buttons keep
+   WCAG AA contrast in light and dark modes (both at rest and hovered), while
+   excluding .is-refreshing so its transparent-label spinner stays intact. */
+:is(
+  .button:not(.is-refreshing),
+  .button.primary:not(.is-refreshing),
+  .button.secondary:not(.is-refreshing),
+  .button.danger:not(.is-refreshing),
+  .button.launch:not(.is-refreshing),
+  .button.ghost:not(.is-refreshing),
+  .button.runtime-secondary:not(.is-refreshing),
+  .token-icon-button,
+  .token-mini-button,
+  .runtime-control-button,
+  .runtime-control-button.is-danger,
+  .composer-icon-button,
+  .send-icon-button
+):disabled:is(*, :hover, :focus-visible),
+.message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled:is(*, :hover, :focus-visible) {
+  opacity: 1;
+  border-color: rgba(28, 69, 60, 0.30);
+  background: rgba(244, 248, 247, 0.92);
+  color: var(--muted);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+:root[data-color-mode="dark"] :is(
+  .button:not(.is-refreshing),
+  .button.primary:not(.is-refreshing),
+  .button.secondary:not(.is-refreshing),
+  .button.danger:not(.is-refreshing),
+  .button.launch:not(.is-refreshing),
+  .button.ghost:not(.is-refreshing),
+  .button.runtime-secondary:not(.is-refreshing),
+  .token-icon-button,
+  .token-mini-button,
+  .runtime-control-button,
+  .runtime-control-button.is-danger,
+  .composer-icon-button,
+  .send-icon-button
+):disabled:is(*, :hover, :focus-visible),
+:root[data-color-mode="dark"] .message-transient-notice.is-link-card .message-transient-dismiss.button.ghost:not(.is-refreshing):disabled:is(*, :hover, :focus-visible) {
+  opacity: 1;
+  border-color: #34434a;
+  background: var(--dark-disabled);
+  color: var(--dark-disabled-text);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+:root[data-color-mode="dark"] .channel-item.is-unavailable .channel-title:disabled:is(*, :hover, :focus-visible) {
+  color: var(--dark-disabled-text);
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+:is(
+  .button.primary,
+  .button.secondary,
+  .button.danger,
+  .button.ghost,
+  .button,
+  .runtime-control-button
+).is-action-pending:disabled:is(*, :hover, :focus-visible),
+:root[data-color-mode="dark"] :is(
+  .button.primary,
+  .button.secondary,
+  .button.danger,
+  .button.ghost,
+  .button,
+  .runtime-control-button
+).is-action-pending:disabled:is(*, :hover, :focus-visible) {
+  cursor: progress;
 }
 
 /* Send readiness overrides the primary button fill in either theme (never when disabled/read-only, F17). */

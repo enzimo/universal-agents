@@ -194,7 +194,9 @@ class _FakeGateway:
         knowledge_view=None,
         referenced_conversations=None,
         attachments=None,
+        commit_terminal_response=None,
     ):
+        del commit_terminal_response
         self.answer_attachments.append(list(attachments or []))
         self.replies_to_pending.append(
             {

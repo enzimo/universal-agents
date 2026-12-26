@@ -346,3 +346,193 @@ async def test_whatsapp_app_rejects_invalid_twilio_signature(tmp_path) -> None:
     response = await app._handle_webhook(_FakeWebhookRequest())
 
     assert response.status == 403
+
+
+def test_whatsapp_extract_media_items_caps_huge_num_media(tmp_path) -> None:
+    from assistant_gateway.interactive_apps.whatsapp import MAX_WHATSAPP_MEDIA_ITEMS
+
+    config = _config(tmp_path)
+    app = WhatsAppInteractiveApp(
+        config,
+        application=GatewayApplicationFacade(SimpleNamespace()),
+        bridge=SimpleNamespace(),
+    )
+    payload = {
+        "NumMedia": "999999999",
+        **{
+            f"MediaUrl{i}": f"https://api.twilio.com/2010-04-01/Accounts/AC1/Messages/SM1/Media/ME{i}"
+            for i in range(MAX_WHATSAPP_MEDIA_ITEMS + 5)
+        },
+        **{f"MediaContentType{i}": "text/plain" for i in range(MAX_WHATSAPP_MEDIA_ITEMS + 5)},
+    }
+
+    items = app._extract_media_items(payload)
+
+    assert len(items) == MAX_WHATSAPP_MEDIA_ITEMS
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_download_rejects_non_twilio_urls_and_strips_auth_on_redirect_and_caps_bytes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from assistant_gateway.inbound_attachments import AttachmentValidationError
+    from assistant_gateway.interactive_apps import whatsapp as whatsapp_mod
+    from assistant_gateway.interactive_apps.whatsapp import _WhatsAppInboundMedia
+
+    config = _config(tmp_path)
+    config.interactive_apps.internal_website.attachments.max_file_bytes = 8
+    app = WhatsAppInteractiveApp(
+        config,
+        application=GatewayApplicationFacade(SimpleNamespace()),
+        bridge=SimpleNamespace(),
+    )
+    app._account_sid = "AC123"
+    app._auth_token = "super-secret"
+
+    # Reject non-HTTPS and non-Twilio URLs before making any HTTP call.
+    for bad_url in (
+        "http://api.twilio.com/media/1",
+        "https://evil.example.com/media/1",
+        "https://user:pass@api.twilio.com/media/1",
+    ):
+        with pytest.raises(AttachmentValidationError):
+            await app._download_twilio_media(
+                _WhatsAppInboundMedia(url=bad_url, filename="a.txt", content_type="text/plain")
+            )
+
+    seen_calls: list[tuple[str, object, bool]] = []
+
+    class _FakeContent:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def iter_chunked(self, _size: int):
+            for chunk in self._chunks:
+                yield chunk
+
+        async def read(self, n: int = -1) -> bytes:
+            data = b"".join(self._chunks)
+            return data[:n] if n >= 0 else data
+
+    class _FakeResponse:
+        def __init__(self, status: int, headers: dict[str, str], chunks: list[bytes]) -> None:
+            self.status = status
+            self.headers = headers
+            self.content = _FakeContent(chunks)
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    responses: list[_FakeResponse] = []
+
+    class _FakeSession:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        def get(self, url: str, *, auth=None, allow_redirects: bool = True):
+            seen_calls.append((url, auth, allow_redirects))
+            return responses.pop(0)
+
+    monkeypatch.setattr(whatsapp_mod.aiohttp, "ClientSession", _FakeSession)
+
+    # 1) Redirect from api.twilio.com to external CDN drops BasicAuth.
+    responses[:] = [
+        _FakeResponse(307, {"Location": "https://cdn.example.com/signed-media"}, []),
+        _FakeResponse(200, {"Content-Type": "text/plain", "Content-Length": "5"}, [b"hello"]),
+    ]
+    data, ct = await app._download_twilio_media(
+        _WhatsAppInboundMedia(
+            url="https://api.twilio.com/2010-04-01/Accounts/AC123/Media/ME1",
+            filename="note.txt",
+            content_type="",
+        )
+    )
+    assert (data, ct) == (b"hello", "text/plain")
+    assert seen_calls[0][1] is not None and seen_calls[0][2] is False
+    assert seen_calls[1][0] == "https://cdn.example.com/signed-media"
+    assert seen_calls[1][1] is None and seen_calls[1][2] is False
+
+    # 2) Redirect to private/loopback IP is refused.
+    responses[:] = [
+        _FakeResponse(302, {"Location": "https://127.0.0.1/secret"}, []),
+    ]
+    with pytest.raises(AttachmentValidationError, match="public address"):
+        await app._download_twilio_media(
+            _WhatsAppInboundMedia(
+                url="https://api.twilio.com/2010-04-01/Accounts/AC123/Media/ME2",
+                filename="note.txt",
+                content_type="text/plain",
+            )
+        )
+
+    # 3) Streaming response exceeding max_file_bytes aborts without reading unbounded memory.
+    oversized = _FakeResponse(200, {"Content-Type": "text/plain"}, [b"12345", b"67890"])
+    responses[:] = [oversized]
+    with pytest.raises(AttachmentValidationError, match="exceeds the configured upload limit"):
+        await app._download_twilio_media(
+            _WhatsAppInboundMedia(
+                url="https://api.twilio.com/2010-04-01/Accounts/AC123/Media/ME3",
+                filename="big.txt",
+                content_type="text/plain",
+            )
+        )
+    assert oversized.closed is True
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_store_media_items_discards_earlier_staged_files_on_failure(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from assistant_gateway.inbound_attachments import AttachmentValidationError
+    from assistant_gateway.interactive_apps.whatsapp import _WhatsAppInboundMedia
+
+    config = _config(tmp_path)
+    config.interactive_apps.internal_website.attachments.max_file_bytes = 100
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    gateway = _FakeGateway(store)
+    app = WhatsAppInteractiveApp(
+        config, application=GatewayApplicationFacade(gateway), bridge=SimpleNamespace()
+    )
+
+    downloads = iter(
+        [
+            (b"first-file", "text/plain"),
+            AttachmentValidationError("second file blocked"),
+        ]
+    )
+
+    async def _fake_download(_media):
+        item = next(downloads)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(app, "_download_twilio_media", _fake_download)
+
+    with pytest.raises(AttachmentValidationError, match="second file blocked"):
+        await app._store_media_items(
+            [
+                _WhatsAppInboundMedia(url="https://api.twilio.com/m1", filename="ok.txt", content_type="text/plain"),
+                _WhatsAppInboundMedia(url="https://api.twilio.com/m2", filename="bad.txt", content_type="text/plain"),
+            ],
+            session_key="whatsapp:session_1",
+            conversation_id="conv_1",
+            caption=None,
+        )
+
+    uploads_dir = config.instance_root_path / "state" / "uploads"
+    remaining_files = [p for p in uploads_dir.rglob("*") if p.is_file()] if uploads_dir.exists() else []
+    assert remaining_files == []

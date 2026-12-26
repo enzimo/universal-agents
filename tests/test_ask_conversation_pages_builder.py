@@ -695,3 +695,56 @@ def test_oversized_single_message_with_ua_fence_splits_cleanly(tmp_path: Path) -
                 part.slug,
                 DraftInput(title=part.title, summary=part.summary, tags=part.tags, body=part.body),
             )
+
+
+@pytest.mark.parametrize(
+    ("session_key", "expected_thread_id"),
+    [
+        ("session_seed_107559", "ask_a8a4142817261585"),
+        ("session_seed_241126", "ask_2436258448294987"),
+    ],
+    ids=["hex_bounded_card_thread_id", "all_digit_card_thread_id"],
+)
+def test_generated_card_like_ask_thread_id_saves_while_real_cards_still_redact(
+    tmp_path: Path,
+    session_key: str,
+    expected_thread_id: str,
+) -> None:
+    assert ask_thread_id(session_key) == expected_thread_id
+    session = _session(session_key=session_key, conversation_id="conversation_id_a1b2c3d4e5f6")
+    messages = (
+        _msg(1, role=TRANSCRIPT_ROLE_USER, content="Summarize the rollout steps.", session_key=session_key),
+        _msg(
+            2,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Follow the checklist on [[team/deploy-guide]].",
+            reply_to_message_id="msg_1",
+            session_key=session_key,
+        ),
+    )
+    built = build_ask_conversation_pages(session=session, messages=messages)
+    assert built is not None
+    assert built.thread_id == expected_thread_id
+    part = built.parts[0]
+    assert f'  thread_id: "{expected_thread_id}"' in part.body
+
+    with _knowledge_service(tmp_path) as svc:
+        saved = svc.save_ask_conversation(
+            _alice_actor(),
+            part.slug,
+            DraftInput(title=part.title, summary=part.summary, tags=part.tags, body=part.body),
+        )
+        assert saved.page is not None
+        assert validate_ask_conversation_front_matter(saved.page.body).thread_id == expected_thread_id
+
+        # Real card in message text is still blocked by KnowledgeService (exact line preserved).
+        body_with_card = part.body + "\n\nMy Visa is 4111 1111 1111 1111"
+        with pytest.raises(KnowledgeError) as err:
+            svc.save_ask_conversation(
+                _alice_actor(),
+                part.slug,
+                DraftInput(title=part.title, summary=part.summary, tags=part.tags, body=body_with_card),
+            )
+        assert err.value.code == "sensitive_content"
+        expected_line = body_with_card.count("\n") + 1
+        assert err.value.details["found"][0]["line"] == expected_line

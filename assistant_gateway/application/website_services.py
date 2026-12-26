@@ -1781,16 +1781,24 @@ class WebsiteTranscriptApplication:
         session_key: str,
         client_request_id: str,
         response: GatewayApplicationResponse,
+        finalize_request: Callable[[], None] | None = None,
+        lock_request_correlation_id: str | None = None,
     ) -> WebTranscriptMessageV1 | None:
         session = self._visible_session(session_key, owner_canonical_user_id)
         if session is None:
+            if finalize_request is not None:
+                finalize_request()
             return None
         route = self._route(owner_canonical_user_id, client_request_id)
         retry = self._transcript.find_retry_exchange(session=session, route=route)
         if retry is None:
+            if finalize_request is not None:
+                finalize_request()
             return None
         user_message, existing_reply = retry
         if existing_reply is not None:
+            if finalize_request is not None:
+                finalize_request()
             return self._message_view(existing_reply)
         reply = self._transcript.append_gateway_response(
             session=session,
@@ -1798,6 +1806,8 @@ class WebsiteTranscriptApplication:
             response=response,
             reply_to=user_message,
             source_kind=TRANSCRIPT_SOURCE_GATEWAY_LOCAL_RESPONSE,
+            finalize_request=finalize_request,
+            lock_request_correlation_id=lock_request_correlation_id,
         )
         return self._message_view(reply) if reply is not None else None
 

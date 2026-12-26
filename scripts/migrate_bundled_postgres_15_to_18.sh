@@ -129,10 +129,6 @@ resolve_env_file() {
     env_file="${data_dir}/team.env"
     return
   fi
-  if [[ -f "${data_dir}/team.env" ]]; then
-    env_file="${data_dir}/team.env"
-    return
-  fi
 
   local hint_file hinted_root host_hinted_root
   hint_file="${data_dir}/.team-instance-root"
@@ -144,13 +140,6 @@ resolve_env_file() {
         env_file="${host_hinted_root}/team.env"
         return
       fi
-      if [[ -f "${host_hinted_root}/team.env" ]]; then
-        env_file="${host_hinted_root}/team.env"
-        return
-      fi
-    elif [[ -n "${hinted_root}" && -f "${hinted_root}/team.env" ]]; then
-      env_file="${hinted_root}/team.env"
-      return
     elif [[ -n "${hinted_root}" && -f "${hinted_root}/team.env" ]]; then
       env_file="${hinted_root}/team.env"
       return
@@ -158,11 +147,6 @@ resolve_env_file() {
   fi
 
   local matches_count
-  matches_count="$(find "${data_dir}" -type f -name team.env 2>/dev/null | wc -l | tr -d ' ')"
-  if [[ "${matches_count}" == "1" ]]; then
-    env_file="$(find "${data_dir}" -type f -name team.env 2>/dev/null | sed -n '1p')"
-    return
-  fi
   matches_count="$(find "${data_dir}" -type f -name team.env 2>/dev/null | wc -l | tr -d ' ')"
   if [[ "${matches_count}" == "1" ]]; then
     env_file="$(find "${data_dir}" -type f -name team.env 2>/dev/null | sed -n '1p')"
@@ -220,9 +204,14 @@ run_postgres_export() {
         for pair in "POSTGRES_MIGRATION_DSN_FILE:POSTGRES_MIGRATION_DSN" "POSTGRES_SUPERUSER_DSN_FILE:POSTGRES_SUPERUSER_DSN" "POSTGRES_MIGRATION_PASSWORD_FILE:POSTGRES_MIGRATION_PASSWORD" "POSTGRES_SUPERUSER_PASSWORD_FILE:POSTGRES_SUPERUSER_PASSWORD" "PGPASSWORD_FILE:PGPASSWORD"; do
           file_var="${pair%%:*}"
           value_var="${pair##*:}"
-          file_path="$(eval "printf %s \"\${${file_var}:-}\"")"
+          file_path="$(eval "printf '%s' \"\${${file_var}:-}\"")"
           if [ -n "${file_path}" ]; then
-            eval "export ${value_var}=\$(cat \"${file_path}\")"
+            if [ ! -f "${file_path}" ]; then
+              echo "${file_var} points to a missing file: ${file_path}" >&2
+              exit 1
+            fi
+            file_value="$(cat -- "${file_path}")"
+            export "${value_var}=${file_value}"
           fi
         done
         if [ -n "${POSTGRES_MIGRATION_PASSWORD:-}" ]; then
@@ -254,7 +243,7 @@ PY
       }
 
       data="/data/services/postgres/data"
-      dump="'"${dump_container_path}"'"
+      dump="$1"
       postgres="$(find_pg_binary postgres)"
       pg_isready="$(find_pg_binary pg_isready)"
       pg_dumpall="$(find_pg_binary pg_dumpall)"
@@ -283,7 +272,7 @@ PY
       mkdir -p "$(dirname "${dump}")"
       "${pg_dumpall}" --quote-all-identifiers -h 127.0.0.1 -p 5432 -U "${PGUSER}" > "${dump}.tmp"
       mv "${dump}.tmp" "${dump}"
-    '
+    ' _ "${dump_container_path}"
   echo "Wrote dump: ${dump_file}"
 }
 
@@ -303,7 +292,7 @@ prepare_postgres18_data_dir() {
     -ceu '
       root="/data/services/postgres"
       data="${root}/data"
-      backup="'"${backup_container_path}"'"
+      backup="$1"
       if [ -f "${data}/PG_VERSION" ]; then
         existing_major="$(tr -d "[:space:]" < "${data}/PG_VERSION")"
         if [ "${existing_major}" = "18" ]; then
@@ -321,7 +310,7 @@ prepare_postgres18_data_dir() {
         exit 1
       fi
       mkdir -p "${data}"
-    '
+    ' _ "${backup_container_path}"
 }
 
 run_postgres_import() {
@@ -349,9 +338,14 @@ run_postgres_import() {
         for pair in "POSTGRES_MIGRATION_DSN_FILE:POSTGRES_MIGRATION_DSN" "POSTGRES_SUPERUSER_DSN_FILE:POSTGRES_SUPERUSER_DSN" "POSTGRES_MIGRATION_PASSWORD_FILE:POSTGRES_MIGRATION_PASSWORD" "POSTGRES_SUPERUSER_PASSWORD_FILE:POSTGRES_SUPERUSER_PASSWORD" "PGPASSWORD_FILE:PGPASSWORD"; do
           file_var="${pair%%:*}"
           value_var="${pair##*:}"
-          file_path="$(eval "printf %s \"\${${file_var}:-}\"")"
+          file_path="$(eval "printf '%s' \"\${${file_var}:-}\"")"
           if [ -n "${file_path}" ]; then
-            eval "export ${value_var}=\$(cat \"${file_path}\")"
+            if [ ! -f "${file_path}" ]; then
+              echo "${file_var} points to a missing file: ${file_path}" >&2
+              exit 1
+            fi
+            file_value="$(cat -- "${file_path}")"
+            export "${value_var}=${file_value}"
           fi
         done
         if [ -n "${POSTGRES_MIGRATION_PASSWORD:-}" ]; then
@@ -383,7 +377,7 @@ PY
       }
 
       data="/data/services/postgres/data"
-      dump="'"${dump_container_path}"'"
+      dump="$1"
       initdb="$(find_pg_binary initdb)"
       postgres="$(find_pg_binary postgres)"
       pg_isready="$(find_pg_binary pg_isready)"
@@ -405,7 +399,7 @@ PY
       "${pg_isready}" -h 127.0.0.1 -p 5432 -U "${PGUSER}" -d "${PGDATABASE}"
       "${psql}" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U "${PGUSER}" -d "${PGDATABASE}" -f "${dump}"
       "${psql}" -h 127.0.0.1 -p 5432 -U "${PGUSER}" -d "${PGDATABASE}" -Atc "SHOW server_version;"
-    '
+    ' _ "${dump_container_path}"
   echo "Imported dump: ${dump_file}"
   if [[ -n "${backup_dir}" ]]; then
     echo "Old Postgres service backup: ${backup_dir}"
