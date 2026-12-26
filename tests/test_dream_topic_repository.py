@@ -3948,6 +3948,318 @@ def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_a
             assert t_rf is not None and "adyen" in t_rf.pretokenized_text.casefold()
             assert repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_surv, slug="billing-engine") is None
 
+    # 18. Cleaning up the oldest conversation in a 3-step relocated chain (drop or Paddle replacement,
+    # both across topics and inside one conversation, in both arrival orders) never resurrects Adyen.
+    for layout in ("across_topics", "single_conv"):
+        for chain_kind, msg3, exp_surv_active in (
+            ("drop_adyen", "Let's drop Adyen.", []),
+            ("paddle_replace", "Use Paddle instead of Adyen.", ["Use Paddle"]),
+        ):
+            for order_mode in ("in_order", "newer_first"):
+                tag_cl = f"{layout}_{chain_kind}_{order_mode}"
+                owner_cl = f"quinn_cl3_{tag_cl}"
+                c_bill = f"conv_cl3_bill_{tag_cl}"
+                _seed_one(owner_cl, c_bill, "topic: Billing Engine\nUse Stripe for payments.", -30.0)
+                conv_repo.tag_turn(
+                    conversation_id=c_bill,
+                    turn_index=1,
+                    tag="obj:obj_cl3_chain",
+                    team_id=TEAM,
+                    canonical_user_id=owner_cl,
+                    tag_kind="structural",
+                )
+                if layout == "across_topics":
+                    c_ref = f"conv_cl3_ref_{tag_cl}"
+                    c_led = f"conv_cl3_led_{tag_cl}"
+                    _seed_one(owner_cl, c_ref, "topic: Refund Flow\nPlan refund work.", -22.0)
+                    # Add headingless replacement as turn 2 on Refund Flow, and headingless step 3 on Ledger Export.
+                    for cid_extra, t2_txt, t2_off in (
+                        (c_ref, "Use Adyen instead of Stripe.", -20.0),
+                    ):
+                        tid_2 = f"{cid_extra}_t2"
+                        conv_repo.append_turn(
+                            conversation_id=cid_extra,
+                            task_id=tid_2,
+                            followup_to_task_id=f"{cid_extra}_t1",
+                            owner_agent_id="lead_1",
+                            owner_named_agent_type="TeamArchitect",
+                            requester_name=owner_cl,
+                            requester_id=owner_cl,
+                            requester_type="user_req",
+                            correlation_id=f"corr_{tid_2}",
+                            problem_text=t2_txt,
+                            task_status="completed",
+                            owner_canonical_user_id=owner_cl,
+                        )
+                        conv_repo.update_turn_completion(
+                            task_id=tid_2,
+                            task_status="completed",
+                            final_answer_text="Done.",
+                            turn_summary_text="Done.",
+                            external_content_tainted=False,
+                            origin_class="person",
+                        )
+                        with conv_repo._write() as conn:
+                            b = conv_repo._dialect.bind
+                            conn.execute(
+                                f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                                (_iso(t2_off), _iso(t2_off), tid_2),
+                            )
+                            conn.commit()
+                    _seed_one(owner_cl, c_led, "topic: Ledger Export\nPrepare ledger export.", -12.0)
+                    tid_l2 = f"{c_led}_t2"
+                    conv_repo.append_turn(
+                        conversation_id=c_led,
+                        task_id=tid_l2,
+                        followup_to_task_id=f"{c_led}_t1",
+                        owner_agent_id="lead_1",
+                        owner_named_agent_type="TeamArchitect",
+                        requester_name=owner_cl,
+                        requester_id=owner_cl,
+                        requester_type="user_req",
+                        correlation_id=f"corr_{tid_l2}",
+                        problem_text=msg3,
+                        task_status="completed",
+                        owner_canonical_user_id=owner_cl,
+                    )
+                    conv_repo.update_turn_completion(
+                        task_id=tid_l2,
+                        task_status="completed",
+                        final_answer_text="Done.",
+                        turn_summary_text="Done.",
+                        external_content_tainted=False,
+                        origin_class="person",
+                    )
+                    with conv_repo._write() as conn:
+                        b = conv_repo._dialect.bind
+                        conn.execute(
+                            f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                            (_iso(-10.0), _iso(-10.0), tid_l2),
+                        )
+                        conn.commit()
+                    for cid_t in (c_ref, c_led):
+                        for t_idx_k in (1, 2):
+                            conv_repo.tag_turn(
+                                conversation_id=cid_t,
+                                turn_index=t_idx_k,
+                                tag="obj:obj_cl3_chain",
+                                team_id=TEAM,
+                                canonical_user_id=owner_cl,
+                                tag_kind="structural",
+                            )
+                    seq_cids = (c_bill, c_ref, c_led) if order_mode == "in_order" else (c_led, c_ref, c_bill)
+                else:
+                    c_ref = f"conv_cl3_one_{tag_cl}"
+                    conv_repo.ensure_thread(
+                        conversation_id=c_ref,
+                        team_id=TEAM,
+                        owner_agent_id="lead_1",
+                        owner_agent_name="TeamArchitect",
+                        owner_named_agent_type="TeamArchitect",
+                        requester_name=owner_cl,
+                        requester_id=owner_cl,
+                        root_task_id=f"{c_ref}_t1",
+                        subject_preview="Refund Flow",
+                        owner_canonical_user_id=owner_cl,
+                    )
+                    for t_i, t_txt, t_off in (
+                        (1, "topic: Refund Flow\nPlan refund work.", -22.0),
+                        (2, "Use Adyen instead of Stripe.", -20.0),
+                        (3, msg3, -10.0),
+                    ):
+                        tid_k = f"{c_ref}_t{t_i}"
+                        conv_repo.append_turn(
+                            conversation_id=c_ref,
+                            task_id=tid_k,
+                            followup_to_task_id=None if t_i == 1 else f"{c_ref}_t{t_i - 1}",
+                            owner_agent_id="lead_1",
+                            owner_named_agent_type="TeamArchitect",
+                            requester_name=owner_cl,
+                            requester_id=owner_cl,
+                            requester_type="user_req",
+                            correlation_id=f"corr_{tid_k}",
+                            problem_text=t_txt,
+                            task_status="completed",
+                            owner_canonical_user_id=owner_cl,
+                        )
+                        conv_repo.update_turn_completion(
+                            task_id=tid_k,
+                            task_status="completed",
+                            final_answer_text="Done.",
+                            turn_summary_text="Done.",
+                            external_content_tainted=False,
+                            origin_class="person",
+                        )
+                        with conv_repo._write() as conn:
+                            b = conv_repo._dialect.bind
+                            conn.execute(
+                                f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                                (_iso(t_off), _iso(t_off), tid_k),
+                            )
+                            conn.commit()
+                        conv_repo.tag_turn(
+                            conversation_id=c_ref,
+                            turn_index=t_i,
+                            tag="obj:obj_cl3_chain",
+                            team_id=TEAM,
+                            canonical_user_id=owner_cl,
+                            tag_kind="structural",
+                        )
+                    seq_cids = (c_bill, c_ref) if order_mode == "in_order" else (c_ref, c_bill)
+
+                for step_i, cid_k in enumerate(seq_cids):
+                    runtime.consolidate_conversation(
+                        team_id=TEAM,
+                        owner_scope_key=owner_cl,
+                        conversation_id=cid_k,
+                        now_utc=_iso(-5.0 + step_i),
+                    )
+                sel_cl, _ = select_conversation_turns(
+                    cleanup_repo_ooo.person_turns(owner_cl, [c_bill]),
+                    limit_at=_iso(24.0),
+                    selected_at=_iso(24.0),
+                    excluded=("other",),
+                )
+                plan_cl = HistoryCleanupPlanV1(
+                    order_id=f"ord_cl3_{uuid4().hex[:8]}",
+                    team_id=TEAM,
+                    person_id=owner_cl,
+                    actor_agent_id="lead_1",
+                    actor_agent_type="TeamArchitect",
+                    source_task_id=f"src_{c_bill}",
+                    authority_mode="agreement",
+                    what="conversations",
+                    created_at=_iso(0.0),
+                    expires_at=_iso(24.0),
+                    selected_at=_iso(24.0),
+                    conversations=tuple(sel_cl),
+                )
+                cleanup_repo_ooo.save_plan(plan_cl, at=NOW)
+                cleanup_repo_ooo.start_deleting(plan_cl.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+                cleanup_repo_ooo.delete_manager_records(plan_cl, task_ids=[], turn_task_ids=[f"{c_bill}_t1"])
+
+                cl_active = [
+                    d.decision_text
+                    for tp in repo.list_topics(team_id=TEAM, owner_scope_key=owner_cl)
+                    for d in repo.list_decisions(
+                        team_id=TEAM, owner_scope_key=owner_cl, topic_id=tp.topic_id, statement_kinds=("assert",)
+                    )
+                    if d.status == "active"
+                ]
+                assert cl_active == exp_surv_active, tag_cl
+
+    # 19. Same-conversation drop after replacement, and re-adopting a dropped choice, stay on the
+    # conversation's own topic and never disturb another topic sharing the objective tag.
+    for variant_name, conv1_turns, exp_bill_active in (
+        (
+            "drop_after_replace",
+            (
+                (1, "topic: Billing Engine\nPlan billing.", -30.0),
+                (2, "Use Adyen instead of Stripe.", -20.0),
+                (3, "Let's drop Adyen.", -10.0),
+            ),
+            [],
+        ),
+        (
+            "re_adopt_after_drop",
+            (
+                (1, "topic: Billing Engine\nUse Adyen for payments.", -30.0),
+                (2, "Let's drop Adyen.", -20.0),
+                (3, "Let's use Adyen.", -10.0),
+            ),
+            ["Use Adyen"],
+        ),
+    ):
+        for run_mode in ("in_order", "newer_first", "single_sweep"):
+            tag_v = f"{variant_name}_{run_mode}"
+            owner_v = f"rachel_v_{tag_v}"
+            c_bill = f"conv_v_bill_{tag_v}"
+            c_inv = f"conv_v_inv_{tag_v}"
+            conv_repo.ensure_thread(
+                conversation_id=c_bill,
+                team_id=TEAM,
+                owner_agent_id="lead_1",
+                owner_agent_name="TeamArchitect",
+                owner_named_agent_type="TeamArchitect",
+                requester_name=owner_v,
+                requester_id=owner_v,
+                root_task_id=f"{c_bill}_t1",
+                subject_preview="Billing Engine",
+                owner_canonical_user_id=owner_v,
+            )
+            for t_i, t_txt, t_off in conv1_turns:
+                tid_k = f"{c_bill}_t{t_i}"
+                conv_repo.append_turn(
+                    conversation_id=c_bill,
+                    task_id=tid_k,
+                    followup_to_task_id=None if t_i == 1 else f"{c_bill}_t{t_i - 1}",
+                    owner_agent_id="lead_1",
+                    owner_named_agent_type="TeamArchitect",
+                    requester_name=owner_v,
+                    requester_id=owner_v,
+                    requester_type="user_req",
+                    correlation_id=f"corr_{tid_k}",
+                    problem_text=t_txt,
+                    task_status="completed",
+                    owner_canonical_user_id=owner_v,
+                )
+                conv_repo.update_turn_completion(
+                    task_id=tid_k,
+                    task_status="completed",
+                    final_answer_text="Done.",
+                    turn_summary_text="Done.",
+                    external_content_tainted=False,
+                    origin_class="person",
+                )
+                with conv_repo._write() as conn:
+                    b = conv_repo._dialect.bind
+                    conn.execute(
+                        f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                        (_iso(t_off), _iso(t_off), tid_k),
+                    )
+                    conn.commit()
+                conv_repo.tag_turn(
+                    conversation_id=c_bill,
+                    turn_index=t_i,
+                    tag="obj:obj_sameconv_variant",
+                    team_id=TEAM,
+                    canonical_user_id=owner_v,
+                    tag_kind="structural",
+                )
+            _seed_one(owner_v, c_inv, "topic: Invoice Export\nUse Adyen for invoices.", -15.0)
+            conv_repo.tag_turn(
+                conversation_id=c_inv,
+                turn_index=1,
+                tag="obj:obj_sameconv_variant",
+                team_id=TEAM,
+                canonical_user_id=owner_v,
+                tag_kind="structural",
+            )
+            if run_mode == "in_order":
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_v, conversation_id=c_bill, now_utc=_iso(-5.0))
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_v, conversation_id=c_inv, now_utc=_iso(-4.0))
+            elif run_mode == "newer_first":
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_v, conversation_id=c_inv, now_utc=_iso(-5.0))
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_v, conversation_id=c_bill, now_utc=_iso(-4.0))
+            else:
+                runtime.consolidate_owner(team_id=TEAM, owner_scope_key=owner_v, now_utc=_iso(0.0))
+
+            t_b = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_v, slug="billing-engine")
+            t_i = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_v, slug="invoice-export")
+            assert t_b is not None and t_i is not None
+            b_act = [
+                d.decision_text
+                for d in repo.list_decisions(team_id=TEAM, owner_scope_key=owner_v, topic_id=t_b.topic_id, statement_kinds=("assert",))
+                if d.status == "active"
+            ]
+            i_act = [
+                d.decision_text
+                for d in repo.list_decisions(team_id=TEAM, owner_scope_key=owner_v, topic_id=t_i.topic_id, statement_kinds=("assert",))
+                if d.status == "active"
+            ]
+            assert b_act == exp_bill_active, tag_v
+            assert i_act == ["Use Adyen for invoices"], tag_v
+
 
 def test_newest_kept_caps_over_500_topics_and_snapshot_read_on_sqlite_and_postgres(
     storage_settings: StorageSettings,

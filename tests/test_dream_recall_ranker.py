@@ -1344,6 +1344,15 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         ("Use admin/hunter-two to connect", "hunter-two"),
         ("login admin/hunter-two", "hunter-two"),
         ("ssh root/blue.sky on staging", "blue.sky"),
+        ("Connect to staging with admin/tiger-lily", "tiger-lily"),
+        ("Log in to staging with admin/tiger-lily", "tiger-lily"),
+        ("ssh to staging with root/tiger-lily", "tiger-lily"),
+        ("The staging login is root/tiger-lily", "tiger-lily"),
+        ("Use admin/tiger-lily for the staging login", "tiger-lily"),
+        ("login `admin/tiger-lily`", "tiger-lily"),
+        ("login: admin/tiger-lily", "tiger-lily"),
+        ("creds for staging: admin/tiger-lily", "tiger-lily"),
+        ("Basic auth = admin/tiger-lily", "tiger-lily"),
         ("root/toor9988 on staging", "toor9988"),
         # English (direct, with service name, multiline)
         ("The password is hunter2abc", "hunter2abc"),
@@ -1414,6 +1423,12 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         "Check root/child hierarchy and admin/manager role on the admin/billing page.",
         "Use admin/billing-page for refunds and admin/users.py for exports.",
         "Inspect root/child-process, user/profile-page, login/signup-flow, admin/api/v1, and admin/v2.",
+        "topic: admin/billing-page",
+        "topic: admin/user-settings",
+        "topic: admin/audit-log",
+        "Page: admin/audit-log",
+        "Branch: root/feature-flags",
+        "Decision: admin/audit-log stays",
         "We decided to use admin/audit-log for auth events.",
         "Fix the auth bug on admin/user-settings",
         "Rename root/feature-flags after login",
@@ -1436,6 +1451,8 @@ def test_redaction_long_hyphenated_inputs_stay_linear_and_redact_embedded_secret
         "a-" * 16384,
         "https://example.com/" + ("a-" * 16300),
         "-".join("1234abcd" for _ in range(3600)),
+        "admin/a-b " * 3276,
+        (" " * 16000) + "admin/a-b",
     ]
     for payload in payloads:
         t0 = time.perf_counter()

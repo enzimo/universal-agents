@@ -1043,7 +1043,10 @@ def _extract_turn_decisions(
                 active_by_key.pop(clean_key, None)
         elif clean_key != PENDING_ASSERT_DECISION_KEY:
             active_by_key[clean_key] = clean_text
-            key_history.setdefault(clean_key, set()).update(_content_tokens(f"{clean_key} {clean_text}"))
+            new_hist_tokens = _content_tokens(f"{clean_key} {clean_text}")
+            key_history.setdefault(clean_key, set()).update(new_hist_tokens)
+            if isinstance(known_by_key, dict):
+                known_by_key.setdefault(clean_key, set()).update(new_hist_tokens)
 
     def _match_active_decision_key(fragment: str) -> tuple[Optional[str], Optional[str]]:
         frag_slug = normalize_dream_slug(fragment, fallback="")

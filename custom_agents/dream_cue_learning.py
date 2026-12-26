@@ -63,16 +63,31 @@ _USER_SLASH_PASS_RE = re.compile(
 _LOGIN_CONTEXT_RE = re.compile(
     r"(?i)\b(?:log\s+in|(?<!/)login(?!\s*/)|sign\s*in|connect|connecting|auth|authenticate|credentials?|creds?|ssh|sudo|basic\s+auth|username/password|user/pass)\b"
 )
-# Tighter pair-adjacent login-action patterns for hyphenated/dotted slugs after admin/ or root/
-# so nouns like 'auth events' or 'after login' elsewhere on the line never redact page/branch names.
+# Bounded pair-adjacent login-action patterns for hyphenated/dotted slugs after admin/ or root/.
+# Every branch requires an explicit login/credential keyword (never a bare ':' or '=') so headings
+# like 'topic: admin/billing-page' and nouns like 'auth events' stay intact while real login
+# sentences ('Connect to staging with admin/...', 'The staging login is root/...', 'login `admin/...`')
+# still redact in linear time.
+_SLUG_LOGIN_KW = (
+    r"(?:log[ \t]+in|(?<!/)login|sign[ \t]*in|connect(?:ing)?|authenticate|ssh|sudo|"
+    r"basic[ \t]+auth|credentials?|creds?|username/password|user/pass)"
+)
 _SLUG_LOGIN_BEFORE_RE = re.compile(
-    r"(?i)(?:\b(?:log[ \t]+in|(?<!/)login|sign[ \t]*in|connect(?:ing)?|authenticate|ssh|sudo|basic[ \t]+auth|credentials?|creds?|username/password|user/pass)"
-    r"(?:[ \t]+(?:as|with|using|via|to))?|[ \t]*[:=])[ \t]*$"
+    r"(?i)\b"
+    + _SLUG_LOGIN_KW
+    + r"(?:"
+    + r"(?:[ \t]+(?:as|with|using|via))?[ \t]*[:=]?"
+    + r"|(?:[ \t]+(?:to|into|on|at|for|of))?(?:[ \t]+(?!(?:and|or|open|edit|view|check|rename|fix|update|delete)\b)[A-Za-z0-9._-]{1,32}){1,3}[ \t]+(?:with|as|using|via)"
+    + r"|(?:[ \t]+(?:for|on|to|of)(?:[ \t]+[A-Za-z0-9._-]{1,32}){1,3})?(?:[ \t]*(?:[:=]|=>|->)|[ \t]+(?:is|was|are|=))"
+    + r")$"
 )
 _SLUG_LOGIN_AFTER_RE = re.compile(
-    r"(?i)^[ \t]+(?:to[ \t]+(?:connect|log[ \t]*in|sign[ \t]*in|auth(?:enticate)?|ssh|sudo|access)\b"
-    r"|for[ \t]+(?:ssh|sudo|login|log[ \t]*in|sign[ \t]*in|authentication|basic[ \t]+auth)\b"
-    r"|(?:credentials?|creds?)\b)"
+    r"(?i)^[ \t]+(?:"
+    + r"to[ \t]+(?:connect|log[ \t]*in|sign[ \t]*in|auth(?:enticate)?|ssh|sudo|access)\b"
+    + r"|for[ \t]+(?:(?:the|our|my|a)[ \t]+)?(?:[A-Za-z0-9._-]{1,32}[ \t]+){0,2}"
+    + r"(?:ssh|sudo|login|log[ \t]*in|sign[ \t]*in|authentication|basic[ \t]+auth|credentials?|creds?)\b"
+    + r"|(?:credentials?|creds?)\b"
+    + r")"
 )
 _CJK_SEP = r"(?:(?:是|为|は|です|는|은|입니다)(?:[ \t]*[:：=])?|=>|->|:=|[:=>：])"
 _CJK_SECRET_LABEL_RE = re.compile(
@@ -1109,8 +1124,8 @@ def _redact_user_slash_pass_on_line(line: str) -> str:
         if _is_plain_slash_path_or_slug(rhs_clean):
             has_sep = any(ch in "-_." for ch in rhs_clean)
             if has_sep:
-                before = line[: match.start()]
-                after = line[match.end() :]
+                before = line[max(0, match.start() - 80) : match.start()].rstrip(" \t`'\"(")
+                after = line[match.end() : min(len(line), match.end() + 48)].lstrip("`'\"")
                 pair_login_ctx = bool(_SLUG_LOGIN_BEFORE_RE.search(before) or _SLUG_LOGIN_AFTER_RE.search(after))
             else:
                 pair_login_ctx = has_login_ctx

@@ -1330,9 +1330,11 @@ def _resolve_deferred_decision_links_in_tx(
         dkind = str(drow["statement_kind"] or "assert")
         dkey = str(drow["decision_key"])
         dord = _order_key(drow)
+        d_conv = str(drow["source_conversation_id"] or "")
         allow_cross = bool(drow["allow_cross_topic_rebind"])
 
-        matched_assert = None
+        matched_same_conv = None
+        matched_any = None
         for arow in assert_entries:
             if arow["decision_id"] == did:
                 continue
@@ -1344,8 +1346,11 @@ def _resolve_deferred_decision_links_in_tx(
             akey = arow["decision_key"]
             atext = arow["decision_text"]
             if _deferred_target_matches_assertion(frag, akey, atext):
-                matched_assert = arow
+                matched_any = arow
+                if d_conv and arow["source_conversation_id"] == d_conv:
+                    matched_same_conv = arow
 
+        matched_assert = matched_same_conv if matched_same_conv is not None else matched_any
         if matched_assert is None:
             continue
 
@@ -1543,10 +1548,10 @@ def _rebuild_topic_from_intact_episodes_in_tx(
     scope_kind: str,
     owner_scope_key: str,
     now_ts: str,
-) -> tuple[bool, int, int, int, int]:
+) -> tuple[bool, int, int, int, int, set[str]]:
     """Rebuild one topic strictly from surviving intact episodes, or delete it and its redirects if none remain.
 
-    Returns ``(deleted_topic, deleted_decisions, deleted_cues, deleted_aliases, deleted_edges)``.
+    Returns ``(deleted_topic, deleted_decisions, deleted_cues, deleted_aliases, deleted_edges, relocated_home_topics)``.
     """
 
     b = dialect.bind
@@ -1667,6 +1672,7 @@ def _rebuild_topic_from_intact_episodes_in_tx(
             max(0, int(cur_cues.rowcount or 0)),
             max(0, int(cur_alias.rowcount or 0)),
             max(0, int(cur_edges.rowcount or 0)),
+            refreshed_home_topics,
         )
 
     summaries: list[str] = []
@@ -1826,7 +1832,7 @@ def _rebuild_topic_from_intact_episodes_in_tx(
             owner_scope_key,
         ),
     )
-    return False, 0, 0, deleted_aliases, 0
+    return False, 0, 0, deleted_aliases, 0, set()
 
 
 class DreamTopicRepository(DualBackendStore):
@@ -4945,8 +4951,9 @@ def cleanup_dream_topics_for_turns_in_tx(
         )
 
     # 6. Rebuild or delete every affected topic strictly from surviving intact episodes.
+    relocated_home_topics: set[str] = set()
     for tid in sorted(affected_topics):
-        was_deleted, d_dec, d_cue, d_alias, d_edge = _rebuild_topic_from_intact_episodes_in_tx(
+        was_deleted, d_dec, d_cue, d_alias, d_edge, home_tids = _rebuild_topic_from_intact_episodes_in_tx(
             conn,
             dialect,
             topic_id=tid,
@@ -4959,10 +4966,44 @@ def cleanup_dream_topics_for_turns_in_tx(
         deleted_cues += d_cue
         deleted_aliases += d_alias
         deleted_edges += d_edge
+        relocated_home_topics.update(home_tids)
         if was_deleted:
             deleted_topics += 1
         else:
             rebuilt_topics += 1
+
+    # 7. After all empty-topic relocations complete, re-resolve deferred decision links on each
+    # surviving home topic so relocated multi-step chains (drops/replacements) stay linked.
+    for htid in sorted(relocated_home_topics):
+        extra_keys, _rebound, _unmatched = _resolve_deferred_decision_links_in_tx(
+            conn,
+            dialect,
+            topic_id=htid,
+            team_id=clean_team,
+            scope_kind=SCOPE_KIND_PERSONAL,
+            owner_scope_key=clean_person,
+            now_ts=ts,
+        )
+        for dkey in sorted(extra_keys):
+            _recompute_decision_timeline_in_tx(
+                conn,
+                dialect,
+                topic_id=htid,
+                team_id=clean_team,
+                scope_kind=SCOPE_KIND_PERSONAL,
+                owner_scope_key=clean_person,
+                decision_key=dkey,
+                now_ts=ts,
+            )
+        if extra_keys:
+            _refresh_topic_pretokenized_in_tx(
+                conn,
+                dialect,
+                topic_id=htid,
+                team_id=clean_team,
+                scope_kind=SCOPE_KIND_PERSONAL,
+                owner_scope_key=clean_person,
+            )
 
     snapshots_cleared = 0
     if table_exists(conn, dialect, "dream_index_version"):

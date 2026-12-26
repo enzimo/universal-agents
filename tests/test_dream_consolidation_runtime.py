@@ -5247,6 +5247,96 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
     ]
     assert aud_decs == ["Use admin/audit-log for auth events"]
 
+    # 8. Topics headed 'admin/...' stay distinct with separate decisions, while login-context sentences
+    # with hyphenated admin/root passwords redact out of summaries, decisions, search text, and cues.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="edgar_admin_headings",
+        conversation_id="conv_ah_1",
+        turns=[{"problem_text": "topic: admin/billing-page\nUse Stripe for payments."}],
+        base_offset_hours=-30.0,
+    )
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="edgar_admin_headings",
+        conversation_id="conv_ah_2",
+        turns=[{"problem_text": "topic: admin/user-settings\nUse Adyen for payments."}],
+        base_offset_hours=-20.0,
+    )
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="edgar_admin_headings",
+        conversation_id="conv_ah_3",
+        turns=[{"problem_text": "topic: admin/audit-log\nTrack audit trail entries."}],
+        base_offset_hours=-10.0,
+    )
+    assert (
+        runtime.consolidate_owner(
+            team_id=TEAM,
+            owner_scope_key="edgar_admin_headings",
+            max_seconds=60.0,
+            now_utc=_iso(0),
+        ).episodes_committed
+        == 3
+    )
+    ah_topics = dream_repo.list_topics(team_id=TEAM, owner_scope_key="edgar_admin_headings")
+    assert len(ah_topics) == 3
+    ah_active = sorted(
+        d.decision_text
+        for tp in ah_topics
+        for d in dream_repo.list_decisions(team_id=TEAM, owner_scope_key="edgar_admin_headings", topic_id=tp.topic_id)
+        if d.status == "active"
+    )
+    assert ah_active == ["Use Adyen for payments", "Use Stripe for payments"]
+
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="edgar_admin_headings",
+        conversation_id="conv_ah_login_pw",
+        turns=[
+            {
+                "problem_text": (
+                    "topic: Staging Login Notes\n"
+                    "Connect to staging with admin/tiger-lily\n"
+                    "Log in to staging with admin/tiger-lily\n"
+                    "ssh to staging with root/tiger-lily\n"
+                    "The staging login is root/tiger-lily\n"
+                    "Use admin/tiger-lily for the staging login"
+                )
+            }
+        ],
+        base_offset_hours=-5.0,
+    )
+    assert (
+        runtime.consolidate_conversation(
+            team_id=TEAM,
+            owner_scope_key="edgar_admin_headings",
+            conversation_id="conv_ah_login_pw",
+            max_seconds=60.0,
+            now_utc=_iso(0),
+        ).episodes_committed
+        == 1
+    )
+    t_stg = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key="edgar_admin_headings", slug="staging-login-notes")
+    assert t_stg is not None
+    stg_eps = dream_repo.list_episodes(team_id=TEAM, owner_scope_key="edgar_admin_headings", topic_id=t_stg.topic_id)
+    stg_decs = dream_repo.list_decisions(team_id=TEAM, owner_scope_key="edgar_admin_headings", topic_id=t_stg.topic_id)
+    stg_cues = dream_repo.list_cues(team_id=TEAM, owner_scope_key="edgar_admin_headings", topic_id=t_stg.topic_id)
+    stg_blob = " ".join(
+        [
+            t_stg.summary_text,
+            t_stg.pretokenized_text,
+            *(f"{ep.episode_title} {ep.episode_summary}" for ep in stg_eps),
+            *(d.decision_text for d in stg_decs),
+            *(c.cue_word for c in stg_cues),
+        ]
+    ).casefold()
+    assert "tiger-lily" not in stg_blob and "tiger" not in stg_blob
+
 
 
 
