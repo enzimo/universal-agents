@@ -954,3 +954,43 @@ embedding:
     assert loaded.embedding.provider == "local"
     assert loaded.embedding.model_id == "harrier-oss-v1-0.6b"
     assert loaded.embedding.api_base is None
+
+
+def test_source_env_file_sanitizes_dot_and_traversal_filenames_and_cleans_up_on_write_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = OnboardingWebService(
+        OnboardingWebSettings(instance_root=str(tmp_path / "instance"))
+    )
+
+    for bad_name in ("..", ".", "dir/..", "..\\..", "bad\x00name.env"):
+        env_path_str, temp_dir = service._source_env_file(
+            {"source_env_content": "FOO=bar\n", "source_env_filename": bad_name}
+        )
+        assert env_path_str is not None and temp_dir is not None
+        try:
+            env_path = Path(env_path_str).resolve()
+            temp_root = Path(temp_dir.name).resolve()
+            assert env_path.parent == temp_root
+            assert env_path.read_text(encoding="utf-8") == "FOO=bar\n"
+        finally:
+            temp_dir.cleanup()
+
+    created_dirs: list[Path] = []
+    real_write_text = Path.write_text
+
+    def _failing_write(self: Path, *args, **kwargs):
+        created_dirs.append(self.parent)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", _failing_write)
+    try:
+        with pytest.raises(OSError, match="disk full"):
+            service._source_env_file(
+                {"source_env_content": "FOO=bar\n", "source_env_filename": "team.env"}
+            )
+    finally:
+        monkeypatch.setattr(Path, "write_text", real_write_text)
+
+    assert len(created_dirs) == 1
+    assert not created_dirs[0].exists()
