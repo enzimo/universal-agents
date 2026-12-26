@@ -1045,14 +1045,18 @@ class KnowledgeService:
     def get_contribution(self, actor: KnowledgeActor, contribution_id: str, *, action: str = PRIVATE_READ) -> KnowledgeContribution:
         self._require_enabled()
         contribution = self._repository.get_contribution(contribution_id)
-        if contribution is None or not private_access(
-            person_id=actor.work_person_id or None,
-            owner_id=contribution.owner_person_id,
-            resource_type=RESOURCE_KNOWLEDGE_CONTRIBUTION,
-            resource_id=contribution_id,
-            action=action,
-        ).allowed:
-            # The same answer for "missing" and "someone else's", so ids reveal nothing.
+        if (
+            contribution is None
+            or contribution.team_id != actor.team_id
+            or not private_access(
+                person_id=actor.work_person_id or None,
+                owner_id=contribution.owner_person_id,
+                resource_type=RESOURCE_KNOWLEDGE_CONTRIBUTION,
+                resource_id=contribution_id,
+                action=action,
+            ).allowed
+        ):
+            # The same answer for "missing", "another team's", and "someone else's", so ids reveal nothing.
             raise KnowledgeError(CODE_NOT_FOUND, f"There is no contribution {contribution_id} for this person.")
         return contribution
 
@@ -1505,6 +1509,7 @@ class KnowledgeService:
     def open_notes(self, actor: KnowledgeActor, *, space: str = "team", limit: int = 20) -> list[KnowledgeNote]:
         """Open notes in the team space, or in the actor's own person's space."""
 
+        self._require_enabled()
         chosen = self._readable_spaces(actor, space)
         if len(chosen) != 1:
             raise KnowledgeError(CODE_INVALID, "space must be team or personal.")
@@ -1523,13 +1528,25 @@ class KnowledgeService:
         return references
 
     def resolve_note(self, actor: KnowledgeActor, note_id: str, *, merged: bool) -> None:
-        notes = {note.note_id: note for note in self.open_notes(actor, space="team", limit=100)}
-        if actor.work_person_id:
-            notes.update({note.note_id: note for note in self.open_notes(actor, space="personal", limit=100)})
-        if note_id not in notes:
+        self._require_enabled()
+        note = self._repository.get_note(note_id)
+        can_resolve = (
+            note is not None
+            and note.team_id == actor.team_id
+            and note.status is NoteStatus.OPEN
+            and (
+                note.space is KnowledgeSpace.TEAM
+                or (bool(actor.work_person_id) and note.owner_person_id == actor.work_person_id)
+            )
+        )
+        if not can_resolve:
             raise KnowledgeError(CODE_NOT_FOUND, f"There is no open note {note_id} you can resolve.")
         status = NoteStatus.RESOLVED if merged else NoteStatus.DISMISSED
-        self._repository.resolve_note(note_id, team_id=actor.team_id, status=status, actor=actor, now=self._clock())
+        resolved = self._repository.resolve_note(
+            note_id, team_id=actor.team_id, status=status, actor=actor, now=self._clock()
+        )
+        if not resolved:
+            raise KnowledgeError(CODE_NOT_FOUND, f"There is no open note {note_id} you can resolve.")
 
     def activity(self, actor: KnowledgeActor, *, hours: int = 24) -> ActivityReport:
         self._require_enabled()
