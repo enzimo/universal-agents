@@ -1205,8 +1205,14 @@ class WebsiteConversationHandlers:
             reply_kwargs["knowledge_view"] = knowledge_view
         if referenced_conversations:
             reply_kwargs["referenced_conversations"] = referenced_conversations
-        response = await self.application.reply_to_pending_query(**reply_kwargs)
-        if getattr(response, "knowledge_view_sent", False) and knowledge_view is not None:
+        reply_recorded = False
+        reply: Any = None
+        view_recorded = False
+
+        def _record_answer_view_summary(resp: Any) -> None:
+            nonlocal accepted, view_recorded
+            if view_recorded or not (getattr(resp, "knowledge_view_sent", False) and knowledge_view is not None):
+                return
             sent_view = knowledge_view
             updated = record_sent_knowledge_view_summary(
                 lambda: self.application.transcripts.record_knowledge_view_summary(
@@ -1217,21 +1223,43 @@ class WebsiteConversationHandlers:
                 ),
                 message_id=accepted.message_id,
                 session_key=session_key,
-                correlation_id=getattr(response, "correlation_id", None) or waiting_question_id,
+                correlation_id=getattr(resp, "correlation_id", None) or waiting_question_id,
                 logger=self._logger,
             )
             if updated is not None:
                 accepted = updated
-        # Record the reply before this code next pauses (no await in between):
-        # messages still queued when the answer's reply wait closed are passed
-        # on only after that pause (reply_leftovers), so the history keeps the
-        # team lead's order.
-        reply = self.application.transcripts.record_local_response(
-            owner_canonical_user_id=owner,
-            session_key=session_key,
-            client_request_id=client_request_id,
-            response=response,
-        )
+            view_recorded = True
+
+        def _commit_clarification_terminal_response(
+            terminal_response: Any,
+            finish_request: Any,
+        ) -> None:
+            nonlocal reply, reply_recorded
+            _record_answer_view_summary(terminal_response)
+            reply = self.application.transcripts.record_local_response(
+                owner_canonical_user_id=owner,
+                session_key=session_key,
+                client_request_id=client_request_id,
+                response=terminal_response,
+                finalize_request=finish_request,
+                lock_request_correlation_id=getattr(terminal_response, "correlation_id", None),
+            )
+            reply_recorded = True
+
+        reply_kwargs["commit_terminal_response"] = _commit_clarification_terminal_response
+        response = await self.application.reply_to_pending_query(**reply_kwargs)
+        _record_answer_view_summary(response)
+        if not reply_recorded:
+            # Record the reply before this code next pauses (no await in between):
+            # messages still queued when the answer's reply wait closed are passed
+            # on only after that pause (reply_leftovers), so the history keeps the
+            # team lead's order.
+            reply = self.application.transcripts.record_local_response(
+                owner_canonical_user_id=owner,
+                session_key=session_key,
+                client_request_id=client_request_id,
+                response=response,
+            )
         return response, tuple(
             message for message in (accepted, reply) if message is not None
         )

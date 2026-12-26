@@ -150,7 +150,7 @@ llm:
 
   context_window_tokens: 800000                 # Explicit context-window size used for prompt budgeting and compaction. If omitted, the runtime default is used.
 
-  max_output_tokens: 55296                      # Optional provider-supported cap. Native OpenAI/xAI use Responses max_output_tokens; Chat-compatible routes use the provider-appropriate completion-token field; not sent to openai-codex.
+  max_output_tokens: 55296                      # Optional provider-supported cap. Native OpenAI/xAI use Responses max_output_tokens; native Anthropic uses max_tokens (capped at the model's known output limit; null uses the model's known limit or this default when unknown); Chat-compatible routes use the provider-appropriate completion-token field; not sent to openai-codex.
 
   stream: null                                  # Optional LiteLLM streaming override. null keeps the adapter default; responses mode rejects false because Strands consumes streamed events.
   litellm_api_mode: chat_completions            # API used by provider=litellm. Keep chat_completions for OpenRouter/generic compatibility; select responses only when the endpoint implements POST /responses.

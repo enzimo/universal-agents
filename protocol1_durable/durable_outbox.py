@@ -678,6 +678,15 @@ class Protocol1DurableOutbox:
             False,
             None,
         )
+        durable_headers(
+            {
+                "kind": kind,
+                "message_id": primary_msg_id,
+                "idempotency_key": primary_idem,
+            },
+            traceparent=traceparent,
+            tracestate=tracestate,
+        )
         lifetime = min(lifetime_seconds or spec.expiry_seconds, spec.expiry_seconds)
         expires_at = now + timedelta(seconds=lifetime)
         auth_expiries: list[datetime] = []
@@ -711,6 +720,15 @@ class Protocol1DurableOutbox:
                 spec,
                 False,
                 None,
+            )
+            durable_headers(
+                {
+                    "kind": kind,
+                    "message_id": copy_msg_id,
+                    "idempotency_key": copy_idem,
+                },
+                traceparent=traceparent,
+                tracestate=tracestate,
             )
             copy_auth_exp = _authority_expiry(effective_copy_auth)
             if copy_auth_exp is not None:
@@ -1408,6 +1426,53 @@ class Protocol1DurableOutbox:
         finally:
             self._release_in_flight(message_id, slot, result=outcome)
 
+    def _defer_pending_sign_error(
+        self,
+        entry: DurableOutboxEntry,
+        *,
+        now: datetime,
+        error: Exception,
+    ) -> PublishAttemptResult:
+        attempt = entry.attempt_count + 1
+        delay = backoff_seconds_for_attempt(attempt)
+        next_at = now + timedelta(seconds=delay)
+        should_log = self._should_log_deferred(entry, attempt=attempt, reason=REASON_UNEXPECTED_ERROR, now=now)
+        if should_log:
+            self._logger.error(
+                "Protocol 1 durable outbox pending-sign finalization failed; backed off so later entries proceed. "
+                "event=protocol1_outbox_pending_sign_failed reason=%s message_id=%s kind=%s task_id=%s "
+                "attempt=%d retry_in_seconds=%.1f error_type=%s error=%s",
+                REASON_UNEXPECTED_ERROR,
+                entry.message_id,
+                entry.kind,
+                entry.task_id or "-",
+                attempt,
+                delay,
+                type(error).__name__,
+                error,
+            )
+        updated = (
+            self._repo.schedule_retry(
+                entry.message_id,
+                attempt_count=attempt,
+                next_attempt_at_utc=next_at,
+                error_code=REASON_UNEXPECTED_ERROR,
+                error_message=f"{type(error).__name__}: {error}",
+                logged_reason=REASON_UNEXPECTED_ERROR if should_log else entry.last_logged_reason,
+                last_logged_at_utc=now if should_log else entry.last_logged_at_utc,
+                updated_at_utc=now,
+                keep_pending_sign=True,
+            )
+            or entry
+        )
+        return PublishAttemptResult(
+            entry=updated,
+            status=STATUS_PENDING_SIGN,
+            published=False,
+            expired=False,
+            reason=REASON_UNEXPECTED_ERROR,
+        )
+
     async def _finalize_pending_sign_entry(
         self,
         entry: DurableOutboxEntry,
@@ -1426,11 +1491,24 @@ class Protocol1DurableOutbox:
             )
         payload = entry.pending_sign_payload
         if not isinstance(payload, Mapping):
-            raise DurableOutboxError(f"Pending-sign outbox entry {entry.message_id!r} is missing pending_sign_payload")
-        identity = self._identity_provider()
+            return None, self._defer_pending_sign_error(
+                entry,
+                now=now,
+                error=DurableOutboxError(
+                    f"Pending-sign outbox entry {entry.message_id!r} is missing pending_sign_payload"
+                ),
+            )
+        try:
+            identity = self._identity_provider()
+        except Exception as exc:
+            return None, self._defer_pending_sign_error(entry, now=now, error=exc)
         agent = payload.get("agent")
         agent_str = str(agent) if isinstance(agent, str) and agent else None
-        if not self._identity_covers(identity, team=entry.team_id, agent=agent_str, moment=now):
+        try:
+            covers = self._identity_covers(identity, team=entry.team_id, agent=agent_str, moment=now)
+        except Exception as exc:
+            return None, self._defer_pending_sign_error(entry, now=now, error=exc)
+        if not covers:
             if self._pending_sign_unrecoverable is not None:
                 unrecoverable = self._pending_sign_unrecoverable(entry, identity, agent_str, now)
                 if unrecoverable:
@@ -1482,83 +1560,88 @@ class Protocol1DurableOutbox:
                 reason=REASON_PENDING_SIGN,
             )
 
-        spec = KINDS[entry.kind]
-        raw_lifetime = payload.get("lifetime_seconds")
-        requested_lifetime = (
-            int(raw_lifetime)
-            if isinstance(raw_lifetime, int) and not isinstance(raw_lifetime, bool) and raw_lifetime > 0
-            else spec.expiry_seconds
-        )
-        remaining_seconds = max(1, int((entry.expires_at_utc - now).total_seconds()))
-        effective_lifetime = min(requested_lifetime, spec.expiry_seconds, remaining_seconds)
-        body = payload["body"]
-        audience = payload["audience"]
-        authority = payload.get("authority")
-        copy_authority = payload.get("copy_authority")
-        traceparent = payload.get("traceparent")
-        tracestate = payload.get("tracestate")
+        try:
+            spec = KINDS[entry.kind]
+            raw_lifetime = payload.get("lifetime_seconds")
+            requested_lifetime = (
+                int(raw_lifetime)
+                if isinstance(raw_lifetime, int) and not isinstance(raw_lifetime, bool) and raw_lifetime > 0
+                else spec.expiry_seconds
+            )
+            remaining_seconds = max(1, int((entry.expires_at_utc - now).total_seconds()))
+            effective_lifetime = min(requested_lifetime, spec.expiry_seconds, remaining_seconds)
+            body = payload["body"]
+            audience = payload["audience"]
+            authority = payload.get("authority")
+            copy_authority = payload.get("copy_authority")
+            traceparent = payload.get("traceparent")
+            tracestate = payload.get("tracestate")
 
-        primary = sign_durable_frame(
-            identity=identity,
-            kind=entry.kind,
-            team=entry.team_id,
-            body=body,
-            audience=audience,
-            issued_at=now,
-            agent=agent_str,
-            authority=authority,
-            lifetime_seconds=effective_lifetime,
-            traceparent=traceparent,
-            tracestate=tracestate,
-            message_id=entry.message_id,
-        )
-        copy_frame = self._build_copy_frame(
-            identity=identity,
-            kind=entry.kind,
-            team=entry.team_id,
-            body=body,
-            primary_audience=audience,
-            primary_message_id=primary.message_id,
-            issued_at=now,
-            agent=agent_str,
-            authority=copy_authority if copy_authority is not None else authority,
-            lifetime_seconds=effective_lifetime,
-            traceparent=traceparent,
-            tracestate=tracestate,
-            copy_message_id=entry.copy_message_id,
-        )
-        if primary.idempotency_key != entry.primary_idempotency_key:
-            raise DurableOutboxError(
-                f"Pending-sign primary idempotency key mismatch for {entry.message_id}: "
-                f"{primary.idempotency_key!r} != {entry.primary_idempotency_key!r}"
+            primary = sign_durable_frame(
+                identity=identity,
+                kind=entry.kind,
+                team=entry.team_id,
+                body=body,
+                audience=audience,
+                issued_at=now,
+                agent=agent_str,
+                authority=authority,
+                lifetime_seconds=effective_lifetime,
+                traceparent=traceparent,
+                tracestate=tracestate,
+                message_id=entry.message_id,
             )
-        if (
-            copy_frame is not None
-            and entry.copy_idempotency_key is not None
-            and copy_frame.idempotency_key != entry.copy_idempotency_key
-        ):
-            raise DurableOutboxError(
-                f"Pending-sign copy idempotency key mismatch for {entry.message_id}: "
-                f"{copy_frame.idempotency_key!r} != {entry.copy_idempotency_key!r}"
+            copy_frame = self._build_copy_frame(
+                identity=identity,
+                kind=entry.kind,
+                team=entry.team_id,
+                body=body,
+                primary_audience=audience,
+                primary_message_id=primary.message_id,
+                issued_at=now,
+                agent=agent_str,
+                authority=copy_authority if copy_authority is not None else authority,
+                lifetime_seconds=effective_lifetime,
+                traceparent=traceparent,
+                tracestate=tracestate,
+                copy_message_id=entry.copy_message_id,
             )
-        effective_expiry, _ = _effective_expiry(primary, copy_frame)
-        finalized = self._repo.finalize_pending_sign(
-            entry.message_id,
-            primary_subject=primary.subject,
-            primary_headers=primary.headers,
-            primary_frame_text=primary.frame_text,
-            primary_idempotency_key=primary.idempotency_key,
-            expires_at_utc=primary.expires_at_utc,
-            effective_expires_at_utc=min(effective_expiry, entry.effective_expires_at_utc),
-            signed_at_utc=now,
-            copy_message_id=None if copy_frame is None else copy_frame.message_id,
-            copy_subject=None if copy_frame is None else copy_frame.subject,
-            copy_headers=None if copy_frame is None else copy_frame.headers,
-            copy_frame_text=None if copy_frame is None else copy_frame.frame_text,
-            copy_idempotency_key=None if copy_frame is None else copy_frame.idempotency_key,
-        )
-        if finalized is None:
-            raise DurableOutboxError(f"Outbox entry {entry.message_id!r} disappeared during pending-sign finalization")
+            if primary.idempotency_key != entry.primary_idempotency_key:
+                raise DurableOutboxError(
+                    f"Pending-sign primary idempotency key mismatch for {entry.message_id}: "
+                    f"{primary.idempotency_key!r} != {entry.primary_idempotency_key!r}"
+                )
+            if (
+                copy_frame is not None
+                and entry.copy_idempotency_key is not None
+                and copy_frame.idempotency_key != entry.copy_idempotency_key
+            ):
+                raise DurableOutboxError(
+                    f"Pending-sign copy idempotency key mismatch for {entry.message_id}: "
+                    f"{copy_frame.idempotency_key!r} != {entry.copy_idempotency_key!r}"
+                )
+            effective_expiry, _ = _effective_expiry(primary, copy_frame)
+            finalized = self._repo.finalize_pending_sign(
+                entry.message_id,
+                primary_subject=primary.subject,
+                primary_headers=primary.headers,
+                primary_frame_text=primary.frame_text,
+                primary_idempotency_key=primary.idempotency_key,
+                expires_at_utc=primary.expires_at_utc,
+                effective_expires_at_utc=min(effective_expiry, entry.effective_expires_at_utc),
+                signed_at_utc=now,
+                copy_message_id=None if copy_frame is None else copy_frame.message_id,
+                copy_subject=None if copy_frame is None else copy_frame.subject,
+                copy_headers=None if copy_frame is None else copy_frame.headers,
+                copy_frame_text=None if copy_frame is None else copy_frame.frame_text,
+                copy_idempotency_key=None if copy_frame is None else copy_frame.idempotency_key,
+            )
+            if finalized is None:
+                raise DurableOutboxError(
+                    f"Outbox entry {entry.message_id!r} disappeared during pending-sign finalization"
+                )
+        except Exception as exc:
+            return None, self._defer_pending_sign_error(entry, now=now, error=exc)
         return finalized, None
 
     async def _publish_loaded(self, entry: DurableOutboxEntry) -> PublishAttemptResult:

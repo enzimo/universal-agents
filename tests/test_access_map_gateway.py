@@ -368,6 +368,7 @@ async def test_access_map_routes_use_the_signed_in_person_and_write_checks(tmp_p
             assert lead["key"] == "agent_type:TeamArchitect" and lead["grants"][0]["chain"] == ["You", "TeamArchitect"]
             assert (await client.get("/api/web-chat/access-map", params={"view": "secrets"})).status == 400
             assert (await client.get("/api/web-chat/access-map", params={"offset": "-1"})).status == 400
+            assert (await client.get("/api/web-chat/access-map", params={"offset": "\u00b2"})).status == 400
             tools = await (await client.get("/api/web-chat/access-map", params={"view": "tools", "offset": "20"})).json()
             assert tools["offset"] == 20 and tools["items"]
             operations = await client.get("/api/web-chat/access-map/tools/cli%3Agoogle/operations", params={"offset": "20"})
@@ -381,6 +382,9 @@ async def test_access_map_routes_use_the_signed_in_person_and_write_checks(tmp_p
             assert (await refused.json()) == {"status": "refused", "error": "Say why you are blocking it; people read the reason."}
             bad_hours = await client.post("/api/web-chat/access-map/blocks", headers=headers, json={**body, "hours": "soon"})
             assert (await bad_hours.json())["error"] == "Choose how long the block lasts."
+            unicode_hours = await client.post("/api/web-chat/access-map/blocks", headers=headers, json={**body, "hours": "\u00b2"})
+            assert unicode_hours.status == 409
+            assert (await unicode_hours.json())["error"] == "Choose how long the block lasts."
             created = await client.post("/api/web-chat/access-map/blocks", headers=headers, json=body)
             assert created.status == 200
             block = (await created.json())["block"]

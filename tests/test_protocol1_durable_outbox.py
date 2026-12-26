@@ -49,6 +49,7 @@ from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.identity import HostIdentity, IdentityError
 from protocol1_durable.durable_outbox import (
     JS_ERR_STREAM_FULL,
+    MAX_TRACESTATE_CHARS,
     OUTBOX_BACKOFF_SECONDS,
     PERIODIC_WARNING_INTERVAL_SECONDS,
     REASON_EXPIRED,
@@ -1066,6 +1067,7 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
     assert len(js.stored) == pub_count_before + 1, "TOCTOU loser must NOT publish a second frame"
 
 
+@pytest.mark.live
 @pytest.mark.postgres
 def test_protocol1_durable_outbox_repository_postgres() -> None:
     """Verify Protocol1DurableOutboxRepository full lifecycle on a real PostgreSQL server."""
@@ -1674,3 +1676,79 @@ def test_unrecoverable_pending_sign_real_handle_agent_outbox_expired_settles_wit
     worker_row = live_outbox.repository.get(e_worker_result.message_id)
     assert worker_row is not None and worker_row.status == STATUS_EXPIRED and worker_row.failure_reported_at_utc is not None
     assert any(json.loads(payload.decode("utf-8")).get("kind") == "person.notify" for _, payload, _ in js.stored)
+
+
+def test_pending_sign_eagerly_rejects_oversized_headers_and_backs_off_finalization_errors(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Pending-sign entries validate header limits at enqueue time and back off finalization errors instead of hot-looping."""
+
+    repo = _sqlite_repo(tmp_path, "pending_sign_backoff.db")
+    _, _, sessionless_identity = _lead_store_bundle(fixtures.trust_store(), with_session=False)
+    clock, js = FakeClock(BASE_TIME), FaultyJetStream()
+
+    # 1. Oversized tracestate is rejected eagerly even when the entry would enter pending_sign.
+    outbox_pending = _make_outbox(repo, js, clock, identity=sessionless_identity)
+    body = _load_example_body("person.notify", "agent.json")
+    with pytest.raises(DurableHeadersTooLarge):
+        outbox_pending.enqueue(
+            kind="person.notify",
+            team=TEAM,
+            body=body,
+            audience=_EDGE_AUDIENCE,
+            agent="lead",
+            tracestate="k=" + ("x" * (MAX_TRACESTATE_CHARS + 1)),
+        )
+    assert repo.count_pending(_LEAD_SCOPE) == 0
+
+    # 2. A transient error during pending_sign finalization backs off with keep_pending_sign=True
+    #    so drain_once() does not hot-loop, then recovers once the error clears.
+    entry = outbox_pending.enqueue(
+        kind="person.notify",
+        team=TEAM,
+        body=body,
+        audience=_EDGE_AUDIENCE,
+        agent="lead",
+    )
+    assert entry.status == STATUS_PENDING_SIGN
+
+    renewed_identity = _lead_identity()
+    fail_provider = [True]
+
+    def _flaky_identity() -> HostIdentity:
+        if fail_provider[0]:
+            raise RuntimeError("transient identity store unavailable")
+        return renewed_identity
+
+    flaky_outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=_LEAD_SCOPE,
+        identity_provider=_flaky_identity,
+        clock=clock,
+        partitions=8,
+    )
+    with caplog.at_level(logging.ERROR):
+        first_res = asyncio.run(flaky_outbox.publish_entry(entry.message_id))
+    assert first_res.status == STATUS_PENDING_SIGN
+    assert first_res.published is False and first_res.expired is False
+    assert first_res.reason == REASON_UNEXPECTED_ERROR
+    assert "event=protocol1_outbox_pending_sign_failed" in caplog.text
+
+    backed_off = repo.get(entry.message_id)
+    assert backed_off is not None
+    assert backed_off.status == STATUS_PENDING_SIGN
+    assert backed_off.attempt_count == 1
+    assert backed_off.last_error_code == REASON_UNEXPECTED_ERROR
+    assert backed_off.next_attempt_at_utc > clock.now
+
+    # Immediate drain_once() skips the backed-off row (no hot loop).
+    assert asyncio.run(flaky_outbox.drain_once()) == 0
+
+    # After backoff elapses and the provider recovers, drain_once() finalizes and publishes cleanly.
+    fail_provider[0] = False
+    clock.advance(2.0)
+    assert asyncio.run(flaky_outbox.drain_once()) == 1
+    published = repo.get(entry.message_id)
+    assert published is not None and published.status == STATUS_PUBLISHED
+    assert len(js.stored) == 1

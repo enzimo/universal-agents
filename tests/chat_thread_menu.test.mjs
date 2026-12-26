@@ -572,14 +572,14 @@ test("F13/F14/F17: saved Ask thread rows, 409 lock handling, and read-only compo
   assert.match(chatJs, /lockedErr\.nonRetryable = true/);
   assert.match(chatJs, /failure\.setAttribute\("role", delivery\.nonRetryable \? "alert" : "status"\)/);
 
-  // F17: Light and Dark read-only composer buttons keep opacity: 1 and hover/send-modifier guards :not(:disabled).
+  // F17 + #381 (C19): Light and Dark disabled composer/send buttons keep opacity: 1 and hover/send-modifier guards :not(:disabled).
   assert.match(
     css,
-    /:root\[data-color-mode="dark"\] \.message-form\.is-read-only \.composer-icon-button:disabled,\s*:root\[data-color-mode="dark"\] \.message-form\.is-read-only \.send-icon-button:disabled \{[^}]*opacity:\s*1;/,
+    /:is\([\s\S]*?\.composer-icon-button,\s*\.send-icon-button\s*\):disabled[^{]*\{[^}]*opacity:\s*1;/,
   );
   assert.match(
     css,
-    /\.message-form\.is-read-only \.composer-icon-button:disabled,\s*\.message-form\.is-read-only \.send-icon-button:disabled \{[^}]*opacity:\s*1;/,
+    /:root\[data-color-mode="dark"\] :is\([\s\S]*?\.composer-icon-button,\s*\.send-icon-button\s*\):disabled[^{]*\{[^}]*opacity:\s*1;/,
   );
   assert.match(css, /\.button\.send-icon-button:not\(:disabled\):hover/);
   assert.match(css, /\.message-form\.is-send-modifier-held \.button\.send-icon-button:not\(:disabled\)/);

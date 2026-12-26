@@ -1417,3 +1417,79 @@ def test_upgrade_adds_missing_agent_query_token_once_and_warns_for_environment_m
     assert expected_cmd in caplog.text
 
 
+@pytest.mark.parametrize("failing_step", ["register", "wait_ready"])
+def test_ensure_openshell_gateway_terminates_process_when_startup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_step: str
+) -> None:
+    """ensure_openshell_gateway must terminate its spawned process if registration or readiness fails."""
+    import docker.launch_headless as lh
+
+    config = _make_config(tmp_path)
+    config.security_layer.mode = "openshell"
+    config.security_layer.openshell.manage_gateway = True
+
+    class _FakeProc:
+        pid = 24680
+
+        def poll(self) -> int | None:
+            return None
+
+    proc = _FakeProc()
+    terminated: list[tuple[object, str]] = []
+    monkeypatch.setattr(lh, "build_openshell_gateway_command", lambda _cfg, *, env: ["openshell-gateway"])
+    monkeypatch.setattr(lh, "build_openshell_gateway_env", lambda _cfg, *, env: dict(env))
+    monkeypatch.setattr(lh.subprocess, "Popen", lambda *_a, **_kw: proc)
+    monkeypatch.setattr(lh, "terminate_process", lambda process, name, **_kw: terminated.append((process, name)))
+    if failing_step == "register":
+        monkeypatch.setattr(
+            lh,
+            "register_openshell_gateway",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("register failed")),
+        )
+    else:
+        monkeypatch.setattr(lh, "register_openshell_gateway", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            lh,
+            "wait_for_openshell_gateway_ready",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("not ready")),
+        )
+
+    with pytest.raises(RuntimeError, match="register failed|not ready"):
+        lh.ensure_openshell_gateway(config, env={})
+
+    assert terminated == [(proc, "OpenShell gateway")]
+
+
+def test_terminate_process_logs_error_without_raising_if_sigkill_wait_times_out(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """terminate_process must not raise TimeoutExpired after SIGKILL so remaining shutdown steps run."""
+    import subprocess
+    import docker.launch_headless as lh
+
+    events: list[str] = []
+
+    class _UnkillableProc:
+        pid = 99999
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            events.append("terminate")
+
+        def kill(self) -> None:
+            events.append("kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            events.append(f"wait:{timeout}")
+            raise subprocess.TimeoutExpired(cmd="stuck", timeout=timeout or 0)
+
+    with caplog.at_level(logging.ERROR, logger="docker.launch_headless"):
+        lh.terminate_process(_UnkillableProc(), "stuck-service", timeout_seconds=0.0)  # type: ignore[arg-type]
+
+    assert events == ["terminate", "kill", "wait:5.0"]
+    assert "event=process_kill_wait_timeout" in caplog.text
+    assert "pid=99999" in caplog.text
+
+

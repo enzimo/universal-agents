@@ -14,13 +14,14 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from custom_agents.token_estimation import truncate_to_token_budget
+from custom_agents.tool_result_json import summarize_json_text
 
 # Saved results live in state/tool_results, which file tools and the sandbox
 # cannot reach; inspect_tool_result_artifact is the one way an agent reads them.
 SAVED_RESULT_MESSAGE = (
-    "The full result is saved. Read the parts you need with inspect_tool_result_artifact("
-    'manifest_path=<artifact_manifest_path>, action="head", "grep" or "read_range"); '
-    "do not read all of it back into context."
+    "Full result saved. Read parts with inspect_tool_result_artifact("
+    'manifest_path=<artifact_manifest_path>, action="read_json", "json_outline", '
+    '"read_chars", "head", "grep" or "read_range").'
 )
 
 DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS = 6250
@@ -207,7 +208,7 @@ def parse_managed_replacement(text: str) -> Optional[Dict[str, Any]]:
         return None
     try:
         parsed = json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     if isinstance(parsed, dict) and (
         parsed.get("filtered_tool_result")
@@ -216,16 +217,6 @@ def parse_managed_replacement(text: str) -> Optional[Dict[str, Any]]:
     ):
         return parsed
     return None
-
-
-def is_managed_replacement(text: str) -> bool:
-    """Whether ``text`` is already a managed offload or filter replacement payload."""
-
-    parsed = parse_managed_replacement(text)
-    return bool(
-        isinstance(parsed, dict)
-        and (parsed.get("offloaded_tool_result") or parsed.get("filtered_tool_result"))
-    )
 
 
 def merged_filter_config(filters: Optional[Mapping[str, Any]], name: str) -> Dict[str, Any]:
@@ -292,7 +283,7 @@ def classify_tool_result_text(
     whole.
     """
 
-    if not text or is_managed_replacement(text):
+    if not text:
         return None
     token_count = text_tokens if text_tokens is not None else estimate_tokens(text)
     normalized = text[:_CLASSIFY_SCAN_CHARS]
@@ -389,7 +380,7 @@ def _classify_json_semantic(
         return _UNMATCHED
     try:
         parsed = json.loads(stripped)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return _UNMATCHED
     if not _json_large_signal(parsed):
         return _UNMATCHED
@@ -593,6 +584,13 @@ def build_hygiene_replacement_payload(
         payload["tool_use_id"] = tool_use_id
     if artifact_dir is not None:
         payload["artifact_dir"] = str(artifact_dir)
+    if not artifact_only and resolved_original_tokens >= 400:
+        outline_budget = min(2600, max(250, resolved_original_chars // 12))
+        outline_result = summarize_json_text(text, max_chars_budget=outline_budget)
+        if outline_result is not None:
+            outline, outline_truncated = outline_result
+            payload["json_outline"] = outline
+            payload["json_outline_truncated"] = outline_truncated
     return payload
 
 
@@ -905,7 +903,6 @@ __all__ = [
     "SEMANTIC_HYGIENE_FILTERS",
     "build_hygiene_replacement_payload",
     "classify_tool_result_text",
-    "is_managed_replacement",
     "merged_filter_config",
     "parse_managed_replacement",
     "positive_int",

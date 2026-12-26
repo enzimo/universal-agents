@@ -573,7 +573,8 @@ async def test_live_host_and_a2a_adapter_refuse_already_active_federation_and_ex
 async def test_gateway_inbox_http_handlers_refuse_inactive_admission_routes() -> None:
     """Gateway HTTP handlers refuse remote host and federation/external-peer admission with 403."""
     ops = SimpleNamespace(
-        _permission_json_response=lambda payload, *, status=200: web.json_response(payload, status=status)
+        _permission_json_response=lambda payload, *, status=200: web.json_response(payload, status=status),
+        _json_payload=AsyncMock(return_value={"decision": "approve"}),
     )
     host_handlers = WebsiteHostJoinsHandlers(
         application=SimpleNamespace(),
@@ -589,7 +590,6 @@ async def test_gateway_inbox_http_handlers_refuse_inactive_admission_routes() ->
         match_info={"join_id": "join_1"},
         payload=None,
     )
-    req_approve.json = AsyncMock(return_value={"decision": "approve"})  # type: ignore[method-assign]
     r1 = await host_handlers.decide_join(req_approve)
     assert r1.status == 403
     assert json.loads(r1.text) == {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
@@ -606,7 +606,6 @@ async def test_gateway_inbox_http_handlers_refuse_inactive_admission_routes() ->
         is_admin_fn=lambda pid: pid == "p-Admin1",
     )
     fed_handlers._person = lambda _req, *, write=False: "p-Admin1"  # type: ignore[method-assign]
-    fed_handlers._json_payload = AsyncMock(return_value={"decision": "approve"})  # type: ignore[method-assign]
 
     for coro in (
         fed_handlers.propose_pairing(make_mocked_request("POST", "/api/web-chat/federation/pairings")),

@@ -419,9 +419,10 @@ def _call_embeddings(request: ConnectionTestRequest) -> dict[str, object]:
         request.kind,
     )
     data = payload.get("data")
-    if not isinstance(data, list) or not data or not isinstance(data[0], dict) or "embedding" not in data[0]:
+    embedding = data[0].get("embedding") if isinstance(data, list) and data and isinstance(data[0], dict) else None
+    if not isinstance(embedding, list) or not embedding:
         raise ValueError("The embedding service answered without an embedding.")
-    return {"output_text": f"Embedding with {len(data[0]['embedding'])} values."}
+    return {"output_text": f"Embedding with {len(embedding)} values."}
 
 
 def _bearer(key: str) -> dict[str, str]:
@@ -544,17 +545,24 @@ def read_provider_error(exc: urllib_error.HTTPError) -> str:
     """The provider's own error message from an HTTP error body, shortened."""
 
     try:
-        body = exc.read(CONNECTION_TEST_MAX_ERROR_CHARS).decode("utf-8", errors="replace").strip()
+        body = exc.read(CONNECTION_TEST_MAX_RESPONSE_BYTES).decode("utf-8", errors="replace").strip()
     except OSError:
         body = ""
+    finally:
+        close = getattr(exc, "close", None)
+        if callable(close):
+            try:
+                close()
+            except OSError:
+                pass
     if not body:
-        return str(exc.reason)
+        return str(exc.reason)[:CONNECTION_TEST_MAX_ERROR_CHARS]
     try:
         payload = json.loads(body)
     except json.JSONDecodeError:
-        return body
+        return body[:CONNECTION_TEST_MAX_ERROR_CHARS]
     if not isinstance(payload, dict):
-        return body
+        return body[:CONNECTION_TEST_MAX_ERROR_CHARS]
     error = payload.get("error")
     if isinstance(error, dict) and str(error.get("message") or "").strip():
         details = [
@@ -563,8 +571,9 @@ def read_provider_error(exc: urllib_error.HTTPError) -> str:
             if str(error.get(field) or "").strip()
         ]
         message = str(error["message"]).strip()
-        return f"{message} ({', '.join(details)})" if details else message
-    return str(payload.get("message") or "").strip() or body
+        formatted = f"{message} ({', '.join(details)})" if details else message
+        return formatted[:CONNECTION_TEST_MAX_ERROR_CHARS]
+    return (str(payload.get("message") or "").strip() or body)[:CONNECTION_TEST_MAX_ERROR_CHARS]
 
 
 def extract_sample(payload: dict[str, object]) -> str:
@@ -637,7 +646,11 @@ def _in_sentence(label: str) -> str:
 
 
 def _without_key(message: str, key: str) -> str:
-    return message.replace(key, _REDACTED) if key else message
+    if not key:
+        return message
+    quoted = urllib_parse.quote(key, safe="")
+    cleaned = message.replace(quoted, _REDACTED) if quoted and quoted != key else message
+    return cleaned.replace(key, _REDACTED)
 
 
 __all__ = [

@@ -40,6 +40,11 @@ _sqlite_connection.SQLITE_SYNCHRONOUS = "NORMAL"
 # immediately instead of drifting silently (Phase 1.5 / C02).
 os.environ.setdefault("UA_VERIFY_SINGLE_TASK_SAVES", "1")
 
+# Never block pytest indefinitely on the port-18090 upgrade-required login splash
+# screen if a test fixture ever drifts below the supported schema floor; tests
+# that explicitly exercise the splash server pass env={} or invoke it directly.
+os.environ.setdefault("TEAM_FAIL_FAST_ON_UNSUPPORTED_UPGRADE", "1")
+
 
 _CHECKOUT_ENTRIES_AT_START: set[str] = set()
 
@@ -119,14 +124,16 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Refuse PostgreSQL cases that no profile would ever run (see postgres_marker_guard)."""
+    """Refuse PostgreSQL cases missing required ``live`` or ``postgres`` markers (see postgres_marker_guard)."""
 
     missing = unmarked_postgres_cases(items)
     if missing:
         listed = "\n  ".join(missing[:20])
         raise pytest.UsageError(
-            f"{len(missing)} PostgreSQL test case(s) lack the postgres marker, so the PostgreSQL CI "
-            "job never selects them. Parametrize the backend with "
+            f"{len(missing)} PostgreSQL test case(s) lack required live/postgres markers. "
+            "Mark standalone PostgreSQL tests with both @pytest.mark.live and @pytest.mark.postgres "
+            "so hermetic profiles never run them and postgres-live always selects them. "
+            "For parametrized backends, use "
             "pytest.param(\"postgres\", marks=[pytest.mark.live, pytest.mark.postgres]) or reuse "
             f"tests.knowledge_support.BACKENDS:\n  {listed}"
         )

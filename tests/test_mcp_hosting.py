@@ -1587,3 +1587,120 @@ def test_hosted_server_store_blocks_path_traversal_in_id_lookups_and_mutations(
             at=datetime.now(timezone.utc),
         )
     assert store.require(definition.hosted_server_id).hosted_server_id == definition.hosted_server_id
+
+
+@pytest.mark.asyncio
+async def test_stop_hosted_lifecycle_clears_client_authentication_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from custom_messages.contracts.mcp_hosting_v1 import hosted_source_locator
+
+    config, path = _hosting_config(tmp_path)
+    definition = _propose(change_agent(config, path, authorization_enabled=False), config)
+    runtime = _broker_runtime(config)
+    closed: list[str] = []
+
+    class _FakeClient:
+        async def close(self) -> None:
+            closed.append("closed")
+
+    async def fake_stop(hosted_server_id: str) -> dict[str, str]:
+        return {"status": "stopped", "hosted_server_id": hosted_server_id}
+
+    fake_record = SimpleNamespace(
+        descriptor=SimpleNamespace(source_locator=hosted_source_locator(definition.hosted_server_id))
+    )
+    monkeypatch.setattr(runtime.hosting, "stop", fake_stop)
+    monkeypatch.setattr(runtime.store, "get", lambda cid: fake_record if cid == "conn-hosted-1" else None)
+    cache_key = ("conn-hosted-1", "link-1")
+    runtime._clients[cache_key] = _FakeClient()  # type: ignore[assignment]
+    runtime._client_authentication[cache_key] = "fp-1"
+
+    try:
+        result = await runtime.change_host_lifecycle(
+            definition.hosted_server_id,
+            MCPHostLifecycleRequestV1(definition_digest=definition.definition_digest),
+            operation="stop",
+        )
+    finally:
+        await runtime.close()
+
+    assert result["status"] == "stopped"
+    assert closed == ["closed"]
+    assert cache_key not in runtime._clients
+    assert cache_key not in runtime._client_authentication
+
+
+@pytest.mark.asyncio
+async def test_authenticated_config_strips_linked_env_template_before_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from custom_messages.contracts.access_v2 import (
+        AccountLinkV1,
+        CredentialInjectionV1,
+        InjectionPlacement,
+        LinkOwnerKind,
+        LinkPurpose,
+        SubjectKind,
+        SubjectRefV1,
+    )
+    from mcp_control.registry import MCPConnectionSource
+
+    config, _path = _hosting_config(tmp_path)
+    runtime = _broker_runtime(config)
+    monkeypatch.delenv("UNSET_LINKED_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "secure_tool_broker.mcp_runtime.resolve_record_source_config",
+        lambda _cfg, _rec: {
+            "name": "stdio-svc",
+            "transport": "stdio",
+            "command": "echo",
+            "env": {
+                "SERVICE_TOKEN": "${UNSET_LINKED_API_KEY}",
+                "PLAIN_VAR": "literal",
+            },
+        },
+    )
+    monkeypatch.setattr(
+        "secure_tool_broker.credential_catalog._resolve_injections",
+        lambda _link, _placements: (
+            {(InjectionPlacement.ENV, "SERVICE_TOKEN"): "resolved-secret-$UNSET_LINKED_API_KEY"},
+            ["resolved-secret-$UNSET_LINKED_API_KEY"],
+        ),
+    )
+    link = AccountLinkV1(
+        link_id="link-env-1",
+        team_id=config.manager.team_id,
+        tool_id="mcp:stdio-svc",
+        owner_kind=LinkOwnerKind.TEAM,
+        owner_id=config.manager.team_id,
+        purpose=LinkPurpose.ACCOUNT,
+        credential_key="stdio_svc_cred",
+        injections=(
+            CredentialInjectionV1(
+                placement=InjectionPlacement.ENV,
+                name="SERVICE_TOKEN",
+                field="api_token",
+            ),
+        ),
+        created_by=SubjectRefV1(kind=SubjectKind.USER, id="admin-1"),
+        created_at_utc=datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    fake_record = SimpleNamespace(
+        descriptor=SimpleNamespace(
+            source=MCPConnectionSource.STATIC_GLOBAL,
+            source_locator="agent.external_mcp_servers.stdio-svc",
+        )
+    )
+    try:
+        prepared = await runtime._authenticated_config(fake_record, link=link)  # type: ignore[arg-type]
+    finally:
+        await runtime.close()
+
+    assert prepared["env"]["SERVICE_TOKEN"] == "resolved-secret-$UNSET_LINKED_API_KEY"
+    assert prepared["env"]["PLAIN_VAR"] == "literal"

@@ -144,3 +144,14 @@ def test_f15_exhausted_retryable_handover_notice_says_next_start_retries_automat
     )
     assert "import it again" not in notice.summary.lower()
     assert "next start retries" in notice.summary.lower()
+
+
+def test_corrupted_base64_in_handover_raises_transfer_error(handed_over) -> None:
+    _config_path, _config, path = handed_over
+    for field_name in ("ciphertext_b64", "encryption_key_b64"):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        bad_path = path.with_name(f"bad-{field_name}.json")
+        raw[field_name] = "%%%not-valid-base64%%%"
+        bad_path.write_text(json.dumps(raw), encoding="utf-8")
+        with pytest.raises(TransferError, match="cannot be decoded"):
+            read_credential_handover(bad_path)

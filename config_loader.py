@@ -18,6 +18,7 @@ from runtime_settings.resolution import (
     validate_agent_tool_lists,
     validate_memory_configurations,
 )
+from ua_kernel.atomic_io import atomic_write_bytes
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.legacy_layout import (
     drop_removed_location_settings,
@@ -292,7 +293,9 @@ def resolve_config_file_path(
     return None
 
 
-def _detect_config_version(data: Dict[str, Any]) -> int:
+def _detect_config_version(data: Any) -> int:
+    if not isinstance(data, Mapping):
+        raise ValueError("config.yaml must contain a YAML mapping")
     if "schema_version" not in data:
         raise ValueError("config.yaml must declare schema_version")
     raw = data["schema_version"]
@@ -332,7 +335,10 @@ def _migrate_config_dict(
     source_path: Path,
 ) -> tuple[Dict[str, Any], tuple[str, ...]]:
     """Validate the public configuration baseline and apply supported 0.10.x -> 0.11.x upgrades."""
-    migrated = dict(data)
+    if not isinstance(data, Mapping):
+        raise ValueError("config.yaml must contain a YAML mapping")
+    # Deep copy so in-place migration helpers cannot mutate the caller's dict or backup source.
+    migrated = copy.deepcopy(dict(data))
     version = _detect_config_version(migrated)
     if version > CONFIG_SCHEMA_VERSION:
         raise ValueError(
@@ -492,8 +498,8 @@ def migrate_config_file(
     create_backup: bool = True,
 ) -> ConfigMigrationResult:
     config_path = Path(path).expanduser().resolve()
-    with config_path.open("r", encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
+    original_bytes = config_path.read_bytes()
+    raw = yaml.safe_load(original_bytes.decode("utf-8")) or {}
     original_version = _detect_config_version(raw)
     migrated, applied_steps = _migrate_config_dict(raw, source_path=config_path)
     migrated_version = _detect_config_version(migrated)
@@ -503,9 +509,12 @@ def migrate_config_file(
         backup_path = config_path.with_name(
             f"{config_path.name}.bak.v{original_version}"
         )
-        backup_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+        atomic_write_bytes(backup_path, original_bytes)
 
-    config_path.write_text(yaml.safe_dump(migrated, sort_keys=False), encoding="utf-8")
+    atomic_write_bytes(
+        config_path,
+        yaml.safe_dump(migrated, sort_keys=False).encode("utf-8"),
+    )
     if backup_path is not None:
         prune_config_backups(
             config_path,
@@ -546,7 +555,7 @@ def load_config(
 
     if config_file:
         try:
-            with open(config_file, "r") as f:
+            with open(config_file, "r", encoding="utf-8") as f:
                 raw_data = yaml.safe_load(f) or {}
             config_data, applied_steps = _migrate_config_dict(
                 raw_data, source_path=config_file

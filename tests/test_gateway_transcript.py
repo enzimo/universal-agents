@@ -358,3 +358,10 @@ def test_gateway_transcript_contract_schemas_and_conformance_fixtures() -> None:
         with pytest.raises(ValidationError):
             models[case["model"]].model_validate(case["payload"])
         assert list(validators[case["model"]].iter_errors(case["payload"]))
+
+
+def test_gateway_transcript_contract_schemas_are_up_to_date() -> None:
+    """Tracked JSON schemas and manifest stay synchronized with the Pydantic models."""
+    from scripts.export_gateway_transcript_contract import stale_transcript_contract_files
+
+    assert stale_transcript_contract_files() == []

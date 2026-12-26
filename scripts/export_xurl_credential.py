@@ -12,14 +12,19 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 
 import yaml
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 
 def export_credential(source: Path, app_name: str, username: str, output: Path) -> None:
     from secure_tool_broker.xurl_executor import OAuthCredentials
 
-    store = yaml.safe_load(source.read_text())
+    store = yaml.safe_load(source.read_text(encoding="utf-8"))
     app = store["apps"][app_name]
     token = app["oauth2_tokens"][username]["oauth2"]
     credential = OAuthCredentials.model_validate(
@@ -31,7 +36,7 @@ def export_credential(source: Path, app_name: str, username: str, output: Path) 
         }
     )
     descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w") as handle:
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         json.dump(credential.model_dump(), handle)
 
 

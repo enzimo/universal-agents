@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from custom_agents._ports import TURN_CONTEXT_PORT
+from collections import OrderedDict
 import hashlib
 import json
 import logging
 import re
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -33,9 +35,9 @@ from custom_agents.tool_result_hygiene import (
     SAVED_RESULT_MESSAGE,
     build_hygiene_replacement_payload,
     classify_tool_result_text,
-    is_managed_replacement,
     positive_int,
 )
+from custom_agents.tool_result_json import build_json_outline, summarize_json_text
 from storage.artifact_repository import (
     ArtifactRepository,
     REF_KIND_TASK,
@@ -131,7 +133,9 @@ class TaskAwareWorkspaceStorage:
     ) -> tuple[Path, Path]:
         """Compute the exact ``(artifact_dir, manifest_path)`` without writing to disk."""
 
-        digest = hashlib.sha256(_safe_json_dumps(result).encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(
+            _safe_json_dumps(result).encode("utf-8", errors="surrogatepass")
+        ).hexdigest()[:16]
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         task_slug = _safe_slug(str(identity.get("task_id") or "no_active_task"))
         stem = f"{timestamp}_{_safe_slug(tool_use_id)}_{_safe_slug(tool_name)}_{digest}"
@@ -297,11 +301,11 @@ class TaskAwareWorkspaceStorage:
     def _block_payload(block: Any) -> tuple[bytes, str, str, int]:
         if isinstance(block, dict) and "text" in block:
             text = str(block.get("text") or "")
-            data = text.encode("utf-8")
+            data = text.encode("utf-8", errors="replace")
             return data, "text/plain", ".txt", len(text)
         if isinstance(block, dict) and "json" in block:
             text = json.dumps(block.get("json"), indent=2, sort_keys=True, ensure_ascii=False, default=str)
-            data = (text + "\n").encode("utf-8")
+            data = (text + "\n").encode("utf-8", errors="replace")
             return data, "application/json", ".json", len(text)
         if isinstance(block, dict) and "image" in block:
             image = block.get("image") if isinstance(block.get("image"), dict) else {}
@@ -314,7 +318,7 @@ class TaskAwareWorkspaceStorage:
             data = _bytes_from_source(document.get("source"))
             return data, f"application/{document_format}", f".{_safe_slug(document_format, fallback='bin')}", 0
         text = _safe_json_dumps(block)
-        data = (text + "\n").encode("utf-8")
+        data = (text + "\n").encode("utf-8", errors="replace")
         return data, "application/json", ".json", len(text)
 
     def _identity(self, event: AfterToolCallEvent) -> Dict[str, Any]:
@@ -349,6 +353,7 @@ class TaskAwareToolResultOffloader:
     """Replace oversized tool results with bounded previews and artifact references."""
 
     _EVENTS_KEY = "tool_result_budget_events"
+    _MAX_TRACKED_OFFLOAD_SIGNATURES = 4096
 
     def __init__(
         self,
@@ -373,6 +378,13 @@ class TaskAwareToolResultOffloader:
         self.model = model
         self.task_manager = task_manager
         self.logger = logger_ or logger
+        # Bounded per-offloader provenance set of (tool_use_id, sha256(block_text))
+        # for replacements produced by this offloader. No production caller repeats
+        # _after_tool_call on an already-replaced result today; this guards against
+        # repeated hook calls on genuine offloader outputs without trusting raw JSON
+        # keys in untrusted tool output.
+        self._produced_replacements_lock = threading.Lock()
+        self._produced_replacements: OrderedDict[tuple[str, str], None] = OrderedDict()
         self.storage = TaskAwareWorkspaceStorage(
             artifact_root=artifact_root,
             task_manager=task_manager,
@@ -412,12 +424,13 @@ class TaskAwareToolResultOffloader:
             return
         if _is_structured_output_tool(event):
             return
-        if self._is_already_offloaded(event.result):
+        tool_use_id = event.tool_use.get("toolUseId") or self._result_value(event.result, "toolUseId")
+        tool_use_id_key = str(tool_use_id or "")
+        if self._is_already_offloaded(event.result, tool_use_id=tool_use_id_key):
             return
 
         per_call_limit = _resolved_positive_int(self.config.max_tokens_per_call)
         tool_name = _tool_name(event)
-        tool_use_id = event.tool_use.get("toolUseId") or self._result_value(event.result, "toolUseId")
         original_status = self._result_value(event.result, "status")
         replacement_status = self._normalized_replacement_status(
             original_status,
@@ -428,7 +441,7 @@ class TaskAwareToolResultOffloader:
         # Ingestion-time hygiene runs independently of max_tokens_per_call so
         # noisy payloads are offloaded once before the model sees them and
         # already-sent tool results stay byte-stable across inner-loop calls.
-        self._apply_ingestion_hygiene(
+        replaced_indices = self._apply_ingestion_hygiene(
             event,
             tool_name=tool_name,
             tool_use_id=tool_use_id,
@@ -439,7 +452,8 @@ class TaskAwareToolResultOffloader:
 
         if per_call_limit is None:
             return
-        if self._all_blocks_offloaded(event.result):
+        content = event.result.get("content") if isinstance(event.result, dict) else None
+        if isinstance(content, list) and content and len(replaced_indices) == len(content):
             return
 
         result_text = _safe_json_dumps(event.result)
@@ -500,10 +514,12 @@ class TaskAwareToolResultOffloader:
             stored.get("artifact_manifest_path"),
         )
 
+        serialized_replacement = json.dumps(payload, indent=2, sort_keys=True)
+        self._record_produced_replacement(tool_use_id_key, serialized_replacement)
         event.result = {
             "toolUseId": tool_use_id,
             "status": replacement_status,
-            "content": [{"text": json.dumps(payload, indent=2, sort_keys=True)}],
+            "content": [{"text": serialized_replacement}],
         }
 
     def _apply_ingestion_hygiene(
@@ -515,28 +531,32 @@ class TaskAwareToolResultOffloader:
         original_status: Any,
         replacement_status: Literal["success", "error"],
         per_call_limit: Optional[int],
-    ) -> bool:
+    ) -> set[int]:
         if not self.config.hygiene_enabled or not self.config.offload_text_blocks:
-            return False
+            return set()
         if tool_name in self.config.hygiene_exempt_tools:
-            return False
+            return set()
         if not isinstance(event.result, dict):
-            return False
+            return set()
         content = event.result.get("content")
         if not isinstance(content, list) or not content:
-            return False
+            return set()
 
         model = getattr(getattr(event, "agent", None), "model", None) or self.model
 
         def estimate(value: str) -> int:
             return count_text_tokens(model, value)
+        tool_use_id_key = str(tool_use_id or "")
         new_content = list(content)
-        changed = False
+        replaced_indices: set[int] = set()
         for index, block in enumerate(content):
             if not isinstance(block, dict) or not isinstance(block.get("text"), str):
                 continue
             text = block["text"]
-            if not text or is_managed_replacement(text):
+            if not text:
+                continue
+            if self._is_produced_replacement_block(block, tool_use_id=tool_use_id_key):
+                replaced_indices.add(index)
                 continue
             block_tokens = estimate(text)
             decision = classify_tool_result_text(
@@ -616,8 +636,9 @@ class TaskAwareToolResultOffloader:
                 )
                 continue
 
+            self._record_produced_replacement(tool_use_id_key, serialized_payload)
             new_content[index] = {"text": serialized_payload}
-            changed = True
+            replaced_indices.add(index)
             request_state = event.invocation_state.setdefault("request_state", {})
             request_state.setdefault(self._EVENTS_KEY, []).append(
                 {
@@ -646,13 +667,13 @@ class TaskAwareToolResultOffloader:
                 stored.get("artifact_manifest_path"),
             )
 
-        if changed:
+        if replaced_indices and new_content != content:
             event.result = {
                 "toolUseId": tool_use_id,
                 "status": replacement_status,
                 "content": new_content,
             }
-        return changed
+        return replaced_indices
 
     def _normalized_replacement_status(
         self,
@@ -691,7 +712,7 @@ class TaskAwareToolResultOffloader:
         stored: Dict[str, Any],
     ) -> Dict[str, Any]:
         identity = stored.get("identity") if isinstance(stored.get("identity"), dict) else {}
-        return {
+        payload: Dict[str, Any] = {
             "offloaded_tool_result": True,
             "status": "offloaded",
             "message": f"This tool result was larger than the per-call limit. {SAVED_RESULT_MESSAGE}",
@@ -724,10 +745,35 @@ class TaskAwareToolResultOffloader:
                 if isinstance(block, dict)
             ],
             "mitigation_hints": [
-                "Read only bounded excerpts with inspect_tool_result_artifact.",
+                "Read bounded excerpts with inspect_tool_result_artifact (use action='read_json' with json_path for JSON fields, or action='read_chars' with start_char for long lines).",
                 "Rerun the prior tool with narrower parameters when possible.",
             ],
         }
+        outline_info = self._result_json_outline(event.result)
+        if outline_info is not None:
+            block_index, outline, outline_truncated = outline_info
+            payload["json_outline"] = outline
+            payload["json_outline_truncated"] = outline_truncated
+            if block_index != 0:
+                payload["json_outline_block_index"] = block_index
+        return payload
+
+    @staticmethod
+    def _result_json_outline(result: Any) -> Optional[tuple[int, Dict[str, str], bool]]:
+        if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+            return None
+        for index, block in enumerate(result["content"]):
+            if not isinstance(block, dict):
+                continue
+            if isinstance(block.get("text"), str):
+                summarized = summarize_json_text(block["text"], max_chars_budget=2600)
+                if summarized is not None:
+                    return index, summarized[0], summarized[1]
+            elif "json" in block and isinstance(block.get("json"), (dict, list)):
+                outline, truncated = build_json_outline(block["json"], max_chars_budget=2600)
+                if outline:
+                    return index, outline, truncated
+        return None
 
     @staticmethod
     def _preview_source(result: Any) -> str:
@@ -742,28 +788,34 @@ class TaskAwareToolResultOffloader:
                 return "\n".join(parts)
         return _safe_json_dumps(result)
 
-    @staticmethod
-    def _is_already_offloaded(result: Any) -> bool:
-        if not isinstance(result, dict):
-            return False
-        for block in result.get("content") or []:
-            if not isinstance(block, dict) or not isinstance(block.get("text"), str):
-                continue
-            if is_managed_replacement(block["text"]):
-                return True
-        return False
+    def _record_produced_replacement(self, tool_use_id: str, serialized_text: str) -> None:
+        digest = hashlib.sha256(
+            serialized_text.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
+        key = (tool_use_id, digest)
+        with self._produced_replacements_lock:
+            self._produced_replacements[key] = None
+            self._produced_replacements.move_to_end(key)
+            while len(self._produced_replacements) > self._MAX_TRACKED_OFFLOAD_SIGNATURES:
+                self._produced_replacements.popitem(last=False)
 
-    @staticmethod
-    def _all_blocks_offloaded(result: Any) -> bool:
+    def _is_produced_replacement_block(self, block: Any, *, tool_use_id: str) -> bool:
+        if not isinstance(block, dict) or not isinstance(block.get("text"), str):
+            return False
+        digest = hashlib.sha256(
+            block["text"].encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
+        with self._produced_replacements_lock:
+            return (tool_use_id, digest) in self._produced_replacements
+
+    def _is_already_offloaded(self, result: Any, *, tool_use_id: str) -> bool:
         if not isinstance(result, dict):
             return False
         content = result.get("content")
         if not isinstance(content, list) or not content:
             return False
         return all(
-            isinstance(block, dict)
-            and isinstance(block.get("text"), str)
-            and is_managed_replacement(block["text"])
+            self._is_produced_replacement_block(block, tool_use_id=tool_use_id)
             for block in content
         )
 

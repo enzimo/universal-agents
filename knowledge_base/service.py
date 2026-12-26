@@ -32,7 +32,9 @@ The service decides:
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
@@ -554,11 +556,23 @@ class KnowledgeService:
         change_kind = ChangeKind.CREATE if current is None else (
             ChangeKind.RESTORE if current.status is PageStatus.ARCHIVED else ChangeKind.EDIT
         )
+        # Unchanged status-only restores of archived saved Ask pages keep the
+        # same validated ask_<16hex> thread_id masking as save_ask_conversation.
+        saved_ask_meta = (
+            resolve_ask_conversation_lenient(current.body)
+            if current is not None and _is_saved_ask_page(current)
+            else None
+        )
+        draft_texts = (
+            _saved_ask_page_texts(key, page_draft, saved_ask_meta)
+            if saved_ask_meta is not None
+            else _page_texts(key, page_draft)
+        )
         # The change summary goes into the page's history, so it is checked like the text.
         review = self._check_content(
             actor,
             key,
-            (*_page_texts(key, page_draft), *metadata, change_summary or ""),
+            (*draft_texts, *metadata, change_summary or ""),
             page_id=current.page_id if current else "",
             action=WriteAction.CREATE if current is None else WriteAction.EDIT,
         )
@@ -671,7 +685,10 @@ class KnowledgeService:
         except AskConversationValidationError as exc:
             raise KnowledgeError(CODE_INVALID, str(exc)) from exc
         self._require_not_blocked(
-            actor, _page_texts(key, page_draft), page_id="", action=WriteAction.CREATE
+            actor,
+            _saved_ask_page_texts(key, page_draft, meta),
+            page_id="",
+            action=WriteAction.CREATE,
         )
         current = self._repository.get_page(key)
         if current is not None:
@@ -1045,14 +1062,18 @@ class KnowledgeService:
     def get_contribution(self, actor: KnowledgeActor, contribution_id: str, *, action: str = PRIVATE_READ) -> KnowledgeContribution:
         self._require_enabled()
         contribution = self._repository.get_contribution(contribution_id)
-        if contribution is None or not private_access(
-            person_id=actor.work_person_id or None,
-            owner_id=contribution.owner_person_id,
-            resource_type=RESOURCE_KNOWLEDGE_CONTRIBUTION,
-            resource_id=contribution_id,
-            action=action,
-        ).allowed:
-            # The same answer for "missing" and "someone else's", so ids reveal nothing.
+        if (
+            contribution is None
+            or contribution.team_id != actor.team_id
+            or not private_access(
+                person_id=actor.work_person_id or None,
+                owner_id=contribution.owner_person_id,
+                resource_type=RESOURCE_KNOWLEDGE_CONTRIBUTION,
+                resource_id=contribution_id,
+                action=action,
+            ).allowed
+        ):
+            # The same answer for "missing", "another team's", and "someone else's", so ids reveal nothing.
             raise KnowledgeError(CODE_NOT_FOUND, f"There is no contribution {contribution_id} for this person.")
         return contribution
 
@@ -1505,6 +1526,7 @@ class KnowledgeService:
     def open_notes(self, actor: KnowledgeActor, *, space: str = "team", limit: int = 20) -> list[KnowledgeNote]:
         """Open notes in the team space, or in the actor's own person's space."""
 
+        self._require_enabled()
         chosen = self._readable_spaces(actor, space)
         if len(chosen) != 1:
             raise KnowledgeError(CODE_INVALID, "space must be team or personal.")
@@ -1523,13 +1545,25 @@ class KnowledgeService:
         return references
 
     def resolve_note(self, actor: KnowledgeActor, note_id: str, *, merged: bool) -> None:
-        notes = {note.note_id: note for note in self.open_notes(actor, space="team", limit=100)}
-        if actor.work_person_id:
-            notes.update({note.note_id: note for note in self.open_notes(actor, space="personal", limit=100)})
-        if note_id not in notes:
+        self._require_enabled()
+        note = self._repository.get_note(note_id)
+        can_resolve = (
+            note is not None
+            and note.team_id == actor.team_id
+            and note.status is NoteStatus.OPEN
+            and (
+                note.space is KnowledgeSpace.TEAM
+                or (bool(actor.work_person_id) and note.owner_person_id == actor.work_person_id)
+            )
+        )
+        if not can_resolve:
             raise KnowledgeError(CODE_NOT_FOUND, f"There is no open note {note_id} you can resolve.")
         status = NoteStatus.RESOLVED if merged else NoteStatus.DISMISSED
-        self._repository.resolve_note(note_id, team_id=actor.team_id, status=status, actor=actor, now=self._clock())
+        resolved = self._repository.resolve_note(
+            note_id, team_id=actor.team_id, status=status, actor=actor, now=self._clock()
+        )
+        if not resolved:
+            raise KnowledgeError(CODE_NOT_FOUND, f"There is no open note {note_id} you can resolve.")
 
     def activity(self, actor: KnowledgeActor, *, hours: int = 24) -> ActivityReport:
         self._require_enabled()
@@ -2059,6 +2093,48 @@ def _page_type(value: str) -> str:
         raise KnowledgeError(
             CODE_INVALID, f"page_type must be one of: {', '.join(t.value for t in PageType)}."
         ) from exc
+
+
+_GENERATED_ASK_THREAD_ID_RE = re.compile(r"^ask_[0-9a-f]{16}$")
+
+
+def _mask_saved_ask_front_matter_thread_id(body: str, meta: AskConversationMeta) -> str:
+    """Mask only a generated ``ask_<16hex>`` ``thread_id`` inside the validated leading front matter.
+
+    Replaces the value in place on its existing line so 1-based body line numbers
+    reported by sensitive-content refusals stay exact for C06/C32 redaction retries.
+    """
+
+    if not _GENERATED_ASK_THREAD_ID_RE.fullmatch(meta.thread_id):
+        return body
+    lines = body.splitlines(keepends=True)
+    if not lines or lines[0].rstrip("\r\n").strip() != "---":
+        return body
+    quoted = json.dumps(meta.thread_id, ensure_ascii=False)
+    for idx in range(1, len(lines)):
+        line = lines[idx]
+        if line.rstrip("\r\n").strip() == "---":
+            break
+        stripped = line.lstrip(" \t")
+        if stripped.startswith("thread_id:"):
+            prefix_len = len(line) - len(stripped)
+            key_end = prefix_len + len("thread_id:")
+            rest = line[key_end:]
+            ending = "\n" if rest.endswith("\n") else ""
+            raw_value = rest.rstrip("\r\n").strip()
+            if raw_value in (meta.thread_id, quoted, f"'{meta.thread_id}'"):
+                lines[idx] = f'{line[:key_end]} "ask_system_id"{ending}'
+                return "".join(lines)
+    return body
+
+
+def _saved_ask_page_texts(
+    key: PageKey, draft: PageDraft, meta: AskConversationMeta
+) -> tuple[str, ...]:
+    """Return every text field of a validated saved Ask page with only its generated ``thread_id`` masked."""
+
+    masked_body = _mask_saved_ask_front_matter_thread_id(draft.body, meta)
+    return (key.slug, draft.topic_path, draft.title, draft.summary, masked_body, *draft.tags)
 
 
 def _page_texts(key: PageKey, draft: PageDraft) -> tuple[str, ...]:

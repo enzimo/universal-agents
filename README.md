@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="user_docs_source/assets/ua-intro.webp" alt="Universal Agents: AI teams that scale with the task" width="100%">
+  <img src="user_docs_source/assets/ua-intro.webp" alt="Universal Agents: one person raises a single light; it becomes 1,024 agents that fly across dark water and build a colossal gate, which opens" width="100%">
 </p>
 
 # <img src="user_docs_source/assets/agent-mark.png" alt="" width="36" align="top"> Universal Agents (beta)

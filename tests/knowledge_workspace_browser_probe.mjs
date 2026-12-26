@@ -319,11 +319,67 @@ async function assertDisabledSendContrast(page, modeLabel, minRatio) {
       const lb = lum(bg);
       return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
     }
+    function composite(fg, bg) {
+      const a = fg[3];
+      return [
+        Math.round(fg[0] * a + bg[0] * (1 - a)),
+        Math.round(fg[1] * a + bg[1] * (1 - a)),
+        Math.round(fg[2] * a + bg[2] * (1 - a)),
+        1,
+      ];
+    }
     const btn = document.querySelector('[data-testid="ask-send-btn"]');
     if (!btn) return { missing: true };
     const st = getComputedStyle(btn);
     const fg = parseRgb(st.color);
     const bg = parseRgb(st.backgroundColor);
+
+    // #381 (C05): Also measure disabled .kb-btn / .kb-btn-primary / .kb-btn-danger in both
+    // workspace chrome and the active [data-vl-style] article canvas.
+    const measureButton = (host, cls, label) => {
+      const probe = document.createElement("button");
+      probe.type = "button";
+      probe.className = cls;
+      probe.disabled = true;
+      probe.textContent = "Disabled Action";
+      host.appendChild(probe);
+      const pst = getComputedStyle(probe);
+      const opacity = pst.opacity;
+      const borderStyle = pst.borderTopStyle;
+      const borderWidth = parseFloat(pst.borderTopWidth || "0");
+      const fgStr = pst.color;
+      const bgStr = pst.backgroundColor;
+      const pFg = parseRgb(fgStr);
+      const rawBg = parseRgb(bgStr);
+      const hostBg = parseRgb(getComputedStyle(host).backgroundColor) || [255, 255, 255, 1];
+      const effBg = rawBg ? composite(rawBg, hostBg) : hostBg;
+      const effFg = pFg ? composite(pFg, effBg) : null;
+      probe.remove();
+      return {
+        label,
+        opacity,
+        borderStyle,
+        borderWidth,
+        fg: fgStr,
+        bg: bgStr,
+        ratio: effFg && effBg ? ratio(effFg, effBg) : 0,
+      };
+    };
+
+    const canvas = document.querySelector('[data-testid="article-canvas"]');
+    const extraButtons = [
+      measureButton(document.body, "kb-btn", "chrome .kb-btn:disabled"),
+      measureButton(document.body, "kb-btn kb-btn-primary", "chrome .kb-btn-primary:disabled"),
+      measureButton(document.body, "kb-btn kb-btn-danger", "chrome .kb-btn-danger:disabled"),
+    ];
+    if (canvas) {
+      extraButtons.push(
+        measureButton(canvas, "kb-btn", "canvas .kb-btn:disabled"),
+        measureButton(canvas, "kb-btn kb-btn-primary", "canvas .kb-btn-primary:disabled"),
+        measureButton(canvas, "kb-btn kb-btn-danger", "canvas .kb-btn-danger:disabled"),
+      );
+    }
+
     return {
       disabled: btn.disabled,
       opacity: st.opacity,
@@ -332,6 +388,7 @@ async function assertDisabledSendContrast(page, modeLabel, minRatio) {
       fg: st.color,
       bg: st.backgroundColor,
       ratio: fg && bg ? ratio(fg, bg) : 0,
+      extraButtons,
     };
   });
   assert.equal(info.missing, undefined, `Disabled Send check [${modeLabel}]: missing ask-send-btn`);
@@ -343,6 +400,15 @@ async function assertDisabledSendContrast(page, modeLabel, minRatio) {
     info.ratio >= minRatio,
     `Disabled Send check [${modeLabel}] failed: ${info.ratio.toFixed(2)}:1 < ${minRatio}:1 (fg=${info.fg}, bg=${info.bg})`,
   );
+  for (const extra of info.extraButtons || []) {
+    assert.equal(extra.opacity, "1", `#381 [${modeLabel}] ${extra.label}: expected opacity 1, got ${extra.opacity}`);
+    assert.equal(extra.borderStyle, "solid", `#381 [${modeLabel}] ${extra.label}: expected solid outline`);
+    assert.ok(extra.borderWidth >= 1, `#381 [${modeLabel}] ${extra.label}: expected >=1px border`);
+    assert.ok(
+      extra.ratio >= minRatio,
+      `#381 [${modeLabel}] ${extra.label} failed: ${extra.ratio.toFixed(2)}:1 < ${minRatio}:1 (fg=${extra.fg}, bg=${extra.bg})`,
+    );
+  }
 }
 
 async function main() {
@@ -1854,7 +1920,7 @@ async function main() {
         const chip = document.querySelector('[data-testid="ask-chip-section"]');
         return {
           text: chip?.textContent || "",
-          title: chip?.getAttribute("title") || "",
+          title: chip?.getAttribute("title"),
           pressed: chip?.getAttribute("aria-pressed"),
           hasLock: Boolean(document.querySelector('[data-testid="ask-chip-section-lock-icon"]')),
         };
@@ -1863,12 +1929,17 @@ async function main() {
         chipSelection.text.endsWith(" · From your selection"),
         `F3: Active text selection must label chip 'From your selection', got '${chipSelection.text}'`,
       );
-      assert.equal(
-        chipSelection.title,
-        "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.",
-      );
+      assert.equal(chipSelection.title, null, "#382: section chip must not have native title tooltip in selection state");
       assert.equal(chipSelection.pressed, "false");
       assert.equal(chipSelection.hasLock, false);
+      await page.click('[data-testid="ask-chip-section-info-btn"]');
+      await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+      assert.match(
+        await page.locator('[data-testid="ask-section-info-explanation"]').innerText(),
+        /text you selected/i,
+      );
+      await page.click('[data-testid="ask-section-info-close-btn"]');
+      await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
       // Clicking while in 'From your selection' still locks the section; clicking again returns to selection state.
       await page.click('[data-testid="ask-chip-section"]');
       assert.ok(
@@ -1908,35 +1979,277 @@ async function main() {
     );
     const chipFollowing = await page.evaluate(() => {
       const chip = document.querySelector('[data-testid="ask-chip-section"]');
+      const infoBtn = document.querySelector('[data-testid="ask-chip-section-info-btn"]');
       const chips = document.querySelector(".kb-ask-chips");
       chip?.focus?.();
       const chipRect = chip?.getBoundingClientRect();
+      const infoRect = infoBtn?.getBoundingClientRect();
       const chipsRect = chips?.getBoundingClientRect();
       return {
         text: chip?.textContent || "",
-        title: chip?.getAttribute("title") || "",
+        title: chip?.getAttribute("title"),
         pressed: chip?.getAttribute("aria-pressed"),
         hasLock: Boolean(document.querySelector('[data-testid="ask-chip-section-lock-icon"]')),
+        hasInfoBtn: Boolean(infoBtn),
         topRoom: chipRect && chipsRect ? chipRect.top - chipsRect.top : 0,
         bottomRoom: chipRect && chipsRect ? chipsRect.bottom - chipRect.bottom : 0,
         leftRoom: chipRect && chipsRect ? chipRect.left - chipsRect.left : 0,
         rightRoom: chipRect && chipsRect ? chipsRect.right - chipRect.right : 0,
+        infoTopRoom: infoRect && chipsRect ? infoRect.top - chipsRect.top : 0,
+        infoBottomRoom: infoRect && chipsRect ? chipsRect.bottom - infoRect.bottom : 0,
+        infoRightRoom: infoRect && chipsRect ? chipsRect.right - infoRect.right : 0,
       };
     });
     assert.equal(chipFollowing.text, "Section: Reliability targets · Follows scrolling");
-    assert.equal(
-      chipFollowing.title,
-      "The agent gets the section you're reading. Click to lock it to this section.",
-    );
+    assert.equal(chipFollowing.title, null, "#382: section chip must not have hover-only title attribute");
     assert.equal(chipFollowing.pressed, "false");
     assert.equal(chipFollowing.hasLock, false);
+    assert.equal(chipFollowing.hasInfoBtn, true, "#382: expected circular i info button");
     assert.ok(
       chipFollowing.topRoom >= 3.5 &&
         chipFollowing.bottomRoom >= 3.5 &&
         chipFollowing.leftRoom >= 3.5 &&
-        chipFollowing.rightRoom >= 3.5,
-      `F5: .kb-ask-chips must leave >=4px focus-ring room around row-1 section chip (top=${chipFollowing.topRoom}, bottom=${chipFollowing.bottomRoom}, left=${chipFollowing.leftRoom}, right=${chipFollowing.rightRoom})`,
+        chipFollowing.rightRoom >= 3.5 &&
+        chipFollowing.infoTopRoom >= 3.5 &&
+        chipFollowing.infoBottomRoom >= 3.5 &&
+        chipFollowing.infoRightRoom >= 3.5,
+      `F5/#382: .kb-ask-chips must leave >=4px focus-ring room around section chip and i button`,
     );
+
+    // #382 (C03/C09): Open frosted popup via keyboard Enter, verify frosted style + explanation + focus on Close.
+    await page.locator('[data-testid="ask-chip-section-info-btn"]').focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    const popupCheck = await page.evaluate(() => {
+      const pop = document.querySelector('[data-testid="ask-section-info-popover"]');
+      const closeBtn = document.querySelector('[data-testid="ask-section-info-close-btn"]');
+      const exp = document.querySelector('[data-testid="ask-section-info-explanation"]');
+      const st = pop ? getComputedStyle(pop) : null;
+      const highContrast = document.documentElement.getAttribute("data-vl-contrast") === "high";
+      return {
+        role: pop?.getAttribute("role"),
+        describedBy: pop?.getAttribute("aria-describedby") || "",
+        highContrast,
+        backdropFilter: st?.backdropFilter || "",
+        explanation: exp?.textContent || "",
+        activeTestId: document.activeElement?.getAttribute?.("data-testid") || "",
+        hasClose: Boolean(closeBtn),
+      };
+    });
+    assert.equal(popupCheck.role, "dialog");
+    assert.equal(popupCheck.describedBy, "kb-ask-section-info-explanation", "PR-2: dialog must declare aria-describedby");
+    if (popupCheck.highContrast) {
+      assert.equal(popupCheck.backdropFilter, "none", "#382: high-contrast popover should use solid surface");
+    } else {
+      assert.ok(popupCheck.backdropFilter.includes("blur("), `#382: expected frosted backdrop-filter, got ${popupCheck.backdropFilter}`);
+    }
+    assert.match(popupCheck.explanation, /section you're reading/i);
+    assert.equal(popupCheck.activeTestId, "ask-section-info-close-btn");
+
+    // C09: Clicking popup text then pressing Escape closes ONLY the popup (Ask stays open) and returns focus to i.
+    await page.click('[data-testid="ask-section-info-explanation"]');
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+    assert.equal(await page.locator('[data-testid="ask-window"]').count(), 1, "C09: Escape after clicking popup text must NOT minimize Ask");
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "ask-chip-section-info-btn",
+      "C09: Escape must return focus to i button",
+    );
+
+    // C09: Second pointer press at the i button's screen coordinates closes the open popup cleanly.
+    await page.click('[data-testid="ask-chip-section-info-btn"]');
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    const iBox = await page.locator('[data-testid="ask-chip-section-info-btn"]').boundingBox();
+    assert.ok(iBox && iBox.width > 0);
+    await page.mouse.click(iBox.x + iBox.width / 2, iBox.y + iBox.height / 2);
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+
+    // C09 + PR-2: Tab from open popup closes it and lands on the exact next focusable control after i (never BODY);
+    // Shift+Tab closes it and returns focus to i (never ask-input); touch outside-tap on a non-focusable area inside Ask restores focus to i.
+    const expectedNextAfterI = await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      const trigger = document.querySelector('[data-testid="ask-chip-section-info-btn"]');
+      const focusables = Array.from(
+        win.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+      ).filter(el => el.getClientRects().length > 0 && !el.closest('[data-testid="ask-section-info-popover"]'));
+      const idx = focusables.indexOf(trigger);
+      const next = idx >= 0 ? focusables[idx + 1] : null;
+      window.__probeExpectedNextAfterI = next;
+      return next
+        ? {
+            tag: next.tagName,
+            testId: next.getAttribute("data-testid") || "",
+            className: next.className || "",
+            text: (next.textContent || "").trim().slice(0, 40),
+          }
+        : null;
+    });
+    assert.ok(expectedNextAfterI, "Expected a focusable control after ask-chip-section-info-btn inside Ask");
+
+    await page.locator('[data-testid="ask-chip-section-info-btn"]').focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    await page.keyboard.press("Tab");
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+    const afterTab = await page.evaluate(() => ({
+      tag: document.activeElement?.tagName || "",
+      testId: document.activeElement?.getAttribute?.("data-testid") || "",
+      className: document.activeElement?.className || "",
+      text: (document.activeElement?.textContent || "").trim().slice(0, 40),
+      matchesExpected: document.activeElement === window.__probeExpectedNextAfterI,
+      insideAsk: Boolean(document.querySelector('[data-testid="ask-window"]')?.contains(document.activeElement)),
+    }));
+    assert.notEqual(afterTab.tag, "BODY", "PR-2: Tab out of section info popup must not drop focus to BODY");
+    assert.equal(afterTab.insideAsk, true, `PR-2: Tab out of popup should land on next control in Ask, got ${JSON.stringify(afterTab)}`);
+    assert.equal(
+      afterTab.matchesExpected,
+      true,
+      `PR-2: forward Tab must move to exact next control after i (${JSON.stringify(expectedNextAfterI)}), got ${JSON.stringify(afterTab)}`,
+    );
+
+    await page.locator('[data-testid="ask-chip-section-info-btn"]').focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    await page.keyboard.press("Shift+Tab");
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "ask-chip-section-info-btn",
+      "PR-2: Shift+Tab out of section info popup must return focus to i trigger",
+    );
+
+    // C20: Real mouse clicks on non-focusable areas inside Ask dismiss the popup and keep focus on i (never BODY),
+    // while clicking a focusable control like ask-input moves focus there normally.
+    for (const [selector, yMode] of [
+      [".kb-ask-ctx-heading", "mid"],
+      ['[data-testid="ask-chip-page"]', "mid"],
+      [".kb-ask-log", "bottom"],
+    ]) {
+      await page.click('[data-testid="ask-chip-section-info-btn"]');
+      await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+      const box = await page.locator(selector).first().boundingBox();
+      assert.ok(box && box.width > 0 && box.height > 0, `Expected visible bounding box for ${selector}`);
+      const clickX = box.x + Math.min(box.width / 2, 16);
+      const clickY = yMode === "bottom" ? box.y + box.height - 12 : box.y + box.height / 2;
+      await page.mouse.click(clickX, clickY);
+      await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || document.activeElement?.tagName || ""),
+        "ask-chip-section-info-btn",
+        `C20: real mouse click on ${selector} must keep focus on i instead of dropping to BODY`,
+      );
+    }
+    await page.click('[data-testid="ask-chip-section-info-btn"]');
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    await page.click('[data-testid="ask-input"]');
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "ask-input",
+      "C20: clicking ask-input while popup is open must still focus ask-input",
+    );
+
+    // C20: Real touch context (hasTouch: true, touchscreen.tap) verifies outside-tap dismissal keeps focus on i.
+    const touchContext = await browser.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true });
+    try {
+      const authCookies = await context.cookies();
+      if (authCookies.length > 0) {
+        await touchContext.addCookies(authCookies);
+      }
+      const touchPage = await touchContext.newPage();
+      await touchPage.goto(`${preview.baseUrl}/knowledge`, { waitUntil: "load" });
+      await touchPage.waitForSelector('[data-testid="article-title"]');
+      await touchPage.click('[data-testid="ask-topbar-btn"]');
+      await touchPage.waitForSelector('[data-testid="ask-chip-section-info-btn"]');
+      for (const [selector, yMode] of [
+        [".kb-ask-ctx-heading", "mid"],
+        ['[data-testid="ask-chip-page"]', "mid"],
+        [".kb-ask-log", "bottom"],
+      ]) {
+        const infoBox = await touchPage.locator('[data-testid="ask-chip-section-info-btn"]').boundingBox();
+        assert.ok(infoBox && infoBox.width > 0);
+        await touchPage.touchscreen.tap(infoBox.x + infoBox.width / 2, infoBox.y + infoBox.height / 2);
+        await touchPage.waitForSelector('[data-testid="ask-section-info-popover"]');
+        const targetBox = await touchPage.locator(selector).first().boundingBox();
+        assert.ok(targetBox && targetBox.width > 0);
+        const tapX = targetBox.x + Math.min(targetBox.width / 2, 16);
+        const tapY = yMode === "bottom" ? targetBox.y + targetBox.height - 12 : targetBox.y + targetBox.height / 2;
+        await touchPage.touchscreen.tap(tapX, tapY);
+        await touchPage.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+        assert.equal(
+          await touchPage.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || document.activeElement?.tagName || ""),
+          "ask-chip-section-info-btn",
+          `C20: real touchscreen tap on ${selector} must keep focus on i instead of dropping to BODY`,
+        );
+      }
+      const infoBox2 = await touchPage.locator('[data-testid="ask-chip-section-info-btn"]').boundingBox();
+      await touchPage.touchscreen.tap(infoBox2.x + infoBox2.width / 2, infoBox2.y + infoBox2.height / 2);
+      await touchPage.waitForSelector('[data-testid="ask-section-info-popover"]');
+      const inputBox = await touchPage.locator('[data-testid="ask-input"]').boundingBox();
+      await touchPage.touchscreen.tap(inputBox.x + inputBox.width / 2, inputBox.y + inputBox.height / 2);
+      await touchPage.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+      assert.equal(
+        await touchPage.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+        "ask-input",
+        "C20: real touchscreen tap on ask-input while popup is open must focus ask-input",
+      );
+    } finally {
+      await touchContext.close();
+    }
+
+    // C03: At 380px Ask window height with What's sent open, AND at narrow touch viewport (390x780),
+    // popup and Close button stay completely inside the Ask window.
+    await page.click('[data-testid="ask-whats-sent-btn"]');
+    await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      if (win) win.style.height = "380px";
+    });
+    await page.click('[data-testid="ask-chip-section-info-btn"]');
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    const fit380 = await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]').getBoundingClientRect();
+      const pop = document.querySelector('[data-testid="ask-section-info-popover"]').getBoundingClientRect();
+      const close = document.querySelector('[data-testid="ask-section-info-close-btn"]').getBoundingClientRect();
+      return {
+        popInside: pop.top >= win.top - 1 && pop.bottom <= win.bottom + 1 && pop.left >= win.left - 1 && pop.right <= win.right + 1,
+        closeInside: close.top >= win.top - 1 && close.bottom <= win.bottom + 1 && close.left >= win.left - 1 && close.right <= win.right + 1,
+      };
+    });
+    assert.equal(fit380.popInside, true, "C03: section info popover must fit inside 380px Ask window with What's sent open");
+    assert.equal(fit380.closeInside, true, "C03: Close button must fit inside 380px Ask window with What's sent open");
+    await page.click('[data-testid="ask-section-info-close-btn"]');
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]', { state: "detached" });
+    await page.click('[data-testid="ask-whats-sent-btn"]');
+    await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      if (win) win.style.height = "";
+    });
+
+    await page.setViewportSize({ width: 390, height: 780 });
+    await page.click('[data-testid="ask-chip-section-info-btn"]');
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    const fitMobile = await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]').getBoundingClientRect();
+      const pop = document.querySelector('[data-testid="ask-section-info-popover"]').getBoundingClientRect();
+      const close = document.querySelector('[data-testid="ask-section-info-close-btn"]').getBoundingClientRect();
+      return {
+        popInside: pop.top >= win.top - 1 && pop.bottom <= win.bottom + 1 && pop.left >= win.left - 1 && pop.right <= win.right + 1,
+        closeInside: close.top >= win.top - 1 && close.bottom <= win.bottom + 1 && close.left >= win.left - 1 && close.right <= win.right + 1,
+      };
+    });
+    assert.equal(fitMobile.popInside, true, "C03: section info popover must fit inside Ask window at 390x780");
+    assert.equal(fitMobile.closeInside, true, "C03: Close button must fit inside Ask window at 390x780");
+    await page.click('[data-testid="ask-section-info-close-btn"]');
+    await page.setViewportSize({ width: 1400, height: 920 });
+    // Move the floating Ask window back to the right half so the left sidebar stays unobstructed.
+    const dragHeaderBox = await page.locator('[data-testid="ask-drag-header"]').boundingBox();
+    if (dragHeaderBox) {
+      await page.mouse.move(dragHeaderBox.x + 80, dragHeaderBox.y + 14);
+      await page.mouse.down();
+      await page.mouse.move(1020, dragHeaderBox.y + 14, { steps: 4 });
+      await page.mouse.up();
+    }
 
     // F2: Scrolling to the bottom of the page selects the closing section even on a tall viewport
     // where the closing section's top stays below the 140px threshold.
@@ -1987,16 +2300,13 @@ async function main() {
       const chip = document.querySelector('[data-testid="ask-chip-section"]');
       return {
         text: chip?.textContent || "",
-        title: chip?.getAttribute("title") || "",
+        title: chip?.getAttribute("title"),
         pressed: chip?.getAttribute("aria-pressed"),
         hasLock: Boolean(document.querySelector('[data-testid="ask-chip-section-lock-icon"]')),
       };
     });
     assert.equal(chipLocked.text, "Section: Reliability targets · Locked");
-    assert.equal(
-      chipLocked.title,
-      "Locked to this section while you scroll. Click to follow your scrolling again.",
-    );
+    assert.equal(chipLocked.title, null);
     assert.equal(chipLocked.pressed, "true");
     assert.equal(chipLocked.hasLock, true);
 
@@ -2008,19 +2318,29 @@ async function main() {
       "A6: Locked section chip must stay locked while scrolling",
     );
 
-    // Sharing off disables the section chip and shows 'View sharing is off' while preserving aria-pressed.
+    // Sharing off disables the section chip (no title tooltip) while keeping the i button enabled to explain why.
     await page.click('[data-testid="ask-share-toggle"]');
     const chipOff = await page.evaluate(() => {
       const chip = document.querySelector('[data-testid="ask-chip-section"]');
+      const infoBtn = document.querySelector('[data-testid="ask-chip-section-info-btn"]');
       return {
         disabled: Boolean(chip?.disabled),
-        title: chip?.getAttribute("title") || "",
+        title: chip?.getAttribute("title"),
         pressed: chip?.getAttribute("aria-pressed"),
+        infoDisabled: Boolean(infoBtn?.disabled),
       };
     });
     assert.equal(chipOff.disabled, true);
-    assert.equal(chipOff.title, "View sharing is off");
+    assert.equal(chipOff.title, null);
     assert.equal(chipOff.pressed, "true");
+    assert.equal(chipOff.infoDisabled, false, "#382: i button must stay enabled when View sharing is off");
+    await page.click('[data-testid="ask-chip-section-info-btn"]');
+    await page.waitForSelector('[data-testid="ask-section-info-popover"]');
+    assert.match(
+      await page.locator('[data-testid="ask-section-info-explanation"]').innerText(),
+      /View sharing is off/i,
+    );
+    await page.click('[data-testid="ask-section-info-close-btn"]');
     await page.click('[data-testid="ask-share-toggle"]');
 
     // Unlocking resumes following the scrolled-to section at the top of the page.
@@ -2177,9 +2497,24 @@ async function main() {
       historyItemText.includes("Explain this latency target") && historyItemText.includes("messages"),
       `Expected saved conversation title and message count in History, got: ${historyItemText}`,
     );
-    await historyItem.click();
+    // #374: Activate the saved Ask conversation from History via keyboard Enter and assert focus lands on the newly loaded saved page heading (not body or previous heading).
+    const previousHeadingText = await page.locator('[data-testid="article-title"]').innerText();
+    await historyItem.focus();
+    await page.keyboard.press("Enter");
     await page.waitForSelector('[data-testid="saved-ask-banner"]');
     await page.waitForSelector('[data-testid="saved-ask-meta-panel"]');
+    const historyFocusAfterLoad = await page.evaluate(() => ({
+      activeTestId: document.activeElement?.getAttribute?.("data-testid") || "",
+      activeText: document.activeElement?.textContent?.trim() || "",
+      titleText: document.querySelector('[data-testid="article-title"]')?.textContent?.trim() || "",
+    }));
+    assert.equal(
+      historyFocusAfterLoad.activeTestId,
+      "article-title",
+      `#374: expected focus on article-title after keyboard History activation, got ${JSON.stringify(historyFocusAfterLoad)}`,
+    );
+    assert.equal(historyFocusAfterLoad.activeText, historyFocusAfterLoad.titleText);
+    assert.notEqual(historyFocusAfterLoad.titleText, previousHeadingText);
     const savedBannerText = await page.locator('[data-testid="saved-ask-banner"]').innerText();
     const savedMetaText = await page.locator('[data-testid="saved-ask-meta-panel"]').innerText();
     assert.ok(
@@ -2197,12 +2532,33 @@ async function main() {
     assert.equal(await page.locator("#kb-add-note-input").count(), 0, "Saved Ask page must hide Add note form");
     await saveShot(page, "08-saved-ask-conversation-page.png");
 
-    // Archive and status-only Restore on a saved Ask page keep it read-only.
-    await page.click('[data-testid="archive-page-btn"]');
-    await page.click('[data-testid="archive-page-btn"]');
+    // #368: Keyboard Archive and status-only Restore on a saved Ask page keep it read-only, move focus to Restore/Archive, and announce via live region.
+    await page.locator('[data-testid="archive-page-btn"]').focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
     await page.waitForSelector('[data-testid="restore-page-btn"]');
-    await page.click('[data-testid="restore-page-btn"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "restore-page-btn",
+      "#368: keyboard Archive on saved Ask page must land focus on restore-page-btn",
+    );
+    assert.match(
+      await page.locator('[data-testid="workspace-status-live"]').innerText(),
+      /Archived "/,
+      "#368: Archive must announce status via persistent polite live region",
+    );
+    await page.keyboard.press("Enter");
     await page.waitForSelector('[data-testid="archive-page-btn"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "archive-page-btn",
+      "#368: keyboard Restore on saved Ask page must land focus on archive-page-btn",
+    );
+    assert.match(
+      await page.locator('[data-testid="workspace-status-live"]').innerText(),
+      /Restored "/,
+      "#368: Restore must announce status via persistent polite live region",
+    );
     assert.equal(await page.locator('[data-testid="saved-ask-banner"]').count(), 1);
     assert.equal(await page.locator('[data-testid="edit-page-btn"]').count(), 0);
     assert.equal(await page.locator('[data-testid="design-panel-btn"]').count(), 0);
@@ -2219,11 +2575,29 @@ async function main() {
     await page.click('[data-testid="ask-close-btn"]');
     await page.waitForSelector('[data-testid="ask-window"]', { state: "detached" });
 
-    checks.push("A5/A6/C05/F1: Ask reload 'Sent with' stamp, New conversation (disabled while waiting), History list, read-only saved conversation banner + metadata panel, hidden Edit/Design/notes, Archive/Restore, and Ask on saved page");
+    checks.push("A1/A2/A3/A5/A6/C05/F1: Ask reload 'Sent with' stamp, New conversation (disabled while waiting), keyboard History focus (#374), read-only saved conversation banner + metadata panel, hidden Edit/Design/notes, keyboard Archive/Restore focus + live region (#368), section info popup (#382), and Ask on saved page");
 
-    // Return to Team space before checking Team Wiki Health below.
+    // Return to Team space and also verify #368 keyboard Archive/Restore focus + live region on an ordinary page.
     await page.click('[data-testid="nav-team"]');
     await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+    await page.locator('[data-testid="archive-page-btn"]').focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[data-testid="restore-page-btn"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "restore-page-btn",
+      "#368: keyboard Archive on ordinary page must land focus on restore-page-btn",
+    );
+    assert.match(await page.locator('[data-testid="workspace-status-live"]').innerText(), /Archived "Home"\./);
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[data-testid="archive-page-btn"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute?.("data-testid") || ""),
+      "archive-page-btn",
+      "#368: keyboard Restore on ordinary page must land focus on archive-page-btn",
+    );
+    assert.match(await page.locator('[data-testid="workspace-status-live"]').innerText(), /Restored "Home"\./);
 
     // --- 7. Wiki Health view after creating rollback-plan (C99.3) ---
     await page.click('[data-testid="nav-health"]');

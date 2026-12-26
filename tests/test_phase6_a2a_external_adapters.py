@@ -262,3 +262,169 @@ async def test_live_bidirectional_a2a_http_pinning_auth_and_states(
             )
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a2a_peer_task_isolation_malformed_jsonrpc_and_redirect_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from external_adapters.a2a import _result_from_a2a_task, fetch_and_pin_agent_card
+    from ua_kernel import protocol_features
+
+    monkeypatch.setattr(protocol_features, "FEDERATION_ACTIVE", True)
+    token_a = "peer-a-secret-token"
+    token_b = "peer-b-secret-token"
+
+    async def _on_inbound(agreement: ExternalPartyAgreement, team_id: str, p1_body: dict[str, Any]) -> ExternalTaskResult:
+        return ExternalTaskResult(
+            task_id=p1_body["task_id"],
+            state="completed",
+            answer=f"{agreement.peer_id}:{p1_body['instructions']}",
+        )
+
+    server_adapter = A2AEdgeAdapter(
+        lead_agent_id="lead",
+        default_team_id="team_alpha",
+        on_inbound_task=_on_inbound,
+    )
+    app = server_adapter.create_aiohttp_app()
+
+    async def _redirect_card(_request: web.Request) -> web.Response:
+        raise web.HTTPFound("/.well-known/agent-card.json")
+
+    async def _redirect_rpc(_request: web.Request) -> web.Response:
+        raise web.HTTPFound("/a2a")
+
+    async def _string_error_rpc(_request: web.Request) -> web.Response:
+        return web.json_response({"jsonrpc": "2.0", "id": "1", "error": "plain string error"})
+
+    app.router.add_get("/redirect-card", _redirect_card)
+    app.router.add_post("/redirect-rpc", _redirect_rpc)
+    app.router.add_post("/string-error-rpc", _string_error_rpc)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    base_url = f"http://127.0.0.1:{port}"
+
+    published_card = build_published_agent_card(
+        team_id="team_alpha",
+        display_name="Isolated A2A Team",
+        endpoint_url=f"{base_url}/a2a",
+        skills=[],
+    )
+    card_sha = canonical_agent_card_sha256(published_card)
+    server_adapter._published_card = published_card
+
+    agreement_a = ExternalPartyAgreement(
+        peer_id="peer_a",
+        adapter_id="adapter-a",
+        protocol="a2a",
+        display_name="Peer A",
+        agent_card_url=f"{base_url}/.well-known/agent-card.json",
+        agent_card_sha256=card_sha,
+        direction="bidirectional",
+        teams=frozenset({"team_alpha"}),
+        endpoint_url=f"{base_url}/a2a",
+        inbound_token_sha256=hash_bearer_token(token_a),
+        outbound_bearer_token=token_a,
+    )
+    agreement_b = ExternalPartyAgreement(
+        peer_id="peer_b",
+        adapter_id="adapter-b",
+        protocol="a2a",
+        display_name="Peer B",
+        agent_card_url=f"{base_url}/.well-known/agent-card.json",
+        agent_card_sha256=card_sha,
+        direction="bidirectional",
+        teams=frozenset({"team_alpha"}),
+        endpoint_url=f"{base_url}/a2a",
+        inbound_token_sha256=hash_bearer_token(token_b),
+        outbound_bearer_token=token_b,
+    )
+    server_adapter.register_agreement(agreement_a)
+    server_adapter.register_agreement(agreement_b)
+    client_adapter = A2AEdgeAdapter(verify_card_on_outbound=False)
+
+    try:
+        # 1) Cross-peer task isolation: Peer B using Peer A's task_id does not overwrite Peer A's task.
+        res_a = await client_adapter.send_task(
+            agreement_a,
+            ExternalTaskRequest(task_id="shared-id", team_id="team_alpha", instructions="from-a"),
+        )
+        res_b = await client_adapter.send_task(
+            agreement_b,
+            ExternalTaskRequest(task_id="shared-id", team_id="team_alpha", instructions="from-b"),
+        )
+        assert res_a.answer == "peer_a:from-a"
+        assert res_b.answer == "peer_b:from-b"
+        assert (await client_adapter.get_task(agreement_a, "shared-id", team_id="team_alpha")).answer == "peer_a:from-a"
+        assert (await client_adapter.get_task(agreement_b, "shared-id", team_id="team_alpha")).answer == "peer_b:from-b"
+        cancelled_b = await client_adapter.cancel_task(agreement_b, "shared-id", team_id="team_alpha")
+        assert cancelled_b.state == "cancelled"
+        assert (await client_adapter.get_task(agreement_a, "shared-id", team_id="team_alpha")).state == "completed"
+
+        # 2) Malformed JSON-RPC payloads return 400 (never 500 AttributeError).
+        async with aiohttp.ClientSession() as http:
+            headers = {"Authorization": f"Bearer {token_a}"}
+            async with http.post(f"{base_url}/a2a", headers=headers, json=["not", "an", "object"]) as resp:
+                assert resp.status == 400
+                body = await resp.json()
+                assert body["error"]["code"] == -32600
+
+            async with http.post(
+                f"{base_url}/a2a",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": "p1", "method": "tasks/send", "params": ["bad"]},
+            ) as resp:
+                assert resp.status == 400
+                body = await resp.json()
+                assert body["error"]["code"] == -32602
+
+        # 3) HTTP redirects are refused on both Agent Card fetch and outbound RPC.
+        with pytest.raises(AgentCardError, match="HTTP 302"):
+            await fetch_and_pin_agent_card(f"{base_url}/redirect-card")
+
+        redirect_agreement = ExternalPartyAgreement(
+            peer_id="peer_redir",
+            adapter_id="adapter-redir",
+            protocol="a2a",
+            display_name="Redirect Peer",
+            agent_card_url="",
+            agent_card_sha256="",
+            direction="outbound",
+            teams=frozenset({"team_alpha"}),
+            endpoint_url=f"{base_url}/redirect-rpc",
+        )
+        with pytest.raises(RuntimeError, match="HTTP 302"):
+            await client_adapter.send_task(
+                redirect_agreement,
+                ExternalTaskRequest(task_id="t_redir", team_id="team_alpha", instructions="hi"),
+            )
+
+        # 4) Malformed remote error/status shapes fail safely without AttributeError.
+        string_err_agreement = ExternalPartyAgreement(
+            peer_id="peer_strerr",
+            adapter_id="adapter-strerr",
+            protocol="a2a",
+            display_name="String Error Peer",
+            agent_card_url="",
+            agent_card_sha256="",
+            direction="outbound",
+            teams=frozenset({"team_alpha"}),
+            endpoint_url=f"{base_url}/string-error-rpc",
+        )
+        rejected = await client_adapter.send_task(
+            string_err_agreement,
+            ExternalTaskRequest(task_id="t_err", team_id="team_alpha", instructions="hi"),
+        )
+        assert rejected.state == "rejected"
+        assert rejected.error == "plain string error"
+
+        malformed_result = _result_from_a2a_task({"id": "t_bad", "status": "not-a-dict"})
+        assert malformed_result.task_id == "t_bad"
+        assert malformed_result.state == "failed"
+    finally:
+        await runner.cleanup()

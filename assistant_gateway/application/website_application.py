@@ -1425,6 +1425,8 @@ class WebTranscriptApplication(Protocol):
         session_key: str,
         client_request_id: str,
         response: GatewayApplicationResponse,
+        finalize_request: Callable[[], None] | None = None,
+        lock_request_correlation_id: str | None = None,
     ) -> WebTranscriptMessageV1 | None:
         """Persist the response paired with a previously accepted local message."""
 

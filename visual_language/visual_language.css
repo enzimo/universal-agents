@@ -763,10 +763,10 @@ html[data-vl-style] button:not(:disabled):not(.chat-popout-button) {
   color: var(--vl-on-acc);
 }
 html[data-vl-style] button:disabled {
-  background: var(--panel-soft);
+  background: var(--vl-surface);
   color: var(--vl-muted);
-  border: 1px solid var(--vl-rule);
-  opacity: 0.72;
+  border: 1px solid var(--vl-rule-strong);
+  opacity: 1;
   cursor: wait;
 }
 html[data-vl-style] .step-number {

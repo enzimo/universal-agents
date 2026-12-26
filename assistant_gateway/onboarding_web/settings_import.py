@@ -23,6 +23,7 @@ from runtime_settings.retired_concurrency import RETIRED_CONCURRENCY_SETTING
 from dataclasses import dataclass
 from functools import lru_cache
 import logging
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -35,6 +36,11 @@ from runtime_settings.appearance import OnboardingAppearanceSettings
 from runtime_settings.common import removed_mcp_server_keys
 from runtime_settings.governance import removed_access_settings
 from runtime_settings.legacy_layout import present_removed_location_settings
+from runtime_settings.models import (
+    OpenAICodexModelDiscoverySettings,
+    OpenAICodexSettings,
+    XAIOAuthSettings,
+)
 from ua_kernel.secrets_source import normalize_secrets_source
 from runtime_settings.security import (
     REMOVED_CREDENTIAL_CATALOG_KEYS,
@@ -42,6 +48,7 @@ from runtime_settings.security import (
     REMOVED_SECURE_CLI_SETTING,
     REMOVED_SECURITY_LAYER_MODE,
     CredentialCatalogSettings,
+    CredentialStateBackendSettings,
     SealboxSecuritySettings,
 )
 
@@ -138,17 +145,24 @@ _SECURITY_LAYER_KEEP: dict[str, Any] = {
         "broker_bind_host",
         "broker_bind_port",
         "broker_credentials_dir",
-        "credential_state_backend",
         "bitwarden_server_url",
     )
 }
-# Only the Sealbox and credential catalog settings this version has: a removed
-# one would make the new instance's settings refuse to load (it is listed as
-# removed instead).
+# Only the Sealbox, credential state backend, and credential catalog settings
+# this version has: a removed one would make the new instance's settings refuse
+# to load (it is listed as removed instead).
+_SECURITY_LAYER_KEEP["credential_state_backend"] = {
+    key: None for key in CredentialStateBackendSettings.model_fields
+}
 _SECURITY_LAYER_KEEP["sealbox"] = {key: None for key in SealboxSecuritySettings.model_fields}
 _SECURITY_LAYER_KEEP["credential_catalog"] = {
     key: None for key in CredentialCatalogSettings.model_fields
 }
+_OPENAI_CODEX_KEEP: dict[str, Any] = {
+    **{key: None for key in OpenAICodexSettings.model_fields if key != "model_discovery"},
+    "model_discovery": {key: None for key in OpenAICodexModelDiscoverySettings.model_fields},
+}
+_XAI_OAUTH_KEEP: dict[str, Any] = {key: None for key in XAIOAuthSettings.model_fields}
 _ACTIVITY_COLLECTOR_KEEP: dict[str, Any] = {
     **{
         key: None
@@ -172,7 +186,14 @@ _ACTIVITY_COLLECTOR_KEEP: dict[str, Any] = {
     "storage": {"backend": None, "sqlite": {"path": None}},
 }
 _FAILOVER_KEEP: dict[str, Any] = {
-    key: None for key in ("enabled", "switch_for", "demotion", "notify_user", "fallbacks")
+    "enabled": None,
+    "switch_for": {"min_turns": None, "min_seconds": None},
+    "demotion": {
+        "failure_threshold": None,
+        "failure_window_seconds": None,
+        "demotion_seconds": None,
+    },
+    "notify_user": None,
 }
 _EMBEDDING_KEEP: dict[str, Any] = {
     key: None for key in ("provider", "model_id", "api_base", "dimensions", "timeout_seconds", "organization")
@@ -196,8 +217,8 @@ FIELDS: tuple[_Field, ...] = (
     _Field("llm_provider", (("llm", "provider"),)),
     _Field("llm_litellm_api_base", (("llm", "litellm_api_base"),)),
     _Field("model_id", (("llm", "model_id"),)),
-    _Field("openai_codex", (("llm", "openai_codex"),), "mapping"),
-    _Field("xai_oauth", (("llm", "xai_oauth"),), "mapping"),
+    _Field("openai_codex", (("llm", "openai_codex"),), "mapping", _OPENAI_CODEX_KEEP),
+    _Field("xai_oauth", (("llm", "xai_oauth"),), "mapping", _XAI_OAUTH_KEEP),
     _Field("reasoning_effort", (("llm", "reasoning_effort"),)),
     _Field("reasoning_summary", (("llm", "reasoning_summary"),)),
     _Field("litellm_api_mode", (("llm", "litellm_api_mode"),)),
@@ -366,27 +387,84 @@ def _convert(field: _Field, value: Any) -> tuple[Any, bool]:
         return _appearance(value)
     if field.key == "startup_agents":
         return _startup_agents(value)
+    if field.key == "llm_failover":
+        return _failover(value)
     if field.shape == "list":
         return (list(value), True) if isinstance(value, list) and all(_is_scalar(item) for item in value) else (None, False)
     if field.shape == "mapping":
-        return (_kept(value, field.keep), True) if isinstance(value, Mapping) else (None, False)
+        if not isinstance(value, Mapping):
+            return None, False
+        kept = _kept(value, field.keep)
+        return (kept, True) if kept is not None else (None, False)
     return (value, True) if _is_scalar(value) else (None, False)
 
 
 def _is_scalar(value: Any) -> bool:
-    return value is None or isinstance(value, (str, int, float, bool))
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return value is None or isinstance(value, (str, int, bool))
 
 
-def _kept(value: Mapping[str, Any], keep: Mapping[str, Any] | None) -> dict[str, Any]:
+def _json_safe_mapping(value: Mapping[str, Any]) -> dict[str, Any] | None:
+    result: dict[str, Any] = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            return None
+        if isinstance(item, Mapping):
+            nested = _json_safe_mapping(item)
+            if nested is None:
+                return None
+            result[key] = nested
+        elif _is_scalar(item):
+            result[key] = item
+        else:
+            return None
+    return result
+
+
+def _kept(value: Mapping[str, Any], keep: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if keep is None:
-        return dict(value)
+        return _json_safe_mapping(value)
     result: dict[str, Any] = {}
     for key, nested in keep.items():
         if key not in value:
             continue
         item = value[key]
-        result[key] = _kept(item, nested) if nested is not None and isinstance(item, Mapping) else item
+        if nested is not None:
+            # A nested allowlist requires a mapping; never pass raw strings
+            # (such as a database connection URI) through verbatim.
+            if isinstance(item, Mapping):
+                kept_nested = _kept(item, nested)
+                if kept_nested is not None:
+                    result[key] = kept_nested
+            continue
+        if _is_scalar(item):
+            result[key] = item
     return result
+
+
+def _failover(value: Any) -> tuple[Any, bool]:
+    if not isinstance(value, Mapping):
+        return None, False
+    result = _kept(value, _FAILOVER_KEEP) or {}
+    if "fallbacks" in value and isinstance(value["fallbacks"], list):
+        fallbacks = []
+        for item in value["fallbacks"]:
+            if not isinstance(item, Mapping):
+                continue
+            provider = item.get("provider")
+            model_id = item.get("model_id")
+            if not _is_scalar(provider) or not _is_scalar(model_id):
+                continue
+            entry: dict[str, Any] = {}
+            if provider is not None:
+                entry["provider"] = provider
+            if model_id is not None:
+                entry["model_id"] = model_id
+            if entry:
+                fallbacks.append(entry)
+        result["fallbacks"] = fallbacks
+    return result, True
 
 
 def _appearance(value: Any) -> tuple[Any, bool]:
@@ -401,13 +479,22 @@ def _startup_agents(value: Any) -> tuple[Any, bool]:
         return None, False
     agents = []
     for item in value:
-        if not isinstance(item, Mapping) or not str(item.get("named_agent_type") or "").strip():
+        if not isinstance(item, Mapping):
+            return None, False
+        agent_type = item.get("named_agent_type")
+        if not isinstance(agent_type, str) or not agent_type.strip():
+            return None, False
+        count = item.get("count", 1)
+        enabled = item.get("enabled", True)
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            return None, False
+        if not isinstance(enabled, bool):
             return None, False
         agents.append(
             {
-                "named_agent_type": str(item["named_agent_type"]).strip(),
-                "count": item.get("count", 1),
-                "enabled": item.get("enabled", True),
+                "named_agent_type": agent_type.strip(),
+                "count": count,
+                "enabled": enabled,
             }
         )
     return agents, True
