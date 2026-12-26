@@ -1054,6 +1054,23 @@ def _recompute_decision_timeline_in_tx(
     valid_until: list[Optional[str]] = [None] * n
     unmatched_retractions: list[str] = []
 
+    if decision_key == "__pending_assert__":
+        for idx, row in enumerate(rows):
+            vf = str(row["valid_from_utc"])
+            conn.execute(
+                f"""
+                UPDATE dream_topic_decisions
+                SET status = 'superseded',
+                    superseded_by_decision_id = NULL,
+                    retracted_by_decision_id = NULL,
+                    valid_until_utc = {b},
+                    updated_at_utc = {b}
+                WHERE decision_id = {b}
+                """,
+                (vf, now_ts, str(row["decision_id"])),
+            )
+        return ()
+
     current_active_idx: Optional[int] = None
     for idx, row in enumerate(rows):
         dec_id = str(row["decision_id"])
@@ -1115,29 +1132,23 @@ def _recompute_decision_timeline_in_tx(
 
 
 def _entity_tags_match(tags_a: Sequence[str], tags_b: Sequence[str]) -> bool:
-    """Return True when two tag sets share an objective or (repo + pr/issue) without conflicting PR/issue/repo tags."""
+    """Return True when two tag sets share an objective or a matching (repo + pr/issue) entity link."""
 
     set_a = {str(t or "").strip().casefold() for t in (tags_a or ()) if str(t or "").strip()}
     set_b = {str(t or "").strip().casefold() for t in (tags_b or ()) if str(t or "").strip()}
-    repos_a = {t for t in set_a if t.startswith("repo:")}
-    repos_b = {t for t in set_b if t.startswith("repo:")}
-    if repos_a and repos_b and not (repos_a & repos_b):
-        return False
-    prs_a = {t for t in set_a if t.startswith("pr:")}
-    prs_b = {t for t in set_b if t.startswith("pr:")}
-    if prs_a and prs_b and not (prs_a & prs_b):
-        return False
-    issues_a = {t for t in set_a if t.startswith("issue:")}
-    issues_b = {t for t in set_b if t.startswith("issue:")}
-    if issues_a and issues_b and not (issues_a & issues_b):
-        return False
     objs_a = {t for t in set_a if t.startswith("obj:")}
     objs_b = {t for t in set_b if t.startswith("obj:")}
     if objs_a and objs_b and (objs_a & objs_b):
         return True
+    repos_a = {t for t in set_a if t.startswith("repo:")}
+    repos_b = {t for t in set_b if t.startswith("repo:")}
     if repos_a and repos_b and (repos_a & repos_b):
+        prs_a = {t for t in set_a if t.startswith("pr:")}
+        prs_b = {t for t in set_b if t.startswith("pr:")}
         if prs_a and prs_b and (prs_a & prs_b):
             return True
+        issues_a = {t for t in set_a if t.startswith("issue:")}
+        issues_b = {t for t in set_b if t.startswith("issue:")}
         if issues_a and issues_b and (issues_a & issues_b):
             return True
     return False
@@ -1213,10 +1224,10 @@ def _resolve_deferred_decision_links_in_tx(
     scope_kind: str,
     owner_scope_key: str,
     now_ts: str,
-) -> tuple[set[str], dict[str, str]]:
-    """Bind deferred out-of-order retractions/replacements on ``topic_id`` (or entity-linked topics) to earlier assertions.
+) -> tuple[set[str], dict[str, tuple[str, str]], set[str]]:
+    """Bind deferred out-of-order retractions/replacements across ``topic_id`` and entity-linked topics.
 
-    Returns ``(extra_touched_keys, rebound_retraction_keys_by_id)``.
+    Returns ``(extra_touched_keys_on_topic, rebound_retraction_targets_by_id, unmatched_other_topic_retraction_ids)``.
     """
 
     b = dialect.bind
@@ -1261,22 +1272,22 @@ def _resolve_deferred_decision_links_in_tx(
         (*tid_list, team_id, scope_kind, owner_scope_key),
     ).fetchall()
     if not deferred_rows:
-        return set(), {}
+        return set(), {}, set()
 
     assert_rows = conn.execute(
         f"""
-        SELECT decision_id, decision_key, decision_text,
+        SELECT decision_id, topic_id, decision_key, decision_text,
                valid_from_utc, source_turn_index, statement_order, source_conversation_id
         FROM dream_topic_decisions
-        WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-          AND statement_kind = 'assert'
+        WHERE topic_id IN ({tid_marks}) AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+          AND statement_kind = 'assert' AND decision_key != '__pending_assert__'
         ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
                  source_conversation_id ASC, decision_id ASC
         """,
-        (topic_id, team_id, scope_kind, owner_scope_key),
+        (*tid_list, team_id, scope_kind, owner_scope_key),
     ).fetchall()
     if not assert_rows:
-        return set(), {}
+        return set(), {}, set()
 
     def _order_key(r: Any) -> tuple[str, int, int, str, str]:
         return (
@@ -1288,7 +1299,7 @@ def _resolve_deferred_decision_links_in_tx(
         )
 
     touched: set[str] = set()
-    rebound_retractions: dict[str, str] = {}
+    rebound_retractions: dict[str, tuple[str, str]] = {}
     other_timelines_to_recompute: set[tuple[str, str]] = set()
     for drow in deferred_rows:
         frag = str(drow["deferred_target_fragment"] or "").strip()
@@ -1299,9 +1310,7 @@ def _resolve_deferred_decision_links_in_tx(
         dkind = str(drow["statement_kind"] or "assert")
         dkey = str(drow["decision_key"])
         dord = _order_key(drow)
-        moved_topic = src_tid != topic_id
-        if moved_topic and not bool(drow["allow_cross_topic_rebind"]):
-            continue
+        allow_cross = bool(drow["allow_cross_topic_rebind"])
 
         matched_assert = None
         for arow in assert_rows:
@@ -1309,6 +1318,9 @@ def _resolve_deferred_decision_links_in_tx(
                 continue
             if _order_key(arow) >= dord:
                 break
+            atid = str(arow["topic_id"])
+            if atid != src_tid and not allow_cross:
+                continue
             akey = str(arow["decision_key"])
             atext = str(arow["decision_text"] or "")
             if _deferred_target_matches_assertion(frag, akey, atext):
@@ -1317,9 +1329,12 @@ def _resolve_deferred_decision_links_in_tx(
         if matched_assert is None:
             continue
 
+        target_tid = str(matched_assert["topic_id"])
+        moved_topic = src_tid != target_tid
+
         # Once a deferred row is already matched to an earlier assertion on its current topic,
         # never move it backwards to an older assertion (only move forward to a strictly newer target).
-        if dkey != "__pending_retract__":
+        if dkey not in ("__pending_retract__", "__pending_assert__"):
             cur_asserts = conn.execute(
                 f"""
                 SELECT decision_id, decision_key, decision_text,
@@ -1361,14 +1376,17 @@ def _resolve_deferred_decision_links_in_tx(
                         updated_at_utc = {b}
                     WHERE decision_id = {b}
                     """,
-                    (topic_id, target_key, target_sha, now_ts, did),
+                    (target_tid, target_key, target_sha, now_ts, did),
                 )
-                if moved_topic:
-                    other_timelines_to_recompute.add((src_tid, dkey))
-                else:
+                if src_tid == topic_id:
                     touched.add(dkey)
-                touched.add(target_key)
-                rebound_retractions[did] = target_key
+                else:
+                    other_timelines_to_recompute.add((src_tid, dkey))
+                if target_tid == topic_id:
+                    touched.add(target_key)
+                else:
+                    other_timelines_to_recompute.add((target_tid, target_key))
+                rebound_retractions[did] = (target_tid, target_key)
         elif moved_topic or dkey != target_key:
             conn.execute(
                 f"""
@@ -1378,25 +1396,31 @@ def _resolve_deferred_decision_links_in_tx(
                     updated_at_utc = {b}
                 WHERE decision_id = {b}
                 """,
-                (topic_id, target_key, now_ts, did),
+                (target_tid, target_key, now_ts, did),
             )
-            if moved_topic:
-                other_timelines_to_recompute.add((src_tid, dkey))
-            else:
+            if src_tid == topic_id:
                 touched.add(dkey)
-            touched.add(target_key)
+            else:
+                other_timelines_to_recompute.add((src_tid, dkey))
+            if target_tid == topic_id:
+                touched.add(target_key)
+            else:
+                other_timelines_to_recompute.add((target_tid, target_key))
 
     other_topics_refreshed: set[str] = set()
+    unmatched_other_rebounds: set[str] = set()
     for otid, okey in sorted(other_timelines_to_recompute):
-        _recompute_decision_timeline_in_tx(
-            conn,
-            dialect,
-            topic_id=otid,
-            team_id=team_id,
-            scope_kind=scope_kind,
-            owner_scope_key=owner_scope_key,
-            decision_key=okey,
-            now_ts=now_ts,
+        unmatched_other_rebounds.update(
+            _recompute_decision_timeline_in_tx(
+                conn,
+                dialect,
+                topic_id=otid,
+                team_id=team_id,
+                scope_kind=scope_kind,
+                owner_scope_key=owner_scope_key,
+                decision_key=okey,
+                now_ts=now_ts,
+            )
         )
         other_topics_refreshed.add(otid)
     for otid in sorted(other_topics_refreshed):
@@ -1408,7 +1432,7 @@ def _resolve_deferred_decision_links_in_tx(
             scope_kind=scope_kind,
             owner_scope_key=owner_scope_key,
         )
-    return touched, rebound_retractions
+    return touched, rebound_retractions, unmatched_other_rebounds
 
 
 def _refresh_topic_pretokenized_in_tx(
@@ -2102,6 +2126,7 @@ class DreamTopicRepository(DualBackendStore):
                     SELECT *
                     FROM dream_topic_decisions
                     WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                      AND decision_key NOT IN ('__pending_assert__', '__pending_retract__')
                     ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC, decision_id ASC
                     """,
                     (clean_team, clean_scope, clean_owner),
@@ -2641,7 +2666,7 @@ class DreamTopicRepository(DualBackendStore):
             f"UPDATE dream_topic_decisions SET topic_id = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
             (dst_id, now_ts, src_id),
         )
-        deferred_keys, _rebound = _resolve_deferred_decision_links_in_tx(
+        deferred_keys, _rebound, _unmatched_other = _resolve_deferred_decision_links_in_tx(
             conn,
             self.dialect,
             topic_id=dst_id,
@@ -2983,9 +3008,9 @@ class DreamTopicRepository(DualBackendStore):
                     SELECT COALESCE(MAX(statement_order), -1)
                     FROM dream_topic_decisions
                     WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                      AND decision_key = {b} AND source_conversation_id = {b} AND source_turn_index = {b}
+                      AND source_conversation_id = {b} AND source_turn_index = {b}
                     """,
-                    (topic_id, team_id, scope_kind, owner_scope_key, d_key, src_conv, src_turn),
+                    (topic_id, team_id, scope_kind, owner_scope_key, src_conv, src_turn),
                 ).fetchone()
                 stmt_order = int(ord_row[0]) + 1 if ord_row is not None else 0
             else:
@@ -3078,7 +3103,7 @@ class DreamTopicRepository(DualBackendStore):
                 new_retraction_meta[new_dec_id] = (d_key, target_sha256 or deferred_frag)
             touched_keys.add(d_key)
 
-        extra_deferred_keys, rebound_retractions = _resolve_deferred_decision_links_in_tx(
+        extra_deferred_keys, rebound_retractions, unmatched_other_rebounds = _resolve_deferred_decision_links_in_tx(
             conn,
             self.dialect,
             topic_id=topic_id,
@@ -3088,13 +3113,27 @@ class DreamTopicRepository(DualBackendStore):
             now_ts=now_ts,
         )
         touched_keys.update(extra_deferred_keys)
-        for rid, rebound_key in rebound_retractions.items():
+        new_retraction_topics: dict[str, str] = {rid: topic_id for rid in new_retraction_meta}
+        for rid, (rebound_tid, rebound_key) in rebound_retractions.items():
             if rid in new_retraction_meta:
                 _old_k, target_marker = new_retraction_meta[rid]
                 new_retraction_meta[rid] = (rebound_key, target_marker)
+                new_retraction_topics[rid] = rebound_tid
 
         unmatched_new: list[str] = []
-        had_rebound_effective_retraction = False
+        had_rebound_effective_retraction = any(
+            rebound_tid != topic_id and rid not in unmatched_other_rebounds
+            for rid, (rebound_tid, _rebound_key) in rebound_retractions.items()
+        )
+        for rid, (rk, target_marker) in new_retraction_meta.items():
+            if new_retraction_topics.get(rid) != topic_id and rid in unmatched_other_rebounds:
+                unmatched_new.append(rid)
+                self._logger.warning(
+                    "event=dream_retraction_unmatched topic_id=%s retraction_id=%s has_target=%s",
+                    new_retraction_topics[rid],
+                    rid,
+                    bool(target_marker),
+                )
         for dkey in sorted(touched_keys):
             unmatched_in_key = set(
                 _recompute_decision_timeline_in_tx(
@@ -3108,11 +3147,11 @@ class DreamTopicRepository(DualBackendStore):
                     now_ts=now_ts,
                 )
             )
-            for rid, rkey in rebound_retractions.items():
-                if rkey == dkey and rid not in unmatched_in_key:
+            for rid, (rtid, rkey) in rebound_retractions.items():
+                if rtid == topic_id and rkey == dkey and rid not in unmatched_in_key:
                     had_rebound_effective_retraction = True
             for rid, (rk, target_marker) in new_retraction_meta.items():
-                if rk == dkey and rid in unmatched_in_key:
+                if new_retraction_topics.get(rid) == topic_id and rk == dkey and rid in unmatched_in_key:
                     unmatched_new.append(rid)
                     self._logger.warning(
                         "event=dream_retraction_unmatched topic_id=%s retraction_id=%s has_target=%s",
@@ -4005,6 +4044,7 @@ class DreamTopicRepository(DualBackendStore):
             f"owner_scope_key = {b}",
             f"status IN ({status_marks})",
             f"statement_kind IN ({kind_marks})",
+            "decision_key NOT IN ('__pending_assert__', '__pending_retract__')",
         ]
         params: list[Any] = [clean_team, clean_scope, clean_owner, *valid_statuses, *valid_kinds]
         if topic_id:
@@ -4047,6 +4087,7 @@ class DreamTopicRepository(DualBackendStore):
                 WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
                   AND topic_id IN ({marks})
                   AND status = 'active' AND statement_kind = 'assert'
+                  AND decision_key NOT IN ('__pending_assert__', '__pending_retract__')
                 ORDER BY valid_from_utc ASC, decision_id ASC
                 """,
                 (clean_team, clean_scope, clean_owner, *clean_ids),
@@ -4081,6 +4122,7 @@ class DreamTopicRepository(DualBackendStore):
             f"team_id = {b}",
             f"scope_kind = {b}",
             f"owner_scope_key = {b}",
+            "decision_key NOT IN ('__pending_assert__', '__pending_retract__')",
         ]
         params: list[Any] = [clean_team, clean_scope, clean_owner]
         if topic_ids is not None:

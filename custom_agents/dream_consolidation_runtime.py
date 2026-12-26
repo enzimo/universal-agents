@@ -1004,11 +1004,11 @@ def _extract_turn_decisions(
         if _is_secret_decision_key(key) or _contains_redacted_marker(text):
             return
         clean_key = (
-            "__pending_retract__"
-            if key == "__pending_retract__"
+            key
+            if key in ("__pending_retract__", "__pending_assert__")
             else normalize_dream_slug(key, fallback="decision")
         )
-        if clean_key != "__pending_retract__" and _is_secret_decision_key(clean_key):
+        if clean_key not in ("__pending_retract__", "__pending_assert__") and _is_secret_decision_key(clean_key):
             return
         clean_own_key = normalize_dream_slug(own_key, fallback="decision")
         clean_text = " ".join(str(text or "").split()).strip()[:200]
@@ -1033,12 +1033,12 @@ def _extract_turn_decisions(
             )
         )
         if action == "retract":
-            if clean_key != "__pending_retract__" and (
+            if clean_key not in ("__pending_retract__", "__pending_assert__") and (
                 target_text is None
                 or _norm_decision_text(active_by_key.get(clean_key, "")) == _norm_decision_text(target_text)
             ):
                 active_by_key.pop(clean_key, None)
-        else:
+        elif clean_key != "__pending_assert__":
             active_by_key[clean_key] = clean_text
             key_history.setdefault(clean_key, set()).update(_content_tokens(f"{clean_key} {clean_text}"))
 
@@ -1163,6 +1163,7 @@ def _extract_turn_decisions(
             continue
 
         last_retracted_key: Optional[str] = None
+        last_deferred_retract_frag: Optional[str] = None
         prev_clause_was_change = False
         prev_clause_was_use_for = False
         for raw_clause in _CLAUSE_SPLIT_RE.split(sent):
@@ -1199,7 +1200,7 @@ def _extract_turn_decisions(
                         val, fallback_key=last_retracted_key, require_exact_subset=True
                     )
                     if dkey is not None:
-                        if not _already_active_choice(dkey, val):
+                        if (not _already_active_choice(dkey, val)) or allow_deferred_unresolved:
                             dtext = f"Use {val}"
                             prior = active_by_key.get(dkey)
                             act: Literal["active", "supersede"] = (
@@ -1207,11 +1208,38 @@ def _extract_turn_decisions(
                                 if prior and _norm_decision_text(prior) != _norm_decision_text(dtext)
                                 else "active"
                             )
+                            frag_src = last_deferred_retract_frag or val
+                            clean_frag = (
+                                frag_src[:120]
+                                if (
+                                    frag_src
+                                    and 1 <= len(_content_tokens(frag_src)) <= 4
+                                    and not _is_secret_decision_key(frag_src)
+                                    and not _contains_redacted_marker(frag_src)
+                                )
+                                else None
+                            )
                             _emit(
                                 key=dkey,
                                 text=dtext,
                                 action=act,
+                                deferred_target_fragment=clean_frag,
                                 own_key=normalize_dream_slug(val, fallback="choice"),
+                            )
+                    elif allow_deferred_unresolved:
+                        frag_src = last_deferred_retract_frag or val
+                        if (
+                            frag_src
+                            and 1 <= len(_content_tokens(frag_src)) <= 4
+                            and not _is_secret_decision_key(frag_src)
+                            and not _contains_redacted_marker(frag_src)
+                        ):
+                            _emit(
+                                key="__pending_assert__",
+                                text=f"Use {val}",
+                                action="active",
+                                own_key=normalize_dream_slug(val, fallback="choice"),
+                                deferred_target_fragment=frag_src[:120],
                             )
                 continue
 
@@ -1226,33 +1254,39 @@ def _extract_turn_decisions(
                     frag = cancel_match.group(1).strip(" .,;:")
                     core_frag = _REASON_TAIL_RE.sub("", frag).strip(" .,;:")
                     own_cancel_key = normalize_dream_slug(core_frag or raw_c, fallback="retract")
+                    clean_cancel_frag = (
+                        core_frag[:120]
+                        if (
+                            core_frag
+                            and 1 <= len(_content_tokens(core_frag)) <= 4
+                            and not _is_secret_decision_key(core_frag)
+                            and not _contains_redacted_marker(core_frag)
+                        )
+                        else None
+                    )
                     matched_key, matched_text = _match_retraction_target(frag)
                     if matched_key is not None and matched_text is not None:
                         last_retracted_key = matched_key
+                        last_deferred_retract_frag = clean_cancel_frag
                         _emit(
                             key=matched_key,
                             text=raw_c[:180],
                             action="retract",
                             retraction_reason=raw_c[:180],
                             target_text=matched_text,
+                            deferred_target_fragment=clean_cancel_frag,
                             own_key=own_cancel_key,
                         )
-                    elif allow_deferred_unresolved:
-                        frag_toks = _content_tokens(core_frag)
-                        if (
-                            core_frag
-                            and 1 <= len(frag_toks) <= 4
-                            and not _is_secret_decision_key(core_frag)
-                            and not _contains_redacted_marker(core_frag)
-                        ):
-                            _emit(
-                                key="__pending_retract__",
-                                text=raw_c[:180],
-                                action="retract",
-                                retraction_reason=raw_c[:180],
-                                deferred_target_fragment=core_frag[:120],
-                                own_key=own_cancel_key,
-                            )
+                    elif allow_deferred_unresolved and clean_cancel_frag is not None:
+                        last_deferred_retract_frag = clean_cancel_frag
+                        _emit(
+                            key="__pending_retract__",
+                            text=raw_c[:180],
+                            action="retract",
+                            retraction_reason=raw_c[:180],
+                            deferred_target_fragment=clean_cancel_frag,
+                            own_key=own_cancel_key,
+                        )
                     continue
 
             # 3. "changed/switched [the|our|my] <key> from <old> to <new>" (and chained "and <key2> from <old2> to <new2>").
@@ -1304,20 +1338,21 @@ def _extract_turn_decisions(
                     else:
                         dtext = f"Use {new_val}"
                         own_rep_key = normalize_dream_slug(new_val, fallback="choice")
+                        if (
+                            old_frag
+                            and 1 <= len(_content_tokens(old_frag)) <= 4
+                            and not _is_secret_decision_key(old_frag)
+                            and not _contains_redacted_marker(old_frag)
+                        ):
+                            deferred_frag = old_frag[:120]
                     if matched_key is not None:
                         dkey = matched_key
                     elif own_for_raw:
                         dkey = own_rep_key
                     else:
                         dkey = own_rep_key
-                        if (
-                            allow_deferred_unresolved
-                            and old_frag
-                            and 1 <= len(_content_tokens(old_frag)) <= 4
-                            and not _is_secret_decision_key(old_frag)
-                            and not _contains_redacted_marker(old_frag)
-                        ):
-                            deferred_frag = old_frag[:120]
+                        if not allow_deferred_unresolved:
+                            deferred_frag = None
                     prior = active_by_key.get(dkey)
                     act = (
                         "supersede" if prior and _norm_decision_text(prior) != _norm_decision_text(dtext) else "active"
@@ -1369,7 +1404,7 @@ def _extract_turn_decisions(
                     matched_key = _resolve_positive_choice_key(
                         val, fallback_key=last_retracted_key, require_exact_subset=True
                     )
-                    if matched_key is not None and not _already_active_choice(matched_key, val):
+                    if matched_key is not None and ((not _already_active_choice(matched_key, val)) or allow_deferred_unresolved):
                         dtext = f"Use {val}"
                         prior = active_by_key.get(matched_key)
                         act = (
@@ -1377,12 +1412,39 @@ def _extract_turn_decisions(
                             if prior and _norm_decision_text(prior) != _norm_decision_text(dtext)
                             else "active"
                         )
+                        frag_src = last_deferred_retract_frag or val
+                        clean_frag = (
+                            frag_src[:120]
+                            if (
+                                frag_src
+                                and 1 <= len(_content_tokens(frag_src)) <= 4
+                                and not _is_secret_decision_key(frag_src)
+                                and not _contains_redacted_marker(frag_src)
+                            )
+                            else None
+                        )
                         _emit(
                             key=matched_key,
                             text=dtext,
                             action=act,
+                            deferred_target_fragment=clean_frag,
                             own_key=normalize_dream_slug(val, fallback="choice"),
                         )
+                    elif matched_key is None and allow_deferred_unresolved:
+                        frag_src = last_deferred_retract_frag or val
+                        if (
+                            frag_src
+                            and 1 <= len(_content_tokens(frag_src)) <= 4
+                            and not _is_secret_decision_key(frag_src)
+                            and not _contains_redacted_marker(frag_src)
+                        ):
+                            _emit(
+                                key="__pending_assert__",
+                                text=f"Use {val}",
+                                action="active",
+                                own_key=normalize_dream_slug(val, fallback="choice"),
+                                deferred_target_fragment=frag_src[:120],
+                            )
                 continue
 
             # 7. Free-form "we decided to ..." / "decision: ..." / "going forward ...":
@@ -2907,7 +2969,7 @@ class DreamConsolidationRuntime:
                         seg_turns_by_key: dict[str, list[dict[str, Any]]] = {}
                         seg_title_by_key: dict[str, str] = {}
                         seg_explicit_alias_title_by_key: dict[str, str] = {}
-                        seg_has_explicit_heading_by_key: dict[str, bool] = {}
+                        turn_has_explicit_heading: dict[int, bool] = {}
                         seg_tokens_by_key: dict[str, set[str]] = {
                             k: set(v) for k, v in in_conv_tokens.items()
                         }
@@ -2973,8 +3035,7 @@ class DreamConsolidationRuntime:
                                 skey = live_stored.slug
                             seg_turns_by_key.setdefault(skey, []).append(turn)
                             seg_title_by_key.setdefault(skey, stitle)
-                            if _is_explicit:
-                                seg_has_explicit_heading_by_key[skey] = True
+                            turn_has_explicit_heading[t_idx] = bool(_is_explicit)
                             tok_delta = extract_distinctive_tokens(f"{stitle} {user_text}")
                             seg_tokens_by_key.setdefault(skey, set()).update(tok_delta)
                             in_conv_tokens.setdefault(skey, set()).update(tok_delta)
@@ -3286,7 +3347,7 @@ class DreamConsolidationRuntime:
                                         own_decision_key=d.own_decision_key,
                                         allow_cross_topic_rebind=bool(
                                             d.deferred_target_fragment
-                                            and not seg_has_explicit_heading_by_key.get(skey, False)
+                                            and not turn_has_explicit_heading.get(d.source_turn_index, False)
                                         ),
                                         source_conversation_id=d.source_conversation_id,
                                         source_turn_index=d.source_turn_index,

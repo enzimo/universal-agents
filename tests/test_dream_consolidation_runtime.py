@@ -5146,6 +5146,49 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
     assert res_skip_locked.episodes_committed == 0 and res_skip_locked.truncated_by_budget is True
     assert any("dream_consolidation_budget_exhausted_zero_commits" in rec.getMessage() for rec in caplog.records)
 
+    # 6. End-to-end consolidation redacts login-context slash slugs, Spanish/Portuguese 'para' password
+    # phrases, and CJK verb+colon single/multiline credentials out of summaries, pretokenized text, and cues.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="diana_redaction_e2e",
+        conversation_id="conv_red_e2e_1",
+        turns=[
+            {
+                "problem_text": (
+                    "topic: Staging Access\n"
+                    "Use admin/hunter-two to connect to staging.\n"
+                    "La contraseña para Postgres es perro99\n"
+                    "密码是:\nhunter2abc"
+                )
+            }
+        ],
+    )
+    monkeypatch.setattr(dcr_mod.time, "monotonic", lambda: 4000.0)
+    res_red_e2e = runtime.consolidate_conversation(
+        team_id=TEAM,
+        owner_scope_key="diana_redaction_e2e",
+        conversation_id="conv_red_e2e_1",
+        max_seconds=60.0,
+        now_utc=_iso(0),
+    )
+    assert res_red_e2e.episodes_committed == 1
+    t_red = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key="diana_redaction_e2e", slug="staging-access")
+    assert t_red is not None
+    eps_red = dream_repo.list_episodes(team_id=TEAM, owner_scope_key="diana_redaction_e2e", topic_id=t_red.topic_id)
+    cues_red = dream_repo.list_cues(team_id=TEAM, owner_scope_key="diana_redaction_e2e", topic_id=t_red.topic_id)
+    stored_blob = " ".join(
+        [
+            t_red.title,
+            t_red.summary_text,
+            t_red.pretokenized_text,
+            *(f"{ep.episode_title} {ep.episode_summary}" for ep in eps_red),
+            *(c.cue_word for c in cues_red),
+        ]
+    ).casefold()
+    for secret_val in ("hunter-two", "perro99", "hunter2abc"):
+        assert secret_val not in stored_blob, f"Leaked {secret_val!r} into stored Dream records: {stored_blob!r}"
+
 
 
 

@@ -1341,6 +1341,9 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         ("**password**: hunter2!", "hunter2"),
         ("password -> topsecret42", "topsecret42"),
         ("Use admin/secretpass to connect", "secretpass"),
+        ("Use admin/hunter-two to connect", "hunter-two"),
+        ("login admin/hunter-two", "hunter-two"),
+        ("ssh root/blue.sky on staging", "blue.sky"),
         ("root/toor9988 on staging", "toor9988"),
         # English (direct, with service name, multiline)
         ("The password is hunter2abc", "hunter2abc"),
@@ -1355,12 +1358,14 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         ("contraseña: secreto123", "secreto123"),
         ("La contraseña es perro99", "perro99"),
         ("La contraseña de Postgres es perro99", "perro99"),
+        ("La contraseña para Postgres es perro99", "perro99"),
         ("La contraseña de Postgres es\nperro99", "perro99"),
         ("Mi clave es secreto", "secreto"),
         ("La clave es perro99", "perro99"),
         # Portuguese (direct, with service name, multiline)
         ("A senha é gato77", "gato77"),
         ("A senha do banco é gato77", "gato77"),
+        ("A senha para Postgres é gato77", "gato77"),
         ("A senha do banco é\ngato77", "gato77"),
         # French (direct, with service name, multiline)
         ("mot de passe: secret42", "secret42"),
@@ -1372,17 +1377,20 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         ("Мой пароль это тайна99", "тайна99"),
         ("Мой пароль для Postgres это тайна99", "тайна99"),
         ("Мой пароль для Postgres это\nтайна99", "тайна99"),
-        # Simplified Chinese (direct, separator, multiline)
+        # Simplified Chinese (direct, separator, verb+colon, multiline)
         ("密码：mima8899", "mima8899"),
         ("我的密码是 hunter2abc", "hunter2abc"),
         ("密码是hunter2abc", "hunter2abc"),
+        ("密码是: hunter2abc", "hunter2abc"),
         ("我的密码是\nhunter2abc", "hunter2abc"),
+        ("密码是:\nhunter2abc", "hunter2abc"),
         # Traditional Chinese (direct, separator, multiline)
         ("密碼：mima8899", "mima8899"),
         ("我的密碼是 hunter2abc", "hunter2abc"),
         ("我的密碼是\nhunter2abc", "hunter2abc"),
-        # Japanese (direct, multiline)
+        # Japanese (direct, verb+colon, multiline)
         ("パスワードは secret99", "secret99"),
+        ("パスワードは: secret99", "secret99"),
         ("パスワードは\nsecret99", "secret99"),
         # Korean (direct, separator, multiline)
         ("비밀번호: secret77", "secret77"),
@@ -1411,6 +1419,35 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
     ]
     for benign in benign_cases:
         assert redact_dream_text(benign) == benign
+
+
+def test_redaction_long_hyphenated_inputs_stay_linear_and_redact_embedded_secrets() -> None:
+    """Long hyphenated strings, URLs, and UUID runs redact in linear time while still catching embedded secrets."""
+
+    import time
+
+    from custom_agents.dream_cue_learning import redact_dream_text
+
+    payloads = [
+        "a-" * 16384,
+        "https://example.com/" + ("a-" * 16300),
+        "-".join("1234abcd" for _ in range(3600)),
+    ]
+    for payload in payloads:
+        t0 = time.perf_counter()
+        out = redact_dream_text(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5, f"Redaction took {elapsed:.3f}s on {len(payload)}-char hyphenated payload"
+        assert len(out) > 0
+
+    embedded = ("a-" * 8000) + " SSN 123-45-6789 token sk-proj-abcdefghijklmnopqrstuvwxyz123456 " + ("b-" * 8000)
+    t0 = time.perf_counter()
+    redacted_embedded = redact_dream_text(embedded)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"Redaction took {elapsed:.3f}s on long line with embedded secrets"
+    assert "123-45-6789" not in redacted_embedded
+    assert "sk-proj-abcdefghijklmnopqrstuvwxyz123456" not in redacted_embedded
+    assert "[REDACTED]" in redacted_embedded
 
 
 def test_ranker_cache_guards_against_stale_cold_load_overwrite(tmp_path: Path) -> None:

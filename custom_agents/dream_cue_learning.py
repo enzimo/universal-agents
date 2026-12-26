@@ -63,16 +63,52 @@ _USER_SLASH_PASS_RE = re.compile(
 _LOGIN_CONTEXT_RE = re.compile(
     r"(?i)\b(?:log\s+in|(?<!/)login(?!\s*/)|sign\s*in|connect|connecting|auth|authenticate|credentials?|creds?|ssh|sudo|basic\s+auth|username/password|user/pass)\b"
 )
+_CJK_SEP = r"(?:(?:是|为|は|です|는|은|입니다)(?:[ \t]*[:：=])?|=>|->|:=|[:=>：])"
 _CJK_SECRET_LABEL_RE = re.compile(
     r"(密码|密碼|口令|密钥|パスワード|비밀번호)[ \t]*"
-    r"(?:(?:是|为|は|です|는|은|입니다|=>|->|:=|[:=>：])[ \t]*)"
-    r"(?:`[^`\n]+`|\"[^\"\n]+\"|'[^'\n]+'|[^\s,;)\]}\"'`]+)"
+    + _CJK_SEP
+    + r"[ \t]*(?:`[^`\n]+`|\"[^\"\n]+\"|'[^'\n]+'|[^\s,;)\]}\"'`:：=][^\s,;)\]}\"'`]*)"
 )
 _CJK_SECRET_EOL_RE = re.compile(
     r"(密码|密碼|口令|密钥|パスワード|비밀번호)[ \t]*"
-    r"(?:是|为|は|です|는|은|입니다|=>|->|:=|[:=>：])[ \t]*$"
+    + _CJK_SEP
+    + r"[ \t]*$"
 )
 _SHORT_VERSION_SEG_RE = re.compile(r"(?i)^v\d{1,3}(?:\.\d{1,3}){0,2}$")
+_CODE_FILE_EXTS = frozenset(
+    {
+        "py",
+        "js",
+        "ts",
+        "tsx",
+        "jsx",
+        "go",
+        "rs",
+        "rb",
+        "java",
+        "c",
+        "h",
+        "cpp",
+        "hpp",
+        "sh",
+        "yaml",
+        "yml",
+        "json",
+        "toml",
+        "md",
+        "txt",
+        "html",
+        "css",
+        "sql",
+        "xml",
+        "csv",
+        "ini",
+        "cfg",
+        "conf",
+        "env",
+        "log",
+    }
+)
 _POSSESSIVE_BEFORE_CLAVE = frozenset({"mi", "mis", "tu", "tus", "su", "sus", "nuestra", "nuestro", "vuestra", "vuestro", "my", "our", "your"})
 _SAFE_SLASH_RIGHT_WORDS = frozenset(
     {
@@ -159,7 +195,7 @@ _USE_AS_SECRET_RE = re.compile(
     r"(?i)\b(?:use|set|put|enter|type|try|with)[ \t]+['\"]?(\S+?)['\"]?[ \t]+as[ \t]+(?:(?:the|our|my|a|an)[ \t]+)?([A-Za-z][A-Za-z0-9_-]*(?:[ \t]+[A-Za-z][A-Za-z0-9_-]*)?)"
 )
 _SERVICE_LINK_PHRASE = (
-    r"(?:[ \t]+(?:for|of|on|de[ \t]+la|de[ \t]+el|de|del|do|da|dos|das|für|fur|von|vom|pour|du|для|от)"
+    r"(?:[ \t]+(?:for|of|on|para|de[ \t]+la|de[ \t]+el|de|del|do|da|dos|das|für|fur|von|vom|pour|du|для|от)"
     r"[ \t]+(?!(?:equals|lautet|était|etait|were|was|are|war|era|ist|est|это|is|es|é)(?:[ \t:=]|$))[^\s:=>(),;]{1,48}"
     r"(?:[ \t]+(?!(?:equals|lautet|était|etait|were|was|are|war|era|ist|est|это|is|es|é|should|will|must)(?:[ \t:=]|$))[^\s:=>(),;]{1,48}){0,2}"
     r"|[ \t]*\([^()\n]{1,32}\))"
@@ -352,6 +388,7 @@ _DIRECT_ADJ_IGNORE_WORDS = frozenset(
         "était",
         "etait",
         "это",
+        "para",
         "or",
         "not",
         "the",
@@ -1041,6 +1078,13 @@ def _is_plain_slash_path_or_slug(rhs_clean: str) -> bool:
     return True
 
 
+def _is_filename_with_known_ext(rhs_clean: str) -> bool:
+    if "." not in rhs_clean:
+        return False
+    ext = rhs_clean.rsplit(".", 1)[-1].casefold()
+    return ext in _CODE_FILE_EXTS
+
+
 def _redact_user_slash_pass_on_line(line: str) -> str:
     has_login_ctx = bool(_LOGIN_CONTEXT_RE.search(line))
 
@@ -1055,8 +1099,9 @@ def _redact_user_slash_pass_on_line(line: str) -> str:
             if (
                 acct in _STRONG_SLASH_ACCOUNTS
                 and has_login_ctx
-                and not any(ch in "-_./" for ch in rhs_clean)
+                and "/" not in rhs_clean
                 and not _SHORT_VERSION_SEG_RE.match(rhs_clean)
+                and not _is_filename_with_known_ext(rhs_clean)
             ):
                 return f"{match.group(1)}/[REDACTED]"
             return match.group(0)
@@ -1073,6 +1118,36 @@ def _redact_user_slash_pass_on_line(line: str) -> str:
         return match.group(0)
 
     return _USER_SLASH_PASS_RE.sub(_sub, line)
+
+
+def _apply_bounded_shared_redaction(line: str) -> str:
+    """Run ``redact_text`` and ``SensitiveContentRules`` in linear time even on 32KB hyphenated tokens."""
+
+    # Fast path: ordinary lines have no unbroken non-whitespace run over 512 chars.
+    if len(line) <= 512 or not any(len(tok) > 512 for tok in line.split()):
+        line = redact_text(line)
+        line, _sensitive_findings = _SENSITIVE_CONTENT_RULES.redact(line, replacement="[REDACTED]")
+        return line
+
+    # Split oversized unbroken tokens into <=256-char chunks so shared regexes stay strictly O(N).
+    rebuilt_tokens: list[str] = []
+    for tok in line.split():
+        if len(tok) <= 512:
+            t_red = redact_text(tok)
+            t_red, _ = _SENSITIVE_CONTENT_RULES.redact(t_red, replacement="[REDACTED]")
+            rebuilt_tokens.append(t_red)
+            continue
+        if _is_secret_or_random_chunk(tok.strip(_OUTER_PUNCT)):
+            rebuilt_tokens.append("[REDACTED]")
+            continue
+        pieces: list[str] = []
+        for pos in range(0, len(tok), 256):
+            chunk = tok[pos : pos + 256]
+            c_red = redact_text(chunk)
+            c_red, _ = _SENSITIVE_CONTENT_RULES.redact(c_red, replacement="[REDACTED]")
+            pieces.append(c_red)
+        rebuilt_tokens.append("".join(pieces))
+    return " ".join(rebuilt_tokens)
 
 
 def redact_dream_text(text: str) -> str:
@@ -1127,9 +1202,8 @@ def redact_dream_text(text: str) -> str:
         line = _redact_user_slash_pass_on_line(line)
         line, next_carry = _redact_secret_labels_on_line(line)
         carry_secret_next_line = next_carry or cjk_eol_carry
-        # Step C: Apply system redact_text and knowledge SensitiveContentRules (SSNs, cards, IBANs, tokens).
-        line = redact_text(line)
-        line, _sensitive_findings = _SENSITIVE_CONTENT_RULES.redact(line, replacement="[REDACTED]")
+        # Step C: Apply system redact_text and knowledge SensitiveContentRules in linear time.
+        line = _apply_bounded_shared_redaction(line)
         # Step D: Standalone high-entropy / AWS / Base64 / JWT token check (O(len(line))).
         out_tokens: list[str] = []
         for raw_tok in line.split():
