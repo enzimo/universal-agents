@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
-from storage.schedule_occurrences import ensure_occurrence_schema, has_unfinished_runs
+from storage.schedule_occurrences import (
+    ensure_execution_record_schema,
+    ensure_occurrence_schema,
+    has_unfinished_runs,
+)
 
 from storage.sql_dialect import POSTGRES, SqlDialect, begin_row_claim, pg_advisory_xact_lock
 
@@ -404,6 +408,7 @@ class _RelationalScheduleRepository:
                 )
                 self._ensure_schedule_columns(conn)
                 ensure_occurrence_schema(conn)
+                ensure_execution_record_schema(conn)
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_scheduled_messages_objective_id ON scheduled_messages(objective_id)"
                 )
@@ -605,6 +610,12 @@ class _RelationalScheduleRepository:
         if write.delete:
             if existed:
                 conn.execute(f"DELETE FROM scheduled_messages WHERE schedule_id = {bind}", (schedule_id,))
+                # Drop persisted task-text execution evidence in the same transaction
+                # as schedule deletion (removal, one-time finish, expiration, or departure).
+                conn.execute(
+                    f"DELETE FROM schedule_worker_execution_records WHERE schedule_id = {bind}",
+                    (schedule_id,),
+                )
             return
         if write.insert:
             if existed:

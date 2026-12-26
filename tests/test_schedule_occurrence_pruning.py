@@ -710,6 +710,25 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
             "INSERT INTO schedule_worker_definition_records(schedule_id,team_id,payload_json) VALUES (?,?,?)",
             ("sched_deleted", TEAM, deleted_def.model_dump_json()),
         )
+        from custom_messages.contracts.schedule_worker_v1 import ScheduleExecutionRecordV1
+
+        deleted_exec = ScheduleExecutionRecordV1(
+            schedule_id="sched_deleted",
+            team_id=TEAM,
+            policy_revision=1,
+            execution_digest="a" * 64,
+            owner=OWNER,
+            team=TEAM,
+            agent_type="WebResearchAgent",
+            problem_statement="Private deleted task text",
+            problem_statement_length=25,
+            problem_statement_digest="e" * 64,
+            task_digest="f" * 64,
+        )
+        conn.execute(
+            "INSERT INTO schedule_worker_execution_records(schedule_id,team_id,payload_json) VALUES (?,?,?)",
+            ("sched_deleted", TEAM, deleted_exec.model_dump_json()),
+        )
         conn.commit()
 
     # Record attempts: one for a deleted-schedule occurrence, one for an unadmitted live occurrence.
@@ -877,9 +896,10 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
     for gone in (*c_old_finished, *deleted_receipts):
         assert repo.get_occurrence(gone.occurrence_id, TEAM) is None
 
-    # Deleted-schedule cleanup removed bindings/definition records/attempts; unadmitted live attempt stayed.
+    # Deleted-schedule cleanup removed bindings/definition/execution records/attempts; unadmitted live attempt stayed.
     assert repo.get_binding("sched_deleted", team_id=TEAM) is None
     assert repo.get_definition_record("sched_deleted", TEAM) is None
+    assert repo.get_execution_record("sched_deleted", TEAM) is None
     assert repo.attempt(deleted_receipts[0].occurrence_id, TEAM) is None
     assert repo.attempt("occ_unadmitted_live", TEAM) is not None
 

@@ -31,6 +31,7 @@ from custom_agents.schedule_readiness import (
     prepare_schedule_access,
 )
 from runtime_settings.schedule_repair_guidance import KNOWN_CAPABILITY_BLOCKER
+from access_control.schedule_execution_identity import build_execution_record
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from access_control.entities import schedule_subject
 from custom_messages.contracts.access_v2 import (
@@ -303,6 +304,13 @@ class _ConfigurationCommit:
                 schedule_id=request.schedule_id,
                 team_id=agent.team_id,
                 policy_revision=binding.revision,
+            ),
+            execution_record=build_execution_record(
+                self.candidate,
+                schedule_id=request.schedule_id,
+                team_id=agent.team_id,
+                policy_revision=binding.revision,
+                definition_digest=binding.definition_digest,
             ),
         )
         # A sync tool (configure_scheduled_worker) reaches this from its worker thread.

@@ -95,12 +95,17 @@ def execution_digest(schedule: Any, definition_digest: str = "") -> str:
 
 def pr411_empty_referenced_conversations_digest(
     schedule: Any, definition_digest: str = ""
-) -> str:
+) -> str | None:
     """Digest produced by unreleased main builds after PR #411 when referenced_conversations is [].
 
-    Used strictly by the one-time forward upgrade conversion (never by runtime
-    admission checks). Remove when the 0.12 release cycle opens.
+    Returns ``None`` whenever the schedule carries any non-empty
+    ``referenced_conversations`` so no caller can mistakenly convert a schedule
+    whose references changed. Used strictly by the one-time forward upgrade
+    conversion (never by runtime admission checks). Remove when the 0.12 release
+    cycle opens.
     """
+    if getattr(schedule.payload, "referenced_conversations", None):
+        return None
     payload = execution_identity_payload(schedule, definition_digest)
     task_with_empty_refs = {**payload["task"], "referenced_conversations": []}
     return worker_digest({**payload, "task": task_with_empty_refs})
@@ -192,9 +197,10 @@ def execution_changes(
     """Compare a saved execution record with the current schedule for review.
 
     When the schedule's owner changed (or ``withhold_prior_owner`` is True),
-    prior-owner fields (previous owner ID, prior task text, and prior delivery
-    reference) are withheld and ``owner_changed`` is reported alongside current
-    values.
+    which fields changed and ``saved_record_available`` remain accurate while
+    prior-owner private values (``owner_before``, ``problem_statement_before``
+    and its length, ``delivery_before``, and ``response_route_before``) are
+    withheld from the new owner.
     """
     current = build_execution_record(
         schedule,
@@ -204,34 +210,6 @@ def execution_changes(
         definition_digest=binding.definition_digest,
     )
     requires_review = current.execution_digest != binding.execution_digest
-    owner_changed = bool(
-        withhold_prior_owner
-        or (
-            binding.owner_canonical_user_id
-            and binding.owner_canonical_user_id != current.owner
-        )
-    )
-    if owner_changed:
-        return ScheduleExecutionChangesV1(
-            requires_review=True,
-            saved_record_available=False,
-            owner_changed=True,
-            changed_fields=("owner",),
-            problem_statement_after=format_execution_text_preview(
-                current.problem_statement, current.problem_statement_length
-            ),
-            problem_statement_length_after=(
-                current.problem_statement_length
-                if current.problem_statement is not None
-                else None
-            ),
-            owner_after=_bounded_scalar(current.owner),
-            team_after=_bounded_scalar(current.team),
-            type_after=_bounded_scalar(current.agent_type),
-            agent_after=_bounded_scalar(current.agent_id),
-            delivery_after=_bounded_delivery(current.delivery) or {},
-            response_route_after=_bounded_scalar(current.response_route),
-        )
 
     effective_record = record
     if effective_record is not None and effective_record.execution_digest != binding.execution_digest:
@@ -244,19 +222,29 @@ def execution_changes(
         )
         effective_record = None
 
+    owner_diff = bool(
+        (binding.owner_canonical_user_id != current.owner)
+        or (effective_record is not None and effective_record.owner != current.owner)
+    )
+    hide_prior_owner = bool(withhold_prior_owner or owner_diff)
+
+    current_problem_preview = format_execution_text_preview(
+        current.problem_statement, current.problem_statement_length
+    )
+    current_problem_length = (
+        current.problem_statement_length
+        if current.problem_statement is not None
+        else None
+    )
+
     if effective_record is None:
         return ScheduleExecutionChangesV1(
             requires_review=requires_review,
             saved_record_available=False,
-            owner_changed=False,
-            problem_statement_after=format_execution_text_preview(
-                current.problem_statement, current.problem_statement_length
-            ),
-            problem_statement_length_after=(
-                current.problem_statement_length
-                if current.problem_statement is not None
-                else None
-            ),
+            owner_changed=owner_diff,
+            changed_fields=("owner",) if owner_diff else (),
+            problem_statement_after=current_problem_preview,
+            problem_statement_length_after=current_problem_length,
             owner_after=_bounded_scalar(current.owner),
             team_after=_bounded_scalar(current.team),
             type_after=_bounded_scalar(current.agent_type),
@@ -285,7 +273,6 @@ def execution_changes(
         problem_changed
         and effective_record.problem_statement == current.problem_statement
     )
-    owner_diff = effective_record.owner != current.owner
     team_diff = effective_record.team != current.team
     type_diff = effective_record.agent_type != current.agent_type
     agent_diff = effective_record.agent_id != current.agent_id
@@ -306,6 +293,7 @@ def execution_changes(
         if changed
     )
 
+    show_after_problem = problem_changed or hide_prior_owner
     return ScheduleExecutionChangesV1(
         requires_review=requires_review,
         saved_record_available=True,
@@ -315,33 +303,26 @@ def execution_changes(
         task_fields_changed=task_fields_changed,
         problem_statement_changed=problem_changed,
         problem_statement_before=(
-            format_execution_text_preview(
+            None
+            if hide_prior_owner or not problem_changed
+            else format_execution_text_preview(
                 effective_record.problem_statement,
                 effective_record.problem_statement_length,
             )
-            if problem_changed
-            else None
         ),
         problem_statement_after=(
-            format_execution_text_preview(
-                current.problem_statement,
-                current.problem_statement_length,
-            )
-            if problem_changed
-            else None
+            current_problem_preview if show_after_problem else None
         ),
         problem_statement_length_before=(
-            effective_record.problem_statement_length
-            if effective_record.problem_statement is not None
-            else None
+            None
+            if hide_prior_owner or effective_record.problem_statement is None
+            else effective_record.problem_statement_length
         ),
-        problem_statement_length_after=(
-            current.problem_statement_length
-            if current.problem_statement is not None
-            else None
+        problem_statement_length_after=current_problem_length,
+        problem_statement_diff_beyond_preview=(
+            False if hide_prior_owner else diff_beyond_preview
         ),
-        problem_statement_diff_beyond_preview=diff_beyond_preview,
-        owner_before=_bounded_scalar(effective_record.owner),
+        owner_before=None if hide_prior_owner else _bounded_scalar(effective_record.owner),
         owner_after=_bounded_scalar(current.owner),
         team_before=_bounded_scalar(effective_record.team),
         team_after=_bounded_scalar(current.team),
@@ -349,9 +330,15 @@ def execution_changes(
         type_after=_bounded_scalar(current.agent_type),
         agent_before=_bounded_scalar(effective_record.agent_id),
         agent_after=_bounded_scalar(current.agent_id),
-        delivery_before=_bounded_delivery(effective_record.delivery),
+        delivery_before=(
+            None if hide_prior_owner else _bounded_delivery(effective_record.delivery)
+        ),
         delivery_after=_bounded_delivery(current.delivery) or {},
-        response_route_before=_bounded_scalar(effective_record.response_route),
+        response_route_before=(
+            None
+            if hide_prior_owner
+            else _bounded_scalar(effective_record.response_route)
+        ),
         response_route_after=_bounded_scalar(current.response_route),
     )
 
@@ -454,6 +441,112 @@ def bound_execution_inspection_payload(
     return payload
 
 
+def convert_pr411_binding(
+    worker_records: Any,
+    binding: ScheduleWorkerBindingV1 | None,
+    schedule: Any,
+) -> bool:
+    """One-time forward conversion for a binding saved on unreleased main after PR #411.
+
+    Rewrites the binding's ``execution_digest`` from the PR #411 empty-list
+    digest to the canonical v0.10.0 digest via compare-and-set
+    ``rebind_execution``, only when ``schedule.payload.referenced_conversations``
+    is empty and the owner is unchanged. Runtime admission never calls this; it
+    checks only the canonical digest. Remove when the 0.12 release cycle opens.
+    """
+    if binding is None or schedule is None:
+        return False
+    pr411_digest = pr411_empty_referenced_conversations_digest(
+        schedule, binding.definition_digest
+    )
+    if pr411_digest is None or binding.execution_digest != pr411_digest:
+        return False
+    canonical = execution_digest(schedule, binding.definition_digest)
+    if canonical == pr411_digest:
+        return False
+    owner = owner_canonical_user_id_for_schedule(schedule)
+    if not owner or owner != binding.owner_canonical_user_id:
+        return False
+    record = build_execution_record(
+        schedule,
+        schedule_id=binding.schedule_id,
+        team_id=binding.team_id,
+        policy_revision=binding.revision,
+        definition_digest=binding.definition_digest,
+    )
+    moved = worker_records.rebind_execution(
+        binding.schedule_id,
+        binding.team_id,
+        expected_digest=pr411_digest,
+        new_digest=canonical,
+        owner_id=owner,
+        clear_reasons=_EXECUTION_CHANGE_REASONS,
+        execution_record=record,
+    )
+    if moved:
+        logger.info(
+            "Converted a scheduled worker binding saved with empty referenced_conversations "
+            "to the canonical execution digest. event=schedule_worker_pr411_digest_converted "
+            "schedule_id=%s team_id=%s policy_revision=%s",
+            binding.schedule_id,
+            binding.team_id,
+            binding.revision,
+        )
+    return bool(moved)
+
+
+def convert_pr411_empty_referenced_conversations_bindings(
+    schedule_store: Any, team_id: str
+) -> int:
+    """Forward-convert all PR #411 empty-referenced_conversations bindings for ``team_id``.
+
+    Runs once at startup before due scans (remove when the 0.12 cycle opens).
+    """
+    if not team_id:
+        return 0
+    worker_records = schedule_store.worker_records
+    converted = 0
+    for binding in worker_records.list_bindings(team_id):
+        schedule = schedule_store.get_scheduled_message(binding.schedule_id)
+        if convert_pr411_binding(worker_records, binding, schedule):
+            converted += 1
+    return converted
+
+
+def backfill_execution_record(
+    worker_records: Any,
+    binding: ScheduleWorkerBindingV1 | None,
+    schedule: Any,
+) -> ScheduleExecutionRecordV1 | None:
+    """Persist a missing execution snapshot only when the schedule matches the binding."""
+    if binding is None or schedule is None:
+        return None
+    stored: ScheduleExecutionRecordV1 | None = worker_records.get_execution_record(
+        binding.schedule_id, binding.team_id
+    )
+    if stored is not None and stored.execution_digest == binding.execution_digest:
+        return stored
+    if execution_digest(schedule, binding.definition_digest) != binding.execution_digest:
+        return stored
+    record = build_execution_record(
+        schedule,
+        schedule_id=binding.schedule_id,
+        team_id=binding.team_id,
+        policy_revision=binding.revision,
+        definition_digest=binding.definition_digest,
+    )
+    if worker_records.save_execution_record(record):
+        logger.info(
+            "Backfilled scheduled worker execution record. "
+            "event=schedule_worker_execution_record_backfilled schedule_id=%s team_id=%s policy_revision=%s",
+            binding.schedule_id,
+            binding.team_id,
+            binding.revision,
+        )
+        return record
+    return stored
+
+
 def follow_authorized_change(
     worker_records: Any,
     team_id: str,
@@ -488,6 +581,13 @@ def follow_authorized_change(
             source,
         )
         return False
+    record = build_execution_record(
+        after,
+        schedule_id=before.schedule_id,
+        team_id=team_id,
+        policy_revision=binding.revision,
+        definition_digest=binding.definition_digest,
+    )
     moved = worker_records.rebind_execution(
         before.schedule_id,
         team_id,
@@ -495,6 +595,7 @@ def follow_authorized_change(
         new_digest=new,
         owner_id=owner,
         clear_reasons=_EXECUTION_CHANGE_REASONS,
+        execution_record=record,
     )
     if moved:
         logger.info(

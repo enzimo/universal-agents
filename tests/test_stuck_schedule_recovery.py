@@ -130,17 +130,133 @@ def test_owners_own_edit_moves_the_worker_policy_along(lead, caplog):
     assert schedule_ready_for_admission(lead, schedule)
     saved = binding(lead)
     assert saved.execution_digest == execution_digest(schedule, saved.definition_digest)
+    record = bindings(lead).get_execution_record("job", lead.team_id)
+    assert record is not None
+    assert record.execution_digest == saved.execution_digest
+    assert record.problem_statement == "Read the weekly report"
     assert "event=schedule_worker_policy_followed" in caplog.text
 
 
-def test_a_change_made_outside_an_authorized_path_still_waits_for_review(lead):
+def test_a_change_made_outside_an_authorized_path_still_waits_for_review(lead, caplog):
     configure(lead)
     store = lead.stores.schedule_store
     schedule = store.get_scheduled_message("job")
-    schedule.payload.problem_statement = "Something nobody approved"
+    schedule.payload.problem_statement = "Secret unauthorized text"
     store.add(schedule)
-    assert not schedule_ready_for_admission(lead, store.get_scheduled_message("job"))
+    with caplog.at_level(logging.WARNING):
+        assert not schedule_ready_for_admission(lead, store.get_scheduled_message("job"))
     assert binding(lead).blocked_reason == SCHEDULE_EXECUTION_CHANGED
+    # C04: logs field names only (never raw task text) once on first block.
+    warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "event=schedule_execution_changed_blocked" in rec.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "execution_changes=task" in warnings[0]
+    assert "Secret unauthorized text" not in warnings[0]
+
+    # Repeated admission check does not duplicate the warning log.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert not schedule_ready_for_admission(lead, store.get_scheduled_message("job"))
+    assert "event=schedule_execution_changed_blocked" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_v0100_blocked_overdue_schedule_recovers_and_backfills_without_resave(lead, caplog):
+    """C06 + A3: an overdue v0.10.0 binding already blocked clears block, starts, and backfills."""
+    configure(lead)
+    records = bindings(lead)
+    # Simulate an upgraded v0.10.0 DB: no execution record yet, and blocked_reason already set.
+    with records._connect() as conn:
+        conn.execute("DELETE FROM schedule_worker_execution_records")
+        conn.commit()
+    records.mark_blocked("job", lead.team_id, SCHEDULE_EXECUTION_CHANGED)
+    assert binding(lead).blocked_reason == SCHEDULE_EXECUTION_CHANGED
+    assert records.get_execution_record("job", lead.team_id) is None
+
+    with caplog.at_level(logging.INFO):
+        await ScheduleWorkerController(lead).reconcile()
+    assert len(lead.starts) == 1
+    assert binding(lead).blocked_reason is None
+    backfilled = records.get_execution_record("job", lead.team_id)
+    assert backfilled is not None
+    assert backfilled.execution_digest == binding(lead).execution_digest
+    assert "event=schedule_worker_execution_record_backfilled" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_backfill_skips_drifted_binding_without_overwriting_missing_record(lead):
+    """A3: reconciliation never backfills an execution record when execution_digest mismatches."""
+    configure(lead)
+    records = bindings(lead)
+    with records._connect() as conn:
+        conn.execute("DELETE FROM schedule_worker_execution_records")
+        conn.commit()
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
+    schedule.payload.problem_statement = "Drifted outside authorized path"
+    lead.stores.schedule_store.add(schedule)
+
+    await ScheduleWorkerController(lead).reconcile()
+    assert not lead.starts
+    assert binding(lead).blocked_reason == SCHEDULE_EXECUTION_CHANGED
+    assert records.get_execution_record("job", lead.team_id) is None
+
+
+@pytest.mark.asyncio
+async def test_pr411_empty_refs_binding_converts_once_and_non_empty_refs_stays_blocked(lead, caplog):
+    """C02 + C09: one-time forward conversion rewrites PR #411 bindings only when refs are empty."""
+    from access_control.schedule_execution_identity import (
+        pr411_empty_referenced_conversations_digest,
+    )
+    from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
+
+    configure(lead)
+    store = lead.stores.schedule_store
+    records = bindings(lead)
+    schedule = store.get_scheduled_message("job")
+    saved = binding(lead)
+    pr411_digest = pr411_empty_referenced_conversations_digest(schedule, saved.definition_digest)
+    assert pr411_digest is not None and pr411_digest != saved.execution_digest
+
+    # Put binding into the unreleased-main post-PR-#411 state (no execution record, blocked).
+    pr411_binding = saved.model_copy(
+        update={
+            "execution_digest": pr411_digest,
+            "blocked_reason": SCHEDULE_EXECUTION_CHANGED,
+        }
+    )
+    with records._connect() as conn:
+        conn.execute(
+            "UPDATE schedule_worker_bindings SET payload_json=? WHERE schedule_id='job'",
+            (pr411_binding.model_dump_json(),),
+        )
+        conn.execute("DELETE FROM schedule_worker_execution_records")
+        conn.commit()
+
+    # C09: if the schedule gained a conversation reference, conversion refuses and admission blocks.
+    with_ref = schedule.model_copy(deep=True)
+    with_ref.payload.referenced_conversations = [
+        ConversationReferenceV1(conversation_id="conv_added_later")
+    ]
+    store.add(with_ref)
+    await ScheduleWorkerController(lead).reconcile()
+    assert not lead.starts
+    assert binding(lead).execution_digest == pr411_digest
+    assert binding(lead).blocked_reason == SCHEDULE_EXECUTION_CHANGED
+    assert records.get_execution_record("job", lead.team_id) is None
+
+    # Restore empty referenced_conversations: forward conversion rewrites to canonical digest and starts.
+    store.add(schedule)
+    with caplog.at_level(logging.INFO):
+        await ScheduleWorkerController(lead).reconcile()
+    assert len(lead.starts) == 1
+    converted = binding(lead)
+    assert converted.execution_digest == execution_digest(schedule, converted.definition_digest)
+    assert converted.blocked_reason is None
+    assert records.get_execution_record("job", lead.team_id) is not None
+    assert "event=schedule_worker_pr411_digest_converted" in caplog.text
 
 
 def _refresh_with(lead, *, owner_id: str | None = None, delivery_ref: str | None = None, **gateway_fields):

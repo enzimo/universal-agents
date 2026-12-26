@@ -260,19 +260,30 @@ def test_new_non_none_task_default_field_breaks_golden_digest(monkeypatch: pytes
     assert execution_digest(schedule, V0_10_0_DEFINITION_DIGEST) != V0_10_0_DEFAULT_DIGEST
 
 
+# Captured from this change (v0.10.0 had no referenced_conversations field) to
+# guard against future non-None default fields on ConversationReferenceV1.
+DEFAULT_WITH_ONE_REF_DIGEST = (
+    "ff6a3f2a14555f5e54601be75188bc0f4f06e47d5631c397bc8ec6d0b83cdd6d"
+)
+
+
 def test_non_empty_referenced_conversations_changes_execution_digest() -> None:
     schedule = ScheduledMessage.model_validate_json(V0_10_0_DEFAULT_SCHEDULE_JSON)
     base = execution_digest(schedule, V0_10_0_DEFINITION_DIGEST)
     assert base == V0_10_0_DEFAULT_DIGEST
     # PR #411 helper matches the exact empty-list digest and differs from canonical v0.10.0.
-    assert pr411_empty_referenced_conversations_digest(schedule, V0_10_0_DEFINITION_DIGEST) != base
+    pr411 = pr411_empty_referenced_conversations_digest(schedule, V0_10_0_DEFINITION_DIGEST)
+    assert pr411 is not None and pr411 != base
 
     with_one = schedule.model_copy(deep=True)
     with_one.payload.referenced_conversations = [
         ConversationReferenceV1(conversation_id="conv_prior_1")
     ]
     one_digest = execution_digest(with_one, V0_10_0_DEFINITION_DIGEST)
+    assert one_digest == DEFAULT_WITH_ONE_REF_DIGEST
     assert one_digest != base
+    # C09: PR #411 helper returns None once referenced_conversations is non-empty.
+    assert pr411_empty_referenced_conversations_digest(with_one, V0_10_0_DEFINITION_DIGEST) is None
 
     with_two = schedule.model_copy(deep=True)
     with_two.payload.referenced_conversations = [
@@ -350,21 +361,46 @@ def test_execution_changes_withholds_prior_owner_details_when_owner_changed() ->
         policy_revision=binding.revision,
         definition_digest=binding.definition_digest,
     )
+    # C10: mutate owner, task text, and agent type together with a matching saved record.
     reassigned = base.model_copy(deep=True)
     reassigned.payload_meta.gateway_context.canonical_user_id = "usr_bob"
     reassigned.payload.problem_statement = "Bob's new instructions."
+    reassigned.claim_named_agent_type = "PersonalAdminAgent"
 
     diff = execution_changes(binding, record, reassigned)
     assert diff.requires_review is True
     assert diff.owner_changed is True
-    assert diff.saved_record_available is False
-    assert diff.changed_fields == ("owner",)
+    assert diff.saved_record_available is True
+    assert diff.changed_fields == ("task", "owner", "type")
+    assert diff.task_changed is True
+    assert diff.task_fields_changed == ("problem_statement",)
+    assert diff.problem_statement_changed is True
+    assert diff.type_before == "WebResearchAgent"
+    assert diff.type_after == "PersonalAdminAgent"
+    # Prior-owner private values are withheld.
     assert diff.owner_before is None
     assert diff.owner_after == "usr_bob"
     assert diff.problem_statement_before is None
+    assert diff.problem_statement_length_before is None
     assert diff.problem_statement_after == "Bob's new instructions."
     assert diff.delivery_before is None
     assert diff.delivery_after["delivery_ref"] == "dr_" + "A" * 43
+    assert diff.response_route_before is None
+
+    # C10 safeguard: withhold_prior_owner on an unchanged schedule keeps requires_review=False.
+    unchanged_withheld = execution_changes(binding, record, base, withhold_prior_owner=True)
+    assert unchanged_withheld.requires_review is False
+    assert unchanged_withheld.owner_changed is False
+    assert unchanged_withheld.owner_before is None
+    assert unchanged_withheld.delivery_before is None
+
+    # C10 safeguard: blank binding owner still detects owner change from record.owner.
+    blank_owner_binding = binding.model_copy(update={"owner_canonical_user_id": ""})
+    blank_diff = execution_changes(blank_owner_binding, record, reassigned)
+    assert blank_diff.owner_changed is True
+    assert blank_diff.owner_before is None
+    assert blank_diff.problem_statement_before is None
+    assert blank_diff.delivery_before is None
 
 
 def test_execution_changes_handles_missing_and_mismatched_saved_records(caplog: pytest.LogCaptureFixture) -> None:

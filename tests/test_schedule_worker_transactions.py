@@ -282,3 +282,167 @@ def deferred_reply_ids(runtime):
         for row in runtime.load_deferred_messages_by_owner("worker")
         for message in json.loads(row.messages_json)
     ]
+
+
+def test_execution_record_atomic_configure_rebind_cas_and_immediate_delete(stores):
+    """A3 + C01 + C05: SQLite and PostgreSQL atomic execution record persistence, CAS, and deletion."""
+    from access_control.schedule_execution_identity import (
+        build_execution_record,
+        execution_digest,
+    )
+    from custom_messages.contracts.schedule_worker_v1 import (
+        ScheduleWorkerBindingV1,
+        ScheduleWorkerPolicySpecV1,
+    )
+    from storage.schedule_permits import schedule_control_state_digest
+
+    store, runtime, _ = stores
+    schedule = seed_schedule(store)
+    records = store.worker_records
+    def_digest = "d" * 64
+    exec_digest = execution_digest(schedule, def_digest)
+    binding = ScheduleWorkerBindingV1(
+        schedule_id=schedule.schedule_id,
+        team_id="team",
+        owner_canonical_user_id="owner",
+        target_agent_type="Worker",
+        definition_digest=def_digest,
+        execution_digest=exec_digest,
+        revision=1,
+        policy=ScheduleWorkerPolicySpecV1(),
+        actor_principal_id="lead",
+        authority_mode="agreement",
+    )
+    record = build_execution_record(
+        schedule,
+        schedule_id=schedule.schedule_id,
+        team_id="team",
+        policy_revision=1,
+        definition_digest=def_digest,
+    )
+
+    # Mismatched execution_record is rejected before modifying anything.
+    with pytest.raises(ScheduleWorkerConflict, match="execution_record_does_not_match_policy"):
+        records.configure(
+            binding,
+            schedule,
+            expected_revision=0,
+            expected_control_digest=schedule_control_state_digest(schedule),
+            execution_record=record.model_copy(update={"policy_revision": 2}),
+        )
+    assert records.get_binding(schedule.schedule_id, team_id="team") is None
+    assert records.get_execution_record(schedule.schedule_id, "team") is None
+
+    # Atomic configure persists both binding and execution record.
+    records.configure(
+        binding,
+        schedule,
+        expected_revision=0,
+        expected_control_digest=schedule_control_state_digest(schedule),
+        execution_record=record,
+    )
+    saved_record = records.get_execution_record(schedule.schedule_id, "team")
+    assert saved_record is not None
+    assert saved_record.execution_digest == exec_digest
+    assert saved_record.problem_statement == "Read report"
+
+    # save_execution_record rejects stale revision and mismatched digest, accepts exact match.
+    assert not records.save_execution_record(record.model_copy(update={"policy_revision": 2}))
+    assert not records.save_execution_record(record.model_copy(update={"execution_digest": "f" * 64}))
+    assert records.save_execution_record(record)
+
+    # rebind_execution updates binding and execution record atomically, syncing revision if bumped.
+    updated_schedule = schedule.model_copy(deep=True)
+    updated_schedule.payload.problem_statement = "Read updated report"
+    new_digest = execution_digest(updated_schedule, def_digest)
+    updated_record = build_execution_record(
+        updated_schedule,
+        schedule_id=schedule.schedule_id,
+        team_id="team",
+        policy_revision=1,
+        definition_digest=def_digest,
+    )
+    # Wrong expected_digest leaves both binding and execution record untouched.
+    assert not records.rebind_execution(
+        schedule.schedule_id,
+        "team",
+        expected_digest="0" * 64,
+        new_digest=new_digest,
+        owner_id="owner",
+        execution_record=updated_record,
+    )
+    assert records.get_execution_record(schedule.schedule_id, "team").problem_statement == "Read report"
+
+    # Mismatched execution_record fails closed on rebind_execution.
+    with pytest.raises(ScheduleWorkerConflict, match="execution_record_does_not_match_policy"):
+        records.rebind_execution(
+            schedule.schedule_id,
+            "team",
+            expected_digest=exec_digest,
+            new_digest=new_digest,
+            owner_id="owner",
+            execution_record=record,
+        )
+
+    assert records.rebind_execution(
+        schedule.schedule_id,
+        "team",
+        expected_digest=exec_digest,
+        new_digest=new_digest,
+        owner_id="owner",
+        execution_record=updated_record,
+    )
+    rebound_record = records.get_execution_record(schedule.schedule_id, "team")
+    assert rebound_record is not None
+    assert rebound_record.execution_digest == new_digest
+    assert rebound_record.problem_statement == "Read updated report"
+
+    # C01: re-saving after an owner change updates the owner_id column and execution record.
+    reassigned = updated_schedule.model_copy(deep=True)
+    reassigned.payload_meta.gateway_context.canonical_user_id = "new_owner"
+    store.add(reassigned)
+    reassigned_digest = execution_digest(reassigned, def_digest)
+    reassigned_binding = binding.model_copy(
+        update={
+            "owner_canonical_user_id": "new_owner",
+            "execution_digest": reassigned_digest,
+            "revision": 2,
+        }
+    )
+    reassigned_record = build_execution_record(
+        reassigned,
+        schedule_id=schedule.schedule_id,
+        team_id="team",
+        policy_revision=2,
+        definition_digest=def_digest,
+    )
+    records.configure(
+        reassigned_binding,
+        reassigned,
+        expected_revision=1,
+        expected_control_digest=schedule_control_state_digest(reassigned),
+        execution_record=reassigned_record,
+    )
+    with records._connect() as conn:
+        owner_col = conn.execute(
+            f"SELECT owner_id FROM schedule_worker_bindings WHERE schedule_id={records.dialect.bind}",
+            (schedule.schedule_id,),
+        ).fetchone()[0]
+    assert owner_col == "new_owner"
+    assert records.get_execution_record(schedule.schedule_id, "team").owner == "new_owner"
+
+    # C05: deleting a schedule removes schedule_worker_execution_records immediately even when
+    # a finished occurrence receipt keeps the binding alive until retention pruning.
+    occurrence = claim_occurrence(store, reassigned)
+    occurrence = occurrence.model_copy(
+        update={
+            "owner_canonical_user_id": "new_owner",
+            "execution_digest": reassigned_digest,
+            "policy_revision": 2,
+        }
+    )
+    admit(runtime, occurrence)
+    assert store.worker_records.supersede_run(occurrence.task_id, "team", reason="done")
+    assert store.remove(schedule.schedule_id)
+    assert records.get_execution_record(schedule.schedule_id, "team") is None
+    assert records.get_binding(schedule.schedule_id, team_id="team") is not None

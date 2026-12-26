@@ -511,3 +511,27 @@ def test_locked_saved_ask_session_is_not_exported_and_schedule_moves_to_fresh_as
     assert dest_repo.get_session("sess_ask_fresh") is not None
     assert dest_repo.get_scheduled_target("sched_ask_moved").session_key == "sess_ask_fresh"  # type: ignore[union-attr]
     assert dest_repo.get_scheduled_target("sched_ask_stale_ref").session_key == "sess_ask_fresh"  # type: ignore[union-attr]
+
+
+def test_transfer_writes_execution_record_only_when_binding_digest_matches(tmp_path: Path) -> None:
+    """A3 + A5: matching imported bindings get an execution snapshot; drifted ones do not."""
+    config_path, old_store = _old_instance(tmp_path)
+    # Add a second worker schedule whose schedule drifted after its binding was saved.
+    drifted_sched = _schedule("sched_drifted", "usr_ana", claim_named_agent_type=WORKER)
+    old_store.add(drifted_sched, owner_vouched=True)
+    _binding(old_store, "sched_drifted")
+    drifted_sched.payload.problem_statement = "Drifted after binding"
+    old_store.add(drifted_sched, owner_vouched=True)
+
+    plan, new_config = _transfer(tmp_path, config_path)
+    outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert outcomes["worker_binding/sched_worker"].outcome is RecordOutcome.ATTENTION
+    assert "changed since the worker was set up" not in outcomes["worker_binding/sched_worker"].reason
+    assert outcomes["worker_binding/sched_drifted"].outcome is RecordOutcome.ATTENTION
+    assert "changed since the worker was set up" in outcomes["worker_binding/sched_drifted"].reason
+
+    new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
+    matched_rec = new_store.worker_records.get_execution_record("sched_worker", TEAM)
+    assert matched_rec is not None
+    assert matched_rec.problem_statement == "Run sched_worker"
+    assert new_store.worker_records.get_execution_record("sched_drifted", TEAM) is None
