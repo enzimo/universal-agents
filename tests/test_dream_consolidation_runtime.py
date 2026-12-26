@@ -2121,3 +2121,318 @@ def test_actr_dormancy_threshold_both_sides_and_idle_sweep_decay(tmp_path: Path)
     assert r_idle.episodes_committed == 0
     t_30d = dream_repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_10d.topic_id)
     assert t_30d is not None and t_30d.status == "dormant"
+
+
+def test_structural_tags_never_hijack_topics_or_override_explicit_headings(tmp_path: Path) -> None:
+    """Real structural tags (tool:*, worker:*, sched:*, obj:*) never hijack topics, titles, or explicit headings."""
+
+    from custom_agents.context_engine.dream_context import (
+        DreamTopicMapConfig,
+        build_dream_layer4_context,
+        load_dream_topic_map_snapshot,
+    )
+    from custom_agents.structural_turn_tagging import (
+        INTERACTION_CLASS_HUMAN_LEAD,
+        persist_structural_tags_for_turn,
+    )
+    from topic_tags import TAG_KIND_MANUAL, TAG_KIND_SEMANTIC
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "structural_tags.db")
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+
+    def _tool_msg(tool_name: str, tool_input: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        return [{"role": "assistant", "content": [{"toolUse": {"name": tool_name, "input": tool_input or {}}}]}]
+
+    turn_specs: list[dict[str, Any]] = [
+        {
+            "cid": "conv_st_1",
+            "text": "Find a cheap hotel in Lisbon",
+            "tainted": True,
+            "messages": _tool_msg("web_search", {"query": "cheap hotel lisbon"}),
+            "expected_tag": "tool:web",
+        },
+        {
+            "cid": "conv_st_2",
+            "text": "Compare prices for guitar strings",
+            "tainted": False,
+            "messages": _tool_msg("web_search", {"query": "guitar strings prices"}),
+            "expected_tag": "tool:web",
+        },
+        {
+            "cid": "conv_st_3",
+            "text": "What are the tax rules for freelancers",
+            "tainted": False,
+            "messages": _tool_msg("web_search", {"query": "freelancer tax rules"}),
+            "expected_tag": "tool:web",
+        },
+        {
+            "cid": "conv_st_4",
+            "text": "topic: Billing Engine\nWe decided to use Stripe for billing",
+            "tainted": False,
+            "messages": _tool_msg("web_search", {"query": "stripe billing pricing"}),
+            "expected_tag": "tool:web",
+        },
+        {
+            "cid": "conv_st_5",
+            "text": "Save a note that the plumber comes Monday",
+            "tainted": False,
+            "messages": _tool_msg("memory", {"action": "write"}),
+            "expected_tag": "tool:memory",
+        },
+        {
+            "cid": "conv_st_6",
+            "text": "Remember that Anna prefers tea",
+            "tainted": False,
+            "messages": _tool_msg("memory", {"action": "write"}),
+            "expected_tag": "tool:memory",
+        },
+        {
+            "cid": "conv_st_7",
+            "text": "Check worker progress on warehouse inventory",
+            "tainted": False,
+            "messages": [],
+            "extra_worker": "researcher",
+            "work_ledger_labels": [{"label_kind": "subtask", "metadata": {"objective_id": "obj_99"}}],
+            "expected_tag": "worker:researcher",
+        },
+        {
+            "cid": "conv_st_8",
+            "text": "Review quarterly dentist appointment reminder",
+            "tainted": False,
+            "messages": [],
+            "work_ledger_labels": [{"label_kind": "schedule", "metadata": {"schedule_id": "sched_77"}}],
+            "expected_tag": "sched:sched_77",
+        },
+    ]
+
+    for idx, spec in enumerate(turn_specs):
+        cid = spec["cid"]
+        text = spec["text"]
+        tids = _seed_raw_turns(
+            settings,
+            art_dir,
+            person=ALICE,
+            conversation_id=cid,
+            turns=[
+                {
+                    "problem_text": text,
+                    "external_content_tainted": spec["tainted"],
+                    "origin_class": "external_tainted" if spec["tainted"] else "person",
+                }
+            ],
+            subject_preview=text.splitlines()[0][:80],
+            base_offset_hours=-20.0 + idx,
+        )
+        written = persist_structural_tags_for_turn(
+            conversation_store=conv_store,
+            conversation_id=cid,
+            turn_index=1,
+            expected_owner_canonical_user_id=ALICE,
+            interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+            team_id=TEAM,
+            agent_id="lead_1",
+            from_tainted_turn=spec["tainted"],
+            strands_messages=spec["messages"],
+            work_ledger_labels=spec.get("work_ledger_labels", ()),
+            extra_worker_agent_type=spec.get("extra_worker"),
+            expected_task_id=tids[0],
+        )
+        assert spec["expected_tag"] in written, f"Expected {spec['expected_tag']!r} in {written!r}"
+
+    res = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(0))
+    assert res.episodes_committed == 8
+
+    all_topics = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True)
+    assert len(all_topics) == 8, f"Expected 8 distinct topics, got {[t.title for t in all_topics]}"
+    for topic in all_topics:
+        lower_title = topic.title.lower()
+        assert not lower_title.startswith(("tool:", "worker:", "sched:", "obj:")), f"Bad title: {topic.title!r}"
+        assert not any(
+            str(tag).lower().startswith(("tool:", "worker:", "sched:")) for tag in topic.tags
+        ), f"Excluded structural tag leaked onto topic {topic.title!r}: {topic.tags!r}"
+
+    billing = next((t for t in all_topics if t.title == "Billing Engine"), None)
+    assert billing is not None, f"Missing 'Billing Engine' topic in {[t.title for t in all_topics]}"
+    assert billing.external_content_tainted is False
+
+    l4 = build_dream_layer4_context(
+        dream_repository=dream_repo,
+        dream_ranker=ranker,
+        team_id=TEAM,
+        verified_person=ALICE,
+        query_text="What did we decide about the Billing Engine?",
+    )
+    assert "Billing Engine" in l4.text
+    assert "NOW: Use Stripe for billing" in l4.text
+    assert "UNVERIFIED EXTERNAL CONTENT" not in l4.text
+    assert l4.taint_sources == ()
+
+    l2 = load_dream_topic_map_snapshot(
+        dream_repository=dream_repo,
+        team_id=TEAM,
+        verified_person=ALICE,
+        config=DreamTopicMapConfig(token_budget=600, max_topics=15),
+    )
+    l2_titles = {item["title"] for item in l2["topics"]}
+    assert "Billing Engine" in l2_titles
+    for forbidden in ("tool:web", "tool:memory", "worker:researcher", "sched:sched_77", "obj:obj_99"):
+        assert forbidden not in l2_titles and forbidden not in l2["rendered_text"]
+
+    # Explicit heading beats automatic semantic tag; manual tag works when no heading is present.
+    tids_sem = _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_sem_heading",
+        turns=[{"problem_text": "topic: Checkout Flow\nWe decided to keep single-page checkout."}],
+        subject_preview="Checkout Flow",
+        base_offset_hours=-2.0,
+    )
+    conv_store.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_sem_heading",
+        turn_index=1,
+        expected_owner_canonical_user_id=ALICE,
+        tags=["auto-guessed-tag"],
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="system1_post_turn",
+        tag_kind=TAG_KIND_SEMANTIC,
+        expected_task_id=tids_sem[0],
+    )
+    tids_man = _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_manual_tag",
+        turns=[{"problem_text": "Keep quarterly budget spreadsheets in shared vault."}],
+        subject_preview="Quarterly budget spreadsheets",
+        base_offset_hours=-1.0,
+    )
+    conv_store.persist_turn_tags_if_turn_alive(
+        conversation_id="conv_manual_tag",
+        turn_index=1,
+        expected_owner_canonical_user_id=ALICE,
+        tags=["finance-ops"],
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        source="manual",
+        tag_kind=TAG_KIND_MANUAL,
+        expected_task_id=tids_man[0],
+    )
+    runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(1))
+    after_titles = {t.title for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True)}
+    assert "Checkout Flow" in after_titles
+    assert "auto-guessed-tag" not in after_titles
+    assert "finance-ops" in after_titles
+
+
+def test_headingless_requests_do_not_merge_on_common_words_across_languages(tmp_path: Path) -> None:
+    """Unrelated headingless requests in English, Japanese, and Spanish stay separate while genuine follow-ups attach."""
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "multilingual_filing.db")
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+
+    unrelated_requests = [
+        # 8 English "Can you ... please"
+        "Can you write a poem for my mother please",
+        "Can you calculate the electricity bill please",
+        "Can you order food for the cat please",
+        "Can you explain how to play guitar please",
+        "Can you book a dentist appointment please",
+        "Can you translate this French recipe please",
+        "Can you plan a weekend hike in Oregon please",
+        "Can you summarize the bicycle warranty please",
+        # 3 English "I would like you to ..."
+        "I would like you to compare espresso grinders",
+        "I would like you to draft a lease renewal letter",
+        "I would like you to outline a bonsai pruning schedule",
+        # 8 Japanese ending in "してください"
+        "リスボン行きの安い航空券を検索してください",
+        "明日の会議の予定を確認してください",
+        "来月の電気代を計算してください",
+        "猫の餌をネットで注文してください",
+        "ギターの弾き方を教えてください",
+        "母への誕生日メールを書いてください",
+        "プロジェクトの単体テストを実行してください",
+        "フリーランスの確定申告を調べてください",
+        # 8 Spanish ending in "por favor"
+        "¿Puedes calcular la factura de electricidad por favor?",
+        "¿Puedes pedir comida para el gato por favor?",
+        "¿Puedes explicar cómo tocar la guitarra por favor?",
+        "¿Puedes escribir un poema para mi madre por favor?",
+        "¿Puedes buscar hoteles baratos en Lisboa por favor?",
+        "¿Puedes revisar los impuestos de autónomos por favor?",
+        "¿Puedes reservar una mesa para cenar el viernes por favor?",
+        "¿Puedes preparar el informe trimestral de ventas por favor?",
+    ]
+
+    # Consolidate one conversation at a time, with no tags, matching production post-turn / sweep filing.
+    for idx, text in enumerate(unrelated_requests, start=1):
+        cid = f"conv_unrel_{idx}"
+        _seed_raw_turns(
+            settings,
+            art_dir,
+            person=ALICE,
+            conversation_id=cid,
+            turns=[{"problem_text": text}],
+            subject_preview=text[:80],
+            base_offset_hours=-40.0 + idx * 0.5,
+        )
+        res = runtime.consolidate_conversation(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id=cid,
+            now_utc=_iso(-40.0 + idx * 0.5 + 0.1),
+        )
+        assert res.episodes_committed == 1
+
+    topics_before = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True, limit=100)
+    assert len(topics_before) == len(unrelated_requests), (
+        f"Expected {len(unrelated_requests)} separate topics, got {len(topics_before)}: "
+        f"{[(t.title, t.touch_count) for t in topics_before]}"
+    )
+
+    # Now consolidate one genuine headingless follow-up per language; each MUST attach to its matching topic!
+    followups = [
+        (
+            "conv_fu_en",
+            "Include the winter surcharge in the electricity bill calculation please",
+            "Can you calculate the electricity bill please",
+        ),
+        (
+            "conv_fu_ja",
+            "リスボン行きの安い航空券で直行便だけ比較してください",
+            "リスボン行きの安い航空券を検索してください",
+        ),
+        (
+            "conv_fu_es",
+            "Agrega el descuento nocturno a la factura de electricidad por favor",
+            "¿Puedes calcular la factura de electricidad por favor?",
+        ),
+    ]
+    for idx, (cid, text, expected_title) in enumerate(followups, start=1):
+        _seed_raw_turns(
+            settings,
+            art_dir,
+            person=ALICE,
+            conversation_id=cid,
+            turns=[{"problem_text": text}],
+            subject_preview=text[:80],
+            base_offset_hours=-5.0 + idx,
+        )
+        res = runtime.consolidate_conversation(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id=cid,
+            now_utc=_iso(-5.0 + idx + 0.1),
+        )
+        assert res.episodes_committed == 1
+        assert res.topics_created == 0, f"Follow-up {text!r} created a duplicate instead of attaching to {expected_title!r}"
+        assert res.topics_updated == 1
+
+    topics_after = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True, limit=100)
+    assert len(topics_after) == len(unrelated_requests)
+    by_title = {t.title: t for t in topics_after}
+    for _cid, _text, expected_title in followups:
+        assert by_title[expected_title].touch_count == 2
+

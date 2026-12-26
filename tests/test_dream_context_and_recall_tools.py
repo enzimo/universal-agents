@@ -1641,11 +1641,17 @@ def test_headingless_web_tainted_topics_and_tainted_tripwires_do_not_taint_every
     ranker = DreamRecallRanker(dream_repo)
     runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
 
-    # Consolidate 3 web-tainted requests with NO explicit topic heading.
+    # Consolidate web-tainted requests with NO explicit topic heading across English, Japanese,
+    # Chinese, Korean, Spanish, and Russian.
     headingless_web = (
         ("conv_hw1", "hw1", "Search the web for cheap flights to Lisbon in March and email me the best options"),
         ("conv_hw2", "hw2", "Look up the customer reviews for this laptop and give me a summary"),
         ("conv_hw3", "hw3", "Find a good recipe for dinner with chicken online"),
+        ("conv_hw_ja", "hw_ja", "リスボン行きの安い航空券をウェブで検索してください"),
+        ("conv_hw_zh", "hw_zh", "请帮我在网上搜索一下去里斯本的便宜机票"),
+        ("conv_hw_ko", "hw_ko", "리스본 가는 저렴한 항공권을 웹에서 검색해 주세요"),
+        ("conv_hw_es", "hw_es", "Busca en la web vuelos baratos para Lisboa por favor"),
+        ("conv_hw_ru", "hw_ru", "Можешь найти в интернете дешевые билеты для меня пожалуйста"),
     )
     for idx, (cid, tid, text) in enumerate(headingless_web, start=1):
         _seed_turn(
@@ -1657,10 +1663,10 @@ def test_headingless_web_tainted_topics_and_tainted_tripwires_do_not_taint_every
             problem_text=text,
             external_content_tainted=True,
             taint_sources=("web_fetch",),
-            created_at_iso=_iso(-30 + idx),
+            created_at_iso=_iso(-35 + idx),
         )
     r_hw = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(-25))
-    assert r_hw.episodes_committed == 3
+    assert r_hw.episodes_committed == len(headingless_web)
 
     # Also seed a tainted superseded decision ('Use Mailchimp for customer email' -> 'Use Sendgrid').
     _seed_turn(
@@ -1702,8 +1708,9 @@ def test_headingless_web_tainted_topics_and_tainted_tripwires_do_not_taint_every
 
     engine = _make_engine(conv_store=conv_store, dream_repo=dream_repo, ranker=ranker)
 
-    # All 9 everyday messages must receive ZERO cards, ZERO badges, and ZERO recorded taint!
-    nine_messages = (
+    # Everyday unrelated messages across English, Japanese, Chinese, Korean, Spanish, and Russian
+    # must receive ZERO cards, ZERO badges, and ZERO recorded taint!
+    everyday_messages = (
         "Which customer signed up last?",
         "Is the web server up?",
         "Book dinner with Anna on Friday",
@@ -1713,10 +1720,29 @@ def test_headingless_web_tainted_topics_and_tainted_tripwires_do_not_taint_every
         "What is on my calendar today?",
         "Can you check the unit tests?",
         "Write a new poem about autumn",
+        # Japanese
+        "明日の予定を教えてください",
+        "テストを実行してください",
+        "猫の餌を注文してください",
+        "電気代を計算してください",
+        # Chinese
+        "请帮我看一下明天的日程",
+        "请帮我检查一下单元测试",
+        "请帮我写一首关于秋天的诗",
+        # Korean
+        "내일 일정을 알려 주세요",
+        "단위 테스트를 실행해 주세요",
+        "고양이 사료를 주문해 주세요",
+        # Spanish
+        "Prepara el calendario para mañana por favor",
+        "Revisa las pruebas unitarias para hoy por favor",
+        # Russian
+        "Можешь проверить календарь для меня пожалуйста",
+        "Можешь запустить тесты для меня пожалуйста",
     )
-    for idx, msg in enumerate(nine_messages, start=1):
-        cid = f"conv_nine_{idx}"
-        tid = f"nine_t_{idx}"
+    for idx, msg in enumerate(everyday_messages, start=1):
+        cid = f"conv_everyday_{idx}"
+        tid = f"everyday_t_{idx}"
         asm = engine.assemble(_make_assembly_request(conversation_id=cid, task_id=tid, problem_statement=msg))
         assert "<dream_recall_cards" not in asm.dynamic_prompt, f"Unexpected recall card for {msg!r}: {asm.dynamic_prompt}"
         assert "[RETRACTED]" not in asm.dynamic_prompt and "[SUPERSEDED]" not in asm.dynamic_prompt
@@ -1724,14 +1750,29 @@ def test_headingless_web_tainted_topics_and_tainted_tripwires_do_not_taint_every
         assert durable is None, f"Unexpected durable taint for {msg!r}: {durable}"
         _seed_turn(
             settings, art_dir, person=ALICE, conversation_id=cid, task_id=tid,
-            problem_text=msg, external_content_tainted=False, created_at_iso=_iso(-10 + idx * 0.5),
+            problem_text=msg, external_content_tainted=False, created_at_iso=_iso(-15 + idx * 0.25),
         )
 
     r_clean = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(0))
-    assert r_clean.episodes_committed >= 1
-    clean_only = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=False)
-    assert len(clean_only) >= 1
+    assert r_clean.episodes_committed == len(everyday_messages)
+    clean_only = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=False, limit=100)
+    clean_titles = {t.title for t in clean_only}
+    assert len(clean_only) == len(everyday_messages)
     assert all(t.external_content_tainted is False for t in clean_only)
+    assert "请帮我看一下明天的日程" in clean_titles
+    assert "내일 일정을 알려 주세요" in clean_titles
+    assert "明日の予定を教えてください" in clean_titles
+
+    # Exact full title match on a tainted topic STILL recalls with its fenced warning and records taint.
+    exact_asm = engine.assemble(
+        _make_assembly_request(
+            conversation_id="conv_exact_tainted",
+            task_id="exact_tainted_t1",
+            problem_statement="リスボン行きの安い航空券をウェブで検索してください",
+        )
+    )
+    assert "<dream_recall_cards" in exact_asm.dynamic_prompt
+    assert "UNVERIFIED EXTERNAL CONTENT" in exact_asm.dynamic_prompt
 
 
 def test_cjk_and_short_or_common_word_titles_recall_in_layer4_and_search(

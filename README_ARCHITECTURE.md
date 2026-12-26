@@ -11280,8 +11280,14 @@ TeamLead-only read-only `recall_topic_history` tool.
   deduplicated `HeuristicSlidingWindowCompactor` post-compaction hooks, with
   failure isolation so review scheduling and compaction never fail if Dream
   raises. Processes only verified completed `human_lead` turns, skips ephemeral
-  chatter, resolves `merged_into_topic_id` redirects, verifies all cited
-  conversation, turn, artifact, objective, knowledge-page, and schedule
+  chatter, filters out runtime structural tags (`tool:*`, `worker:*`,
+  `sched:*`) so they never become topic keys, titles, tags, or attach signals,
+  ranks explicit person headings and manual tags ahead of automatic tags (never
+  displaying entity tags such as `obj:*`/`repo:*`/`kb:*` as topic titles),
+  requires distinctive non-common subject-word overlap and >=50% shorter-text
+  coverage before attaching headingless turns across English, European, and
+  CJK/Korean scripts, resolves `merged_into_topic_id` redirects, verifies all
+  cited conversation, turn, artifact, objective, knowledge-page, and schedule
   references via Gate-1 checks, applies explicit untainted merge directives
   chronologically inside `commit_episode_with_turn_guards`, propagates monotonic
   `external_content_tainted` (blocking tainted episodes from promoting to
@@ -11312,11 +11318,14 @@ TeamLead-only read-only `recall_topic_history` tool.
     tripwire badges read directly from `dream_topic_decisions` (excluding words
     still present in the active decision for the same key). Matching requires a
     distinctive structural match (preserving 2-character CJK/Thai tokens and
-    exact title/tag matches while ignoring summary-only common filler words;
-    tainted topics and tainted tripwires require a learned cue, exact title, or
-    at least two distinctive title words). Tainted cards omit `NOW:` with an
-    `UNVERIFIED EXTERNAL CONTENT` fence, and `record_durable_task_taint` runs
-    only after budget checks confirm the block is actually rendered.
+    exact title/tag matches while excluding multilingual common polite/function
+    words and summary-only filler; tainted topics and tainted tripwires require
+    a learned cue, exact full title containment, or shared distinctive title
+    tokens covering >=50% of the title and at least two non-overlapping word
+    units without double-counting overlapping 2-character pieces). Tainted cards
+    omit `NOW:` with an `UNVERIFIED EXTERNAL CONTENT` fence, and
+    `record_durable_task_taint` runs only after budget checks confirm the block
+    is actually rendered.
   - **Dragged-thread confirmed cues:** When a verified person drags an
     authorized prior thread on an untainted TeamLead turn, `thread_references`
     harvests redacted rare user words into episode-anchored confirmed cues tied

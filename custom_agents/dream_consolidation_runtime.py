@@ -35,6 +35,10 @@ from custom_agents.context_engine.context_profile import (
     TEAM_LEAD_AGENT_TYPE,
     is_worker_conversation_id,
 )
+from custom_agents.context_engine.dream_context import (
+    extract_distinctive_tokens,
+    texts_share_distinctive_subject,
+)
 from custom_agents.context_engine.topic_state import (
     DEFAULT_TOPIC_KEY,
     StructuredTopicCheckpoint,
@@ -74,6 +78,11 @@ from storage.dream_topic_repository import (
     tokenize_dream_text,
 )
 from storage.row_codecs import utc_now_iso
+from topic_tags import (
+    TAG_KIND_MANUAL,
+    TAG_KIND_STRUCTURAL,
+    is_structural_tag,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +99,111 @@ ATTACH_BM25_THRESHOLD = 1.8
 SEGMENT_JACCARD_THRESHOLD = 0.30
 
 _GENERIC_TAGS = frozenset({"general", "chat", "misc", "other", "question", "help", "thread", "topic"})
+# High-frequency runtime structural tags that describe *how* a turn ran rather than *what*
+# topic the person discussed. Never use these as topic keys, titles, topic tags, or attach signals.
+_EXCLUDED_STRUCTURAL_TAG_PREFIXES = frozenset({"tool", "worker", "sched"})
+# Concrete entity structural tags that may remain as secondary metadata hints after explicit
+# headings, but must never become a topic's displayed title or override an explicit heading.
+_ENTITY_STRUCTURAL_TAG_PREFIXES = frozenset({"obj", "repo", "pr", "issue", "kb"})
+
+
+def _structural_tag_prefix(tag: str) -> str:
+    raw = str(tag or "").strip()
+    if ":" not in raw:
+        return ""
+    return raw.split(":", 1)[0].strip().lower()
+
+
+def _is_excluded_structural_tag(tag: str) -> bool:
+    return _structural_tag_prefix(tag) in _EXCLUDED_STRUCTURAL_TAG_PREFIXES
+
+
+def _is_entity_structural_tag(tag: str) -> bool:
+    return _structural_tag_prefix(tag) in _ENTITY_STRUCTURAL_TAG_PREFIXES
+
+
+@dataclass(frozen=True)
+class _ClassifiedTurnTags:
+    """Turn or thread tags partitioned by provenance so runtime tags never hijack topic formation."""
+
+    manual: tuple[str, ...] = ()
+    semantic: tuple[str, ...] = ()
+    entity: tuple[str, ...] = ()
+
+    @property
+    def naming_tags(self) -> tuple[str, ...]:
+        """Non-structural tags allowed to name a topic (manual first, then automatic semantic)."""
+
+        return self.manual + self.semantic
+
+    @property
+    def topic_tags(self) -> tuple[str, ...]:
+        """Tags persisted on a Dream topic (manual, semantic, and entity hints; never tool/worker/sched)."""
+
+        return self.manual + self.semantic + self.entity
+
+
+def _classify_tag_records(raw_items: Sequence[Any]) -> _ClassifiedTurnTags:
+    """Partition raw tag rows or strings by ``tag_kind`` while stripping tool/worker/sched tags."""
+
+    manual: list[str] = []
+    semantic: list[str] = []
+    entity: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items or ():
+        if isinstance(item, Mapping):
+            raw_val = str(item.get("tag") or item.get("tag_name") or item.get("slug") or "").strip()
+            tag_kind = str(item.get("tag_kind") or "").strip().lower()
+            source = str(item.get("source") or "").strip().lower()
+        else:
+            raw_val = str(item or "").strip()
+            tag_kind = ""
+            source = ""
+        clean = redact_dream_text(raw_val).strip()
+        if not clean or _contains_redacted_marker(clean) or clean.casefold() in _GENERIC_TAGS:
+            continue
+        if _is_excluded_structural_tag(clean):
+            continue
+        folded = clean.casefold()
+        if folded in seen:
+            continue
+        if tag_kind == TAG_KIND_STRUCTURAL or is_structural_tag(clean):
+            if _is_entity_structural_tag(clean):
+                seen.add(folded)
+                entity.append(clean)
+            continue
+        seen.add(folded)
+        if tag_kind == TAG_KIND_MANUAL or source == "manual":
+            manual.append(clean)
+        else:
+            semantic.append(clean)
+    return _ClassifiedTurnTags(
+        manual=tuple(manual),
+        semantic=tuple(semantic),
+        entity=tuple(entity),
+    )
+
+
+def _topic_shares_distinctive_subject(query_text: str, topic: DreamTopicRecord) -> bool:
+    """Require real distinctive subject-word overlap and coverage before attaching a headingless turn."""
+
+    title_text = str(topic.title or "").strip()
+    non_structural_tags = [
+        str(t).strip()
+        for t in (topic.tags or ())
+        if str(t).strip()
+        and not _is_excluded_structural_tag(str(t))
+        and not is_structural_tag(str(t))
+    ]
+    cand_subject = f"{title_text} {' '.join(non_structural_tags)}".strip()
+    if len(extract_distinctive_tokens(cand_subject)) < 2 and topic.summary_text:
+        cand_subject = f"{cand_subject} {topic.summary_text[:240]}".strip()
+    return texts_share_distinctive_subject(
+        query_text,
+        cand_subject,
+        min_units=2,
+        min_coverage=0.50,
+    )
 _DECISION_KEY_IGNORE_VERBS = frozenset(
     {
         "use", "using", "used", "keep", "keeping", "adopt", "adopted", "pick", "picked",
@@ -433,7 +547,10 @@ def is_ephemeral_chatter_turn(
     non_generic_tags = [
         str(t).strip().casefold()
         for t in turn_tags
-        if str(t).strip() and str(t).strip().casefold() not in _GENERIC_TAGS
+        if str(t).strip()
+        and str(t).strip().casefold() not in _GENERIC_TAGS
+        and not _is_excluded_structural_tag(str(t))
+        and not is_structural_tag(str(t))
     ]
     if non_generic_tags:
         return False
@@ -1001,31 +1118,40 @@ def _resolve_turn_segment_key(
     *,
     turn: Mapping[str, Any],
     user_text: str,
-    turn_tags: Sequence[str],
+    turn_tags: _ClassifiedTurnTags | Sequence[Any],
     checkpoint: Optional[StructuredTopicCheckpoint],
     open_segments: Mapping[str, set[str]],
     ranker: DreamRecallRanker,
     team_id: str,
     owner_scope_key: str,
     thread: Mapping[str, Any],
-    thread_tags: Sequence[str],
+    thread_tags: _ClassifiedTurnTags | Sequence[Any],
 ) -> tuple[str, str, bool]:
     """Resolve ``(topic_key, display_title, is_explicit)`` for one substantive turn by deterministic priority."""
 
     t_idx = int(turn.get("turn_index") or 0)
+    classified_turn = (
+        turn_tags if isinstance(turn_tags, _ClassifiedTurnTags) else _classify_tag_records(turn_tags)
+    )
+    classified_thread = (
+        thread_tags if isinstance(thread_tags, _ClassifiedTurnTags) else _classify_tag_records(thread_tags)
+    )
 
-    # Priority 1: Explicit domain turn tag (excluding noisy generic tags and redacted tokens).
-    for raw_tag in turn_tags:
-        clean = redact_dream_text(str(raw_tag or "")).strip()
-        if clean and not _contains_redacted_marker(clean) and clean.casefold() not in _GENERIC_TAGS:
-            return normalize_dream_slug(clean), clean, True
-
-    # Priority 2: Unicode-aware explicit "topic:/workstream:/project:/service:" header on the turn itself.
+    # Priority 1a: Person's explicit Unicode "topic:/workstream:/project:/service:" heading on the turn
+    # always ranks ahead of every automatic tag.
     hdr = _UNICODE_EXPLICIT_TOPIC_RE.search(user_text)
     if hdr:
         raw_title = hdr.group(1).strip(" .,;:-")
         if raw_title and not _contains_redacted_marker(raw_title):
             return normalize_dream_slug(raw_title), raw_title, True
+
+    # Priority 1b: Explicit manual turn tag set by the person ranks beside an explicit heading.
+    for clean in classified_turn.manual:
+        return normalize_dream_slug(clean), clean, True
+
+    # Priority 2: Automatic semantic turn tag (non-structural, non-generic) ranks after headings.
+    for clean in classified_turn.semantic:
+        return normalize_dream_slug(clean), clean, False
 
     # Priority 3a: Compacted StructuredTopicCheckpoint topic covering turn_index.
     if checkpoint is not None and checkpoint.topics:
@@ -1047,51 +1173,63 @@ def _resolve_turn_segment_key(
                 ):
                     return normalize_dream_slug(raw_ck_key), raw_ck_title, False
 
-    # Priority 3b: Deterministic explicit topic extraction from topic_state on redacted text only.
+    # Priority 3b: Deterministic explicit topic extraction from topic_state on redacted text only
+    # (never pass structural tags into extract_topic_key).
     redacted_turn_view = {
         **turn,
         "problem_text": user_text,
         "turn_summary_text": "",
         "final_answer_text": "",
     }
-    ts_key = extract_topic_key(redacted_turn_view, turn_tags=turn_tags, known_topics=list(open_segments.keys()))
+    ts_key = extract_topic_key(
+        redacted_turn_view,
+        turn_tags=classified_turn.naming_tags,
+        known_topics=list(open_segments.keys()),
+    )
     if ts_key and ts_key != DEFAULT_TOPIC_KEY and not _is_secret_decision_key(ts_key):
         return normalize_dream_slug(ts_key), ts_key.replace("-", " ").title(), False
 
-    # Priority 4a: Lexical overlap against already-open segments in this conversation.
-    turn_tokens = set(tokenize_dream_text(user_text))
-    if turn_tokens and open_segments:
+    # Priority 4a: Distinctive subject-word overlap against already-open segments in this conversation.
+    distinctive_turn_tokens = extract_distinctive_tokens(user_text)
+    if distinctive_turn_tokens and open_segments:
         best_seg: Optional[str] = None
         best_jac = 0.0
         for skey in sorted(open_segments):
-            jac = _jaccard(turn_tokens, open_segments[skey])
+            jac = _jaccard(distinctive_turn_tokens, open_segments[skey])
             if jac >= SEGMENT_JACCARD_THRESHOLD and jac > best_jac:
                 best_jac = jac
                 best_seg = skey
         if best_seg is not None:
             return best_seg, best_seg.replace("-", " ").title(), False
 
-    # Priority 4b: Existing owner topic match via DreamRecallRanker.
-    if turn_tokens:
+    # Priority 4b: Existing owner topic match via DreamRecallRanker, requiring BOTH BM25 >= threshold
+    # AND genuine distinctive subject-word overlap/coverage so shared polite words never merge topics.
+    if distinctive_turn_tokens:
         recall = ranker.rank(
             team_id=team_id,
             owner_scope_key=owner_scope_key,
             query=user_text[:300],
-            limit=3,
+            limit=5,
         )
-        if recall.candidates and recall.candidates[0].bm25_score >= ATTACH_BM25_THRESHOLD:
-            top_topic = recall.candidates[0].topic
-            return top_topic.slug, top_topic.title, False
+        for cand in recall.candidates:
+            if cand.bm25_score < ATTACH_BM25_THRESHOLD:
+                continue
+            if _topic_shares_distinctive_subject(user_text, cand.topic):
+                return cand.topic.slug, cand.topic.title, False
 
-    # Priority 5: Thread-level domain tag or redacted normalized subject_preview.
-    for raw_tag in thread_tags:
-        clean = redact_dream_text(str(raw_tag or "")).strip()
-        if clean and not _contains_redacted_marker(clean) and clean.casefold() not in _GENERIC_TAGS:
-            return normalize_dream_slug(clean), clean, False
-    subj = redact_dream_text(str(thread.get("subject_preview") or "")).strip()
-    subj_no_marker = re.sub(r"(?i)\[redacted\]", "", subj).strip(" .,;:-")
-    if subj and subj_no_marker:
-        return normalize_dream_slug(subj_no_marker), subj[:80], False
+    # Priority 5: Non-structural thread tag, redacted subject_preview (only for the first segment in a
+    # thread so distinct headingless turns do not collapse onto turn 1's subject), or turn text.
+    for clean in classified_thread.naming_tags:
+        return normalize_dream_slug(clean), clean, False
+    if not open_segments:
+        subj = redact_dream_text(str(thread.get("subject_preview") or "")).strip()
+        subj_no_marker = re.sub(r"(?i)\[redacted\]", "", subj).strip(" .,;:-")
+        if subj and subj_no_marker:
+            return normalize_dream_slug(subj_no_marker), subj[:80], False
+    clean_line = " ".join(str(user_text or "").splitlines()).strip()
+    clean_no_marker = re.sub(r"(?i)\[redacted\]", "", clean_line).strip(" .,;:-")
+    if clean_line and clean_no_marker:
+        return normalize_dream_slug(clean_no_marker), clean_line[:80], False
     first_toks = [t for t in tokenize_dream_text(user_text) if t != "redacted"][:4]
     fallback_title = " ".join(first_toks) if first_toks else "general"
     return normalize_dream_slug(fallback_title), fallback_title, False
@@ -1239,23 +1377,49 @@ class DreamConsolidationRuntime:
         if explicit_heading:
             return None
 
-        # 3. Ranker match (BM25 >= threshold OR distinctive tag overlap >= 1) with deterministic tie-break.
+        # 3. Ranker match: requires EITHER shared non-excluded tag (tag_overlap >= 1) OR
+        #    (BM25 >= threshold AND distinctive subject-word overlap + coverage >= 0.50).
         if not existing_topics:
             return None
-        query = f"{segment.title} {' '.join(segment.tags)} {segment.episode_summary}"[:400]
+        non_excluded_seg_tags = [
+            str(t).strip()
+            for t in segment.tags
+            if str(t).strip() and not _is_excluded_structural_tag(str(t))
+        ]
+        segment_subject_text = (
+            f"{segment.title} "
+            f"{' '.join(t for t in non_excluded_seg_tags if not is_structural_tag(t))} "
+            f"{segment.episode_summary}"
+        ).strip()
+        query = f"{segment.title} {' '.join(non_excluded_seg_tags)} {segment.episode_summary}"[:400]
         recall = self._ranker.rank(
             team_id=team_id,
             owner_scope_key=owner_scope_key,
             query=query,
             limit=5,
         )
-        seg_tags = {normalize_dream_slug(t, fallback="") for t in segment.tags if str(t or "").strip()}
+        seg_tags = {
+            normalize_dream_slug(t, fallback="")
+            for t in non_excluded_seg_tags
+            if t.casefold() not in _GENERIC_TAGS
+        }
         seg_tags.discard("")
         qualified: list[tuple[float, int, str, str, DreamTopicRecord]] = []
         for cand in recall.candidates:
-            cand_tags = {normalize_dream_slug(t, fallback="") for t in cand.topic.tags}
+            cand_tags = {
+                normalize_dream_slug(t, fallback="")
+                for t in cand.topic.tags
+                if str(t or "").strip()
+                and not _is_excluded_structural_tag(str(t))
+                and str(t).strip().casefold() not in _GENERIC_TAGS
+            }
+            cand_tags.discard("")
             tag_overlap = len(seg_tags & cand_tags)
-            if cand.bm25_score >= ATTACH_BM25_THRESHOLD or tag_overlap >= 1:
+            bm25_subject_match = (
+                cand.bm25_score >= ATTACH_BM25_THRESHOLD
+                and _topic_shares_distinctive_subject(segment_subject_text, cand.topic)
+            )
+            if bm25_subject_match or tag_overlap >= 1:
                 qualified.append(
                     (
                         -round(cand.score, 12),
@@ -1676,36 +1840,23 @@ class DreamConsolidationRuntime:
                         else None
                     )
 
-                    thread_tags: list[str] = []
+                    thread_tags = _ClassifiedTurnTags()
                     get_thread_tags = getattr(self._conv_store, "list_thread_tags", None)
                     if callable(get_thread_tags):
-                        for item in get_thread_tags(cid) or ():
-                            val = (
-                                str(item.get("tag") or item.get("tag_name") or item.get("slug") or "").strip()
-                                if isinstance(item, Mapping)
-                                else str(item or "").strip()
-                            )
-                            if val:
-                                thread_tags.append(val)
+                        thread_tags = _classify_tag_records(get_thread_tags(cid) or ())
 
-                    turn_tags_map: dict[int, list[str]] = {}
+                    turn_tags_map: dict[int, _ClassifiedTurnTags] = {}
                     get_turn_tags = getattr(self._conv_store, "list_turn_tags", None)
                     if callable(get_turn_tags):
                         for turn in by_conv[cid]:
                             t_idx = int(turn.get("turn_index") or 0)
                             if t_idx <= 0:
                                 continue
-                            extracted_tt: list[str] = []
-                            for item in get_turn_tags(conversation_id=cid, turn_index=t_idx) or ():
-                                val = (
-                                    str(item.get("tag") or item.get("tag_name") or item.get("slug") or "").strip()
-                                    if isinstance(item, Mapping)
-                                    else str(item or "").strip()
-                                )
-                                if val:
-                                    extracted_tt.append(val)
-                            if extracted_tt:
-                                turn_tags_map[t_idx] = extracted_tt
+                            classified_tt = _classify_tag_records(
+                                get_turn_tags(conversation_id=cid, turn_index=t_idx) or ()
+                            )
+                            if classified_tt.topic_tags:
+                                turn_tags_map[t_idx] = classified_tt
 
                     # Filter eligible substantive vs ephemeral turns, redacting each turn ONCE and caching.
                     conv_turns = sorted(by_conv[cid], key=lambda t: int(t.get("turn_index") or 0))
@@ -1721,9 +1872,10 @@ class DreamConsolidationRuntime:
                         eligible_turns.append(turn)
                         u_clean = _clean_user_text(turn)
                         cleaned_texts[t_idx] = u_clean
+                        classified_for_turn = turn_tags_map.get(t_idx)
                         if is_ephemeral_chatter_turn(
                             {**turn, "problem_text": u_clean},
-                            turn_tags=turn_tags_map.get(t_idx, ()),
+                            turn_tags=classified_for_turn.naming_tags if classified_for_turn else (),
                         ):
                             if t_idx > 0:
                                 ephemeral_turn_indices.append(t_idx)
@@ -1803,7 +1955,7 @@ class DreamConsolidationRuntime:
                         for turn in run_turns:
                             t_idx = int(turn.get("turn_index") or 0)
                             user_text = cleaned_texts[t_idx]
-                            t_tags = turn_tags_map.get(t_idx, [])
+                            t_tags = turn_tags_map.get(t_idx, _ClassifiedTurnTags())
                             skey, stitle, is_explicit = _resolve_turn_segment_key(
                                 turn=turn,
                                 user_text=user_text,
@@ -1819,19 +1971,15 @@ class DreamConsolidationRuntime:
                             seg_turns_by_key.setdefault(skey, []).append(turn)
                             seg_title_by_key.setdefault(skey, stitle)
                             seg_explicit_by_key[skey] = seg_explicit_by_key.get(skey, False) or is_explicit
-                            seg_tokens_by_key.setdefault(skey, set()).update(tokenize_dream_text(f"{stitle} {user_text}"))
+                            seg_tokens_by_key.setdefault(skey, set()).update(
+                                extract_distinctive_tokens(f"{stitle} {user_text}")
+                            )
                             if dir_turn_idx is not None and t_idx == dir_turn_idx:
                                 dir_seg_key = skey
-                            for tag in t_tags:
-                                clean_t = redact_dream_text(str(tag)).strip()
-                                if (
-                                    clean_t
-                                    and not _contains_redacted_marker(clean_t)
-                                    and clean_t.casefold() not in _GENERIC_TAGS
-                                ):
-                                    seg_tags_by_key.setdefault(skey, [])
-                                    if clean_t not in seg_tags_by_key[skey]:
-                                        seg_tags_by_key[skey].append(clean_t)
+                            for clean_t in t_tags.topic_tags:
+                                seg_tags_by_key.setdefault(skey, [])
+                                if clean_t not in seg_tags_by_key[skey]:
+                                    seg_tags_by_key[skey].append(clean_t)
 
                         # Commit non-directive segments first, then the directive turn's segment last
                         # so every topic created earlier in this run already exists before the merge.

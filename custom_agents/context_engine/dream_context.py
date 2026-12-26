@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 from typing import Any, Optional
+import unicodedata
 
 from custom_agents.dream_cue_learning import redact_dream_text
 from custom_agents.turn_provenance import (
@@ -44,6 +45,7 @@ from storage.dream_topic_repository import (
     DreamDecisionRecord,
     DreamTopicRecord,
     SCOPE_KIND_PERSONAL,
+    is_dream_combining_mark,
     tokenize_dream_text,
 )
 
@@ -58,11 +60,13 @@ MAX_DREAM_TRIPWIRE_BADGES = 3
 
 TokenEstimator = Callable[[str], int]
 
-# Common conversational and request words excluded from distinctive topic/tripwire matching
-# so everyday prompts ("thanks, please continue", "check the unit tests", "what is on my
-# calendar today?", "write a new poem") never trigger false-positive cards or taint propagation.
+# Common conversational, polite, and function words across languages excluded from
+# distinctive topic/tripwire matching and headingless filing so everyday prompts
+# ("can you ... please", "por favor", "してください", "请帮我", "주세요",
+# "можешь ... для меня пожалуйста") never merge unrelated topics or propagate taint.
 _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
     {
+        # English
         "about",
         "actually",
         "add",
@@ -77,7 +81,9 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "any",
         "app",
         "are",
+        "ask",
         "back",
+        "because",
         "been",
         "before",
         "being",
@@ -92,6 +98,7 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "check",
         "close",
         "code",
+        "come",
         "continue",
         "conversation",
         "could",
@@ -111,6 +118,12 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "doing",
         "done",
         "draft",
+        "each",
+        "either",
+        "else",
+        "even",
+        "ever",
+        "every",
         "file",
         "files",
         "find",
@@ -128,12 +141,19 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "had",
         "has",
         "have",
+        "hello",
         "help",
+        "her",
         "here",
+        "hers",
+        "hey",
+        "him",
+        "his",
         "how",
         "info",
         "information",
         "instead",
+        "internet",
         "into",
         "item",
         "items",
@@ -151,27 +171,42 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "look",
         "main",
         "make",
+        "many",
+        "may",
         "maybe",
         "message",
+        "might",
+        "mine",
         "month",
         "more",
+        "much",
+        "must",
         "need",
+        "neither",
+        "never",
         "new",
         "next",
         "not",
         "note",
         "notes",
+        "nothing",
         "now",
+        "off",
         "okay",
+        "once",
         "one",
+        "online",
         "only",
         "onto",
         "open",
         "other",
         "our",
+        "ours",
         "out",
         "over",
+        "own",
         "page",
+        "per",
         "plan",
         "please",
         "primary",
@@ -190,24 +225,33 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "run",
         "said",
         "same",
+        "say",
         "says",
+        "search",
         "second",
         "see",
         "send",
         "service",
         "set",
         "shall",
+        "she",
         "short",
         "should",
         "show",
+        "since",
         "site",
         "some",
+        "someone",
+        "something",
+        "soon",
+        "sorry",
         "stack",
         "start",
         "status",
         "still",
         "stop",
         "store",
+        "such",
         "summary",
         "sure",
         "switch",
@@ -228,45 +272,551 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "then",
         "there",
         "these",
+        "they",
         "thing",
         "things",
         "think",
         "this",
         "those",
         "thread",
+        "through",
         "time",
         "today",
         "tomorrow",
+        "too",
         "tool",
         "topic",
         "try",
         "under",
+        "until",
         "update",
+        "upon",
         "use",
         "used",
         "using",
         "very",
         "want",
         "was",
+        "way",
+        "web",
         "week",
+        "well",
         "were",
         "what",
+        "whatever",
         "when",
         "where",
+        "whether",
         "which",
+        "while",
         "who",
+        "whom",
+        "whose",
         "why",
         "will",
         "with",
+        "within",
+        "without",
         "work",
         "working",
         "would",
         "write",
+        "yeah",
         "year",
         "yes",
         "yesterday",
+        "yet",
         "you",
         "your",
+        "yours",
+        # Spanish
+        "ahora",
+        "algo",
+        "alguno",
+        "alguna",
+        "aqui",
+        "aquí",
+        "aunque",
+        "ayer",
+        "ayuda",
+        "ayudame",
+        "ayúdame",
+        "ayudar",
+        "ayudarme",
+        "busca",
+        "buscar",
+        "buscarme",
+        "como",
+        "cómo",
+        "con",
+        "crea",
+        "cual",
+        "cuál",
+        "cuando",
+        "cuándo",
+        "dame",
+        "decirme",
+        "del",
+        "desde",
+        "dime",
+        "donde",
+        "dónde",
+        "entre",
+        "era",
+        "esa",
+        "esas",
+        "escribe",
+        "escribirme",
+        "ese",
+        "eso",
+        "esos",
+        "esta",
+        "está",
+        "estan",
+        "están",
+        "estas",
+        "este",
+        "esto",
+        "estos",
+        "explica",
+        "explicarme",
+        "favor",
+        "fue",
+        "gracias",
+        "hacer",
+        "hacerme",
+        "hacia",
+        "hasta",
+        "hay",
+        "hola",
+        "hoy",
+        "las",
+        "les",
+        "los",
+        "manana",
+        "mañana",
+        "mas",
+        "más",
+        "mira",
+        "mis",
+        "mismo",
+        "misma",
+        "mostrarme",
+        "muestra",
+        "muy",
+        "necesita",
+        "necesitas",
+        "necesito",
+        "nos",
+        "nunca",
+        "otra",
+        "otras",
+        "otro",
+        "otros",
+        "para",
+        "pero",
+        "podrias",
+        "podrías",
+        "por",
+        "porque",
+        "puede",
+        "pueden",
+        "puedes",
+        "puedo",
+        "que",
+        "qué",
+        "quien",
+        "quién",
+        "quieres",
+        "quiero",
+        "quisiera",
+        "revisa",
+        "saber",
+        "ser",
+        "siempre",
+        "sin",
+        "sino",
+        "sobre",
+        "solo",
+        "sólo",
+        "son",
+        "sus",
+        "tambien",
+        "también",
+        "tengo",
+        "tiene",
+        "tienes",
+        "toda",
+        "todas",
+        "todo",
+        "todos",
+        "tus",
+        "una",
+        "unas",
+        "uno",
+        "unos",
+        "ver",
+        # Russian
+        "без",
+        "будет",
+        "будут",
+        "был",
+        "была",
+        "были",
+        "было",
+        "быть",
+        "вам",
+        "вас",
+        "ваш",
+        "весь",
+        "все",
+        "всё",
+        "всем",
+        "всех",
+        "вся",
+        "вчера",
+        "где",
+        "для",
+        "его",
+        "если",
+        "есть",
+        "еще",
+        "ещё",
+        "завтра",
+        "зачем",
+        "здесь",
+        "или",
+        "как",
+        "кого",
+        "когда",
+        "кому",
+        "кто",
+        "между",
+        "меня",
+        "мне",
+        "мной",
+        "могу",
+        "можешь",
+        "можете",
+        "можно",
+        "мои",
+        "мой",
+        "мое",
+        "моё",
+        "моя",
+        "над",
+        "надо",
+        "найди",
+        "нам",
+        "напиши",
+        "нас",
+        "наш",
+        "нет",
+        "нужно",
+        "она",
+        "они",
+        "оно",
+        "очень",
+        "перед",
+        "под",
+        "подскажи",
+        "пожалуйста",
+        "покажи",
+        "помоги",
+        "помогите",
+        "после",
+        "почему",
+        "при",
+        "привет",
+        "про",
+        "проверь",
+        "расскажи",
+        "свой",
+        "сделай",
+        "сегодня",
+        "сейчас",
+        "скажи",
+        "спасибо",
+        "также",
+        "там",
+        "твой",
+        "тоже",
+        "только",
+        "тут",
+        "уже",
+        "хочу",
+        "через",
+        "что",
+        "чтобы",
+        "эта",
+        "эти",
+        "это",
+        "этого",
+        "этой",
+        "этот",
+        # French & German
+        "aber",
+        "auch",
+        "auf",
+        "aus",
+        "avec",
+        "bei",
+        "bitte",
+        "bonjour",
+        "ces",
+        "cet",
+        "cette",
+        "comment",
+        "danke",
+        "dans",
+        "das",
+        "dem",
+        "den",
+        "der",
+        "des",
+        "die",
+        "donc",
+        "ein",
+        "eine",
+        "einem",
+        "einen",
+        "einer",
+        "est",
+        "fur",
+        "für",
+        "haben",
+        "hallo",
+        "hat",
+        "heute",
+        "ich",
+        "ihr",
+        "ist",
+        "kannst",
+        "konnen",
+        "können",
+        "les",
+        "mais",
+        "mein",
+        "meine",
+        "merci",
+        "mes",
+        "mich",
+        "mir",
+        "mit",
+        "mochte",
+        "möchte",
+        "moi",
+        "mon",
+        "morgen",
+        "nach",
+        "nicht",
+        "noch",
+        "nous",
+        "oder",
+        "par",
+        "peux",
+        "plait",
+        "plaît",
+        "plus",
+        "pour",
+        "pourquoi",
+        "pouvez",
+        "quand",
+        "que",
+        "qui",
+        "quoi",
+        "salut",
+        "schon",
+        "sehr",
+        "ses",
+        "sie",
+        "sil",
+        "sind",
+        "son",
+        "sont",
+        "sur",
+        "svp",
+        "tes",
+        "ton",
+        "tous",
+        "tout",
+        "tres",
+        "très",
+        "uber",
+        "über",
+        "und",
+        "une",
+        "uns",
+        "veuillez",
+        "von",
+        "vous",
+        "wann",
+        "war",
+        "warum",
+        "was",
+        "wer",
+        "wie",
+        "wir",
+        "wurde",
+        "würde",
+        # Japanese polite, auxiliary, and grammatical bigrams
+        "あり",
+        "ある",
+        "あれ",
+        "いた",
+        "いて",
+        "いま",
+        "いる",
+        "いし",
+        "えて",
+        "えま",
+        "お願",
+        "から",
+        "きま",
+        "くだ",
+        "ここ",
+        "こと",
+        "これ",
+        "さい",
+        "され",
+        "した",
+        "して",
+        "しま",
+        "しょ",
+        "すか",
+        "すが",
+        "する",
+        "せん",
+        "そこ",
+        "それ",
+        "たい",
+        "ださ",
+        "ため",
+        "つい",
+        "って",
+        "てい",
+        "てく",
+        "ても",
+        "でき",
+        "でし",
+        "です",
+        "どう",
+        "どこ",
+        "どれ",
+        "ない",
+        "なっ",
+        "など",
+        "なり",
+        "なる",
+        "につ",
+        "ので",
+        "のに",
+        "まし",
+        "ます",
+        "ませ",
+        "まで",
+        "もの",
+        "もら",
+        "よう",
+        "ょう",
+        "らえ",
+        "られ",
+        "りま",
+        "れる",
+        "んで",
+        "願い",
+        # Chinese polite, auxiliary, and grammatical bigrams
+        "一下",
+        "一些",
+        "不是",
+        "今天",
+        "关于",
+        "可以",
+        "吗",
+        "因为",
+        "如果",
+        "如何",
+        "帮我",
+        "帮忙",
+        "您好",
+        "你好",
+        "怎么",
+        "怎样",
+        "想要",
+        "感谢",
+        "我们",
+        "或者",
+        "所以",
+        "但是",
+        "什么",
+        "他们",
+        "你们",
+        "已经",
+        "希望",
+        "明天",
+        "是否",
+        "昨天",
+        "没有",
+        "正在",
+        "现在",
+        "自己",
+        "能否",
+        "还有",
+        "这个",
+        "这些",
+        "那个",
+        "那些",
+        "请帮",
+        "请问",
+        "谢谢",
+        "非常",
+        "需要",
+        "麻烦",
+        "就是",
+        "然后",
+        # Korean polite, auxiliary, and grammatical bigrams
+        "가요",
+        "감사",
+        "그래",
+        "그리",
+        "까지",
+        "까요",
+        "나요",
+        "내일",
+        "니다",
+        "대한",
+        "대해",
+        "떻게",
+        "래서",
+        "려주",
+        "리고",
+        "무엇",
+        "부터",
+        "부탁",
+        "세요",
+        "습니",
+        "안녕",
+        "알려",
+        "어떻",
+        "어요",
+        "어제",
+        "없어",
+        "에서",
+        "오늘",
+        "으로",
+        "인가",
+        "있나",
+        "있어",
+        "주세",
+        "지만",
+        "탁합",
+        "탁해",
+        "하세",
+        "하지",
+        "할까",
+        "합니",
+        "해주",
+        "해요",
     }
 )
 
@@ -313,13 +863,104 @@ def _is_nonspaced_token(tok: str) -> bool:
 def _is_distinctive_token(tok: str) -> bool:
     if not tok or tok.isdigit():
         return False
+    if tok in _COMMON_CONVERSATIONAL_WORDS:
+        return False
     if _is_nonspaced_token(tok):
         return len(tok) >= 2
-    return len(tok) >= 3 and tok not in _COMMON_CONVERSATIONAL_WORDS
+    return len(tok) >= 3
 
 
 def _distinctive_tokens(text: str) -> set[str]:
     return {tok for tok in tokenize_dream_text(text) if _is_distinctive_token(tok)}
+
+
+def extract_distinctive_tokens(text: str) -> set[str]:
+    """Return distinctive subject tokens excluding multilingual polite/function words."""
+
+    return _distinctive_tokens(text)
+
+
+def _count_effective_word_units(overlap: set[str], reference_text: str) -> int:
+    """Count matched subject word units without double-counting overlapping 2-char CJK pieces.
+
+    Space-delimited tokens count as 1 unit each. Non-spaced script bigrams (CJK/Hangul/Thai)
+    are greedily packed along non-overlapping grapheme spans in ``reference_text`` so a single
+    3-character phrase (producing 2 overlapping bigrams) counts as 1 unit, not 2.
+    """
+
+    if not overlap:
+        return 0
+    spaced_count = sum(1 for tok in overlap if not _is_nonspaced_token(tok))
+    nonspaced_overlap = {tok for tok in overlap if _is_nonspaced_token(tok)}
+    if not nonspaced_overlap:
+        return spaced_count
+
+    norm = unicodedata.normalize("NFKC", str(reference_text or "")).casefold()
+    nonspaced_units = 0
+    cur_run: list[str] = []
+
+    def _flush_run() -> None:
+        nonlocal nonspaced_units
+        if not cur_run:
+            return
+        if len(cur_run) == 1:
+            if cur_run[0] in nonspaced_overlap:
+                nonspaced_units += 1
+        else:
+            idx = 0
+            limit = len(cur_run) - 1
+            while idx < limit:
+                if (cur_run[idx] + cur_run[idx + 1]) in nonspaced_overlap:
+                    nonspaced_units += 1
+                    idx += 2
+                else:
+                    idx += 1
+        cur_run.clear()
+
+    for ch in norm:
+        if is_dream_combining_mark(ch):
+            if cur_run:
+                cur_run[-1] += ch
+        elif _is_nonspaced_script_char(ch) and ch.isalnum():
+            cur_run.append(ch)
+        else:
+            _flush_run()
+    _flush_run()
+    return spaced_count + nonspaced_units
+
+
+def texts_share_distinctive_subject(
+    text_a: str,
+    text_b: str,
+    *,
+    min_units: int = 2,
+    min_coverage: float = 0.50,
+) -> bool:
+    """Return True only when two texts share real non-common subject words covering the shorter text.
+
+    Requires BOTH at least ``min_units`` non-overlapping distinctive word units AND shared
+    distinctive tokens covering at least ``min_coverage`` of the shorter text's distinctive
+    tokens. Used by headingless topic filing so shared polite or request phrasing never merges
+    unrelated requests across English, European, or CJK/Korean scripts.
+    """
+
+    toks_a = _distinctive_tokens(text_a)
+    toks_b = _distinctive_tokens(text_b)
+    if not toks_a or not toks_b:
+        return False
+    overlap = toks_a & toks_b
+    if not overlap:
+        return False
+    shorter = min(len(toks_a), len(toks_b))
+    if shorter <= 0:
+        return False
+    if (float(len(overlap)) / float(shorter)) < float(min_coverage):
+        return False
+    units = min(
+        _count_effective_word_units(overlap, text_a),
+        _count_effective_word_units(overlap, text_b),
+    )
+    return units >= int(min_units)
 
 
 def topic_matches_query_distinctively(
@@ -332,14 +973,17 @@ def topic_matches_query_distinctively(
 ) -> bool:
     """Relevance gate requiring a distinctive structural match (never summary-only filler words).
 
-    - Non-spaced scripts (CJK/Thai) keep 2-character tokens; space-delimited scripts
-      require >=3 characters and exclude common conversational words.
+    - Non-spaced scripts (CJK/Thai) keep 2-character tokens while excluding common polite
+      and grammatical bigrams; space-delimited scripts require >=3 characters and exclude
+      multilingual common conversational/function words.
     - Exact title or exact tag token containment is always accepted (supporting short
       or common-word titles such as 'Code Review', 'Project Plan', 'CI', 'Go UI',
       and CJK titles).
     - Tainted topics under automatic Layer-4 injection (``strict_tainted=True``)
-      require a strong match: a learned cue, exact title containment, or at least
-      two distinctive title tokens (all of them when the title has only one).
+      require a strong match: a learned cue, exact full title containment, OR shared
+      distinctive title tokens covering at least 50% of the title's distinctive tokens
+      and at least two non-overlapping word units (never counting overlapping 2-char
+      pieces as two separate words).
     """
 
     if not query_tokens:
@@ -353,7 +997,9 @@ def topic_matches_query_distinctively(
     )
 
     distinctive_query = {tok for tok in query_tokens if _is_distinctive_token(tok)}
-    title_tokens = _distinctive_tokens(f"{topic.title} {topic.slug}")
+    title_only_tokens = _distinctive_tokens(topic.title)
+    slug_tokens = _distinctive_tokens(topic.slug)
+    title_tokens = title_only_tokens | slug_tokens
     cue_tokens: set[str] = set()
     for cue in matched_cues or ():
         cue_tokens.update(_distinctive_tokens(str(cue)))
@@ -365,10 +1011,20 @@ def topic_matches_query_distinctively(
         if bool(distinctive_query & cue_tokens) or exact_title_match:
             return True
         if strict_tainted:
-            overlap = distinctive_query & title_tokens
-            if len(title_tokens) == 1:
-                return len(overlap) >= 1
-            return len(overlap) >= 2
+            tainted_title_tokens = title_only_tokens or slug_tokens
+            if not tainted_title_tokens:
+                return False
+            overlap = distinctive_query & tainted_title_tokens
+            if not overlap:
+                return False
+            coverage = float(len(overlap)) / float(len(tainted_title_tokens))
+            if coverage < 0.50:
+                return False
+            if len(tainted_title_tokens) == 1:
+                only_tok = next(iter(overlap))
+                return not _is_nonspaced_token(only_tok)
+            ref_title = topic.title if title_only_tokens else topic.slug
+            return _count_effective_word_units(overlap, ref_title) >= 2
         return exact_tag_match or bool(distinctive_query & title_tokens)
 
     if exact_title_match or exact_tag_match:
@@ -378,7 +1034,18 @@ def topic_matches_query_distinctively(
 
     tag_tokens: set[str] = set()
     for tag in topic.tags or ():
-        tag_tokens.update(_distinctive_tokens(str(tag)))
+        raw_tag = str(tag or "").strip()
+        if not raw_tag:
+            continue
+        if ":" in raw_tag:
+            prefix, value = raw_tag.split(":", 1)
+            prefix_low = prefix.strip().lower()
+            if prefix_low in {"tool", "worker", "sched"}:
+                continue
+            if prefix_low in {"obj", "repo", "pr", "issue", "kb"}:
+                tag_tokens.update(_distinctive_tokens(value))
+                continue
+        tag_tokens.update(_distinctive_tokens(raw_tag))
     dec_tokens: set[str] = set()
     for dec in active_decisions:
         if dec.status == "active" and dec.statement_kind == "assert" and not dec.external_content_tainted:
@@ -594,32 +1261,19 @@ def load_dream_topic_map_snapshot(
 
     estimator = estimate_tokens_fn or _default_estimate_tokens
     fetch_limit = max(int(cfg.max_topics) * 3, 60)
-    try:
-        topics = list(
-            dream_repository.list_topics(
-                team_id=clean_team,
-                owner_scope_key=clean_person,
-                statuses=("active",),
-                include_tainted=False,
-                limit=fetch_limit,
-                order_by="recent",
-                include_topic_ids=pinned_topic_ids,
-                scope_kind=SCOPE_KIND_PERSONAL,
-            )
-            or ()
+    topics = list(
+        dream_repository.list_topics(
+            team_id=clean_team,
+            owner_scope_key=clean_person,
+            statuses=("active",),
+            include_tainted=False,
+            limit=fetch_limit,
+            order_by="recent",
+            include_topic_ids=pinned_topic_ids,
+            scope_kind=SCOPE_KIND_PERSONAL,
         )
-    except TypeError:
-        topics = list(
-            dream_repository.list_topics(
-                team_id=clean_team,
-                owner_scope_key=clean_person,
-                statuses=("active",),
-                include_tainted=False,
-                limit=200,
-                scope_kind=SCOPE_KIND_PERSONAL,
-            )
-            or ()
-        )
+        or ()
+    )
     if not topics:
         return {"topics": [], "rendered_text": ""}
 
@@ -1051,7 +1705,9 @@ __all__ = [
     "build_dream_topic_map_snapshot",
     "collect_active_conversation_topic_ids",
     "compute_active_decisions_sha256",
+    "extract_distinctive_tokens",
     "load_dream_topic_map_snapshot",
+    "texts_share_distinctive_subject",
     "topic_matches_query_distinctively",
     "wrap_dream_recall_cards_block",
     "wrap_dream_topic_map_block",
