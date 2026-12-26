@@ -41,7 +41,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, ClassVar, Final
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ua_kernel.instance_layout import (
     ACCESS_DIRNAME,
@@ -55,7 +55,7 @@ from ua_kernel.instance_layout import (
     TEAM_COMPOSITION_FILENAME,
     TEAM_TEMPLATES_FILENAME,
 )
-from ua_kernel.transfer.container import TransferFileError, TransferReader, iter_files
+from ua_kernel.transfer.container import TransferFileError, TransferReader, check_member_name, iter_files
 from ua_kernel.transfer.format import TransferModel, section_files_prefix
 from ua_kernel.team_ids import TeamIds
 from team_transfer.sections import (
@@ -91,10 +91,25 @@ class ControlKind(StrEnum):
     OTHER = "other"
 
 
+def _validate_control_path(value: str, *, what: str) -> str:
+    try:
+        relative = check_member_name(value)
+    except TransferFileError as exc:
+        raise ValueError(f"{what} must be a normalized relative POSIX path: {value!r}.") from exc
+    if _owned_elsewhere(relative):
+        raise ValueError(f"{what} targets a folder owned by another transfer section: {value!r}.")
+    return value
+
+
 class ControlFileV1(TransferModel):
     path: str = Field(min_length=1, max_length=1024)
     size: int = Field(ge=0)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+    @field_validator("path")
+    @classmethod
+    def _check_path(cls, value: str) -> str:
+        return _validate_control_path(value, what="Control file path")
 
 
 class ControlUnitV1(TransferModel):
@@ -103,6 +118,43 @@ class ControlUnitV1(TransferModel):
     unit: str = Field(min_length=1, max_length=1024)
     kind: ControlKind
     files: tuple[ControlFileV1, ...] = Field(min_length=1)
+
+    @field_validator("unit")
+    @classmethod
+    def _check_unit(cls, value: str) -> str:
+        return _validate_control_path(value, what="Control unit path")
+
+    @model_validator(mode="after")
+    def _check_unit_files(self) -> "ControlUnitV1":
+        unit_path = PurePosixPath(self.unit)
+        is_bundle = self.kind in {ControlKind.AGENT_BUNDLE, ControlKind.SPECIALIST}
+        seen_files: set[str] = set()
+        seen_dirs: set[str] = set()
+        if not is_bundle and len(self.files) != 1:
+            raise ValueError(f"Single-file control unit {self.unit!r} must carry exactly one file.")
+        for entry in self.files:
+            entry_path = PurePosixPath(entry.path)
+            if is_bundle:
+                if unit_path not in entry_path.parents:
+                    raise ValueError(
+                        f"Control file {entry.path!r} lies outside its bundle unit {self.unit!r}."
+                    )
+            elif entry.path != self.unit:
+                raise ValueError(
+                    f"Control file {entry.path!r} does not match single-file unit {self.unit!r}."
+                )
+            if entry.path in seen_files:
+                raise ValueError(f"Control unit {self.unit!r} contains duplicate file path: {entry.path!r}.")
+            if entry.path in seen_dirs:
+                raise ValueError(f"Control unit {self.unit!r} uses {entry.path!r} as both a file and a folder.")
+            parts = entry.path.split("/")
+            for index in range(1, len(parts)):
+                parent = "/".join(parts[:index])
+                if parent in seen_files:
+                    raise ValueError(f"Control unit {self.unit!r} places {entry.path!r} beneath a file path.")
+                seen_dirs.add(parent)
+            seen_files.add(entry.path)
+        return self
 
 
 def _kind_of(relative: PurePosixPath) -> tuple[str, ControlKind]:
@@ -347,7 +399,12 @@ def _check_control_references(unit, decision, known, shadow):
 
 
 def _write(root: Path, relative: str, data: bytes) -> None:
-    target = root / PurePosixPath(relative)
+    safe_relative = check_member_name(relative)
+    root.mkdir(parents=True, exist_ok=True)
+    root_resolved = root.resolve()
+    target = root / safe_relative
+    if root_resolved not in target.resolve().parents:
+        raise TransferFileError(f"Control file path escapes its folder: {relative!r}.")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
 
