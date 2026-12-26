@@ -132,10 +132,10 @@ _NEGATION_BEFORE_VERB_RE = re.compile(
     r"shouldn['’]t|should\s+not|wouldn['’]t|would\s+not|didn['’]t|did\s+not|against)\b"
 )
 _POSITIVE_CHOICE_VERBS = frozenset({"use", "adopt", "pick", "choose", "keep", "switch", "prefer"})
+_LEAD_IN_PREFIX_RE = re.compile(r"(?i)^(?:actually|ok|okay|so|alright|well)\s*,\s*")
 _EXPLICIT_TOPIC_MERGE_RE = re.compile(
     r"(?i)^(?:(?:please|we\s+should|let['’]s|we\s+decided\s+to)\s+)?"
-    r"(?:merge\s+topic\s+([^\n.,;!?]{2,60}?)\s+into\s+([^\n.,;!?]{2,60})|"
-    r"rename\s+topic\s+([^\n.,;!?]{2,60}?)\s+to\s+([^\n.,;!?]{2,60}))$"
+    r"merge\s+topic\s+([^\n.,;!?]{2,60}?)\s+into\s+([^\n.,;!?]{2,60})$"
 )
 
 _EPHEMERAL_UTTERANCES = frozenset(
@@ -197,13 +197,16 @@ _KEEP_NEGATED_CANCEL_RE = re.compile(
     r"let['’]s\s+not|please\s+(?:don['’]t|do\s+not))\s+"
     r"(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|abandon(?:ed)?)\b"
 )
+_CANCEL_OPENING = (
+    r"(?:(?:(?:we|i)(?:\s+(?:will|shall|are\s+going\s+to|am\s+going\s+to|decided\s+to|agreed\s+to|chose\s+to|plan\s+to|have))?|"
+    r"we['’]re\s+going\s+to|i['’]m\s+going\s+to|we['’]ll|i['’]ll|we['’]ve|i['’]ve|let['’]s|please|"
+    r"(?:going\s+forward|decision)\s*[:,]?(?:\s+(?:we\s+will|we['’]ll|we['’]re\s+going\s+to|let['’]s))?)\s+)?"
+)
 # Strictly anchored cancel rule: positive cancel verb with positive allow-listed opening,
-# OR negated 'use' / 'stop using' with allow-listed first-person/imperative opening.
+# OR negated 'use' / 'stop using' / 'no longer using' with allow-listed first-person/imperative opening.
 _POSITIVE_CANCEL_RE = re.compile(
-    r"(?i)^(?:(?:(?:we|i)\s+(?:(?:will|shall|are\s+going\s+to|decided\s+to|agreed\s+to|have)\s+)?|"
-    r"we['’]re\s+going\s+to|we['’]ll|i['’]ll|let['’]s|please|"
-    r"(?:going\s+forward|decision)\s*[:,]?\s*)?"
-    r"(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|abandon(?:ed)?|never\s+mind))\s+"
+    rf"(?i)^{_CANCEL_OPENING}"
+    r"(?:cancel(?:led|ed)?|retract(?:ed)?|withdraw(?:n)?|drop(?:ped)?|scratch(?:ed)?|abandon(?:ed)?|never\s+mind)\s+"
     r"([^\n,;!?]{2,140})$"
 )
 _NEGATED_USE_CANCEL_RE = re.compile(
@@ -211,7 +214,9 @@ _NEGATED_USE_CANCEL_RE = re.compile(
     r"shouldn['’]t|should\s+not|don['’]t\s+want\s+to|do\s+not\s+want\s+to|are\s+not\s+going\s+to|"
     r"aren['’]t\s+going\s+to|don['’]t|do\s+not|never|no\s+longer)|"
     r"let['’]s\s+not|please\s+(?:don['’]t|do\s+not)|don['’]t|do\s+not|never|no\s+longer)\s+use|"
-    r"(?:(?:we|i|let['’]s|please)\s+)?stop(?:ped)?\s+using)\s+([^\n,;!?]{2,140})$"
+    r"(?:(?:(?:we|i)\s+(?:are|am)|we['’]re|i['’]m)\s+)?no\s+longer\s+using|"
+    rf"{_CANCEL_OPENING}stop(?:ped|ping)?\s+using)"
+    r"\s+([^\n,;!?]{2,140})$"
 )
 _REVERT_TO_RE = re.compile(
     rf"(?i)^(?:(?:we|i|let['’]s|please)\s+)?revert(?:ed|ing)?\s+(?:back\s+)?to\s+({_VAL_ATOM})$"
@@ -646,8 +651,10 @@ def _extract_turn_decisions(
         c = raw_clause.strip(" .,;:")
         if not c:
             return ""
-        # Strip trailing reasons ('because ...', 'since ...', 'so that ...'), contrastive ', not X',
-        # and temporal tails ('until Friday', 'for now', 'anymore') before matching.
+        # Strip short conversational lead-ins ('Actually,', 'Ok,', 'So,'), trailing reasons
+        # ('because ...', 'since ...', 'so that ...'), contrastive ', not X', and temporal tails
+        # ('until Friday', 'for now', 'anymore') before matching.
+        c = _LEAD_IN_PREFIX_RE.sub("", c).strip(" .,;:")
         c = _REASON_TAIL_RE.sub("", c).strip(" .,;:")
         c = _CONTRAST_NOT_TAIL_RE.sub("", c).strip(" .,;:")
         c = _TIME_TAIL_RE.sub("", c).strip(" .,;:")
@@ -1538,10 +1545,10 @@ class DreamConsolidationRuntime:
     def _collect_explicit_topic_directives(
         self,
         user_text: str,
-    ) -> list[tuple[Literal["merge", "rename"], str, str, str]]:
-        """Parse explicit 'merge topic <old> into <new>' / 'rename topic <old> to <new>' directives."""
+    ) -> list[tuple[str, str]]:
+        """Parse explicit 'merge topic <old> into <new>' directives."""
 
-        directives: list[tuple[Literal["merge", "rename"], str, str, str]] = []
+        directives: list[tuple[str, str]] = []
         for raw_sentence in _SENTENCE_BREAK_RE.split(user_text):
             sent = raw_sentence.strip(" .,;:")
             if not sent or sent.endswith("?") or _CONDITIONAL_START_RE.match(sent) or _CONDITIONAL_TAIL_RE.search(sent):
@@ -1549,21 +1556,15 @@ class DreamConsolidationRuntime:
             m = _EXPLICIT_TOPIC_MERGE_RE.match(sent)
             if not m:
                 continue
-            if m.group(1) and m.group(2):
-                kind: Literal["merge", "rename"] = "merge"
-                raw_src = m.group(1).strip(" .,;:'\"")
-                raw_dst = m.group(2).strip(" .,;:'\"")
-            else:
-                kind = "rename"
-                raw_src = str(m.group(3) or "").strip(" .,;:'\"")
-                raw_dst = str(m.group(4) or "").strip(" .,;:'\"")
+            raw_src = m.group(1).strip(" .,;:'\"")
+            raw_dst = m.group(2).strip(" .,;:'\"")
             src_slug = normalize_dream_slug(raw_src, fallback="")
             dst_slug = normalize_dream_slug(raw_dst, fallback="")
             if not src_slug or not dst_slug or src_slug == dst_slug:
                 continue
             if _contains_redacted_marker(raw_src) or _contains_redacted_marker(raw_dst):
                 continue
-            directives.append((kind, src_slug, raw_dst, dst_slug))
+            directives.append((src_slug, dst_slug))
         return directives
 
     def _apply_explicit_topic_directives(
@@ -1572,13 +1573,13 @@ class DreamConsolidationRuntime:
         team_id: str,
         owner_scope_key: str,
         conversation_id: str,
-        directives: Sequence[tuple[Literal["merge", "rename"], str, str, str]],
+        directives: Sequence[tuple[str, str]],
         now_utc: str,
     ) -> int:
-        """Apply collected untainted merge/rename directives in turn order AFTER batch segments commit."""
+        """Apply collected untainted merge directives in turn order before marking their turns consolidated."""
 
         merged_count = 0
-        for kind, src_slug, raw_dst, dst_slug in directives:
+        for src_slug, dst_slug in directives:
             topics = self._repo.list_topics(
                 team_id=team_id,
                 owner_scope_key=owner_scope_key,
@@ -1606,49 +1607,21 @@ class DreamConsolidationRuntime:
 
             src_topic = _lookup(src_slug)
             dst_topic = _lookup(dst_slug)
-            if src_topic is None:
+            if src_topic is None or dst_topic is None or src_topic.topic_id == dst_topic.topic_id:
                 self._logger.info(
-                    "event=dream_topic_directive_source_not_found kind=%s team_id=%s conversation_id=%s",
-                    kind,
+                    "event=dream_topic_merge_target_not_found team_id=%s conversation_id=%s",
                     team_id,
                     conversation_id,
                 )
                 continue
-            if kind == "merge":
-                if dst_topic is None or src_topic.topic_id == dst_topic.topic_id:
-                    self._logger.info(
-                        "event=dream_topic_merge_target_not_found team_id=%s conversation_id=%s",
-                        team_id,
-                        conversation_id,
-                    )
-                    continue
-                self._repo.merge_topics(
-                    team_id=team_id,
-                    owner_scope_key=owner_scope_key,
-                    source_topic_id=src_topic.topic_id,
-                    target_topic_id=dst_topic.topic_id,
-                    now_utc=now_utc,
-                )
-                merged_count += 1
-            else:
-                if dst_topic is not None and dst_topic.topic_id != src_topic.topic_id:
-                    self._repo.merge_topics(
-                        team_id=team_id,
-                        owner_scope_key=owner_scope_key,
-                        source_topic_id=src_topic.topic_id,
-                        target_topic_id=dst_topic.topic_id,
-                        now_utc=now_utc,
-                    )
-                    merged_count += 1
-                else:
-                    self._repo.rename_topic(
-                        team_id=team_id,
-                        owner_scope_key=owner_scope_key,
-                        topic_id=src_topic.topic_id,
-                        new_title=raw_dst,
-                        new_slug=dst_slug,
-                        now_utc=now_utc,
-                    )
+            self._repo.merge_topics(
+                team_id=team_id,
+                owner_scope_key=owner_scope_key,
+                source_topic_id=src_topic.topic_id,
+                target_topic_id=dst_topic.topic_id,
+                now_utc=now_utc,
+            )
+            merged_count += 1
         return merged_count
 
     def consolidate_owner(
@@ -1841,374 +1814,391 @@ class DreamConsolidationRuntime:
                         batch_turns=eligible_turns,
                     )
 
-                    # Collect explicit merge/rename directives strictly from UNTAINTED turns in turn order,
-                    # to be applied AFTER this batch's segments commit.
-                    pending_directives: list[tuple[Literal["merge", "rename"], str, str, str]] = []
+                    # Collect explicit merge directives strictly from UNTAINTED turns in turn order.
+                    # Non-directive turns commit first so same-batch topics exist; then directives
+                    # execute unconditionally BEFORE directive turns are marked consolidated so a
+                    # slow commit or transient merge error retries cleanly on the next sweep.
+                    pending_directives: list[tuple[str, str]] = []
+                    non_directive_turns: list[dict[str, Any]] = []
+                    directive_turns: list[dict[str, Any]] = []
                     for turn in substantive_turns:
                         t_idx = int(turn.get("turn_index") or 0)
                         t_tainted, _t_src = _is_turn_tainted(turn, earliest_tainted_turn=earliest_tainted)
-                        if not t_tainted:
-                            pending_directives.extend(self._collect_explicit_topic_directives(cleaned_texts[t_idx]))
-
-                    # Stage 2: Group interleaved substantive turns into non-contiguous topic segments.
-                    seg_turns_by_key: dict[str, list[dict[str, Any]]] = {}
-                    seg_title_by_key: dict[str, str] = {}
-                    seg_explicit_by_key: dict[str, bool] = {}
-                    seg_tokens_by_key: dict[str, set[str]] = {}
-                    seg_tags_by_key: dict[str, list[str]] = {}
-
-                    for turn in substantive_turns:
-                        t_idx = int(turn.get("turn_index") or 0)
-                        user_text = cleaned_texts[t_idx]
-                        t_tags = turn_tags_map.get(t_idx, [])
-                        skey, stitle, is_explicit = _resolve_turn_segment_key(
-                            turn=turn,
-                            user_text=user_text,
-                            turn_tags=t_tags,
-                            checkpoint=checkpoint,
-                            open_segments=seg_tokens_by_key,
-                            ranker=self._ranker,
-                            team_id=clean_team,
-                            owner_scope_key=clean_owner,
-                            thread=thread,
-                            thread_tags=thread_tags,
+                        t_dirs = (
+                            self._collect_explicit_topic_directives(cleaned_texts[t_idx])
+                            if not t_tainted
+                            else []
                         )
-                        seg_turns_by_key.setdefault(skey, []).append(turn)
-                        seg_title_by_key.setdefault(skey, stitle)
-                        seg_explicit_by_key[skey] = seg_explicit_by_key.get(skey, False) or is_explicit
-                        seg_tokens_by_key.setdefault(skey, set()).update(tokenize_dream_text(f"{stitle} {user_text}"))
-                        for tag in t_tags:
-                            clean_t = redact_dream_text(str(tag)).strip()
-                            if clean_t and not _contains_redacted_marker(clean_t) and clean_t.casefold() not in _GENERIC_TAGS:
-                                seg_tags_by_key.setdefault(skey, [])
-                                if clean_t not in seg_tags_by_key[skey]:
-                                    seg_tags_by_key[skey].append(clean_t)
+                        if t_dirs:
+                            pending_directives.extend(t_dirs)
+                            directive_turns.append(turn)
+                        else:
+                            non_directive_turns.append(turn)
 
-                    # Process each topic segment through Stages 2 (decisions/Gate-1), 3 (synthesis/cues), and 4 (atomic commit).
-                    for skey in sorted(seg_turns_by_key):
-                        if time.monotonic() >= deadline:
-                            truncated = True
-                            break
-                        sturns = seg_turns_by_key[skey]
-                        stitle = seg_title_by_key[skey]
-                        s_explicit = seg_explicit_by_key.get(skey, False)
-                        stags = tuple(seg_tags_by_key.get(skey, ()))
-                        turn_indices = tuple(sorted(int(t["turn_index"]) for t in sturns))
+                    def _segment_and_commit_turns(
+                        batch: Sequence[dict[str, Any]],
+                        *,
+                        honor_deadline: bool,
+                    ) -> None:
+                        nonlocal truncated, topics_merged, commit_conflicts, turns_processed
+                        nonlocal episodes_committed, topics_created, topics_updated, topics_resynthesized
+                        nonlocal cues_recorded, decisions_recorded, used_own_model, skipped_team_for_own
 
-                        # Determine monotonic taint across all turns in this segment.
-                        seg_tainted = False
-                        seg_taint_sources: list[str] = []
-                        for turn in sturns:
-                            t_tainted, t_sources = _is_turn_tainted(turn, earliest_tainted_turn=earliest_tainted)
-                            if t_tainted:
-                                seg_tainted = True
-                                for src in t_sources:
-                                    if src not in seg_taint_sources:
-                                        seg_taint_sources.append(src)
+                        seg_turns_by_key: dict[str, list[dict[str, Any]]] = {}
+                        seg_title_by_key: dict[str, str] = {}
+                        seg_explicit_by_key: dict[str, bool] = {}
+                        seg_tokens_by_key: dict[str, set[str]] = {}
+                        seg_tags_by_key: dict[str, list[str]] = {}
 
-                        # Apply alias-driven merge rule before resolving the target topic.
-                        merged_target, did_merge = self._maybe_merge_aliased_topic(
-                            team_id=clean_team,
-                            owner_scope_key=clean_owner,
-                            topic_slug=skey,
-                            now_utc=ts,
-                        )
-                        if did_merge:
-                            topics_merged += 1
-
-                        # Resolve existing topic BEFORE extracting decisions so retractions match stored active decisions.
-                        pre_segment = ExtractedDreamSegment(
-                            topic_key=skey,
-                            title=stitle,
-                            turn_indices=turn_indices,
-                            episode_summary=" ".join(cleaned_texts[int(t["turn_index"])][:120] for t in sturns[:3]),
-                            tags=stags,
-                            merge_into_topic_id=merged_target.topic_id if merged_target is not None else None,
-                        )
-                        observed_ver_rec = self._repo.get_index_version(
-                            team_id=clean_team,
-                            owner_scope_key=clean_owner,
-                        )
-                        observed_token = observed_ver_rec.token if observed_ver_rec is not None else ("", 0)
-                        existing_topic = self._resolve_target_topic(
-                            team_id=clean_team,
-                            owner_scope_key=clean_owner,
-                            segment=pre_segment,
-                            explicit_heading=s_explicit,
-                        )
-
-                        active_by_key: dict[str, str] = {}
-                        known_by_key: dict[str, set[str]] = {}
-                        if existing_topic is not None:
-                            all_prior_decs: Sequence[DreamDecisionRecord] = self._repo.list_decisions(
+                        for turn in batch:
+                            t_idx = int(turn.get("turn_index") or 0)
+                            user_text = cleaned_texts[t_idx]
+                            t_tags = turn_tags_map.get(t_idx, [])
+                            skey, stitle, is_explicit = _resolve_turn_segment_key(
+                                turn=turn,
+                                user_text=user_text,
+                                turn_tags=t_tags,
+                                checkpoint=checkpoint,
+                                open_segments=seg_tokens_by_key,
+                                ranker=self._ranker,
                                 team_id=clean_team,
                                 owner_scope_key=clean_owner,
-                                topic_id=existing_topic.topic_id,
-                                statement_kinds=("assert",),
+                                thread=thread,
+                                thread_tags=thread_tags,
                             )
-                            for pdec in all_prior_decs:
-                                known_by_key.setdefault(pdec.decision_key, set()).update(
-                                    _content_tokens(f"{pdec.decision_key} {pdec.decision_text}")
-                                )
-                                if pdec.status == "active":
-                                    active_by_key[pdec.decision_key] = pdec.decision_text
+                            seg_turns_by_key.setdefault(skey, []).append(turn)
+                            seg_title_by_key.setdefault(skey, stitle)
+                            seg_explicit_by_key[skey] = seg_explicit_by_key.get(skey, False) or is_explicit
+                            seg_tokens_by_key.setdefault(skey, set()).update(tokenize_dream_text(f"{stitle} {user_text}"))
+                            for tag in t_tags:
+                                clean_t = redact_dream_text(str(tag)).strip()
+                                if (
+                                    clean_t
+                                    and not _contains_redacted_marker(clean_t)
+                                    and clean_t.casefold() not in _GENERIC_TAGS
+                                ):
+                                    seg_tags_by_key.setdefault(skey, [])
+                                    if clean_t not in seg_tags_by_key[skey]:
+                                        seg_tags_by_key[skey].append(clean_t)
 
-                        # Extract decisions, open loops, and Gate-1 verified citations.
-                        extracted_decisions: list[ExtractedDecision] = []
-                        extracted_loops: list[str] = []
-                        for turn in sturns:
-                            t_idx = int(turn["turn_index"])
-                            user_text = cleaned_texts[t_idx]
-                            vf = str(turn.get("created_at") or "").strip() or None
-                            extracted_decisions.extend(
-                                _extract_turn_decisions(
-                                    conversation_id=cid,
-                                    turn_index=t_idx,
-                                    user_text=user_text,
-                                    valid_from_utc=vf,
-                                    active_by_key=active_by_key,
-                                    known_by_key=known_by_key,
-                                )
+                        for skey in sorted(seg_turns_by_key):
+                            if honor_deadline and time.monotonic() >= deadline:
+                                truncated = True
+                                break
+                            sturns = seg_turns_by_key[skey]
+                            stitle = seg_title_by_key[skey]
+                            s_explicit = seg_explicit_by_key.get(skey, False)
+                            stags = tuple(seg_tags_by_key.get(skey, ()))
+                            turn_indices = tuple(sorted(int(t["turn_index"]) for t in sturns))
+
+                            seg_tainted = False
+                            seg_taint_sources: list[str] = []
+                            for turn in sturns:
+                                t_tainted, t_sources = _is_turn_tainted(turn, earliest_tainted_turn=earliest_tainted)
+                                if t_tainted:
+                                    seg_tainted = True
+                                    for src in t_sources:
+                                        if src not in seg_taint_sources:
+                                            seg_taint_sources.append(src)
+
+                            merged_target, did_merge = self._maybe_merge_aliased_topic(
+                                team_id=clean_team,
+                                owner_scope_key=clean_owner,
+                                topic_slug=skey,
+                                now_utc=ts,
                             )
-                            for loop in _extract_open_loops(user_text):
-                                if loop not in extracted_loops:
-                                    extracted_loops.append(loop)
+                            if did_merge:
+                                topics_merged += 1
 
-                        # Also import compacted checkpoint decisions whose turn_index is explicitly in this segment.
-                        if checkpoint is not None:
-                            for ck_key, ck_state in checkpoint.topics.items():
-                                if normalize_dream_slug(ck_key) != skey:
-                                    continue
-                                for ck_dec in ck_state.decisions:
-                                    if ck_dec.turn_index is None:
-                                        continue
-                                    ck_turn_idx = int(ck_dec.turn_index)
-                                    if ck_turn_idx not in turn_indices:
-                                        continue
-                                    clean_ck_key = redact_dream_text(str(ck_dec.key or "")).strip()
-                                    clean_ck_val = redact_dream_text(str(ck_dec.value or "")).strip()
-                                    if (
-                                        not clean_ck_key
-                                        or _is_secret_decision_key(clean_ck_key)
-                                        or _contains_redacted_marker(clean_ck_key)
-                                        or _contains_redacted_marker(clean_ck_val)
-                                    ):
-                                        continue
-                                    ck_dkey = normalize_dream_slug(clean_ck_key, fallback="decision")
-                                    ck_dtext = f"{clean_ck_key}: {clean_ck_val}".strip(": ")
-                                    if not any(
-                                        d.source_turn_index == ck_turn_idx and d.decision_key == ck_dkey
-                                        for d in extracted_decisions
-                                    ):
-                                        extracted_decisions.append(
-                                            ExtractedDecision(
-                                                decision_key=ck_dkey,
-                                                decision_text=ck_dtext,
-                                                action="active",
-                                                source_conversation_id=cid,
-                                                source_turn_index=ck_turn_idx,
-                                            )
-                                        )
+                            pre_segment = ExtractedDreamSegment(
+                                topic_key=skey,
+                                title=stitle,
+                                turn_indices=turn_indices,
+                                episode_summary=" ".join(cleaned_texts[int(t["turn_index"])][:120] for t in sturns[:3]),
+                                tags=stags,
+                                merge_into_topic_id=merged_target.topic_id if merged_target is not None else None,
+                            )
+                            observed_ver_rec = self._repo.get_index_version(
+                                team_id=clean_team,
+                                owner_scope_key=clean_owner,
+                            )
+                            observed_token = observed_ver_rec.token if observed_ver_rec is not None else ("", 0)
+                            existing_topic = self._resolve_target_topic(
+                                team_id=clean_team,
+                                owner_scope_key=clean_owner,
+                                segment=pre_segment,
+                                explicit_heading=s_explicit,
+                            )
 
-                        raw_cites = _extract_raw_citations(cid, sturns, cleaned_texts=cleaned_texts)
-                        verified_cites = verify_segment_citations_gate1(
-                            raw_cites,
-                            conversation_id=cid,
-                            authoritative_turn_indices=authoritative_turn_indices,
-                            authoritative_artifact_paths=authoritative_artifacts,
-                            valid_objective_ids=valid_objs,
-                            valid_kb_refs=valid_kbs,
-                            valid_schedule_ids=valid_scheds,
-                        )
-                        ep_summary = _build_deterministic_episode_summary(
-                            title=stitle,
-                            turns=sturns,
-                            tainted=seg_tainted,
-                            decisions=extracted_decisions,
-                            cleaned_texts=cleaned_texts,
-                        )
-
-                        # Stage 3: Flag-gated non-rolling summary rebuild (flags OR every K=5 touches).
-                        rebuilt_summary_text: Optional[str] = None
-                        did_resynthesize = False
-                        existing_loops = set(existing_topic.open_loops) if existing_topic is not None else set()
-                        open_loops_changed = bool(set(extracted_loops) - existing_loops)
-                        needs_rebuild = (
-                            existing_topic is None
-                            or existing_topic.needs_resynthesis
-                            or not existing_topic.summary_text.strip()
-                            or bool(extracted_decisions)
-                            or open_loops_changed
-                            or (existing_topic.touches_since_synthesis + 1) >= self._resynth_k
-                        )
-                        if needs_rebuild:
-                            prior_ep_summaries: list[str] = []
+                            active_by_key: dict[str, str] = {}
+                            known_by_key: dict[str, set[str]] = {}
                             if existing_topic is not None:
-                                prior_eps = self._repo.list_episodes(
+                                all_prior_decs: Sequence[DreamDecisionRecord] = self._repo.list_decisions(
                                     team_id=clean_team,
                                     owner_scope_key=clean_owner,
                                     topic_id=existing_topic.topic_id,
-                                    limit=200,
+                                    statement_kinds=("assert",),
                                 )
-                                prior_ep_summaries = [ep.episode_summary for ep in prior_eps if ep.episode_summary.strip()]
-                            all_ep_summaries = [*prior_ep_summaries, ep_summary]
-                            active_dec_texts = list(active_by_key.values())
-                            rebuilt_summary_text, u_own, s_team = self._synthesize_nonrolling_summary(
-                                team_id=clean_team,
-                                owner_scope_key=clean_owner,
-                                title=existing_topic.title if existing_topic is not None else stitle,
-                                episode_summaries=all_ep_summaries,
-                                active_decisions=active_dec_texts,
-                                allow_llm_synthesis=allow_llm_synthesis,
-                            )
-                            used_own_model = used_own_model or u_own
-                            skipped_team_for_own = skipped_team_for_own or s_team
-                            did_resynthesize = existing_topic is not None
+                                for pdec in all_prior_decs:
+                                    known_by_key.setdefault(pdec.decision_key, set()).update(
+                                        _content_tokens(f"{pdec.decision_key} {pdec.decision_text}")
+                                    )
+                                    if pdec.status == "active":
+                                        active_by_key[pdec.decision_key] = pdec.decision_text
 
-                        # Optional card embedding (also re-embeds topics whose embedding was cleared by cleanup/merge).
-                        card_emb: Any = ...
-                        card_scale: Any = ...
-                        card_dim: Any = ...
-                        needs_embed = (
-                            self._embedder is not None
-                            and (
-                                existing_topic is None
-                                or did_resynthesize
-                                or existing_topic.card_embedding is None
-                            )
-                        )
-                        if needs_embed:
-                            card_emb, card_scale, card_dim = self._maybe_embed_card(
-                                title=existing_topic.title if existing_topic is not None else stitle,
-                                summary_text=(
-                                    rebuilt_summary_text
-                                    if rebuilt_summary_text is not None
-                                    else (existing_topic.summary_text if existing_topic is not None else ep_summary)
-                                ),
-                                tags=tuple(sorted(set(stags) | set(existing_topic.tags if existing_topic else ()))),
-                                active_decisions=list(active_by_key.values()),
-                            )
-
-                        # Closed-loop word-only cue harvesting (strictly untainted user-authored text only).
-                        cues_to_commit: list[DreamCueInput] = []
-                        if not seg_tainted:
-                            owner_df = self._ranker.get_owner_term_doc_freq(
-                                team_id=clean_team,
-                                owner_scope_key=clean_owner,
-                            )
-                            existing_tokens = (
-                                existing_topic.pretokenized_text.split()
-                                if existing_topic is not None and existing_topic.pretokenized_text
-                                else tokenize_dream_text(f"{stitle} {' '.join(stags)}")
-                            )
-                            cue_origin = "confirmed" if existing_topic is not None else "dream"
+                            extracted_decisions: list[ExtractedDecision] = []
+                            extracted_loops: list[str] = []
                             for turn in sturns:
                                 t_idx = int(turn["turn_index"])
-                                harvested = harvest_word_cues(
-                                    cleaned_texts[t_idx],
-                                    source_conversation_id=cid,
-                                    source_turn_index=t_idx,
-                                    origin=cue_origin,
-                                    external_content_tainted=False,
-                                    existing_topic_tokens=existing_tokens,
-                                    owner_term_doc_freq=owner_df,
-                                    max_cues=6,
+                                user_text = cleaned_texts[t_idx]
+                                vf = str(turn.get("created_at") or "").strip() or None
+                                extracted_decisions.extend(
+                                    _extract_turn_decisions(
+                                        conversation_id=cid,
+                                        turn_index=t_idx,
+                                        user_text=user_text,
+                                        valid_from_utc=vf,
+                                        active_by_key=active_by_key,
+                                        known_by_key=known_by_key,
+                                    )
                                 )
-                                cues_to_commit.extend(harvested)
+                                for loop in _extract_open_loops(user_text):
+                                    if loop not in extracted_loops:
+                                        extracted_loops.append(loop)
 
-                        # Convert decisions into repository mutations.
-                        dec_mutations = [
-                            DreamDecisionMutation(
-                                decision_key=d.decision_key,
-                                decision_text=d.decision_text,
-                                action=d.action,
-                                retraction_reason=d.retraction_reason,
-                                target_decision_text=d.target_decision_text,
-                                source_conversation_id=d.source_conversation_id,
-                                source_turn_index=d.source_turn_index,
+                            if checkpoint is not None:
+                                for ck_key, ck_state in checkpoint.topics.items():
+                                    if normalize_dream_slug(ck_key) != skey:
+                                        continue
+                                    for ck_dec in ck_state.decisions:
+                                        if ck_dec.turn_index is None:
+                                            continue
+                                        ck_turn_idx = int(ck_dec.turn_index)
+                                        if ck_turn_idx not in turn_indices:
+                                            continue
+                                        clean_ck_key = redact_dream_text(str(ck_dec.key or "")).strip()
+                                        clean_ck_val = redact_dream_text(str(ck_dec.value or "")).strip()
+                                        if (
+                                            not clean_ck_key
+                                            or _is_secret_decision_key(clean_ck_key)
+                                            or _contains_redacted_marker(clean_ck_key)
+                                            or _contains_redacted_marker(clean_ck_val)
+                                        ):
+                                            continue
+                                        ck_dkey = normalize_dream_slug(clean_ck_key, fallback="decision")
+                                        ck_dtext = f"{clean_ck_key}: {clean_ck_val}".strip(": ")
+                                        if not any(
+                                            d.source_turn_index == ck_turn_idx and d.decision_key == ck_dkey
+                                            for d in extracted_decisions
+                                        ):
+                                            extracted_decisions.append(
+                                                ExtractedDecision(
+                                                    decision_key=ck_dkey,
+                                                    decision_text=ck_dtext,
+                                                    action="active",
+                                                    source_conversation_id=cid,
+                                                    source_turn_index=ck_turn_idx,
+                                                )
+                                            )
+
+                            raw_cites = _extract_raw_citations(cid, sturns, cleaned_texts=cleaned_texts)
+                            verified_cites = verify_segment_citations_gate1(
+                                raw_cites,
+                                conversation_id=cid,
+                                authoritative_turn_indices=authoritative_turn_indices,
+                                authoritative_artifact_paths=authoritative_artifacts,
+                                valid_objective_ids=valid_objs,
+                                valid_kb_refs=valid_kbs,
+                                valid_schedule_ids=valid_scheds,
+                            )
+                            ep_summary = _build_deterministic_episode_summary(
+                                title=stitle,
+                                turns=sturns,
+                                tainted=seg_tainted,
+                                decisions=extracted_decisions,
+                                cleaned_texts=cleaned_texts,
+                            )
+
+                            rebuilt_summary_text: Optional[str] = None
+                            did_resynthesize = False
+                            existing_loops = set(existing_topic.open_loops) if existing_topic is not None else set()
+                            open_loops_changed = bool(set(extracted_loops) - existing_loops)
+                            needs_rebuild = (
+                                existing_topic is None
+                                or existing_topic.needs_resynthesis
+                                or not existing_topic.summary_text.strip()
+                                or bool(extracted_decisions)
+                                or open_loops_changed
+                                or (existing_topic.touches_since_synthesis + 1) >= self._resynth_k
+                            )
+                            if needs_rebuild:
+                                prior_ep_summaries: list[str] = []
+                                if existing_topic is not None:
+                                    prior_eps = self._repo.list_episodes(
+                                        team_id=clean_team,
+                                        owner_scope_key=clean_owner,
+                                        topic_id=existing_topic.topic_id,
+                                        limit=200,
+                                    )
+                                    prior_ep_summaries = [
+                                        ep.episode_summary for ep in prior_eps if ep.episode_summary.strip()
+                                    ]
+                                all_ep_summaries = [*prior_ep_summaries, ep_summary]
+                                active_dec_texts = list(active_by_key.values())
+                                rebuilt_summary_text, u_own, s_team = self._synthesize_nonrolling_summary(
+                                    team_id=clean_team,
+                                    owner_scope_key=clean_owner,
+                                    title=existing_topic.title if existing_topic is not None else stitle,
+                                    episode_summaries=all_ep_summaries,
+                                    active_decisions=active_dec_texts,
+                                    allow_llm_synthesis=allow_llm_synthesis,
+                                )
+                                used_own_model = used_own_model or u_own
+                                skipped_team_for_own = skipped_team_for_own or s_team
+                                did_resynthesize = existing_topic is not None
+
+                            card_emb: Any = ...
+                            card_scale: Any = ...
+                            card_dim: Any = ...
+                            needs_embed = (
+                                self._embedder is not None
+                                and (
+                                    existing_topic is None
+                                    or did_resynthesize
+                                    or existing_topic.card_embedding is None
+                                )
+                            )
+                            if needs_embed:
+                                card_emb, card_scale, card_dim = self._maybe_embed_card(
+                                    title=existing_topic.title if existing_topic is not None else stitle,
+                                    summary_text=(
+                                        rebuilt_summary_text
+                                        if rebuilt_summary_text is not None
+                                        else (existing_topic.summary_text if existing_topic is not None else ep_summary)
+                                    ),
+                                    tags=tuple(sorted(set(stags) | set(existing_topic.tags if existing_topic else ()))),
+                                    active_decisions=list(active_by_key.values()),
+                                )
+
+                            cues_to_commit: list[DreamCueInput] = []
+                            if not seg_tainted:
+                                owner_df = self._ranker.get_owner_term_doc_freq(
+                                    team_id=clean_team,
+                                    owner_scope_key=clean_owner,
+                                )
+                                existing_tokens = (
+                                    existing_topic.pretokenized_text.split()
+                                    if existing_topic is not None and existing_topic.pretokenized_text
+                                    else tokenize_dream_text(f"{stitle} {' '.join(stags)}")
+                                )
+                                cue_origin = "confirmed" if existing_topic is not None else "dream"
+                                for turn in sturns:
+                                    t_idx = int(turn["turn_index"])
+                                    harvested = harvest_word_cues(
+                                        cleaned_texts[t_idx],
+                                        source_conversation_id=cid,
+                                        source_turn_index=t_idx,
+                                        origin=cue_origin,
+                                        external_content_tainted=False,
+                                        existing_topic_tokens=existing_tokens,
+                                        owner_term_doc_freq=owner_df,
+                                        max_cues=6,
+                                    )
+                                    cues_to_commit.extend(harvested)
+
+                            dec_mutations = [
+                                DreamDecisionMutation(
+                                    decision_key=d.decision_key,
+                                    decision_text=d.decision_text,
+                                    action=d.action,
+                                    retraction_reason=d.retraction_reason,
+                                    target_decision_text=d.target_decision_text,
+                                    source_conversation_id=d.source_conversation_id,
+                                    source_turn_index=d.source_turn_index,
+                                    external_content_tainted=seg_tainted,
+                                    taint_sources=tuple(seg_taint_sources) if seg_tainted else (),
+                                    valid_from_utc=d.valid_from_utc,
+                                )
+                                for d in extracted_decisions
+                            ]
+
+                            linked_records: dict[str, list[str]] = {"conversation_ids": [cid]}
+                            if verified_cites.artifact_paths:
+                                linked_records["artifact_ids"] = list(verified_cites.artifact_paths)
+                            if verified_cites.objective_ids:
+                                linked_records["objective_ids"] = list(verified_cites.objective_ids)
+                            if verified_cites.kb_page_refs:
+                                linked_records["kb_page_ids"] = list(verified_cites.kb_page_refs)
+                            if verified_cites.schedule_ids:
+                                linked_records["schedule_ids"] = list(verified_cites.schedule_ids)
+
+                            needs_ver_guard = (rebuilt_summary_text is not None) or (card_emb is not ...)
+                            commit_res = self._repo.commit_episode_with_turn_guards(
+                                team_id=clean_team,
+                                owner_scope_key=clean_owner,
+                                conversation_id=cid,
+                                turn_indices=turn_indices,
+                                topic_id=existing_topic.topic_id if existing_topic is not None else None,
+                                create_title=stitle if existing_topic is None else None,
+                                create_slug=skey if existing_topic is None else None,
+                                episode_title=stitle,
+                                episode_summary=ep_summary,
+                                open_loops=extracted_loops,
+                                tags=stags,
+                                citations={
+                                    "conversation_ids": list(verified_cites.conversation_ids),
+                                    "turn_indices": list(verified_cites.turn_indices),
+                                    "artifact_paths": list(verified_cites.artifact_paths),
+                                    "objective_ids": list(verified_cites.objective_ids),
+                                    "kb_page_refs": list(verified_cites.kb_page_refs),
+                                    "schedule_ids": list(verified_cites.schedule_ids),
+                                },
+                                linked_records=linked_records,
                                 external_content_tainted=seg_tainted,
-                                taint_sources=tuple(seg_taint_sources) if seg_tainted else (),
-                                valid_from_utc=d.valid_from_utc,
+                                taint_sources=tuple(seg_taint_sources),
+                                decisions=dec_mutations,
+                                cues=cues_to_commit,
+                                rebuilt_summary_text=rebuilt_summary_text,
+                                card_embedding=card_emb,
+                                card_embedding_scale=card_scale,
+                                card_embedding_dim=card_dim,
+                                expected_index_version=observed_token if needs_ver_guard else None,
+                                now_utc=ts,
                             )
-                            for d in extracted_decisions
-                        ]
+                            if not commit_res.committed:
+                                commit_conflicts += 1
+                                self._logger.info(
+                                    "event=dream_consolidation_commit_skipped conversation_id=%s reason=%s",
+                                    cid,
+                                    commit_res.reason,
+                                )
+                                continue
 
-                        linked_records: dict[str, list[str]] = {"conversation_ids": [cid]}
-                        if verified_cites.artifact_paths:
-                            linked_records["artifact_ids"] = list(verified_cites.artifact_paths)
-                        if verified_cites.objective_ids:
-                            linked_records["objective_ids"] = list(verified_cites.objective_ids)
-                        if verified_cites.kb_page_refs:
-                            linked_records["kb_page_ids"] = list(verified_cites.kb_page_refs)
-                        if verified_cites.schedule_ids:
-                            linked_records["schedule_ids"] = list(verified_cites.schedule_ids)
-
-                        # Stage 4: Single-transaction atomic turn-guarded commit.
-                        # Never record an alias from a ranking match alone; aliases come only from
-                        # explicit merges/renames (which preserve episode attribution cleanly).
-                        needs_ver_guard = (rebuilt_summary_text is not None) or (card_emb is not ...)
-                        commit_res = self._repo.commit_episode_with_turn_guards(
-                            team_id=clean_team,
-                            owner_scope_key=clean_owner,
-                            conversation_id=cid,
-                            turn_indices=turn_indices,
-                            topic_id=existing_topic.topic_id if existing_topic is not None else None,
-                            create_title=stitle if existing_topic is None else None,
-                            create_slug=skey if existing_topic is None else None,
-                            episode_title=stitle,
-                            episode_summary=ep_summary,
-                            open_loops=extracted_loops,
-                            tags=stags,
-                            citations={
-                                "conversation_ids": list(verified_cites.conversation_ids),
-                                "turn_indices": list(verified_cites.turn_indices),
-                                "artifact_paths": list(verified_cites.artifact_paths),
-                                "objective_ids": list(verified_cites.objective_ids),
-                                "kb_page_refs": list(verified_cites.kb_page_refs),
-                                "schedule_ids": list(verified_cites.schedule_ids),
-                            },
-                            linked_records=linked_records,
-                            external_content_tainted=seg_tainted,
-                            taint_sources=tuple(seg_taint_sources),
-                            decisions=dec_mutations,
-                            cues=cues_to_commit,
-                            rebuilt_summary_text=rebuilt_summary_text,
-                            card_embedding=card_emb,
-                            card_embedding_scale=card_scale,
-                            card_embedding_dim=card_dim,
-                            expected_index_version=observed_token if needs_ver_guard else None,
-                            now_utc=ts,
-                        )
-                        if not commit_res.committed:
-                            commit_conflicts += 1
-                            self._logger.info(
-                                "event=dream_consolidation_commit_skipped conversation_id=%s reason=%s",
-                                cid,
-                                commit_res.reason,
+                            turns_processed += len(turn_indices)
+                            episodes_committed += 1
+                            if existing_topic is None:
+                                topics_created += 1
+                            else:
+                                topics_updated += 1
+                            if did_resynthesize:
+                                topics_resynthesized += 1
+                            cues_recorded += commit_res.cue_count
+                            decisions_recorded += len(commit_res.decision_ids)
+                            breadcrumbs.append(
+                                {
+                                    "topic_id": commit_res.topic_id,
+                                    "episode_id": commit_res.episode_id,
+                                    "turn_indices": list(turn_indices),
+                                }
                             )
-                            continue
 
-                        turns_processed += len(turn_indices)
-                        episodes_committed += 1
-                        if existing_topic is None:
-                            topics_created += 1
-                        else:
-                            topics_updated += 1
-                        if did_resynthesize:
-                            topics_resynthesized += 1
-                        cues_recorded += commit_res.cue_count
-                        decisions_recorded += len(commit_res.decision_ids)
-                        breadcrumbs.append(
-                            {
-                                "topic_id": commit_res.topic_id,
-                                "episode_id": commit_res.episode_id,
-                                "turn_indices": list(turn_indices),
-                            }
-                        )
+                    # 1. Commit non-directive turns first (creating/updating topics referenced by merges).
+                    if non_directive_turns:
+                        _segment_and_commit_turns(non_directive_turns, honor_deadline=True)
 
-                    # Apply collected untainted explicit merge/rename directives AFTER the batch's
-                    # segments are committed so same-batch topics can be merged/renamed cleanly.
-                    if pending_directives and time.monotonic() < deadline:
+                    # 2. Apply untainted merge directives unconditionally (even if the time budget elapsed),
+                    # BEFORE marking directive_turns as consolidated so any error retries on the next sweep.
+                    if pending_directives:
                         topics_merged += self._apply_explicit_topic_directives(
                             team_id=clean_team,
                             owner_scope_key=clean_owner,
@@ -2216,6 +2206,8 @@ class DreamConsolidationRuntime:
                             directives=pending_directives,
                             now_utc=ts,
                         )
+                    if directive_turns:
+                        _segment_and_commit_turns(directive_turns, honor_deadline=False)
                 except Exception:
                     # One malformed conversation must never stop other conversations or starve the queue.
                     failed_cids.add(cid)

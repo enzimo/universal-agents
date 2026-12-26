@@ -69,15 +69,17 @@ _USE_AS_SECRET_RE = re.compile(
     r"(?i)\b(?:use|set|put|enter|type|try|with)[ \t]+['\"]?(\S+?)['\"]?[ \t]+as[ \t]+(?:(?:the|our|my|a|an)[ \t]+)?([A-Za-z][A-Za-z0-9_-]*(?:[ \t]+[A-Za-z][A-Za-z0-9_-]*)?)"
 )
 _COPULA_RE = re.compile(
-    r"(?i)^(?:[ \t]+(?:for|of|on)[ \t]+(?:(?:the|our|my|a|an)[ \t]+)?[A-Za-z0-9._-]+|[ \t]*\([^()\n]{1,32}\))?"
+    r"(?i)^(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
     r"[ \t]+(?:(?:is|was)[ \t]+now|(?:was[ \t]+)?changed[ \t]+to|(?:was[ \t]+)?set[ \t]+to|"
     r"(?:was[ \t]+)?updated[ \t]+to|should[ \t]+be|will[ \t]+be|must[ \t]+be|is|was|are|equals)"
     r"(?:[ \t]*[:=])?[ \t]*"
 )
 _SEP_AFTER_LABEL_RE = re.compile(
-    r"(?i)^['\"]?(?:[ \t]+(?:for|of|on)[ \t]+(?:(?:the|our|my|a|an)[ \t]+)?[A-Za-z0-9._-]+|[ \t]*\([^()\n]{1,32}\))?"
+    r"(?i)^['\"]?(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
     r"[ \t]*(?:=>|[:=>])[ \t]*"
 )
+_SECRET_PART_ENDINGS = ("password", "passwd", "passphrase", "passcode", "secret", "apikey")
+_STRICT_BARE_SECRET_LABELS = frozenset({"secret", "pass", "pin", "token", "pw"})
 _TWO_WORD_SECRET_PAIRS = frozenset(
     {
         ("api", "key"),
@@ -446,28 +448,47 @@ def _split_label_parts(label: str) -> list[str]:
     return parts
 
 
-def is_secret_key_name(key: str) -> bool:
-    """Return True if a key/identifier names a credential via whole-part matching (O(len(key))).
+def _normalize_label_part(part: str) -> str:
+    """Strip trailing digits and plural 's' (preserving 'pass' and short words)."""
 
-    Matches prefixed/suffixed credential keys (``DB_PASS``, ``DB_PASSWORD``, ``MYSQL_ROOT_PASSWORD``,
-    ``OPENAI_API_KEY``, ``client_secret``, ``pass``, ``pw``, ``pin``, ``passcode``, ``passphrase``)
-    while refusing ordinary words or metadata settings (``secretary``, ``passwordless``,
+    trimmed = part.rstrip("0123456789")
+    if len(trimmed) >= 4 and trimmed.endswith("s") and not trimmed.endswith("ss"):
+        return trimmed[:-1]
+    return trimmed
+
+
+def is_secret_key_name(key: str) -> bool:
+    """Return True if a key/identifier names a credential via whole-part and suffix matching (O(len(key))).
+
+    Matches prefixed/suffixed/joined/plural/numbered credential keys (``PGPASSWORD``, ``dbpassword``,
+    ``DB_PASS``, ``DB_PASSWORD``, ``MYSQL_ROOT_PASSWORD``, ``OPENAI_API_KEY``, ``client_secret``,
+    ``passwords``, ``secrets``, ``api_keys``, ``password1``, ``pass``, ``pw``, ``pin``, ``passcode``,
+    ``passphrase``) while refusing ordinary words or metadata settings (``secretary``, ``passwordless``,
     ``password_min_length``, ``max_token``, ``token_usage``, ``secret_santa``, ``secret_scanning``).
     """
 
-    parts = _split_label_parts(key)
-    if not parts:
+    raw_parts = _split_label_parts(key)
+    if not raw_parts:
         return False
-    if parts[-1] in _NON_SECRET_SUFFIX_WORDS:
+    if raw_parts[-1] in _NON_SECRET_SUFFIX_WORDS:
         return False
-    if len(parts) >= 2 and parts[-2] in {"min", "max"} and parts[-1] in {"length", "len", "size", "age", "days"}:
+    if len(raw_parts) >= 2 and raw_parts[-2] in {"min", "max"} and raw_parts[-1] in {"length", "len", "size", "age", "days"}:
         return False
-    # Adjacent two-part credential names (e.g. api_key, client_secret, access_key, auth_token, session_id).
+    parts = [_normalize_label_part(p) for p in raw_parts]
+    if not any(parts):
+        return False
+    # Adjacent two-part credential names (e.g. api_key, api_keys, client_secret, access_key, auth_token, session_id).
     for a, b in zip(parts, parts[1:]):
         if (a, b) in _TWO_WORD_SECRET_PAIRS:
             return True
     for idx, part in enumerate(parts):
+        if part in {"pass", "pin"}:
+            if idx == len(parts) - 1:
+                return True
+            continue
         if part in _SINGLE_PART_SECRET_WORDS:
+            return True
+        if any(part.endswith(ending) for ending in _SECRET_PART_ENDINGS):
             return True
         if part == "token":
             prev_part = parts[idx - 1] if idx > 0 else ""
@@ -647,7 +668,7 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
             i += 2 if consumed_next else 1
             continue
 
-        # Case 2: Copula phrase ('my password is swordfish', 'DB_PASSWORD was set to xyz').
+        # Case 2: Copula phrase ('my password is swordfish', "my password is 'two words'", 'DB_PASSWORD was set to xyz').
         cop_m = _COPULA_RE.match(rest)
         if cop_m:
             val_start = label_end + cop_m.end()
@@ -661,6 +682,21 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
                 out.append("[REDACTED]")
                 cursor = n
                 break
+            if line[val_start] in ("'", '"'):
+                q = line[val_start]
+                end_q = val_start + 1
+                while end_q < n:
+                    if line[end_q] == "\\" and end_q + 1 < n:
+                        end_q += 2
+                        continue
+                    if line[end_q] == q:
+                        end_q += 1
+                        break
+                    end_q += 1
+                out.append("[REDACTED]")
+                cursor = end_q
+                i += 2 if consumed_next else 1
+                continue
             val_end = val_start
             while val_end < n and not line[val_end].isspace() and line[val_end] not in (",", ";", "}", "]"):
                 val_end += 1
@@ -679,8 +715,10 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
                     val_end += 1
                 val_tok = line[val_start:val_end]
                 l_low = label_text.casefold()
-                # For bare 'secret <X>' require digit/symbol/high-entropy so 'Secret Santa' & 'Secret Scanning' stay.
-                strict_sym = l_low == "secret"
+                # For bare 'secret', 'pass', 'pin', 'token', 'pw' with no separator, require a digit,
+                # symbol, or random/high-entropy chunk so ordinary prose ('Tests pass locally',
+                # 'Please pass data', 'token refresh', 'pin postgres', 'pin numpy to 1.26') stays intact.
+                strict_sym = l_low in _STRICT_BARE_SECRET_LABELS
                 if _looks_like_bare_secret_value(val_tok, strict_symbol_or_digit=strict_sym):
                     out.append(line[cursor:label_start])
                     out.append("[REDACTED]")
@@ -721,7 +759,9 @@ def _line_has_secret_label(line: str) -> bool:
             ws_len = len(rest) - len(rest.lstrip(" \t"))
             if ws_len > 0:
                 val_tok = rest[ws_len:].split(None, 1)[0]
-                if _looks_like_bare_secret_value(val_tok, strict_symbol_or_digit=(w.casefold() == "secret")):
+                if _looks_like_bare_secret_value(
+                    val_tok, strict_symbol_or_digit=(w.casefold() in _STRICT_BARE_SECRET_LABELS)
+                ):
                     return True
             if not rest.strip():
                 return True

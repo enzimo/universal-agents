@@ -930,6 +930,16 @@ def test_ephemeral_chatter_and_specialist_turns_do_not_starve_queue_postgres(tmp
         ("Use MySQL for the database until Friday.", "Use MySQL for database", set(), 0),
         ("We decided not to use Postgres anymore.", None, set(), 1),
         ("Let's not use Postgres for the database.", None, set(), 1),
+        ("Let's drop Postgres.", None, set(), 1),
+        ("Please drop Postgres.", None, set(), 1),
+        ("Please cancel Postgres.", None, set(), 1),
+        ("We'll drop Postgres.", None, set(), 1),
+        ("We're going to drop Postgres.", None, set(), 1),
+        ("We've dropped Postgres.", None, set(), 1),
+        ("Actually, drop Postgres.", None, set(), 1),
+        ("Ok, drop Postgres.", None, set(), 1),
+        ("We are no longer using Postgres.", None, set(), 1),
+        ("We decided to stop using Postgres.", None, set(), 1),
     ],
 )
 def test_decision_extraction_table_driven_questions_negations_reverts_and_switches(
@@ -1020,6 +1030,16 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
         "xmlpw22",
         "sword/fish",
         "fishval77",
+        "pgpw111",
+        "dbpw222",
+        "pwlist333",
+        "seclist444",
+        "keylist555",
+        "pwone666",
+        "two777",
+        "words888",
+        "proddbpw999",
+        "toksec99",
     )
 
     _seed_raw_turns(
@@ -1045,7 +1065,13 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
                 "problem_text": (
                     "topic: Deploy Pipeline\n"
                     "DB_PASSWORD=swordfish1 MYSQL_ROOT_PASSWORD=rootpw77 OPENAI_API_KEY=abckeyplain\n"
-                    "DB_PASS=dbpass88\n"
+                    "DB_PASS=dbpass88 PGPASSWORD=pgpw111 psql -h db\n"
+                    "dbpassword=dbpw222 password1=pwone666\n"
+                    "passwords: pwlist333\n"
+                    "secrets: seclist444\n"
+                    "api_keys: keylist555\n"
+                    "my password is 'two777 words888'\n"
+                    "password for the prod database: proddbpw999\n"
                     "client_secret: plainsecret\n"
                     "passcode: 482193x\n"
                     "{\"password\": \"jsonpw99\", \"user\": \"alice\"}\n"
@@ -1060,7 +1086,7 @@ def test_secrets_redacted_across_all_dream_tables_including_multiline_labels(tmp
                     "Connect via postgres://admin:dbpass55@db.example/prod\n"
                     "Authorization: Bearer abcdefghij\n"
                     "curl -u bob:swordfish https://api.example.com\n"
-                    "token swordfish and use swordfish as the password\n"
+                    "token toksec99 and use swordfish as the password\n"
                     "passphrase: correct horse battery staple\n"
                     "-----BEGIN RSA PRIVATE KEY-----\n"
                     "MIIEpAIBAAKCAQEAsecretbody123\n"
@@ -1587,10 +1613,13 @@ def test_compound_changed_from_to_parses_each_parameter_cleanly(tmp_path: Path) 
     }
 
 
-def test_same_batch_merge_rename_taint_block_and_partial_cleanup_alias_durability(tmp_path: Path) -> None:
-    """Verify same-batch merge, rename to new slug, tainted merge block, and partial cleanup alias survival."""
+def test_same_batch_merge_taint_block_partial_cleanup_and_merge_resilience(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify same-batch merge, tainted merge block, partial cleanup alias durability, slow-commit resilience, and retry."""
 
-    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "merge_rename_lifecycle.db")
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "merge_lifecycle.db")
     runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
 
     # 1. Same-batch merge: topics created AND merged in ONE single conversation/pass!
@@ -1611,31 +1640,73 @@ def test_same_batch_merge_rename_taint_block_and_partial_cleanup_alias_durabilit
     active_a = {t.slug: t for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)}
     assert "beta-store" in active_a and "alpha-db" not in active_a
 
-    # 2. Rename to a brand-new slug/title updates slug + title and keeps old slug as an alias!
+    # 2. Merge resilience under expired time budget AND transient merge error retry!
+    import time as _time
+
     _seed_raw_turns(
         settings,
         art_dir,
-        person=ALICE,
-        conversation_id="conv_rename_new",
-        turns=[{"problem_text": "topic: Beta Store\nRename topic beta-store to orders-store."}],
+        person="dave_budget",
+        conversation_id="conv_dave_slow",
+        turns=[
+            {"problem_text": "topic: Old Cache\nOld cache metrics."},
+            {"problem_text": "topic: New Cache\nNew cache metrics."},
+            {"problem_text": "topic: New Cache\nMerge topic old-cache into new-cache."},
+        ],
         base_offset_hours=-30.0,
     )
-    runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(-25))
-    active_a2 = {t.slug: t for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)}
-    assert "orders-store" in active_a2 and "beta-store" not in active_a2
+    orig_commit = dream_repo.commit_episode_with_turn_guards
+    commit_calls = {"n": 0}
 
-    # Later turn headed 'topic: Beta Store' joins orders-store via the rename alias!
+    def _slow_commit(*args: Any, **kwargs: Any) -> Any:
+        commit_calls["n"] += 1
+        if commit_calls["n"] == 2:
+            _time.sleep(0.08)
+        return orig_commit(*args, **kwargs)
+
+    monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", _slow_commit)
+    r_slow = runtime.consolidate_owner(
+        team_id=TEAM, owner_scope_key="dave_budget", max_seconds=0.05, now_utc=_iso(-25)
+    )
+    monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", orig_commit)
+    assert r_slow.topics_merged == 1
+    dave_slugs = {t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key="dave_budget")}
+    assert "new-cache" in dave_slugs and "old-cache" not in dave_slugs
+
+    # Transient merge failure leaves the directive turn unmarked so the next sweep retries and merges!
     _seed_raw_turns(
         settings,
         art_dir,
-        person=ALICE,
-        conversation_id="conv_after_rename",
-        turns=[{"problem_text": "topic: Beta Store\nReview orders shard latency."}],
+        person="erin_retry",
+        conversation_id="conv_erin_retry",
+        turns=[
+            {"problem_text": "topic: Src Queue\nInitial queue notes."},
+            {"problem_text": "topic: Dst Queue\nTarget queue notes."},
+            {"problem_text": "topic: Dst Queue\nMerge topic src-queue into dst-queue."},
+        ],
         base_offset_hours=-20.0,
     )
-    r_after_ren = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(-15))
-    assert r_after_ren.topics_created == 0 and r_after_ren.episodes_committed == 1
-    assert set(t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)) == {"orders-store"}
+    orig_merge = dream_repo.merge_topics
+    merge_attempts = {"n": 0}
+
+    def _flaky_merge(*args: Any, **kwargs: Any) -> Any:
+        merge_attempts["n"] += 1
+        if merge_attempts["n"] == 1:
+            raise RuntimeError("transient db blip during merge")
+        return orig_merge(*args, **kwargs)
+
+    monkeypatch.setattr(dream_repo, "merge_topics", _flaky_merge)
+    r_fail = runtime.consolidate_owner(team_id=TEAM, owner_scope_key="erin_retry", now_utc=_iso(-15))
+    assert r_fail.topics_merged == 0
+    # Turn 3 (directive turn) MUST still be unmarked so the next sweep retries it!
+    t3 = conv_store.get_conversation_turns(conversation_id="conv_erin_retry", start_turn=3, limit=5)[0]
+    assert t3["dream_consolidated_at_utc"] is None
+
+    r_retry = runtime.consolidate_owner(team_id=TEAM, owner_scope_key="erin_retry", now_utc=_iso(-10))
+    monkeypatch.setattr(dream_repo, "merge_topics", orig_merge)
+    assert r_retry.topics_merged == 1
+    erin_slugs = {t.slug for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key="erin_retry")}
+    assert "dst-queue" in erin_slugs and "src-queue" not in erin_slugs
 
     # 3. Tainted turn containing 'Merge topic ...' MUST NOT merge topics!
     _seed_raw_turns(
@@ -1835,10 +1906,28 @@ def test_explicit_topic_heading_never_hijacked_by_bm25_and_ordinary_words_preser
             {
                 "problem_text": (
                     "topic: Secret Scanning\n"
-                    "The secretary is Bob. Secret Santa budget is 50. token usage was 5k.\n"
+                    "The secretary is Bob. Secret Santa budget is 50. token usage was 5k."
+                )
+            },
+            {
+                "problem_text": (
+                    "topic: Secret Scanning\n"
+                    "Tests pass locally and in staging. Please pass data between services."
+                )
+            },
+            {
+                "problem_text": (
+                    "topic: Secret Scanning\n"
+                    "Implement token refresh for the gateway. Pin numpy to 1.26."
+                )
+            },
+            {
+                "problem_text": (
+                    "topic: Secret Scanning\n"
+                    "We decided to pin postgres for the build.\n"
                     "Set max_token=4096 and password_min_length=12."
                 )
-            }
+            },
         ],
     )
     runtime.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, now_utc=_iso(0))
@@ -1848,6 +1937,10 @@ def test_explicit_topic_heading_never_hijacked_by_bm25_and_ordinary_words_preser
     assert "The secretary is Bob" in ss_topic.summary_text
     assert "Secret Santa budget is 50" in ss_topic.summary_text
     assert "token usage was 5k" in ss_topic.summary_text
+    assert "Tests pass locally and in staging" in ss_topic.summary_text
+    assert "Please pass data between services" in ss_topic.summary_text
+    assert "Implement token refresh for the gateway" in ss_topic.summary_text
+    assert "Pin numpy to 1.26" in ss_topic.summary_text
     ss_decs = {
         d.decision_key: d.decision_text
         for d in dream_repo.list_decisions(
@@ -1856,6 +1949,7 @@ def test_explicit_topic_heading_never_hijacked_by_bm25_and_ordinary_words_preser
     }
     assert ss_decs.get("max-token") == "max_token=4096"
     assert ss_decs.get("password-min-length") == "password_min_length=12"
+    assert any("pin postgres" in txt.lower() for txt in ss_decs.values())
 
     # 3. Linear-time performance on 40,000-char unbroken strings and 10,000-char consolidation turns!
     for payload in ("a" * 40_000, "AbCdEf0123456789_-" * 1112, "deadbeef01234567" * 1250, "-" * 5_000):
