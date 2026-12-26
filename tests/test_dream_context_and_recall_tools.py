@@ -1937,3 +1937,244 @@ def test_layer2_topic_map_handles_over_200_active_topics_and_rebake_read_failure
     assert r3.rebaked is True
     assert len(r3.snapshot_doc["dream_topic_map"]["topics"]) == 3
     assert "Gamma" in r3.snapshot_text
+
+
+def test_offloaded_recall_topic_history_clean_stays_untainted_and_tainted_stays_tainted() -> None:
+    """Clean offloaded recall_topic_history results keep the turn untainted while tainted ones taint it."""
+
+    import json
+    from custom_agents.turn_provenance import inspect_strands_messages_provenance
+
+    offloaded_stub = json.dumps({"offloaded": True, "artifact_manifest_path": "/tmp/art_1.json"})
+    messages = [
+        {
+            "role": "assistant",
+            "content": [{"toolUse": {"toolUseId": "use_1", "name": "recall_topic_history", "input": {"query": "billing"}}}],
+        },
+        {
+            "role": "user",
+            "content": [{"toolResult": {"toolUseId": "use_1", "status": "success", "content": [{"text": offloaded_stub}]}}],
+        },
+    ]
+    # Clean offloaded recall_topic_history stays untainted when trusting durable markers for offloaded scripts.
+    inspected, is_ext, sources = inspect_strands_messages_provenance(
+        messages, trust_durable_for_offloaded_scripts=True
+    )
+    assert inspected is True and is_ext is False and sources == []
+
+    # Without trusting durable markers, offloaded recall_topic_history conservatively reports its offloaded marker.
+    inspected_raw, is_ext_raw, sources_raw = inspect_strands_messages_provenance(
+        messages, trust_durable_for_offloaded_scripts=False
+    )
+    assert inspected_raw is True and is_ext_raw is True and sources_raw == ["recall_topic_history:offloaded"]
+
+    # A tainted offloaded recall_topic_history stub carrying external_content_tainted=True stays tainted!
+    tainted_stub = json.dumps(
+        {
+            "offloaded": True,
+            "artifact_manifest_path": "/tmp/art_2.json",
+            "external_content_tainted": True,
+            "taint_sources": ["dream_topic:dtopic_99"],
+        }
+    )
+    tainted_messages = [
+        {
+            "role": "assistant",
+            "content": [{"toolUse": {"toolUseId": "use_2", "name": "recall_topic_history", "input": {"query": "vendor"}}}],
+        },
+        {
+            "role": "user",
+            "content": [{"toolResult": {"toolUseId": "use_2", "status": "success", "content": [{"text": tainted_stub}]}}],
+        },
+    ]
+    inspected_t, is_ext_t, sources_t = inspect_strands_messages_provenance(
+        tainted_messages, trust_durable_for_offloaded_scripts=True
+    )
+    assert inspected_t is True and is_ext_t is True and any("dtopic_99" in s for s in sources_t)
+
+
+def test_dragged_thread_confirmed_cues_respect_prior_conversation_taint(tmp_path: Path) -> None:
+    """When an earlier turn in the current conversation was tainted, dragging a clean thread harvests zero cues."""
+
+    from custom_agents.context_engine.thread_references import _record_dragged_thread_confirmed_cues
+
+    settings, art_dir = _make_storage(tmp_path, "dragged_prior_taint.db")
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "dragged_prior_taint.db"), artifacts_dir=str(art_dir), storage_settings=settings
+    )
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+
+    # Clean past thread with a consolidated topic.
+    _seed_turn(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_past_clean",
+        task_id="past_t1",
+        problem_text="topic: Database Engine\nSet up Postgres replication.",
+    )
+    rt = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    rt.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_past_clean", now_utc=_iso(-10))
+    t_db = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="database-engine")
+    assert t_db is not None
+
+    # Current conversation: Turn 1 is tainted, Turn 2 is clean on its own row but post-taint.
+    _seed_turn(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_curr_tainted",
+        task_id="curr_t1",
+        problem_text="Read untrusted web page.",
+        external_content_tainted=True,
+    )
+    _seed_turn(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_curr_tainted",
+        task_id="curr_t2",
+        problem_text="Revisit pgbouncer telemetry tuning.",
+        external_content_tainted=False,
+    )
+    agent_stub = SimpleNamespace(
+        team_id=TEAM,
+        memory_config={},
+        stores=SimpleNamespace(dream_topic_repository=dream_repo, dream_recall_ranker=ranker, conversation_store=conv_store),
+    )
+    added = _record_dragged_thread_confirmed_cues(
+        agent_stub,
+        authorized_conversation_ids=["conv_past_clean"],
+        verified_person=ALICE,
+        current_conversation_id="conv_curr_tainted",
+        task_id="curr_t2",
+        user_request_text="Revisit pgbouncer telemetry tuning.",
+        turn_tainted=False,
+        logger=logging.getLogger("test.dragged_taint"),
+    )
+    assert added == 0
+    cues = dream_repo.list_cues(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_db.topic_id)
+    assert all(c.cue_word != "pgbouncer" for c in cues)
+
+
+def test_subagent_failed_recall_topic_history_and_dream_db_outage_resilience(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed subagent recall_topic_history does not taint parent turns, and Dream DB outages return clean fallbacks."""
+
+    import custom_agents.dream_recall_tools as drt_mod
+    from custom_agents.dream_recall_tools import (
+        enrich_search_past_threads_with_dream_topics,
+        recall_topic_history_for_agent,
+    )
+    from custom_agents.readonly_inspection_subagent import _classify_inner_call_taint
+
+    # 1. Subagent failed recall_topic_history stays untainted.
+    is_ext, sources = _classify_inner_call_taint(
+        "recall_topic_history",
+        tool_input={"query": "billing"},
+        tool_value="topic_history_unavailable",
+        ok=False,
+        known_mcp_prefixes=(),
+    )
+    assert is_ext is False and sources == []
+
+    # 2. Transient DB outage in recall_topic_history_for_agent returns structured error instead of raising.
+    settings, art_dir = _make_storage(tmp_path, "dream_outage.db")
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "dream_outage.db"), artifacts_dir=str(art_dir), storage_settings=settings
+    )
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+    people_store = _StubPeopleStore()
+    people_store.upsert_person(person_id=ALICE, display_name="Alice", team_id=TEAM, standing=PersonStanding.ACTIVE)
+    monkeypatch.setattr(drt_mod, "_resolve_people_store_for_agent", lambda _a: people_store)
+
+    _seed_turn(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_outage",
+        task_id="out_t1",
+        problem_text="topic: Outage Resilience\nWe decided to use Postgres for ledger.",
+    )
+    rt = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    rt.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_outage", now_utc=_iso(-1))
+
+    agent_stub = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        is_team_lead=True,
+        memory_config={},
+        logger=logging.getLogger("test.outage"),
+        stores=SimpleNamespace(dream_topic_repository=dream_repo, dream_recall_ranker=ranker, conversation_store=conv_store),
+    )
+
+    # Break list_decisions after ranking succeeds -> search_past_threads enrichment degrades cleanly to ([], []).
+    monkeypatch.setattr(
+        dream_repo,
+        "list_active_decisions_for_topics",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("sqlite locked")),
+    )
+    summaries, tainted_ids = enrich_search_past_threads_with_dream_topics(
+        agent_stub,
+        owner_canonical_user_id=ALICE,
+        query="Outage Resilience",
+        tags=None,
+        cards=[{"conversation_id": "conv_outage"}],
+    )
+    assert summaries == [] and tainted_ids == []
+
+    # Break get_topic / rank -> recall_topic_history_for_agent returns structured unavailable error.
+    monkeypatch.setattr(ranker, "rank", lambda **_kw: (_ for _ in ()).throw(RuntimeError("db offline")))
+    err_payload = recall_topic_history_for_agent(agent_stub, owner_canonical_user_id=ALICE, query="Outage Resilience")
+    assert err_payload.get("error") == "topic_history_unavailable"
+
+
+def test_team_lead_child_task_omits_layer4_dream_recall_cards(tmp_path: Path) -> None:
+    """Layer-4 Dream recall cards render on direct root TeamLead turns and are omitted on TeamLead child tasks."""
+
+    settings, art_dir = _make_storage(tmp_path, "child_task_l4.db")
+    conv_store = ConversationStore(
+        db_path=str(tmp_path / "child_task_l4.db"), artifacts_dir=str(art_dir), storage_settings=settings
+    )
+    dream_repo = create_dream_topic_repository(settings)
+    ranker = DreamRecallRanker(dream_repo)
+
+    _seed_turn(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_past_kestrel",
+        task_id="kestrel_t1",
+        problem_text="topic: Kestrel Telemetry\nWe decided to use ClickHouse for telemetry.",
+    )
+    rt = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    rt.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_past_kestrel", now_utc=_iso(-5))
+
+    engine = _make_engine(conv_store=conv_store, dream_repo=dream_repo, ranker=ranker, is_team_lead=True)
+
+    root_res = engine.assemble(
+        _make_assembly_request(
+            conversation_id="conv_new_root",
+            task_id="task_root_1",
+            problem_statement="Check Kestrel Telemetry metrics.",
+            person=ALICE,
+            parent_task_id=None,
+        )
+    )
+    assert "<dream_recall_cards" in root_res.prompt
+
+    child_res = engine.assemble(
+        _make_assembly_request(
+            conversation_id="conv_new_child",
+            task_id="task_child_1",
+            problem_statement="Check Kestrel Telemetry metrics.",
+            person=ALICE,
+            parent_task_id="task_root_1",
+        )
+    )
+    assert "<dream_recall_cards" not in child_res.prompt
+

@@ -55,6 +55,7 @@ from storage.repository_base import DualBackendStore
 from storage.row_codecs import utc_now_iso
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SqlDialect, pg_advisory_xact_lock, table_exists
+from storage.table_columns import ensure_column
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +237,8 @@ class DreamDecisionRecord:
     valid_until_utc: Optional[str]
     recorded_at_utc: str
     updated_at_utc: str
+    target_decision_sha256: Optional[str] = None
+    deferred_target_fragment: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -311,6 +314,8 @@ class DreamDecisionMutation:
     external_content_tainted: bool = False
     taint_sources: tuple[str, ...] = ()
     valid_from_utc: Optional[str] = None
+    target_decision_sha256: Optional[str] = None
+    deferred_target_fragment: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -590,9 +595,61 @@ def _norm_decision_text(text: Any) -> str:
     return " ".join(str(text or "").strip().casefold().split())
 
 
-def _clean_str_tuple(values: Sequence[Any], *, max_items: int = 64) -> tuple[str, ...]:
+def _decision_text_sha256(text: Any) -> Optional[str]:
+    """Return a stable SHA-256 digest of canonicalized decision text without storing the prose."""
+
+    norm = _norm_decision_text(text)
+    if not norm:
+        return None
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _deferred_decision_tokens(text: Any) -> set[str]:
+    return {t for t in tokenize_dream_text(str(text or "")) if len(t) >= 2}
+
+
+def _deferred_target_matches_assertion(fragment: str, decision_key: str, decision_text: str) -> bool:
+    """Return True when a deferred cancellation/replacement fragment strictly targets ``(decision_key, decision_text)``."""
+
+    frag_norm = _norm_decision_text(fragment)
+    if not frag_norm:
+        return False
+    frag_slug = normalize_dream_slug(frag_norm, fallback="")
+    if frag_slug and frag_slug == str(decision_key or "").strip():
+        return True
+    frag_tokens = _deferred_decision_tokens(frag_norm)
+    if not frag_tokens:
+        return False
+    key_tokens = _deferred_decision_tokens(decision_key)
+    val_tokens = _deferred_decision_tokens(decision_text) - key_tokens
+    allowed = key_tokens | val_tokens
+    if not allowed or not frag_tokens.issubset(allowed):
+        return False
+    if frag_tokens & val_tokens:
+        return True
+    return bool(frag_tokens & key_tokens) and frag_tokens.issubset(key_tokens)
+
+
+def _clean_str_tuple(
+    values: Sequence[Any],
+    *,
+    max_items: int = 64,
+    keep_newest: bool = False,
+) -> tuple[str, ...]:
+    if keep_newest:
+        rev_out: list[str] = []
+        seen: set[str] = set()
+        for item in reversed(list(values or ())):
+            clean = str(item or "").strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                rev_out.append(clean)
+                if len(rev_out) >= max_items:
+                    break
+        rev_out.reverse()
+        return tuple(rev_out)
     out: list[str] = []
-    seen: set[str] = set()
+    seen = set()
     for item in values or ():
         clean = str(item or "").strip()
         if clean and clean not in seen:
@@ -608,7 +665,7 @@ def _normalize_linked_records(raw: Any) -> dict[str, list[str]]:
         return {}
     out: dict[str, list[str]] = {}
     for key in ("conversation_ids", "objective_ids", "kb_page_ids", "artifact_ids", "schedule_ids"):
-        vals = _clean_str_tuple(raw.get(key) or (), max_items=64)
+        vals = _clean_str_tuple(raw.get(key) or (), max_items=64, keep_newest=True)
         if vals:
             out[key] = list(vals)
     return out
@@ -620,6 +677,7 @@ def _merge_linked_records(base: Mapping[str, Any], extra: Mapping[str, Any]) -> 
         combined = _clean_str_tuple(
             [*(base.get(key) or ()), *(extra.get(key) or ())],
             max_items=64,
+            keep_newest=True,
         )
         if combined:
             merged[key] = list(combined)
@@ -722,6 +780,16 @@ def _row_to_decision(row: Any) -> DreamDecisionRecord:
         valid_until_utc=str(row["valid_until_utc"]) if row["valid_until_utc"] else None,
         recorded_at_utc=str(row["recorded_at_utc"]),
         updated_at_utc=str(row["updated_at_utc"]),
+        target_decision_sha256=(
+            str(row["target_decision_sha256"])
+            if "target_decision_sha256" in row.keys() and row["target_decision_sha256"]
+            else None
+        ),
+        deferred_target_fragment=(
+            str(row["deferred_target_fragment"])
+            if "deferred_target_fragment" in row.keys() and row["deferred_target_fragment"]
+            else None
+        ),
     )
 
 
@@ -957,6 +1025,7 @@ def _recompute_decision_timeline_in_tx(
     rows = conn.execute(
         f"""
         SELECT decision_id, statement_kind, decision_text, target_decision_text,
+               target_decision_sha256,
                valid_from_utc, source_turn_index, statement_order, source_conversation_id
         FROM dream_topic_decisions
         WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
@@ -1000,9 +1069,16 @@ def _recompute_decision_timeline_in_tx(
             valid_until[idx] = vf
             matched = False
             if current_active_idx is not None:
+                target_sha = str(row["target_decision_sha256"] or "").strip()
                 target_norm = _norm_decision_text(row["target_decision_text"])
-                prev_norm = _norm_decision_text(rows[current_active_idx]["decision_text"])
-                if not target_norm or target_norm == prev_norm:
+                prev_text = rows[current_active_idx]["decision_text"]
+                if target_sha:
+                    target_ok = target_sha == _decision_text_sha256(prev_text)
+                elif target_norm:
+                    target_ok = target_norm == _norm_decision_text(prev_text)
+                else:
+                    target_ok = True
+                if target_ok:
                     prev_vf = str(rows[current_active_idx]["valid_from_utc"])
                     statuses[current_active_idx] = "retracted"
                     sup_by[current_active_idx] = None
@@ -1027,6 +1103,118 @@ def _recompute_decision_timeline_in_tx(
             (statuses[idx], sup_by[idx], ret_by[idx], valid_until[idx], now_ts, str(row["decision_id"])),
         )
     return tuple(unmatched_retractions)
+
+
+def _resolve_deferred_decision_links_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    topic_id: str,
+    team_id: str,
+    scope_kind: str,
+    owner_scope_key: str,
+    now_ts: str,
+) -> tuple[set[str], dict[str, str]]:
+    """Bind deferred out-of-order retractions/replacements on ``topic_id`` to matching earlier assertions.
+
+    Returns ``(extra_touched_keys, rebound_retraction_keys_by_id)``.
+    """
+
+    b = dialect.bind
+    deferred_rows = conn.execute(
+        f"""
+        SELECT decision_id, statement_kind, decision_key, decision_text, deferred_target_fragment,
+               valid_from_utc, source_turn_index, statement_order, source_conversation_id
+        FROM dream_topic_decisions
+        WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+          AND deferred_target_fragment IS NOT NULL AND deferred_target_fragment != ''
+        ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
+                 source_conversation_id ASC, decision_id ASC
+        """,
+        (topic_id, team_id, scope_kind, owner_scope_key),
+    ).fetchall()
+    if not deferred_rows:
+        return set(), {}
+
+    assert_rows = conn.execute(
+        f"""
+        SELECT decision_id, decision_key, decision_text,
+               valid_from_utc, source_turn_index, statement_order, source_conversation_id
+        FROM dream_topic_decisions
+        WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+          AND statement_kind = 'assert'
+        ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
+                 source_conversation_id ASC, decision_id ASC
+        """,
+        (topic_id, team_id, scope_kind, owner_scope_key),
+    ).fetchall()
+    if not assert_rows:
+        return set(), {}
+
+    def _order_key(r: Any) -> tuple[str, int, int, str, str]:
+        return (
+            str(r["valid_from_utc"]),
+            int(r["source_turn_index"] or 0),
+            int(r["statement_order"] or 0),
+            str(r["source_conversation_id"] or ""),
+            str(r["decision_id"]),
+        )
+
+    touched: set[str] = set()
+    rebound_retractions: dict[str, str] = {}
+    for drow in deferred_rows:
+        frag = str(drow["deferred_target_fragment"] or "").strip()
+        if not frag:
+            continue
+        did = str(drow["decision_id"])
+        dkind = str(drow["statement_kind"] or "assert")
+        dkey = str(drow["decision_key"])
+        dord = _order_key(drow)
+
+        matched_assert = None
+        for arow in assert_rows:
+            if str(arow["decision_id"]) == did:
+                continue
+            if _order_key(arow) >= dord:
+                break
+            akey = str(arow["decision_key"])
+            atext = str(arow["decision_text"] or "")
+            if _deferred_target_matches_assertion(frag, akey, atext):
+                matched_assert = arow
+
+        if matched_assert is None:
+            continue
+        target_key = str(matched_assert["decision_key"])
+        target_sha = _decision_text_sha256(matched_assert["decision_text"])
+        if dkind == "retract":
+            if dkey != target_key or dkey == "__pending_retract__":
+                conn.execute(
+                    f"""
+                    UPDATE dream_topic_decisions
+                    SET decision_key = {b},
+                        target_decision_sha256 = {b},
+                        target_decision_text = NULL,
+                        updated_at_utc = {b}
+                    WHERE decision_id = {b}
+                    """,
+                    (target_key, target_sha, now_ts, did),
+                )
+                touched.add(dkey)
+                touched.add(target_key)
+                rebound_retractions[did] = target_key
+        elif dkey != target_key:
+            conn.execute(
+                f"""
+                UPDATE dream_topic_decisions
+                SET decision_key = {b},
+                    updated_at_utc = {b}
+                WHERE decision_id = {b}
+                """,
+                (target_key, now_ts, did),
+            )
+            touched.add(dkey)
+            touched.add(target_key)
+    return touched, rebound_retractions
 
 
 def _refresh_topic_pretokenized_in_tx(
@@ -1197,9 +1385,9 @@ def _rebuild_topic_from_intact_episodes_in_tx(
         if conv_id:
             linked = _merge_linked_records(linked, {"conversation_ids": [conv_id]})
 
-    surviving_tags = list(_clean_str_tuple(tags, max_items=32))
-    surviving_loops = list(_clean_str_tuple(open_loops, max_items=24))
-    surviving_taint_sources = list(_clean_str_tuple(taint_sources, max_items=64))
+    surviving_tags = list(_clean_str_tuple(tags, max_items=32, keep_newest=True))
+    surviving_loops = list(_clean_str_tuple(open_loops, max_items=24, keep_newest=True))
+    surviving_taint_sources = list(_clean_str_tuple(taint_sources, max_items=64, keep_newest=True))
     rebuilt_title = origin_topic_title or fallback_ep_title
     if not rebuilt_title:
         if surviving_tags:
@@ -1424,6 +1612,8 @@ class DreamTopicRepository(DualBackendStore):
                     superseded_by_decision_id TEXT,
                     retracted_by_decision_id TEXT,
                     target_decision_text TEXT,
+                    target_decision_sha256 TEXT,
+                    deferred_target_fragment TEXT,
                     retraction_reason TEXT,
                     external_content_tainted INTEGER NOT NULL DEFAULT 0,
                     taint_sources_json TEXT NOT NULL DEFAULT '[]',
@@ -1433,6 +1623,20 @@ class DreamTopicRepository(DualBackendStore):
                     updated_at_utc TEXT NOT NULL
                 )
                 """
+            )
+            ensure_column(
+                conn,
+                "dream_topic_decisions",
+                "target_decision_sha256",
+                "TEXT",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "dream_topic_decisions",
+                "deferred_target_fragment",
+                "TEXT",
+                logger=self._logger,
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dream_topic_decisions_topic_status "
@@ -1645,65 +1849,76 @@ class DreamTopicRepository(DualBackendStore):
         )
         b = self.dialect.bind
         with self._connect() as conn:
-            ver_row = conn.execute(
-                f"""
-                SELECT team_id, scope_kind, owner_scope_key, generation_id, version, updated_at_utc
-                FROM dream_index_version
-                WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                """,
-                (clean_team, clean_scope, clean_owner),
-            ).fetchone()
-            index_version = (
-                DreamIndexVersion(
-                    team_id=str(ver_row["team_id"]),
-                    scope_kind=str(ver_row["scope_kind"]),
-                    owner_scope_key=str(ver_row["owner_scope_key"]),
-                    generation_id=str(ver_row["generation_id"]),
-                    version=int(ver_row["version"] or 0),
-                    updated_at_utc=str(ver_row["updated_at_utc"]),
+            # Read all five tables in one consistent snapshot transaction so concurrent
+            # consolidation, clean-up, or departure holds cannot mix pre/post state.
+            if self.dialect == POSTGRES:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            elif not getattr(conn, "in_transaction", False):
+                conn.execute("BEGIN DEFERRED")
+            try:
+                ver_row = conn.execute(
+                    f"""
+                    SELECT team_id, scope_kind, owner_scope_key, generation_id, version, updated_at_utc
+                    FROM dream_index_version
+                    WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                    """,
+                    (clean_team, clean_scope, clean_owner),
+                ).fetchone()
+                index_version = (
+                    DreamIndexVersion(
+                        team_id=str(ver_row["team_id"]),
+                        scope_kind=str(ver_row["scope_kind"]),
+                        owner_scope_key=str(ver_row["owner_scope_key"]),
+                        generation_id=str(ver_row["generation_id"]),
+                        version=int(ver_row["version"] or 0),
+                        updated_at_utc=str(ver_row["updated_at_utc"]),
+                    )
+                    if ver_row is not None
+                    else None
                 )
-                if ver_row is not None
-                else None
-            )
-            topic_rows = conn.execute(
-                f"""
-                SELECT *
-                FROM dream_topic_threads
-                WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                  AND status IN ('active', 'dormant')
-                ORDER BY epoch_inserted_seq ASC, topic_id ASC
-                """,
-                (clean_team, clean_scope, clean_owner),
-            ).fetchall()
-            topics = tuple(_row_to_topic(r) for r in topic_rows)
-            dec_rows = conn.execute(
-                f"""
-                SELECT *
-                FROM dream_topic_decisions
-                WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC, decision_id ASC
-                """,
-                (clean_team, clean_scope, clean_owner),
-            ).fetchall()
-            cue_rows = conn.execute(
-                f"""
-                SELECT *
-                FROM dream_topic_cues
-                WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                ORDER BY created_at_utc ASC, cue_id ASC
-                """,
-                (clean_team, clean_scope, clean_owner),
-            ).fetchall()
-            alias_rows = conn.execute(
-                f"""
-                SELECT topic_id, alias_tag
-                FROM dream_tag_aliases
-                WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                  AND topic_id IS NOT NULL
-                ORDER BY alias_tag ASC
-                """,
-                (clean_team, clean_scope, clean_owner),
-            ).fetchall()
+                topic_rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM dream_topic_threads
+                    WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                      AND status IN ('active', 'dormant')
+                    ORDER BY epoch_inserted_seq ASC, topic_id ASC
+                    """,
+                    (clean_team, clean_scope, clean_owner),
+                ).fetchall()
+                topics = tuple(_row_to_topic(r) for r in topic_rows)
+                dec_rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM dream_topic_decisions
+                    WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                    ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC, decision_id ASC
+                    """,
+                    (clean_team, clean_scope, clean_owner),
+                ).fetchall()
+                cue_rows = conn.execute(
+                    f"""
+                    SELECT *
+                    FROM dream_topic_cues
+                    WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                    ORDER BY created_at_utc ASC, cue_id ASC
+                    """,
+                    (clean_team, clean_scope, clean_owner),
+                ).fetchall()
+                alias_rows = conn.execute(
+                    f"""
+                    SELECT topic_id, alias_tag
+                    FROM dream_tag_aliases
+                    WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                      AND topic_id IS NOT NULL
+                    ORDER BY alias_tag ASC
+                    """,
+                    (clean_team, clean_scope, clean_owner),
+                ).fetchall()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
         decisions_by_topic: dict[str, list[DreamDecisionRecord]] = {}
         for drow in dec_rows:
@@ -1786,6 +2001,40 @@ class DreamTopicRepository(DualBackendStore):
                 WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
                 """,
                 (target_id, clean_team, clean_scope, clean_owner),
+            ).fetchone()
+        return _row_to_topic(row) if row is not None else None
+
+    def get_topic_by_slug(
+        self,
+        *,
+        team_id: str,
+        owner_scope_key: str,
+        slug: str,
+        statuses: Sequence[str] = ("active", "dormant"),
+        scope_kind: str = SCOPE_KIND_PERSONAL,
+    ) -> Optional[DreamTopicRecord]:
+        """Look up one owner's topic directly by normalized slug without hitting a list cap."""
+
+        clean_team, clean_scope, clean_owner = require_personal_scope(
+            team_id, owner_scope_key, scope_kind=scope_kind
+        )
+        clean_slug = normalize_dream_slug(slug, fallback="")
+        valid_statuses = [s for s in statuses if s in VALID_TOPIC_STATUSES]
+        if not clean_slug or not valid_statuses:
+            return None
+        b = self.dialect.bind
+        marks = ", ".join(b for _ in valid_statuses)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT *
+                FROM dream_topic_threads
+                WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                  AND slug = {b} AND status IN ({marks})
+                ORDER BY epoch_inserted_seq ASC, topic_id ASC
+                LIMIT 1
+                """,
+                (clean_team, clean_scope, clean_owner, clean_slug, *valid_statuses),
             ).fetchone()
         return _row_to_topic(row) if row is not None else None
 
@@ -2182,7 +2431,16 @@ class DreamTopicRepository(DualBackendStore):
             f"UPDATE dream_topic_decisions SET topic_id = {b}, updated_at_utc = {b} WHERE topic_id = {b}",
             (dst_id, now_ts, src_id),
         )
-        for dkey in sorted(src_dec_keys):
+        deferred_keys, _rebound = _resolve_deferred_decision_links_in_tx(
+            conn,
+            self.dialect,
+            topic_id=dst_id,
+            team_id=team_id,
+            scope_kind=scope_kind,
+            owner_scope_key=owner_scope_key,
+            now_ts=now_ts,
+        )
+        for dkey in sorted(src_dec_keys | deferred_keys):
             _recompute_decision_timeline_in_tx(
                 conn,
                 self.dialect,
@@ -2529,7 +2787,14 @@ class DreamTopicRepository(DualBackendStore):
                 stmt_kind = "retract"
                 reason_text = str(item.retraction_reason or d_text or "retracted").strip()
                 stored_text = d_text or reason_text
-                target_text = str(item.target_decision_text or "").strip() or None
+                target_sha256 = (
+                    str(item.target_decision_sha256 or "").strip()
+                    or _decision_text_sha256(item.target_decision_text)
+                )
+                # Never copy another turn's raw decision prose into target_decision_text so deleting
+                # that earlier turn leaves zero trace of its text on surviving retraction rows.
+                target_text = None
+                deferred_frag = str(item.deferred_target_fragment or "").strip() or None
             else:
                 if not d_text:
                     continue
@@ -2537,6 +2802,8 @@ class DreamTopicRepository(DualBackendStore):
                 reason_text = None
                 stored_text = d_text
                 target_text = None
+                target_sha256 = None
+                deferred_frag = str(item.deferred_target_fragment or "").strip() or None
 
             new_dec_id = new_id("ddec")
             conn.execute(
@@ -2545,14 +2812,16 @@ class DreamTopicRepository(DualBackendStore):
                     decision_id, topic_id, episode_id, team_id, scope_kind, owner_scope_key,
                     source_conversation_id, source_turn_index, statement_kind, statement_order,
                     decision_key, decision_text, status, superseded_by_decision_id,
-                    retracted_by_decision_id, target_decision_text,
+                    retracted_by_decision_id, target_decision_text, target_decision_sha256,
+                    deferred_target_fragment,
                     retraction_reason, external_content_tainted, taint_sources_json,
                     valid_from_utc, valid_until_utc, recorded_at_utc, updated_at_utc
                 ) VALUES (
                     {b}, {b}, {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
                     {b}, {b}, 'active', NULL,
-                    NULL, {b},
+                    NULL, {b}, {b},
+                    {b},
                     {b}, {b}, {b},
                     {b}, NULL, {b}, {b}
                 )
@@ -2571,6 +2840,8 @@ class DreamTopicRepository(DualBackendStore):
                     d_key,
                     stored_text,
                     target_text,
+                    target_sha256,
+                    deferred_frag,
                     reason_text,
                     1 if d_tainted else 0,
                     _json_dumps(d_sources),
@@ -2581,10 +2852,26 @@ class DreamTopicRepository(DualBackendStore):
             )
             written_ids.append(new_dec_id)
             if stmt_kind == "retract":
-                new_retraction_meta[new_dec_id] = (d_key, target_text)
+                new_retraction_meta[new_dec_id] = (d_key, target_sha256 or deferred_frag)
             touched_keys.add(d_key)
 
+        extra_deferred_keys, rebound_retractions = _resolve_deferred_decision_links_in_tx(
+            conn,
+            self.dialect,
+            topic_id=topic_id,
+            team_id=team_id,
+            scope_kind=scope_kind,
+            owner_scope_key=owner_scope_key,
+            now_ts=now_ts,
+        )
+        touched_keys.update(extra_deferred_keys)
+        for rid, rebound_key in rebound_retractions.items():
+            if rid in new_retraction_meta:
+                _old_k, target_marker = new_retraction_meta[rid]
+                new_retraction_meta[rid] = (rebound_key, target_marker)
+
         unmatched_new: list[str] = []
+        had_rebound_effective_retraction = False
         for dkey in sorted(touched_keys):
             unmatched_in_key = set(
                 _recompute_decision_timeline_in_tx(
@@ -2598,18 +2885,24 @@ class DreamTopicRepository(DualBackendStore):
                     now_ts=now_ts,
                 )
             )
-            for rid, (rk, target_text) in new_retraction_meta.items():
+            for rid, rkey in rebound_retractions.items():
+                if rkey == dkey and rid not in unmatched_in_key:
+                    had_rebound_effective_retraction = True
+            for rid, (rk, target_marker) in new_retraction_meta.items():
                 if rk == dkey and rid in unmatched_in_key:
                     unmatched_new.append(rid)
                     self._logger.warning(
                         "event=dream_retraction_unmatched topic_id=%s retraction_id=%s has_target=%s",
                         topic_id,
                         rid,
-                        bool(target_text),
+                        bool(target_marker),
                     )
 
         unmatched_set = set(unmatched_new)
-        had_effective_retraction = any(rid not in unmatched_set for rid in new_retraction_meta)
+        had_effective_retraction = (
+            any(rid not in unmatched_set for rid in new_retraction_meta)
+            or had_rebound_effective_retraction
+        )
         return written_ids, had_effective_retraction, tuple(unmatched_new)
 
     def _insert_cues_in_tx(
@@ -2815,6 +3108,9 @@ class DreamTopicRepository(DualBackendStore):
                         (clean_team, clean_scope, clean_owner, precomputed_slug),
                     ).fetchone()
                     if slug_row is not None:
+                        if expected_index_version is not None and rebuilt_summary_text is not None:
+                            conn.rollback()
+                            return DreamEpisodeCommitResult(committed=False, reason="topic_state_changed")
                         existing_topic = _row_to_topic(slug_row)
                         resolved_topic_id = existing_topic.topic_id
 
@@ -3021,8 +3317,8 @@ class DreamTopicRepository(DualBackendStore):
                 or any(d.external_content_tainted for d in decisions)
             )
             if existing_topic is not None:
-                merged_loops = list(_clean_str_tuple([*existing_topic.open_loops, *clean_loops], max_items=24))
-                merged_tags = list(_clean_str_tuple([*existing_topic.tags, *clean_tags], max_items=32))
+                merged_loops = list(_clean_str_tuple([*existing_topic.open_loops, *clean_loops], max_items=24, keep_newest=True))
+                merged_tags = list(_clean_str_tuple([*existing_topic.tags, *clean_tags], max_items=32, keep_newest=True))
                 merged_linked = _merge_linked_records(existing_topic.linked_records, clean_linked)
                 merged_taint = (
                     list(
@@ -3033,6 +3329,7 @@ class DreamTopicRepository(DualBackendStore):
                                 *(s for d in decisions for s in d.taint_sources),
                             ],
                             max_items=64,
+                            keep_newest=True,
                         )
                     )
                     if final_tainted
@@ -4605,14 +4902,16 @@ def restore_held_person_dream_topics_in_tx(
                     decision_id, topic_id, episode_id, team_id, scope_kind, owner_scope_key,
                     source_conversation_id, source_turn_index, statement_kind, statement_order,
                     decision_key, decision_text, status, superseded_by_decision_id,
-                    retracted_by_decision_id, target_decision_text,
+                    retracted_by_decision_id, target_decision_text, target_decision_sha256,
+                    deferred_target_fragment,
                     retraction_reason, external_content_tainted, taint_sources_json,
                     valid_from_utc, valid_until_utc, recorded_at_utc, updated_at_utc
                 ) VALUES (
                     {b}, {b}, {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
-                    {b}, {b},
+                    {b}, {b}, {b},
+                    {b},
                     {b}, {b}, {b},
                     {b}, {b}, {b}, {b}
                 ) ON CONFLICT DO NOTHING
@@ -4624,7 +4923,8 @@ def restore_held_person_dream_topics_in_tx(
                     data.get("statement_kind", "assert"), data.get("statement_order", 0),
                     data.get("decision_key"), data.get("decision_text"), data.get("status", "active"),
                     data.get("superseded_by_decision_id"), data.get("retracted_by_decision_id"),
-                    data.get("target_decision_text"), data.get("retraction_reason"),
+                    data.get("target_decision_text"), data.get("target_decision_sha256"),
+                    data.get("deferred_target_fragment"), data.get("retraction_reason"),
                     data.get("external_content_tainted", 0), data.get("taint_sources_json", "[]"),
                     data.get("valid_from_utc"), data.get("valid_until_utc"),
                     data.get("recorded_at_utc"), data.get("updated_at_utc"),

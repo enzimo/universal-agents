@@ -33,7 +33,10 @@ from storage.dream_topic_repository import (
     is_dream_combining_mark,
     is_dream_word_char,
 )
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from ua_kernel.redaction import redact_text
+
+_SENSITIVE_CONTENT_RULES = SensitiveContentRules()
 
 try:  # Optional acceleration only when already present in the runtime environment.
     import numpy as _np
@@ -49,7 +52,75 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 # Linear-time identifier and credential helper patterns (ZERO overlapping/quadratic quantifiers).
-_IDENT_RUN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+_IDENT_RUN_RE = re.compile(
+    r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]"
+    r"[A-Za-z0-9_\u00C0-\u024F\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF-]*"
+)
+_USER_SLASH_PASS_RE = re.compile(
+    r"(?i)(?<![/\w])(admin|root|administrator|superuser|login|user|username|postgres|mysql|redis)"
+    r"[ \t]*/[ \t]*([^\s,;)\]}\"'`]+)"
+)
+_SAFE_SLASH_RIGHT_WORDS = frozenset(
+    {
+        "user",
+        "users",
+        "member",
+        "members",
+        "owner",
+        "owners",
+        "team",
+        "teams",
+        "ops",
+        "dev",
+        "devs",
+        "viewer",
+        "editor",
+        "guest",
+        "role",
+        "roles",
+        "group",
+        "groups",
+        "agent",
+        "agents",
+        "org",
+        "profile",
+        "settings",
+        "config",
+        "id",
+        "name",
+        "email",
+        "path",
+        "dir",
+        "var",
+        "etc",
+        "usr",
+        "bin",
+        "home",
+        "app",
+        "tmp",
+        "opt",
+        "src",
+        "docs",
+        "ui",
+        "api",
+        "console",
+        "panel",
+        "dashboard",
+        "readonly",
+        "write",
+        "read",
+        "staff",
+        "support",
+        "service",
+        "bot",
+        "client",
+        "server",
+        "data",
+        "logs",
+        "auth",
+    }
+)
+_STRONG_SLASH_ACCOUNTS = frozenset({"admin", "root", "administrator", "superuser", "postgres", "mysql", "redis"})
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _CURL_USER_CRED_RE = re.compile(
     r"(?i)(--user|-u)[ \t]+(?:(['\"])[^'\":\n]+:[^'\"\n]+\2|[^\s:'\"]+:[^\s'\"]+)"
@@ -76,10 +147,26 @@ _COPULA_RE = re.compile(
     r"(?:[ \t]*[:=])?[ \t]*"
 )
 _SEP_AFTER_LABEL_RE = re.compile(
-    r"(?i)^['\"]?(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
-    r"[ \t]*(?:=>|[:=>])[ \t]*"
+    r"(?i)^['\"`*]{0,2}(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
+    r"[ \t]*(?:=>|->|:=|[:=>：])[ \t]*"
 )
-_SECRET_PART_ENDINGS = ("password", "passwd", "passphrase", "passcode", "secret", "apikey")
+_SECRET_PART_ENDINGS = (
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "secret",
+    "apikey",
+    "passwort",
+    "kennwort",
+    "contraseña",
+    "contrasena",
+    "пароль",
+    "密码",
+    "口令",
+    "パスワード",
+    "비밀번호",
+)
 # With no separator (':' / '=' / 'is'), bare 'secret', 'pass', 'pin', and 'token' require a digit,
 # symbol, or high-entropy chunk so ordinary prose ('Secret Santa', 'Tests pass locally',
 # 'token refresh', 'pin postgres') stays intact. Trade-off: separator-less 'token <plainword>'
@@ -107,6 +194,7 @@ _TWO_WORD_SECRET_PAIRS = frozenset(
         ("session", "token"),
         ("session", "key"),
         ("session", "secret"),
+        ("de", "passe"),
     }
 )
 _SINGLE_PART_SECRET_WORDS = frozenset(
@@ -124,6 +212,21 @@ _SINGLE_PART_SECRET_WORDS = frozenset(
         "credential",
         "credentials",
         "bearer",
+        "contraseña",
+        "contrasena",
+        "clave",
+        "passwort",
+        "kennwort",
+        "geheimnis",
+        "senha",
+        "пароль",
+        "секрет",
+        "токен",
+        "密码",
+        "口令",
+        "密钥",
+        "パスワード",
+        "비밀번호",
     }
 )
 _NON_SECRET_SUFFIX_WORDS = frozenset(
@@ -650,8 +753,8 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
                 cursor = val_start + len("[REDACTED]")
                 i += 2 if consumed_next else 1
                 continue
-            # JSON / quoted value: redact up to matching closing quote.
-            if after_val[0] in ("'", '"'):
+            # JSON / quoted / markdown-backtick value: redact up to matching closing quote/backtick.
+            if after_val[0] in ("'", '"', "`"):
                 q = after_val[0]
                 end_q = val_start + 1
                 while end_q < n:
@@ -662,13 +765,16 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
                         end_q += 1
                         break
                     end_q += 1
-                # Keep JSON key quote formatting clean: "password": "[REDACTED]"
-                out.append(f"{line[label_start:val_start]}{q}[REDACTED]{q}")
+                if q == "`":
+                    out.append("[REDACTED]")
+                else:
+                    # Keep JSON key quote formatting clean: "password": "[REDACTED]"
+                    out.append(f"{line[label_start:val_start]}{q}[REDACTED]{q}")
                 cursor = end_q
                 i += 2 if consumed_next else 1
                 continue
             # Env/inline '=' assignment: redact the single value token (so multi-var lines keep later keys).
-            if "=" in sep_str and "=>" not in sep_str:
+            if "=" in sep_str and "=>" not in sep_str and "->" not in sep_str:
                 val_end = val_start
                 while val_end < n and not line[val_end].isspace() and line[val_end] not in (",", ";", "}", "]", ")"):
                     val_end += 1
@@ -724,7 +830,7 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
                 out.append("[REDACTED]")
                 cursor = n
                 break
-            if line[val_start] in ("'", '"'):
+            if line[val_start] in ("'", '"', "`"):
                 q = line[val_start]
                 end_q = val_start + 1
                 while end_q < n:
@@ -790,6 +896,8 @@ def _line_has_secret_label(line: str) -> bool:
         return True
     if "PRIVATE KEY-----" in line or _AUTH_HEADER_RE.search(line) or _BEARER_VALUE_RE.search(line):
         return True
+    if _USER_SLASH_PASS_RE.sub(_redact_user_slash_pass_match, line) != line:
+        return True
     matches = list(_IDENT_RUN_RE.finditer(line))
     for i, m in enumerate(matches):
         w = m.group(0)
@@ -826,6 +934,26 @@ def _line_has_secret_label(line: str) -> bool:
             if between and between.isspace() and (w.casefold(), nxt.group(0).casefold()) in _TWO_WORD_SECRET_PAIRS:
                 return True
     return False
+
+
+def _redact_user_slash_pass_match(match: re.Match[str]) -> str:
+    acct = match.group(1).casefold()
+    rhs = match.group(2)
+    rhs_clean = rhs.strip(".,;:!?*`")
+    rhs_low = rhs_clean.casefold()
+    if not rhs_clean or rhs_clean == "[REDACTED]" or rhs_low in _SAFE_SLASH_RIGHT_WORDS:
+        return match.group(0)
+    if acct in _STRONG_SLASH_ACCOUNTS:
+        return f"{match.group(1)}/[REDACTED]"
+    # For 'user/...' or 'login/...', redact when rhs looks like a credential or contains a digit/symbol/secret word.
+    if (
+        any(ch.isdigit() for ch in rhs_clean)
+        or any(not ch.isalnum() for ch in rhs_clean)
+        or is_secret_key_name(rhs_clean)
+        or _is_secret_or_random_chunk(rhs_clean)
+    ):
+        return f"{match.group(1)}/[REDACTED]"
+    return match.group(0)
 
 
 def redact_dream_text(text: str) -> str:
@@ -869,11 +997,13 @@ def redact_dream_text(text: str) -> str:
         # Step A: URI userinfo passwords (handles empty user and '/' inside passwords).
         if "://" in line and "@" in line:
             line = " ".join(_redact_uri_token(tok) for tok in line.split())
-        # Step B: Single linear label pass on the line.
+        # Step B: Single linear label pass on the line, plus inline 'admin/secret' credentials.
+        line = _USER_SLASH_PASS_RE.sub(_redact_user_slash_pass_match, line)
         line, next_carry = _redact_secret_labels_on_line(line)
         carry_secret_next_line = next_carry
-        # Step C: Apply system redact_text as defense-in-depth for provider prefixes / JWTs.
+        # Step C: Apply system redact_text and knowledge SensitiveContentRules (SSNs, cards, IBANs, tokens).
         line = redact_text(line)
+        line, _sensitive_findings = _SENSITIVE_CONTENT_RULES.redact(line, replacement="[REDACTED]")
         # Step D: Standalone high-entropy / AWS / Base64 / JWT token check (O(len(line))).
         out_tokens: list[str] = []
         for raw_tok in line.split():

@@ -642,6 +642,8 @@ agent:
       auto_tag_threads: true                    # Allow maintenance plugins to tag threads from explicit topic signals.
       visible_notices: true                     # Allow user-visible topic/memory notices where delivery policy permits.
       max_recall_threads: 5                     # Maximum compact thread hints inserted by domain_topic_recall.
+    dream:
+      enabled: true                             # Enable personal longitudinal Dream consolidation, topic maps, cue learning, and recall.
   knowledge:                                    # The shared knowledge base: team pages, each person's own pages, revisions, notes and reviewed team contributions.
     enabled: true                               # Open the knowledge base and give agents its tools.
     limits:                                     # Checked by the store on every agent write; people's edits are not rate limited.

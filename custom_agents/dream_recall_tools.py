@@ -452,13 +452,16 @@ def _render_topic_history_entry(
         statuses=tuple(statuses_wanted),
         scope_kind=SCOPE_KIND_PERSONAL,
     )
-    episodes = dream_repo.list_episodes(
+    raw_episodes = dream_repo.list_episodes(
         team_id=team_id,
         owner_scope_key=owner_id,
         topic_id=topic.topic_id,
-        limit=50,
+        limit=51,
+        order_by="newest",
         scope_kind=SCOPE_KIND_PERSONAL,
     )
+    episodes_truncated = len(raw_episodes) > 50 or int(topic.touch_count or 0) > min(len(raw_episodes), 50)
+    episodes = list(reversed(raw_episodes[:50]))
     since_raw = str(changed_since or "").strip() or str(topic.last_active_at_utc or "").strip()
     since_dt = _parse_iso_utc(since_raw)
     linked_ids = _collect_linked_record_ids(topic, episodes)
@@ -512,6 +515,7 @@ def _render_topic_history_entry(
         "taint_sources": sorted(taint_sources)[:32],
         "decisions": [_format_decision_item(d) for d in decisions],
         "episodes": [_format_episode_item(e) for e in episodes],
+        "episodes_truncated": bool(episodes_truncated),
         "changed_since_utc": since_raw or None,
         "changed_since": changed_records,
     }
@@ -583,86 +587,108 @@ def recall_topic_history_for_agent(
     if changed_since and _parse_iso_utc(changed_since) is None:
         return {"error": "Invalid changed_since timestamp; expected ISO-8601 timestamp or YYYY-MM-DD date."}
 
+    from runtime_settings.memory_config import dream_consolidation_enabled
+
+    if not dream_consolidation_enabled(getattr(agent, "memory_config", None)):
+        return {
+            "error": "dream_topic_history_disabled",
+            "message": "Personal topic history is disabled in configuration.",
+        }
+
     safe_limit = max(1, min(int(limit or 5), 10))
     statuses: tuple[str, ...] = ("active", "dormant") if include_dormant else ("active",)
     clean_tid = str(topic_id or "").strip()
     clean_query = str(query or "").strip()
 
     matched_topics: list[tuple[DreamTopicRecord, Optional[str]]] = []
-    if clean_tid:
-        resolved = dream_repo.get_topic(
-            team_id=team_id,
-            owner_scope_key=clean_owner,
-            topic_id=clean_tid,
-            resolve_redirect=True,
-            scope_kind=SCOPE_KIND_PERSONAL,
-        )
-        if resolved is None or resolved.status not in statuses:
-            return {
-                "error": "topic_not_found",
-                "message": "No matching personal topic was found.",
-            }
-        matched_topics.append((resolved, clean_tid if resolved.topic_id != clean_tid else None))
-    elif clean_query:
-        if dream_ranker is not None:
-            ranked = dream_ranker.rank(
+    try:
+        if clean_tid:
+            resolved = dream_repo.get_topic(
                 team_id=team_id,
                 owner_scope_key=clean_owner,
-                query=clean_query,
-                limit=safe_limit,
-                include_tainted=True,
-                statuses=statuses,
+                topic_id=clean_tid,
+                resolve_redirect=True,
                 scope_kind=SCOPE_KIND_PERSONAL,
             )
-            for cand in ranked.candidates[:safe_limit]:
-                matched_topics.append((cand.topic, None))
+            if resolved is None or resolved.status not in statuses:
+                return {
+                    "error": "topic_not_found",
+                    "message": "No matching personal topic was found.",
+                }
+            matched_topics.append((resolved, clean_tid if resolved.topic_id != clean_tid else None))
+        elif clean_query:
+            if dream_ranker is not None:
+                ranked = dream_ranker.rank(
+                    team_id=team_id,
+                    owner_scope_key=clean_owner,
+                    query=clean_query,
+                    limit=safe_limit,
+                    include_tainted=True,
+                    statuses=statuses,
+                    scope_kind=SCOPE_KIND_PERSONAL,
+                )
+                for cand in ranked.candidates[:safe_limit]:
+                    matched_topics.append((cand.topic, None))
+            else:
+                q_low = clean_query.casefold()
+                listed = dream_repo.list_topics(
+                    team_id=team_id,
+                    owner_scope_key=clean_owner,
+                    statuses=statuses,
+                    include_tainted=True,
+                    limit=200,
+                    order_by="recent",
+                    scope_kind=SCOPE_KIND_PERSONAL,
+                )
+                for topic in listed:
+                    hay = f"{topic.title} {topic.slug} {topic.summary_text}".casefold()
+                    if q_low in hay:
+                        matched_topics.append((topic, None))
+                        if len(matched_topics) >= safe_limit:
+                            break
         else:
-            q_low = clean_query.casefold()
             listed = dream_repo.list_topics(
                 team_id=team_id,
                 owner_scope_key=clean_owner,
                 statuses=statuses,
                 include_tainted=True,
-                limit=200,
+                limit=safe_limit,
+                order_by="recent",
                 scope_kind=SCOPE_KIND_PERSONAL,
             )
-            for topic in listed:
-                hay = f"{topic.title} {topic.slug} {topic.summary_text}".casefold()
-                if q_low in hay:
-                    matched_topics.append((topic, None))
-                    if len(matched_topics) >= safe_limit:
-                        break
-    else:
-        listed = dream_repo.list_topics(
-            team_id=team_id,
-            owner_scope_key=clean_owner,
-            statuses=statuses,
-            include_tainted=True,
-            limit=safe_limit,
-            scope_kind=SCOPE_KIND_PERSONAL,
-        )
-        for topic in listed[:safe_limit]:
-            matched_topics.append((topic, None))
+            for topic in listed[:safe_limit]:
+                matched_topics.append((topic, None))
 
-    rendered_topics: list[dict[str, Any]] = []
-    all_taint_sources: set[str] = set()
-    any_tainted = False
-    for topic, redirected_from in matched_topics:
-        entry, sources = _render_topic_history_entry(
-            agent=agent,
-            dream_repo=dream_repo,
-            team_id=team_id,
-            owner_id=clean_owner,
-            topic=topic,
-            redirected_from_topic_id=redirected_from,
-            include_superseded=include_superseded,
-            include_retracted=include_retracted,
-            changed_since=changed_since,
+        rendered_topics: list[dict[str, Any]] = []
+        all_taint_sources: set[str] = set()
+        any_tainted = False
+        for topic, redirected_from in matched_topics:
+            entry, sources = _render_topic_history_entry(
+                agent=agent,
+                dream_repo=dream_repo,
+                team_id=team_id,
+                owner_id=clean_owner,
+                topic=topic,
+                redirected_from_topic_id=redirected_from,
+                include_superseded=include_superseded,
+                include_retracted=include_retracted,
+                changed_since=changed_since,
+            )
+            rendered_topics.append(entry)
+            if entry["external_content_tainted"]:
+                any_tainted = True
+            all_taint_sources.update(sources)
+    except Exception as exc:
+        logger.warning(
+            "Dream topic history read failed; returning structured unavailable error. "
+            "event=recall_topic_history_unavailable team_id=%s error=%s",
+            team_id,
+            exc,
         )
-        rendered_topics.append(entry)
-        if entry["external_content_tainted"]:
-            any_tainted = True
-        all_taint_sources.update(sources)
+        return {
+            "error": "topic_history_unavailable",
+            "message": "Personal topic history could not be opened right now.",
+        }
 
     return {
         "returned": len(rendered_topics),
@@ -709,6 +735,11 @@ def enrich_search_past_threads_with_dream_topics(
     if not query_tokens:
         return [], []
 
+    from runtime_settings.memory_config import dream_consolidation_enabled
+
+    if not dream_consolidation_enabled(getattr(agent, "memory_config", None)):
+        return [], []
+
     try:
         ranked = dream_ranker.rank(
             team_id=team_id,
@@ -719,89 +750,88 @@ def enrich_search_past_threads_with_dream_topics(
             statuses=("active", "dormant"),
             scope_kind=SCOPE_KIND_PERSONAL,
         )
+        if not ranked.candidates:
+            return [], []
+
+        cand_ids = [c.topic.topic_id for c in ranked.candidates]
+        batch_loader = getattr(dream_repo, "list_active_decisions_for_topics", None)
+        active_decs_by_topic = (
+            dict(
+                batch_loader(
+                    team_id=team_id,
+                    owner_scope_key=clean_owner,
+                    topic_ids=cand_ids,
+                    scope_kind=SCOPE_KIND_PERSONAL,
+                )
+                or {}
+            )
+            if callable(batch_loader)
+            else {}
+        )
+
+        conv_to_topics: dict[str, list[str]] = {}
+        dream_summaries: list[dict[str, Any]] = []
+        tainted_topic_ids: list[str] = []
+        max_results = max(1, min(int(limit or 5), 8))
+
+        for cand in ranked.candidates:
+            if len(dream_summaries) >= max_results:
+                break
+            topic = cand.topic
+            active_decs = active_decs_by_topic.get(topic.topic_id)
+            if active_decs is None:
+                active_decs = list(
+                    dream_repo.list_decisions(
+                        team_id=team_id,
+                        owner_scope_key=clean_owner,
+                        topic_id=topic.topic_id,
+                        statuses=("active",),
+                        statement_kinds=("assert",),
+                        scope_kind=SCOPE_KIND_PERSONAL,
+                    )
+                    or ()
+                )
+            if not topic_matches_query_distinctively(
+                topic,
+                query_tokens=query_tokens,
+                active_decisions=active_decs,
+                matched_cues=getattr(cand, "matched_cues", ()),
+                strict_tainted=False,
+            ):
+                continue
+            linked_cids = sorted(
+                {str(c).strip() for c in (topic.linked_records.get("conversation_ids") or ()) if str(c or "").strip()}
+            )
+            for cid in linked_cids:
+                conv_to_topics.setdefault(cid, []).append(topic.topic_id)
+            is_tainted = bool(topic.external_content_tainted) or any(
+                bool(d.external_content_tainted) for d in active_decs
+            )
+            if is_tainted:
+                tainted_topic_ids.append(topic.topic_id)
+            dream_summaries.append(
+                {
+                    "topic_id": topic.topic_id,
+                    "slug": topic.slug,
+                    "title": _clean_text(topic.title, max_chars=120),
+                    "status": topic.status,
+                    "last_active_at_utc": topic.last_active_at_utc,
+                    "active_decisions": (
+                        []
+                        if is_tainted
+                        else [_clean_text(d.decision_text, max_chars=140) for d in active_decs[:3]]
+                    ),
+                    "conversation_ids": linked_cids[:10],
+                    "external_content_tainted": is_tainted,
+                }
+            )
     except Exception as exc:
         logger.warning(
-            "Dream topic ranking failed during search_past_threads; returning thread results only. "
-            "event=search_past_threads_dream_rank_failed error=%s",
+            "Dream topic enrichment failed during search_past_threads; returning thread results only. "
+            "event=search_past_threads_dream_enrichment_failed error=%s",
             exc,
         )
         return [], []
-
-    if not ranked.candidates:
-        return [], []
-
-    cand_ids = [c.topic.topic_id for c in ranked.candidates]
-    batch_loader = getattr(dream_repo, "list_active_decisions_for_topics", None)
-    active_decs_by_topic = (
-        dict(
-            batch_loader(
-                team_id=team_id,
-                owner_scope_key=clean_owner,
-                topic_ids=cand_ids,
-                scope_kind=SCOPE_KIND_PERSONAL,
-            )
-            or {}
-        )
-        if callable(batch_loader)
-        else {}
-    )
-
-    conv_to_topics: dict[str, list[str]] = {}
-    dream_summaries: list[dict[str, Any]] = []
-    tainted_topic_ids: list[str] = []
-    max_results = max(1, min(int(limit or 5), 8))
-
-    for cand in ranked.candidates:
-        if len(dream_summaries) >= max_results:
-            break
-        topic = cand.topic
-        active_decs = active_decs_by_topic.get(topic.topic_id)
-        if active_decs is None:
-            active_decs = list(
-                dream_repo.list_decisions(
-                    team_id=team_id,
-                    owner_scope_key=clean_owner,
-                    topic_id=topic.topic_id,
-                    statuses=("active",),
-                    statement_kinds=("assert",),
-                    scope_kind=SCOPE_KIND_PERSONAL,
-                )
-                or ()
-            )
-        if not topic_matches_query_distinctively(
-            topic,
-            query_tokens=query_tokens,
-            active_decisions=active_decs,
-            matched_cues=getattr(cand, "matched_cues", ()),
-            strict_tainted=False,
-        ):
-            continue
-        linked_cids = sorted(
-            {str(c).strip() for c in (topic.linked_records.get("conversation_ids") or ()) if str(c or "").strip()}
-        )
-        for cid in linked_cids:
-            conv_to_topics.setdefault(cid, []).append(topic.topic_id)
-        is_tainted = bool(topic.external_content_tainted) or any(
-            bool(d.external_content_tainted) for d in active_decs
-        )
-        if is_tainted:
-            tainted_topic_ids.append(topic.topic_id)
-        dream_summaries.append(
-            {
-                "topic_id": topic.topic_id,
-                "slug": topic.slug,
-                "title": _clean_text(topic.title, max_chars=120),
-                "status": topic.status,
-                "last_active_at_utc": topic.last_active_at_utc,
-                "active_decisions": (
-                    []
-                    if is_tainted
-                    else [_clean_text(d.decision_text, max_chars=140) for d in active_decs[:3]]
-                ),
-                "conversation_ids": linked_cids[:10],
-                "external_content_tainted": is_tainted,
-            }
-        )
 
     for card in cards:
         cid = str(card.get("conversation_id") or "").strip()

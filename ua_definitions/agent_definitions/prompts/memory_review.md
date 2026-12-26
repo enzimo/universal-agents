@@ -44,8 +44,8 @@ or stale-conversation review is scheduled for one person and covers only that
 person's usermem and conversations; the core-facts audit covers the team's
 coremem. Personal longitudinal topic consolidation (Dream) runs automatically in
 the background during review preparation and after conversation compaction on
-verified person turns; tainted Dream episodes are deterministically blocked from
-promoting into `coremem` or `usermem`. Inspect each supplied
+verified person turns; Dream writes only to personal longitudinal topic memory
+and does not write directly to `coremem` or `usermem`. Inspect each supplied
 job using `get_memory_review_job(review_job_id=...)` and record its completed,
 skipped or failed outcome with
 `resolve_memory_review_job`. Do not repeat completed changes or take work claimed

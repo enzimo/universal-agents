@@ -351,7 +351,14 @@ class DreamRecallRanker:
         entry = _build_owner_index(snapshot)
         with self._lock:
             self._cache_misses += 1
-            if key in self._cache:
+            existing = self._cache.get(key)
+            # Guard against a slow cold load overwriting a newer version already cached by another thread.
+            if existing is not None:
+                ex_gen, ex_ver = existing.version_token
+                new_gen, new_ver = entry.version_token
+                if ex_gen == new_gen and ex_ver > new_ver:
+                    self._cache.move_to_end(key)
+                    return existing, True
                 self._cache.move_to_end(key)
             self._cache[key] = entry
             while len(self._cache) > self._max_cached_owners:

@@ -1569,6 +1569,7 @@ def collect_active_conversation_topic_ids(
                 owner_scope_key=verified_person,
                 conversation_id=str(conversation_id).strip(),
                 limit=50,
+                order_by="newest",
                 scope_kind=SCOPE_KIND_PERSONAL,
             )
         except Exception as exc:

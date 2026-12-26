@@ -1181,10 +1181,12 @@ def _list_tags(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, An
 
 def _tag_thread(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any]:
     store = _conversation_store_for_agent(agent)
+    from_tainted = _is_active_task_tainted_for_tag_write(agent, store)
     rows = store.tag_thread_with_tags(
         conversation_id=inputs["conversation_id"], tags=normalize_topic_tags(inputs["tags"]),
         team_id=getattr(agent, "team_id", None), canonical_user_id=person,
         source="agent_tool", created_by_agent_id=getattr(agent, "id", None),
+        from_tainted_turn=from_tainted,
     )
     return {"conversation_id": inputs["conversation_id"], "tags": rows}
 

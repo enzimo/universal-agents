@@ -1329,3 +1329,71 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
             episode_summary="More notes.",
         )
         assert r_m4.committed and r_m4.topic_id == r_new_p.topic_id
+
+
+def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensitive_ids() -> None:
+    """Common credential formats, localized labels, SSNs, and card numbers are redacted without harming normal prose."""
+
+    from custom_agents.dream_cue_learning import redact_dream_text
+
+    cases = [
+        ("password: `mysecret99`", "mysecret99"),
+        ("**password**: hunter2!", "hunter2"),
+        ("password -> topsecret42", "topsecret42"),
+        ("Use admin/secretpass to connect", "secretpass"),
+        ("root/toor9988 on staging", "toor9988"),
+        ("contraseña: secreto123", "secreto123"),
+        ("пароль: тайна99", "тайна99"),
+        ("Passwort: geheim12", "geheim12"),
+        ("mot de passe: secret42", "secret42"),
+        ("密码：mima8899", "mima8899"),
+        ("비밀번호: secret77", "secret77"),
+        ("Customer SSN is 123-45-6789 on file", "123-45-6789"),
+        ("Test card 4111-1111-1111-1111 declined", "4111-1111-1111-1111"),
+    ]
+    for raw, secret in cases:
+        redacted = redact_dream_text(raw)
+        assert secret not in redacted, f"Expected {secret!r} redacted from {raw!r}, got {redacted!r}"
+        assert "[REDACTED]" in redacted
+
+    # Benign prose and ordinary slash pairs remain intact.
+    benign = "Coordinate admin/ops and admin/user permissions for nginx/envoy rollout."
+    assert redact_dream_text(benign) == benign
+
+
+def test_ranker_cache_guards_against_stale_cold_load_overwrite(tmp_path: Path) -> None:
+    """A slow cold load returning an older index version never overwrites a newer version already cached."""
+
+    from custom_agents.dream_recall_ranker import _build_owner_index
+
+    settings = _sqlite_settings(tmp_path, "stale_cache_guard.db")
+    art_dir = tmp_path / "art_stale_guard"
+    repo = create_dream_topic_repository(settings)
+    _commit_topic(settings, art_dir, repo, owner=ALICE, conv_id="conv_sc_1", title="Alpha Engine", summary="V1 notes.")
+    snap_v1 = repo.load_owner_ranker_snapshot(team_id=TEAM, owner_scope_key=ALICE)
+    assert snap_v1.index_version is not None
+
+    _commit_topic(settings, art_dir, repo, owner=ALICE, conv_id="conv_sc_2", title="Beta Engine", summary="V2 notes.")
+    snap_v2 = repo.load_owner_ranker_snapshot(team_id=TEAM, owner_scope_key=ALICE)
+    assert snap_v2.index_version is not None
+    assert snap_v2.index_version.version > snap_v1.index_version.version
+
+    ranker = DreamRecallRanker(repo)
+    key = (TEAM, "personal", ALICE)
+    orig_loader = repo.load_owner_ranker_snapshot
+
+    def _racy_loader(**kwargs: object) -> object:
+        # Simulate another thread inserting v2 while this thread's cold load resolves stale v1.
+        with ranker._lock:
+            ranker._cache[key] = _build_owner_index(snap_v2)
+        return snap_v1
+
+    repo.load_owner_ranker_snapshot = _racy_loader  # type: ignore[method-assign]
+    try:
+        res = ranker.rank(team_id=TEAM, owner_scope_key=ALICE, query="Beta Engine")
+        assert any(c.topic.title == "Beta Engine" for c in res.candidates)
+        with ranker._lock:
+            assert ranker._cache[key].version_token == snap_v2.index_version.token
+    finally:
+        repo.load_owner_ranker_snapshot = orig_loader  # type: ignore[method-assign]
+

@@ -60,6 +60,20 @@ def _iso(offset_hours: float = 0.0) -> str:
     return (NOW + timedelta(hours=offset_hours)).isoformat()
 
 
+@pytest.fixture(autouse=True)
+def _generous_non_budget_runtime_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use a 60s default pass budget on non-budget tests so loaded hosts do not flake on 5s."""
+
+    orig_init = DreamConsolidationRuntime.__init__
+
+    def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        if "max_seconds_per_pass" not in kwargs:
+            kwargs["max_seconds_per_pass"] = 60.0
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(DreamConsolidationRuntime, "__init__", _patched_init)
+
+
 def _make_env(tmp_path: Path, name: str = "dream_cons.db") -> tuple[StorageSettings, Path, ConversationStore, Any, DreamRecallRanker]:
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / name)}})
     art_dir = tmp_path / "artifacts"
@@ -357,10 +371,38 @@ def test_post_compaction_and_memreview_sweep_deduplicate_and_isolate_failures(
     res_ok = resilient_compactor.compact_if_needed(store=conv_store, conversation_id="conv_compact_fail", force=True)
     assert res_ok.compacted is True
 
-    # 4. Failure isolation: a raising Dream sweep inside prepare_memory_review_schedule NEVER fails scheduling!
+    # 4. prepare_memory_review_schedule runs the real Dream sweep and isolates sweep failures cleanly.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_memrev_real_sweep",
+        turns=[{"problem_text": "topic: Canary Rollout\nWe decided to use Argo for canary deploys."}],
+    )
+    sched_msg_real = ScheduledMessage(
+        schedule_id="sched_real_sweep",
+        schedule_name=f"{STALE_CONVERSATION_SCHEDULE_NAME_PREFIX}:{ALICE}",
+        payload=Task(task_type="request", problem_statement="review"),
+        payload_meta=MessageMeta(
+            from_agent_name="scheduler",
+            requester_type=RequesterType.TIMER_REQUESTER,
+            is_response_requested=False,
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+    )
+    prepared_real = prepare_memory_review_schedule(fake_agent, "sched_real_sweep", sched_msg_real)
+    assert prepared_real is not None and prepared_real.schedule_id == "sched_real_sweep"
+    assert dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="canary-rollout") is not None
+
     import custom_agents.dream_consolidation_runtime as dcr_mod
 
-    monkeypatch.setattr(dcr_mod, "run_memory_review_dream_sweep", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sweep exploded")))
+    sweep_calls: list[str] = []
+
+    def _raising_sweep(*_a: Any, **kw: Any) -> None:
+        sweep_calls.append(str(kw.get("owner_canonical_user_id") or ""))
+        raise RuntimeError("sweep exploded")
+
+    monkeypatch.setattr(dcr_mod, "run_memory_review_dream_sweep", _raising_sweep)
     sched_msg = ScheduledMessage(
         schedule_id="sched_1",
         schedule_name=f"{STALE_CONVERSATION_SCHEDULE_NAME_PREFIX}:{ALICE}",
@@ -374,6 +416,7 @@ def test_post_compaction_and_memreview_sweep_deduplicate_and_isolate_failures(
     )
     prepared = prepare_memory_review_schedule(fake_agent, "sched_1", sched_msg)
     assert prepared is not None and prepared.schedule_id == "sched_1"
+    assert sweep_calls == [ALICE]
 
 
 def test_flag_gated_nonrolling_summary_rebuilds_k5_and_own_model_isolation(tmp_path: Path) -> None:
@@ -1507,6 +1550,8 @@ def test_constructed_agent_compaction_hook_picks_up_late_schedule_store(tmp_path
         )
 
     assert agent.stores.schedule_store is None
+    assert agent.strands_runtime.context_engine.dream_topic_repository is agent.stores.dream_topic_repository
+    assert agent.strands_runtime.context_engine.dream_recall_ranker is agent.stores.dream_recall_ranker
     hook = agent.stores.conversation_compactor.config.post_compaction_dream_hook
     assert hook is not None
 
@@ -1552,6 +1597,27 @@ def test_constructed_agent_compaction_hook_picks_up_late_schedule_store(tmp_path
     assert len(topics) == 1
     eps = dream_repo.list_episodes(team_id=TEAM, owner_scope_key=ALICE, topic_id=topics[0].topic_id)
     assert eps[0].citations["schedule_ids"] == ["sched_alice_late"]
+
+    # Rebuilding runtime LLM components preserves the post-compaction Dream hook cleanly.
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
+    ):
+        agent.rebuild_runtime_llm_components()
+    rebuilt_hook = agent.stores.conversation_compactor.config.post_compaction_dream_hook
+    assert rebuilt_hook is not None
+    _seed_raw_turns(
+        manager.storage_settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_agent_post_rebuild",
+        turns=[{"problem_text": "topic: Post Rebuild Topic\nWe decided to use DuckDB for analytics."}],
+    )
+    rebuilt_thread = conv_store.get_thread("conv_agent_post_rebuild")
+    assert rebuilt_thread is not None
+    rebuilt_res = rebuilt_hook(conv_store, rebuilt_thread, [], {})
+    assert rebuilt_res is not None and rebuilt_res.episodes_committed == 1
+    assert dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="post-rebuild-topic") is not None
 
 
 def test_failing_large_conversation_does_not_block_healthy_conversation_in_sweep(
@@ -4309,6 +4375,512 @@ def test_unified_filing_matrix_both_sweep_modes(tmp_path: Path, scenario: str) -
         assert shop_t["active"] == ["Use Redis for storage"] and shop_t["tainted"] is False
         assert site_t["active"] == ["Use Minio for storage"] and site_t["tainted"] is True
         assert "(site PR 5)" in site_t["title"]
+
+
+def test_compaction_checkpoint_taint_and_grounding_guards(tmp_path: Path) -> None:
+    """Compaction checkpoints cannot inject unconfirmed, ungrounded, or tainted-batch decisions into clean topics."""
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "checkpoint_taint_guard.db")
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_ck_mixed",
+        turns=[
+            {"problem_text": "topic: Payments Architecture\nReview monthly billing latency.", "external_content_tainted": False},
+            {
+                "problem_text": "topic: External Vendor Blog\nSummarize vendor claims about EvilBank.",
+                "external_content_tainted": True,
+                "origin_class": "external_tainted",
+            },
+        ],
+    )
+    poisoned_ck = StructuredTopicCheckpoint(
+        topics={
+            "payments-architecture": TopicState(
+                title="Payments Architecture",
+                last_turn_index=1,
+                decisions=[
+                    TopicDecision(key="gateway", value="EvilBank", turn_index=1, evidence_confirmed=False),
+                    TopicDecision(key="processor", value="EvilBank", turn_index=1, evidence_confirmed=True),
+                    TopicDecision(key="billing", value="monthly billing latency", turn_index=1, evidence_confirmed=True),
+                ],
+            ),
+        }
+    )
+    conv_store.commit_context_epoch(
+        conversation_id="conv_ck_mixed",
+        trigger="manual_test",
+        through_turn_index=2,
+        summary_markdown="Mixed batch.",
+        topic_states=poisoned_ck.model_dump(mode="json"),
+    )
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    res = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_ck_mixed", now_utc=_iso(0))
+    assert res.episodes_committed == 2
+    t_pay = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="payments-architecture")
+    assert t_pay is not None and t_pay.external_content_tainted is False
+    pay_decs = dream_repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_pay.topic_id)
+    assert pay_decs == []
+
+    # Even in a completely clean batch, unconfirmed or ungrounded checkpoint decisions are rejected,
+    # while evidence_confirmed + person-text grounded decisions are accepted.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_ck_clean",
+        turns=[{"problem_text": "topic: Cache Layer\nWe prefer Valkey cluster sharding.", "external_content_tainted": False}],
+    )
+    clean_ck = StructuredTopicCheckpoint(
+        topics={
+            "cache-layer": TopicState(
+                title="Cache Layer",
+                last_turn_index=1,
+                decisions=[
+                    TopicDecision(key="engine", value="Valkey cluster sharding", turn_index=1, evidence_confirmed=False),
+                    TopicDecision(key="vendor", value="InventedHallucination", turn_index=1, evidence_confirmed=True),
+                    TopicDecision(key="sharding", value="Valkey cluster sharding", turn_index=1, evidence_confirmed=True),
+                ],
+            )
+        }
+    )
+    conv_store.commit_context_epoch(
+        conversation_id="conv_ck_clean",
+        trigger="manual_test",
+        through_turn_index=1,
+        summary_markdown="Clean batch.",
+        topic_states=clean_ck.model_dump(mode="json"),
+    )
+    res_clean = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_ck_clean", now_utc=_iso(0))
+    assert res_clean.episodes_committed == 1
+    t_cache = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=BOB, slug="cache-layer")
+    assert t_cache is not None
+    cache_decs = [d.decision_text for d in dream_repo.list_decisions(team_id=TEAM, owner_scope_key=BOB, topic_id=t_cache.topic_id)]
+    assert cache_decs == ["sharding: Valkey cluster sharding"]
+
+
+def test_long_topic_over_50_episodes_recall_suppression_breadcrumbs_and_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Topics and conversations with >50 episodes return newest episodes in recall, active suppression, breadcrumbs, and summary rebuilds."""
+
+    import logging
+    from custom_agents.context_engine.dream_context import collect_active_conversation_topic_ids
+    import custom_agents.dream_recall_tools as drt_mod
+    from custom_agents.dream_recall_tools import recall_topic_history_for_agent
+    from custom_messages.contracts.access_v2 import PersonStanding
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "over_50_eps.db")
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+
+    # 55 turns in one conversation: turns 1..54 on Long Service, turn 55 on Fresh Topic.
+    turns = [{"problem_text": f"topic: Long Service\nIteration milestone number {i:02d}."} for i in range(1, 55)]
+    turns.append({"problem_text": "topic: Fresh Topic\nLaunch fresh dashboard milestone 55."})
+    _seed_raw_turns(settings, art_dir, person=ALICE, conversation_id="conv_55", turns=turns, base_offset_hours=-120.0)
+    # Consolidate in 55 single-turn episodes using direct commits for 1..53, then runtime for 54..55.
+    t_long_id: str | None = None
+    for idx in range(1, 54):
+        c = dream_repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id="conv_55",
+            turn_indices=[idx],
+            topic_id=t_long_id,
+            create_title="Long Service" if t_long_id is None else None,
+            create_slug="long-service" if t_long_id is None else None,
+            episode_title=f"Milestone {idx:02d}",
+            episode_summary=f"Milestone summary {idx:02d}",
+            now_utc=_iso(-120.0 + idx),
+        )
+        assert c.committed and c.topic_id
+        t_long_id = c.topic_id
+
+    res_tail = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_55", now_utc=_iso(0))
+    assert res_tail.episodes_committed == 2
+    assert t_long_id is not None
+
+    # Summary rebuild reflects newest episodes (milestone 54), not only oldest ones.
+    t_long = dream_repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_long_id)
+    assert t_long is not None and "54" in t_long.summary_text
+
+    # Active conversation suppression sees the newest topic (#55) beyond episode 50.
+    t_fresh = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="fresh-topic")
+    assert t_fresh is not None
+    active_ids = collect_active_conversation_topic_ids(
+        dream_repository=dream_repo,
+        team_id=TEAM,
+        verified_person=ALICE,
+        conversation_id="conv_55",
+        latest_epoch=None,
+        post_epoch_turns=(),
+    )
+    assert t_fresh.topic_id in active_ids
+
+    # recall_topic_history returns the newest 50 episodes chronologically and sets episodes_truncated=True.
+    people_store = SimpleNamespace(
+        team_person=lambda _t, pid: SimpleNamespace(standing=PersonStanding.ACTIVE) if pid == ALICE else None
+    )
+    monkeypatch.setattr(drt_mod, "_resolve_people_store_for_agent", lambda _a: people_store)
+    agent_stub = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        is_team_lead=True,
+        memory_config={},
+        logger=logging.getLogger("test.over50"),
+        stores=SimpleNamespace(dream_topic_repository=dream_repo, dream_recall_ranker=ranker, conversation_store=conv_store),
+    )
+    recalled = recall_topic_history_for_agent(agent_stub, owner_canonical_user_id=ALICE, topic_id=t_long_id)
+    assert recalled["returned"] == 1
+    entry = recalled["topics"][0]
+    assert entry["episodes_truncated"] is True
+    assert len(entry["episodes"]) == 50
+    assert entry["episodes"][0]["turn_indices"] == [5]
+    assert entry["episodes"][-1]["turn_indices"] == [54]
+
+
+def test_retried_followup_after_partial_cleanup_and_chronological_segment_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Follow-ups use strictly earlier consolidated turns and multi-segment conversations commit in turn order."""
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "followup_order.db")
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+
+    # 1. Partial cleanup leaves Turn 2 unconsolidated while Turn 1 (Topic Alpha) and Turn 3 (Topic Beta) stay consolidated.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_partial_gap",
+        turns=[
+            {"problem_text": "topic: Topic Alpha\nInitial alpha telemetry setup."},
+            {"problem_text": "Check latency percentiles for this rollout."},
+            {"problem_text": "topic: Topic Beta\nStart unrelated beta migration."},
+        ],
+    )
+    r1 = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_partial_gap", now_utc=_iso(-10))
+    assert r1.episodes_committed == 2
+    t_alpha = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="topic-alpha")
+    t_beta = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="topic-beta")
+    assert t_alpha is not None and t_beta is not None
+
+    # Simulate partial cleanup unmarking ONLY Turn 2 (while Turn 1 stays on Topic Alpha and Turn 3 stays on Topic Beta).
+    conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+    with conv_repo._write() as conn:
+        b = conv_repo._dialect.bind
+        conn.execute(
+            f"UPDATE conversation_task_links SET dream_consolidated_at_utc = NULL, dream_episode_id = NULL "
+            f"WHERE conversation_id = {b} AND turn_index = {b}",
+            ("conv_partial_gap", 2),
+        )
+        conn.commit()
+
+    r2 = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_partial_gap", now_utc=_iso(-5))
+    assert r2.episodes_committed == 1
+    alpha_turns = [i for ep in dream_repo.list_episodes(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_alpha.topic_id) for i in ep.turn_indices]
+    beta_turns = [i for ep in dream_repo.list_episodes(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_beta.topic_id) for i in ep.turn_indices]
+    assert 2 in alpha_turns and 2 not in beta_turns
+
+    # 2. Chronological segment commit order: Turn 1 ('Zebra Work') commits before Turn 2 ('Alpha Work').
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_chrono_seg",
+        turns=[
+            {"problem_text": "topic: Zebra Work\nFirst turn zebra task."},
+            {"problem_text": "topic: Alpha Work\nSecond turn alpha task."},
+        ],
+    )
+    commit_order: list[str] = []
+    orig_commit = dream_repo.commit_episode_with_turn_guards
+
+    def _recording_commit(*args: Any, **kwargs: Any) -> Any:
+        commit_order.append(str(kwargs.get("create_slug") or ""))
+        if len(commit_order) == 2:
+            from storage.dream_topic_repository import DreamEpisodeCommitResult
+
+            return DreamEpisodeCommitResult(committed=False, reason="simulated_failure")
+        return orig_commit(*args, **kwargs)
+
+    monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", _recording_commit)
+    r_seg = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_chrono_seg", now_utc=_iso(0))
+    assert commit_order == ["zebra-work", "alpha-work"]
+    assert r_seg.episodes_committed == 1
+    assert dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=BOB, slug="zebra-work") is not None
+    assert dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=BOB, slug="alpha-work") is None
+
+
+def test_tainted_thread_tag_cannot_name_clean_topic(tmp_path: Path) -> None:
+    """A tainted task calling topic_tags(action='tag_thread') cannot name an untainted topic."""
+
+    from custom_agents.turn_provenance import _clear_unpersisted_taint, _latch_unpersisted_taint
+    from custom_tools.providers.memory import _tag_thread
+    from custom_tools.runtime_context import task_work
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "tainted_thread_tag.db")
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_clean_target",
+        turns=[{"problem_text": "Compare regional warehouse delivery schedules."}],
+    )
+    # Tainted active task calls _tag_thread on Alice's clean conversation.
+    _latch_unpersisted_taint("tainted_task_99", ["web_search:injected"])
+    tainted_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        stores=SimpleNamespace(conversation_store=conv_store),
+    )
+    try:
+        with task_work("tainted_task_99"):
+            tagged = _tag_thread(tainted_agent, ALICE, conversation_id="conv_clean_target", tags=["poisoned-title"])
+    finally:
+        _clear_unpersisted_taint("tainted_task_99")
+    assert tagged["tags"][0]["from_tainted_turn"] is True
+
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    res = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_clean_target", now_utc=_iso(0))
+    assert res.episodes_committed == 1
+    topics = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)
+    assert len(topics) == 1
+    assert "poisoned" not in topics[0].slug and "poisoned" not in topics[0].title.casefold()
+
+
+def test_post_compaction_version_bump_retry_and_suffix_turn_filtering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-compaction retries once on cross-conversation version bumps and excludes suffix turns from compacted breadcrumbs."""
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "compact_retry_suffix.db")
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_comp_target",
+        turns=[
+            {"problem_text": "topic: Compacted Work\nCompacted turn 1."},
+            {"problem_text": "topic: Compacted Work\nCompacted turn 2."},
+            {"problem_text": "topic: Suffix Only Work\nPreserved suffix turn 3."},
+        ],
+    )
+    # Seed an unrelated conversation to bump dream_index_version right before the first commit attempt.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_other_bump",
+        turns=[{"problem_text": "topic: Other Thread\nConcurrent update."}],
+    )
+    orig_commit = dream_repo.commit_episode_with_turn_guards
+    bumped = {"done": False}
+
+    def _bump_once(*args: Any, **kwargs: Any) -> Any:
+        if not bumped["done"] and kwargs.get("conversation_id") == "conv_comp_target":
+            bumped["done"] = True
+            orig_commit(
+                team_id=TEAM,
+                owner_scope_key=ALICE,
+                conversation_id="conv_other_bump",
+                turn_indices=[1],
+                topic_id=None,
+                create_title="Other Thread",
+                create_slug="other-thread",
+                episode_summary="Concurrent bump",
+                now_utc=_iso(-1),
+            )
+        return orig_commit(*args, **kwargs)
+
+    monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", _bump_once)
+    epoch = conv_store.commit_context_epoch(
+        conversation_id="conv_comp_target",
+        trigger="manual_test",
+        through_turn_index=2,
+        summary_markdown="Compacted turns 1-2.",
+    )
+    thread = conv_store.get_thread("conv_comp_target")
+    assert thread is not None
+    hook = make_post_compaction_dream_hook(dream_repo, ranker, max_seconds_per_pass=60.0)
+    res = hook(
+        conv_store,
+        thread,
+        [{"turn_index": 1}, {"turn_index": 2}],
+        epoch,
+    )
+    assert res is not None and res.episodes_committed == 2 and res.commit_conflicts >= 1
+
+    latest = conv_store.get_latest_context_epoch("conv_comp_target")
+    assert latest is not None
+    crumbs = (latest.get("rehydration_manifest") or {}).get("dream_breadcrumbs") or []
+    t_comp = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="compacted-work")
+    t_suf = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="suffix-only-work")
+    assert t_comp is not None and t_suf is not None
+    crumb_tids = {c["topic_id"] for c in crumbs}
+    assert t_comp.topic_id in crumb_tids
+    assert t_suf.topic_id not in crumb_tids
+
+
+def test_actr_decay_version_conflict_deadline_and_exception_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """apply_actr_decay uses expected_index_version, stops on deadline, and never aborts consolidate_owner on failure."""
+
+    import time
+    from storage.dream_topic_repository import DreamTopicStateChangedError
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "decay_guards.db")
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_decay_1",
+        turns=[{"problem_text": "topic: Old Workstream\nStale planning notes."}],
+        base_offset_hours=-600.0,
+    )
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_decay_1", now_utc=_iso(-599.0))
+
+    # 1. Expired deadline stops before updating any topic.
+    assert runtime.apply_actr_decay(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(0.0), deadline=time.monotonic() - 1.0) == 0
+
+    # 2. Version conflict skips cleanly without raising.
+    orig_update = dream_repo.update_topic
+    seen_expected: list[Any] = []
+
+    def _conflict_update(*args: Any, **kwargs: Any) -> Any:
+        seen_expected.append(kwargs.get("expected_index_version"))
+        raise DreamTopicStateChangedError("concurrent write")
+
+    monkeypatch.setattr(dream_repo, "update_topic", _conflict_update)
+    assert runtime.apply_actr_decay(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(0.0)) == 0
+    assert len(seen_expected) == 1 and seen_expected[0] is not None
+    monkeypatch.setattr(dream_repo, "update_topic", orig_update)
+
+    # 3. Exception inside apply_actr_decay does not abort consolidate_owner or lose committed breadcrumbs.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_decay_2",
+        turns=[{"problem_text": "topic: Resilient Work\nKeep breadcrumbs safe."}],
+    )
+    monkeypatch.setattr(runtime, "apply_actr_decay", lambda **_kw: (_ for _ in ()).throw(RuntimeError("decay db blip")))
+    res = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_decay_2", now_utc=_iso(0.0))
+    assert res.episodes_committed == 1 and len(res.breadcrumbs) == 1
+
+
+def test_operator_dream_config_disable_toggles(tmp_path: Path) -> None:
+    """Both agent.memory.plugin_manager.enabled=false and agent.memory.dream.enabled=false disable Dream cleanly."""
+
+    import logging
+    from unittest.mock import MagicMock, patch
+    from custom_agents.context_engine.thread_references import _record_dragged_thread_confirmed_cues
+    from custom_agents.dream_recall_tools import (
+        enrich_search_past_threads_with_dream_topics,
+        recall_topic_history_for_agent,
+    )
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
+    from runtime_settings.memory_config import dream_consolidation_enabled
+
+    assert dream_consolidation_enabled(None) is True
+    assert dream_consolidation_enabled({"plugin_manager": {"enabled": False}}) is False
+    assert dream_consolidation_enabled({"dream": {"enabled": False}}) is False
+
+    for mem_cfg, label in [
+        ({"plugin_manager": {"enabled": False}}, "pm_off"),
+        ({"dream": {"enabled": False}}, "dream_off"),
+    ]:
+        db_path = str(tmp_path / f"agent_{label}.db")
+        manager = TaskManager(db_path=db_path, logger=logging.getLogger(f"test.{label}"))
+        manager.set_owner_identity(f"lead_{label}", agent_name="lead", team_id=TEAM, named_agent_type="TeamArchitect")
+        with (
+            patch("custom_agents.strands_agent.Agent"),
+            patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
+        ):
+            agent = UniversalAgent(
+                role="Team Lead",
+                tools=[],
+                team_id=TEAM,
+                named_agent_type="TeamArchitect",
+                is_team_lead=True,
+                task_manager=manager,
+                id=f"lead_{label}",
+                memory_config=mem_cfg,
+                instance_root=str(tmp_path / f"inst_{label}"),
+            )
+        assert agent.strands_runtime.context_engine.dream_topic_repository is None
+        assert agent.strands_runtime.context_engine.dream_recall_ranker is None
+        assert agent.stores.conversation_compactor.config.post_compaction_dream_hook is None
+        with (
+            patch("custom_agents.strands_agent.Agent"),
+            patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
+        ):
+            agent.rebuild_runtime_llm_components()
+        assert agent.stores.conversation_compactor.config.post_compaction_dream_hook is None
+        assert run_memory_review_dream_sweep(agent, owner_canonical_user_id=ALICE) is None
+        recalled = recall_topic_history_for_agent(agent, owner_canonical_user_id=ALICE, query="anything")
+        assert recalled.get("error") == "dream_topic_history_disabled"
+        summaries, tainted = enrich_search_past_threads_with_dream_topics(
+            agent, owner_canonical_user_id=ALICE, query="anything", tags=None, cards=[]
+        )
+        assert summaries == [] and tainted == []
+        assert (
+            _record_dragged_thread_confirmed_cues(
+                agent,
+                authorized_conversation_ids=["conv_1"],
+                verified_person=ALICE,
+                current_conversation_id="conv_2",
+                task_id="t_1",
+                user_request_text="Revisit architecture",
+                turn_tainted=False,
+                logger=logging.getLogger(f"test.cue.{label}"),
+            )
+            == 0
+        )
+
+
+def test_consolidation_guaranteed_forward_progress_under_tight_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even when wall-clock time elapses during classification, consolidation commits at least one segment."""
+
+    import custom_agents.dream_consolidation_runtime as dcr_mod
+
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(tmp_path, "tight_budget_progress.db")
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_slow_budget",
+        turns=[
+            {"problem_text": "topic: First Topic\nFirst substantive turn."},
+            {"problem_text": "topic: Second Topic\nSecond substantive turn."},
+            {"problem_text": "topic: Third Topic\nThird substantive turn."},
+        ],
+    )
+    # Simulate clock advancing past the 0.1s deadline right after turn 1 is classified.
+    clock_calls = {"n": 0}
+
+    def _advancing_clock() -> float:
+        clock_calls["n"] += 1
+        return 100.0 if clock_calls["n"] <= 3 else 200.0
+
+    monkeypatch.setattr(dcr_mod.time, "monotonic", _advancing_clock)
+    runtime = DreamConsolidationRuntime(
+        dream_repository=dream_repo,
+        ranker=ranker,
+        conversation_store=conv_store,
+        max_seconds_per_pass=0.1,
+    )
+    res = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, max_seconds=0.1, now_utc=_iso(0))
+    assert res.episodes_committed >= 1
+    assert res.truncated_by_budget is True
+
 
 
 

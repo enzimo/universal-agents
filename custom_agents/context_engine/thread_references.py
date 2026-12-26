@@ -579,6 +579,10 @@ def _record_dragged_thread_confirmed_cues(
     try:
         from custom_agents.dream_cue_learning import harvest_word_cues
         from custom_agents.turn_provenance import peek_unpersisted_taint
+        from runtime_settings.memory_config import dream_consolidation_enabled
+
+        if not dream_consolidation_enabled(getattr(agent, "memory_config", None)):
+            return 0
 
         if task_id and peek_unpersisted_taint([task_id]):
             return 0
@@ -596,6 +600,12 @@ def _record_dragged_thread_confirmed_cues(
         if source_turn_index <= 0:
             return 0
 
+        get_earliest_tainted = getattr(conv_store, "get_earliest_tainted_turn_index", None)
+        if callable(get_earliest_tainted):
+            earliest_tainted = get_earliest_tainted(clean_conv)
+            if earliest_tainted is not None and source_turn_index >= int(earliest_tainted):
+                return 0
+
         owner_df = (
             dream_ranker.get_owner_term_doc_freq(team_id=team_id, owner_scope_key=clean_person)
             if dream_ranker is not None and callable(getattr(dream_ranker, "get_owner_term_doc_freq", None))
@@ -608,9 +618,10 @@ def _record_dragged_thread_confirmed_cues(
                 owner_scope_key=clean_person,
                 conversation_id=ref_cid,
                 limit=20,
+                order_by="newest",
             )
             seen_topics: set[str] = set()
-            for ep in reversed(episodes):
+            for ep in episodes:
                 if ep.external_content_tainted or not ep.topic_id or ep.topic_id in seen_topics:
                     continue
                 topic = dream_repo.get_topic(

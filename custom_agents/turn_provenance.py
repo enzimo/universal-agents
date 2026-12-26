@@ -991,6 +991,7 @@ def inspect_strands_messages_provenance(
                 [_OFFLOADED_INSPECT_MARKER],
                 [_OFFLOADED_SEARCH_THREADS_MARKER],
                 [_OFFLOADED_CONV_TURNS_MARKER],
+                [_OFFLOADED_RECALL_TOPIC_HISTORY_MARKER],
             )
         ):
             continue

@@ -1180,8 +1180,10 @@ def prepare_memory_review_schedule(
         # Run bounded, strictly deterministic Dream consolidation sweep for this person's unconsolidated turns.
         try:
             from custom_agents.dream_consolidation_runtime import run_memory_review_dream_sweep
+            from runtime_settings.memory_config import dream_consolidation_enabled
 
-            run_memory_review_dream_sweep(agent, owner_canonical_user_id=owner)
+            if dream_consolidation_enabled(getattr(agent, "memory_config", None)):
+                run_memory_review_dream_sweep(agent, owner_canonical_user_id=owner)
         except Exception as exc:
             agent.logger.warning(
                 "[%s] Memory review Dream consolidation sweep failed; continuing schedule preparation. "

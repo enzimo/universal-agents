@@ -11310,11 +11310,18 @@ TeamLead-only read-only `recall_topic_history` tool.
   cited conversation, turn, artifact, objective, knowledge-page, and schedule
   references via Gate-1 checks, applies explicit untainted merge directives
   chronologically inside `commit_episode_with_turn_guards`, propagates monotonic
-  `external_content_tainted` (blocking tainted episodes from promoting to
-  `coremem`/`usermem`), performs flag-gated non-rolling summary rebuilds from
-  episode summaries (every `K=5` touches or on decision/open-loop/missing
-  triggers), computes ACT-R activation decay (`active <-> dormant`), and honors
-  `/auth model me` personal-model isolation fail-closed.
+  `external_content_tainted` (Dream does not directly write to `coremem` or
+  `usermem` today; `can_promote_dream_to_pinned_memory` is pre-wired as a guard
+  for any future promotion path), performs flag-gated non-rolling deterministic
+  summary rebuilds from episode summaries (every `K=5` touches or on
+  decision/open-loop/missing triggers; production MemReview and post-compaction
+  entry points currently run strictly deterministically with
+  `allow_llm_synthesis=False`, while optional model-written synthesis and
+  fail-closed `/auth model me` isolation are reserved for an explicit
+  synthesizer hook), and computes version-guarded ACT-R activation decay
+  (`active <-> dormant`). Operators can disable Dream consolidation, Layer-2
+  topic maps, cue learning, and recall via `agent.memory.dream.enabled: false`
+  or `agent.memory.plugin_manager.enabled: false`.
 - **Cache-stable Layer-2 topic map, Layer-3 breadcrumbs, and Layer-4 recall (`custom_agents/context_engine/dream_context.py`, `layer2_snapshot.py`, `native_history.py`, `thread_references.py`, `default.py`):**
   - **Layer 2 (`<dream_topic_map read_only="true">`):** For verified
     human-to-TeamLead turns only, selects the most active/recent untainted

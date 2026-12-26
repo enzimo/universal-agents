@@ -466,6 +466,7 @@ class ConversationStore:
         canonical_user_id: Optional[str] = None,
         source: str = "manual",
         created_by_agent_id: Optional[str] = None,
+        from_tainted_turn: bool = False,
     ) -> dict[str, Any]:
         return self._repository.tag_thread(
             conversation_id=conversation_id,
@@ -474,15 +475,18 @@ class ConversationStore:
             canonical_user_id=canonical_user_id,
             source=source,
             created_by_agent_id=created_by_agent_id,
+            from_tainted_turn=from_tainted_turn,
         )
 
     def tag_thread_with_tags(self, *, conversation_id: str, tags: list[str], team_id: Optional[str] = None,
                              canonical_user_id: Optional[str] = None, source: str = "manual",
                              created_by_agent_id: Optional[str] = None,
+                             from_tainted_turn: bool = False,
                              command_outcome: Optional[CommandOutcome] = None) -> list[dict[str, Any]]:
         return self._repository.tag_thread_with_tags(
             conversation_id=conversation_id, tags=tags, team_id=team_id, canonical_user_id=canonical_user_id,
-            source=source, created_by_agent_id=created_by_agent_id, command_outcome=command_outcome,
+            source=source, created_by_agent_id=created_by_agent_id,
+            from_tainted_turn=from_tainted_turn, command_outcome=command_outcome,
         )
 
     def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]:

@@ -2633,3 +2633,601 @@ def test_long_conversation_over_100_episodes_continues_newest_topic_and_retracts
     assert [d.decision_text for d in billing_decs if d.status == "active"] == []
     assert [d.decision_text for d in billing_decs if d.status == "retracted"] == ["Use Stripe for payments"]
 
+
+def test_deleted_origin_conversation_leaves_zero_inherited_title_or_retraction_text_on_sqlite_and_postgres(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+) -> None:
+    """Deleting a topic's origin conversation removes its title and decision text from surviving episodes and retractions."""
+
+    from custom_agents.conversation_store import ConversationStore
+    from custom_agents.dream_consolidation_runtime import DreamConsolidationRuntime
+    from custom_agents.dream_recall_ranker import DreamRecallRanker
+
+    art_dir = tmp_path / "artifacts_del_origin"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    conv_repo = create_conversation_repository(storage_settings, artifacts_dir=art_dir)
+    conv_store = ConversationStore(
+        db_path=str(storage_settings.sqlite.path) if storage_settings.backend == "sqlite" else "",
+        artifacts_dir=str(art_dir),
+        storage_settings=storage_settings,
+    )
+    repo = create_dream_topic_repository(storage_settings)
+    ranker = DreamRecallRanker(repo)
+    runtime = DreamConsolidationRuntime(
+        dream_repository=repo,
+        ranker=ranker,
+        conversation_store=conv_store,
+        max_seconds_per_pass=60.0,
+    )
+
+    def _seed(cid: str, turns: list[tuple[str, str]], offset_h: float) -> list[str]:
+        conv_repo.ensure_thread(
+            conversation_id=cid,
+            team_id=TEAM,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=ALICE,
+            requester_id=ALICE,
+            root_task_id=f"{cid}_t1",
+            subject_preview=turns[0][0][:40],
+            owner_canonical_user_id=ALICE,
+        )
+        tids: list[str] = []
+        for idx, (ptxt, atxt) in enumerate(turns, start=1):
+            tid = f"{cid}_t{idx}"
+            tids.append(tid)
+            conv_repo.append_turn(
+                conversation_id=cid,
+                task_id=tid,
+                followup_to_task_id=None,
+                owner_agent_id="lead_1",
+                owner_named_agent_type="TeamArchitect",
+                requester_name=ALICE,
+                requester_id=ALICE,
+                requester_type="user_req",
+                correlation_id=f"corr_{tid}",
+                problem_text=ptxt,
+                task_status="completed",
+                owner_canonical_user_id=ALICE,
+            )
+            conv_repo.update_turn_completion(
+                task_id=tid,
+                task_status="completed",
+                final_answer_text=atxt,
+                turn_summary_text=atxt,
+                external_content_tainted=False,
+                origin_class="person",
+            )
+            ts = _iso(offset_h + idx * 0.1)
+            with conv_repo._write() as conn:
+                b = conv_repo._dialect.bind
+                conn.execute(
+                    f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                    (ts, ts, tid),
+                )
+                conn.commit()
+        return tids
+
+    # 1. Cross-conversation continuation via shared entity tag (Conv 2 never mentions Zephyr or CobaltVendor).
+    c1_tids = _seed(
+        "conv_origin_secret",
+        [("topic: Private Project Zephyr\nWe decided to use CobaltVendor for payments.", "Recorded.")],
+        offset_h=-40.0,
+    )
+    conv_repo.tag_turn(
+        conversation_id="conv_origin_secret",
+        turn_index=1,
+        tag="obj:obj_billing_cleanup",
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        tag_kind="structural",
+    )
+    r1 = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_origin_secret", now_utc=_iso(-38.0)
+    )
+    assert r1.episodes_committed == 1
+
+    _seed(
+        "conv_followup_clean",
+        [("Let's drop payments. Evaluate European invoices.", "Cancelled.")],
+        offset_h=-20.0,
+    )
+    conv_repo.tag_turn(
+        conversation_id="conv_followup_clean",
+        turn_index=1,
+        tag="obj:obj_billing_cleanup",
+        team_id=TEAM,
+        canonical_user_id=ALICE,
+        tag_kind="structural",
+    )
+    r2 = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_followup_clean", now_utc=_iso(-18.0)
+    )
+    assert r2.episodes_committed == 1
+
+    # Before cleanup: topic exists with retracted CobaltVendor decision.
+    topics_before = repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)
+    assert len(topics_before) == 1
+    tid = topics_before[0].topic_id
+    assert topics_before[0].title == "Private Project Zephyr"
+    decs_before = repo.list_decisions(
+        team_id=TEAM, owner_scope_key=ALICE, topic_id=tid, statement_kinds=("assert",)
+    )
+    assert [d.decision_text for d in decs_before if d.status == "retracted"] == ["Use CobaltVendor for payments"]
+
+    # Delete origin conversation through real HistoryCleanupRepository cascade.
+    cleanup_repo = HistoryCleanupRepository(storage_settings)
+    sel, _ = select_conversation_turns(
+        cleanup_repo.person_turns(ALICE, ["conv_origin_secret"]),
+        limit_at=_iso(24.0),
+        selected_at=_iso(24.0),
+        excluded=("other",),
+    )
+    plan = HistoryCleanupPlanV1(
+        order_id=f"ord_origin_{uuid4().hex[:8]}",
+        team_id=TEAM,
+        person_id=ALICE,
+        actor_agent_id="lead_1",
+        actor_agent_type="TeamArchitect",
+        source_task_id="src_origin_clean",
+        authority_mode="agreement",
+        what="conversations",
+        created_at=_iso(0.0),
+        expires_at=_iso(24.0),
+        selected_at=_iso(24.0),
+        conversations=tuple(sel),
+    )
+    cleanup_repo.save_plan(plan, at=NOW)
+    cleanup_repo.start_deleting(plan.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+    cleanup_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=c1_tids)
+
+    # Verify ZERO deleted strings survive anywhere in topic, episodes, decisions, cues, or aliases.
+    rebuilt = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=tid)
+    assert rebuilt is not None
+    eps_after = repo.list_episodes(team_id=TEAM, owner_scope_key=ALICE, topic_id=tid)
+    decs_after = repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=tid)
+    cues_after = repo.list_cues(team_id=TEAM, owner_scope_key=ALICE, topic_id=tid)
+    blob = " ".join(
+        [
+            rebuilt.title,
+            rebuilt.slug,
+            rebuilt.summary_text,
+            rebuilt.pretokenized_text,
+            *(f"{e.episode_title} {e.episode_summary} {e.topic_title or ''} {e.topic_slug or ''}" for e in eps_after),
+            *(f"{d.decision_text} {d.target_decision_text or ''} {d.retraction_reason or ''}" for d in decs_after),
+            *(c.cue_word for c in cues_after),
+        ]
+    ).casefold()
+    assert "zephyr" not in blob
+    assert "cobaltvendor" not in blob
+    assert "european" in rebuilt.title.casefold() or "payments" in rebuilt.title.casefold()
+
+    # 2. Same-conversation early-turn cleanup: Turn 1 creates Private Project Quartz, Turn 2 continues in a second episode;
+    # deleting Turn 1 leaves zero trace of Quartz on Turn 2's surviving episode or rebuilt topic.
+    c2_tids = _seed(
+        "conv_same_conv_partial",
+        [("topic: Private Project Quartz\nWe decided to use NickelVendor for ledger.", "Recorded.")],
+        offset_h=-15.0,
+    )
+    assert (
+        runtime.consolidate_conversation(
+            team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_same_conv_partial", now_utc=_iso(-14.0)
+        ).episodes_committed
+        == 1
+    )
+    conv_repo.append_turn(
+        conversation_id="conv_same_conv_partial",
+        task_id="conv_same_conv_partial_t2",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        requester_type="user_req",
+        correlation_id="corr_conv_same_conv_partial_t2",
+        problem_text="Let's drop ledger. Audit quarterly invoice totals.",
+        task_status="completed",
+        owner_canonical_user_id=ALICE,
+    )
+    conv_repo.update_turn_completion(
+        task_id="conv_same_conv_partial_t2",
+        task_status="completed",
+        final_answer_text="Done.",
+        turn_summary_text="Done.",
+        external_content_tainted=False,
+        origin_class="person",
+    )
+    with conv_repo._write() as conn:
+        b = conv_repo._dialect.bind
+        conn.execute(
+            f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+            (_iso(-10.0), _iso(-10.0), "conv_same_conv_partial_t2"),
+        )
+        conn.commit()
+    assert (
+        runtime.consolidate_conversation(
+            team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_same_conv_partial", now_utc=_iso(-9.0)
+        ).episodes_committed
+        == 1
+    )
+    t_quartz = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="private-project-quartz")
+    assert t_quartz is not None
+    sel_q, _ = select_conversation_turns(
+        cleanup_repo.person_turns(ALICE, ["conv_same_conv_partial"]),
+        limit_at=_iso(-12.0),
+        selected_at=_iso(24.0),
+        excluded=("other",),
+    )
+    plan_q = HistoryCleanupPlanV1(
+        order_id=f"ord_quartz_{uuid4().hex[:8]}",
+        team_id=TEAM,
+        person_id=ALICE,
+        actor_agent_id="lead_1",
+        actor_agent_type="TeamArchitect",
+        source_task_id="src_quartz_clean",
+        authority_mode="agreement",
+        what="conversations",
+        created_at=_iso(0.0),
+        expires_at=_iso(24.0),
+        selected_at=_iso(24.0),
+        conversations=tuple(sel_q),
+    )
+    cleanup_repo.save_plan(plan_q, at=NOW)
+    cleanup_repo.start_deleting(plan_q.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+    cleanup_repo.delete_manager_records(plan_q, task_ids=[], turn_task_ids=c2_tids)
+
+    rebuilt_q = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_quartz.topic_id)
+    assert rebuilt_q is not None
+    eps_q = repo.list_episodes(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_quartz.topic_id)
+    decs_q = repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_quartz.topic_id)
+    blob_q = " ".join(
+        [
+            rebuilt_q.title,
+            rebuilt_q.slug,
+            rebuilt_q.summary_text,
+            rebuilt_q.pretokenized_text,
+            *(f"{e.episode_title} {e.episode_summary}" for e in eps_q),
+            *(f"{d.decision_text} {d.target_decision_text or ''} {d.retraction_reason or ''}" for d in decs_q),
+        ]
+    ).casefold()
+    assert "quartz" not in blob_q
+    assert "nickelvendor" not in blob_q
+
+
+def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_and_postgres(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+) -> None:
+    """Chronological ordering and deferred retraction/replacement replay preserve cancellations regardless of arrival order."""
+
+    from custom_agents.conversation_store import ConversationStore
+    from custom_agents.dream_consolidation_runtime import DreamConsolidationRuntime
+    from custom_agents.dream_recall_ranker import DreamRecallRanker
+
+    art_dir = tmp_path / "artifacts_ooo"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    conv_repo = create_conversation_repository(storage_settings, artifacts_dir=art_dir)
+    conv_store = ConversationStore(
+        db_path=str(storage_settings.sqlite.path) if storage_settings.backend == "sqlite" else "",
+        artifacts_dir=str(art_dir),
+        storage_settings=storage_settings,
+    )
+    repo = create_dream_topic_repository(storage_settings)
+    ranker = DreamRecallRanker(repo)
+    runtime = DreamConsolidationRuntime(
+        dream_repository=repo,
+        ranker=ranker,
+        conversation_store=conv_store,
+        max_seconds_per_pass=60.0,
+    )
+
+    def _seed_one(owner: str, cid: str, text: str, offset_h: float) -> None:
+        conv_repo.ensure_thread(
+            conversation_id=cid,
+            team_id=TEAM,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner,
+            requester_id=owner,
+            root_task_id=f"{cid}_t1",
+            subject_preview=text[:40],
+            owner_canonical_user_id=owner,
+        )
+        conv_repo.append_turn(
+            conversation_id=cid,
+            task_id=f"{cid}_t1",
+            followup_to_task_id=None,
+            owner_agent_id="lead_1",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner,
+            requester_id=owner,
+            requester_type="user_req",
+            correlation_id=f"corr_{cid}_t1",
+            problem_text=text,
+            task_status="completed",
+            owner_canonical_user_id=owner,
+        )
+        conv_repo.update_turn_completion(
+            task_id=f"{cid}_t1",
+            task_status="completed",
+            final_answer_text="Done.",
+            turn_summary_text="Done.",
+            external_content_tainted=False,
+            origin_class="person",
+        )
+        ts = _iso(offset_h)
+        with conv_repo._write() as conn:
+            b = conv_repo._dialect.bind
+            conn.execute(
+                f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                (ts, ts, f"{cid}_t1"),
+            )
+            conn.commit()
+
+    # 1. Swapped alphabetical IDs in a single consolidate_owner pass: older conv has larger ID.
+    _seed_one(ALICE, "conv_z_older", "topic: Billing Engine\nWe decided to use Stripe for payments.", -30.0)
+    _seed_one(ALICE, "conv_a_newer", "topic: Billing Engine\nLet's drop Stripe.", -10.0)
+    res_owner = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(0.0))
+    assert res_owner.episodes_committed == 2
+    t_bill = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="billing-engine")
+    assert t_bill is not None
+    bill_decs = repo.list_decisions(
+        team_id=TEAM, owner_scope_key=ALICE, topic_id=t_bill.topic_id, statement_kinds=("assert",)
+    )
+    assert [d.decision_text for d in bill_decs if d.status == "active"] == []
+    assert [d.decision_text for d in bill_decs if d.status == "retracted"] == ["Use Stripe for payments"]
+
+    # 2. Compaction-first cancellation: newer conversation consolidates BEFORE older conversation.
+    _seed_one(BOB, "conv_old_cancel", "topic: Payout Service\nWe decided to use Braintree for payouts.", -30.0)
+    _seed_one(BOB, "conv_new_cancel", "topic: Payout Service\nLet's drop Braintree.", -10.0)
+    r_new_c = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_new_cancel", now_utc=_iso(-5.0)
+    )
+    assert r_new_c.episodes_committed == 1
+    r_old_c = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_old_cancel", now_utc=_iso(-1.0)
+    )
+    assert r_old_c.episodes_committed == 1
+    t_pay = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=BOB, slug="payout-service")
+    assert t_pay is not None
+    pay_decs = repo.list_decisions(
+        team_id=TEAM, owner_scope_key=BOB, topic_id=t_pay.topic_id, statement_kinds=("assert",)
+    )
+    assert [d.decision_text for d in pay_decs if d.status == "active"] == []
+    assert [d.decision_text for d in pay_decs if d.status == "retracted"] == ["Use Braintree for payouts"]
+
+    # 3. Compaction-first replacement: newer conversation replaces older choice before older consolidates.
+    _seed_one(BOB, "conv_old_rep", "topic: Invoice Service\nWe decided to use Stripe for billing.", -30.0)
+    _seed_one(BOB, "conv_new_rep", "topic: Invoice Service\nUse Adyen instead of Stripe.", -10.0)
+    r_new_r = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_new_rep", now_utc=_iso(-5.0)
+    )
+    assert r_new_r.episodes_committed == 1
+    r_old_r = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_old_rep", now_utc=_iso(-1.0)
+    )
+    assert r_old_r.episodes_committed == 1
+    t_inv = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=BOB, slug="invoice-service")
+    assert t_inv is not None
+    inv_decs = repo.list_decisions(
+        team_id=TEAM, owner_scope_key=BOB, topic_id=t_inv.topic_id, statement_kinds=("assert",)
+    )
+    assert [d.decision_text for d in inv_decs if d.status == "active"] == ["Use Adyen"]
+    assert [d.decision_text for d in inv_decs if d.status == "superseded"] == ["Use Stripe for billing"]
+
+
+def test_newest_kept_caps_over_500_topics_and_snapshot_read_on_sqlite_and_postgres(
+    storage_settings: StorageSettings,
+    tmp_path: Path,
+) -> None:
+    """Owners with >500 topics resolve topic #501 by slug, caps keep newest items, and ranker snapshots read consistently."""
+
+    from custom_agents.conversation_store import ConversationStore
+    from custom_agents.dream_consolidation_runtime import DreamConsolidationRuntime
+    from custom_agents.dream_recall_ranker import DreamRecallRanker
+
+    art_dir = tmp_path / "artifacts_501"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    conv_repo = create_conversation_repository(storage_settings, artifacts_dir=art_dir)
+    conv_store = ConversationStore(
+        db_path=str(storage_settings.sqlite.path) if storage_settings.backend == "sqlite" else "",
+        artifacts_dir=str(art_dir),
+        storage_settings=storage_settings,
+    )
+    repo = create_dream_topic_repository(storage_settings)
+    ranker = DreamRecallRanker(repo)
+
+    # Seed 501 older topics directly in one batch so the owner exceeds the 500-topic list cap.
+    _seed_conversation_with_turns(
+        storage_settings,
+        art_dir,
+        person=ALICE,
+        conversation_id="conv_bulk_seed",
+        turns=[(f"Bulk topic note {i}", "ok") for i in range(1, 502)],
+    )
+    for i in range(1, 502):
+        res = repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=ALICE,
+            conversation_id="conv_bulk_seed",
+            turn_indices=[i],
+            topic_id=None,
+            create_title=f"Bulk Topic {i:03d}",
+            create_slug=f"bulk-topic-{i:03d}",
+            episode_title=f"Bulk Topic {i:03d}",
+            episode_summary=f"Bulk summary {i:03d}",
+            now_utc=_iso(-600.0 + i * 0.1),
+        )
+        assert res.committed is True
+
+    # Topic #502: created and then updated/retracted via DreamConsolidationRuntime.
+    conv_repo.ensure_thread(
+        conversation_id="conv_502_a",
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id="conv_502_a_t1",
+        subject_preview="Topic 502",
+        owner_canonical_user_id=ALICE,
+    )
+    conv_repo.append_turn(
+        conversation_id="conv_502_a",
+        task_id="conv_502_a_t1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        requester_type="user_req",
+        correlation_id="corr_502_a_t1",
+        problem_text="topic: Horizon Billing\nWe decided to use Stripe for payments. Keep earlier ledger notes.",
+        task_status="completed",
+        owner_canonical_user_id=ALICE,
+    )
+    conv_repo.update_turn_completion(
+        task_id="conv_502_a_t1",
+        task_status="completed",
+        final_answer_text="Done.",
+        turn_summary_text="Done.",
+        external_content_tainted=False,
+        origin_class="person",
+    )
+    with conv_repo._write() as conn:
+        b = conv_repo._dialect.bind
+        conn.execute(
+            f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+            (_iso(-10.0), _iso(-10.0), "conv_502_a_t1"),
+        )
+        conn.commit()
+    runtime = DreamConsolidationRuntime(
+        dream_repository=repo, ranker=ranker, conversation_store=conv_store, max_seconds_per_pass=60.0
+    )
+    r_502a = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_502_a", now_utc=_iso(-9.0)
+    )
+    assert r_502a.episodes_committed == 1
+
+    # Also verify guarded commit with topic_id=None on an existing slug refuses silent summary overwrite.
+    ver = repo.get_index_version(team_id=TEAM, owner_scope_key=ALICE)
+    assert ver is not None
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_502_guard", turns=[("guard turn", "ok")]
+    )
+    r_guard = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_502_guard",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="Horizon Billing",
+        create_slug="horizon-billing",
+        episode_summary="Single episode overwrite attempt",
+        rebuilt_summary_text="Single episode overwrite attempt",
+        expected_index_version=ver.token,
+        now_utc=_iso(-8.5),
+    )
+    assert r_guard.committed is False and r_guard.reason == "topic_state_changed"
+
+    # Second conversation on topic #502 retracts Stripe and keeps earlier summary text.
+    conv_repo.ensure_thread(
+        conversation_id="conv_502_b",
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        root_task_id="conv_502_b_t1",
+        subject_preview="Topic 502 retract",
+        owner_canonical_user_id=ALICE,
+    )
+    conv_repo.append_turn(
+        conversation_id="conv_502_b",
+        task_id="conv_502_b_t1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=ALICE,
+        requester_id=ALICE,
+        requester_type="user_req",
+        correlation_id="corr_502_b_t1",
+        problem_text="topic: Horizon Billing\nLet's drop Stripe.",
+        task_status="completed",
+        owner_canonical_user_id=ALICE,
+    )
+    conv_repo.update_turn_completion(
+        task_id="conv_502_b_t1",
+        task_status="completed",
+        final_answer_text="Done.",
+        turn_summary_text="Done.",
+        external_content_tainted=False,
+        origin_class="person",
+    )
+    with conv_repo._write() as conn:
+        b = conv_repo._dialect.bind
+        conn.execute(
+            f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+            (_iso(-5.0), _iso(-5.0), "conv_502_b_t1"),
+        )
+        conn.commit()
+    r_502b = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_502_b", now_utc=_iso(-4.0)
+    )
+    assert r_502b.episodes_committed == 1 and r_502b.topics_created == 0 and r_502b.topics_updated == 1
+    t_502 = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=ALICE, slug="horizon-billing")
+    assert t_502 is not None
+    assert "Keep earlier ledger notes" in t_502.summary_text
+    decs_502 = repo.list_decisions(
+        team_id=TEAM, owner_scope_key=ALICE, topic_id=t_502.topic_id, statement_kinds=("assert",)
+    )
+    assert [d.decision_text for d in decs_502 if d.status == "active"] == []
+    assert [d.decision_text for d in decs_502 if d.status == "retracted"] == ["Use Stripe for payments"]
+
+    # Verify newest-kept caps for linked_records (max 64) and open_loops (max 24).
+    _seed_conversation_with_turns(
+        storage_settings, art_dir, person=ALICE, conversation_id="conv_cap_test", turns=[("cap1", "ok"), ("cap2", "ok")]
+    )
+    c_cap1 = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_cap_test",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="Cap Retention",
+        create_slug="cap-retention",
+        episode_summary="Initial caps",
+        open_loops=[f"loop_{i:02d}" for i in range(1, 25)],
+        linked_records={"conversation_ids": [f"cid_{i:02d}" for i in range(1, 65)]},
+        now_utc=_iso(-3.0),
+    )
+    assert c_cap1.committed and c_cap1.topic_id
+    c_cap2 = repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=ALICE,
+        conversation_id="conv_cap_test",
+        turn_indices=[2],
+        topic_id=c_cap1.topic_id,
+        episode_summary="Newer caps",
+        open_loops=["loop_25", "loop_26"],
+        linked_records={"conversation_ids": ["cid_65", "cid_66"]},
+        now_utc=_iso(-2.0),
+    )
+    assert c_cap2.committed
+    t_cap = repo.get_topic(team_id=TEAM, owner_scope_key=ALICE, topic_id=c_cap1.topic_id)
+    assert t_cap is not None
+    assert len(t_cap.open_loops) == 24 and "loop_26" in t_cap.open_loops and "loop_01" not in t_cap.open_loops
+    assert len(t_cap.linked_records["conversation_ids"]) == 64
+    assert "cid_66" in t_cap.linked_records["conversation_ids"]
+    assert "cid_01" not in t_cap.linked_records["conversation_ids"]
+
+    # Snapshot read works cleanly inside single snapshot transaction on both SQLite and PG17.
+    snap = repo.load_owner_ranker_snapshot(team_id=TEAM, owner_scope_key=ALICE)
+    assert snap.index_version is not None and len(snap.topics) >= 503
+
+

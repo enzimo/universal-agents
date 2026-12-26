@@ -766,11 +766,13 @@ class ConversationRepository(Protocol):
         canonical_user_id: Optional[str] = None,
         source: str = "manual",
         created_by_agent_id: Optional[str] = None,
+        from_tainted_turn: bool = False,
     ) -> dict[str, Any]: ...
 
     def tag_thread_with_tags(self, *, conversation_id: str, tags: list[str], team_id: Optional[str] = None,
                     canonical_user_id: Optional[str] = None, source: str = "manual",
                     created_by_agent_id: Optional[str] = None,
+                    from_tainted_turn: bool = False,
                     command_outcome: Optional[CommandOutcome] = None) -> list[dict[str, Any]]: ...
 
     def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]: ...
@@ -1236,11 +1238,19 @@ class _RelationalConversationRepository:
                     source TEXT NOT NULL DEFAULT 'manual',
                     status TEXT NOT NULL DEFAULT 'active',
                     created_by_agent_id TEXT,
+                    from_tainted_turn INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (conversation_id, tag)
                 )
                 """
+            )
+            ensure_column(
+                conn,
+                "conversation_thread_tags",
+                "from_tainted_turn",
+                "INTEGER NOT NULL DEFAULT 0",
+                logger=self._logger,
             )
             conn.execute(
                 """
@@ -2981,14 +2991,17 @@ class _RelationalConversationRepository:
 
     def tag_thread(self, *, conversation_id: str, tag: str, team_id: Optional[str] = None,
                    canonical_user_id: Optional[str] = None, source: str = "manual",
-                   created_by_agent_id: Optional[str] = None) -> dict[str, Any]:
+                   created_by_agent_id: Optional[str] = None,
+                   from_tainted_turn: bool = False) -> dict[str, Any]:
         return self.tag_thread_with_tags(conversation_id=conversation_id, tags=[tag], team_id=team_id,
                                 canonical_user_id=canonical_user_id, source=source,
-                                created_by_agent_id=created_by_agent_id)[0]
+                                created_by_agent_id=created_by_agent_id,
+                                from_tainted_turn=from_tainted_turn)[0]
 
     def tag_thread_with_tags(self, *, conversation_id: str, tags: list[str], team_id: Optional[str] = None,
                     canonical_user_id: Optional[str] = None, source: str = "manual",
                     created_by_agent_id: Optional[str] = None,
+                    from_tainted_turn: bool = False,
                     command_outcome: Optional[CommandOutcome] = None) -> list[dict[str, Any]]:
         """All tags and the command reply commit together, after checking the retry key under the write lock.
 
@@ -3008,28 +3021,38 @@ class _RelationalConversationRepository:
                 raise ValueError("That conversation was not found.")
             resolved_team_id = team_id if team_id is not None else thread["team_id"]
             rows = [self._tag_thread_row(conn, conversation_id, tag, resolved_team_id,
-                                         str(canonical_user_id or "").strip(), source, created_by_agent_id)
+                                         str(canonical_user_id or "").strip(), source, created_by_agent_id,
+                                         from_tainted_turn=bool(from_tainted_turn))
                     for tag in normalized]
             if command_outcome is not None:
                 command_outcome.save(conn, self._dialect, rows)
         return rows
 
     def _tag_thread_row(self, conn: Any, conversation_id: str, tag: str, team_id: Optional[str],
-                        person_id: str, source: str, agent_id: Optional[str]) -> dict[str, Any]:
+                        person_id: str, source: str, agent_id: Optional[str],
+                        *, from_tainted_turn: bool = False) -> dict[str, Any]:
         now = utc_now_iso()
         p = self._dialect.bind
+        tainted_int = 1 if from_tainted_turn else 0
         conn.execute(
             f"""
             INSERT INTO conversation_thread_tags
                 (conversation_id, tag, team_id, canonical_user_id, source, status,
-                 created_by_agent_id, created_at, updated_at)
-            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+                 created_by_agent_id, from_tainted_turn, created_at, updated_at)
+            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
             ON CONFLICT (conversation_id, tag) DO UPDATE SET
                 team_id = excluded.team_id, canonical_user_id = excluded.canonical_user_id,
                 source = excluded.source, status = excluded.status,
-                created_by_agent_id = excluded.created_by_agent_id, updated_at = excluded.updated_at
+                created_by_agent_id = excluded.created_by_agent_id,
+                from_tainted_turn = CASE
+                    WHEN excluded.source = 'manual' THEN 0
+                    WHEN conversation_thread_tags.from_tainted_turn > excluded.from_tainted_turn
+                        THEN conversation_thread_tags.from_tainted_turn
+                    ELSE excluded.from_tainted_turn
+                END,
+                updated_at = excluded.updated_at
             """,
-            (conversation_id, tag, team_id, person_id, source or "manual", "active", agent_id, now, now),
+            (conversation_id, tag, team_id, person_id, source or "manual", "active", agent_id, tainted_int, now, now),
         )
         row = conn.execute(
             f"SELECT * FROM conversation_thread_tags WHERE conversation_id = {p} AND tag = {p}",
@@ -3056,7 +3079,7 @@ class _RelationalConversationRepository:
             rows = conn.execute(
                 f"""
                 SELECT conversation_id, tag, team_id, canonical_user_id, source, status,
-                       created_by_agent_id, created_at, updated_at
+                       created_by_agent_id, from_tainted_turn, created_at, updated_at
                 FROM conversation_thread_tags
                 WHERE conversation_id = {self._dialect.bind} AND status = {self._dialect.bind}
                 ORDER BY tag ASC

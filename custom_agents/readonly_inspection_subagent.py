@@ -407,7 +407,7 @@ def _classify_inner_call_taint(
         if is_ext:
             return True, [f"readonly_subagent:{src}" for src in sources]
         return False, []
-    if tool_name in ("search_past_threads", "get_conversation_turns"):
+    if tool_name in ("search_past_threads", "get_conversation_turns", "recall_topic_history"):
         classified_result = (
             tool_value
             if ok
