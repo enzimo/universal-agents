@@ -18,7 +18,7 @@ def validate_github_repository_url(raw_url: str) -> str:
     parsed = urlparse(rendered)
     if parsed.scheme != "https" or (parsed.hostname or "").casefold() != GITHUB_HOST:
         raise ValueError("Skill repositories must use a public https://github.com URL.")
-    if parsed.username or parsed.password or parsed.port:
+    if "@" in parsed.netloc or ":" in parsed.netloc:
         raise ValueError("Skill repository URLs must not contain credentials or a port.")
     if parsed.query or parsed.fragment or parsed.params:
         raise ValueError("Skill repository URLs must not contain query parameters or fragments.")
@@ -31,6 +31,7 @@ def validate_github_repository_url(raw_url: str) -> str:
     if (
         not owner
         or not repository
+        or repository in {".", ".."}
         or not _GITHUB_COMPONENT_RE.fullmatch(owner)
         or not _GITHUB_COMPONENT_RE.fullmatch(repository)
     ):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import shlex
@@ -145,21 +146,38 @@ def blocked_credential_command(command: str) -> str:
 
 
 def _normalize_host_candidate(raw: str) -> str:
-    token = raw.strip().strip("[]")
+    token = raw.strip().strip(".,;")
     if "@" in token:
         token = token.rsplit("@", 1)[1]
     if token.startswith("[") and "]" in token:
-        return token[1 : token.index("]")].lower()
+        return token[1 : token.index("]")].strip().lower()
+    token = token.strip("[]")
     if ":" in token and token.count(":") == 1:
         token = token.split(":", 1)[0]
     return token.strip(".,;").lower()
+
+
+def _is_loopback_ip(host: str) -> bool:
+    candidate = host.split("%", 1)[0]
+    try:
+        parsed = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    if parsed.is_loopback or parsed.is_unspecified:
+        return True
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        mapped = parsed.ipv4_mapped
+        return mapped.is_loopback or mapped.is_unspecified
+    return False
 
 
 def _is_loopback_host(raw: str) -> bool:
     host = _normalize_host_candidate(raw)
     if not host:
         return False
-    if host in LOOPBACK_HOSTS:
+    if host in LOOPBACK_HOSTS or host.endswith(".localhost"):
+        return True
+    if _is_loopback_ip(host):
         return True
     return bool(re.fullmatch(r"127(?:\.\d{1,3}){0,3}", host))
 
@@ -167,8 +185,11 @@ def _is_loopback_host(raw: str) -> bool:
 def _loopback_url(command: str) -> str:
     for match in ANY_URL_RE.finditer(command):
         url = match.group(0)
-        parsed = urlparse(url)
-        if parsed.hostname and _is_loopback_host(parsed.hostname):
+        try:
+            hostname = urlparse(url).hostname
+        except ValueError:
+            continue
+        if hostname and _is_loopback_host(hostname):
             return url
     return ""
 

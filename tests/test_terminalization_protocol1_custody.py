@@ -445,6 +445,7 @@ def test_c01_custody_guard_sqlite_allows_consistent_and_refuses_c_completed_and_
     _exercise_c01_stop_requested_by_person(_sqlite_settings(tmp_path, "c01_stop"), "sq3")
 
 
+@pytest.mark.live
 @pytest.mark.postgres
 def test_c01_custody_guard_postgres_allows_consistent_and_refuses_c_completed_and_stop_requested() -> None:
     settings = _postgres_settings_or_skip()

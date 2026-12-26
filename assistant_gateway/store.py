@@ -556,6 +556,9 @@ class GatewayStateStore:
     def get_request(self, correlation_id: str) -> Optional[RequestRecord]:
         return self._repository.get_request(correlation_id)
 
+    def lock_request_for_update(self, correlation_id: str) -> None:
+        self._repository.lock_request_for_update(correlation_id)
+
     def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
         return self._repository.get_request_by_task_id(active_task_id)
 

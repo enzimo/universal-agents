@@ -1386,7 +1386,7 @@ def _resolve_env_postgres_dsn(
     deployment's own PostgreSQL when it runs one (``BUNDLED_POSTGRES_ADDRESS_ENV``);
     that happens here, in memory, so the saved file keeps the operator's value.
     """
-    env_mapping = env or os.environ
+    env_mapping = os.environ if env is None else env
     dsn = _normalized_optional_string(configured_dsn)
     if not dsn:
         dsn = (

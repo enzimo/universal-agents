@@ -64,10 +64,11 @@ def _resolve_username(request: InternalCredentialRequest) -> str:
 
 
 def _postgres_dsn(*, username: str, password: str, host: str, port: int, database: str) -> str:
+    formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
     return (
         "postgresql://"
         f"{quote(username, safe='')}:{quote(password, safe='')}"
-        f"@{host}:{int(port)}/{database}"
+        f"@{formatted_host}:{int(port)}/{quote(database, safe='')}"
     )
 
 
@@ -77,7 +78,11 @@ def generate_internal_credentials(
     existing: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Return env values for internal services, preserving existing values unless rotating."""
-    existing_values = {str(k): str(v) for k, v in dict(existing or {}).items() if v not in (None, "")}
+    existing_values = {
+        str(k): str(v)
+        for k, v in dict(existing or {}).items()
+        if v is not None and str(v).strip() != ""
+    }
 
     def pick(key: str, generated: str, *, unsafe_values: Iterable[str] = ()) -> str | None:
         if existing_values.get(f"{key}_FILE"):
@@ -120,7 +125,7 @@ def generate_internal_credentials(
         else:
             postgres_username = _resolve_username(request)
             postgres_password = _random_secret()
-            database = request.postgres_db or f"{slugify_instance_name(request.instance_name)}_runtime"
+            database = (request.postgres_db or "").strip() or f"{slugify_instance_name(request.instance_name)}_runtime"
             postgres_dsn = pick(
                 "POSTGRES_DSN",
                 _postgres_dsn(
@@ -180,6 +185,10 @@ def _env_line_key(raw_line: str) -> str | None:
     return key or None
 
 
+def _unescape_double_quoted_env_value(value: str) -> str:
+    return re.sub(r'\\([\\"])', r"\1", value)
+
+
 def parse_env_file(path: Path) -> dict[str, str]:
     if not path.exists():
         return {}
@@ -191,12 +200,17 @@ def parse_env_file(path: Path) -> dict[str, str]:
         _left, value = raw_line.split("=", 1)
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            quote_char = value[0]
             value = value[1:-1]
+            if quote_char == '"':
+                value = _unescape_double_quoted_env_value(value)
         values[key] = value
     return values
 
 
 def _format_env_value(value: str) -> str:
+    if any(ch in value for ch in ("\n", "\r", "\x00")):
+        raise ValueError("Environment variable values must not contain newline or NUL characters.")
     if re.fullmatch(r"[A-Za-z0-9_./:@%+=,-]+", value):
         return value
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'

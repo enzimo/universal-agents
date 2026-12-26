@@ -553,14 +553,39 @@ async def test_task_progress_distinguishes_offline_lead_from_reconnecting_messag
 
 
 @pytest.mark.asyncio
-async def test_interactive_submission_releases_request_on_transport_reconnecting_error() -> None:
+async def test_interactive_submission_releases_request_on_transport_reconnecting_error(
+    tmp_path,
+) -> None:
     from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionRequest,
         GatewayInteractiveSubmissionService,
+        GatewayInteractiveSubmissionSettings,
+    )
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
     )
     from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_coordinator import (
+        MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+    )
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.transcript_service import (
+        GatewayTranscriptService,
+        TRANSCRIPT_CHANNEL_WEBSITE,
+        TRANSCRIPT_CHAT_WEB,
+    )
+    from assistant_gateway.runtime_ports import UuidGatewayIdGenerator
+    from assistant_gateway.store import GatewayStateStore
     from custom_messages.contracts.routing_v1 import GatewayContext
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
+    from ua_kernel.gateway_domain.request_state import (
+        REQUEST_STATUS_NOT_SENT,
+        RUN_STATE_FINISHED,
+    )
 
     finished: list[str] = []
 
@@ -580,8 +605,8 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
         task_context=SimpleNamespace(person="person_test"),
     )
 
-    # GatewayMessageServerReconnecting: message was never sent, so thread request is
-    # released and the caller answers the person (tests/test_gateway_message_server_reconnecting.py).
+    # GatewayMessageServerReconnecting: _publish_request returns False and leaves
+    # request completion to submit() so Web Chat commits reply + finish atomically.
     stub_reconnecting = _StubSubmission(GatewayMessageServerReconnecting())
     sent = await GatewayInteractiveSubmissionService._publish_request(
         stub_reconnecting,  # type: ignore[arg-type]
@@ -596,7 +621,7 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
         parallel_thread=False,
     )
     assert sent is False
-    assert finished == ["corr_reconn"]
+    assert finished == []
 
     # Generic publish error: broker might have received it, so request stays held.
     stub_generic = _StubSubmission(RuntimeError("ack lost"))
@@ -613,4 +638,176 @@ async def test_interactive_submission_releases_request_on_transport_reconnecting
             request_id="req_generic",
             parallel_thread=False,
         )
-    assert finished == ["corr_reconn"]
+    assert finished == []
+
+    # End-to-end through submit(): when publish raises GatewayMessageServerReconnecting,
+    # the request ends as finished (not_sent) and the reconnecting notice is written to
+    # the Web Chat transcript.
+    store = GatewayStateStore(
+        str(tmp_path / "gw.db"),
+        logger_=logging.getLogger("test.interactive.reconnecting.store"),
+    )
+    id_gen = UuidGatewayIdGenerator()
+
+    class _AllowAllAuthorizer:
+        def can_access(self, **_kwargs) -> bool:
+            return True
+
+    class _FakeReqContext:
+        users_enabled = True
+
+        def admit_interactive_route(self, *_args, **_kwargs):
+            return SimpleNamespace(allowed=True, message="")
+
+        def canonical_user_id(self, route: GatewayRequestRoute) -> str | None:
+            return route.canonical_user_id
+
+        def requester_presentation_for_session(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                canonical_user_id="alice", display_name="Alice", timezone="UTC"
+            )
+
+        async def ensure_signer_ready(self) -> None:
+            return None
+
+        def build_gateway_context(self, **_kwargs):
+            return SimpleNamespace(
+                delivery_ref="dref_alice",
+                task_context=SimpleNamespace(person="pref_alice"),
+            )
+
+    sessions_svc = GatewaySessionService(
+        repository=store.session_repository,
+        id_generator=id_gen,
+        authorizer=_AllowAllAuthorizer(),  # type: ignore[arg-type]
+        team_id="team_test",
+    )
+    requests_svc = GatewayRequestService(
+        repository=store.request_repository,
+        unit_of_work_factory=store,
+    )
+    transcripts_svc = GatewayTranscriptService(
+        repository=store.transcript_repository,
+        session_repository=store.session_repository,
+        unit_of_work_factory=store,
+        id_generator=id_gen,
+    )
+    local_responses = GatewayLocalResponseFactory(
+        settings=GatewayLocalResponseSettings(instance_name="gw_test", response_route="gw"),
+        id_generator=id_gen,
+    )
+
+    from contextlib import asynccontextmanager
+
+    from assistant_gateway.application.response_coordinator import (
+        GatewayResponseCoordinator,
+        GatewayResponseCoordinatorSettings,
+    )
+
+    response_queues: dict[str, asyncio.Queue[MessageEnvelope]] = {}
+
+    class _FakeManager:
+        manager_id = "lead_1"
+
+        @asynccontextmanager
+        async def response_channel(self, cid: str, *, task_id: str | None = None):
+            del task_id
+            q: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+            response_queues[cid] = q
+            try:
+                yield q
+            finally:
+                response_queues.pop(cid, None)
+
+        def has_pending_response(self, cid: str) -> bool:
+            return cid in response_queues
+
+        def get_response_channel(
+            self, cid: str, *, task_id: str | None = None
+        ) -> asyncio.Queue[MessageEnvelope]:
+            del task_id
+            return response_queues[cid]
+
+        async def queue_response(
+            self, cid: str, envelope: MessageEnvelope, *, route=None
+        ) -> None:
+            del route
+            await response_queues[cid].put(envelope)
+
+    fake_manager = _FakeManager()
+    responses_coord = GatewayResponseCoordinator(
+        settings=GatewayResponseCoordinatorSettings(
+            gateway_instance_name="gw_test",
+            user_display_name="Alice",
+            response_route="gw",
+            request_timezone="UTC",
+            request_timeout_seconds=5.0,
+        ),
+        manager_client=fake_manager,  # type: ignore[arg-type]
+        request_service=requests_svc,
+        session_repository=store.session_repository,
+        credential_workflow=SimpleNamespace(),  # type: ignore[arg-type]
+        credential_handoffs=SimpleNamespace(),  # type: ignore[arg-type]
+        questions=SimpleNamespace(task_finished=lambda **_kw: asyncio.sleep(0)),  # type: ignore[arg-type]
+        reply_to_task_query=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+        render_envelope=lambda env: str(getattr(env.msg_content, "system_status", "")),
+        resolve_attachments=lambda *_a, **_kw: (),
+        manager_unavailable_text=lambda: "unavailable",
+    )
+
+    async def _fail_reconnecting(*_args, **_kwargs) -> None:
+        raise GatewayMessageServerReconnecting()
+
+    submission = GatewayInteractiveSubmissionService(
+        settings=GatewayInteractiveSubmissionSettings(
+            response_route="gw",
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="alice",
+        ),
+        sessions=sessions_svc,
+        session_repository=store.session_repository,
+        request_context=_FakeReqContext(),  # type: ignore[arg-type]
+        requests=requests_svc,
+        manager=fake_manager,  # type: ignore[arg-type]
+        responses=responses_coord,
+        guidance=SimpleNamespace(),  # type: ignore[arg-type]
+        progress=SimpleNamespace(is_progress_request=lambda *_a, **_kw: False),  # type: ignore[arg-type]
+        local_responses=local_responses,
+        id_generator=id_gen,
+        refresh_delivery_preferences=lambda: None,
+        transcript=transcripts_svc,
+        personal_setup=SimpleNamespace(
+            before_request=lambda *_a, **_kw: asyncio.sleep(0, result=None)
+        ),  # type: ignore[arg-type]
+        protocol1_work=SimpleNamespace(send_task_request=_fail_reconnecting),  # type: ignore[arg-type]
+    )
+    route = GatewayRequestRoute(
+        channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=TRANSCRIPT_CHAT_WEB,
+        canonical_user_id="alice",
+        original_message_id="cid-reconn-submit",
+    )
+    reply = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="check report",
+            route=route,
+        )
+    )
+    assert reply.text == MESSAGE_NOT_SENT_RECONNECTING_TEXT
+    req_row = store.get_request(reply.correlation_id)
+    assert req_row is not None
+    assert (req_row.status, req_row.run_state) == (
+        REQUEST_STATUS_NOT_SENT,
+        RUN_STATE_FINISHED,
+    )
+    messages = store.transcript_repository.list_transcript_messages(
+        owner_canonical_user_id="alice",
+        session_key=req_row.session_key,
+        before_session_sequence=None,
+        limit=10,
+    )
+    assert [m.content for m in messages] == [
+        "check report",
+        MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+    ]

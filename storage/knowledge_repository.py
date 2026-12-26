@@ -2389,7 +2389,7 @@ class _RelationalKnowledgeRepository:
                 f"""
                 UPDATE knowledge_contributions
                 SET status = {p}, decided_at_utc = {p}, decided_by_kind = {p}, decided_by_id = {p}, decision_reason = {p}
-                WHERE contribution_id = {p} AND status = {p}
+                WHERE contribution_id = {p} AND team_id = {p} AND status = {p}
                 """,
                 (
                     status.value,
@@ -2398,6 +2398,7 @@ class _RelationalKnowledgeRepository:
                     actor.actor_id,
                     reason,
                     contribution_id,
+                    actor.team_id,
                     ContributionStatus.PENDING.value,
                 ),
             ).rowcount
@@ -2414,7 +2415,8 @@ class _RelationalKnowledgeRepository:
                 reason=status.value,
             )
             row = conn.execute(
-                f"SELECT * FROM knowledge_contributions WHERE contribution_id = {p}", (contribution_id,)
+                f"SELECT * FROM knowledge_contributions WHERE contribution_id = {p} AND team_id = {p}",
+                (contribution_id, actor.team_id),
             ).fetchone()
             decided = self._contribution(row)
             if command_outcome is not None:
@@ -2641,9 +2643,10 @@ class _RelationalKnowledgeRepository:
         """Freeze a page until a time, or lift its freeze (``None``), and record which in the edit log."""
 
         with self._write() as conn:
+            p = self._dialect.bind
             conn.execute(
-                f"UPDATE knowledge_pages SET frozen_until_utc = {self._dialect.bind} WHERE page_id = {self._dialect.bind}",
-                (frozen_until_utc, page_id),
+                f"UPDATE knowledge_pages SET frozen_until_utc = {p} WHERE page_id = {p} AND team_id = {p}",
+                (frozen_until_utc, page_id, actor.team_id),
             )
             self._insert_event(
                 conn,
@@ -3046,7 +3049,7 @@ class _RelationalKnowledgeRepository:
             f"""
             UPDATE knowledge_contributions
             SET status = {p}, decided_at_utc = {p}, decided_by_kind = {p}, decided_by_id = {p}, published_revision = {p}
-            WHERE contribution_id = {p} AND status = {p}
+            WHERE contribution_id = {p} AND team_id = {p} AND status = {p}
             """,
             (
                 ContributionStatus.PUBLISHED.value,
@@ -3055,6 +3058,7 @@ class _RelationalKnowledgeRepository:
                 actor.actor_id,
                 int(revision),
                 contribution_id,
+                actor.team_id,
                 ContributionStatus.PENDING.value,
             ),
         ).rowcount

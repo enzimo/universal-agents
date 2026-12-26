@@ -42,11 +42,17 @@ class DelegationLimits:
     def from_mapping(cls, raw: Optional[Mapping[str, Any]]) -> Optional["DelegationLimits"]:
         if not isinstance(raw, Mapping):
             return None
-        try:
-            max_depth = int(raw["max_depth"])
-            max_children = int(raw["max_children"])
-        except (KeyError, TypeError, ValueError):
+        raw_depth = raw.get("max_depth")
+        raw_children = raw.get("max_children")
+        if (
+            not isinstance(raw_depth, int)
+            or isinstance(raw_depth, bool)
+            or not isinstance(raw_children, int)
+            or isinstance(raw_children, bool)
+        ):
             return None
+        max_depth = raw_depth
+        max_children = raw_children
         if not (1 <= max_depth <= MAX_NESTED_DEPTH):
             return None
         if not (1 <= max_children <= MAX_NESTED_CHILDREN):
@@ -259,10 +265,15 @@ def validate_nested_delegation(
         if widen_err is not None:
             return widen_err
 
-    if len(raw_chain) > effective_limits.max_depth:
+    effective_max_depth = (
+        min(effective_limits.max_depth, child_limits.max_depth)
+        if child_limits is not None
+        else effective_limits.max_depth
+    )
+    if len(raw_chain) > effective_max_depth:
         return (
             f"Nested delegation depth ({len(raw_chain)}) exceeds "
-            f"delegation_limits.max_depth ({effective_limits.max_depth})."
+            f"delegation_limits.max_depth ({effective_max_depth})."
         )
 
     if active_children_count >= effective_limits.max_children:

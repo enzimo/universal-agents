@@ -1475,7 +1475,7 @@ def _render_html(
     }}
     textarea {{ width: 100%; min-height: 84px; resize: vertical; border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: rgba(255, 255, 255, 0.72); color: var(--ink); font: inherit; }}
     button {{ border: 0; border-radius: 8px; padding: 10px 12px; background: linear-gradient(135deg, var(--accent-strong), var(--accent-mid)); color: white; font: inherit; font-weight: 700; cursor: pointer; }}
-    button:disabled {{ background: #8aa6a2; cursor: wait; }}
+    button:disabled {{ opacity: 1; background: var(--panel-strong); color: var(--muted); border: 1px solid var(--line); cursor: wait; }}
     a {{ color: var(--accent-strong); }}
     @media (max-width: 900px) {{
       main {{ grid-template-columns: 1fr; }}

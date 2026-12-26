@@ -68,10 +68,19 @@ class ProviderChecks:
             raise ProviderChecksBusy(f"{MAX_ACTIVE_CHECKS} model connection checks are already running. Wait for one to finish.")
         task = asyncio.create_task(run_provider_check(ProviderCheck(**kwargs)))
         self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
         try:
             return await task
-        finally:
-            self._pending.discard(task)
+        except asyncio.CancelledError:
+            # Cancelling the caller (for example a dropped HTTP request) does
+            # not cancel an independent Task. Cancel and reap the child process
+            # so disconnected requests cannot leak subprocesses or bypass
+            # MAX_ACTIVE_CHECKS.
+            if not task.done() and not task.cancelling():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+            raise
 
     async def close(self, _app: object) -> None:
         self._stopping = True
@@ -85,6 +94,19 @@ class ProviderChecks:
 
 
 async def run_provider_check(check: ProviderCheck) -> ProviderTestResult:
+    payload = check.model_dump_json().encode("utf-8")
+    if len(payload) > MAX_REQUEST_BYTES:
+        LOGGER.warning(
+            "The model connection check request exceeded the maximum size. "
+            "event=onboarding_provider_process_request_too_large bytes=%s limit=%s",
+            len(payload),
+            MAX_REQUEST_BYTES,
+        )
+        return ProviderTestResult(
+            ok=False,
+            provider=check.provider,
+            message="The model connection check request is too large.",
+        )
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
@@ -95,7 +117,7 @@ async def run_provider_check(check: ProviderCheck) -> ProviderTestResult:
         stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        stdout, _ = await process.communicate(check.model_dump_json().encode("utf-8"))
+        stdout, _ = await process.communicate(payload)
         if process.returncode != 0:
             LOGGER.error(
                 "The model connection check process failed. event=onboarding_provider_process_failed pid=%s exit_code=%s",
@@ -138,7 +160,16 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
 
 
 def _main() -> None:
-    check = ProviderCheck.model_validate_json(sys.stdin.buffer.read(MAX_REQUEST_BYTES))
+    raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    if len(raw) > MAX_REQUEST_BYTES:
+        result = ProviderTestResult(
+            ok=False,
+            provider="",
+            message="The model connection check request is too large.",
+        )
+        sys.stdout.write(json.dumps(asdict(result)))
+        return
+    check = ProviderCheck.model_validate_json(raw)
     try:
         result = test_provider_connection(**check.model_dump())
     except Exception as exc:  # noqa: BLE001 - unexpected errors cross the private pipe without credentials

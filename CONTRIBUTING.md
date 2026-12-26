@@ -292,8 +292,11 @@ Live storage validation logs and saved reports use this same helper.
 The PostgreSQL tests are the ones marked `postgres`: the knowledge store tests
 and the PostgreSQL variants of the storage, runtime recovery, snapshot and
 schedule-worker transaction tests. The CI PostgreSQL job runs exactly that
-marker, so a new PostgreSQL variant must carry it next to `live`
-(`tests/test_ci_workflows.py` fails otherwise). Run them against an isolated
+marker, and the hermetic `fast` and `upgrade` profiles in `scripts/run_tests.sh`
+exclude both `postgres` and `nats` alongside `live` and `external`. Every new
+PostgreSQL test must carry both `live` and `postgres` markers
+(`tests/postgres_marker_guard.py`, invoked by `tests/conftest.py`, refuses
+collection otherwise). Run them against an isolated
 database created with UTF-8 encoding; on a `SQL_ASCII` database psycopg returns
 bytes and most of them fail:
 

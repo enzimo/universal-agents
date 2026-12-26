@@ -680,3 +680,430 @@ async def test_kv_read_timeout_retry_exhausts_after_one_retry_and_skips_closed_o
             await list_keys(js_closing, BUCKET)
         assert len(js_closing.asked) == 1
         assert "event=protocol1_kv_timeout_retry" not in caplog.text
+
+
+# -- #117: Cancellation boundary and follow-loop cancellation guards --------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["watch_keys", "state_watch", "state_watch_revisions"])
+@pytest.mark.parametrize("unsub_error", [ConnectionClosedError(), OSError("socket reset"), RuntimeError("broken pipe")])
+async def test_cancelling_watch_preserves_cancelled_error_when_unsubscribe_raises(
+    mode: str,
+    unsub_error: Exception,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Cancelling watch_keys / StateRecords.watch / watch_revisions must never replace CancelledError with unsubscribe errors.
+
+    ``ConnectionClosedError`` guards the existing closed-connection suppression path, while
+    non-closed transport errors (``OSError`` / ``RuntimeError``) exercise the #117
+    cancellation-preservation fix in ``_unsubscribe``.
+    """
+
+    js = FakeJetStream(["team_example.lead"], bucket="UA1_AGENTS", unsubscribe_error=unsub_error)
+    records = agent_records(js)
+
+    async def _read_in_flight() -> None:
+        if mode == "watch_keys":
+            async with aclosing(watch_keys(js, "UA1_AGENTS")) as changes:
+                async for _ in changes:
+                    pass
+        elif mode == "state_watch":
+            async with aclosing(records.watch("agent", team="team_example")) as changes:
+                async for _ in changes:
+                    pass
+        else:
+            async with aclosing(records.watch_revisions("agent", team="team_example")) as changes:
+                async for _ in changes:
+                    pass
+
+    with caplog.at_level(logging.WARNING, logger=bucket_reads.__name__):
+        task = asyncio.create_task(_read_in_flight())
+        await js.answered.wait()
+        await settle()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+    assert js.subscription.unsubscribed == 1
+    if not isinstance(unsub_error, ConnectionClosedError):
+        assert "event=bucket_read_unsubscribe_failed_on_cancel" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_non_cancelling_unexpected_unsubscribe_error_still_raises() -> None:
+    """Normal (non-cancelling) aclose suppresses closed/draining/bad-sub errors but still surfaces unexpected errors."""
+
+    js_unexpected = FakeJetStream([], unsubscribe_error=RuntimeError("unexpected teardown bug"))
+    changes = watch_keys(js_unexpected, BUCKET)
+    assert await anext(changes) is None
+    with pytest.raises(RuntimeError, match="unexpected teardown bug"):
+        await changes.aclose()
+    assert js_unexpected.subscription.unsubscribed == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unsub_error", "cancel_watch", "expect_exc"),
+    [
+        (ConnectionClosedError(), True, asyncio.CancelledError),
+        (OSError("socket reset"), True, asyncio.CancelledError),
+        (asyncio.CancelledError(), True, asyncio.CancelledError),
+        (ConnectionClosedError(), False, None),
+        (RuntimeError("unexpected teardown bug"), False, RuntimeError),
+    ],
+)
+async def test_unsubscribe_cancels_jsi_background_tasks_on_error_and_cancel(
+    unsub_error: BaseException,
+    cancel_watch: bool,
+    expect_exc: Optional[type[BaseException]],
+) -> None:
+    """FA-1: _unsubscribe always cancels nats-py _hbtask/_fctask even when unsubscribe raises or is cancelled."""
+
+    js = FakeJetStream([], unsubscribe_error=unsub_error)
+
+    async def activity_check() -> None:
+        await asyncio.Event().wait()
+
+    async def check_flow_control_response() -> None:
+        await asyncio.Event().wait()
+
+    hb_task = asyncio.create_task(activity_check())
+    fc_task = asyncio.create_task(check_flow_control_response())
+    js.subscription._sub = SimpleNamespace(  # type: ignore[attr-defined]
+        _jsi=SimpleNamespace(_hbtask=hb_task, _fctask=fc_task),
+    )
+    try:
+        if cancel_watch:
+            async def _read() -> None:
+                async with aclosing(watch_keys(js, BUCKET)) as changes:
+                    async for _ in changes:
+                        pass
+
+            task = asyncio.create_task(_read())
+            await js.answered.wait()
+            await settle()
+            assert not hb_task.done() and not fc_task.done()
+            task.cancel()
+            assert expect_exc is not None
+            with pytest.raises(expect_exc):
+                await asyncio.wait_for(task, timeout=2.0)
+        else:
+            changes = watch_keys(js, BUCKET)
+            assert await anext(changes) is None
+            assert not hb_task.done() and not fc_task.done()
+            if expect_exc is None:
+                await changes.aclose()
+            else:
+                with pytest.raises(expect_exc):
+                    await changes.aclose()
+
+        await settle()
+        assert hb_task.done() and hb_task.cancelled()
+        assert fc_task.done() and fc_task.cancelled()
+        assert js.subscription.unsubscribed == 1
+    finally:
+        for bg in (hb_task, fc_task):
+            if not bg.done():
+                bg.cancel()
+        await asyncio.gather(hb_task, fc_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_follow_loops_while_handling_record_unsubscribes_immediately_without_loop_errors() -> None:
+    """C03: cancelling follow_contract, TeamAgents._follow, or PlacedConsumers._follow while handling a record closes the watch immediately."""
+
+    from custom_transport.protocol1.host_runtime import MessageHost
+    from custom_transport.protocol1.team_agents import TeamAgents
+    from installation_authority.placements import PlacedConsumers
+
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+    try:
+        # 1. MessageHost.follow_contract cancelled while _contract_record is awaiting.
+        js1 = FakeJetStream(["team-services"], bucket="UA1_HOSTS", unsubscribe_error=OSError("closed socket"))
+        handling1 = asyncio.Event()
+
+        async def _slow_contract_record(_key: str, _raw: bytes, _runtime: str) -> None:
+            handling1.set()
+            await asyncio.Event().wait()
+
+        host = MessageHost.__new__(MessageHost)
+        host.records = StateRecords(js1, lambda: None, None)  # type: ignore[arg-type, return-value]
+        host.live = SimpleNamespace()  # type: ignore[assignment]
+        host.profile = SimpleNamespace(runtime="agent-worker")  # type: ignore[assignment]
+        host.logger = logging.getLogger("test.follow_contract.c03")
+        host._contract_record = _slow_contract_record  # type: ignore[method-assign]
+
+        task1 = asyncio.create_task(host.follow_contract())
+        await js1.answered.wait()
+        await js1.send("team-services", b"{}")
+        await asyncio.wait_for(handling1.wait(), timeout=2.0)
+        task1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task1, timeout=2.0)
+        assert js1.subscription.unsubscribed == 1
+
+        # 2. TeamAgents._follow cancelled while _accept is awaiting.
+        js2 = FakeJetStream(["host-1"], bucket="UA1_HOSTS", unsubscribe_error=OSError("closed socket"))
+        handling2 = asyncio.Event()
+
+        async def _slow_accept(_record: str, _key: str, _raw: bytes, _held: Any) -> None:
+            handling2.set()
+            await asyncio.Event().wait()
+
+        team_host = SimpleNamespace(
+            records=StateRecords(js2, lambda: None, None),  # type: ignore[arg-type, return-value]
+            clock=lambda: None,
+        )
+        reader = TeamAgents(team_host, "team_example", recheck_seconds=5.0)
+        reader._accept = _slow_accept  # type: ignore[method-assign]
+        stop2 = asyncio.Event()
+        task2 = asyncio.create_task(reader._follow("host", ">", {}, asyncio.Event(), stop2))
+        await js2.answered.wait()
+        await js2.send("host-1", b"{}")
+        await asyncio.wait_for(handling2.wait(), timeout=2.0)
+        task2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task2, timeout=2.0)
+        assert js2.subscription.unsubscribed == 1
+
+        # 3. PlacedConsumers._follow (through _watch_events -> watch_revisions) cancelled while _ensure is awaiting.
+        js3 = FakeJetStream(["team_example.agent-1"], bucket="UA1_PLACEMENT", unsubscribe_error=OSError("closed socket"))
+        handling3 = asyncio.Event()
+
+        async def _slow_ensure(_team: str, _agent: str) -> None:
+            handling3.set()
+            await asyncio.Event().wait()
+
+        placed = PlacedConsumers(
+            StateRecords(js3, lambda: None, None),  # type: ignore[arg-type, return-value]
+            SimpleNamespace(),  # type: ignore[arg-type]
+            verify=lambda _raw: None,  # type: ignore[arg-type, return-value]
+            teams=["team_example"],
+            retry_seconds=5.0,
+        )
+        placed._verifies = lambda *_args: True  # type: ignore[method-assign]
+        placed._ensure = _slow_ensure  # type: ignore[method-assign]
+        stop3 = asyncio.Event()
+        task3 = asyncio.create_task(placed._follow("team_example", stop3))
+        await js3.answered.wait()
+        await js3.send("team_example.agent-1", b"{}")
+        await asyncio.wait_for(handling3.wait(), timeout=2.0)
+        task3.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task3, timeout=2.0)
+        assert js3.subscription.unsubscribed == 1
+
+        await settle()
+        assert loop_errors == []
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+class _CancelReplacingWatchRecords:
+    """Fake StateRecords whose watch catches CancelledError and raises a non-CancelledError Exception."""
+
+    def __init__(self, replacement: Exception) -> None:
+        self._replacement = replacement
+        self.entered = asyncio.Event()
+        self.calls = 0
+
+    async def watch(self, *args: Any, **kwargs: Any):
+        del args, kwargs
+        self.calls += 1
+        self.entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise self._replacement
+        yield ("", None)  # pragma: no cover
+
+    async def watch_revisions(self, *args: Any, **kwargs: Any):
+        del args, kwargs
+        self.calls += 1
+        self.entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise self._replacement
+        yield ("", 0, None)  # pragma: no cover
+
+
+@pytest.mark.asyncio
+async def test_follow_and_sibling_watch_loops_reraise_cancellation_before_state_changes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A3/C04: every guarded follow/watch retry loop logs and re-raises CancelledError when current_task().cancelling() > 0."""
+
+    from access_control.remote_access import RemoteBlockListWatcher
+    from custom_agents.agent_host import AgentProcessHost
+    from custom_transport.protocol1.host_partitions import HostPartitionTracker
+    from custom_transport.protocol1.host_runtime import MessageHost
+    from custom_transport.protocol1.team_agents import TeamAgents
+    from custom_transport.protocol1.trust_reader import TrustReader
+    from installation_authority.placements import PlacedConsumers, ReleasedPartitionWatcher
+    from team_services.partitions import PartitionService
+
+    async def _assert_reraises_cancel(coro: Any, entered: asyncio.Event) -> None:
+        task = asyncio.create_task(coro)
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        await settle()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+    with caplog.at_level(logging.WARNING):
+        # 1. MessageHost.follow_contract
+        rec = _CancelReplacingWatchRecords(OSError("socket broken"))
+        host = MessageHost.__new__(MessageHost)
+        host.records = rec  # type: ignore[assignment]
+        host.live = SimpleNamespace()  # type: ignore[assignment]
+        host.profile = SimpleNamespace(runtime="worker-1")  # type: ignore[assignment]
+        host.logger = logging.getLogger("test.guard.follow_contract")
+        await _assert_reraises_cancel(host.follow_contract(), rec.entered)
+        assert rec.calls == 1
+        assert "event=protocol1_contract_watch_cancelled_with_error" in caplog.text
+
+        # 2. TeamAgents._follow (must NOT clear _pending when cancelling!)
+        rec = _CancelReplacingWatchRecords(RuntimeError("watch broke"))
+        ta = TeamAgents(SimpleNamespace(records=rec, clock=lambda: None), "team_example", recheck_seconds=5.0)
+        ta._pending[("host", "h1")] = b"keep-me"
+        await _assert_reraises_cancel(ta._follow("host", ">", {}, asyncio.Event(), asyncio.Event()), rec.entered)
+        assert rec.calls == 1
+        assert ("host", "h1") in ta._pending
+        assert "event=team_agents_watch_cancelled_with_error" in caplog.text
+
+        # 3. HostPartitionTracker.run
+        rec = _CancelReplacingWatchRecords(RuntimeError("watch broke"))
+        tracker = HostPartitionTracker(
+            SimpleNamespace(
+                records=rec,
+                live=SimpleNamespace(trust=SimpleNamespace(store=SimpleNamespace(partition_count=4))),
+                profile=SimpleNamespace(runtime="worker-1"),
+            ),
+            "team_example",
+            watch_retry_seconds=5.0,
+        )
+        await _assert_reraises_cancel(tracker.run(asyncio.Event()), rec.entered)
+        assert rec.calls == 1
+        assert "event=host_partition_watch_cancelled_with_error" in caplog.text
+
+        # 4. TrustReader._watch_pattern with a closed-connection error (C04: must NOT detach or set connection_lost!)
+        rec = _CancelReplacingWatchRecords(ConnectionClosedError())
+        detached = False
+        tr = TrustReader.__new__(TrustReader)
+        tr.reader_id = "reader-1"
+        tr.records = rec  # type: ignore[assignment]
+        tr.logger = logging.getLogger("test.guard.trust_reader")
+        tr._is_connection_closed = lambda: False  # type: ignore[method-assign]
+        tr._looks_closed_error = lambda _err: True  # type: ignore[method-assign]
+
+        def _mark_detached() -> None:
+            nonlocal detached
+            detached = True
+
+        tr.detach_connection = _mark_detached  # type: ignore[method-assign]
+        connection_lost = asyncio.Event()
+        await _assert_reraises_cancel(
+            tr._watch_pattern("certificate", "host.>", asyncio.Event(), connection_lost),
+            rec.entered,
+        )
+        assert rec.calls == 1
+        assert detached is False
+        assert not connection_lost.is_set()
+        assert "event=trust_reader_watch_cancelled_with_error" in caplog.text
+
+        # 5. PlacedConsumers._follow
+        rec = _CancelReplacingWatchRecords(RuntimeError("watch broke"))
+        placed = PlacedConsumers(
+            rec,  # type: ignore[arg-type]
+            SimpleNamespace(),  # type: ignore[arg-type]
+            verify=lambda _raw: None,  # type: ignore[arg-type, return-value]
+            teams=["team_example"],
+            retry_seconds=5.0,
+        )
+        await _assert_reraises_cancel(placed._follow("team_example", asyncio.Event()), rec.entered)
+        assert rec.calls == 1
+        assert "event=placement_watch_cancelled_with_error" in caplog.text
+
+        # 6. ReleasedPartitionWatcher._follow
+        rec = _CancelReplacingWatchRecords(RuntimeError("watch broke"))
+        released = ReleasedPartitionWatcher(
+            rec,  # type: ignore[arg-type]
+            verify=lambda _raw: None,  # type: ignore[arg-type, return-value]
+            on_host_lost=lambda _r: asyncio.sleep(0),  # type: ignore[arg-type]
+            teams=["team_example"],
+            retry_seconds=5.0,
+        )
+        await _assert_reraises_cancel(released._follow("team_example", asyncio.Event()), rec.entered)
+        assert rec.calls == 1
+        assert "event=authority_release_watch_cancelled_with_error" in caplog.text
+
+        # 7. PartitionService._watch_hosts / _watch_revocations / _watch_certificates
+        for method_name, expected_event in (
+            ("_watch_hosts", "partition_host_watch_cancelled_with_error"),
+            ("_watch_revocations", "partition_revocations_watch_cancelled_with_error"),
+            ("_watch_certificates", "partition_cert_watch_cancelled_with_error"),
+        ):
+            rec = _CancelReplacingWatchRecords(RuntimeError("watch broke"))
+            ps = PartitionService.__new__(PartitionService)
+            ps.records = rec  # type: ignore[assignment]
+            ps.team = "team_example"
+            ps.installation = "install_example"
+            ps.logger = logging.getLogger(f"test.guard.{method_name}")
+            ps._woke = asyncio.Event()
+            await _assert_reraises_cancel(getattr(ps, method_name)(asyncio.Event()), rec.entered)
+            assert rec.calls == 1
+            assert f"event={expected_event}" in caplog.text
+
+        # 8. RemoteBlockListWatcher.run
+        rec = _CancelReplacingWatchRecords(RuntimeError("watch broke"))
+        bl = RemoteBlockListWatcher(
+            team_id="team_example",
+            records_fn=lambda: rec,  # type: ignore[arg-type, return-value]
+            state=SimpleNamespace(),  # type: ignore[arg-type]
+            retry_delay_seconds=5.0,
+        )
+        await _assert_reraises_cancel(bl.run(asyncio.Event()), rec.entered)
+        assert rec.calls == 1
+        assert "event=remote_block_list_watch_cancelled_with_error" in caplog.text
+
+        # 9. AgentProcessHost._supervise (swallow only the first cancellation and wait with
+        #    asyncio.wait + stop_event cleanup so removing reraise_if_cancelling fails fast instead of hanging)
+        entered = asyncio.Event()
+        supervise_calls = 0
+
+        async def _cancel_replacing_step() -> None:
+            nonlocal supervise_calls
+            supervise_calls += 1
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if supervise_calls == 1:
+                    raise RuntimeError("step swallowed cancel")
+                raise
+
+        aph = AgentProcessHost.__new__(AgentProcessHost)
+        aph.stop_event = asyncio.Event()
+        aph.profile = SimpleNamespace(runtime="agent-worker")  # type: ignore[assignment]
+        aph.logger = logging.getLogger("test.guard.supervise")
+        supervise_task = asyncio.create_task(aph._supervise("follow_contract", _cancel_replacing_step))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            await settle()
+            supervise_task.cancel()
+            done, _ = await asyncio.wait({supervise_task}, timeout=0.4)
+            assert supervise_task in done, "_supervise did not re-raise cancellation promptly"
+            with pytest.raises(asyncio.CancelledError):
+                supervise_task.result()
+        finally:
+            aph.stop_event.set()
+            if not supervise_task.done():
+                supervise_task.cancel()
+                await asyncio.gather(supervise_task, return_exceptions=True)
+        assert supervise_calls == 1
+        assert "event=agent_host_step_cancelled_with_error" in caplog.text

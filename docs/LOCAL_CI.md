@@ -25,8 +25,13 @@ and image publication do not require these stored artifacts.
 The fast job's matrix runs the normal and previous-minor upgrade profiles as
 separate jobs. Each allows 75 minutes for setup, one complete hermetic suite,
 and mandatory runner cleanup. Checks that do not depend on the database
-(access-policy validation, SkillSpector, the GitHub skill-installation canary
-and its evidence, runner tests) run only in the normal profile's job. A successful suite took 50 minutes on the shared
+(access-policy validation, SkillSpector smoke verification via
+`scripts/verify_skillspector_smoke.py` printing full findings on failure, the
+GitHub skill-installation canary and its evidence, runner tests) run only in
+the normal profile's job. Every CI job that builds `ua-cedar-authorizer`
+(`fast`, `nats-live`, `postgres-live`, and `security-quality`) sets
+`UA_REQUIRE_CEDAR=1` so Cedar-backed tests fail rather than silently skip if
+the binary is missing. A successful suite took 50 minutes on the shared
 runner; setup and cleanup brought the job to 63 minutes and exceeded the
 previous one-hour deadline. It stops at the first failure so its traceback is
 reported before a later deadline can hide it, and reports the slowest tests
@@ -34,8 +39,13 @@ after completion.
 
 The PostgreSQL job allows 45 minutes for setup, the complete database profile
 and mandatory cleanup. Shared-disk contention exhausted its former 30-minute
-budget while tests were still passing and progressing. It reports the slowest
-tests and stops at the first failure so a later job timeout cannot hide it.
+budget while tests were still passing and progressing. Once PostgreSQL is ready,
+the three PostgreSQL test steps (`ua-telemetry` Rust tests,
+`tests/live_postgres_storage_validation.py`, and `pytest -m postgres`) run
+independently so an earlier failure does not hide later results, and a final
+gate step prints all three outcomes and fails the job if any did not succeed.
+Within the pytest step itself, `-x` stops at the first failure and `--durations=20`
+reports the slowest tests so a later job timeout cannot hide a failure.
 
 Pytest gives each RTK subprocess an in-memory usage-statistics database through
 `RTK_DB_PATH=:memory:`. This keeps SQLite commits and unrelated usage-history

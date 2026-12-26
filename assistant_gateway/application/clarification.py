@@ -41,6 +41,7 @@ from assistant_gateway.application.request_context import (
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_coordinator import (
+    CommitTerminalResponse,
     MESSAGE_NOT_SENT_RECONNECTING_TEXT,
     GatewayResponseCoordinator,
 )
@@ -434,6 +435,7 @@ class GatewayClarificationApplication:
         knowledge_view: KnowledgeView | None = None,
         referenced_conversations: Sequence[ConversationReferenceV1] = (),
         attachments: Sequence[UserTaskAttachment] = (),
+        commit_terminal_response: CommitTerminalResponse | None = None,
     ) -> GatewayResponse:
         """Send ``response_text``, and the files the person sent with it, as the answer.
 
@@ -513,11 +515,29 @@ class GatewayClarificationApplication:
                 # answer again. Different tasks sharing this correlation
                 # have separate reply queues.
                 await self._questions.show_next(session_key)
+
+                wrapped_commit: CommitTerminalResponse | None = None
+                if commit_terminal_response is not None:
+                    def _wrapped_commit(
+                        terminal_response: GatewayResponse,
+                        finish_request: Callable[[], None],
+                    ) -> None:
+                        if sent_view or sent_refs:
+                            terminal_response = dataclasses.replace(
+                                terminal_response,
+                                knowledge_view_sent=sent_view,
+                                referenced_conversations_sent=sent_refs,
+                            )
+                        commit_terminal_response(terminal_response, finish_request)
+
+                    wrapped_commit = _wrapped_commit
+
                 response = await self._responses.await_terminal_response(
                     correlation_id=correlation_id,
                     session_key=session_key,
                     query_handler=None,
                     response_task_id=question.parent_task_id,
+                    commit_terminal_response=wrapped_commit,
                 )
                 if sent_view or sent_refs:
                     response = dataclasses.replace(
