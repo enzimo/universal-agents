@@ -7,6 +7,8 @@ import collections
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
@@ -129,21 +131,330 @@ OLD_PERMISSION_SYSTEM_PATHS = (
 )
 
 
-@cache
 def _parsed_ast(path: Path) -> ast.Module:
+    """Parse ``path`` on demand without pinning full AST trees across the pytest process."""
     return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
+def _dotted_name(expr: ast.expr) -> str | None:
+    """Return dotted identifier chain for pure Name/Attribute expressions, or None."""
+    parts: list[str] = []
+    cur: ast.expr = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return ".".join(parts)
+    return None
+
+
+def _terminal_name(expr: ast.expr) -> str:
+    """Fast equivalent of ``ast.unparse(expr).split('.')[-1]``."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return ast.unparse(expr).split(".")[-1]
+
+
+def _is_empty_container_expr(node: ast.AST | None) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and len(node.elts) == 0:
+        return True
+    if isinstance(node, ast.Dict) and len(node.keys) == 0:
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"set", "list", "dict", "tuple"}
+        and not node.args
+        and not node.keywords
+    ):
+        return True
+    return False
+
+
+def _is_silent_broad_except_handler(node: ast.ExceptHandler) -> bool:
+    ty = node.type
+    is_broad = (
+        ty is None
+        or (isinstance(ty, ast.Name) and ty.id in {"Exception", "BaseException"})
+        or (
+            isinstance(ty, ast.Tuple)
+            and any(isinstance(elt, ast.Name) and elt.id in {"Exception", "BaseException"} for elt in ty.elts)
+        )
+    )
+    if not is_broad or len(node.body) != 1:
+        return False
+    stmt = node.body[0]
+    return isinstance(stmt, (ast.Pass, ast.Continue)) or (
+        isinstance(stmt, ast.Return)
+        and (stmt.value is None or isinstance(stmt.value, ast.Constant) or _is_empty_container_expr(stmt.value))
+    )
+
+
+_R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
+    "UniversalAgent": (
+        "custom_agents.strands_agent",
+        frozenset({
+            "agent", "self.agent", "self._agent", "owner_agent", "self.owner_agent",
+            "runtime_agent", "self._owner_agent", "manager.agent", "self._manager.agent", "host.agent",
+        }),
+    ),
+    "AgentProcessHost": (
+        "custom_agents.agent_host",
+        frozenset({
+            "host", "self.host", "self._host", "agent_host",
+            "self.protocol1.agent_host", "agent.protocol1.agent_host",
+            "self.agent.protocol1.agent_host", "self._agent.protocol1.agent_host",
+        }),
+    ),
+    "TaskManager": (
+        "custom_agents.task_manager",
+        frozenset({
+            "manager", "self.manager", "self._manager", "task_manager", "self.task_manager",
+            "self._task_manager", "agent.task_manager", "self.agent.task_manager", "self._agent.task_manager",
+        }),
+    ),
+}
+_R1_ALL_RECEIVERS: frozenset[str] = frozenset().union(*(receivers for _, receivers in _R1_OWNERS.values()))
+
+# Sound syntax-level prefilter matching level-0 ``from <mod> import ...`` statements
+# (single-line, backslash-continued, or parenthesized including ``#`` comments).
+_FROM_IMPORT_PREFILTER_RE = re.compile(
+    r"\bfrom(?:\s|\\\n)+([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*)"
+    r"(?:\s|\\\n)+import(?:\s|\\\n)+"
+    r"(?:\(((?:#[^\n]*|[^)#])*)\)|([^\n#;\\]*(?:\\\n[^\n#;\\]*)*))"
+)
+_IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _is_private_attr_name(name: str) -> bool:
+    return name.startswith("_") and not name.startswith("__")
+
+
+def _iter_from_import_prefilter_pairs(text: str):
+    """Yield candidate ``(module, ident)`` pairs from level-0 ``from ... import ...`` blocks."""
+    for match in _FROM_IMPORT_PREFILTER_RE.finditer(text):
+        mod = re.sub(r"\s+", "", match.group(1))
+        body = match.group(2) if match.group(2) is not None else match.group(3)
+        if not body:
+            continue
+        for tok in _IDENT_TOKEN_RE.findall(body):
+            if tok != "as":
+                yield mod, tok
+
+
+@dataclass(frozen=True)
+class _ModuleFacts:
+    """Compact, AST-free metadata extracted from one Python file in a single parse pass."""
+
+    all_imports: tuple[str, ...]
+    runtime_imports: tuple[str, ...]
+    top_level_imports: tuple[str, ...]
+    type_checking_imports: tuple[str, ...]
+    import_from_entries: tuple[tuple[int, str, str, str | None], ...]
+    top_level_import_froms: tuple[tuple[str, str], ...]
+    top_level_all_exports: tuple[tuple[int, str], ...]
+    top_level_defined_names: frozenset[str]
+    string_constants: tuple[tuple[str, str], ...]
+    has_main_block: bool
+    silent_broad_except_count: int
+    top_level_classes: tuple[str, ...]
+    r1_strict_sites: tuple[tuple[int, str, str], ...]
+    r1_dynamic_sites: tuple[tuple[int, str, str], ...]
+
+
+def _extract_module_facts(tree: ast.Module, *, pkg: str) -> _ModuleFacts:
+    top_level_import_froms: list[tuple[str, str]] = []
+    top_level_all_exports: list[tuple[int, str]] = []
+    top_level_defined_names: set[str] = set()
+    string_constants: list[tuple[str, str]] = []
+    consts_map: dict[str, str] = {}
+    top_level_classes: list[str] = []
+    has_main_block = False
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            top_level_defined_names.add(stmt.name)
+            top_level_classes.append(stmt.name)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_level_defined_names.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            is_str_const = isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
+            for target in stmt.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    for elt in stmt.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            top_level_all_exports.append((stmt.lineno, elt.value))
+                else:
+                    top_level_defined_names.add(target.id)
+                if is_str_const:
+                    val = stmt.value.value  # type: ignore[union-attr]
+                    string_constants.append((target.id, val))
+                    consts_map[target.id] = val
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                for elt in stmt.value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        top_level_all_exports.append((stmt.lineno, elt.value))
+            else:
+                top_level_defined_names.add(stmt.target.id)
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                string_constants.append((stmt.target.id, stmt.value.value))
+                consts_map[stmt.target.id] = stmt.value.value
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module and stmt.level == 0:
+            for alias in stmt.names:
+                top_level_import_froms.append((stmt.module, alias.asname or alias.name))
+        elif isinstance(stmt, ast.If) and not has_main_block:
+            rendered = ast.unparse(stmt.test)
+            if "__name__" in rendered and "__main__" in rendered:
+                has_main_block = True
+
+    all_imports: list[str] = []
+    runtime_imports: list[str] = []
+    top_level_imports: list[str] = []
+    type_checking_imports: list[str] = []
+    import_from_entries: list[tuple[int, str, str, str | None]] = []
+    r1_strict_sites: list[tuple[int, str, str]] = []
+    r1_dynamic_sites: list[tuple[int, str, str]] = []
+    silent_broad_except_count = 0
+
+    def visit(node: ast.AST, *, in_fn: bool = False, in_tc: bool = False) -> None:
+        nonlocal silent_broad_except_count
+        if isinstance(node, ast.If) and (
+            (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+            or (isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING")
+        ):
+            for child in node.body:
+                visit(child, in_fn=in_fn, in_tc=True)
+            for child in node.orelse:
+                visit(child, in_fn=in_fn, in_tc=in_tc)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for child in ast.iter_child_nodes(node):
+                visit(child, in_fn=True, in_tc=in_tc)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                all_imports.append(name)
+                if in_tc:
+                    type_checking_imports.append(name)
+                else:
+                    runtime_imports.append(name)
+                    if not in_fn:
+                        top_level_imports.append(name)
+            return
+        if isinstance(node, ast.ImportFrom):
+            if node.module:
+                all_imports.append(node.module)
+                if node.level == 0:
+                    for alias in node.names:
+                        import_from_entries.append((node.lineno, node.module, alias.name, alias.asname))
+            base = node.module or ""
+            if node.level:
+                parts = pkg.split(".") if pkg else []
+                up = node.level - 1
+                if up:
+                    parts = parts[:-up] if up <= len(parts) else []
+                base = ".".join([*parts, *([base] if base else [])])
+            if base:
+                target_list = type_checking_imports if in_tc else runtime_imports
+                target_list.append(base)
+                if not in_tc and not in_fn:
+                    top_level_imports.append(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        qualified = f"{base}.{alias.name}"
+                        target_list.append(qualified)
+                        if not in_tc and not in_fn:
+                            top_level_imports.append(qualified)
+            return
+        if isinstance(node, ast.ExceptHandler) and _is_silent_broad_except_handler(node):
+            silent_broad_except_count += 1
+        elif isinstance(node, ast.Attribute) and _is_private_attr_name(node.attr):
+            recv = _dotted_name(node.value)
+            if recv in _R1_ALL_RECEIVERS:
+                r1_strict_sites.append((node.lineno, recv, node.attr))
+                r1_dynamic_sites.append((node.lineno, recv, node.attr))
+        elif isinstance(node, ast.Call) and len(node.args) > 1:
+            recv = _dotted_name(node.args[0])
+            if recv in _R1_ALL_RECEIVERS:
+                is_strict_builtin = isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr"}
+                is_attr_builtin = (
+                    (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
+                    or (
+                        isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "object"
+                        and node.func.attr in {"__setattr__", "__getattribute__"}
+                    )
+                )
+                if is_strict_builtin:
+                    arg1 = node.args[1]
+                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str) and _is_private_attr_name(arg1.value):
+                        r1_strict_sites.append((node.lineno, recv, arg1.value))
+                if is_attr_builtin:
+                    arg1 = node.args[1]
+                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+                        if _is_private_attr_name(arg1.value):
+                            r1_dynamic_sites.append((node.lineno, recv, arg1.value))
+                    elif isinstance(arg1, ast.Name) and arg1.id in consts_map:
+                        resolved = consts_map[arg1.id]
+                        if _is_private_attr_name(resolved):
+                            r1_dynamic_sites.append((node.lineno, recv, resolved))
+                    else:
+                        r1_dynamic_sites.append((node.lineno, recv, "<dynamic-name>"))
+                else:
+                    for extra in node.args[1:]:
+                        if (
+                            isinstance(extra, ast.Constant)
+                            and isinstance(extra.value, str)
+                            and _is_private_attr_name(extra.value)
+                            and extra.value.isidentifier()
+                        ):
+                            r1_dynamic_sites.append((node.lineno, recv, extra.value))
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_fn=in_fn, in_tc=in_tc)
+
+    visit(tree)
+
+    return _ModuleFacts(
+        all_imports=tuple(all_imports),
+        runtime_imports=tuple(runtime_imports),
+        top_level_imports=tuple(top_level_imports),
+        type_checking_imports=tuple(type_checking_imports),
+        import_from_entries=tuple(import_from_entries),
+        top_level_import_froms=tuple(top_level_import_froms),
+        top_level_all_exports=tuple(top_level_all_exports),
+        top_level_defined_names=frozenset(top_level_defined_names),
+        string_constants=tuple(string_constants),
+        has_main_block=has_main_block,
+        silent_broad_except_count=silent_broad_except_count,
+        top_level_classes=tuple(top_level_classes),
+        r1_strict_sites=tuple(r1_strict_sites),
+        r1_dynamic_sites=tuple(r1_dynamic_sites),
+    )
+
+
 @cache
-def _imports(path: Path) -> tuple[str, ...]:
+def _module_facts(path: Path) -> _ModuleFacts:
+    """Parse ``path`` once, cache only compact string/tuple metadata, and discard the AST."""
+    pkg = ""
+    if path.is_relative_to(REPO_ROOT):
+        rel = path.relative_to(REPO_ROOT)
+        mod = _module_name(path)
+        pkg = mod if rel.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
     tree = _parsed_ast(path)
-    imported: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            imported.append(node.module)
-        elif isinstance(node, ast.Import):
-            imported.extend(alias.name for alias in node.names)
-    return tuple(imported)
+    return _extract_module_facts(tree, pkg=pkg)
+
+
+def _imports(path: Path) -> tuple[str, ...]:
+    return _module_facts(path).all_imports
 
 
 def _collect_imports_from_tree(
@@ -192,13 +503,9 @@ def _collect_imports_from_tree(
     return imported
 
 
-@cache
 def _runtime_imports(path: Path) -> tuple[str, ...]:
     """Collect imports that execute at runtime, excluding TYPE_CHECKING blocks."""
-    rel = path.relative_to(REPO_ROOT)
-    mod = _module_name(path)
-    pkg = mod if rel.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
-    return tuple(_collect_imports_from_tree(_parsed_ast(path), pkg=pkg, include_lazy=True))
+    return _module_facts(path).runtime_imports
 
 
 def _module_name(path: Path) -> str:
@@ -220,7 +527,10 @@ def _resolve_known_module(imported: str, known: dict[str, Path] | set[str]) -> s
 
 
 def _loads_agent_catalog_composition(path: Path) -> bool:
-    tree = _parsed_ast(path)
+    source = path.read_text(encoding="utf-8")
+    if "agent_catalog" not in source:
+        return False
+    tree = ast.parse(source, filename=str(path))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import) and any(
             alias.name == "custom_agents.agent_catalog" for alias in node.names
@@ -250,8 +560,9 @@ def _build_module_graph(*, include_lazy: bool) -> dict[str, set[str]]:
     modules = _production_module_map()
     graph: dict[str, set[str]] = {module: set() for module in modules}
     for module, path in modules.items():
-        pkg = module if path.name == "__init__.py" else (module.rsplit(".", 1)[0] if "." in module else "")
-        for imported in _collect_imports_from_tree(_parsed_ast(path), pkg=pkg, include_lazy=include_lazy):
+        facts = _module_facts(path)
+        imports = facts.runtime_imports if include_lazy else facts.top_level_imports
+        for imported in imports:
             target = _resolve_known_module(imported, modules)
             if target and target != module:
                 graph[module].add(target)
@@ -1131,6 +1442,18 @@ def _security_scoped_python_files() -> tuple[Path, ...]:
     return tuple(result)
 
 
+_NATS_SUBSCRIPTION_PREFILTER = re.compile(
+    r"\b(?:deliver_group|subscribe|pull_subscribe|pull_subscribe_bind)\b"
+)
+_NATS_IMPORT_PREFILTER = re.compile(r"\bnats\b")
+_NATS_CLIENT_NAME_PREFILTER = re.compile(
+    r"\b(?:" + "|".join(re.escape(name) for name in NATS_CLIENT_NAMES) + r")\b"
+)
+_RAW_NATS_METHOD_PREFILTER = re.compile(
+    r"\b(?:" + "|".join(re.escape(name) for name in sorted(_RAW_NATS_HANDLE_METHODS)) + r")\b"
+)
+
+
 def _find_nats_subscription_violations(tree: ast.AST, relative: str) -> list[str]:
     offenders: list[str] = []
     for node in ast.walk(tree):
@@ -1142,7 +1465,7 @@ def _find_nats_subscription_violations(tree: ast.AST, relative: str) -> list[str
         if (
             isinstance(func, ast.Attribute)
             and func.attr in {"subscribe", "pull_subscribe", "pull_subscribe_bind"}
-            and ast.unparse(func.value).split(".")[-1] in NATS_CLIENT_NAMES
+            and _terminal_name(func.value) in NATS_CLIENT_NAMES
             and relative not in NATS_SUBSCRIBERS
         ):
             offenders.append(f"{relative}:{node.lineno} {func.attr}")
@@ -1157,7 +1480,7 @@ def _find_raw_nats_handle_violations(tree: ast.AST, relative: str) -> list[str]:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if (
                 node.func.attr in _RAW_NATS_HANDLE_METHODS
-                and ast.unparse(node.func.value).split(".")[-1] in NATS_CLIENT_NAMES
+                and _terminal_name(node.func.value) in NATS_CLIENT_NAMES
             ):
                 offenders.append(f"{relative}:{node.lineno} {node.func.attr}")
         elif isinstance(node, ast.Import):
@@ -1173,11 +1496,23 @@ def test_work_is_pulled_and_only_the_transport_adapter_subscribes() -> None:
     offenders: list[str] = []
     active_subscribers: set[str] = set()
     for path in _security_scoped_python_files():
+        text = path.read_text(encoding="utf-8")
+        if not _NATS_SUBSCRIPTION_PREFILTER.search(text):
+            continue
         relative = path.relative_to(REPO_ROOT).as_posix()
-        tree = _parsed_ast(path)
-        offenders.extend(_find_nats_subscription_violations(tree, relative))
-        if _find_nats_subscription_violations(tree, "__probe__"):
+        tree = ast.parse(text, filename=str(path))
+        probe_hits = _find_nats_subscription_violations(tree, "__probe__")
+        if probe_hits:
             active_subscribers.add(relative)
+            if relative not in NATS_SUBSCRIBERS:
+                offenders.extend(hit.replace("__probe__:", f"{relative}:", 1) for hit in probe_hits)
+            else:
+                # deliver_group is forbidden even in NATS_SUBSCRIBERS.
+                offenders.extend(
+                    hit.replace("__probe__:", f"{relative}:", 1)
+                    for hit in probe_hits
+                    if hit.endswith(" deliver_group")
+                )
     assert offenders == []
     _assert_shrink_only_set(active_subscribers, NATS_SUBSCRIBERS, label="NATS_SUBSCRIBERS")
 
@@ -1189,11 +1524,19 @@ def test_only_listed_modules_use_raw_nats_handles() -> None:
     offenders: list[str] = []
     active_clients: set[str] = set()
     for path in _security_scoped_python_files():
+        text = path.read_text(encoding="utf-8")
+        if not (
+            _NATS_IMPORT_PREFILTER.search(text)
+            or (_RAW_NATS_METHOD_PREFILTER.search(text) and _NATS_CLIENT_NAME_PREFILTER.search(text))
+        ):
+            continue
         relative = path.relative_to(REPO_ROOT).as_posix()
-        tree = _parsed_ast(path)
-        offenders.extend(_find_raw_nats_handle_violations(tree, relative))
-        if _find_raw_nats_handle_violations(tree, "__probe__"):
+        tree = ast.parse(text, filename=str(path))
+        probe_hits = _find_raw_nats_handle_violations(tree, "__probe__")
+        if probe_hits:
             active_clients.add(relative)
+            if relative not in NATS_CLIENT_MODULES:
+                offenders.extend(hit.replace("__probe__:", f"{relative}:", 1) for hit in probe_hits)
     assert offenders == []
     _assert_shrink_only_set(active_clients, NATS_CLIENT_MODULES, label="NATS_CLIENT_MODULES")
 
@@ -1209,6 +1552,9 @@ OBJECTIVE_RECORD_WRITERS = {
     "team_transfer/objectives.py",
 }
 _OBJECTIVE_WRITES = {"insert_objective", "_insert_objective", "_commit_change"}
+_OBJECTIVE_WRITE_PREFILTER = re.compile(
+    r"\b(?:insert_objective|_insert_objective|_commit_change|change_objective)\b"
+)
 
 
 def test_only_the_objective_coordinator_writes_objective_records() -> None:
@@ -1217,7 +1563,10 @@ def test_only_the_objective_coordinator_writes_objective_records() -> None:
         relative = path.relative_to(REPO_ROOT).as_posix()
         if relative in OBJECTIVE_RECORD_WRITERS:
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if not _OBJECTIVE_WRITE_PREFILTER.search(text):
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if not isinstance(node, ast.Attribute):
                 continue
@@ -1247,7 +1596,10 @@ def test_turns_call_strands_only_through_invoke_with_tool_stop() -> None:
 
     callers = set()
     for path in sorted((REPO_ROOT / "custom_agents").rglob("*.py")):
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "invoke_async" not in text and "stream_async" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Call)
@@ -1282,7 +1634,10 @@ def test_reusable_grant_ids_is_confined_to_trusted_enforcement_points() -> None:
         relative = path.relative_to(REPO_ROOT).as_posix()
         if relative in _REUSABLE_GRANT_IDS_ALLOWED:
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "reusable_grant_ids" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.keyword) and node.arg == "reusable_grant_ids":
                 offenders.append(f"{relative}:{node.lineno} kw reusable_grant_ids")
@@ -1682,35 +2037,41 @@ def _render_percent_sql(
     return re.sub(r"%%|%(?:\(([^)]+)\))?[sdifr]", _repl, template)
 
 
+_SQL_KEYWORD_PREFILTER = re.compile(
+    r"(?i:\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|DELETE\s+FROM|REPLACE\s+INTO"
+    r"|CREATE\s+(?:VIRTUAL\s+)?TABLE"
+    r"|UPDATE\s*(?:[\"`'{]|%s)"
+    r"|UPDATE\s+[\"`]?[A-Za-z_][A-Za-z0-9_]*\s+SET\b))"
+    r"|\bUPDATE\s+[\"`]?[A-Za-z_]"
+)
+
+
 def _find_sql_multi_writer_violations(
-    trees_by_module: dict[str, ast.AST],
+    trees_by_module: Mapping[str, ast.AST],
     *,
     package_modules: set[str] | None = None,
+    local_consts_by_module: Mapping[str, Mapping[str, str]] | None = None,
+    creators_by_module_out: dict[str, set[str]] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], dict[tuple[str, str], int]]:
     pkg_mods = package_modules or set()
-    local_consts = {mod: _module_string_constants(tree) for mod, tree in trees_by_module.items()}
-    imported_consts: dict[str, dict[str, str]] = {}
-    for mod, tree in trees_by_module.items():
-        ic: dict[str, str] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                src_mod = _resolve_import_from_module(mod, node, pkg_mods)
-                src_consts = local_consts.get(src_mod)
-                if not src_consts:
-                    continue
-                for alias in node.names:
-                    if alias.name in src_consts:
-                        ic[alias.asname or alias.name] = src_consts[alias.name]
-        imported_consts[mod] = ic
+    if local_consts_by_module is not None:
+        local_consts = local_consts_by_module
+    else:
+        local_consts = {mod: _module_string_constants(tree) for mod, tree in trees_by_module.items()}
 
     creators: dict[str, set[str]] = collections.defaultdict(set)
     literal_writers: dict[str, set[str]] = collections.defaultdict(set)
     imported_writers: dict[str, set[str]] = collections.defaultdict(set)
     dynamic_writes: collections.Counter[tuple[str, str]] = collections.Counter()
 
+    def _record_creator(module: str, tbl: str) -> None:
+        creators[tbl].add(module)
+        if creators_by_module_out is not None:
+            creators_by_module_out[module].add(tbl)
+
     def _record_rendered_sql(module: str, text: str, used_imported_tbls: set[str]) -> None:
         for tbl in _SQL_CREATE_RE.findall(text):
-            creators[tbl].add(module)
+            _record_creator(module, tbl)
         if re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text, re.IGNORECASE):
             for tbl in _SQL_WRITE_RE.findall(text):
                 if tbl.upper() in _SQL_NOT_TABLES:
@@ -1725,13 +2086,22 @@ def _find_sql_multi_writer_violations(
                     dynamic_writes[(module, verb)] += 1
 
     for module, tree in trees_by_module.items():
-        lc = local_consts[module]
-        ic = imported_consts[module]
+        lc = dict(local_consts.get(module, ()))
+        ic: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                src_mod = _resolve_import_from_module(module, node, pkg_mods)
+                src_consts = local_consts.get(src_mod)
+                if not src_consts:
+                    continue
+                for alias in node.names:
+                    if alias.name in src_consts:
+                        ic[alias.asname or alias.name] = src_consts[alias.name]
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 text = node.value
                 for tbl in _SQL_CREATE_RE.findall(text):
-                    creators[tbl].add(module)
+                    _record_creator(module, tbl)
                 if re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text):
                     for tbl in _SQL_WRITE_RE.findall(text):
                         if tbl.upper() not in _SQL_NOT_TABLES:
@@ -1828,13 +2198,41 @@ def _assert_table_writer_registry_exact(
     assert not stale_writers, f"Stale writer(s) in {label} — remove: {stale_writers}"
 
 
+class _StreamingAstMapping(Mapping[str, ast.AST]):
+    """Iterate ``(module, ast.Module)`` one file at a time without holding all ASTs in RAM."""
+
+    def __init__(self, paths_by_module: dict[str, Path]) -> None:
+        self._paths = paths_by_module
+
+    def __getitem__(self, key: str) -> ast.AST:
+        return _parsed_ast(self._paths[key])
+
+    def __iter__(self):
+        return iter(self._paths)
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def items(self):  # type: ignore[override]
+        for mod, path in self._paths.items():
+            yield mod, _parsed_ast(path)
+
+
 def test_single_writer_sql_table_ratchet() -> None:
     mod_map = _production_module_map()
-    trees = {mod: _parsed_ast(path) for mod, path in mod_map.items()}
+    local_consts = {mod: dict(_module_facts(path).string_constants) for mod, path in mod_map.items()}
+    sql_mod_paths = {
+        mod: path
+        for mod, path in mod_map.items()
+        if _SQL_KEYWORD_PREFILTER.search(path.read_text(encoding="utf-8"))
+    }
     package_modules = {mod for mod, path in mod_map.items() if path.name == "__init__.py"}
+    creators_by_mod: dict[str, set[str]] = collections.defaultdict(set)
     prod_multi, imported_multi, upgrade_writers, dynamic_writes = _find_sql_multi_writer_violations(
-        trees,
+        _StreamingAstMapping(sql_mod_paths),
         package_modules=package_modules,
+        local_consts_by_module=local_consts,
+        creators_by_module_out=creators_by_mod,
     )
     _assert_shrink_only_set(upgrade_writers, _ALLOWED_UPGRADE_SQL_WRITERS, label="instance_upgrades SQL writer")
     _assert_table_writer_registry_exact(
@@ -1877,7 +2275,12 @@ def test_single_writer_sql_table_ratchet() -> None:
     assert not stale_dynamic, f"Dynamic-target SQL write count shrank — tighten pin: {sorted(stale_dynamic.items())}"
 
     # Verify target table sets for allowed dynamic bulk deleters and hold-restorer (shrink-only).
-    _assert_dynamic_writer_target_tables(trees, package_modules=package_modules)
+    _assert_dynamic_writer_target_tables(
+        mod_map,
+        package_modules=package_modules,
+        local_str=local_consts,
+        creators_by_mod=creators_by_mod,
+    )
 
 
 def _extract_string_collection(
@@ -2232,26 +2635,48 @@ def _collect_own_table_dynamic_targets(
 
 
 def _assert_dynamic_writer_target_tables(
-    trees: dict[str, ast.AST],
+    mod_map: dict[str, Path],
     *,
     package_modules: set[str],
+    local_str: dict[str, dict[str, str]],
+    creators_by_mod: dict[str, set[str]],
 ) -> None:
-    local_str = {mod: _module_string_constants(tree) for mod, tree in trees.items()}
-    base_col = {mod: _module_string_collection_constants(tree, local_str[mod], {}) for mod, tree in trees.items()}
+    tree_cache: dict[str, ast.AST] = {}
+    base_col_cache: dict[str, dict[str, tuple[str, ...]]] = {}
+
+    def _get_tree(mod: str) -> ast.AST:
+        tree = tree_cache.get(mod)
+        if tree is None:
+            tree = _parsed_ast(mod_map[mod])
+            tree_cache[mod] = tree
+        return tree
+
+    def _get_base_col(mod: str) -> dict[str, tuple[str, ...]]:
+        col = base_col_cache.get(mod)
+        if col is None:
+            if mod in mod_map:
+                col = _module_string_collection_constants(_get_tree(mod), local_str.get(mod, {}), {})
+            else:
+                col = {}
+            base_col_cache[mod] = col
+        return col
 
     def _resolved_for(mod: str) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-        s = dict(local_str[mod])
-        c = dict(base_col[mod])
-        for node in ast.walk(trees[mod]):
+        tree = _get_tree(mod)
+        s = dict(local_str.get(mod, {}))
+        c = dict(_get_base_col(mod))
+        for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 src = _resolve_import_from_module(mod, node, package_modules)
+                src_str = local_str.get(src, {})
+                src_col = _get_base_col(src) if src in mod_map else {}
                 for alias in node.names:
                     asname = alias.asname or alias.name
-                    if alias.name in local_str.get(src, {}):
-                        s[asname] = local_str[src][alias.name]
-                    if alias.name in base_col.get(src, {}):
-                        c[asname] = base_col[src][alias.name]
-        c.update(_module_string_collection_constants(trees[mod], s, c))
+                    if alias.name in src_str:
+                        s[asname] = src_str[alias.name]
+                    if alias.name in src_col:
+                        c[asname] = src_col[alias.name]
+        c.update(_module_string_collection_constants(tree, s, c))
         return s, c
 
     # 1. Cross-table dynamic bulk deleters: fail closed on missing constants or unresolved call targets.
@@ -2263,7 +2688,7 @@ def _assert_dynamic_writer_target_tables(
 
     mr_str, _ = _resolved_for("storage.manager_retention")
     actual_bulk["storage.manager_retention"] = _collect_manager_retention_dynamic_tables(
-        trees["storage.manager_retention"], mr_str
+        _get_tree("storage.manager_retention"), mr_str
     )
 
     pd_str, pd_col = _resolved_for("storage.person_departure_repository")
@@ -2273,7 +2698,8 @@ def _assert_dynamic_writer_target_tables(
     pd_unresolved: list[str] = []
     # Track the single known list-comp `[_RecordSet(table, ...) for table in KNOWLEDGE_PERSONAL_TABLES]`.
     known_personal_comp_calls: set[int] = set()
-    for node in ast.walk(trees["storage.person_departure_repository"]):
+    pd_tree = _get_tree("storage.person_departure_repository")
+    for node in ast.walk(pd_tree):
         if (
             isinstance(node, ast.ListComp)
             and len(node.generators) == 1
@@ -2284,7 +2710,7 @@ def _assert_dynamic_writer_target_tables(
             and node.elt.func.id == "_RecordSet"
         ):
             known_personal_comp_calls.add(id(node.elt))
-    for node in ast.walk(trees["storage.person_departure_repository"]):
+    for node in ast.walk(pd_tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_RecordSet":
             if id(node) in known_personal_comp_calls:
                 continue
@@ -2305,7 +2731,7 @@ def _assert_dynamic_writer_target_tables(
     rr_str, _ = _resolved_for("storage.retention_rules")
     rr_tables: set[str] = set()
     rr_unresolved: list[str] = []
-    for node in ast.walk(trees["storage.retention_rules"]):
+    for node in ast.walk(_get_tree("storage.retention_rules")):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "RetentionRule":
             tbl_expr: ast.AST | None = None
             for kw in node.keywords:
@@ -2337,34 +2763,16 @@ def _assert_dynamic_writer_target_tables(
     )
 
     # 3. Verify own-table dynamic SQL writers only iterate tables they (or their schema companion) create.
-    creators_by_mod: dict[str, set[str]] = collections.defaultdict(set)
-    for mod, tree in trees.items():
-        lc = local_str[mod]
-        for node in ast.walk(tree):
-            text: str | None = None
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                text = node.value
-            elif isinstance(node, ast.JoinedStr):
-                text = "".join(
-                    p.value
-                    if isinstance(p, ast.Constant) and isinstance(p.value, str)
-                    else lc.get(p.value.id, " ")
-                    if isinstance(p, ast.FormattedValue) and isinstance(p.value, ast.Name)
-                    else " "
-                    for p in node.values
-                )
-            if text:
-                creators_by_mod[mod].update(_SQL_CREATE_RE.findall(text))
-    all_created_tables = set().union(*creators_by_mod.values())
+    all_created_tables = set().union(*creators_by_mod.values()) if creators_by_mod else set()
     own_dynamic_mods = {mod for mod, _, _ in _ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS} - {"storage.db_locks"}
     for mod in sorted(own_dynamic_mods):
-        owned = set(creators_by_mod[mod])
+        owned = set(creators_by_mod.get(mod, ()))
         for comp in _OWN_TABLE_SCHEMA_COMPANIONS.get(mod, ()):
-            owned.update(creators_by_mod[comp])
+            owned.update(creators_by_mod.get(comp, ()))
         mod_str, mod_col = _resolved_for(mod)
         dynamic_targets = _collect_own_table_dynamic_targets(
             mod,
-            trees[mod],
+            _get_tree(mod),
             resolved_strings=mod_str,
             resolved_collections=mod_col,
         )
@@ -2446,38 +2854,28 @@ def _find_uncatalogued_strands_tools(
     return uncatalogued
 
 
+_STRANDS_TOOL_DECORATOR_PREFILTER = re.compile(r"@[^\n]*tool|\bfrom\s+strands\b|@\s*\(")
+
+
 def test_every_production_strands_tool_is_catalogued() -> None:
     catalog_names = _load_catalog_function_names(REPO_ROOT / "ua_definitions" / "access" / "tools" / "functions.yaml")
-    trees = {path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path) for path in _production_python_files()}
-    uncatalogued = _find_uncatalogued_strands_tools(trees, catalog_names)
+    uncatalogued: list[tuple[str, int, str]] = []
+    for path in _production_python_files():
+        text = path.read_text(encoding="utf-8")
+        if "@" not in text or not _STRANDS_TOOL_DECORATOR_PREFILTER.search(text):
+            continue
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(text, filename=str(path))
+        for rel, lineno, name in _find_tool_decorators(tree, relative):
+            if (rel, name) in _ALLOWED_NON_STRANDS_MCP_TOOLS:
+                continue
+            if name not in catalog_names:
+                uncatalogued.append((rel, lineno, name))
     assert uncatalogued == [], f"Uncatalogued Strands @tool function(s): {uncatalogued}"
 
 
 # Ratchet 7: R1 external private-field access channels on UniversalAgent, AgentProcessHost, TaskManager.
-_R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
-    "UniversalAgent": (
-        "custom_agents.strands_agent",
-        frozenset({
-            "agent", "self.agent", "self._agent", "owner_agent", "self.owner_agent",
-            "runtime_agent", "self._owner_agent", "manager.agent", "self._manager.agent", "host.agent",
-        }),
-    ),
-    "AgentProcessHost": (
-        "custom_agents.agent_host",
-        frozenset({
-            "host", "self.host", "self._host", "agent_host",
-            "self.protocol1.agent_host", "agent.protocol1.agent_host",
-            "self.agent.protocol1.agent_host", "self._agent.protocol1.agent_host",
-        }),
-    ),
-    "TaskManager": (
-        "custom_agents.task_manager",
-        frozenset({
-            "manager", "self.manager", "self._manager", "task_manager", "self.task_manager",
-            "self._task_manager", "agent.task_manager", "self.agent.task_manager", "self._agent.task_manager",
-        }),
-    ),
-}
+# _R1_OWNERS is defined near _ModuleFacts so single-pass extraction records R1 candidate sites directly.
 FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {}
 MAX_R1_PRIVATE_FIELD_CHANNELS = 0
 MAX_R1_PRIVATE_FIELD_SITES = 0
@@ -2588,8 +2986,47 @@ def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[s
     return {cls: _fields_of(cls, set()) for cls in _R1_OWNERS}
 
 
-def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tuple[int, int, dict[str, int]]:
-    owner_fields = _collect_owner_private_fields(trees_by_module)
+@cache
+def _production_r1_owner_private_fields() -> dict[str, frozenset[str]]:
+    """Collect private fields for _R1_OWNERS by parsing only the owner classes and their base classes."""
+    mod_map = _production_module_map()
+    class_to_mod: dict[str, str] = {}
+    for mod, path in mod_map.items():
+        for cls_name in _module_facts(path).top_level_classes:
+            class_to_mod.setdefault(cls_name, mod)
+    needed_trees: dict[str, ast.AST] = {}
+    pending_classes = list(_R1_OWNERS)
+    seen_classes: set[str] = set()
+    while pending_classes:
+        cls_name = pending_classes.pop()
+        if cls_name in seen_classes:
+            continue
+        seen_classes.add(cls_name)
+        mod = class_to_mod.get(cls_name)
+        if mod is None:
+            continue
+        if mod not in needed_trees:
+            needed_trees[mod] = _parsed_ast(mod_map[mod])
+        for stmt in getattr(needed_trees[mod], "body", ()):
+            if isinstance(stmt, ast.ClassDef) and stmt.name == cls_name:
+                for base in stmt.bases:
+                    bname = (
+                        base.id
+                        if isinstance(base, ast.Name)
+                        else (base.attr if isinstance(base, ast.Attribute) else None)
+                    )
+                    if bname and bname not in seen_classes:
+                        pending_classes.append(bname)
+                break
+    return {cls: frozenset(fields) for cls, fields in _collect_owner_private_fields(needed_trees).items()}
+
+
+def _count_r1_private_field_accesses(
+    trees_by_module: Mapping[str, ast.AST],
+    *,
+    owner_fields: Mapping[str, set[str] | frozenset[str]] | None = None,
+) -> tuple[int, int, dict[str, int]]:
+    resolved_owner_fields = owner_fields if owner_fields is not None else _collect_owner_private_fields(trees_by_module)
     channel_count = 0
     site_count = 0
     by_module: dict[str, int] = {}
@@ -2599,7 +3036,8 @@ def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tup
             recv: str | None = None
             attr: str | None = None
             if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not node.attr.startswith("__"):
-                recv, attr = ast.unparse(node.value), node.attr
+                recv = _dotted_name(node.value)
+                attr = node.attr
             elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
@@ -2610,13 +3048,14 @@ def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tup
                 and node.args[1].value.startswith("_")
                 and not node.args[1].value.startswith("__")
             ):
-                recv, attr = ast.unparse(node.args[0]), node.args[1].value
-            if recv is None or attr is None:
+                recv = _dotted_name(node.args[0])
+                attr = node.args[1].value
+            if recv is None or attr is None or recv not in _R1_ALL_RECEIVERS:
                 continue
             for cls, (owner_mod, receivers) in _R1_OWNERS.items():
                 if mod == owner_mod:
                     continue
-                if recv in receivers and attr in owner_fields[cls]:
+                if recv in receivers and attr in resolved_owner_fields[cls]:
                     hits[cls].add((attr, node.lineno))
         if hits:
             mod_sites = sum(len(sites) for sites in hits.values())
@@ -2627,8 +3066,26 @@ def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tup
 
 
 def test_r1_external_private_field_access_ratchet() -> None:
-    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
-    channels, sites, by_module = _count_r1_private_field_accesses(trees)
+    owner_fields = _production_r1_owner_private_fields()
+    channels = 0
+    sites = 0
+    by_module: dict[str, int] = {}
+    for mod, path in _production_module_map().items():
+        strict_sites = _module_facts(path).r1_strict_sites
+        if not strict_sites:
+            continue
+        hits: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+        for lineno, recv, attr in strict_sites:
+            for cls, (owner_mod, receivers) in _R1_OWNERS.items():
+                if mod == owner_mod:
+                    continue
+                if recv in receivers and attr in owner_fields[cls]:
+                    hits[cls].add((attr, lineno))
+        if hits:
+            mod_sites = sum(len(entries) for entries in hits.values())
+            channels += len(hits)
+            sites += mod_sites
+            by_module[mod] = mod_sites
     _assert_shrink_only_counts(by_module, FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE, label="R1 private-field access")
     assert channels == MAX_R1_PRIVATE_FIELD_CHANNELS, (
         f"R1 private-field channel count changed to {channels} (recorded {MAX_R1_PRIVATE_FIELD_CHANNELS})"
@@ -2638,33 +3095,13 @@ def test_r1_external_private_field_access_ratchet() -> None:
     )
 
 
-def _module_string_constants(tree: ast.AST) -> dict[str, str]:
-    """Collect top-level ``NAME = '...'`` string constant assignments in one module."""
-    constants: dict[str, str] = {}
-    for node in getattr(tree, "body", ()):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    constants[target.id] = node.value.value
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            constants[node.target.id] = node.value.value
-    return constants
-
-
-def _is_private_attr_name(name: str) -> bool:
-    return name.startswith("_") and not name.startswith("__")
-
-
 def _count_dynamic_owner_private_attr_accesses(
-    trees_by_module: dict[str, ast.AST],
+    trees_by_module: Mapping[str, ast.AST],
+    *,
+    owner_fields: Mapping[str, set[str] | frozenset[str]] | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     """Count undeclared and dynamic-name private attributes on R1 owner receivers (C20, C22)."""
-    owner_fields = _collect_owner_private_fields(trees_by_module)
+    resolved_owner_fields = owner_fields if owner_fields is not None else _collect_owner_private_fields(trees_by_module)
     distinct_names: set[str] = set()
     site_count = 0
     by_module: dict[str, int] = {}
@@ -2674,44 +3111,46 @@ def _count_dynamic_owner_private_attr_accesses(
         for node in ast.walk(tree):
             pairs: list[tuple[str, str]] = []
             if isinstance(node, ast.Attribute) and _is_private_attr_name(node.attr):
-                pairs.append((ast.unparse(node.value), node.attr))
-            elif isinstance(node, ast.Call):
-                is_attr_builtin = (
-                    (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
-                    or (
-                        isinstance(node.func, ast.Attribute)
-                        and isinstance(node.func.value, ast.Name)
-                        and node.func.value.id == "object"
-                        and node.func.attr in {"__setattr__", "__getattribute__"}
+                recv = _dotted_name(node.value)
+                if recv in _R1_ALL_RECEIVERS:
+                    pairs.append((recv, node.attr))
+            elif isinstance(node, ast.Call) and len(node.args) > 1:
+                recv = _dotted_name(node.args[0])
+                if recv in _R1_ALL_RECEIVERS:
+                    is_attr_builtin = (
+                        (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
+                        or (
+                            isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "object"
+                            and node.func.attr in {"__setattr__", "__getattribute__"}
+                        )
                     )
-                )
-                if is_attr_builtin and len(node.args) > 1:
-                    recv = ast.unparse(node.args[0])
-                    arg1 = node.args[1]
-                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
-                        if _is_private_attr_name(arg1.value):
-                            pairs.append((recv, arg1.value))
-                    elif isinstance(arg1, ast.Name) and arg1.id in consts:
-                        resolved = consts[arg1.id]
-                        if _is_private_attr_name(resolved):
-                            pairs.append((recv, resolved))
+                    if is_attr_builtin:
+                        arg1 = node.args[1]
+                        if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+                            if _is_private_attr_name(arg1.value):
+                                pairs.append((recv, arg1.value))
+                        elif isinstance(arg1, ast.Name) and arg1.id in consts:
+                            resolved = consts[arg1.id]
+                            if _is_private_attr_name(resolved):
+                                pairs.append((recv, resolved))
+                        else:
+                            pairs.append((recv, "<dynamic-name>"))
                     else:
-                        pairs.append((recv, "<dynamic-name>"))
-                elif len(node.args) >= 2:
-                    recv = ast.unparse(node.args[0])
-                    for extra in node.args[1:]:
-                        if (
-                            isinstance(extra, ast.Constant)
-                            and isinstance(extra.value, str)
-                            and _is_private_attr_name(extra.value)
-                            and extra.value.isidentifier()
-                        ):
-                            pairs.append((recv, extra.value))
+                        for extra in node.args[1:]:
+                            if (
+                                isinstance(extra, ast.Constant)
+                                and isinstance(extra.value, str)
+                                and _is_private_attr_name(extra.value)
+                                and extra.value.isidentifier()
+                            ):
+                                pairs.append((recv, extra.value))
             for recv, attr in pairs:
                 for cls, (owner_mod, receivers) in _R1_OWNERS.items():
                     if mod == owner_mod:
                         continue
-                    if recv in receivers and attr not in owner_fields[cls]:
+                    if recv in receivers and attr not in resolved_owner_fields[cls]:
                         hits[cls].add((attr, node.lineno))
                         distinct_names.add(attr)
         if hits:
@@ -2723,8 +3162,27 @@ def _count_dynamic_owner_private_attr_accesses(
 
 def test_dynamic_owner_private_attr_ratchet() -> None:
     """Ensure undeclared and dynamic-name private attributes on R1 owner receivers never grow (C20, C22)."""
-    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
-    names, sites, by_module = _count_dynamic_owner_private_attr_accesses(trees)
+    owner_fields = _production_r1_owner_private_fields()
+    distinct_names: set[str] = set()
+    sites = 0
+    by_module: dict[str, int] = {}
+    for mod, path in _production_module_map().items():
+        dyn_sites = _module_facts(path).r1_dynamic_sites
+        if not dyn_sites:
+            continue
+        hits: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+        for lineno, recv, attr in dyn_sites:
+            for cls, (owner_mod, receivers) in _R1_OWNERS.items():
+                if mod == owner_mod:
+                    continue
+                if recv in receivers and attr not in owner_fields[cls]:
+                    hits[cls].add((attr, lineno))
+                    distinct_names.add(attr)
+        if hits:
+            mod_sites = sum(len(entries) for entries in hits.values())
+            sites += mod_sites
+            by_module[mod] = mod_sites
+    names = len(distinct_names)
     _assert_shrink_only_counts(
         by_module,
         FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE,
@@ -2767,54 +3225,20 @@ def test_instance_upgrades_import_boundary_ratchet() -> None:
 FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {}
 
 
-def _is_empty_container_expr(node: ast.AST | None) -> bool:
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and len(node.elts) == 0:
-        return True
-    if isinstance(node, ast.Dict) and len(node.keys) == 0:
-        return True
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in {"set", "list", "dict", "tuple"}
-        and not node.args
-        and not node.keywords
-    ):
-        return True
-    return False
-
-
 def _find_silent_broad_excepts(tree: ast.AST, relative: str) -> list[str]:
-    found: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ExceptHandler):
-            continue
-        ty = node.type
-        is_broad = (
-            ty is None
-            or (isinstance(ty, ast.Name) and ty.id in {"Exception", "BaseException"})
-            or (
-                isinstance(ty, ast.Tuple)
-                and any(isinstance(elt, ast.Name) and elt.id in {"Exception", "BaseException"} for elt in ty.elts)
-            )
-        )
-        if not is_broad or len(node.body) != 1:
-            continue
-        stmt = node.body[0]
-        if isinstance(stmt, (ast.Pass, ast.Continue)) or (
-            isinstance(stmt, ast.Return)
-            and (stmt.value is None or isinstance(stmt.value, ast.Constant) or _is_empty_container_expr(stmt.value))
-        ):
-            found.append(f"{relative}:{node.lineno}")
-    return found
+    return [
+        f"{relative}:{node.lineno}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ExceptHandler) and _is_silent_broad_except_handler(node)
+    ]
 
 
 def test_silent_broad_except_ratchet() -> None:
     by_file: dict[str, int] = {}
     for path in _production_python_files():
-        relative = path.relative_to(REPO_ROOT).as_posix()
-        hits = _find_silent_broad_excepts(_parsed_ast(path), relative)
-        if hits:
-            by_file[relative] = len(hits)
+        count = _module_facts(path).silent_broad_except_count
+        if count:
+            by_file[path.relative_to(REPO_ROOT).as_posix()] = count
     _assert_shrink_only_counts(by_file, FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE, label="silent broad except")
 
 
@@ -2879,9 +3303,18 @@ def _uses_os_process_execution(tree: ast.AST) -> bool:
     return False
 
 
+_OS_EXEC_PREFILTER = re.compile(
+    r"\b(?:subprocess|system|popen|execv|execve|execvp|execvpe|spawnl|spawnv"
+    r"|create_subprocess_exec|create_subprocess_shell)\b"
+)
+
+
 def test_os_process_execution_module_ratchet() -> None:
     exec_mods = {
-        mod for mod, path in _production_module_map().items() if _uses_os_process_execution(_parsed_ast(path))
+        mod
+        for mod, path in _production_module_map().items()
+        if _OS_EXEC_PREFILTER.search(path.read_text(encoding="utf-8"))
+        and _uses_os_process_execution(_parsed_ast(path))
     }
     _assert_shrink_only_set(exec_mods, FROZEN_OS_PROCESS_EXEC_MODULES, label="OS process execution module")
 
@@ -3413,22 +3846,41 @@ def _find_moved_symbol_reimport_violations(
 
 
 def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
-    prod_trees = {
-        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
-        for path in _security_scoped_python_files()
-    }
-    offenders = _find_moved_symbol_reimport_violations(
-        prod_trees, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=True
-    )
-    test_trees = {
-        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
-        for path in sorted((REPO_ROOT / "tests").rglob("*.py"))
-    }
-    offenders.extend(
-        _find_moved_symbol_reimport_violations(
-            test_trees, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=False
+    offenders: list[str] = []
+    for path in _security_scoped_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        mod_name = _module_name_from_relative(relative)
+        facts = _module_facts(path)
+        for lineno, module, sym_name, _asname in facts.import_from_entries:
+            owner = _CANONICAL_MOVED_SYMBOL_OWNERS.get(sym_name)
+            if owner is not None and module != owner:
+                offenders.append(
+                    f"{relative}:{lineno} imports {sym_name} from {module} (owner: {owner})"
+                )
+        for lineno, exported in facts.top_level_all_exports:
+            owner = _CANONICAL_MOVED_SYMBOL_OWNERS.get(exported)
+            if owner is not None and mod_name != owner:
+                offenders.append(
+                    f"{relative}:{lineno} re-exports {exported} in __all__ (owner: {owner})"
+                )
+
+    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "from" not in text:
+            continue
+        has_candidate = any(
+            (owner := _CANONICAL_MOVED_SYMBOL_OWNERS.get(sym)) is not None and mod != owner
+            for mod, sym in _iter_from_import_prefilter_pairs(text)
         )
-    )
+        if not has_candidate:
+            continue
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(text, filename=str(path))
+        offenders.extend(
+            _find_moved_symbol_reimport_violations(
+                {relative: tree}, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=False
+            )
+        )
     assert offenders == [], f"Moved symbol(s) imported or re-exported via non-owner shim: {offenders}"
 
     # C62: Verify critical moved classes/functions keep their docstrings intact.
@@ -3774,34 +4226,16 @@ def test_no_new_imported_all_reexports_in_non_facade_modules() -> None:
         if path.name == "__init__.py" or path.name.endswith("_ports.py"):
             continue
         rel = path.relative_to(REPO_ROOT).as_posix()
-        tree = _parsed_ast(path)
-        imported: set[str] = set()
-        defined: set[str] = set()
-        all_names: list[str] = []
-        for stmt in tree.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                defined.add(stmt.name)
-            elif isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        if target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
-                            for elt in stmt.value.elts:
-                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                                    all_names.append(elt.value)
-                        else:
-                            defined.add(target.id)
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                if stmt.target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
-                    for elt in stmt.value.elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                            all_names.append(elt.value)
-                else:
-                    defined.add(stmt.target.id)
-            elif isinstance(stmt, ast.ImportFrom) and stmt.module and stmt.level == 0:
-                if stmt.module.split(".")[0] in first_party_roots:
-                    for alias in stmt.names:
-                        imported.add(alias.asname or alias.name)
-        reexported = {name for name in all_names if name in imported and name not in defined}
+        facts = _module_facts(path)
+        imported = {
+            local_name
+            for module, local_name in facts.top_level_import_froms
+            if module.split(".")[0] in first_party_roots
+        }
+        defined = facts.top_level_defined_names
+        reexported = {
+            name for _lineno, name in facts.top_level_all_exports if name in imported and name not in defined
+        }
         if reexported:
             seen_by_file[rel] = reexported
         allowed = _PREEXISTING_IMPORTED_ALL_REEXPORTS.get(rel, frozenset())
@@ -4092,6 +4526,10 @@ def _find_whole_body_wire_dump_reparsing_violations(tree: ast.AST, relative: str
     return offenders
 
 
+_RAW_FRAME_BODY_PREFILTER = re.compile(r"\.\s*raw\b")
+_WIRE_DUMP_PREFILTER = re.compile(r"\bwire_dump\b")
+
+
 def test_protocol1_handlers_read_typed_verified_frame_bodies() -> None:
     """Enforce typed VerifiedFrame.body reads and forbid whole-body wire_dump dict re-parsing."""
     frame_path = REPO_ROOT / "custom_messages/wire/frame.py"
@@ -4120,12 +4558,21 @@ def test_protocol1_handlers_read_typed_verified_frame_bodies() -> None:
     reparsing_offenders: list[str] = []
     active_raw_modules: set[str] = set()
     for path in _production_python_files():
+        text = path.read_text(encoding="utf-8")
+        has_raw = bool(_RAW_FRAME_BODY_PREFILTER.search(text))
+        has_wire_dump = bool(_WIRE_DUMP_PREFILTER.search(text))
+        if not has_raw and not has_wire_dump:
+            continue
         relative = path.relative_to(REPO_ROOT).as_posix()
-        tree = _parsed_ast(path)
-        raw_offenders.extend(_find_raw_frame_body_violations(tree, relative))
-        if _find_raw_frame_body_violations(tree, "__probe__"):
-            active_raw_modules.add(relative)
-        reparsing_offenders.extend(_find_whole_body_wire_dump_reparsing_violations(tree, relative))
+        tree = ast.parse(text, filename=str(path))
+        if has_raw:
+            probe_hits = _find_raw_frame_body_violations(tree, "__probe__")
+            if probe_hits:
+                active_raw_modules.add(relative)
+                if relative not in _ALLOWED_RAW_FRAME_BODY_MODULES:
+                    raw_offenders.extend(hit.replace("__probe__:", f"{relative}:", 1) for hit in probe_hits)
+        if has_wire_dump:
+            reparsing_offenders.extend(_find_whole_body_wire_dump_reparsing_violations(tree, relative))
 
     assert raw_offenders == [], f"Raw VerifiedFrame.raw['body'] read(s) outside allowlist: {raw_offenders}"
     assert reparsing_offenders == [], (
@@ -6302,10 +6749,9 @@ def test_cross_layer_edges_respect_layer_order() -> None:
     ua_kernel_tc_violations: list[tuple[str, str]] = []
     actual_up_tc: set[tuple[str, str]] = set()
     for mod, path in sorted(modules.items()):
-        pkg = mod if path.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
         src_dp = module_dp[mod]
         src_pkg = mod.split(".", 1)[0]
-        for imported in _collect_type_checking_imports(_parsed_ast(path), pkg=pkg):
+        for imported in _module_facts(path).type_checking_imports:
             target = _resolve_known_module(imported, modules)
             if not target or target == mod:
                 continue
@@ -6373,6 +6819,19 @@ def _find_dynamic_import_uses(tree: ast.Module) -> set[str]:
     return hits
 
 
+_DYNAMIC_IMPORT_PREFILTER = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(tok)
+        for tok in sorted(
+            {"__import__", *_DYNAMIC_IMPORT_TARGET_FUNCS}
+            | {mod.split(".", 1)[0] for mod in _DYNAMIC_IMPORT_TARGET_MODULES}
+        )
+    )
+    + r")\b"
+)
+
+
 def test_dynamic_imports_are_confined_to_entry_points_and_allowlist() -> None:
     """Forbid unapproved dynamic-import helpers in non-DPc library packages, alias-aware (C05, C11)."""
     from tests.layer_order_map import EXPLICIT_MODULE_DP, SINGLE_DP_PACKAGE_MAP
@@ -6382,8 +6841,11 @@ def test_dynamic_imports_are_confined_to_entry_points_and_allowlist() -> None:
         dp = EXPLICIT_MODULE_DP.get(mod) or SINGLE_DP_PACKAGE_MAP.get(mod.split(".", 1)[0])
         if dp == "DPc":
             continue
+        text = path.read_text(encoding="utf-8")
+        if not _DYNAMIC_IMPORT_PREFILTER.search(text):
+            continue
         rel = path.relative_to(REPO_ROOT).as_posix()
-        for target_fn in _find_dynamic_import_uses(_parsed_ast(path)):
+        for target_fn in _find_dynamic_import_uses(ast.parse(text, filename=str(path))):
             seen_library.add((rel, target_fn))
     new_sites = sorted(seen_library - _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES)
     assert not new_sites, f"New dynamic import site(s) outside DPc entry points: {new_sites}"
@@ -6512,11 +6974,16 @@ def _with_ancestor_package_edges(graph: dict[str, set[str]]) -> dict[str, set[st
     return augmented
 
 
-def _transitive_closure(graph: dict[str, set[str]], seeds: tuple[str, ...]) -> set[str]:
+def _transitive_closure(
+    graph: dict[str, set[str]],
+    seeds: tuple[str, ...],
+    *,
+    reach_graph: dict[str, set[str]] | None = None,
+) -> set[str]:
     """Compute transitive import reachability including implicit parent-package ``__init__.py`` edges (F2, F3)."""
     missing_seeds = sorted(seed for seed in seeds if seed not in graph)
     assert not missing_seeds, f"Reachability seed module(s) do not exist in graph: {missing_seeds}"
-    reach_graph = _with_ancestor_package_edges(graph)
+    resolved_reach_graph = reach_graph if reach_graph is not None else _with_ancestor_package_edges(graph)
     visited: set[str] = set()
     stack = list(seeds)
     while stack:
@@ -6524,7 +6991,7 @@ def _transitive_closure(graph: dict[str, set[str]], seeds: tuple[str, ...]) -> s
         if current in visited:
             continue
         visited.add(current)
-        for nxt in reach_graph.get(current, ()):
+        for nxt in resolved_reach_graph.get(current, ()):
             if nxt not in visited:
                 stack.append(nxt)
     return visited
@@ -6544,7 +7011,10 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     for mod, path in sorted(_production_module_map().items()):
         if mod == "ua_kernel.port_slot":
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "port_slot" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         direct, mod_aliases = _resolve_port_slot_aliases(tree)
         if not direct and not mod_aliases:
             continue
@@ -6606,10 +7076,11 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     modules = _production_module_map()
     script_modules = _script_module_map()
     graph_with_scripts = _graph_with_scripts(modules, script_modules, _runtime_module_graph())
+    reach_graph = _with_ancestor_package_edges(graph_with_scripts)
     reachability_gaps: list[str] = []
     used_allowlist: set[tuple[str, str]] = set()
     for kind_name, seeds in sorted(_PROCESS_KIND_REACHABILITY_SEEDS.items()):
-        closure = _transitive_closure(graph_with_scripts, seeds)
+        closure = _transitive_closure(graph_with_scripts, seeds, reach_graph=reach_graph)
         for slot_name, (slot_mod, declared_kinds) in sorted(declared_slots.items()):
             if slot_mod not in closure or kind_name in declared_kinds:
                 continue
@@ -6667,29 +7138,32 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     by_var_only: dict[str, list[str]] = {}
     for sname, (_dmod, vname) in slot_var_by_name.items():
         by_var_only.setdefault(vname, []).append(sname)
+    slot_var_prefilter = _compile_forwarder_prefilter(frozenset(by_var_only)) if by_var_only else None
 
     mod_used_slots: dict[str, set[str]] = {}
     for mod, path in {**modules, **script_modules}.items():
-        tree = _parsed_ast(path)
         used: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                for alias in node.names:
-                    hit = by_decl_and_var.get((node.module, alias.name))
-                    if hit:
-                        used.add(hit)
-                    elif node.module in ("ua_kernel.ports", "custom_agents._ports"):
-                        for cand in by_var_only.get(alias.name, ()):
-                            if slot_var_by_name[cand][0].startswith(node.module):
-                                used.add(cand)
-            elif isinstance(node, ast.Attribute) and node.attr == "require":
-                if isinstance(node.value, ast.Name) and node.value.id in by_var_only:
-                    for cand in by_var_only[node.value.id]:
-                        if slot_var_by_name[cand][0] == mod:
-                            used.add(cand)
-                elif isinstance(node.value, ast.Attribute) and node.value.attr in by_var_only:
-                    for cand in by_var_only[node.value.attr]:
+        for _lineno, imp_mod, imp_name, _asname in _module_facts(path).import_from_entries:
+            hit = by_decl_and_var.get((imp_mod, imp_name))
+            if hit:
+                used.add(hit)
+            elif imp_mod in ("ua_kernel.ports", "custom_agents._ports"):
+                for cand in by_var_only.get(imp_name, ()):
+                    if slot_var_by_name[cand][0].startswith(imp_mod):
                         used.add(cand)
+        if slot_var_prefilter is not None:
+            text = path.read_text(encoding="utf-8")
+            if "require" in text and slot_var_prefilter.search(text):
+                tree = ast.parse(text, filename=str(path))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Attribute) and node.attr == "require":
+                        if isinstance(node.value, ast.Name) and node.value.id in by_var_only:
+                            for cand in by_var_only[node.value.id]:
+                                if slot_var_by_name[cand][0] == mod:
+                                    used.add(cand)
+                        elif isinstance(node.value, ast.Attribute) and node.value.attr in by_var_only:
+                            for cand in by_var_only[node.value.attr]:
+                                used.add(cand)
         if used:
             mod_used_slots[mod] = used
 
@@ -6700,7 +7174,9 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
         for slot_name, (_slot_mod, declared_kinds) in declared_slots.items():
             if kind_name in declared_kinds:
                 expanded_seeds.update(slot_to_adapter_imports[slot_name])
-        expanded_closure = _transitive_closure(graph_with_scripts, tuple(sorted(expanded_seeds)))
+        expanded_closure = _transitive_closure(
+            graph_with_scripts, tuple(sorted(expanded_seeds)), reach_graph=reach_graph
+        )
         referenced_slots: set[str] = set()
         for reached_mod in expanded_closure:
             referenced_slots.update(mod_used_slots.get(reached_mod, ()))
@@ -6733,7 +7209,10 @@ def test_no_private_port_slot_impl_access_outside_port_slot() -> None:
         rel = path.relative_to(REPO_ROOT).as_posix()
         if rel in {"ua_kernel/port_slot.py", "tests/test_runtime_architecture_boundaries.py"}:
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "_impl" not in text and "\\x5f" not in text.lower() and "\\u005f" not in text.lower():
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr == "_impl":
                 offenders.append(f"{rel}:{node.lineno} accesses ._impl")
@@ -6767,8 +7246,12 @@ def _graph_with_scripts(
     """Extend ``runtime_graph`` with ``scripts.*`` nodes, preserving script-to-script edges (C20)."""
     all_modules = {**modules, **script_modules}
     combined = dict(runtime_graph)
+    scripts_dir = REPO_ROOT / "scripts"
     for smod, spath in script_modules.items():
-        imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
+        if spath.parent == scripts_dir:
+            imps: tuple[str, ...] | list[str] = _module_facts(spath).runtime_imports
+        else:
+            imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
         combined[smod] = {
             target for imp in imps if (target := _resolve_known_module(imp, all_modules))
         }
@@ -6781,9 +7264,10 @@ def _find_allowlisted_main_slot_leaks(
     slot_modules: set[str],
 ) -> list[str]:
     """Return any allowlisted __main__ module or script whose transitive closure reaches a PortSlot module."""
+    reach_graph = _with_ancestor_package_edges(graph)
     leaks: list[str] = []
     for mod in sorted(allowlisted):
-        closure = _transitive_closure(graph, (mod,))
+        closure = _transitive_closure(graph, (mod,), reach_graph=reach_graph)
         reached = sorted(closure & slot_modules)
         if reached:
             leaks.append(f"{mod} transitively reaches PortSlot module(s): {reached}")
@@ -6875,9 +7359,9 @@ def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
     modules = _production_module_map()
     script_modules = _script_module_map()
     wired_modules = {entry[0] for entry in _REQUIRED_ENTRY_POINT_WIRING}
-    main_modules = {mod for mod, path in modules.items() if _has_main_block(_parsed_ast(path))}
+    main_modules = {mod for mod, path in modules.items() if _module_facts(path).has_main_block}
     script_main_modules = {
-        mod for mod, path in script_modules.items() if _has_main_block(_parsed_ast(path))
+        mod for mod, path in script_modules.items() if _module_facts(path).has_main_block
     }
 
     # Collect modules declaring at least one PortSlot.
@@ -6885,7 +7369,10 @@ def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
     for mod, path in modules.items():
         if mod == "ua_kernel.port_slot":
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "port_slot" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         direct, mod_aliases = _resolve_port_slot_aliases(tree)
         if not direct and not mod_aliases:
             continue
@@ -7014,22 +7501,26 @@ def test_no_stale_deleted_module_references() -> None:
         (re.compile(rf"(?<![A-Za-z0-9_/]){re.escape(dead_ref)}(?![A-Za-z0-9_])"), dead_ref, replacement)
         for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
     ]
+    dead_ref_prefilter = re.compile(
+        "|".join(re.escape(dead_ref) for dead_ref in _DELETED_MODULE_REFERENCES)
+    )
     deleted_from_imports = {
         tuple(dead_ref.rsplit(".", 1)): (dead_ref, replacement)
         for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
         if "/" not in dead_ref and "." in dead_ref
     }
-    deleted_basenames = {mod_name for _, mod_name in deleted_from_imports}
     excluded_tests = {
         (REPO_ROOT / "tests" / "test_runtime_architecture_boundaries.py").resolve(),
         (REPO_ROOT / "tests" / "layer_order_map.py").resolve(),
     }
+    prod_files = _production_python_files()
+    prod_file_set = set(prod_files)
     targets = [
         REPO_ROOT / "README_ARCHITECTURE.md",
         REPO_ROOT / "AGENTS.md",
         *sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")),
         *sorted((REPO_ROOT / "docs").rglob("*.md")),
-        *_production_python_files(),
+        *prod_files,
         *(p for p in sorted((REPO_ROOT / "tests").rglob("*.py")) if p.resolve() not in excluded_tests),
     ]
     hits: list[str] = []
@@ -7041,7 +7532,7 @@ def test_no_stale_deleted_module_references() -> None:
             continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
-        if any(dead_ref in text for dead_ref in _DELETED_MODULE_REFERENCES):
+        if dead_ref_prefilter.search(text):
             for lineno, line in enumerate(text.splitlines(), 1):
                 stripped = line.strip()
                 for pat, dead_ref, replacement in patterns:
@@ -7051,18 +7542,30 @@ def test_no_stale_deleted_module_references() -> None:
                             exemption_hits[key] += 1
                             continue
                         hits.append(f"{rel}:{lineno} names deleted module {dead_ref!r} (now {replacement!r})")
-        if path.suffix == ".py" and "import " in text and any(name in text for name in deleted_basenames):
-            tree = ast.parse(text, filename=rel)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    for alias in node.names:
-                        match = deleted_from_imports.get((node.module, alias.name))
-                        if match is not None:
-                            dead_ref, replacement = match
-                            hits.append(
-                                f"{rel}:{node.lineno} imports deleted module {dead_ref!r} "
-                                f"(now {replacement!r})"
-                            )
+        if path.suffix == ".py":
+            if path in prod_file_set:
+                for lineno, imp_mod, imp_name, _asname in _module_facts(path).import_from_entries:
+                    match = deleted_from_imports.get((imp_mod, imp_name))
+                    if match is not None:
+                        dead_ref, replacement = match
+                        hits.append(
+                            f"{rel}:{lineno} imports deleted module {dead_ref!r} "
+                            f"(now {replacement!r})"
+                        )
+            elif "from" in text and any(
+                (mod, sym) in deleted_from_imports for mod, sym in _iter_from_import_prefilter_pairs(text)
+            ):
+                tree = ast.parse(text, filename=rel)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        for alias in node.names:
+                            match = deleted_from_imports.get((node.module, alias.name))
+                            if match is not None:
+                                dead_ref, replacement = match
+                                hits.append(
+                                    f"{rel}:{node.lineno} imports deleted module {dead_ref!r} "
+                                    f"(now {replacement!r})"
+                                )
     assert not hits, "Stale reference(s) to deleted module(s):\n" + "\n".join(hits[:40])
     for exemption in sorted(_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS):
         assert exemption_hits[exemption] == 1, (

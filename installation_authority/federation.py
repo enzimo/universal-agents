@@ -150,8 +150,9 @@ def validate_narrowed_federation_scope(
         return "Approved kinds must be a subset of requested kinds."
     req_pt = requested.get("peer_teams")
     app_pt = approved.get("peer_teams")
-    if req_pt and app_pt and not set(app_pt).issubset(set(req_pt)):
-        return "Approved peer_teams must be a subset of requested peer_teams."
+    if req_pt:
+        if not isinstance(app_pt, list) or not app_pt or not set(app_pt).issubset(set(req_pt)):
+            return "Approved peer_teams must be a non-empty subset of requested peer_teams."
     req_q = requested["quotas"]
     app_q = approved["quotas"]
     for field in ("messages_per_hour", "max_queued_bytes", "max_dead_letter_copies"):
@@ -336,6 +337,12 @@ class FederationStore:
             return "invalid_scope", None, "Cannot federate an installation with itself."
         if not peer_endpoint.startswith("tls://"):
             return "invalid_scope", None, "peer_endpoint must use TLS (tls://)."
+        if not authority_keys:
+            return "invalid_scope", None, "At least one peer authority key is required."
+        try:
+            presented_fps = {public_key_fingerprint_sha256(str(k["public_key"])) for k in authority_keys}
+        except (KeyError, TypeError, ValueError):
+            return "invalid_scope", None, "Peer authority_keys must contain valid base64url public keys."
         scope_err = validate_federation_scope(scope, known_teams=known_teams)
         if scope_err is not None:
             return "invalid_scope", None, scope_err
@@ -351,12 +358,11 @@ class FederationStore:
                 return "invite_invalid", None, "Federation invite identifier or secret is invalid."
             if stored["state"] == "expired":
                 return "invite_expired", None, "Federation invite has expired."
-            if stored["state"] in {"used", "revoked"}:
+            if stored["state"] in {"used", "revoked", "pending_confirm"}:
                 return "invite_used", None, f"Federation invite is already {stored['state']}."
             invite_id = inv_id
             effective_scope = dict(stored["scope"])
             pinned_fp = stored.get("pinned_public_key_sha256")
-            presented_fps = {public_key_fingerprint_sha256(str(k["public_key"])) for k in authority_keys}
             if pinned_fp:
                 if pinned_fp not in presented_fps:
                     return "invite_invalid", None, "Presented authority key does not match the invite's pinned key."
@@ -435,6 +441,8 @@ class FederationStore:
             return "not_found", None, f"Federation pairing {pairing_id!r} not found."
         if record["state"] != "pending":
             return "already_decided", None, f"Federation pairing {pairing_id!r} is already {record['state']}."
+        if decision not in {"approve", "deny"}:
+            return "invalid_scope", None, f"Unknown decision {decision!r}."
         now_s = format_timestamp(now)
         if decision == "approve":
             chosen = dict(approved_scope) if approved_scope is not None else dict(record["scope"])
@@ -526,6 +534,8 @@ class FederationStore:
             return "invalid_scope", None, "from_team and to_team must be distinct teams."
         if known_teams is not None and (from_team not in known_teams or to_team not in known_teams):
             return "invalid_scope", None, "Both from_team and to_team must belong to this installation."
+        if isinstance(ttl_seconds, bool) or int(ttl_seconds) <= 0:
+            return "invalid_scope", None, "ttl_seconds must be a positive integer."
         kind_err = validate_federation_kinds(kinds)
         if kind_err is not None:
             return "invalid_scope", None, kind_err
@@ -670,6 +680,8 @@ class FederationStore:
             return "not_found", None, f"External peer {peer_id!r} not found."
         if rec["state"] != "pending":
             return "already_decided", None, f"External peer {peer_id!r} is already {rec['state']}."
+        if decision not in {"approve", "deny"}:
+            return "invalid_scope", None, f"Unknown decision {decision!r}."
         if decision == "approve":
             if teams is not None:
                 if not teams or not set(teams).issubset(set(rec["teams"])):
@@ -677,7 +689,7 @@ class FederationStore:
                 rec["teams"] = list(teams)
             if standing_tools is not None:
                 req_tools = set(rec.get("standing_tools") or [])
-                if req_tools and not set(standing_tools).issubset(req_tools):
+                if not set(standing_tools).issubset(req_tools):
                     return "invalid_scope", None, "Approved standing_tools must be a subset of requested tools."
                 rec["standing_tools"] = list(standing_tools)
             rec["state"] = "active"

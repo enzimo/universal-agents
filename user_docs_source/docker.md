@@ -701,7 +701,7 @@ ending in `*` covers every variable that starts with the text before it.
 | Variable | Processes that receive it | Secret file | What it is |
 | --- | --- | --- | --- |
 | `POSTGRES_DSN` | `gateway`, `manager`, `agent`, `secure_broker`, `activity_collector`, `execution_controller`, `adapter_host`, `team_services` | contents | PostgreSQL connection string, including its password; every process that stores team records. |
-| `ACTIVITY_COLLECTOR_POSTGRES_DSN` | `activity_collector` | contents | Dedicated PostgreSQL connection string for the Rust telemetry collector (`ua-telemetry`); defaults to `POSTGRES_DSN` when unset. |
+| `ACTIVITY_COLLECTOR_POSTGRES_DSN` | `activity_collector` | contents | Dedicated PostgreSQL connection string for the activity collector; defaults to POSTGRES_DSN when unset. |
 
 #### Model providers and embeddings
 
@@ -735,10 +735,10 @@ ending in `*` covers every variable that starts with the text before it.
 
 | Variable | Processes that receive it | Secret file | What it is |
 | --- | --- | --- | --- |
-| `ACTIVITY_COLLECTOR_USER_TOKEN` | `gateway`, `activity_collector` | contents | Token the gateway uses to show people their activity and telemetry pages. |
-| `ACTIVITY_COLLECTOR_ADMIN_TOKEN` | `gateway`, `activity_collector` | contents | Token the gateway uses to show administrators every activity and telemetry page. |
-| `ACTIVITY_COLLECTOR_INGEST_TOKEN` | `manager`, `agent`, `activity_collector` | contents | Write-only token the team lead and agents use to send activity events, turns, tool actions, and local OTLP traces to `ua-telemetry`. |
-| `ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN` | `manager`, `agent`, `activity_collector` | contents | Read-only token agents use for scoped `fn:telemetry` queries (strictly isolated by verified person or system aggregate scope). |
+| `ACTIVITY_COLLECTOR_USER_TOKEN` | `gateway`, `activity_collector` | contents | Token the gateway uses to show people their activity pages. |
+| `ACTIVITY_COLLECTOR_ADMIN_TOKEN` | `gateway`, `activity_collector` | contents | Token the gateway uses to show administrators every activity page. |
+| `ACTIVITY_COLLECTOR_INGEST_TOKEN` | `manager`, `agent`, `activity_collector` | contents | Token the team lead and agents use to send activity events to the collector. |
+| `ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN` | `manager`, `agent`, `activity_collector` | contents | Scoped read-only token agents use to query team and person telemetry; agent telemetry endpoints fail closed when unset. |
 
 #### Internal credentials
 

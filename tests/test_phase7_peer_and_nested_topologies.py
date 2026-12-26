@@ -718,6 +718,27 @@ def test_nested_delegation_limits_chain_and_escalation_rules() -> None:
     assert needs_top_lead_escalation({"can_answer": "lead", "purpose": {"type": "budget", "limit": "x"}}) is True
     assert needs_top_lead_escalation({"can_answer": "lead", "purpose": {"type": "coordination"}}) is False
 
+    # Strict integer parsing rejects booleans and floats in DelegationLimits.from_mapping
+    assert DelegationLimits.from_mapping({"max_depth": True, "max_children": 2}) is None
+    assert DelegationLimits.from_mapping({"max_depth": 2, "max_children": False}) is None
+    assert DelegationLimits.from_mapping({"max_depth": 1.5, "max_children": 2}) is None
+
+    # Narrower child delegation_limits.max_depth is enforced even when parent_limits allows deeper chains
+    assert (
+        validate_nested_delegation(
+            {**work_ok, "delegation_limits": {"max_depth": 1, "max_children": 2, "allowed_agent_types": ["surveyor"]}},
+            task_id="sub-b",
+            issuer_agent="worker_a",
+            issuer_role="worker",
+            target_kind="agent",
+            target_id="worker_b",
+            target_agent_type="surveyor",
+            parent_limits=parent_limits,
+            active_children_count=0,
+        )
+        is not None
+    )
+
 
 @pytest.mark.asyncio
 async def test_nested_layer2_layer3_and_team_custody_admission_and_refusals(tmp_path: Path) -> None:

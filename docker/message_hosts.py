@@ -382,7 +382,16 @@ def _stop(process: subprocess.Popen[bytes], name: str, *, timeout_seconds: float
         LOGGER.warning("The %s did not stop after %.0f seconds; killing it. event=message_service_killed process=%s",
                        name, timeout_seconds, name.replace(" ", "_"))
         process.kill()
-        process.wait(timeout=5.0)
+        try:
+            process.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            LOGGER.error(
+                "The %s did not exit within 5 seconds of SIGKILL and may still be running. "
+                "event=message_service_kill_failed process=%s pid=%s",
+                name,
+                name.replace(" ", "_"),
+                process.pid,
+            )
 
 
 def _wait_until_ready(process: subprocess.Popen[bytes], ready: Callable[[], bool], *, name: str,

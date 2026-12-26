@@ -32,7 +32,7 @@ REFUSALS = (HandDownRefused, DataFolderRefused, ValueError)
 
 def _offset(request: web.Request) -> int:
     text = str(request.query.get("offset") or "0").strip()
-    if not text.isdigit():
+    if not text.isascii() or not text.isdigit():
         raise web.HTTPBadRequest(text="The page offset must be a whole number.")
     return int(text)
 
@@ -42,9 +42,10 @@ def _hours(value: Any) -> int | None:
 
     if value is None or value == "":
         return None
-    if isinstance(value, bool) or not str(value).strip().isdigit():
+    text = str(value).strip()
+    if isinstance(value, bool) or not text.isascii() or not text.isdigit():
         raise ValueError("Choose how long the block lasts.")
-    return int(str(value).strip())
+    return int(text)
 
 
 class WebsiteAccessMapHandlers(SignedInAccessHandlers):

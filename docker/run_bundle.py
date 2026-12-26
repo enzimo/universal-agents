@@ -620,14 +620,14 @@ def seed_postgres_from_targets(targets: Sequence[BundlePostgresTarget]) -> None:
                     )
                 LOGGER.info("Ensuring pgvector extension in %s", redact_postgres_dsn(target.dsn))
                 admin_target_dsn = _admin_dsn(target.database_name)
-                with psycopg.connect(admin_target_dsn, autocommit=True) as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                with psycopg.connect(admin_target_dsn, autocommit=True) as target_conn:
+                    with target_conn.cursor() as target_cur:
+                        target_cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
     for target in targets:
         LOGGER.info("Verified bundled Postgres target %s", redact_postgres_dsn(target.dsn))
-        with psycopg.connect(target.dsn, autocommit=True) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1")
+        with psycopg.connect(target.dsn, autocommit=True) as verify_conn:
+            with verify_conn.cursor() as verify_cur:
+                verify_cur.execute("SELECT 1")
 
 
 def start_postgres() -> subprocess.Popen[bytes]:
@@ -660,22 +660,31 @@ def start_postgres() -> subprocess.Popen[bytes]:
     ]
     LOGGER.info("Starting bundled Postgres: %s", " ".join(command))
     process = subprocess.Popen(command, cwd=REPO_ROOT, env=_postgres_environment())
-    _wait_for_postgres_pm_ready(process=process, data_dir=paths.postgres_data, timeout_seconds=90.0)
-    _wait_for_ready(
-        "Postgres",
-        [
-            _resolve_postgres_binary("pg_isready"),
-            "-h",
-            INTERNAL_POSTGRES_HOST,
-            "-p",
-            str(INTERNAL_POSTGRES_PORT),
-            "-U",
-            POSTGRES_USER,
-            "-d",
+    try:
+        _wait_for_postgres_pm_ready(process=process, data_dir=paths.postgres_data, timeout_seconds=90.0)
+        _wait_for_ready(
+            "Postgres",
+            [
+                _resolve_postgres_binary("pg_isready"),
+                "-h",
+                INTERNAL_POSTGRES_HOST,
+                "-p",
+                str(INTERNAL_POSTGRES_PORT),
+                "-U",
+                POSTGRES_USER,
+                "-d",
+                "postgres",
+            ],
+            process=process,
+            timeout_seconds=90.0,
+        )
+    except BaseException:
+        terminate_process(
+            process,
             "postgres",
-        ],
-        timeout_seconds=90.0,
-    )
+            timeout_seconds=BUNDLE_POSTGRES_SHUTDOWN_TIMEOUT_SECONDS,
+        )
+        raise
     return process
 
 

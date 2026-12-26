@@ -568,15 +568,22 @@ def copy_file(root: Path, parts: tuple[str, ...], destination: Path, *, max_byte
                 f"The file is larger than {max_bytes} bytes: {_display(root, parts)}", reason=REASON_TOO_LARGE
             )
         copied = 0
-        with os.fdopen(os.dup(descriptor), "rb") as reader, open(destination, "xb") as writer:
-            while chunk := reader.read(_COPY_CHUNK):
-                copied += len(chunk)
-                if max_bytes is not None and copied > max_bytes:
-                    raise UnsafePath(
-                        f"The file grew past {max_bytes} bytes while it was copied: {_display(root, parts)}",
-                        reason=REASON_TOO_LARGE,
-                    )
-                writer.write(chunk)
+        created = False
+        try:
+            with os.fdopen(os.dup(descriptor), "rb") as reader, open(destination, "xb") as writer:
+                created = True
+                while chunk := reader.read(_COPY_CHUNK):
+                    copied += len(chunk)
+                    if max_bytes is not None and copied > max_bytes:
+                        raise UnsafePath(
+                            f"The file grew past {max_bytes} bytes while it was copied: {_display(root, parts)}",
+                            reason=REASON_TOO_LARGE,
+                        )
+                    writer.write(chunk)
+        except BaseException:
+            if created:
+                destination.unlink(missing_ok=True)
+            raise
         return copied
 
 

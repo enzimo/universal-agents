@@ -13,6 +13,7 @@ export function TocRail({ headings = [], activeSlug = "", page = null, onJumpHea
               <button
                 type="button"
                 className={`kb-toc-link${activeSlug === item.slug ? " is-active" : ""}`}
+                aria-current={activeSlug === item.slug ? "location" : undefined}
                 onClick={() => onJumpHeading?.(item.slug)}
               >
                 {item.text}
