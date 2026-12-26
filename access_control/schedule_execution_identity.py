@@ -500,16 +500,26 @@ def convert_pr411_empty_referenced_conversations_bindings(
 ) -> int:
     """Forward-convert all PR #411 empty-referenced_conversations bindings for ``team_id``.
 
-    Runs once at startup before due scans (remove when the 0.12 cycle opens).
+    Runs once at startup before due scans with per-binding error isolation so
+    one unreadable schedule cannot skip later bindings. Remove when the 0.12
+    cycle opens.
     """
     if not team_id:
         return 0
     worker_records = schedule_store.worker_records
     converted = 0
     for binding in worker_records.list_bindings(team_id):
-        schedule = schedule_store.get_scheduled_message(binding.schedule_id)
-        if convert_pr411_binding(worker_records, binding, schedule):
-            converted += 1
+        try:
+            schedule = schedule_store.get_scheduled_message(binding.schedule_id)
+            if convert_pr411_binding(worker_records, binding, schedule):
+                converted += 1
+        except Exception:
+            logger.exception(
+                "Could not convert a scheduled worker binding from the PR #411 digest. "
+                "event=schedule_worker_pr411_digest_conversion_failed schedule_id=%s team_id=%s",
+                binding.schedule_id,
+                team_id,
+            )
     return converted
 
 

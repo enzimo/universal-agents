@@ -112,15 +112,6 @@ def ensure_occurrence_schema(conn: Any) -> None:
     )
 
 
-def ensure_execution_record_schema(conn: Any) -> None:
-    """Create the execution-identity review-evidence table shared by schedule stores."""
-    begin_schema_setup(conn, __name__)
-    conn.execute("""CREATE TABLE IF NOT EXISTS schedule_worker_execution_records (
-        schedule_id TEXT PRIMARY KEY, team_id TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-    )""")
-
-
 def has_unfinished_runs(
     conn: Any, dialect: SqlDialect, schedule_id: str, *, now: datetime, logger: logging.Logger,
 ) -> bool:

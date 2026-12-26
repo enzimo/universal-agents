@@ -161,12 +161,15 @@ def record_block(lead, schedule_id: str, reason: str) -> None:
 
 @pytest.mark.asyncio
 async def test_a_block_the_owner_can_fix_goes_to_the_owner_only(tmp_path):
+    from runtime_settings.schedule_repair_guidance import repair_instructions
+
     lead = make_lead(tmp_path)
     add_schedule(lead)
     record_block(lead, "nightly", SCHEDULE_EXECUTION_CHANGED)
     await report_stuck_schedules(lead, now=NOW + HOUR)
     (notice,) = notices(lead)
     assert "waiting for you to confirm the change" in notice.summary
+    assert "execution.changes" in repair_instructions(SCHEDULE_EXECUTION_CHANGED)
     assert not notices(lead, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))
 
 

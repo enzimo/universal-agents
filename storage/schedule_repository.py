@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
-from storage.schedule_occurrences import (
+from storage.schedule_execution_records import (
+    delete_execution_record_in_tx,
     ensure_execution_record_schema,
-    ensure_occurrence_schema,
-    has_unfinished_runs,
 )
+from storage.schedule_occurrences import ensure_occurrence_schema, has_unfinished_runs
 
 from storage.sql_dialect import POSTGRES, SqlDialect, begin_row_claim, pg_advisory_xact_lock
 
@@ -612,10 +612,7 @@ class _RelationalScheduleRepository:
                 conn.execute(f"DELETE FROM scheduled_messages WHERE schedule_id = {bind}", (schedule_id,))
                 # Drop persisted task-text execution evidence in the same transaction
                 # as schedule deletion (removal, one-time finish, expiration, or departure).
-                conn.execute(
-                    f"DELETE FROM schedule_worker_execution_records WHERE schedule_id = {bind}",
-                    (schedule_id,),
-                )
+                delete_execution_record_in_tx(conn, self._dialect, schedule_id)
             return
         if write.insert:
             if existed:

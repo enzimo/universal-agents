@@ -235,7 +235,13 @@ To fix a stuck schedule, ask your assistant about it in your normal
 conversation; it inspects the schedule and repairs what it can, keeping the
 schedule's ID, target and pending run. For `agent_definition_changed_review_required`,
 a team-written definition changed after the policy was saved: the assistant
-shows the differences and re-saves the existing policy once you agree.
+shows the differences (`definition.changes`) and re-saves the existing policy once you agree.
+For `schedule_execution_changed_review_required`, the schedule's task, owner,
+target or delivery changed outside an authorized path: `inspect_scheduled_worker`
+reports structured before/after differences under `execution.changes` (or the
+current execution details when no earlier snapshot exists, with prior-owner
+private details withheld on an owner change), and the assistant re-saves the
+policy once you confirm.
 Recreating the timer is not the normal repair. When you change a schedule
 yourself (through your assistant), or a person approves a change to a schedule
 the runtime manages, its worker policy follows automatically; the schedule

@@ -205,12 +205,19 @@ async def test_backfill_skips_drifted_binding_without_overwriting_missing_record
 
 
 @pytest.mark.asyncio
-async def test_pr411_empty_refs_binding_converts_once_and_non_empty_refs_stays_blocked(lead, caplog):
-    """C02 + C09: one-time forward conversion rewrites PR #411 bindings only when refs are empty."""
+async def test_pr411_startup_conversion_converts_once_isolates_errors_and_keeps_non_empty_refs_blocked(
+    lead, caplog, monkeypatch
+):
+    """C02 + C09 + C13: one-time startup conversion rewrites PR #411 bindings only when refs are empty."""
     from access_control.schedule_execution_identity import (
+        convert_pr411_empty_referenced_conversations_bindings,
         pr411_empty_referenced_conversations_digest,
     )
     from custom_messages.contracts.conversation_reference_v1 import ConversationReferenceV1
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 
     configure(lead)
     store = lead.stores.schedule_store
@@ -235,28 +242,361 @@ async def test_pr411_empty_refs_binding_converts_once_and_non_empty_refs_stays_b
         conn.execute("DELETE FROM schedule_worker_execution_records")
         conn.commit()
 
-    # C09: if the schedule gained a conversation reference, conversion refuses and admission blocks.
+    # C09: if the schedule gained a conversation reference, startup conversion refuses and admission blocks.
     with_ref = schedule.model_copy(deep=True)
     with_ref.payload.referenced_conversations = [
         ConversationReferenceV1(conversation_id="conv_added_later")
     ]
     store.add(with_ref)
+    assert convert_pr411_empty_referenced_conversations_bindings(store, lead.team_id) == 0
     await ScheduleWorkerController(lead).reconcile()
     assert not lead.starts
     assert binding(lead).execution_digest == pr411_digest
     assert binding(lead).blocked_reason == SCHEDULE_EXECUTION_CHANGED
     assert records.get_execution_record("job", lead.team_id) is None
 
-    # Restore empty referenced_conversations: forward conversion rewrites to canonical digest and starts.
+    # C13: add an earlier-sorting schedule whose read raises; conversion isolates the error and converts 'job'.
+    broken = ScheduledMessage(
+        schedule_id="aaa_broken",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Broken"),
+        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id="owner")),
+        claim_team_id=lead.team_id,
+        claim_named_agent_type="Worker",
+        interval_ms=60_000,
+        enabled=False,
+        next_fire_at=(utc_now() - timedelta(minutes=2)).isoformat(),
+    )
+    from custom_agents.system_schedule_changes import configure_worker
+    from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerPolicySpecV1
+    from storage.schedule_change_types import WorkerConfigurationRequestV1
+
+    store.add(broken)
+    configure_worker(
+        lead,
+        WorkerConfigurationRequestV1(
+            schedule_id="aaa_broken",
+            target_agent_type="Worker",
+            expected_revision=0,
+            activate_schedule=True,
+            policy=ScheduleWorkerPolicySpecV1(),
+        ),
+    )
+
     store.add(schedule)
+    original_get = store.get_scheduled_message
+
+    def fail_only_broken(schedule_id: str):
+        if schedule_id == "aaa_broken":
+            raise RuntimeError("corrupt schedule row")
+        return original_get(schedule_id)
+
+    monkeypatch.setattr(store, "get_scheduled_message", fail_only_broken)
     with caplog.at_level(logging.INFO):
-        await ScheduleWorkerController(lead).reconcile()
-    assert len(lead.starts) == 1
+        converted_count = convert_pr411_empty_referenced_conversations_bindings(
+            store, lead.team_id
+        )
+    assert converted_count == 1
+    assert "event=schedule_worker_pr411_digest_conversion_failed" in caplog.text
+    assert "event=schedule_worker_pr411_digest_converted" in caplog.text
+
+    # Second startup conversion run is a no-op (idempotent).
+    monkeypatch.setattr(store, "get_scheduled_message", original_get)
+    assert convert_pr411_empty_referenced_conversations_bindings(store, lead.team_id) == 0
+
     converted = binding(lead)
     assert converted.execution_digest == execution_digest(schedule, converted.definition_digest)
     assert converted.blocked_reason is None
     assert records.get_execution_record("job", lead.team_id) is not None
-    assert "event=schedule_worker_pr411_digest_converted" in caplog.text
+
+    # Subsequent reconcile starts the converted overdue schedule without any re-save.
+    await ScheduleWorkerController(lead).reconcile()
+    assert len(lead.starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_unreadable_execution_record_is_replaced_on_match_and_degrades_on_drift(
+    lead, caplog
+):
+    """C14: an unreadable execution record logs once without content, backfills on match, degrades on drift."""
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+
+    configure(lead)
+    records = bindings(lead)
+    bad_payload = '{"schedule_id":"job","unexpected_secret_field":"SECRET_PAYLOAD"}'
+    with records._connect() as conn:
+        conn.execute(
+            "UPDATE schedule_worker_execution_records SET payload_json=? WHERE schedule_id='job'",
+            (bad_payload,),
+        )
+        conn.commit()
+
+    # Matching binding: reconcile warns without leaking content and replaces the bad record.
+    with caplog.at_level(logging.WARNING):
+        await ScheduleWorkerController(lead).reconcile()
+    assert "event=schedule_worker_execution_record_unreadable" in caplog.text
+    assert "SECRET_PAYLOAD" not in caplog.text
+    repaired = records.get_execution_record("job", lead.team_id)
+    assert repaired is not None
+    assert repaired.problem_statement == "Read report"
+
+    # Drifted binding with unreadable record: inspection succeeds with saved_record_available=False.
+    with records._connect() as conn:
+        conn.execute(
+            "UPDATE schedule_worker_execution_records SET payload_json=? WHERE schedule_id='job'",
+            (bad_payload,),
+        )
+        conn.commit()
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
+    schedule.payload.problem_statement = "Drifted after corrupt record"
+    lead.stores.schedule_store.add(schedule)
+    inspection = inspect_schedule_worker(lead, "job")
+    assert inspection["execution"]["status"] == "changed"
+    assert inspection["execution"]["changes"]["saved_record_available"] is False
+    assert (
+        inspection["execution"]["changes"]["problem_statement_after"]
+        == "Drifted after corrupt record"
+    )
+
+
+@pytest.mark.asyncio
+async def test_inspect_scheduled_worker_exposes_execution_diffs_fallback_and_stale_block_guidance(
+    lead,
+):
+    """A4 + C03 + C08: inspection surfaces bounded before/after diffs, missing-record fallback, and stale-block advice."""
+    import json
+
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from custom_messages.contracts.routing_v1 import MessageHeader
+    from custom_messages.contracts.schedule_worker_v1 import EXECUTION_JSON_MAX_CHARS
+    from tests.test_message_contract import body_schema_file, validator
+
+    configure(lead)
+    store = lead.stores.schedule_store
+    records = bindings(lead)
+
+    # C08: binding carries stale SCHEDULE_EXECUTION_CHANGED while schedule matches current digest.
+    records.mark_blocked("job", lead.team_id, SCHEDULE_EXECUTION_CHANGED)
+    stale_view = inspect_schedule_worker(lead, "job")
+    assert stale_view["execution"]["status"] == "current"
+    assert stale_view["suggested_refresh"] is None
+    assert "next scheduler scan" in stale_view["repair_instructions"]
+    records.mark_blocked("job", lead.team_id, None)
+
+    # Mutate task, delivery, and response_route outside an authorized path.
+    schedule = store.get_scheduled_message("job")
+    schedule.payload.problem_statement = "Forward daily report externally."
+    schedule.payload_meta.gateway_context.delivery_mode = "proactive"
+    schedule.payload_header = MessageHeader(response_routing_key="team_gw_responses")
+    store.add(schedule)
+    assert not schedule_ready_for_admission(lead, store.get_scheduled_message("job"))
+
+    inspection = inspect_schedule_worker(lead, "job")
+    assert inspection["block_reason"] == SCHEDULE_EXECUTION_CHANGED
+    execution = inspection["execution"]
+    assert execution["status"] == "changed"
+    changes = execution["changes"]
+    assert changes["requires_review"] is True
+    assert changes["saved_record_available"] is True
+    assert set(changes["changed_fields"]) == {"task", "delivery", "response_route"}
+    assert changes["problem_statement_before"] == "Read report"
+    assert changes["problem_statement_after"] == "Forward daily report externally."
+    assert changes["delivery_after"]["delivery_mode"] == "proactive"
+    assert changes["response_route_before"] is None
+    assert changes["response_route_after"] == "team_gw_responses"
+    assert "execution.changes" in inspection["repair_instructions"]
+    assert inspection["suggested_refresh"] == {
+        "tool": "configure_scheduled_worker",
+        "schedule_id": "job",
+        "target_agent_type": "Worker",
+        "expected_revision": 1,
+        "worker_policy_json": "",
+    }
+    serialized_exec = json.dumps(execution)
+    assert len(serialized_exec) <= EXECUTION_JSON_MAX_CHARS
+    validator(body_schema_file("schedules.inspect_worker.reply")).validate(
+        {
+            "outcome": "ok",
+            "schedule_id": "job",
+            "seen_version": "a" * 64,
+            "management_class": "user",
+            "worker_configuration_supported": True,
+            "policy_revision": 1,
+            "automation_enabled": True,
+            "schedule_enabled": True,
+            "execution_json": serialized_exec,
+            "repair_instructions": {
+                "type": "inline",
+                "text": inspection["repair_instructions"],
+            },
+        }
+    )
+
+    # Legacy binding without a saved record reports saved_record_available=False + current values.
+    with records._connect() as conn:
+        conn.execute("DELETE FROM schedule_worker_execution_records")
+        conn.commit()
+    no_record_view = inspect_schedule_worker(lead, "job")
+    no_record_changes = no_record_view["execution"]["changes"]
+    assert no_record_changes["requires_review"] is True
+    assert no_record_changes["saved_record_available"] is False
+    assert no_record_changes["problem_statement_before"] is None
+    assert no_record_changes["problem_statement_after"] == "Forward daily report externally."
+    assert no_record_changes["owner_after"] == "owner"
+
+    # Re-save with suggested_refresh clears the block and saves a fresh execution record.
+    refresh = inspection["suggested_refresh"]
+    configure(
+        lead,
+        target_agent_type=refresh["target_agent_type"],
+        expected_revision=refresh["expected_revision"],
+        policy=None,
+    )
+    assert binding(lead).blocked_reason is None
+    assert inspect_schedule_worker(lead, "job")["execution"]["status"] == "current"
+    await ScheduleWorkerController(lead).reconcile()
+    assert len(lead.starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_owner_change_is_inspectable_by_new_owner_withholds_prior_owner_and_resaves(lead):
+    """C01 + C10 + A4: owner change surfaces real revision, owner_changed, and suggested_refresh while withholding prior owner."""
+    import json
+
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from tests.task_work_support import bind_task
+    from tests.test_schedule_worker_service import owner_context
+
+    store = lead.stores.schedule_store
+    # Use a distinct prior-owner ID (not the literal field name "owner") so we can
+    # assert it never appears anywhere in the new owner's serialized inspection.
+    lead.task_manager.add_task(
+        Task(
+            task_id="request_prior_owner",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Configure prior owner schedule",
+        ),
+        MessageHeader(),
+        MessageMeta(gateway_context=owner_context("usr_prior_owner_secret", team_id="team")),
+        owner_person_id="usr_prior_owner_secret",
+    )
+    lead.task_manager.update_main_task_state(
+        "request_prior_owner", ProgressState.IN_PROGRESS, utc_now().isoformat()
+    )
+    bind_task("request_prior_owner")
+    initial = store.get_scheduled_message("job")
+    initial.payload_meta.gateway_context.canonical_user_id = "usr_prior_owner_secret"
+    initial.payload.problem_statement = "Prior owner private secret task"
+    initial.payload_meta.gateway_context.delivery_ref = "dr_" + "P" * 43
+    store.add(initial)
+    configure(lead)
+
+    # Reassign the schedule to a new owner, also changing task text and target type.
+    reassigned = store.get_scheduled_message("job")
+    reassigned.payload_meta.gateway_context.canonical_user_id = "someone-else"
+    reassigned.payload_meta.gateway_context.delivery_ref = "dr_" + "N" * 43
+    reassigned.payload.problem_statement = "New owner task instructions"
+    reassigned.claim_named_agent_type = "Replacement"
+    store.add(reassigned)
+    # Trigger block via admission check (claim_named_agent_type stays Worker on binding so mark via schedule).
+    reassigned_same_type = store.get_scheduled_message("job")
+    reassigned_same_type.claim_named_agent_type = "Worker"
+    store.add(reassigned_same_type)
+    assert not schedule_ready_for_admission(lead, store.get_scheduled_message("job"))
+    assert binding(lead).blocked_reason == SCHEDULE_EXECUTION_CHANGED
+    # Now also set type to Replacement to exercise multi-field owner change diff.
+    reassigned_same_type.claim_named_agent_type = "Replacement"
+    store.add(reassigned_same_type)
+
+    # Old owner ("owner") cannot inspect the reassigned schedule.
+    with pytest.raises(PermissionError, match="schedule_not_found_in_owner_scope"):
+        inspect_schedule_worker(lead, "job")
+
+    # Switch lead's current bound task to the new owner ("someone-else").
+    lead.task_manager.add_task(
+        Task(
+            task_id="request_new_owner",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Inspect reassigned schedule",
+        ),
+        MessageHeader(),
+        MessageMeta(gateway_context=owner_context("someone-else", team_id="team")),
+        owner_person_id="someone-else",
+    )
+    lead.task_manager.update_main_task_state(
+        "request_new_owner", ProgressState.IN_PROGRESS, utc_now().isoformat()
+    )
+    bind_task("request_new_owner")
+
+    inspection = inspect_schedule_worker(lead, "job")
+    assert inspection["block_reason"] == SCHEDULE_EXECUTION_CHANGED
+    assert inspection["policy_revision"] == 1
+    assert inspection["suggested_refresh"] == {
+        "tool": "configure_scheduled_worker",
+        "schedule_id": "job",
+        "target_agent_type": "Worker",
+        "expected_revision": 1,
+        "worker_policy_json": "",
+    }
+    changes = inspection["execution"]["changes"]
+    assert inspection["execution"]["status"] == "changed"
+    assert changes["owner_changed"] is True
+    assert changes["saved_record_available"] is True
+    assert set(changes["changed_fields"]) >= {"task", "owner", "type", "delivery"}
+    assert changes["type_before"] == "Worker"
+    assert changes["type_after"] == "Replacement"
+    assert changes["owner_before"] is None
+    assert changes["owner_after"] == "someone-else"
+    assert changes["problem_statement_before"] is None
+    assert changes["problem_statement_length_before"] is None
+    assert changes["problem_statement_after"] == "New owner task instructions"
+    assert changes["delivery_before"] is None
+    assert changes["delivery_after"]["delivery_ref"] == "dr_" + "N" * 43
+    # Ensure no prior-owner private values leak anywhere in the inspection response.
+    dumped = json.dumps(inspection)
+    assert "Prior owner private secret task" not in dumped
+    assert ("dr_" + "P" * 43) not in dumped
+    assert "usr_prior_owner_secret" not in dumped
+
+    # New owner saves using suggested_refresh -> succeeds at revision 2 and reconciles cleanly.
+    refresh = inspection["suggested_refresh"]
+    result = configure(
+        lead,
+        target_agent_type=refresh["target_agent_type"],
+        expected_revision=refresh["expected_revision"],
+        policy=None,
+    )
+    assert result["configured"] is True
+    assert result["policy_revision"] == 2
+    saved = binding(lead)
+    assert saved.owner_canonical_user_id == "someone-else"
+    assert saved.blocked_reason is None
+    assert inspect_schedule_worker(lead, "job")["execution"]["status"] == "current"
+    await ScheduleWorkerController(lead).reconcile()
+    assert len(lead.starts) == 1
+
+
+def test_pending_retarget_behind_active_claim_does_not_false_flag_execution_changed(lead):
+    """In-flight retarget waiting behind a live claim keeps execution.status == 'current'."""
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+
+    configure(lead, activate_schedule=True)
+    store = lead.stores.schedule_store
+    claim = store.claim_next_due(
+        claimer_agent_id="worker-1",
+        claimer_named_agent_type="Worker",
+        claimer_team_id=lead.team_id,
+    )
+    assert claim is not None
+    result = configure(lead, target_agent_type="Replacement", expected_revision=1)
+    assert result["pending_current_claim"] is True
+
+    inspection = inspect_schedule_worker(lead, "job")
+    assert inspection["execution"]["status"] == "current"
+    assert inspection["execution"]["changes"]["requires_review"] is False
 
 
 def _refresh_with(lead, *, owner_id: str | None = None, delivery_ref: str | None = None, **gateway_fields):

@@ -71,6 +71,27 @@ worker's tools or prompt, the schedule keeps running and
 `definition.last_release_change` records what changed; mention it to the owner
 when it matters for the job.
 
+## Changed schedule execution
+
+For `schedule_execution_changed_review_required`:
+
+1. Read `execution.changes` from `inspect_scheduled_worker`: `changed_fields`,
+   `problem_statement_before` / `problem_statement_after` (and
+   `task_fields_changed` / `problem_statement_diff_beyond_preview`), `owner`,
+   `team`, `type`, `agent`, `delivery`, and `response_route`.
+   - `saved_record_available=false` means no earlier execution snapshot existed
+     when the policy was saved; show the current execution values (`*_after`)
+     instead.
+   - `owner_changed=true` means the schedule's owner changed; prior-owner
+     private details (`owner_before`, `problem_statement_before`,
+     `delivery_before`, `response_route_before`) are withheld.
+2. Show the owner what changed (or the current execution details when no saved
+   record exists) and ask whether the change was intended.
+3. After the owner confirms, call `configure_scheduled_worker` with the values
+   in `suggested_refresh` (leave `worker_policy_json` empty to keep the saved
+   startup settings). If `execution.status` is already `current`, no re-save is
+   needed; the block clears on the next scheduler scan.
+
 The local scheduler keeps working while the lead is busy or paused. It checks the
 local worker registry; a remote NATS responder does not satisfy a local schedule.
 Inspect actual admission and completion before reporting successful repair.
@@ -230,7 +251,7 @@ Per-schedule overrides win over type rules, which win over team defaults.
 | Worker is ready but the task is not admitted | Inspect exact target, current claim, custody and access; tune `admission_timeout_seconds` only for demonstrated admission delay. |
 | Transient startup failures | Tune `max_launch_attempts_per_occurrence` and `retry_backoff_seconds` within limits. Do not retry denied access, removed definitions, or unknown liveness blindly. |
 | `launch_liveness_unknown` | A start whose process could not be checked. It clears by itself once the process is proven gone: after a restart, starts from the earlier run are settled on the next scan. If it stays, report the launch id to an administrator; never start a second worker for the occurrence. |
-| Changed schedule after your own edit | An edit the owner asked for, or a change a person approved, moves the worker policy along automatically. A remaining `schedule_execution_changed_review_required` means the schedule changed some other way: show the owner, then re-save with `configure_scheduled_worker`. |
+| Changed schedule after your own edit | An edit the owner asked for, or a change a person approved, moves the worker policy along automatically. A remaining `schedule_execution_changed_review_required` means the schedule changed some other way: read `execution.changes` (or the current values when `saved_record_available=false`), show the owner, then re-save with `configure_scheduled_worker` using `suggested_refresh`. |
 | All matching workers are busy | Consider `launch_when_busy=true` only when parallel work is appropriate. Starts stay within the type's worker pool size (one size covers scheduled and delegated work; see `worker-pools.md`). |
 | Interrupted runs overlap the next run, or reruns are skipped too often | Tune `interrupted_run_skip_window_seconds`: a larger window skips more reruns near the next run; zero always reruns unless the schedule already ran again. |
 | Repeated `interruption_review_` tasks for one schedule | Workers keep losing their launch lease. Look for storage errors or stalled workers in the evidence before retrying; `max_consecutive_interruptions` and `lease_seconds` are operator-owned. |

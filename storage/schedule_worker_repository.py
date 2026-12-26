@@ -8,9 +8,13 @@ only that commit can establish executable custody.
 from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
+from storage.schedule_execution_records import (
+    ensure_execution_record_schema,
+    prune_orphaned_execution_records_in_tx,
+    write_execution_record_in_tx,
+)
 from storage.schedule_occurrences import (
     canonical_utc_iso,
-    ensure_execution_record_schema,
     ensure_occurrence_schema,
     occurrence_index_columns,
 )
@@ -264,7 +268,7 @@ class ScheduleWorkerRepository(DualBackendStore):
     def get_execution_record(
         self, schedule_id: str, team_id: str
     ) -> ScheduleExecutionRecordV1 | None:
-        """Return the saved execution-identity snapshot, or None when absent."""
+        """Return the saved execution-identity snapshot, or None when absent or unreadable."""
         p = self.dialect.bind
         with self._connect() as conn:
             row = conn.execute(
@@ -273,7 +277,16 @@ class ScheduleWorkerRepository(DualBackendStore):
             ).fetchone()
         if not row:
             return None
-        return ScheduleExecutionRecordV1.model_validate_json(row[0])
+        try:
+            return ScheduleExecutionRecordV1.model_validate_json(row[0])
+        except (ValidationError, ValueError):
+            logger.warning(
+                "A scheduled worker's saved execution record could not be read; treating it as missing. "
+                "event=schedule_worker_execution_record_unreadable schedule_id=%s team_id=%s",
+                schedule_id,
+                team_id,
+            )
+            return None
 
     def save_execution_record(self, record: ScheduleExecutionRecordV1) -> bool:
         """Save execution review evidence only for the current matching binding revision."""
@@ -300,11 +313,7 @@ class ScheduleWorkerRepository(DualBackendStore):
     def _write_execution_record(
         self, conn: Any, record: ScheduleExecutionRecordV1
     ) -> None:
-        p = self.dialect.bind
-        conn.execute(
-            f"INSERT INTO schedule_worker_execution_records(schedule_id,team_id,payload_json) VALUES ({p},{p},{p}) ON CONFLICT(schedule_id) DO UPDATE SET team_id=excluded.team_id,payload_json=excluded.payload_json",
-            (record.schedule_id, record.team_id, record.model_dump_json()),
-        )
+        write_execution_record_in_tx(conn, self.dialect, record)
 
     def get_pending_schedule(
         self, schedule_id: str, team_id: str
@@ -1534,15 +1543,7 @@ class ScheduleWorkerRepository(DualBackendStore):
                 f"AND NOT EXISTS (SELECT 1 FROM schedule_worker_bindings b WHERE b.schedule_id = schedule_worker_definition_records.schedule_id)",
                 (team_id,),
             )
-            conn.execute(
-                f"DELETE FROM schedule_worker_execution_records "
-                f"WHERE team_id={p} "
-                f"AND ("
-                f"  NOT EXISTS (SELECT 1 FROM scheduled_messages s WHERE s.schedule_id = schedule_worker_execution_records.schedule_id)"
-                f"  OR NOT EXISTS (SELECT 1 FROM schedule_worker_bindings b WHERE b.schedule_id = schedule_worker_execution_records.schedule_id)"
-                f")",
-                (team_id,),
-            )
+            prune_orphaned_execution_records_in_tx(conn, self.dialect, team_id)
             conn.commit()
 
 

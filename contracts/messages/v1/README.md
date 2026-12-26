@@ -3067,7 +3067,8 @@ Three operations keep the existing worker tools available to remote hosts:
   a worker may omit the id and sees only the schedule in its current persisted custody.
   It returns the schedule digest and policy revision, registration and eligibility,
   requested, inherited and effective rules, readiness, observed requirements, launch and
-  occurrence diagnostics, definition changes and repair instructions. Unsupported system
+  occurrence diagnostics, definition changes, execution-identity changes (`execution_json`)
+  and repair instructions. Unsupported system
   or child timers report `worker_configuration_supported: false` with `execution_json`;
   absent diagnostics are omitted rather than null. Suggested refreshes name the current
   policy revision. Dynamic inspection dictionaries use `*_json`; launch and admission

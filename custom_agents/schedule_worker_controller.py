@@ -24,7 +24,6 @@ from custom_agents.schedule_definition_identity import refresh_definition_record
 from runtime_settings.schedule_definition_rules import definition_changes, definition_is_current, launch_definition_digest
 from access_control.schedule_execution_identity import (
     backfill_execution_record,
-    convert_pr411_binding,
     convert_pr411_empty_referenced_conversations_bindings,
     execution_changes,
     execution_digest,
@@ -312,7 +311,7 @@ class ScheduleWorkerController:
                 if binding is None:
                     continue
                 await self._refresh_definition_record(binding)
-                binding = await self._refresh_execution_record(binding)
+                await self._refresh_execution_record(binding)
                 row = by_id.get(binding.schedule_id)
                 if (
                     row is not None
@@ -725,8 +724,8 @@ class ScheduleWorkerController:
                 extra={"schedule_id": binding.schedule_id, "team_id": self.agent.team_id},
             )
 
-    async def _refresh_execution_record(self, binding: Any) -> Any:
-        """Forward-convert PR #411 bindings and backfill missing matching execution records."""
+    async def _refresh_execution_record(self, binding: Any) -> None:
+        """Backfill a missing execution record when the schedule matches the binding."""
         try:
             stored = await self.runtime.run(
                 self.store.worker_records.get_execution_record,
@@ -734,25 +733,12 @@ class ScheduleWorkerController:
                 binding.team_id,
             )
             if stored is not None and stored.execution_digest == binding.execution_digest:
-                return binding
+                return
             schedule = await self.runtime.run(
                 self.store.get_scheduled_message, binding.schedule_id
             )
             if schedule is None:
-                return binding
-            converted = await self.runtime.run(
-                convert_pr411_binding,
-                self.store.worker_records,
-                binding,
-                schedule,
-            )
-            if converted:
-                refreshed = await self.runtime.run(
-                    self.store.worker_records.get_binding,
-                    binding.schedule_id,
-                    team_id=self.agent.team_id,
-                )
-                return refreshed if refreshed is not None else binding
+                return
             await self.runtime.run(
                 backfill_execution_record,
                 self.store.worker_records,
@@ -766,7 +752,6 @@ class ScheduleWorkerController:
                 binding.schedule_id,
                 extra={"schedule_id": binding.schedule_id, "team_id": self.agent.team_id},
             )
-        return binding
 
     async def _definition_change_summary(self, binding: Any) -> str:
         """Short description of a team definition change for the block warning."""

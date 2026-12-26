@@ -4,6 +4,10 @@ from custom_agents._ports import TURN_CONTEXT_PORT
 from datetime import datetime, timedelta
 from typing import Any
 
+from access_control.schedule_execution_identity import (
+    bound_execution_inspection_payload,
+    execution_changes,
+)
 from custom_agents.agent_instantiation_service import (
     AgentInstantiationService,
     current_worker_limits,
@@ -16,6 +20,8 @@ from runtime_settings.schedule_definition_rules import definition_changes
 from runtime_settings.schedule_repair_guidance import (
     AGENT_DEFINITION_CHANGED,
     RESAVE_REPAIR_REASONS,
+    SCHEDULE_EXECUTION_CHANGED,
+    SCHEDULE_LAUNCH_INTENT_CHANGED,
     repair_instructions,
 )
 from custom_messages.contracts.runtime_v1 import (
@@ -133,13 +139,82 @@ def _definition_inspection(agent: Any, binding: Any) -> dict[str, Any]:
     }
 
 
+def _execution_inspection(
+    agent: Any,
+    binding: Any,
+    schedule: ScheduledMessage,
+    *,
+    withhold_prior_owner: bool = False,
+) -> dict[str, Any]:
+    """Compare the saved execution snapshot with the current schedule for review."""
+    records = agent.stores.schedule_store.worker_records
+    pending = records.get_pending_schedule(binding.schedule_id, binding.team_id)
+    effective_schedule = (
+        schedule.model_copy(
+            update={
+                "claim_named_agent_type": pending.claim_named_agent_type,
+                "claim_agent_id": pending.claim_agent_id,
+                "payload_header": pending.payload_header,
+                "payload_meta": pending.payload_meta,
+            }
+        )
+        if pending is not None
+        else schedule
+    )
+    record = records.get_execution_record(binding.schedule_id, binding.team_id)
+    changes = execution_changes(
+        binding,
+        record,
+        effective_schedule,
+        withhold_prior_owner=withhold_prior_owner,
+    )
+    raw_after = getattr(effective_schedule.payload, "problem_statement", None)
+    raw_after_text = str(raw_after) if raw_after is not None else None
+    inspection = {
+        "status": "changed" if changes.requires_review else "current",
+        "recorded_at_utc": (
+            record.recorded_at_utc.isoformat()
+            if record is not None and changes.saved_record_available
+            else None
+        ),
+        "changes": changes.model_dump(mode="json"),
+    }
+    return bound_execution_inspection_payload(
+        inspection,
+        raw_before=(
+            None
+            if withhold_prior_owner or changes.owner_changed or record is None
+            else record.problem_statement
+        ),
+        raw_before_length=(
+            None
+            if withhold_prior_owner or changes.owner_changed or record is None
+            else record.problem_statement_length
+        ),
+        raw_after=raw_after_text,
+        raw_after_length=len(raw_after_text) if raw_after_text is not None else None,
+    )
+
+
 def _repair_plan(
-    agent: Any, binding: Any, definition: dict[str, Any], reason: str | None
+    agent: Any,
+    binding: Any,
+    definition: dict[str, Any],
+    execution: dict[str, Any],
+    reason: str | None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Instructions for the current blocker plus a ready re-save when it applies."""
     blocker = shown_block_reason(binding.blocked_reason) or reason
     if definition.get("status") == "changed":
         blocker = AGENT_DEFINITION_CHANGED
+    elif execution.get("status") == "changed":
+        blocker = SCHEDULE_EXECUTION_CHANGED
+    elif blocker in {SCHEDULE_EXECUTION_CHANGED, SCHEDULE_LAUNCH_INTENT_CHANGED}:
+        return (
+            "The schedule matches its saved worker policy now; the recorded block "
+            "clears on the next scheduler scan with no re-save needed.",
+            None,
+        )
     if blocker not in RESAVE_REPAIR_REASONS:
         return repair_instructions(blocker), None
     if not agent.is_team_lead:
@@ -249,8 +324,15 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
 
     if not supports_local_worker(schedule):
         return _protected_schedule_inspection(schedule)
-    binding = records.get_binding(
-        schedule_id, team_id=agent.team_id, owner_id=person_id
+    # Look up the team's binding without filtering by owner_id: owned_schedule()
+    # (or worker custody) has already confirmed the current owner, and a binding
+    # held by a prior owner must still surface its real revision, block reason,
+    # suggested_refresh, and owner_changed flag while withholding prior-owner details.
+    binding = records.get_binding(schedule_id, team_id=agent.team_id)
+    owner_changed = bool(
+        binding is not None
+        and person_id
+        and binding.owner_canonical_user_id != person_id
     )
     eligibility = _eligibility_diagnostics(
         agent, binding.target_agent_type if binding else schedule.claim_named_agent_type
@@ -316,7 +398,12 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
     except (ValueError, PermissionError) as exc:
         rules, reason = None, str(exc)
     definition = _definition_inspection(agent, binding)
-    instructions, suggested_refresh = _repair_plan(agent, binding, definition, reason)
+    execution = _execution_inspection(
+        agent, binding, schedule, withhold_prior_owner=owner_changed
+    )
+    instructions, suggested_refresh = _repair_plan(
+        agent, binding, definition, execution, reason
+    )
     occurrence_id = (
         occurrence_identity(schedule_id, schedule.next_fire_at)
         if schedule.next_fire_at
@@ -329,6 +416,11 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         else None
     )
     latest = records.latest_occurrence(schedule_id, agent.team_id)
+    if owner_changed:
+        if launch is not None and launch.owner_canonical_user_id != person_id:
+            launch = None
+        if latest is not None and latest.owner_canonical_user_id != person_id:
+            latest = None
     next_action_at = None
     if rules and schedule.next_fire_at:
         next_action_at = datetime.fromisoformat(schedule.next_fire_at) + timedelta(
@@ -382,6 +474,7 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         if binding.blocked_since_utc
         else None,
         "definition": definition,
+        "execution": execution,
         "suggested_refresh": suggested_refresh,
         "repair_instructions": instructions,
     }
