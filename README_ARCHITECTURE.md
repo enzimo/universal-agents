@@ -11290,16 +11290,19 @@ TeamLead-only read-only `recall_topic_history` tool.
   across single-sweep and per-turn sweeps (reading newest-first conversation
   episodes via `list_episodes(..., order_by="newest")`, resolving each turn to
   its stored topic and loading that topic's decisions immediately, routing
-  retractions first to the topic holding the named choice regardless of shared
-  tags, resolving entity tags without switching away from a current topic that
-  already carries the tag and disambiguating prose-derived slugs that collide
-  with a different issue/PR in the same repo, routing replacements back to an
-  older topic only when naming the old choice/topic or replacing a non-generic
-  key after the current topic already has its own decision, and requiring >=2/3
-  coverage of a stored topic's title words before switching mid-conversation vs
-  >=50% shorter-text coverage on opening messages while skipping word-overlap
-  attach for scripts without a common-word list such as Arabic, Thai, or
-  Hindi), resolves `merged_into_topic_id` redirects, verifies all
+  retractions first to the topic holding the named choice (preferring topics
+  sharing the turn's entity tag before other topics, without copying a foreign
+  turn's entity tags onto the target topic), resolving entity tags without
+  switching away from a current topic that already carries the tag and
+  disambiguating prose-derived slugs that collide with disjoint same-repo or
+  cross-repo issue/PR work (or cross-conversation issue-vs-PR in one repo),
+  routing replacements back to an older topic only when naming the old
+  choice/topic or replacing a non-generic key after the current topic already
+  has its own decision, and requiring >=0.70 coverage of a stored topic's title
+  words before switching mid-conversation vs >=50% shorter-text coverage on
+  opening messages while skipping word-overlap attach for scripts without a
+  common-word list such as Arabic, Thai, or Hindi), resolves
+  `merged_into_topic_id` redirects, verifies all
   cited conversation, turn, artifact, objective, knowledge-page, and schedule
   references via Gate-1 checks, applies explicit untainted merge directives
   chronologically inside `commit_episode_with_turn_guards`, propagates monotonic

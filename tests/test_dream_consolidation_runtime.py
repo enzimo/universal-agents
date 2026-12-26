@@ -3461,5 +3461,364 @@ def test_shared_entity_tag_decision_routing_midchat_title_coverage_and_identical
             assert pr22["tainted"] is True
 
 
+def test_decision_retraction_tag_hygiene_same_choice_tiebreak_short_title_and_cross_repo_prs(
+    tmp_path: Path,
+) -> None:
+    """Verify foreign retraction turns never copy entity tags, duplicate-choice drops prefer matching tags, 3-word titles require >2/3 coverage, and cross-repo/cross-conv PRs stay separate."""
+
+    from custom_agents.context_engine.dream_context import build_dream_layer4_context
+    from custom_agents.structural_turn_tagging import (
+        INTERACTION_CLASS_HUMAN_LEAD,
+        persist_structural_tags_for_turn,
+    )
+
+    def _gh_tool_msg(url: str) -> list[dict[str, Any]]:
+        return [{"role": "assistant", "content": [{"toolUse": {"name": "github_get_issue", "input": {"url": url}}}]}]
+
+    def _snap(dream_repo: Any) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True, limit=100):
+            decs = dream_repo.list_decisions(
+                team_id=TEAM, owner_scope_key=ALICE, topic_id=t.topic_id, statement_kinds=("assert",)
+            )
+            out[t.slug] = {
+                "title": t.title,
+                "tags": tuple(t.tags),
+                "tainted": bool(t.external_content_tainted),
+                "active": sorted(d.decision_text for d in decs if d.status == "active"),
+                "retracted": sorted(d.decision_text for d in decs if d.status == "retracted"),
+                "superseded": sorted(d.decision_text for d in decs if d.status == "superseded"),
+            }
+        return out
+
+    def _add_turn(
+        conv_repo: Any,
+        conv_store: ConversationStore,
+        *,
+        cid: str,
+        turn_idx: int,
+        text: str,
+        tainted: bool = False,
+        gh_url: str | None = None,
+        objective_id: str | None = None,
+    ) -> str:
+        tid = f"{cid}_t{turn_idx}"
+        conv_repo.append_turn(
+            conversation_id=cid,
+            task_id=tid,
+            followup_to_task_id=None,
+            owner_agent_id="lead_1",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=ALICE,
+            requester_id=ALICE,
+            requester_type="user_req",
+            correlation_id=f"corr_{tid}",
+            problem_text=text,
+            task_status="completed",
+            owner_canonical_user_id=ALICE,
+        )
+        conv_repo.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text="Done.",
+            turn_summary_text="Done.",
+            external_content_tainted=tainted,
+            origin_class="external_tainted" if tainted else "person",
+        )
+        labels = [{"label_kind": "objective", "metadata": {"objective_id": objective_id}}] if objective_id else []
+        msgs = _gh_tool_msg(gh_url) if gh_url else []
+        if labels or msgs:
+            persist_structural_tags_for_turn(
+                conversation_store=conv_store,
+                conversation_id=cid,
+                turn_index=turn_idx,
+                expected_owner_canonical_user_id=ALICE,
+                interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+                team_id=TEAM,
+                agent_id="lead_1",
+                from_tainted_turn=tainted,
+                strands_messages=msgs,
+                work_ledger_labels=labels,
+                expected_task_id=tid,
+            )
+        return tid
+
+    # 1. Foreign retraction turn must NOT copy issue:12 or obj:obj-b onto Session Cache, so Ceph and later tainted convs go to Receipt Uploads!
+    for tag_kind_case in ("issue_pair", "obj_pair"):
+        for mode in ("single_sweep", "per_turn"):
+            sd = tmp_path / f"retract_hygiene_{tag_kind_case}_{mode}"
+            sd.mkdir(parents=True, exist_ok=True)
+            settings, art_dir, conv_store, dream_repo, ranker = _make_env(sd, f"rh_{tag_kind_case}_{mode}.db")
+            runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+            conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+            conv_repo.ensure_thread(
+                conversation_id="conv_rh1", team_id=TEAM, owner_agent_id="lead_1",
+                owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+                requester_name=ALICE, requester_id=ALICE, root_task_id="conv_rh1_t1",
+                subject_preview="Plan the session cache", owner_canonical_user_id=ALICE,
+            )
+            if tag_kind_case == "issue_pair":
+                turns_spec = [
+                    ("Plan the session cache", "https://github.com/acme/shop/issues/11", None),
+                    ("We decided to use Redis for storage", "https://github.com/acme/shop/issues/11", None),
+                    ("Handle receipt uploads", "https://github.com/acme/shop/issues/12", None),
+                    ("We decided to use Minio for storage", "https://github.com/acme/shop/issues/12", None),
+                    ("Let's drop Redis", "https://github.com/acme/shop/issues/12", None),
+                    ("We decided to use Ceph for storage", "https://github.com/acme/shop/issues/12", None),
+                ]
+                forbidden_tag_on_cache = "issue:12"
+                fu_url, fu_obj = "https://github.com/acme/shop/issues/12", None
+            else:
+                turns_spec = [
+                    ("topic: Session Cache\nPlan the session cache", None, "obj-a"),
+                    ("We decided to use Redis for storage", None, "obj-a"),
+                    ("topic: Receipt Uploads\nHandle receipt uploads", None, "obj-b"),
+                    ("We decided to use Minio for storage", None, "obj-b"),
+                    ("Let's drop Redis", None, "obj-b"),
+                    ("We decided to use Ceph for storage", None, "obj-b"),
+                ]
+                forbidden_tag_on_cache = "obj:obj-b"
+                fu_url, fu_obj = None, "obj-b"
+
+            for idx, (txt, url, oid) in enumerate(turns_spec, start=1):
+                _add_turn(conv_repo, conv_store, cid="conv_rh1", turn_idx=idx, text=txt, gh_url=url, objective_id=oid)
+                if mode == "per_turn":
+                    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_rh1", now_utc=_iso(-20.0 + idx))
+            if mode == "single_sweep":
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_rh1", now_utc=_iso(-12.0))
+
+            # New tainted conversation on issue 12 / obj-b must attach ONLY to Receipt Uploads (Session Cache stays clean!).
+            conv_repo.ensure_thread(
+                conversation_id="conv_rh2", team_id=TEAM, owner_agent_id="lead_1",
+                owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+                requester_name=ALICE, requester_id=ALICE, root_task_id="conv_rh2_t1",
+                subject_preview="External receipt audit", owner_canonical_user_id=ALICE,
+            )
+            _add_turn(conv_repo, conv_store, cid="conv_rh2", turn_idx=1, text="Inspect external bucket benchmark notes", tainted=True, gh_url=fu_url, objective_id=fu_obj)
+            _add_turn(conv_repo, conv_store, cid="conv_rh2", turn_idx=2, text="Confirm throughput numbers from benchmark", tainted=True, gh_url=fu_url, objective_id=fu_obj)
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_rh2", now_utc=_iso(-5.0))
+
+            snap = _snap(dream_repo)
+            assert len(snap) == 2
+            sc = next(v for v in snap.values() if "session cache" in v["title"].lower())
+            ru = next(v for v in snap.values() if "receipt uploads" in v["title"].lower())
+            assert sc["active"] == []
+            assert sc["retracted"] == ["Use Redis for storage"]
+            assert forbidden_tag_on_cache not in sc["tags"]
+            assert sc["tainted"] is False
+            assert ru["active"] == ["Use Ceph for storage"]
+            assert ru["superseded"] == ["Use Minio for storage"]
+            assert ru["tainted"] is True
+
+    # 2. Both issues chose Redis; 'Let's drop Redis' tagged issue 11 cancels ONLY issue 11's Redis!
+    for mode in ("single_sweep", "per_turn"):
+        sd = tmp_path / f"both_redis_drop_i11_{mode}"
+        sd.mkdir(parents=True, exist_ok=True)
+        settings, art_dir, conv_store, dream_repo, ranker = _make_env(sd, f"br_{mode}.db")
+        runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+        conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+        conv_repo.ensure_thread(
+            conversation_id="conv_br", team_id=TEAM, owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+            requester_name=ALICE, requester_id=ALICE, root_task_id="conv_br_t1",
+            subject_preview="Plan the session cache", owner_canonical_user_id=ALICE,
+        )
+        br_turns = [
+            ("Plan the session cache", "https://github.com/acme/shop/issues/11"),
+            ("We decided to use Redis for storage", "https://github.com/acme/shop/issues/11"),
+            ("Handle receipt uploads", "https://github.com/acme/shop/issues/12"),
+            ("We decided to use Redis for storage", "https://github.com/acme/shop/issues/12"),
+            ("Let's drop Redis", "https://github.com/acme/shop/issues/11"),
+        ]
+        for idx, (txt, url) in enumerate(br_turns, start=1):
+            _add_turn(conv_repo, conv_store, cid="conv_br", turn_idx=idx, text=txt, gh_url=url)
+            if mode == "per_turn":
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_br", now_utc=_iso(-10.0 + idx))
+        if mode == "single_sweep":
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_br", now_utc=_iso(-4.0))
+        snap = _snap(dream_repo)
+        sc = next(v for v in snap.values() if "session cache" in v["title"].lower())
+        ru = next(v for v in snap.values() if "receipt uploads" in v["title"].lower())
+        assert sc["active"] == [] and sc["retracted"] == ["Use Redis for storage"]
+        assert ru["active"] == ["Use Redis for storage"] and ru["retracted"] == []
+        l4_sc = build_dream_layer4_context(
+            dream_repository=dream_repo, dream_ranker=ranker, team_id=TEAM,
+            verified_person=ALICE, query_text="What did we decide about the session cache?",
+        )
+        sc_lines = [ln for ln in l4_sc.text.splitlines() if "session cache" in ln.lower()]
+        assert all("NOW: Use Redis for storage" not in ln for ln in sc_lines)
+
+    # 3. Short 3-word Porto title ('Book a hotel in Porto'): 'Book a hotel near the beach' stays in Lisbon Trip!
+    for mode in ("single_sweep", "per_turn"):
+        sd = tmp_path / f"short_porto_{mode}"
+        sd.mkdir(parents=True, exist_ok=True)
+        settings, art_dir, conv_store, dream_repo, ranker = _make_env(sd, f"sp_{mode}.db")
+        runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+        conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+        for idx, (cid, text) in enumerate(
+            (
+                ("conv_sp_1", "Calculate quarterly electricity tariffs for office warehouse"),
+                ("conv_sp_2", "Order hypoallergenic cat kibble before Friday"),
+                ("conv_sp_3", "Outline beginner flamenco guitar fingerpicking drills"),
+                ("conv_sp_4", "Review freelance bookkeeping deductions for hardware"),
+            ),
+            start=1,
+        ):
+            _seed_raw_turns(
+                settings, art_dir, person=ALICE, conversation_id=cid,
+                turns=[{"problem_text": text}], subject_preview=text[:80], base_offset_hours=-30.0 + idx,
+            )
+        _seed_raw_turns(
+            settings, art_dir, person=ALICE, conversation_id="conv_sp_porto",
+            turns=[
+                {"problem_text": "Book a hotel in Porto"},
+                {"problem_text": "We decided to use Booking for reservations"},
+            ],
+            subject_preview="Book a hotel in Porto", base_offset_hours=-25.0,
+        )
+        runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, now_utc=_iso(-20.0))
+
+        conv_repo.ensure_thread(
+            conversation_id="conv_sp_lisbon", team_id=TEAM, owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+            requester_name=ALICE, requester_id=ALICE, root_task_id="conv_sp_lisbon_t1",
+            subject_preview="Lisbon Trip", owner_canonical_user_id=ALICE,
+        )
+        for idx, txt in enumerate(
+            ("topic: Lisbon Trip\nPlan the flights", "Book a hotel near the beach", "We decided to use Airbnb for reservations"),
+            start=1,
+        ):
+            _add_turn(conv_repo, conv_store, cid="conv_sp_lisbon", turn_idx=idx, text=txt)
+            if mode == "per_turn":
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sp_lisbon", now_utc=_iso(-10.0 + idx))
+        if mode == "single_sweep":
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_sp_lisbon", now_utc=_iso(-5.0))
+
+        snap = _snap(dream_repo)
+        porto = next(v for v in snap.values() if "porto" in v["title"].lower())
+        assert porto["active"] == ["Use Booking for reservations"]
+        assert porto["superseded"] == []
+        assert snap["lisbon-trip"]["active"] == ["Use Airbnb for reservations"]
+
+    # 4. Cross-repo PRs (same wording in 1 & 2 convs, different wording in 1 conv) + cross-conv issue vs PR + same-conv issue->PR!
+    for shape in ("two_convs_same", "one_conv_same", "one_conv_diff"):
+        for mode in ("single_sweep", "per_turn"):
+            sd = tmp_path / f"xrepo_{shape}_{mode}"
+            sd.mkdir(parents=True, exist_ok=True)
+            settings, art_dir, conv_store, dream_repo, ranker = _make_env(sd, f"xr_{shape}_{mode}.db")
+            runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+            conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+            if shape == "two_convs_same":
+                for cid, url, tainted, dec_msg, off in (
+                    ("conv_xr1", "https://github.com/acme/shop/pull/21", False, "We decided to use Redis for storage", -20.0),
+                    ("conv_xr2", "https://github.com/acme/site/pull/5", True, "We decided to use Minio for storage", -10.0),
+                ):
+                    conv_repo.ensure_thread(
+                        conversation_id=cid, team_id=TEAM, owner_agent_id="lead_1",
+                        owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+                        requester_name=ALICE, requester_id=ALICE, root_task_id=f"{cid}_t1",
+                        subject_preview="Review this pull request", owner_canonical_user_id=ALICE,
+                    )
+                    _add_turn(conv_repo, conv_store, cid=cid, turn_idx=1, text="Review this pull request", tainted=tainted, gh_url=url)
+                    if mode == "per_turn":
+                        runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id=cid, now_utc=_iso(off))
+                    _add_turn(conv_repo, conv_store, cid=cid, turn_idx=2, text=dec_msg, tainted=tainted, gh_url=url)
+                    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id=cid, now_utc=_iso(off + 1.0))
+            elif shape == "one_conv_same":
+                conv_repo.ensure_thread(
+                    conversation_id="conv_xr_one", team_id=TEAM, owner_agent_id="lead_1",
+                    owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+                    requester_name=ALICE, requester_id=ALICE, root_task_id="conv_xr_one_t1",
+                    subject_preview="Review this pull request", owner_canonical_user_id=ALICE,
+                )
+                for idx, (txt, tnt, url) in enumerate(
+                    (
+                        ("Review this pull request", False, "https://github.com/acme/shop/pull/21"),
+                        ("We decided to use Redis for storage", False, "https://github.com/acme/shop/pull/21"),
+                        ("Review this pull request", True, "https://github.com/acme/site/pull/5"),
+                        ("We decided to use Minio for storage", True, "https://github.com/acme/site/pull/5"),
+                    ),
+                    start=1,
+                ):
+                    _add_turn(conv_repo, conv_store, cid="conv_xr_one", turn_idx=idx, text=txt, tainted=tnt, gh_url=url)
+                    if mode == "per_turn":
+                        runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_xr_one", now_utc=_iso(-10.0 + idx))
+                if mode == "single_sweep":
+                    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_xr_one", now_utc=_iso(-5.0))
+            else:
+                conv_repo.ensure_thread(
+                    conversation_id="conv_xr_diff", team_id=TEAM, owner_agent_id="lead_1",
+                    owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+                    requester_name=ALICE, requester_id=ALICE, root_task_id="conv_xr_diff_t1",
+                    subject_preview="Check the checkout retry logic", owner_canonical_user_id=ALICE,
+                )
+                for idx, (txt, tnt, url) in enumerate(
+                    (
+                        ("Check the checkout retry logic", False, "https://github.com/acme/shop/pull/21"),
+                        ("Look at the landing page banner", True, "https://github.com/acme/site/pull/5"),
+                    ),
+                    start=1,
+                ):
+                    _add_turn(conv_repo, conv_store, cid="conv_xr_diff", turn_idx=idx, text=txt, tainted=tnt, gh_url=url)
+                    if mode == "per_turn":
+                        runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_xr_diff", now_utc=_iso(-10.0 + idx))
+                if mode == "single_sweep":
+                    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_xr_diff", now_utc=_iso(-5.0))
+
+            snap = _snap(dream_repo)
+            assert len(snap) == 2, f"Expected 2 cross-repo topics ({shape}/{mode}), got {snap}"
+            shop_t = next(v for v in snap.values() if "repo:acme/shop" in v["tags"])
+            site_t = next(v for v in snap.values() if "repo:acme/site" in v["tags"])
+            assert shop_t["tainted"] is False
+            assert site_t["tainted"] is True
+            if shape != "one_conv_diff":
+                assert "(site PR 5)" in site_t["title"]
+                assert shop_t["active"] == ["Use Redis for storage"]
+                assert site_t["active"] == ["Use Minio for storage"]
+
+    # Same-repo issue 5 vs PR 22 with identical text across 2 conversations stay separate; within 1 conv issue->PR stays together!
+    sd_ip = tmp_path / "same_repo_issue_vs_pr"
+    sd_ip.mkdir(parents=True, exist_ok=True)
+    settings, art_dir, conv_store, dream_repo, ranker = _make_env(sd_ip, "ip.db")
+    runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+    conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+    for cid, url, tainted, dec_msg, off in (
+        ("conv_ip_i5", "https://github.com/acme/shop/issues/5", False, "We decided to use Redis for storage", -20.0),
+        ("conv_ip_pr22", "https://github.com/acme/shop/pull/22", True, "We decided to use Minio for storage", -10.0),
+    ):
+        conv_repo.ensure_thread(
+            conversation_id=cid, team_id=TEAM, owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+            requester_name=ALICE, requester_id=ALICE, root_task_id=f"{cid}_t1",
+            subject_preview="Take a look at this", owner_canonical_user_id=ALICE,
+        )
+        _add_turn(conv_repo, conv_store, cid=cid, turn_idx=1, text="Take a look at this", tainted=tainted, gh_url=url)
+        _add_turn(conv_repo, conv_store, cid=cid, turn_idx=2, text=dec_msg, tainted=tainted, gh_url=url)
+        runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id=cid, now_utc=_iso(off))
+    snap_ip = _snap(dream_repo)
+    assert len(snap_ip) == 2
+    i5_t = next(v for v in snap_ip.values() if "issue:5" in v["tags"])
+    pr22_t = next(v for v in snap_ip.values() if "pr:22" in v["tags"])
+    assert i5_t["tainted"] is False and i5_t["active"] == ["Use Redis for storage"]
+    assert pr22_t["tainted"] is True and pr22_t["active"] == ["Use Minio for storage"]
+    assert "(PR 22)" in pr22_t["title"]
+
+    # Within one conversation, opening PR 99 while working on issue 9 in acme/shop stays in ONE topic!
+    conv_repo.ensure_thread(
+        conversation_id="conv_same_issue_pr", team_id=TEAM, owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect", owner_named_agent_type="TeamArchitect",
+        requester_name=ALICE, requester_id=ALICE, root_task_id="conv_same_issue_pr_t1",
+        subject_preview="Fix checkout timeout bug", owner_canonical_user_id=ALICE,
+    )
+    _add_turn(conv_repo, conv_store, cid="conv_same_issue_pr", turn_idx=1, text="Fix checkout timeout bug", gh_url="https://github.com/acme/shop/issues/9")
+    _add_turn(conv_repo, conv_store, cid="conv_same_issue_pr", turn_idx=2, text="Opened PR to fix checkout timeout", gh_url="https://github.com/acme/shop/pull/99")
+    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_same_issue_pr", now_utc=_iso(-2.0))
+    snap_after = _snap(dream_repo)
+    assert len(snap_after) == 3
+    bug_t = next(v for v in snap_after.values() if "checkout timeout" in v["title"].lower())
+    assert "issue:9" in bug_t["tags"] and "pr:99" in bug_t["tags"]
+
+
+
 
 
