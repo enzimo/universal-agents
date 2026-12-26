@@ -18,15 +18,24 @@ own request, a person's approval, trusted runtime code) call
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
+from custom_messages.contracts.schedule_worker_v1 import (
+    EXECUTION_JSON_MAX_CHARS,
+    EXECUTION_SCALAR_PREVIEW_LIMIT,
+    EXECUTION_TEXT_PREVIEW_LIMIT,
+    ScheduleExecutionChangesV1,
+    ScheduleExecutionRecordV1,
+    ScheduleWorkerBindingV1,
+    worker_digest,
+)
 from runtime_settings.schedule_repair_guidance import (
     SCHEDULE_EXECUTION_CHANGED,
     SCHEDULE_LAUNCH_INTENT_CHANGED,
 )
-from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
-from custom_messages.contracts.schedule_worker_v1 import worker_digest
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +43,43 @@ logger = logging.getLogger(__name__)
 _EXECUTION_CHANGE_REASONS = frozenset(
     {SCHEDULE_EXECUTION_CHANGED, SCHEDULE_LAUNCH_INTENT_CHANGED}
 )
+_DELIVERY_KEYS = ("gateway_instance_name", "delivery_ref", "delivery_mode")
+
+
+def _canonical_task_payload(task: Any) -> dict[str, Any]:
+    """Serialize ``Task`` for execution identity with v0.10.0 canonicalization.
+
+    PR #411 added ``Task.referenced_conversations`` with ``default_factory=list``.
+    ``model_dump(mode="json", exclude_none=True)`` emitted
+    ``"referenced_conversations": []`` for every schedule, changing pre-PR-#411
+    digests on upgrade. Omit empty ``referenced_conversations`` so pre-PR-#411
+    schedules retain their exact v0.10.0 digest while any non-empty
+    ``referenced_conversations`` remains hashed.
+    """
+    dumped = task.model_dump(mode="json", exclude_none=True)
+    if not dumped.get("referenced_conversations"):
+        dumped.pop("referenced_conversations", None)
+    return dumped
+
+
+def execution_identity_payload(schedule: Any, definition_digest: str = "") -> dict[str, Any]:
+    """Canonical payload hashed by ``execution_digest`` and snapshotted for diffs."""
+    meta = schedule.payload_meta
+    gateway = getattr(meta, "gateway_context", None)
+    delivery = {key: getattr(gateway, key, None) for key in _DELIVERY_KEYS}
+    return {
+        "schedule_id": schedule.schedule_id,
+        "owner": owner_canonical_user_id_for_schedule(schedule),
+        "team": schedule.claim_team_id,
+        "type": schedule.claim_named_agent_type,
+        "agent": schedule.claim_agent_id,
+        "definition": definition_digest,
+        "task": _canonical_task_payload(schedule.payload),
+        "delivery": delivery,
+        "response_route": getattr(
+            schedule.payload_header, "response_routing_key", None
+        ),
+    }
 
 
 def execution_digest(schedule: Any, definition_digest: str = "") -> str:
@@ -44,31 +90,368 @@ def execution_digest(schedule: Any, definition_digest: str = "") -> str:
     leases, run counts, run notes and launcher tuning do not change the job's
     authority. Payload ids are retained so replacing the task is a new scope.
     """
-    meta = schedule.payload_meta
-    gateway = getattr(meta, "gateway_context", None)
-    delivery = {
-        key: getattr(gateway, key, None)
-        for key in (
-            "gateway_instance_name",
-            "delivery_ref",
-            "delivery_mode",
-        )
-    }
-    return worker_digest(
-        {
-            "schedule_id": schedule.schedule_id,
-            "owner": owner_canonical_user_id_for_schedule(schedule),
-            "team": schedule.claim_team_id,
-            "type": schedule.claim_named_agent_type,
-            "agent": schedule.claim_agent_id,
-            "definition": definition_digest,
-            "task": schedule.payload.model_dump(mode="json", exclude_none=True),
-            "delivery": delivery,
-            "response_route": getattr(
-                schedule.payload_header, "response_routing_key", None
-            ),
-        }
+    return worker_digest(execution_identity_payload(schedule, definition_digest))
+
+
+def pr411_empty_referenced_conversations_digest(
+    schedule: Any, definition_digest: str = ""
+) -> str:
+    """Digest produced by unreleased main builds after PR #411 when referenced_conversations is [].
+
+    Used strictly by the one-time forward upgrade conversion (never by runtime
+    admission checks). Remove when the 0.12 release cycle opens.
+    """
+    payload = execution_identity_payload(schedule, definition_digest)
+    task_with_empty_refs = {**payload["task"], "referenced_conversations": []}
+    return worker_digest({**payload, "task": task_with_empty_refs})
+
+
+def format_execution_text_preview(
+    text: str | None,
+    full_length: int | None = None,
+    *,
+    limit: int = EXECUTION_TEXT_PREVIEW_LIMIT,
+) -> str | None:
+    """Format a bounded text preview with an explicit hidden-character note."""
+    if text is None:
+        return None
+    total = len(text) if full_length is None else max(int(full_length), len(text))
+    capped_limit = max(0, int(limit))
+    if total <= capped_limit and len(text) <= capped_limit:
+        return text
+    shown = text[:capped_limit]
+    hidden = total - len(shown)
+    if hidden <= 0:
+        return shown
+    return f"{shown}\n[{hidden} more characters not shown]"
+
+
+def _bounded_scalar(value: str | None, *, limit: int = EXECUTION_SCALAR_PREVIEW_LIMIT) -> str | None:
+    if value is None or len(value) <= limit:
+        return value
+    hidden = len(value) - limit
+    return f"{value[:limit]}...[{hidden} more chars]"
+
+
+def _bounded_delivery(
+    delivery: dict[str, str | None] | None,
+    *,
+    limit: int = EXECUTION_SCALAR_PREVIEW_LIMIT,
+) -> dict[str, str | None] | None:
+    if delivery is None:
+        return None
+    return {key: _bounded_scalar(delivery.get(key), limit=limit) for key in _DELIVERY_KEYS}
+
+
+def build_execution_record(
+    schedule: Any,
+    *,
+    schedule_id: str,
+    team_id: str,
+    policy_revision: int,
+    definition_digest: str = "",
+) -> ScheduleExecutionRecordV1:
+    """Capture a bounded execution-identity snapshot alongside a worker binding."""
+    payload = execution_identity_payload(schedule, definition_digest)
+    task_payload = payload["task"]
+    raw_problem = getattr(schedule.payload, "problem_statement", None)
+    problem_text = str(raw_problem) if raw_problem is not None else None
+    problem_length = len(problem_text) if problem_text is not None else 0
+    return ScheduleExecutionRecordV1(
+        schedule_id=schedule_id,
+        team_id=team_id,
+        policy_revision=policy_revision,
+        execution_digest=worker_digest(payload),
+        owner=payload["owner"],
+        team=payload["team"],
+        agent_type=payload["type"],
+        agent_id=payload["agent"],
+        delivery={key: payload["delivery"].get(key) for key in _DELIVERY_KEYS},
+        response_route=payload["response_route"],
+        problem_statement=(
+            problem_text[:EXECUTION_TEXT_PREVIEW_LIMIT]
+            if problem_text is not None
+            else None
+        ),
+        problem_statement_length=problem_length,
+        problem_statement_digest=worker_digest(problem_text),
+        task_digest=worker_digest(task_payload),
+        task_field_digests={
+            key: worker_digest(value) for key, value in sorted(task_payload.items())
+        },
     )
+
+
+def execution_changes(
+    binding: ScheduleWorkerBindingV1,
+    record: ScheduleExecutionRecordV1 | None,
+    schedule: Any,
+    *,
+    withhold_prior_owner: bool = False,
+) -> ScheduleExecutionChangesV1:
+    """Compare a saved execution record with the current schedule for review.
+
+    When the schedule's owner changed (or ``withhold_prior_owner`` is True),
+    prior-owner fields (previous owner ID, prior task text, and prior delivery
+    reference) are withheld and ``owner_changed`` is reported alongside current
+    values.
+    """
+    current = build_execution_record(
+        schedule,
+        schedule_id=binding.schedule_id,
+        team_id=binding.team_id,
+        policy_revision=binding.revision,
+        definition_digest=binding.definition_digest,
+    )
+    requires_review = current.execution_digest != binding.execution_digest
+    owner_changed = bool(
+        withhold_prior_owner
+        or (
+            binding.owner_canonical_user_id
+            and binding.owner_canonical_user_id != current.owner
+        )
+    )
+    if owner_changed:
+        return ScheduleExecutionChangesV1(
+            requires_review=True,
+            saved_record_available=False,
+            owner_changed=True,
+            changed_fields=("owner",),
+            problem_statement_after=format_execution_text_preview(
+                current.problem_statement, current.problem_statement_length
+            ),
+            problem_statement_length_after=(
+                current.problem_statement_length
+                if current.problem_statement is not None
+                else None
+            ),
+            owner_after=_bounded_scalar(current.owner),
+            team_after=_bounded_scalar(current.team),
+            type_after=_bounded_scalar(current.agent_type),
+            agent_after=_bounded_scalar(current.agent_id),
+            delivery_after=_bounded_delivery(current.delivery) or {},
+            response_route_after=_bounded_scalar(current.response_route),
+        )
+
+    effective_record = record
+    if effective_record is not None and effective_record.execution_digest != binding.execution_digest:
+        logger.warning(
+            "A scheduled worker's saved execution record does not match its binding digest; "
+            "treating the saved copy as unavailable. "
+            "event=schedule_worker_execution_record_digest_mismatch schedule_id=%s team_id=%s",
+            binding.schedule_id,
+            binding.team_id,
+        )
+        effective_record = None
+
+    if effective_record is None:
+        return ScheduleExecutionChangesV1(
+            requires_review=requires_review,
+            saved_record_available=False,
+            owner_changed=False,
+            problem_statement_after=format_execution_text_preview(
+                current.problem_statement, current.problem_statement_length
+            ),
+            problem_statement_length_after=(
+                current.problem_statement_length
+                if current.problem_statement is not None
+                else None
+            ),
+            owner_after=_bounded_scalar(current.owner),
+            team_after=_bounded_scalar(current.team),
+            type_after=_bounded_scalar(current.agent_type),
+            agent_after=_bounded_scalar(current.agent_id),
+            delivery_after=_bounded_delivery(current.delivery) or {},
+            response_route_after=_bounded_scalar(current.response_route),
+        )
+
+    task_keys = sorted(
+        set(effective_record.task_field_digests) | set(current.task_field_digests)
+    )
+    task_fields_changed = tuple(
+        key
+        for key in task_keys
+        if effective_record.task_field_digests.get(key)
+        != current.task_field_digests.get(key)
+    )
+    task_changed = (
+        effective_record.task_digest != current.task_digest
+        or bool(task_fields_changed)
+    )
+    problem_changed = (
+        effective_record.problem_statement_digest != current.problem_statement_digest
+    )
+    diff_beyond_preview = bool(
+        problem_changed
+        and effective_record.problem_statement == current.problem_statement
+    )
+    owner_diff = effective_record.owner != current.owner
+    team_diff = effective_record.team != current.team
+    type_diff = effective_record.agent_type != current.agent_type
+    agent_diff = effective_record.agent_id != current.agent_id
+    delivery_diff = effective_record.delivery != current.delivery
+    response_route_diff = effective_record.response_route != current.response_route
+
+    changed_fields = tuple(
+        name
+        for name, changed in (
+            ("task", task_changed),
+            ("owner", owner_diff),
+            ("team", team_diff),
+            ("type", type_diff),
+            ("agent", agent_diff),
+            ("delivery", delivery_diff),
+            ("response_route", response_route_diff),
+        )
+        if changed
+    )
+
+    return ScheduleExecutionChangesV1(
+        requires_review=requires_review,
+        saved_record_available=True,
+        owner_changed=owner_diff,
+        changed_fields=changed_fields,
+        task_changed=task_changed,
+        task_fields_changed=task_fields_changed,
+        problem_statement_changed=problem_changed,
+        problem_statement_before=(
+            format_execution_text_preview(
+                effective_record.problem_statement,
+                effective_record.problem_statement_length,
+            )
+            if problem_changed
+            else None
+        ),
+        problem_statement_after=(
+            format_execution_text_preview(
+                current.problem_statement,
+                current.problem_statement_length,
+            )
+            if problem_changed
+            else None
+        ),
+        problem_statement_length_before=(
+            effective_record.problem_statement_length
+            if effective_record.problem_statement is not None
+            else None
+        ),
+        problem_statement_length_after=(
+            current.problem_statement_length
+            if current.problem_statement is not None
+            else None
+        ),
+        problem_statement_diff_beyond_preview=diff_beyond_preview,
+        owner_before=_bounded_scalar(effective_record.owner),
+        owner_after=_bounded_scalar(current.owner),
+        team_before=_bounded_scalar(effective_record.team),
+        team_after=_bounded_scalar(current.team),
+        type_before=_bounded_scalar(effective_record.agent_type),
+        type_after=_bounded_scalar(current.agent_type),
+        agent_before=_bounded_scalar(effective_record.agent_id),
+        agent_after=_bounded_scalar(current.agent_id),
+        delivery_before=_bounded_delivery(effective_record.delivery),
+        delivery_after=_bounded_delivery(current.delivery) or {},
+        response_route_before=_bounded_scalar(effective_record.response_route),
+        response_route_after=_bounded_scalar(current.response_route),
+    )
+
+
+def bound_execution_inspection_payload(
+    inspection: dict[str, Any],
+    *,
+    raw_before: str | None = None,
+    raw_before_length: int | None = None,
+    raw_after: str | None = None,
+    raw_after_length: int | None = None,
+    max_json_chars: int = EXECUTION_JSON_MAX_CHARS,
+) -> dict[str, Any]:
+    """Ensure ``json.dumps(inspection)`` fits ``max_json_chars`` even for escaped/non-ASCII text.
+
+    Shortens ``problem_statement_before`` / ``problem_statement_after`` via binary
+    search while preserving the exact hidden-character note and setting
+    ``problem_statement_diff_beyond_preview`` if shortening makes the previews
+    identical.
+    """
+    payload = {
+        **inspection,
+        "changes": dict(inspection.get("changes") or {}),
+    }
+    if len(json.dumps(payload)) <= max_json_chars:
+        return payload
+
+    changes = payload["changes"]
+    has_before = changes.get("problem_statement_before") is not None
+    has_after = changes.get("problem_statement_after") is not None
+    src_before = raw_before if raw_before is not None else changes.get("problem_statement_before")
+    src_after = raw_after if raw_after is not None else changes.get("problem_statement_after")
+    len_before = (
+        raw_before_length
+        if raw_before_length is not None
+        else changes.get("problem_statement_length_before")
+    )
+    len_after = (
+        raw_after_length
+        if raw_after_length is not None
+        else changes.get("problem_statement_length_after")
+    )
+
+    def _apply_preview_limit(limit: int) -> dict[str, Any]:
+        updated_changes = dict(changes)
+        if has_before:
+            updated_changes["problem_statement_before"] = format_execution_text_preview(
+                src_before, len_before, limit=limit
+            )
+        if has_after:
+            updated_changes["problem_statement_after"] = format_execution_text_preview(
+                src_after, len_after, limit=limit
+            )
+        if updated_changes.get("problem_statement_changed") and has_before and has_after:
+            before_slice = (src_before or "")[:limit]
+            after_slice = (src_after or "")[:limit]
+            if before_slice == after_slice:
+                updated_changes["problem_statement_diff_beyond_preview"] = True
+        return {**payload, "changes": updated_changes}
+
+    if has_before or has_after:
+        hi = max(len(src_before or ""), len(src_after or ""), EXECUTION_TEXT_PREVIEW_LIMIT)
+        lo = 0
+        best = _apply_preview_limit(0)
+        if len(json.dumps(best)) <= max_json_chars:
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                candidate = _apply_preview_limit(mid)
+                if len(json.dumps(candidate)) <= max_json_chars:
+                    best = candidate
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best
+        payload = best
+
+    # Defensive fallback if pathological multi-byte scalars still exceed the wire bound.
+    scalar_limit = EXECUTION_SCALAR_PREVIEW_LIMIT // 2
+    while len(json.dumps(payload)) > max_json_chars and scalar_limit >= 16:
+        shrunk = dict(payload["changes"])
+        for key in (
+            "owner_before",
+            "owner_after",
+            "team_before",
+            "team_after",
+            "type_before",
+            "type_after",
+            "agent_before",
+            "agent_after",
+            "response_route_before",
+            "response_route_after",
+        ):
+            if isinstance(shrunk.get(key), str):
+                shrunk[key] = _bounded_scalar(shrunk[key], limit=scalar_limit)
+        for key in ("delivery_before", "delivery_after"):
+            if isinstance(shrunk.get(key), dict):
+                shrunk[key] = _bounded_delivery(shrunk[key], limit=scalar_limit)
+        payload = {**payload, "changes": shrunk}
+        scalar_limit //= 2
+    return payload
 
 
 def follow_authorized_change(
