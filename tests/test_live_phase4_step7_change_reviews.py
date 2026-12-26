@@ -47,7 +47,6 @@ import os
 import re
 import shutil
 import subprocess
-import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -63,6 +62,7 @@ from access_control.authority_verifier import (
     AuthorityTokenVerifier,
     use_process_verifier,
 )
+from custom_transport.protocol1.ids import new_message_id
 from access_control.decisions import HandDownRefused
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.access_inbox import (
@@ -573,7 +573,7 @@ def _register_custody_and_auth(
             requester_target="edge",
             target_kind="agent",
             target_id=LEAD_AGENT_ID,
-            dispatch_message_id=str(uuid.uuid7()),
+            dispatch_message_id=new_message_id(),
             authority_token=None,
             person_ref=ALICE_REF,
             schedule_id=schedule_id,

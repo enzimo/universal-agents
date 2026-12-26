@@ -26,11 +26,11 @@ def nats_image_args(config):
     (scripts/write_nats_mapping_config.py writes them).
     """
     if config is None:
-        return ["nats:2.15.1-alpine", "--jetstream"]
+        return ["nats:2.15.3-alpine", "--jetstream"]
     return [
         "--volume",
         f"{Path(config).resolve()}:{NATS_CONFIG_IN_CONTAINER}:ro",
-        "nats:2.15.1-alpine",
+        "nats:2.15.3-alpine",
         "-c",
         NATS_CONFIG_IN_CONTAINER,
         "--jetstream",

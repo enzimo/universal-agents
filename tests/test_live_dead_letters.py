@@ -62,6 +62,7 @@ from custom_transport.protocol1.live import LiveHost
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
+from tests.live_nats_support import flush_fully
 from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
@@ -332,6 +333,7 @@ async def test_live_poison_message_set_aside_watch_reports_and_fa8_crash_recover
             msg1, reason=refused.value.code, team=TEAM, refusal=refused.value
         )
         assert res1 is not None and res1.raw_stored is True
+        await flush_fully(worker.nc)
         assert (await admin_js.stream_info(part_stream)).state.messages == 0
 
         assert await dlq_service.poll_notices_once() == 1

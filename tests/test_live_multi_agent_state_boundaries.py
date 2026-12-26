@@ -111,8 +111,15 @@ class FakeStrandsAgent:
         self.callback_handler = None
         self.callback_handlers: list[object] = []
 
-    async def invoke_async(self, prompt: str, **_: object) -> FakeAgentResult:
-        self.invocations.append(prompt)
+    async def invoke_async(self, prompt: object, **_: object) -> FakeAgentResult:
+        prompt_text = (
+            prompt
+            if isinstance(prompt, str)
+            else "\n".join(str(block.get("text", "")) for block in prompt if isinstance(block, dict))
+            if isinstance(prompt, list)
+            else str(prompt)
+        )
+        self.invocations.append(prompt_text)
         self.invoke_kwargs.append(dict(_))
         self.callback_handlers.append(self.callback_handler)
         if not self._responses:

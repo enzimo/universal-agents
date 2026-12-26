@@ -1889,6 +1889,7 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
                 stop,
                 families=(work_inbox.family(),),
                 credential_lifetime_seconds=cluster.credential_lifetime_seconds,
+                initial_spread_settle_seconds=0.1,
             )
         )
 
@@ -1909,17 +1910,48 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
         stack.push_async_callback(lead_host.stop)
         lead_host.ensure_started(None, adapter=lead_adapter)
         await lead_host.wait_for_usable_partition(timeout=20)
+        # Wait for the initial partition spread & JWT rotation to finish before binding consumers.
+        await asyncio.sleep(0.3)
+        await _until(
+            lambda: (
+                lead_host.host is not None
+                and lead_host.partitions is not None
+                and bool(lead_host.usable_partitions())
+                and lead_host.host.credential_partitions == lead_host.partitions.owned_by_host
+            ),
+            timeout=15.0,
+        )
 
         lead_id = lead_host.draw_agent_id(prefix="lead")
         worker_id = lead_host.draw_agent_id(prefix="worker")
         lead_host.attach(
-            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", turn_execution=AgentTurnExecutionState(runtime_loop=loop), protocol1=AgentProtocol1Collaborators(), worker_pool_state=AgentWorkerPoolState(), runtime_housekeeping=AgentRuntimeHousekeepingState()),
+            SimpleNamespace(
+                id=lead_id,
+                named_agent_type="TeamArchitect",
+                turn_execution=AgentTurnExecutionState(runtime_loop=loop),
+                protocol1=AgentProtocol1Collaborators(),
+                known_agents=SimpleNamespace(agent_map={}),
+                worker_pool_state=AgentWorkerPoolState(),
+                runtime_housekeeping=AgentRuntimeHousekeepingState(),
+                should_exit=asyncio.Event(),
+                task_manager=None,
+            ),
             agent_type="TeamArchitect",
             definition=definition,
             nc=None,
         )
         lead_host.attach(
-            SimpleNamespace(id=worker_id, named_agent_type="Researcher", turn_execution=AgentTurnExecutionState(runtime_loop=loop), protocol1=AgentProtocol1Collaborators(), worker_pool_state=AgentWorkerPoolState(), runtime_housekeeping=AgentRuntimeHousekeepingState()),
+            SimpleNamespace(
+                id=worker_id,
+                named_agent_type="Researcher",
+                turn_execution=AgentTurnExecutionState(runtime_loop=loop),
+                protocol1=AgentProtocol1Collaborators(),
+                known_agents=SimpleNamespace(agent_map={}),
+                worker_pool_state=AgentWorkerPoolState(),
+                runtime_housekeeping=AgentRuntimeHousekeepingState(),
+                should_exit=asyncio.Event(),
+                task_manager=None,
+            ),
             agent_type="Researcher",
             definition=definition,
             nc=None,
@@ -1943,7 +1975,6 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
             for c in agent_consumers(tr, team_id, worker_id, DEFAULT_PARTITION_COUNT)
             if c.config["durable_name"].startswith("control~")
         )
-        lead_js = jetstream_for_host(lead_host.host.live)
         assert cluster.auth_adapter.nats_connection is not None
         auth_js = cluster.auth_adapter.nats_connection.jetstream()
         for _ in range(200):
@@ -1960,7 +1991,7 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
 
         sender_outbox = Protocol1DurableOutbox(
             Protocol1DurableOutboxRepository(_sqlite_settings(tmp_path, "live_a11_sender.db")),
-            lambda: lead_js,
+            lambda: jetstream_for_host(lead_host.host.live),  # type: ignore[union-attr]
             owner_scope=f"test_sender:{team_id}",
             identity_provider=lambda: lead_host.host.identity,  # type: ignore[union-attr]
             clock=utc_now,
@@ -1996,7 +2027,7 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
         assert sideways_pub.published is True
 
         # Wait for delivery.refused on worker's real control~ consumer!
-        ctrl_sub = await lead_js.pull_subscribe_bind(
+        ctrl_sub = await jetstream_for_host(lead_host.host.live).pull_subscribe_bind(
             worker_ctrl.config["durable_name"],
             stream=worker_ctrl.stream,
         )
@@ -2006,6 +2037,10 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
             try:
                 msgs = await ctrl_sub.fetch(1, timeout=0.5)
             except Exception:
+                ctrl_sub = await jetstream_for_host(lead_host.host.live).pull_subscribe_bind(
+                    worker_ctrl.config["durable_name"],
+                    stream=worker_ctrl.stream,
+                )
                 continue
             for msg in msgs:
                 await msg.ack()

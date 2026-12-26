@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import re
-import shutil
+from tests.live_nats_support import find_nats_server_binary
 import socket
 import urllib.request
 from pathlib import Path
@@ -78,7 +78,7 @@ def _connect_reply(
     return reply.decode(errors="replace")
 
 
-@pytest.mark.skipif(shutil.which("nats-server") is None, reason="nats-server binary is not installed")
+@pytest.mark.skipif(find_nats_server_binary() is None, reason="nats-server binary is not installed")
 def test_managed_nats_rejects_unauthenticated_clients(tmp_path: Path, monkeypatch) -> None:
     # The server picks both its ports itself: a port the test picked and closed first could be
     # taken by another test's server. The start waits until this server says it is ready, and

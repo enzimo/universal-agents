@@ -215,7 +215,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Require managed local runner
         run: node -e "if (process.env.UA_CI_HOOK_VERSION !== '1' || process.env.UA_CI_PUBLIC_JOB_POLICY_VERSION !== '1' || process.env.UA_CI_BUILD_CACHE_VERSION !== '1') throw new Error('Install the reviewed CI cleanup hooks before running jobs')"
@@ -253,6 +253,7 @@ jobs:
           docker cp "$NATS_DOCKER_CONTAINER:/usr/local/bin/nats-server" "$RUNNER_TEMP/nats-bin/nats-server"
           chmod +x "$RUNNER_TEMP/nats-bin/nats-server"
           echo "LIVE_TEST_NATS_SERVER=$RUNNER_TEMP/nats-bin/nats-server" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/nats-bin" >> "$GITHUB_PATH"
       - name: Wait for NATS
         run: |
           python - <<'PY'
@@ -272,7 +273,7 @@ jobs:
               raise SystemExit("NATS did not become ready within 30 seconds")
           PY
       - name: Run live NATS profile
-        run: ./scripts/run_tests.sh live-nats -q
+        run: ./scripts/run_tests.sh live-nats -q -x --tb=short --durations=20
 
   postgres-live:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)

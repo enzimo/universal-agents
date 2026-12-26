@@ -202,7 +202,7 @@ def _while_deciding(world: World, monkeypatch, other, *, fail: bool = False) -> 
     def finish_after_other_started(updated, **kwargs):
         thread.start()
         assert started.wait(5)
-        thread.join(1.0)  # well under the other side's 2.5 s busy timeout
+        thread.join(1.0)  # well under the other side's busy timeout
         if fail:
             raise sqlite3.OperationalError("database is locked")
         return original(updated, **kwargs)

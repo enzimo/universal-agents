@@ -22,7 +22,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import AsyncMock
 
 import pytest
@@ -422,6 +422,20 @@ async def _wait_for_results(p1: Any, expected_count: int, timeout: float = 3.0) 
     return list(p1.js.credential_form_results())
 
 
+async def _wait_until(
+    predicate: Callable[[], bool],
+    *,
+    timeout: float = 3.0,
+    interval: float = 0.01,
+) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(interval)
+    return bool(predicate())
+
+
 @pytest.mark.asyncio
 async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation(
     tmp_path: Path,
@@ -493,6 +507,16 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         assert decoded["cred_a1"].parent_task_id == "task_a1"
         assert decoded["cred_a2"].status == "credential_stored"
         assert decoded["cred_a2"].parent_task_id == "task_a2"
+        # Post-publish cleanup (removing the saved collection/waiter records and pruning
+        # in-memory wake events and dedupe locks) runs asynchronously after delivery.
+        await _wait_until(
+            lambda: (
+                store.credential_collection_repository.list_credential_collections() == []
+                and store.credential_collection_repository.list_credential_waiters() == []
+                and gateway._credential_workflow._waiter_wake_events == {}
+                and gateway._credential_workflow._dedupe_locks == {}
+            )
+        )
         assert store.credential_collection_repository.list_credential_collections() == []
         assert store.credential_collection_repository.list_credential_waiters() == []
         # C69: settled waiter wake events and unused dedupe locks are pruned.
@@ -818,6 +842,7 @@ async def test_waiter_own_deadline_expires_independently_without_double_delivery
         d_waiter = decode_captured_credential_form_result(frames[0])
         assert d_waiter.credential_request_id == "cred_waiter_short"
         assert d_waiter.status == "credential_unavailable"
+        await _wait_until(lambda: store.credential_collection_repository.list_credential_waiters() == [])
         assert store.credential_collection_repository.list_credential_waiters() == []
         # Primary is STILL open!
         assert len(store.credential_collection_repository.list_credential_collections()) == 1
@@ -927,6 +952,9 @@ async def test_b11_deduplicated_waiters_survive_gateway_restart_and_resume_toget
         assert set(decoded.keys()) == {"phase4_dedupe_b11_primary", "phase4_dedupe_b11_waiter"}
         assert decoded["phase4_dedupe_b11_primary"].status == "credential_stored"
         assert decoded["phase4_dedupe_b11_waiter"].status == "credential_stored"
+        await _wait_until(
+            lambda: store2.credential_collection_repository.list_credential_waiters("phase4_dedupe_b11_primary") == []
+        )
         assert store2.credential_collection_repository.list_credential_waiters("phase4_dedupe_b11_primary") == []
     finally:
         await gw2.close()
@@ -1021,6 +1049,7 @@ async def test_primary_expiry_fans_out_and_orphan_waiter_recovers_on_restart(
         orphan_res = decode_captured_credential_form_result(frames[2])
         assert orphan_res.credential_request_id == "cred_orphan_waiter"
         assert orphan_res.status == "credential_unavailable"
+        await _wait_until(lambda: store.credential_collection_repository.list_credential_waiters() == [])
         assert store.credential_collection_repository.list_credential_waiters() == []
     finally:
         await gateway.close()
@@ -1292,6 +1321,12 @@ async def test_f16_recover_collections_settles_waiter_when_primary_session_missi
         decoded = decode_captured_credential_form_result(frames[0])
         assert decoded.credential_request_id == "waiter_f16"
         assert decoded.status == "credential_unavailable"
+        await _wait_until(
+            lambda: (
+                store.credential_collection_repository.list_credential_waiters() == []
+                and store.credential_collection_repository.list_credential_collections() == []
+            )
+        )
         assert store.credential_collection_repository.list_credential_waiters() == []
         # C74: Unrecoverable primary was removed from the store so a new request for Alice on
         # openai_api_key opens a fresh broker form instead of attaching to an unwatched stale row!

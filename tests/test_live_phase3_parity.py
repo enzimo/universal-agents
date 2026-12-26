@@ -1951,6 +1951,26 @@ async def _run_access_decision_flow(
     assert decided.state == "granted"
 
 
+async def _run_steer_flow(
+    h: _ParityWiretapHarness,
+    *,
+    root_task_id: str,
+) -> None:
+    """Flow 3B steer: tasks.steer delivered to lead before delegated subtasks trigger worker holds."""
+
+    steer_body = {"steer_id": "steer_parity_1", "task_id": root_task_id, "text": "Focus on operating margin."}
+    steer_token = command_token(
+        h.gw_id,
+        team=TEAM,
+        person_ref=ALICE_REF,
+        command_id=command_binding_id("tasks.steer", steer_body),
+        issued=h.clock(),
+    )
+    steer_reply = await h.gw_live.request("tasks.steer", steer_body, h.ts_audience, team=TEAM, authority=steer_token)
+    assert steer_reply.raw["body"]["outcome"] == "ok", steer_reply.raw["body"]
+    await _wait_until(lambda: len(h.lead_steers) == 1)
+
+
 async def _run_takeover_cancel_and_finish_flows(
     h: _ParityWiretapHarness,
     *,
@@ -1958,7 +1978,7 @@ async def _run_takeover_cancel_and_finish_flows(
     conv_id: str,
     root_auth_raw: dict[str, Any],
 ) -> None:
-    """Flow 3B + finish: tasks.steer, gone-holder custody.decide takeover, tasks.cancel, task.result, delivery.receipt."""
+    """Flow 3B + finish: gone-holder custody.decide takeover, tasks.cancel, task.result, delivery.receipt."""
 
     await _write_live_host_record(
         nc=h.worker1_nc,
@@ -1995,18 +2015,6 @@ async def _run_takeover_cancel_and_finish_flows(
         authority=root_auth_raw,
     )
     await _wait_until(lambda: h.w1_confirmed.get(task_b_id) == 1)
-
-    steer_body = {"steer_id": "steer_parity_1", "task_id": root_task_id, "text": "Focus on operating margin."}
-    steer_token = command_token(
-        h.gw_id,
-        team=TEAM,
-        person_ref=ALICE_REF,
-        command_id=command_binding_id("tasks.steer", steer_body),
-        issued=h.clock(),
-    )
-    steer_reply = await h.gw_live.request("tasks.steer", steer_body, h.ts_audience, team=TEAM, authority=steer_token)
-    assert steer_reply.raw["body"]["outcome"] == "ok", steer_reply.raw["body"]
-    await _wait_until(lambda: len(h.lead_steers) == 1)
 
     h.clock.advance(CONNECTED_CUSTODY_WINDOW_SECONDS + CLOCK_SKEW_SECONDS + 30)
     await _write_live_host_record(
@@ -2186,6 +2194,9 @@ async def test_live_operator_wiretap_privacy_and_legacy_absence_across_protocol1
                 corr_id=corr_id,
                 root_auth_raw=root_auth_raw,
             )
+            # Send tasks.steer before delegating worker subtasks so PersonSteeringService forwards
+            # task.steer straight to the lead without entering a Phase 4 Step 5 worker hold wait.
+            await _run_steer_flow(harness, root_task_id=root_task_id)
             task_a_id = await _run_pool_handback_flow(
                 harness, root_task_id=root_task_id, conv_id=conv_id, root_auth_raw=root_auth_raw
             )

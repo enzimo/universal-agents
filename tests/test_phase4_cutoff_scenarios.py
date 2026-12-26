@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import uuid
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +43,7 @@ from custom_agents.protocol1_late_work import (
     decide_late_work_control,
     handle_requester_late_work_arrival,
 )
+from custom_transport.protocol1.ids import new_message_id
 from custom_agents.protocol1_reconnect_barrier import (
     RECONNECT_BARRIER_HOOK_ORDER,
     ReconnectControlBarrier,
@@ -109,7 +109,7 @@ from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 
 
 def _mid() -> str:
-    return str(uuid.uuid7())
+    return new_message_id()
 
 
 def _make_ledger(tmp_path: Path, *, name: str = "ledger.sqlite3", agent_id: str = "lead_1") -> tuple[Any, WorkLedger]:

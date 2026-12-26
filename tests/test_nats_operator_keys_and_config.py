@@ -6,7 +6,7 @@ and deletion/refusal of shared NATS_USER/NATS_PASSWORD login.
 from __future__ import annotations
 
 import json
-import shutil
+from tests.live_nats_support import find_nats_server_binary
 import stat
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -297,7 +297,7 @@ def test_write_local_nats_server_config_uses_full_resolver_and_preload_iat_1(tmp
     assert len(preloaded_claims["nats"]["mappings"]) == len(account_mappings(96))
 
     # Validate the generated operator-mode config against the real nats-server binary when available.
-    nats_bin = shutil.which("nats-server")
+    nats_bin = find_nats_server_binary()
     if nats_bin:
         check = subprocess.run(
             [nats_bin, "-t", "-c", str(config_path)],

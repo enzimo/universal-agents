@@ -131,7 +131,12 @@ from .sql_dialect import SQLITE
 from .read_only import repositories_are_read_only
 
 
-DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 2500
+# Wait long enough for multi-process synchronous=FULL writer bursts on slower
+# disks (e.g. 8 concurrent agent processes committing across ~0.5-0.7 s disk
+# flushes) instead of failing prematurely under SQLite's non-FIFO busy polling.
+# Uncontended calls pay no wait, and waits >= SLOW_SQLITE_OPERATION_SECONDS
+# still log warnings.
+DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 30_000
 # How every connection commits once the file is in WAL mode (module docstring):
 # a commit is on the disk before it returns.
 SQLITE_SYNCHRONOUS = "FULL"
