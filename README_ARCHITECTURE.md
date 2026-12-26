@@ -11226,3 +11226,112 @@ direct database connections or widening trust boundaries:
   trailing uncached block so it never busts cached prefixes, survives waits and
   restarts, and is deleted when the task completes without auto-promoting
   ephemeral notes into `coremem` or `usermem`.
+
+### Unified Dream Consolidation, Bi-Temporal Topic Graph, and Longitudinal Recall
+
+Personal longitudinal topics across interleaved human-to-TeamLead conversations
+are consolidated into a bi-temporal SQLite 3 / PostgreSQL 17 topic graph unified
+with `MemReviewAgent` sweeps and post-compaction triggers, ranked identically
+across both backends by a bounded per-person in-memory ranker, and surfaced via
+a cache-stable Layer-2 Active Topic Map, Layer-3 compacted epoch breadcrumbs,
+Layer-4 Top-3 decision micro-cards with retraction/supersession tripwires, and a
+TeamLead-only read-only `recall_topic_history` tool.
+
+- **Single-writer storage and canonical lock order (`storage/dream_topic_repository.py`):**
+  SQLite 3 and PostgreSQL 17 parity across seven live tables
+  (`dream_topic_threads`, `dream_topic_episodes`, `dream_topic_decisions`,
+  `dream_topic_edges`, `dream_tag_aliases`, `dream_topic_cues`,
+  `dream_index_version`) plus `dream_topic_held_rows` for person departure holds,
+  and additive `conversation_task_links.dream_consolidated_at_utc` and
+  `dream_episode_id` columns installed forward-only via `begin_schema_setup`.
+  All schema rows carry `(team_id, scope_kind, owner_scope_key)` while runtime
+  reads and writes enforce `scope_kind = 'personal'` fail-closed. Transactions
+  follow the canonical acyclic PostgreSQL lock order:
+  `PINNED_MEMORY_WRITE_LOCK_KEY` -> `KNOWLEDGE_WRITE_LOCK_KEY` ->
+  `conversation_threads` (ordered ASC) -> `DREAM_TOPIC_WRITE_LOCK_KEY`
+  (`7_302_211_560`) -> `ARTIFACT_REPOSITORY_WRITE_LOCK_KEY` ->
+  `team_coordination`. Every decision statement and learned cue records its
+  `source_conversation_id` and `source_turn_index`; bi-temporal decision state
+  (`active` / `superseded` / `retracted`) is recomputed commutatively from
+  surviving statement rows. `HistoryCleanupRepository` removes deleted turn
+  indices, erases invalidated episodes, decisions, aliases, and learned cues,
+  deterministically rebuilds surviving topics strictly from intact episodes (or
+  deletes topics with zero intact episodes), bumps `dream_index_version`, and
+  invalidates Layer-2 snapshots in one transaction. `PersonDepartureRepository`
+  holds, restores, and purges all `dream_*` rows with zero residual rows after
+  purge.
+- **Word-only cue learning and unified per-person ranker (`custom_agents/dream_cue_learning.py`, `custom_agents/dream_recall_ranker.py`):**
+  `dream_cue_learning` provides a linear-time O(N) credential redactor and
+  high-entropy filter that harvests rare user-authored words strictly from
+  untainted person turns into episode-anchored `dream_topic_cues`
+  (`origin='dream'` or `'confirmed'`) with zero vector blending, so deleting an
+  episode or source turn erases its learned words cleanly with exact score
+  restoration. `DreamRecallRanker` keeps a bounded per-process LRU of up to 32
+  active owners gated by `(generation_id, version)` from `dream_index_version`
+  (preventing cross-process ABA staleness across purge and return), ranks topics
+  identically across SQLite and PostgreSQL using pure-Python/NumPy BM25 plus
+  optional pluggable int8 cosine similarity with Bayesian small-N shrinkage
+  (`z_shrunk(cosine) + 0.055 * BM25`, falling back cleanly to lexical-only BM25
+  when embeddings are absent), and enforces the Active-Topic Suppression Guard
+  without a static emit cutoff.
+- **Four-stage consolidation pipeline (`custom_agents/dream_consolidation_runtime.py`):**
+  Runs deterministically and bounded (`max_turns_per_pass=40`,
+  `max_seconds_per_pass=5.0`) during `prepare_memory_review_schedule` sweeps and
+  deduplicated `HeuristicSlidingWindowCompactor` post-compaction hooks, with
+  failure isolation so review scheduling and compaction never fail if Dream
+  raises. Processes only verified completed `human_lead` turns, skips ephemeral
+  chatter, resolves `merged_into_topic_id` redirects, verifies all cited
+  conversation, turn, artifact, objective, knowledge-page, and schedule
+  references via Gate-1 checks, applies explicit untainted merge directives
+  chronologically inside `commit_episode_with_turn_guards`, propagates monotonic
+  `external_content_tainted` (blocking tainted episodes from promoting to
+  `coremem`/`usermem`), performs flag-gated non-rolling summary rebuilds from
+  episode summaries (every `K=5` touches or on decision/open-loop/missing
+  triggers), computes ACT-R activation decay (`active <-> dormant`), and honors
+  `/auth model me` personal-model isolation fail-closed.
+- **Cache-stable Layer-2 topic map, Layer-3 breadcrumbs, and Layer-4 recall (`custom_agents/context_engine/dream_context.py`, `layer2_snapshot.py`, `native_history.py`, `thread_references.py`, `default.py`):**
+  - **Layer 2 (`<dream_topic_map read_only="true">`):** For verified
+    human-to-TeamLead turns only, selects the most active/recent untainted
+    active topics within budget (~250 tokens, up to 15 topics) via recent SQL
+    ordering and single-query batched decision loading, then sorts selected
+    topics stably by `(epoch_inserted_seq ASC, topic_id ASC)`. Entries compare
+    strictly by `(topic_id, title, active_decisions_sha256)` so routine touches
+    and dormancy keep the frozen prefix byte-identical (`diverged_at=none`).
+    Mid-epoch topic additions and non-retraction decision updates append compact
+    `<topic_delta rev="k">` lines including `| NOW: <decisions>`, while topic
+    deletion, merge, decision retraction, newly-tainted topics, person
+    departure, or delta-cap overflow force an immediate clean rebake.
+  - **Layer 3 (`conversation_context_epochs` breadcrumbs):** Post-compaction
+    Dream consolidation persists `dream_breadcrumbs` (`topic_id`, `episode_ids`)
+    into the compacted epoch's `rehydration_manifest`, projected by
+    `NativeHistoryProjector` into the epoch header.
+  - **Layer 4 (`<dream_recall_cards read_only="true">`):** On verified
+    human-to-TeamLead turns within remaining headroom, renders up to Top-3
+    compact decision micro-cards (suppressing topics already active in the
+    current conversation) and narrow deterministic `[RETRACTED]` / `[SUPERSEDED]`
+    tripwire badges read directly from `dream_topic_decisions` (excluding words
+    still present in the active decision for the same key). Matching requires a
+    distinctive structural match (preserving 2-character CJK/Thai tokens and
+    exact title/tag matches while ignoring summary-only common filler words;
+    tainted topics and tainted tripwires require a learned cue, exact title, or
+    at least two distinctive title words). Tainted cards omit `NOW:` with an
+    `UNVERIFIED EXTERNAL CONTENT` fence, and `record_durable_task_taint` runs
+    only after budget checks confirm the block is actually rendered.
+  - **Dragged-thread confirmed cues:** When a verified person drags an
+    authorized prior thread on an untainted TeamLead turn, `thread_references`
+    harvests redacted rare user words into episode-anchored confirmed cues tied
+    to `(source_conversation_id, source_turn_index)` so cleanup erases them
+    cleanly.
+- **TeamLead-only `recall_topic_history` and upgraded `search_past_threads` (`custom_agents/dream_recall_tools.py`, `custom_tools/providers/context_memory.py`):**
+  `recall_topic_history` is registered as read-only under TeamLead-only
+  `fn:conversations` and `READONLY_SUBAGENT_ALLOWED_TOOLS`. It enforces
+  TeamLead-only private access and active person standing, resolves
+  `merged_into_topic_id` redirects, returns bi-temporal decisions and episodes,
+  computes per-resource authorized `'Changed since'` metadata deltas across
+  explicitly linked conversations (checking for turns strictly newer than the
+  topic's latest consolidated turn), objectives, knowledge pages, schedules, and
+  artifacts (silently omitting missing, revoked, or foreign records), and
+  propagates monotonic external-content taint through `turn_provenance.py` and
+  `tool_result_offloader.py`. `search_past_threads` enriches results with
+  matching Dream topic summaries and `dream_topic_ids` when available,
+  propagating Dream topic taint monotonically.
