@@ -741,6 +741,7 @@ class ExtractedDecision:
     retraction_reason: Optional[str] = None
     target_decision_text: Optional[str] = None
     deferred_target_fragment: Optional[str] = None
+    own_decision_key: Optional[str] = None
     source_conversation_id: str = ""
     source_turn_index: int = 0
     valid_from_utc: Optional[str] = None
@@ -998,6 +999,7 @@ def _extract_turn_decisions(
         retraction_reason: Optional[str] = None,
         target_text: Optional[str] = None,
         deferred_target_fragment: Optional[str] = None,
+        own_key: Optional[str] = None,
     ) -> None:
         if _is_secret_decision_key(key) or _contains_redacted_marker(text):
             return
@@ -1008,6 +1010,15 @@ def _extract_turn_decisions(
         )
         if clean_key != "__pending_retract__" and _is_secret_decision_key(clean_key):
             return
+        clean_own_key = (
+            normalize_dream_slug(own_key, fallback="decision")
+            if own_key
+            else (
+                normalize_dream_slug(deferred_target_fragment or text, fallback="retract")
+                if clean_key == "__pending_retract__"
+                else clean_key
+            )
+        )
         clean_text = " ".join(str(text or "").split()).strip()[:200]
         if not clean_text or _contains_redacted_marker(clean_text):
             return
@@ -1023,6 +1034,7 @@ def _extract_turn_decisions(
                 retraction_reason=retraction_reason,
                 target_decision_text=target_text,
                 deferred_target_fragment=deferred_target_fragment,
+                own_decision_key=clean_own_key,
                 source_conversation_id=conversation_id,
                 source_turn_index=turn_index,
                 valid_from_utc=valid_from_utc,
@@ -1196,14 +1208,19 @@ def _extract_turn_decisions(
                     )
                     if dkey is not None:
                         if not _already_active_choice(dkey, val):
-                            dtext = f"Use {val} for {dkey}" if dkey != normalize_dream_slug(val, fallback="") else f"Use {val}"
+                            dtext = f"Use {val}"
                             prior = active_by_key.get(dkey)
                             act: Literal["active", "supersede"] = (
                                 "supersede"
                                 if prior and _norm_decision_text(prior) != _norm_decision_text(dtext)
                                 else "active"
                             )
-                            _emit(key=dkey, text=dtext, action=act)
+                            _emit(
+                                key=dkey,
+                                text=dtext,
+                                action=act,
+                                own_key=normalize_dream_slug(val, fallback="choice"),
+                            )
                 continue
 
             # 2. Strictly anchored cancel / negated-'use' rules: cancel ONLY when the object matches
@@ -1215,6 +1232,8 @@ def _extract_turn_decisions(
                     prev_clause_was_change = False
                     prev_clause_was_use_for = False
                     frag = cancel_match.group(1).strip(" .,;:")
+                    core_frag = _REASON_TAIL_RE.sub("", frag).strip(" .,;:")
+                    own_cancel_key = normalize_dream_slug(core_frag or raw_c, fallback="retract")
                     matched_key, matched_text = _match_retraction_target(frag)
                     if matched_key is not None and matched_text is not None:
                         last_retracted_key = matched_key
@@ -1224,9 +1243,9 @@ def _extract_turn_decisions(
                             action="retract",
                             retraction_reason=raw_c[:180],
                             target_text=matched_text,
+                            own_key=own_cancel_key,
                         )
                     elif allow_deferred_unresolved:
-                        core_frag = _REASON_TAIL_RE.sub("", frag).strip(" .,;:")
                         frag_toks = _content_tokens(core_frag)
                         if (
                             core_frag
@@ -1240,6 +1259,7 @@ def _extract_turn_decisions(
                                 action="retract",
                                 retraction_reason=raw_c[:180],
                                 deferred_target_fragment=core_frag[:120],
+                                own_key=own_cancel_key,
                             )
                     continue
 
@@ -1276,16 +1296,28 @@ def _extract_turn_decisions(
                     new_val = use_inst_match.group(1).strip(" .,;:")
                     old_frag = use_inst_match.group(2).strip(" .,;:")
                 if new_val and not _contains_redacted_marker(new_val):
+                    own_for_match = re.search(r"(?i)\s+for\s+(?:the\s+|our\s+|my\s+)?([A-Za-z0-9][A-Za-z0-9 _-]{1,48})$", old_frag)
+                    own_for_raw = own_for_match.group(1).strip(" .,;:") if own_for_match else ""
+                    if own_for_raw and _is_secret_decision_key(own_for_raw):
+                        own_for_raw = ""
                     matched_key = _resolve_positive_choice_key(
                         old_frag, fallback_key=last_retracted_key, require_exact_subset=True
                     )
                     deferred_frag: Optional[str] = None
+                    # Store decision_text strictly in this turn's own words; never copy an
+                    # inherited key from an earlier conversation into decision_text.
+                    if own_for_raw:
+                        dtext = f"Use {new_val} for {own_for_raw}"
+                        own_rep_key = normalize_dream_slug(own_for_raw, fallback="choice")
+                    else:
+                        dtext = f"Use {new_val}"
+                        own_rep_key = normalize_dream_slug(new_val, fallback="choice")
                     if matched_key is not None:
                         dkey = matched_key
-                        dtext = f"Use {new_val} for {dkey}"
+                    elif own_for_raw:
+                        dkey = own_rep_key
                     else:
-                        dkey = normalize_dream_slug(old_frag.split()[0] if old_frag.split() else "choice")
-                        dtext = f"Use {new_val}"
+                        dkey = own_rep_key
                         if (
                             allow_deferred_unresolved
                             and old_frag
@@ -1298,7 +1330,13 @@ def _extract_turn_decisions(
                     act = (
                         "supersede" if prior and _norm_decision_text(prior) != _norm_decision_text(dtext) else "active"
                     )
-                    _emit(key=dkey, text=dtext, action=act, deferred_target_fragment=deferred_frag)
+                    _emit(
+                        key=dkey,
+                        text=dtext,
+                        action=act,
+                        deferred_target_fragment=deferred_frag,
+                        own_key=own_rep_key,
+                    )
                 continue
 
             # 5. Anchored allow-list "[opening] use <X> for <Y>" (and chained "and <X2> for <Y2>").
@@ -1340,14 +1378,19 @@ def _extract_turn_decisions(
                         val, fallback_key=last_retracted_key, require_exact_subset=True
                     )
                     if matched_key is not None and not _already_active_choice(matched_key, val):
-                        dtext = f"Use {val} for {matched_key}"
+                        dtext = f"Use {val}"
                         prior = active_by_key.get(matched_key)
                         act = (
                             "supersede"
                             if prior and _norm_decision_text(prior) != _norm_decision_text(dtext)
                             else "active"
                         )
-                        _emit(key=matched_key, text=dtext, action=act)
+                        _emit(
+                            key=matched_key,
+                            text=dtext,
+                            action=act,
+                            own_key=normalize_dream_slug(val, fallback="choice"),
+                        )
                 continue
 
             # 7. Free-form "we decided to ..." / "decision: ..." / "going forward ...":
@@ -1601,9 +1644,18 @@ def _resolve_turn_segment_key(
                     and raw_ck_title
                     and not _contains_redacted_marker(raw_ck_key)
                     and not _contains_redacted_marker(raw_ck_title)
-                    and (not epoch_has_taint or is_grounded_in_person_text(raw_ck_title, user_text, min_ratio=0.75))
                 ):
-                    return _resolve_or_keep(normalize_dream_slug(raw_ck_key), raw_ck_title, False)
+                    if epoch_has_taint:
+                        if not is_grounded_in_person_text(raw_ck_title, user_text, min_ratio=0.75):
+                            continue
+                        slug_source = (
+                            raw_ck_key
+                            if is_grounded_in_person_text(raw_ck_key, user_text, min_ratio=0.75)
+                            else raw_ck_title
+                        )
+                    else:
+                        slug_source = raw_ck_key
+                    return _resolve_or_keep(normalize_dream_slug(slug_source), raw_ck_title, False)
 
     # Priority 3b: Deterministic explicit topic extraction from topic_state on redacted text only
     # (never pass structural tags into extract_topic_key).
@@ -2467,6 +2519,7 @@ class DreamConsolidationRuntime:
         used_own_model = False
         skipped_team_for_own = False
         truncated = False
+        commit_attempted = False
         breadcrumbs: list[dict[str, Any]] = []
         failed_cids: set[str] = set()
         attempted_healthy_turns = 0
@@ -2476,7 +2529,10 @@ class DreamConsolidationRuntime:
         max_fetch_rounds = 1 if conversation_id is not None else 6
         for _fetch_round in range(max_fetch_rounds):
             remaining_budget = turn_budget - attempted_healthy_turns
-            if remaining_budget <= 0 or time.monotonic() >= deadline:
+            if remaining_budget <= 0:
+                break
+            if commit_attempted and time.monotonic() >= deadline:
+                truncated = True
                 break
             raw_candidates = self._conv_store.list_dream_consolidation_candidates(
                 owner_canonical_user_id=clean_owner,
@@ -2506,7 +2562,7 @@ class DreamConsolidationRuntime:
                 ),
             )
             for cid in ordered_cids:
-                if episodes_committed > 0 and time.monotonic() >= deadline:
+                if commit_attempted and time.monotonic() >= deadline:
                     truncated = True
                     break
                 try:
@@ -2710,8 +2766,19 @@ class DreamConsolidationRuntime:
                     loaded_stored_decision_slugs: set[str] = set()
                     other_unconsolidated_min_ts: list[Optional[str]] = []
 
-                    def _has_older_unconsolidated_turns(turn_ts: Optional[str]) -> bool:
+                    def _has_older_unconsolidated_turns(turn_ts: Optional[str], turn_idx: int) -> bool:
                         clean_ts = str(turn_ts or "").strip()
+                        has_older_fn = getattr(self._conv_store, "has_older_unconsolidated_dream_turn", None)
+                        if callable(has_older_fn):
+                            return bool(
+                                has_older_fn(
+                                    owner_canonical_user_id=clean_owner,
+                                    team_id=clean_team,
+                                    before_created_at=clean_ts,
+                                    current_conversation_id=cid,
+                                    current_turn_index=turn_idx,
+                                )
+                            )
                         if not clean_ts:
                             return False
                         if not other_unconsolidated_min_ts:
@@ -2818,7 +2885,7 @@ class DreamConsolidationRuntime:
                     for run_turns, dir_turn_idx, run_merges in turn_runs:
                         if conv_aborted:
                             break
-                        if episodes_committed > 0 and time.monotonic() >= deadline:
+                        if commit_attempted and time.monotonic() >= deadline:
                             truncated = True
                             break
 
@@ -2945,7 +3012,7 @@ class DreamConsolidationRuntime:
                             ordered_keys.append(dir_seg_key)
 
                         for skey in ordered_keys:
-                            if episodes_committed > 0 and time.monotonic() >= deadline:
+                            if commit_attempted and time.monotonic() >= deadline:
                                 truncated = True
                                 conv_aborted = True
                                 break
@@ -3028,7 +3095,7 @@ class DreamConsolidationRuntime:
                                             valid_from_utc=vf,
                                             active_by_key=active_by_key,
                                             known_by_key=known_by_key,
-                                            allow_deferred_unresolved=_has_older_unconsolidated_turns(vf),
+                                            allow_deferred_unresolved=_has_older_unconsolidated_turns(vf, t_idx),
                                         )
                                     )
                                     for loop in _extract_open_loops(user_text):
@@ -3211,6 +3278,7 @@ class DreamConsolidationRuntime:
                                         retraction_reason=d.retraction_reason,
                                         target_decision_text=d.target_decision_text,
                                         deferred_target_fragment=d.deferred_target_fragment,
+                                        own_decision_key=d.own_decision_key,
                                         source_conversation_id=d.source_conversation_id,
                                         source_turn_index=d.source_turn_index,
                                         external_content_tainted=seg_tainted,
@@ -3232,6 +3300,7 @@ class DreamConsolidationRuntime:
 
                                 seg_merges = run_merges if (skey == dir_seg_key and run_merges) else ()
                                 needs_ver_guard = (rebuilt_summary_text is not None) or (card_emb is not ...)
+                                commit_attempted = True
                                 commit_res = self._repo.commit_episode_with_turn_guards(
                                     team_id=clean_team,
                                     owner_scope_key=clean_owner,

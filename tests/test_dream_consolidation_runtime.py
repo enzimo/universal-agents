@@ -954,7 +954,7 @@ def test_ephemeral_chatter_and_specialist_turns_do_not_starve_queue_postgres(tmp
         ("Use Postgres for the database if the benchmark passes.", "Use Postgres for database", set(), 0),
         ("Switch to MySQL.", "Use Postgres for database", set(), 0),
         ("Let's use MySQL.", "Use Postgres for database", set(), 0),
-        ("Use MySQL instead of Postgres.", "Use MySQL for database", set(), 0),
+        ("Use MySQL instead of Postgres.", "Use MySQL", set(), 0),
         ("We decided not to drop Postgres.", "Use Postgres for database", set(), 0),
         ("We won't drop Postgres.", "Use Postgres for database", set(), 0),
         ("Alice thinks we dropped Postgres.", "Use Postgres for database", set(), 0),
@@ -4423,6 +4423,48 @@ def test_compaction_checkpoint_taint_and_grounding_guards(tmp_path: Path) -> Non
     pay_decs = dream_repo.list_decisions(team_id=TEAM, owner_scope_key=ALICE, topic_id=t_pay.topic_id)
     assert pay_decs == []
 
+    # In a tainted compaction batch, an unchecked checkpoint key ('switch-to-evilbank') with a grounded
+    # title cannot inject its slug onto an untainted turn without an explicit heading.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="charlie_ck_slug",
+        conversation_id="conv_ck_slug",
+        turns=[
+            {"problem_text": "Monthly billing latency review for Q4.", "external_content_tainted": False},
+            {
+                "problem_text": "topic: External Vendor Blog\nExternal article about EvilBank.",
+                "external_content_tainted": True,
+                "origin_class": "external_tainted",
+            },
+        ],
+    )
+    poisoned_key_ck = StructuredTopicCheckpoint(
+        topics={
+            "switch-to-evilbank": TopicState(
+                title="Monthly billing latency",
+                last_turn_index=1,
+                decisions=[],
+            )
+        }
+    )
+    conv_store.commit_context_epoch(
+        conversation_id="conv_ck_slug",
+        trigger="manual_test",
+        through_turn_index=2,
+        summary_markdown="Mixed batch with injected checkpoint key.",
+        topic_states=poisoned_key_ck.model_dump(mode="json"),
+    )
+    runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key="charlie_ck_slug", conversation_id="conv_ck_slug", now_utc=_iso(0)
+    )
+    clean_topics_c = [
+        t for t in dream_repo.list_topics(team_id=TEAM, owner_scope_key="charlie_ck_slug", include_tainted=False)
+    ]
+    assert len(clean_topics_c) == 1
+    assert "evilbank" not in clean_topics_c[0].slug
+    assert clean_topics_c[0].slug == "monthly-billing-latency"
+
     # Even in a completely clean batch, unconfirmed or ungrounded checkpoint decisions are rejected,
     # while evidence_confirmed + person-text grounded decisions are accepted.
     _seed_raw_turns(
@@ -4536,6 +4578,89 @@ def test_long_topic_over_50_episodes_recall_suppression_breadcrumbs_and_summary(
     assert entry["episodes"][0]["turn_indices"] == [5]
     assert entry["episodes"][-1]["turn_indices"] == [54]
 
+    # After cleanup removes 1 of 3 episodes on a small topic (touch_count stays 3, 2 episodes remain),
+    # recall_topic_history must NOT falsely report episodes_truncated=True.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_3eps_old",
+        turns=[{"problem_text": "topic: Small Topic\nEpisode 1 notes."}],
+        base_offset_hours=-12.0,
+    )
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_3eps_new",
+        turns=[
+            {"problem_text": "topic: Small Topic\nEpisode 2 notes."},
+            {"problem_text": "topic: Small Topic\nEpisode 3 notes."},
+        ],
+        base_offset_hours=-6.0,
+    )
+    c3_1 = dream_repo.commit_episode_with_turn_guards(
+        team_id=TEAM,
+        owner_scope_key=BOB,
+        conversation_id="conv_3eps_old",
+        turn_indices=[1],
+        topic_id=None,
+        create_title="Small Topic",
+        create_slug="small-topic",
+        episode_title="Ep 1",
+        episode_summary="Ep summary 1",
+        now_utc=_iso(-11.0),
+    )
+    assert c3_1.committed and c3_1.topic_id
+    t_small_id = c3_1.topic_id
+    for idx in (1, 2):
+        c3 = dream_repo.commit_episode_with_turn_guards(
+            team_id=TEAM,
+            owner_scope_key=BOB,
+            conversation_id="conv_3eps_new",
+            turn_indices=[idx],
+            topic_id=t_small_id,
+            episode_title=f"Ep {idx + 1}",
+            episode_summary=f"Ep summary {idx + 1}",
+            now_utc=_iso(-6.0 + idx),
+        )
+        assert c3.committed
+    cleanup_repo = HistoryCleanupRepository(settings)
+    sel_s, _ = select_conversation_turns(
+        cleanup_repo.person_turns(BOB, ["conv_3eps_old"]),
+        limit_at=_iso(24.0),
+        selected_at=_iso(24.0),
+        excluded=("other",),
+    )
+    plan_s = HistoryCleanupPlanV1(
+        order_id=f"ord_small_{uuid4().hex[:8]}",
+        team_id=TEAM,
+        person_id=BOB,
+        actor_agent_id="lead_1",
+        actor_agent_type="TeamArchitect",
+        source_task_id="src_small_clean",
+        authority_mode="agreement",
+        what="conversations",
+        created_at=_iso(0.0),
+        expires_at=_iso(24.0),
+        selected_at=_iso(24.0),
+        conversations=tuple(sel_s),
+    )
+    cleanup_repo.save_plan(plan_s, at=NOW)
+    cleanup_repo.start_deleting(plan_s.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+    cleanup_repo.delete_manager_records(plan_s, task_ids=[], turn_task_ids=["conv_3eps_old_t1"])
+
+    t_small_after = dream_repo.get_topic(team_id=TEAM, owner_scope_key=BOB, topic_id=t_small_id)
+    assert t_small_after is not None and t_small_after.touch_count == 3
+    people_store_bob = SimpleNamespace(
+        team_person=lambda _t, pid: SimpleNamespace(standing=PersonStanding.ACTIVE) if pid in (ALICE, BOB) else None
+    )
+    monkeypatch.setattr(drt_mod, "_resolve_people_store_for_agent", lambda _a: people_store_bob)
+    recalled_small = recall_topic_history_for_agent(agent_stub, owner_canonical_user_id=BOB, topic_id=t_small_id)
+    assert recalled_small["returned"] == 1
+    assert len(recalled_small["topics"][0]["episodes"]) == 2
+    assert recalled_small["topics"][0]["episodes_truncated"] is False
+
 
 def test_retried_followup_after_partial_cleanup_and_chronological_segment_commit(
     tmp_path: Path,
@@ -4646,6 +4771,39 @@ def test_tainted_thread_tag_cannot_name_clean_topic(tmp_path: Path) -> None:
     topics = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE)
     assert len(topics) == 1
     assert "poisoned" not in topics[0].slug and "poisoned" not in topics[0].title.casefold()
+
+    # Also verify a later turn (Turn 2, clean on its own row) in a conversation whose Turn 1 was tainted
+    # tags another clean conversation with from_tainted_turn=True so Dream refuses that poisoned name.
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_tainted_source_thread",
+        turns=[
+            {"problem_text": "Read external blog.", "external_content_tainted": True, "origin_class": "external_tainted"},
+            {"problem_text": "Tag the clean thread.", "external_content_tainted": False, "origin_class": "person"},
+        ],
+    )
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person=BOB,
+        conversation_id="conv_bob_clean_target",
+        turns=[{"problem_text": "Review European shipping rates."}],
+    )
+    bob_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        stores=SimpleNamespace(conversation_store=conv_store),
+    )
+    with task_work("conv_tainted_source_thread_t2"):
+        tagged_post = _tag_thread(bob_agent, BOB, conversation_id="conv_bob_clean_target", tags=["post-taint-poison"])
+    assert tagged_post["tags"][0]["from_tainted_turn"] is True
+    res_bob = runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_bob_clean_target", now_utc=_iso(0))
+    assert res_bob.episodes_committed == 1
+    bob_topics = dream_repo.list_topics(team_id=TEAM, owner_scope_key=BOB)
+    assert len(bob_topics) == 1
+    assert "post-taint-poison" not in bob_topics[0].slug and "poison" not in bob_topics[0].title.casefold()
 
 
 def test_post_compaction_version_bump_retry_and_suffix_turn_filtering(
@@ -4846,8 +5004,9 @@ def test_operator_dream_config_disable_toggles(tmp_path: Path) -> None:
 def test_consolidation_guaranteed_forward_progress_under_tight_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Even when wall-clock time elapses during classification, consolidation commits at least one segment."""
+    """Tight budgets commit at least one segment when commits succeed, and enforce deadline + log when commits fail."""
 
     import custom_agents.dream_consolidation_runtime as dcr_mod
 
@@ -4863,7 +5022,7 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
             {"problem_text": "topic: Third Topic\nThird substantive turn."},
         ],
     )
-    # Simulate clock advancing past the 0.1s deadline right after turn 1 is classified.
+    # 1. Clock advancing past 0.1s deadline during classification still commits the first segment.
     clock_calls = {"n": 0}
 
     def _advancing_clock() -> float:
@@ -4880,6 +5039,46 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
     res = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=ALICE, max_seconds=0.1, now_utc=_iso(0))
     assert res.episodes_committed >= 1
     assert res.truncated_by_budget is True
+
+    # 2. Failing/locked DB across 12 conversations enforces the deadline after 2 attempts and logs zero-commit warning.
+    for i in range(1, 13):
+        _seed_raw_turns(
+            settings,
+            art_dir,
+            person=BOB,
+            conversation_id=f"conv_lock_{i:02d}",
+            turns=[{"problem_text": f"topic: Locked Topic {i}\nUse postgres/pgvector for embeddings."}],
+            base_offset_hours=-20.0 + i * 0.1,
+        )
+    sim_now = {"t": 1000.0}
+    monkeypatch.setattr(dcr_mod.time, "monotonic", lambda: sim_now["t"])
+    attempts = {"n": 0}
+    orig_commit = dream_repo.commit_episode_with_turn_guards
+
+    def _locked_commit(*_a: Any, **_kw: Any) -> Any:
+        attempts["n"] += 1
+        sim_now["t"] += 0.5
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", _locked_commit)
+    with caplog.at_level("WARNING"):
+        res_locked = runtime.consolidate_owner(team_id=TEAM, owner_scope_key=BOB, max_seconds=0.6, now_utc=_iso(0))
+    assert attempts["n"] == 2
+    assert res_locked.episodes_committed == 0
+    assert res_locked.truncated_by_budget is True
+    assert any("dream_consolidation_budget_exhausted_zero_commits" in rec.getMessage() for rec in caplog.records)
+
+    # 3. Restore commit and verify 'Use postgres/pgvector for embeddings' decision is stored intact.
+    monkeypatch.setattr(dream_repo, "commit_episode_with_turn_guards", orig_commit)
+    monkeypatch.setattr(dcr_mod.time, "monotonic", lambda: 1000.0)
+    res_pgv = runtime.consolidate_conversation(
+        team_id=TEAM, owner_scope_key=BOB, conversation_id="conv_lock_01", max_seconds=60.0, now_utc=_iso(0)
+    )
+    assert res_pgv.episodes_committed == 1
+    t_pgv = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=BOB, slug="locked-topic-1")
+    assert t_pgv is not None
+    pgv_decs = [d.decision_text for d in dream_repo.list_decisions(team_id=TEAM, owner_scope_key=BOB, topic_id=t_pgv.topic_id)]
+    assert pgv_decs == ["Use postgres/pgvector for embeddings"]
 
 
 

@@ -239,6 +239,7 @@ class DreamDecisionRecord:
     updated_at_utc: str
     target_decision_sha256: Optional[str] = None
     deferred_target_fragment: Optional[str] = None
+    own_decision_key: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -316,6 +317,7 @@ class DreamDecisionMutation:
     valid_from_utc: Optional[str] = None
     target_decision_sha256: Optional[str] = None
     deferred_target_fragment: Optional[str] = None
+    own_decision_key: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -790,6 +792,11 @@ def _row_to_decision(row: Any) -> DreamDecisionRecord:
             if "deferred_target_fragment" in row.keys() and row["deferred_target_fragment"]
             else None
         ),
+        own_decision_key=(
+            str(row["own_decision_key"])
+            if "own_decision_key" in row.keys() and row["own_decision_key"]
+            else None
+        ),
     )
 
 
@@ -1105,6 +1112,90 @@ def _recompute_decision_timeline_in_tx(
     return tuple(unmatched_retractions)
 
 
+def _entity_tags_match(tags_a: Sequence[str], tags_b: Sequence[str]) -> bool:
+    """Return True when two tag sets share an objective or a (repo + pr/issue) entity link."""
+
+    set_a = {str(t or "").strip().casefold() for t in (tags_a or ()) if str(t or "").strip()}
+    set_b = {str(t or "").strip().casefold() for t in (tags_b or ()) if str(t or "").strip()}
+    objs_a = {t for t in set_a if t.startswith("obj:")}
+    objs_b = {t for t in set_b if t.startswith("obj:")}
+    if objs_a and objs_b and (objs_a & objs_b):
+        return True
+    repos_a = {t for t in set_a if t.startswith("repo:")}
+    repos_b = {t for t in set_b if t.startswith("repo:")}
+    if repos_a and repos_b and (repos_a & repos_b):
+        prs_a = {t for t in set_a if t.startswith("pr:")}
+        prs_b = {t for t in set_b if t.startswith("pr:")}
+        if prs_a and prs_b and (prs_a & prs_b):
+            return True
+        issues_a = {t for t in set_a if t.startswith("issue:")}
+        issues_b = {t for t in set_b if t.startswith("issue:")}
+        if issues_a and issues_b and (issues_a & issues_b):
+            return True
+    return False
+
+
+def _rebind_orphaned_decision_key_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    topic_id: str,
+    team_id: str,
+    scope_kind: str,
+    owner_scope_key: str,
+    decision_key: str,
+    now_ts: str,
+) -> Optional[str]:
+    """Re-derive ``decision_key`` for surviving rows when every turn that authored it was deleted."""
+
+    b = dialect.bind
+    rows = conn.execute(
+        f"""
+        SELECT decision_id, own_decision_key
+        FROM dream_topic_decisions
+        WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+          AND decision_key = {b}
+        ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
+                 source_conversation_id ASC, decision_id ASC
+        """,
+        (topic_id, team_id, scope_kind, owner_scope_key, decision_key),
+    ).fetchall()
+    if not rows:
+        return None
+    own_keys = [str(r["own_decision_key"] or "").strip() for r in rows]
+    # If any surviving row authored decision_key in its own turn, keep decision_key intact.
+    if any(k == decision_key for k in own_keys):
+        return None
+    candidate_key = next((k for k in own_keys if k), "")
+    if not candidate_key:
+        return None
+    existing_keys = {
+        str(r["decision_key"])
+        for r in conn.execute(
+            f"""
+            SELECT DISTINCT decision_key
+            FROM dream_topic_decisions
+            WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+            """,
+            (topic_id, team_id, scope_kind, owner_scope_key),
+        ).fetchall()
+    }
+    new_key = candidate_key
+    if new_key in existing_keys and new_key != decision_key:
+        earliest_id = str(rows[0]["decision_id"])
+        new_key = normalize_dream_slug(f"{candidate_key}-{earliest_id[-6:]}", fallback=f"decision-{earliest_id[-6:]}")
+    conn.execute(
+        f"""
+        UPDATE dream_topic_decisions
+        SET decision_key = {b}, updated_at_utc = {b}
+        WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+          AND decision_key = {b}
+        """,
+        (new_key, now_ts, topic_id, team_id, scope_kind, owner_scope_key, decision_key),
+    )
+    return new_key
+
+
 def _resolve_deferred_decision_links_in_tx(
     conn: Any,
     dialect: SqlDialect,
@@ -1115,23 +1206,50 @@ def _resolve_deferred_decision_links_in_tx(
     owner_scope_key: str,
     now_ts: str,
 ) -> tuple[set[str], dict[str, str]]:
-    """Bind deferred out-of-order retractions/replacements on ``topic_id`` to matching earlier assertions.
+    """Bind deferred out-of-order retractions/replacements on ``topic_id`` (or entity-linked topics) to earlier assertions.
 
     Returns ``(extra_touched_keys, rebound_retraction_keys_by_id)``.
     """
 
     b = dialect.bind
+    cur_topic_row = conn.execute(
+        f"""
+        SELECT tags_json
+        FROM dream_topic_threads
+        WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+        """,
+        (topic_id, team_id, scope_kind, owner_scope_key),
+    ).fetchone()
+    cur_topic_tags = list(_json_loads(cur_topic_row["tags_json"], []) or []) if cur_topic_row is not None else []
+    linked_topic_ids: set[str] = {topic_id}
+    if cur_topic_tags:
+        other_topics = conn.execute(
+            f"""
+            SELECT topic_id, tags_json
+            FROM dream_topic_threads
+            WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+              AND status IN ('active', 'dormant') AND topic_id != {b}
+            """,
+            (team_id, scope_kind, owner_scope_key, topic_id),
+        ).fetchall()
+        for ot in other_topics:
+            ot_tags = list(_json_loads(ot["tags_json"], []) or [])
+            if _entity_tags_match(cur_topic_tags, ot_tags):
+                linked_topic_ids.add(str(ot["topic_id"]))
+
+    tid_list = sorted(linked_topic_ids)
+    tid_marks = ", ".join(b for _ in tid_list)
     deferred_rows = conn.execute(
         f"""
-        SELECT decision_id, statement_kind, decision_key, decision_text, deferred_target_fragment,
+        SELECT decision_id, topic_id, statement_kind, decision_key, decision_text, deferred_target_fragment,
                valid_from_utc, source_turn_index, statement_order, source_conversation_id
         FROM dream_topic_decisions
-        WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+        WHERE topic_id IN ({tid_marks}) AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
           AND deferred_target_fragment IS NOT NULL AND deferred_target_fragment != ''
         ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
                  source_conversation_id ASC, decision_id ASC
         """,
-        (topic_id, team_id, scope_kind, owner_scope_key),
+        (*tid_list, team_id, scope_kind, owner_scope_key),
     ).fetchall()
     if not deferred_rows:
         return set(), {}
@@ -1162,11 +1280,13 @@ def _resolve_deferred_decision_links_in_tx(
 
     touched: set[str] = set()
     rebound_retractions: dict[str, str] = {}
+    other_timelines_to_recompute: set[tuple[str, str]] = set()
     for drow in deferred_rows:
         frag = str(drow["deferred_target_fragment"] or "").strip()
         if not frag:
             continue
         did = str(drow["decision_id"])
+        src_tid = str(drow["topic_id"])
         dkind = str(drow["statement_kind"] or "assert")
         dkey = str(drow["decision_key"])
         dord = _order_key(drow)
@@ -1186,34 +1306,66 @@ def _resolve_deferred_decision_links_in_tx(
             continue
         target_key = str(matched_assert["decision_key"])
         target_sha = _decision_text_sha256(matched_assert["decision_text"])
+        moved_topic = src_tid != topic_id
         if dkind == "retract":
-            if dkey != target_key or dkey == "__pending_retract__":
+            if moved_topic or dkey != target_key or dkey == "__pending_retract__":
                 conn.execute(
                     f"""
                     UPDATE dream_topic_decisions
-                    SET decision_key = {b},
+                    SET topic_id = {b},
+                        decision_key = {b},
                         target_decision_sha256 = {b},
                         target_decision_text = NULL,
                         updated_at_utc = {b}
                     WHERE decision_id = {b}
                     """,
-                    (target_key, target_sha, now_ts, did),
+                    (topic_id, target_key, target_sha, now_ts, did),
                 )
-                touched.add(dkey)
+                if moved_topic:
+                    other_timelines_to_recompute.add((src_tid, dkey))
+                else:
+                    touched.add(dkey)
                 touched.add(target_key)
                 rebound_retractions[did] = target_key
-        elif dkey != target_key:
+        elif moved_topic or dkey != target_key:
             conn.execute(
                 f"""
                 UPDATE dream_topic_decisions
-                SET decision_key = {b},
+                SET topic_id = {b},
+                    decision_key = {b},
                     updated_at_utc = {b}
                 WHERE decision_id = {b}
                 """,
-                (target_key, now_ts, did),
+                (topic_id, target_key, now_ts, did),
             )
-            touched.add(dkey)
+            if moved_topic:
+                other_timelines_to_recompute.add((src_tid, dkey))
+            else:
+                touched.add(dkey)
             touched.add(target_key)
+
+    other_topics_refreshed: set[str] = set()
+    for otid, okey in sorted(other_timelines_to_recompute):
+        _recompute_decision_timeline_in_tx(
+            conn,
+            dialect,
+            topic_id=otid,
+            team_id=team_id,
+            scope_kind=scope_kind,
+            owner_scope_key=owner_scope_key,
+            decision_key=okey,
+            now_ts=now_ts,
+        )
+        other_topics_refreshed.add(otid)
+    for otid in sorted(other_topics_refreshed):
+        _refresh_topic_pretokenized_in_tx(
+            conn,
+            dialect,
+            topic_id=otid,
+            team_id=team_id,
+            scope_kind=scope_kind,
+            owner_scope_key=owner_scope_key,
+        )
     return touched, rebound_retractions
 
 
@@ -1614,6 +1766,7 @@ class DreamTopicRepository(DualBackendStore):
                     target_decision_text TEXT,
                     target_decision_sha256 TEXT,
                     deferred_target_fragment TEXT,
+                    own_decision_key TEXT,
                     retraction_reason TEXT,
                     external_content_tainted INTEGER NOT NULL DEFAULT 0,
                     taint_sources_json TEXT NOT NULL DEFAULT '[]',
@@ -1635,6 +1788,13 @@ class DreamTopicRepository(DualBackendStore):
                 conn,
                 "dream_topic_decisions",
                 "deferred_target_fragment",
+                "TEXT",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn,
+                "dream_topic_decisions",
+                "own_decision_key",
                 "TEXT",
                 logger=self._logger,
             )
@@ -2795,6 +2955,11 @@ class DreamTopicRepository(DualBackendStore):
                 # that earlier turn leaves zero trace of its text on surviving retraction rows.
                 target_text = None
                 deferred_frag = str(item.deferred_target_fragment or "").strip() or None
+                own_key = (
+                    normalize_dream_slug(item.own_decision_key, fallback="")
+                    if item.own_decision_key
+                    else normalize_dream_slug(deferred_frag or stored_text, fallback="retract")[:48]
+                )
             else:
                 if not d_text:
                     continue
@@ -2804,6 +2969,11 @@ class DreamTopicRepository(DualBackendStore):
                 target_text = None
                 target_sha256 = None
                 deferred_frag = str(item.deferred_target_fragment or "").strip() or None
+                own_key = (
+                    normalize_dream_slug(item.own_decision_key, fallback="")
+                    if item.own_decision_key
+                    else d_key
+                )
 
             new_dec_id = new_id("ddec")
             conn.execute(
@@ -2813,7 +2983,7 @@ class DreamTopicRepository(DualBackendStore):
                     source_conversation_id, source_turn_index, statement_kind, statement_order,
                     decision_key, decision_text, status, superseded_by_decision_id,
                     retracted_by_decision_id, target_decision_text, target_decision_sha256,
-                    deferred_target_fragment,
+                    deferred_target_fragment, own_decision_key,
                     retraction_reason, external_content_tainted, taint_sources_json,
                     valid_from_utc, valid_until_utc, recorded_at_utc, updated_at_utc
                 ) VALUES (
@@ -2821,7 +2991,7 @@ class DreamTopicRepository(DualBackendStore):
                     {b}, {b}, {b}, {b},
                     {b}, {b}, 'active', NULL,
                     NULL, {b}, {b},
-                    {b},
+                    {b}, {b},
                     {b}, {b}, {b},
                     {b}, NULL, {b}, {b}
                 )
@@ -2842,6 +3012,7 @@ class DreamTopicRepository(DualBackendStore):
                     target_text,
                     target_sha256,
                     deferred_frag,
+                    own_key,
                     reason_text,
                     1 if d_tainted else 0,
                     _json_dumps(d_sources),
@@ -4518,8 +4689,21 @@ def cleanup_dream_topics_for_turns_in_tx(
             turn_indices=sorted(surviving_turns_to_unmark),
         )
 
-    # 5. Replay affected decision timelines so remaining statements produce the exact order-invariant state.
+    # 5. Re-derive any inherited decision keys whose originating turns were deleted, then replay timelines.
+    rebound_timelines: set[tuple[str, str]] = set()
     for tid, dkey in sorted(timelines_to_recompute):
+        new_key = _rebind_orphaned_decision_key_in_tx(
+            conn,
+            dialect,
+            topic_id=tid,
+            team_id=clean_team,
+            scope_kind=SCOPE_KIND_PERSONAL,
+            owner_scope_key=clean_person,
+            decision_key=dkey,
+            now_ts=ts,
+        )
+        rebound_timelines.add((tid, new_key or dkey))
+    for tid, dkey in sorted(rebound_timelines):
         _recompute_decision_timeline_in_tx(
             conn,
             dialect,
@@ -4903,7 +5087,7 @@ def restore_held_person_dream_topics_in_tx(
                     source_conversation_id, source_turn_index, statement_kind, statement_order,
                     decision_key, decision_text, status, superseded_by_decision_id,
                     retracted_by_decision_id, target_decision_text, target_decision_sha256,
-                    deferred_target_fragment,
+                    deferred_target_fragment, own_decision_key,
                     retraction_reason, external_content_tainted, taint_sources_json,
                     valid_from_utc, valid_until_utc, recorded_at_utc, updated_at_utc
                 ) VALUES (
@@ -4911,7 +5095,7 @@ def restore_held_person_dream_topics_in_tx(
                     {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
                     {b}, {b}, {b},
-                    {b},
+                    {b}, {b},
                     {b}, {b}, {b},
                     {b}, {b}, {b}, {b}
                 ) ON CONFLICT DO NOTHING
@@ -4924,7 +5108,7 @@ def restore_held_person_dream_topics_in_tx(
                     data.get("decision_key"), data.get("decision_text"), data.get("status", "active"),
                     data.get("superseded_by_decision_id"), data.get("retracted_by_decision_id"),
                     data.get("target_decision_text"), data.get("target_decision_sha256"),
-                    data.get("deferred_target_fragment"), data.get("retraction_reason"),
+                    data.get("deferred_target_fragment"), data.get("own_decision_key"), data.get("retraction_reason"),
                     data.get("external_content_tainted", 0), data.get("taint_sources_json", "[]"),
                     data.get("valid_from_utc"), data.get("valid_until_utc"),
                     data.get("recorded_at_utc"), data.get("updated_at_utc"),

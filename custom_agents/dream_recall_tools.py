@@ -460,7 +460,7 @@ def _render_topic_history_entry(
         order_by="newest",
         scope_kind=SCOPE_KIND_PERSONAL,
     )
-    episodes_truncated = len(raw_episodes) > 50 or int(topic.touch_count or 0) > min(len(raw_episodes), 50)
+    episodes_truncated = len(raw_episodes) > 50
     episodes = list(reversed(raw_episodes[:50]))
     since_raw = str(changed_since or "").strip() or str(topic.last_active_at_utc or "").strip()
     since_dt = _parse_iso_utc(since_raw)

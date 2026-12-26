@@ -719,6 +719,23 @@ class ConversationStore:
             limit=limit,
         )
 
+    def has_older_unconsolidated_dream_turn(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        before_created_at: str = "",
+        current_conversation_id: Optional[str] = None,
+        current_turn_index: int = 0,
+    ) -> bool:
+        return self._repository.has_older_unconsolidated_dream_turn(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            before_created_at=before_created_at,
+            current_conversation_id=current_conversation_id,
+            current_turn_index=current_turn_index,
+        )
+
     def offload_large_text(
         self,
         *,

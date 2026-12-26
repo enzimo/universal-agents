@@ -910,6 +910,16 @@ class ConversationRepository(Protocol):
         limit: int = 40,
     ) -> list[dict[str, Any]]: ...
 
+    def has_older_unconsolidated_dream_turn(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        before_created_at: str = "",
+        current_conversation_id: Optional[str] = None,
+        current_turn_index: int = 0,
+    ) -> bool: ...
+
     def stored_text_bytes_by_owner(self) -> dict[str, int]: ...
 
     def conversation_owners(self) -> dict[str, str]: ...
@@ -2937,6 +2947,76 @@ class _RelationalConversationRepository:
                 (*params, safe_limit),
             ).fetchall()
         return [self._row_to_turn(row) for row in rows]
+
+    def has_older_unconsolidated_dream_turn(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        before_created_at: str = "",
+        current_conversation_id: Optional[str] = None,
+        current_turn_index: int = 0,
+    ) -> bool:
+        """Return True when any earlier non-failed unconsolidated turn exists (including unfinished or same-thread turns)."""
+
+        owner = str(owner_canonical_user_id or "").strip()
+        clean_ts = str(before_created_at or "").strip()
+        clean_cid = str(current_conversation_id or "").strip()
+        cur_idx = int(current_turn_index or 0)
+        if not owner or (not clean_ts and not (clean_cid and cur_idx > 1)):
+            return False
+        b = self._dialect.bind
+        where_parts = [
+            f"ctl.owner_canonical_user_id = {b}",
+            f"ct.owner_canonical_user_id = {b}",
+            "ctl.dream_consolidated_at_utc IS NULL",
+            "COALESCE(ctl.task_status, '') NOT IN ('failed', 'cancelled')",
+            f"NOT (COALESCE(ctl.conversation_id, '') LIKE {b})",
+            f"(ct.owner_named_agent_type IS NULL OR ct.owner_named_agent_type = '' OR ct.owner_named_agent_type = {b})",
+            f"(ctl.owner_named_agent_type IS NULL OR ctl.owner_named_agent_type = '' OR ctl.owner_named_agent_type = {b})",
+            f"COALESCE(ctl.delivery_mode, '') != {b}",
+            f"NOT (COALESCE(ctl.problem_text, '') LIKE {b})",
+            "(ctl.requester_type IS NULL OR ctl.requester_type = '' OR ctl.requester_type = 'user_req')",
+        ]
+        params: list[Any] = [
+            owner,
+            owner,
+            f"{WORKER_CONVERSATION_PREFIX}%",
+            TEAM_LEAD_AGENT_TYPE,
+            TEAM_LEAD_AGENT_TYPE,
+            MEMORY_REVIEW_DELIVERY_MODE,
+            f"{MEMORY_REVIEW_PROMPT_PREFIX}%",
+        ]
+        if team_id:
+            where_parts.append(f"ct.team_id = {b}")
+            params.append(str(team_id).strip())
+        sys_modes = tuple(sorted(SYSTEM_AUTOMATION_DELIVERY_MODES))
+        if sys_modes:
+            marks = ", ".join(b for _ in sys_modes)
+            where_parts.append(f"COALESCE(ctl.delivery_mode, '') NOT IN ({marks})")
+            params.extend(sys_modes)
+
+        order_predicates: list[str] = []
+        if clean_ts:
+            order_predicates.append(f"ctl.created_at < {b}")
+            params.append(clean_ts)
+        if clean_cid and cur_idx > 1:
+            order_predicates.append(f"(ctl.conversation_id = {b} AND ctl.turn_index < {b})")
+            params.extend([clean_cid, cur_idx])
+        where_parts.append("(" + " OR ".join(order_predicates) + ")")
+        where_sql = " AND ".join(where_parts)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT 1
+                FROM conversation_task_links ctl
+                INNER JOIN conversation_threads ct ON ct.conversation_id = ctl.conversation_id
+                WHERE {where_sql}
+                LIMIT 1
+                """,
+                tuple(params),
+            ).fetchone()
+        return row is not None
 
     def mark_turns_memory_review_failed(
         self,

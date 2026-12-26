@@ -2889,11 +2889,130 @@ def test_deleted_origin_conversation_leaves_zero_inherited_title_or_retraction_t
             rebuilt_q.summary_text,
             rebuilt_q.pretokenized_text,
             *(f"{e.episode_title} {e.episode_summary}" for e in eps_q),
-            *(f"{d.decision_text} {d.target_decision_text or ''} {d.retraction_reason or ''}" for d in decs_q),
+            *(f"{d.decision_key} {d.decision_text} {d.target_decision_text or ''} {d.retraction_reason or ''}" for d in decs_q),
         ]
     ).casefold()
     assert "quartz" not in blob_q
     assert "nickelvendor" not in blob_q
+
+    # 3. Replacement and drop cases in BOTH consolidation orders where decision_key words ('divorce-settlement-payments')
+    # appear ONLY in the deleted first conversation -> zero trace survives in decision_key, decision_text, or pretokenized_text.
+    for order_mode in ("in_order", "newer_first"):
+        for kind_mode, followup_text in (
+            ("replace", "topic: Vendor Work\nUse Adyen instead of Stripe."),
+            ("drop", "topic: Vendor Work\nLet's drop Stripe."),
+        ):
+            person = f"alice_{order_mode}_{kind_mode}"
+            cid_1 = f"conv_delkey_1_{order_mode}_{kind_mode}"
+            cid_2 = f"conv_delkey_2_{order_mode}_{kind_mode}"
+
+            def _seed_for(owner_id: str, cid: str, text: str, off_h: float) -> list[str]:
+                conv_repo.ensure_thread(
+                    conversation_id=cid,
+                    team_id=TEAM,
+                    owner_agent_id="lead_1",
+                    owner_agent_name="TeamArchitect",
+                    owner_named_agent_type="TeamArchitect",
+                    requester_name=owner_id,
+                    requester_id=owner_id,
+                    root_task_id=f"{cid}_t1",
+                    subject_preview=text[:40],
+                    owner_canonical_user_id=owner_id,
+                )
+                tid_one = f"{cid}_t1"
+                conv_repo.append_turn(
+                    conversation_id=cid,
+                    task_id=tid_one,
+                    followup_to_task_id=None,
+                    owner_agent_id="lead_1",
+                    owner_named_agent_type="TeamArchitect",
+                    requester_name=owner_id,
+                    requester_id=owner_id,
+                    requester_type="user_req",
+                    correlation_id=f"corr_{tid_one}",
+                    problem_text=text,
+                    task_status="completed",
+                    owner_canonical_user_id=owner_id,
+                )
+                conv_repo.update_turn_completion(
+                    task_id=tid_one,
+                    task_status="completed",
+                    final_answer_text="Done.",
+                    turn_summary_text="Done.",
+                    external_content_tainted=False,
+                    origin_class="person",
+                )
+                ts_val = _iso(off_h)
+                with conv_repo._write() as conn:
+                    b = conv_repo._dialect.bind
+                    conn.execute(
+                        f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                        (ts_val, ts_val, tid_one),
+                    )
+                    conn.commit()
+                return [tid_one]
+
+            del_tids = _seed_for(
+                person,
+                cid_1,
+                "topic: Vendor Work\nUse Stripe for divorce settlement payments.",
+                -30.0,
+            )
+            _seed_for(person, cid_2, followup_text, -10.0)
+            if order_mode == "in_order":
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=person, conversation_id=cid_1, now_utc=_iso(-25.0))
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=person, conversation_id=cid_2, now_utc=_iso(-5.0))
+            else:
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=person, conversation_id=cid_2, now_utc=_iso(-5.0))
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=person, conversation_id=cid_1, now_utc=_iso(-2.0))
+
+            t_vendor = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=person, slug="vendor-work")
+            assert t_vendor is not None
+            sel_v, _ = select_conversation_turns(
+                cleanup_repo.person_turns(person, [cid_1]),
+                limit_at=_iso(24.0),
+                selected_at=_iso(24.0),
+                excluded=("other",),
+            )
+            plan_v = HistoryCleanupPlanV1(
+                order_id=f"ord_v_{uuid4().hex[:8]}",
+                team_id=TEAM,
+                person_id=person,
+                actor_agent_id="lead_1",
+                actor_agent_type="TeamArchitect",
+                source_task_id=f"src_{cid_1}",
+                authority_mode="agreement",
+                what="conversations",
+                created_at=_iso(0.0),
+                expires_at=_iso(24.0),
+                selected_at=_iso(24.0),
+                conversations=tuple(sel_v),
+            )
+            cleanup_repo.save_plan(plan_v, at=NOW)
+            cleanup_repo.start_deleting(plan_v.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+            cleanup_repo.delete_manager_records(plan_v, task_ids=[], turn_task_ids=del_tids)
+
+            t_after = repo.get_topic(team_id=TEAM, owner_scope_key=person, topic_id=t_vendor.topic_id)
+            assert t_after is not None
+            decs_v = repo.list_decisions(team_id=TEAM, owner_scope_key=person, topic_id=t_vendor.topic_id)
+            eps_v = repo.list_episodes(team_id=TEAM, owner_scope_key=person, topic_id=t_vendor.topic_id)
+            full_blob = " ".join(
+                [
+                    t_after.title,
+                    t_after.slug,
+                    t_after.summary_text,
+                    t_after.pretokenized_text,
+                    *(f"{e.episode_title} {e.episode_summary}" for e in eps_v),
+                    *(f"{d.decision_key} {d.decision_text} {d.target_decision_text or ''} {d.retraction_reason or ''}" for d in decs_v),
+                ]
+            ).casefold()
+            assert "divorce" not in full_blob
+            assert "settlement" not in full_blob
+            assert "payments" not in full_blob
+            if kind_mode == "replace":
+                active_v = [d for d in decs_v if d.statement_kind == "assert" and d.status == "active"]
+                assert [d.decision_text for d in active_v] == ["Use Adyen"]
+                assert [d.decision_key for d in active_v] == ["adyen"]
 
 
 def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_and_postgres(
@@ -3017,6 +3136,100 @@ def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_a
     )
     assert [d.decision_text for d in inv_decs if d.status == "active"] == ["Use Adyen"]
     assert [d.decision_text for d in inv_decs if d.status == "superseded"] == ["Use Stripe for billing"]
+
+    # 4. Unfinished older task: Conv 1 is still 'running' when Conv 2 ('Let's drop Postgres') consolidates;
+    # once Conv 1 later completes and consolidates, Postgres is cleanly retracted!
+    owner_unfin = "charlie_unfinished"
+    conv_repo.ensure_thread(
+        conversation_id="conv_unfin_old",
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=owner_unfin,
+        requester_id=owner_unfin,
+        root_task_id="conv_unfin_old_t1",
+        subject_preview="Storage Engine",
+        owner_canonical_user_id=owner_unfin,
+    )
+    conv_repo.append_turn(
+        conversation_id="conv_unfin_old",
+        task_id="conv_unfin_old_t1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=owner_unfin,
+        requester_id=owner_unfin,
+        requester_type="user_req",
+        correlation_id="corr_unfin_old_t1",
+        problem_text="topic: Storage Engine\nWe decided to use Postgres for storage.",
+        task_status="running",
+        owner_canonical_user_id=owner_unfin,
+    )
+    with conv_repo._write() as conn:
+        b = conv_repo._dialect.bind
+        conn.execute(
+            f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+            (_iso(-30.0), _iso(-30.0), "conv_unfin_old_t1"),
+        )
+        conn.commit()
+    _seed_one(owner_unfin, "conv_unfin_new", "topic: Storage Engine\nLet's drop Postgres.", -10.0)
+    assert (
+        runtime.consolidate_conversation(
+            team_id=TEAM, owner_scope_key=owner_unfin, conversation_id="conv_unfin_new", now_utc=_iso(-5.0)
+        ).episodes_committed
+        == 1
+    )
+    # Now the older running task completes and consolidates.
+    conv_repo.update_turn_completion(
+        task_id="conv_unfin_old_t1",
+        task_status="completed",
+        final_answer_text="Done.",
+        turn_summary_text="Done.",
+        external_content_tainted=False,
+        origin_class="person",
+    )
+    assert (
+        runtime.consolidate_conversation(
+            team_id=TEAM, owner_scope_key=owner_unfin, conversation_id="conv_unfin_old", now_utc=_iso(-1.0)
+        ).episodes_committed
+        == 1
+    )
+    t_stor = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_unfin, slug="storage-engine")
+    assert t_stor is not None
+    stor_decs = repo.list_decisions(
+        team_id=TEAM, owner_scope_key=owner_unfin, topic_id=t_stor.topic_id, statement_kinds=("assert",)
+    )
+    assert [d.decision_text for d in stor_decs if d.status == "active"] == []
+    assert [d.decision_text for d in stor_decs if d.status == "retracted"] == ["Use Postgres for storage"]
+
+    # 5. Cross-topic entity-linked deferred cancellation: Conv 1 has heading + obj:obj_bill,
+    # Conv 2 has only 'Let's drop Stripe.' + obj:obj_bill; BOTH orders leave Stripe retracted!
+    for mode in ("in_order", "newer_first"):
+        owner_tag = f"dana_obj_{mode}"
+        c_old = f"conv_obj_old_{mode}"
+        c_new = f"conv_obj_new_{mode}"
+        _seed_one(owner_tag, c_old, "topic: Billing Engine\nWe decided to use Stripe for payments.", -30.0)
+        _seed_one(owner_tag, c_new, "Let's drop Stripe.", -10.0)
+        conv_repo.tag_turn(
+            conversation_id=c_old, turn_index=1, tag="obj:obj_bill", team_id=TEAM, canonical_user_id=owner_tag, tag_kind="structural"
+        )
+        conv_repo.tag_turn(
+            conversation_id=c_new, turn_index=1, tag="obj:obj_bill", team_id=TEAM, canonical_user_id=owner_tag, tag_kind="structural"
+        )
+        if mode == "in_order":
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_tag, conversation_id=c_old, now_utc=_iso(-20.0))
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_tag, conversation_id=c_new, now_utc=_iso(-5.0))
+        else:
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_tag, conversation_id=c_new, now_utc=_iso(-5.0))
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_tag, conversation_id=c_old, now_utc=_iso(-1.0))
+        t_obj = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_tag, slug="billing-engine")
+        assert t_obj is not None
+        obj_decs = repo.list_decisions(
+            team_id=TEAM, owner_scope_key=owner_tag, topic_id=t_obj.topic_id, statement_kinds=("assert",)
+        )
+        assert [d.decision_text for d in obj_decs if d.status == "active"] == []
+        assert [d.decision_text for d in obj_decs if d.status == "retracted"] == ["Use Stripe for payments"]
 
 
 def test_newest_kept_caps_over_500_topics_and_snapshot_read_on_sqlite_and_postgres(

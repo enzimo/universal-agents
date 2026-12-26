@@ -1332,7 +1332,7 @@ def test_non_latin_ranking_mixed_embedding_fallback_and_decision_score_restorati
 
 
 def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensitive_ids() -> None:
-    """Common credential formats, localized labels, SSNs, and card numbers are redacted without harming normal prose."""
+    """Common credential formats, localized separator & sentence labels, SSNs, and cards are redacted without harming prose."""
 
     from custom_agents.dream_cue_learning import redact_dream_text
 
@@ -1348,6 +1348,15 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         ("mot de passe: secret42", "secret42"),
         ("密码：mima8899", "mima8899"),
         ("비밀번호: secret77", "secret77"),
+        ("Mein Passwort ist geheim123", "geheim123"),
+        ("La contraseña es perro99", "perro99"),
+        ("A senha é gato77", "gato77"),
+        ("Le mot de passe est secret42", "secret42"),
+        ("Мой пароль это тайна99", "тайна99"),
+        ("我的密码是 hunter2abc", "hunter2abc"),
+        ("密码是hunter2abc", "hunter2abc"),
+        ("パスワードは secret99", "secret99"),
+        ("비밀번호는 secret77", "secret77"),
         ("Customer SSN is 123-45-6789 on file", "123-45-6789"),
         ("Test card 4111-1111-1111-1111 declined", "4111-1111-1111-1111"),
     ]
@@ -1355,10 +1364,18 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         redacted = redact_dream_text(raw)
         assert secret not in redacted, f"Expected {secret!r} redacted from {raw!r}, got {redacted!r}"
         assert "[REDACTED]" in redacted
+        cues = {c.cue_word for c in harvest_word_cues(raw, source_conversation_id="conv_red", source_turn_index=1)}
+        assert secret.casefold() not in cues, f"Cue harvester leaked {secret!r} from {raw!r}: {cues!r}"
 
-    # Benign prose and ordinary slash pairs remain intact.
-    benign = "Coordinate admin/ops and admin/user permissions for nginx/envoy rollout."
-    assert redact_dream_text(benign) == benign
+    # Benign prose, database/tech slash pairs, and Spanish 'Palabra clave' remain intact.
+    benign_cases = [
+        "Coordinate admin/ops and admin/user permissions for nginx/envoy rollout.",
+        "Use postgres/pgvector for embeddings and compare postgres/redis, postgres/mysql, mysql/mariadb, redis/valkey.",
+        "Check root/child hierarchy and admin/manager role on the admin/billing page.",
+        "Palabra clave: presupuesto anual",
+    ]
+    for benign in benign_cases:
+        assert redact_dream_text(benign) == benign
 
 
 def test_ranker_cache_guards_against_stale_cold_load_overwrite(tmp_path: Path) -> None:

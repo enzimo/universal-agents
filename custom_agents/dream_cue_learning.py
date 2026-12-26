@@ -57,8 +57,16 @@ _IDENT_RUN_RE = re.compile(
     r"[A-Za-z0-9_\u00C0-\u024F\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF-]*"
 )
 _USER_SLASH_PASS_RE = re.compile(
-    r"(?i)(?<![/\w])(admin|root|administrator|superuser|login|user|username|postgres|mysql|redis)"
+    r"(?i)(?<![/\w])(admin|root|administrator|superuser|login|user|username)"
     r"[ \t]*/[ \t]*([^\s,;)\]}\"'`]+)"
+)
+_LOGIN_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:log\s*in|login|sign\s*in|connect|connecting|auth|authenticate|credentials?|creds?|ssh|sudo|basic\s+auth|username/password|user/pass)\b"
+)
+_CJK_SECRET_LABEL_RE = re.compile(
+    r"(密码|口令|密钥|パスワード|비밀번호)[ \t]*"
+    r"(?:(?:是|为|は|です|는|은|입니다|=>|->|:=|[:=>：])[ \t]*)"
+    r"(?:`[^`\n]+`|\"[^\"\n]+\"|'[^'\n]+'|[^\s,;)\]}\"'`]+)"
 )
 _SAFE_SLASH_RIGHT_WORDS = frozenset(
     {
@@ -118,9 +126,14 @@ _SAFE_SLASH_RIGHT_WORDS = frozenset(
         "data",
         "logs",
         "auth",
+        "child",
+        "parent",
+        "manager",
+        "billing",
+        "page",
     }
 )
-_STRONG_SLASH_ACCOUNTS = frozenset({"admin", "root", "administrator", "superuser", "postgres", "mysql", "redis"})
+_STRONG_SLASH_ACCOUNTS = frozenset({"admin", "root", "administrator", "superuser"})
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _CURL_USER_CRED_RE = re.compile(
     r"(?i)(--user|-u)[ \t]+(?:(['\"])[^'\":\n]+:[^'\"\n]+\2|[^\s:'\"]+:[^\s'\"]+)"
@@ -143,8 +156,8 @@ _COPULA_RE = re.compile(
     r"(?i)^(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
     r"[ \t]+(?:(?:is|was|are|were)[ \t]+now|(?:(?:is|was|are|were)[ \t]+)?changed[ \t]+to|"
     r"(?:(?:is|was|are|were)[ \t]+)?set[ \t]+to|(?:(?:is|was|are|were)[ \t]+)?updated[ \t]+to|"
-    r"should[ \t]+be|will[ \t]+be|must[ \t]+be|is|was|are|were|equals)"
-    r"(?:[ \t]*[:=])?[ \t]*"
+    r"should[ \t]+be|will[ \t]+be|must[ \t]+be|equals|lautet|était|etait|were|was|are|war|era|ist|est|это|is|es|é)"
+    r"(?:[ \t]*[:=][ \t]*|[ \t]+)"
 )
 _SEP_AFTER_LABEL_RE = re.compile(
     r"(?i)^['\"`*]{0,2}(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
@@ -312,6 +325,15 @@ _DIRECT_ADJ_IGNORE_WORDS = frozenset(
         "with",
         "from",
         "and",
+        "ist",
+        "war",
+        "es",
+        "era",
+        "é",
+        "est",
+        "était",
+        "etait",
+        "это",
         "or",
         "not",
         "the",
@@ -727,6 +749,14 @@ def _redact_secret_labels_on_line(line: str) -> tuple[str, bool]:
                     label_text = f"{label_text} {nxt.group(0)}"
                     consumed_next = True
 
+        # Skip Spanish 'palabra clave' / 'palabras clave' ('keyword', not a credential).
+        if label_text.casefold() == "clave" and i > 0:
+            prev_m = matches[i - 1]
+            prev_between = line[prev_m.end() : label_start]
+            if prev_between and prev_between.isspace() and prev_m.group(0).casefold() in {"palabra", "palabras"}:
+                i += 1
+                continue
+
         # Skip long unbroken runs (> 128 chars) as labels; standalone chunk check handles them in O(1).
         if len(label_text) > 128 or not is_secret_key_name(label_text):
             i += 1
@@ -896,11 +926,18 @@ def _line_has_secret_label(line: str) -> bool:
         return True
     if "PRIVATE KEY-----" in line or _AUTH_HEADER_RE.search(line) or _BEARER_VALUE_RE.search(line):
         return True
-    if _USER_SLASH_PASS_RE.sub(_redact_user_slash_pass_match, line) != line:
+    if _CJK_SECRET_LABEL_RE.search(line):
+        return True
+    if _redact_user_slash_pass_on_line(line) != line:
         return True
     matches = list(_IDENT_RUN_RE.finditer(line))
     for i, m in enumerate(matches):
         w = m.group(0)
+        if w.casefold() == "clave" and i > 0:
+            prev_m = matches[i - 1]
+            prev_between = line[prev_m.end() : m.start()]
+            if prev_between and prev_between.isspace() and prev_m.group(0).casefold() in {"palabra", "palabras"}:
+                continue
         if len(w) <= 128 and is_secret_key_name(w):
             # Only treat as secret context when accompanied by a separator, copula (singular), quote, tag, or value.
             rest = line[m.end() :]
@@ -936,24 +973,29 @@ def _line_has_secret_label(line: str) -> bool:
     return False
 
 
-def _redact_user_slash_pass_match(match: re.Match[str]) -> str:
-    acct = match.group(1).casefold()
-    rhs = match.group(2)
-    rhs_clean = rhs.strip(".,;:!?*`")
-    rhs_low = rhs_clean.casefold()
-    if not rhs_clean or rhs_clean == "[REDACTED]" or rhs_low in _SAFE_SLASH_RIGHT_WORDS:
+def _redact_user_slash_pass_on_line(line: str) -> str:
+    has_login_ctx = bool(_LOGIN_CONTEXT_RE.search(line))
+
+    def _sub(match: re.Match[str]) -> str:
+        acct = match.group(1).casefold()
+        rhs = match.group(2)
+        rhs_clean = rhs.strip(".,;:!?*`")
+        rhs_low = rhs_clean.casefold()
+        if not rhs_clean or rhs_clean == "[REDACTED]" or rhs_low in _SAFE_SLASH_RIGHT_WORDS:
+            return match.group(0)
+        looks_like_cred = (
+            any(ch.isdigit() for ch in rhs_clean)
+            or any(not ch.isalnum() for ch in rhs_clean)
+            or is_secret_key_name(rhs_clean)
+            or _is_secret_or_random_chunk(rhs_clean)
+        )
+        if looks_like_cred:
+            return f"{match.group(1)}/[REDACTED]"
+        if acct in _STRONG_SLASH_ACCOUNTS and has_login_ctx:
+            return f"{match.group(1)}/[REDACTED]"
         return match.group(0)
-    if acct in _STRONG_SLASH_ACCOUNTS:
-        return f"{match.group(1)}/[REDACTED]"
-    # For 'user/...' or 'login/...', redact when rhs looks like a credential or contains a digit/symbol/secret word.
-    if (
-        any(ch.isdigit() for ch in rhs_clean)
-        or any(not ch.isalnum() for ch in rhs_clean)
-        or is_secret_key_name(rhs_clean)
-        or _is_secret_or_random_chunk(rhs_clean)
-    ):
-        return f"{match.group(1)}/[REDACTED]"
-    return match.group(0)
+
+    return _USER_SLASH_PASS_RE.sub(_sub, line)
 
 
 def redact_dream_text(text: str) -> str:
@@ -997,8 +1039,9 @@ def redact_dream_text(text: str) -> str:
         # Step A: URI userinfo passwords (handles empty user and '/' inside passwords).
         if "://" in line and "@" in line:
             line = " ".join(_redact_uri_token(tok) for tok in line.split())
-        # Step B: Single linear label pass on the line, plus inline 'admin/secret' credentials.
-        line = _USER_SLASH_PASS_RE.sub(_redact_user_slash_pass_match, line)
+        # Step B: Inline CJK/Japanese/Korean secret labels, slash credentials, and single linear label pass.
+        line = _CJK_SECRET_LABEL_RE.sub("[REDACTED]", line)
+        line = _redact_user_slash_pass_on_line(line)
         line, next_carry = _redact_secret_labels_on_line(line)
         carry_secret_next_line = next_carry
         # Step C: Apply system redact_text and knowledge SensitiveContentRules (SSNs, cards, IBANs, tokens).
