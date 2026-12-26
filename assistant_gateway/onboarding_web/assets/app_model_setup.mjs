@@ -1,3 +1,20 @@
+const TEAM_ID_MAX_LENGTH = 24;
+const TEAM_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+export function validateTeamIdInput(value) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (trimmed.length > TEAM_ID_MAX_LENGTH) {
+    return "Team ID is " + trimmed.length + " characters long; it must be at most " + TEAM_ID_MAX_LENGTH + " characters.";
+  }
+  if (!TEAM_ID_PATTERN.test(trimmed)) {
+    return "Team ID must start with a letter or digit and use only letters, digits, '-' and '_'.";
+  }
+  return "";
+}
+
 /** Existing app model_setup view behavior with explicit state and callback dependencies. */
 export function createModelSetup({ model_setupState, sharedState, operations, lifecycle, requestClient }) {
 function providerEnvVar(providerLabel) {
@@ -622,11 +639,35 @@ function renderRuntime() {
     teamInput.type = "text";
     teamInput.className = "input";
     teamInput.value = sharedState.state.runtimeTeamId || operations.composedTeamId();
+    var teamField = renderRuntimeField("Team id", teamInput);
+    var teamError = document.createElement("p");
+    teamError.id = "runtime-team-id-error";
+    teamError.className = "field-error";
+    teamError.setAttribute("role", "alert");
+    teamError.hidden = true;
+    teamField.appendChild(teamError);
+
+    function syncTeamIdValidation() {
+      var problem = validateTeamIdInput(teamInput.value);
+      teamField.classList.toggle("is-invalid", Boolean(problem));
+      teamError.textContent = problem;
+      teamError.hidden = !problem;
+      if (problem) {
+        teamInput.setAttribute("aria-invalid", "true");
+        teamInput.setAttribute("aria-describedby", teamError.id);
+      } else {
+        teamInput.removeAttribute("aria-invalid");
+        teamInput.removeAttribute("aria-describedby");
+      }
+    }
+
     lifecycle.listen(teamInput, "input", function () {
       sharedState.state.runtimeTeamId = teamInput.value;
       window.localStorage.setItem("ua.preview.runtime.team.id", sharedState.state.runtimeTeamId);
+      syncTeamIdValidation();
     });
-    identityGrid.appendChild(renderRuntimeField("Team id", teamInput));
+    syncTeamIdValidation();
+    identityGrid.appendChild(teamField);
 
     var timezoneSelect = document.createElement("select");
     timezoneSelect.id = "runtime-timezone";
@@ -806,14 +847,6 @@ function renderRuntime() {
 
     var actionRow = document.createElement("div");
     actionRow.className = "runtime-actions";
-    if (sharedState.state.runtimeProvider === "OpenAI") {
-      var loginButton = document.createElement("button");
-      loginButton.className = "button runtime-secondary";
-      loginButton.type = "button";
-      loginButton.disabled = true;
-      loginButton.textContent = "Login via OpenAI";
-      actionRow.appendChild(loginButton);
-    }
     var testButton = document.createElement("button");
     testButton.className = "button primary";
     testButton.type = "button";
@@ -828,10 +861,7 @@ function renderRuntime() {
       sharedState.state.runtimeTestStatus = "Testing connection...";
       sharedState.state.runtimeTestStatusKind = "pending";
       var connectionUnderTest = runtimeConnectionSignature();
-      status.textContent = sharedState.state.runtimeTestStatus;
-      status.className = runtimeStatusClassName();
-      updateTestButton();
-      updateRuntimeNavigation();
+      syncRuntimeStatus();
       requestClient.fetch("/api/provider-test", {
         method: "POST",
         headers: {
@@ -900,6 +930,7 @@ function renderRuntime() {
     var status = document.createElement("p");
     status.className = runtimeStatusClassName();
     status.textContent = runtimeStatusText();
+    syncStatusRole();
     stack.appendChild(status);
 
     var noteText = "Once you are comfortable interacting with your team, you can configure additional providers and failover options in the generated instance configuration file.";
@@ -910,6 +941,16 @@ function renderRuntime() {
     stack.appendChild(note);
     stack.appendChild(renderRuntimeAdvanced());
 
+    function syncStatusRole() {
+      var isError = sharedState.state.runtimeTestStatusKind === "error";
+      status.setAttribute("role", isError ? "alert" : "status");
+      if (isError) {
+        status.removeAttribute("aria-live");
+      } else {
+        status.setAttribute("aria-live", "polite");
+      }
+    }
+
     function invalidateVisibleRuntimeTest() {
       invalidateRuntimeTest();
       syncRuntimeStatus();
@@ -918,6 +959,7 @@ function renderRuntime() {
     function syncRuntimeStatus() {
       status.className = runtimeStatusClassName();
       status.textContent = runtimeStatusText();
+      syncStatusRole();
       note.hidden = !sharedState.state.runtimeTestSucceeded;
       updateTestButton();
       updateRuntimeNavigation();
@@ -925,6 +967,14 @@ function renderRuntime() {
 
     function updateTestButton() {
       testButton.disabled = testInFlight || !runtimeTestCanRun();
+      testButton.classList.toggle("is-action-pending", testInFlight);
+      if (testInFlight) {
+        testButton.setAttribute("aria-busy", "true");
+        testButton.textContent = "Testing…";
+      } else {
+        testButton.removeAttribute("aria-busy");
+        testButton.textContent = "Test Connection";
+      }
     }
 
     return stack;

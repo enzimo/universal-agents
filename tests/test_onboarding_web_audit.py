@@ -431,6 +431,7 @@ def test_onboarding_web_assets_audit_js_unit_tests() -> None:
             node,
             "--test",
             str(Path(__file__).with_name("onboarding_web_assets_audit.test.mjs")),
+            str(Path(__file__).with_name("web_ui_usability.test.mjs")),
         ],
         check=False,
         capture_output=True,

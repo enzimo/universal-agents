@@ -7,6 +7,11 @@
 .review-destination label { display: flex; gap: 8px; align-items: center; }
 .review-record { border: 1px solid var(--ua-dark-border, #367287); border-radius: 10px; padding: 16px; background: #101c24; }
 .review-record:nth-child(even) { background: #18343b; }
+.review-record.is-dirty { border-left: 4px solid #f0a35a; }
+.review-record.is-needs-confirm:not(.is-dirty) { border-left: 4px solid #62d5f3; }
+.review-dirty-note { margin: 10px 0 0; color: #f0a35a; font-size: 0.88rem; font-weight: 700; }
+.review-empty { margin: 8px 0; padding: 14px 16px; border: 1px dashed var(--ua-dark-border, #367287); border-radius: 10px; color: var(--muted); }
+#status.is-error { padding: 10px 14px; border: 1px solid #b94850; border-radius: 8px; background: rgba(185, 72, 80, 0.16); color: #ffd4d8; font-weight: 700; }
 .review-record summary { cursor: pointer; overflow-wrap: anywhere; }
 .review-record summary input { margin-right: 12px; }
 .review-record textarea { display: block; width: 100%; min-height: 240px; padding: 12px; margin: 12px 0; font-family: ui-monospace, monospace; color: #f2f7f8; background: #070b0e; border: 1px solid #367287; border-radius: 7px; resize: vertical; }
@@ -19,6 +24,10 @@
 .review-result.attention { border-color: #b7791f; }
 [data-color-mode="light"] .review-record { background: #f4f8f9; border-color: #b9ccc5; }
 [data-color-mode="light"] .review-record:nth-child(even) { background: #e0efed; }
+[data-color-mode="light"] .review-record.is-dirty { border-left-color: #b7791f; }
+[data-color-mode="light"] .review-record.is-needs-confirm:not(.is-dirty) { border-left-color: #075985; }
+[data-color-mode="light"] .review-dirty-note { color: #8c480c; }
+[data-color-mode="light"] #status.is-error { border-color: #b91c1c; background: rgba(185, 28, 28, 0.08); color: #991b1b; }
 [data-color-mode="light"] .review-record textarea { color: #10201c; background: white; border-color: #334942; }
 [data-color-mode="light"] .review-actions { background: #f4f8f9; }
 @media (max-width: 600px) { .review-toolbar .input { width: 100%; } .review-actions { position: static; } }

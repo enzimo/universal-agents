@@ -206,9 +206,19 @@
     }
 
     function setStatus(message, isError) {
+      var hasMessage = Boolean(message);
+      var errored = Boolean(hasMessage && isError);
       status.textContent = message || "";
-      status.hidden = !message;
-      status.classList.toggle("is-error", Boolean(isError));
+      status.hidden = !hasMessage;
+      status.classList.toggle("is-error", errored);
+      if (typeof status.setAttribute === "function") {
+        status.setAttribute("role", errored ? "alert" : "status");
+        if (errored) {
+          status.removeAttribute("aria-live");
+        } else {
+          status.setAttribute("aria-live", "polite");
+        }
+      }
     }
 
     /**
@@ -406,13 +416,11 @@
     function renderUnavailable(file) {
       var state = element("div", "workspace-empty-state");
       state.appendChild(element("strong", "", "Preview unavailable"));
-      state.appendChild(
-        element(
-          "p",
-          "",
-          file.message || "This file format does not have a browser preview."
-        )
-      );
+      var rawMessage = file.message || "This file format does not have a browser preview.";
+      var helpText = /download/i.test(rawMessage)
+        ? rawMessage
+        : rawMessage + " Use Download above to open it on your device.";
+      state.appendChild(element("p", "", helpText));
       viewer.replaceChildren(state);
     }
 
@@ -536,10 +544,22 @@
       hideNameTooltip();
       if (selectedRow) {
         selectedRow.classList.remove("is-selected");
+        var previousItem = typeof selectedRow.closest === "function"
+          ? selectedRow.closest('[role="treeitem"]')
+          : null;
+        if (previousItem) {
+          previousItem.setAttribute("aria-selected", "false");
+        }
       }
       selectedRow = row || null;
       if (selectedRow) {
         selectedRow.classList.add("is-selected");
+        var currentItem = typeof selectedRow.closest === "function"
+          ? selectedRow.closest('[role="treeitem"]')
+          : null;
+        if (currentItem) {
+          currentItem.setAttribute("aria-selected", "true");
+        }
       }
     }
 
@@ -729,6 +749,7 @@
         item.style.setProperty("--tree-indent", String((depth - 1) * 14) + "px");
         item.setAttribute("role", "treeitem");
         item.setAttribute("aria-level", String(depth));
+        item.setAttribute("aria-selected", "false");
         var line = element("div", "workspace-tree-line");
         var row = element("button", "workspace-tree-row");
         var group = null;
@@ -1067,9 +1088,109 @@
       clearViewer();
     }
 
+    function visibleTreeRows() {
+      var rows = Array.prototype.slice.call(tree.querySelectorAll(".workspace-tree-row"));
+      return rows.filter(function (row) {
+        var current = row;
+        while (current && current !== tree) {
+          if (current.hidden) {
+            return false;
+          }
+          current = current.parentElement;
+        }
+        return true;
+      });
+    }
+
+    function handleTreeKeydown(event) {
+      if (event.altKey || event.ctrlKey || event.metaKey) {
+        return;
+      }
+      if (event.key === "Escape") {
+        hideNameTooltip();
+        return;
+      }
+      var target = event.target;
+      var row = target && typeof target.closest === "function"
+        ? target.closest(".workspace-tree-row")
+        : null;
+      if (!row || !tree.contains(row)) {
+        return;
+      }
+      var rows = visibleTreeRows();
+      var index = rows.indexOf(row);
+      if (index < 0) {
+        return;
+      }
+      if (event.key === "ArrowDown") {
+        if (index + 1 < rows.length) {
+          event.preventDefault();
+          rows[index + 1].focus();
+        }
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        if (index > 0) {
+          event.preventDefault();
+          rows[index - 1].focus();
+        }
+        return;
+      }
+      if (event.key === "Home") {
+        if (rows.length) {
+          event.preventDefault();
+          rows[0].focus();
+        }
+        return;
+      }
+      if (event.key === "End") {
+        if (rows.length) {
+          event.preventDefault();
+          rows[rows.length - 1].focus();
+        }
+        return;
+      }
+      var expanded = row.getAttribute("aria-expanded");
+      if (event.key === "ArrowRight") {
+        if (expanded === "false") {
+          event.preventDefault();
+          row.click();
+        } else if (expanded === "true") {
+          var item = row.closest(".workspace-tree-item");
+          var childGroup = item ? item.querySelector(".workspace-tree-group") : null;
+          var firstChild = childGroup && !childGroup.hidden
+            ? childGroup.querySelector(".workspace-tree-row")
+            : null;
+          if (firstChild) {
+            event.preventDefault();
+            firstChild.focus();
+          }
+        }
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        if (expanded === "true") {
+          event.preventDefault();
+          row.click();
+          return;
+        }
+        var currentItem = row.closest(".workspace-tree-item");
+        var parentGroup = currentItem && currentItem.parentElement
+          ? currentItem.parentElement.closest(".workspace-tree-group")
+          : null;
+        var parentItem = parentGroup ? parentGroup.closest(".workspace-tree-item") : null;
+        var parentRow = parentItem ? parentItem.querySelector(".workspace-tree-row") : null;
+        if (parentRow) {
+          event.preventDefault();
+          parentRow.focus();
+        }
+      }
+    }
+
     refreshButton.addEventListener("click", function () {
       load();
     });
+    tree.addEventListener("keydown", handleTreeKeydown);
     tree.addEventListener("scroll", hideNameTooltip, { passive: true });
     window.addEventListener("resize", hideNameTooltip);
     clearViewer();

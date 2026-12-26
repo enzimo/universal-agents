@@ -50,11 +50,61 @@ export function localTimeFormatter({ locale, timeZone } = {}) {
   };
 }
 
-/** Shows or hides a status line; errors get the `is-error` style. */
+/** Shows or hides a status line; errors use role="alert" and the `is-error` style. */
 export function setStatusLine(node, message, isError) {
+  const hasMessage = Boolean(message);
+  const errored = Boolean(hasMessage && isError);
   node.textContent = String(message || "");
-  node.hidden = !message;
-  node.classList.toggle("is-error", Boolean(message && isError));
+  node.hidden = !hasMessage;
+  node.classList.toggle("is-error", errored);
+  if (typeof node.setAttribute === "function") {
+    node.setAttribute("role", errored ? "alert" : "status");
+    if (errored) {
+      if (typeof node.removeAttribute === "function") node.removeAttribute("aria-live");
+    } else {
+      node.setAttribute("aria-live", "polite");
+    }
+  }
+}
+
+/**
+ * Adds WAI-ARIA arrow, Home, and End keyboard navigation to a list of tab
+ * buttons (`orientation`: "horizontal", "vertical", or "both").
+ */
+export function bindTablistKeys(tabButtons, { orientation = "horizontal" } = {}) {
+  const tabs = (Array.isArray(tabButtons) ? tabButtons : []).filter(Boolean);
+  if (tabs.length < 2) return;
+  const allowHorizontal = orientation === "horizontal" || orientation === "both";
+  const allowVertical = orientation === "vertical" || orientation === "both";
+
+  function enabledTabs() {
+    return tabs.filter(tab => !tab.hidden && !tab.disabled);
+  }
+
+  tabs.forEach(tab => {
+    tab.addEventListener("keydown", event => {
+      if (!event || event.altKey || event.ctrlKey || event.metaKey) return;
+      const visible = enabledTabs();
+      if (visible.length < 2) return;
+      const current = visible.indexOf(tab);
+      if (current < 0) return;
+      let targetIndex = -1;
+      if ((allowHorizontal && event.key === "ArrowRight") || (allowVertical && event.key === "ArrowDown")) {
+        targetIndex = (current + 1) % visible.length;
+      } else if ((allowHorizontal && event.key === "ArrowLeft") || (allowVertical && event.key === "ArrowUp")) {
+        targetIndex = (current - 1 + visible.length) % visible.length;
+      } else if (event.key === "Home") {
+        targetIndex = 0;
+      } else if (event.key === "End") {
+        targetIndex = visible.length - 1;
+      }
+      if (targetIndex < 0 || targetIndex === current) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      const next = visible[targetIndex];
+      if (typeof next.focus === "function") next.focus();
+      if (typeof next.click === "function") next.click();
+    });
+  });
 }
 
 function errorText(error, response, fallbackMessage) {

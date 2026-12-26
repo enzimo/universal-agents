@@ -23,7 +23,7 @@
  * HTML. The view-model and rendering functions are exported so node tests can
  * check them without a browser; `createAccessInbox` connects them to the page.
  */
-import { ATTENTION_COUNT_POLL_MS, ATTENTION_COUNT_SOON_MS, createAttentionCount } from "./settings_support.mjs";
+import { ATTENTION_COUNT_POLL_MS, ATTENTION_COUNT_SOON_MS, bindTablistKeys, createAttentionCount } from "./settings_support.mjs";
 
 export const ACCESS_INBOX_API = "/api/web-chat/access-inbox";
 /** System messages announcing an access request (ua_kernel.gateway_domain.message_types.ACCESS_REVIEW_MESSAGE_TYPE). */
@@ -1527,6 +1527,7 @@ export function createAccessInbox({
     viewTabs.append(button);
     return button;
   });
+  bindTablistKeys(viewButtons, { orientation: "horizontal" });
 
   const toolbar = element(document, "div", "access-notice-toolbar");
   const selectPageLabel = element(document, "label", "access-notice-select-page");

@@ -13,7 +13,7 @@
  * Memory text is set with textContent, never as HTML.
  */
 
-import { LIST_PAGE_SIZE, element, failureMessage, localTimeFormatter, setStatusLine, text } from "./settings_support.mjs";
+import { LIST_PAGE_SIZE, bindTablistKeys, element, failureMessage, localTimeFormatter, setStatusLine, text } from "./settings_support.mjs";
 
 export const MEMORIES_API = "/api/web-chat/memories";
 export const MEMORY_SCOPES = Object.freeze({ PERSONAL: "personal", TEAM: "team" });
@@ -314,6 +314,7 @@ export function createMemoryControls({
 
   personalTab.addEventListener("click", () => switchCategory(MEMORY_SCOPES.PERSONAL));
   teamTab.addEventListener("click", () => switchCategory(MEMORY_SCOPES.TEAM));
+  bindTablistKeys([personalTab, teamTab], { orientation: "horizontal" });
   refreshButton.addEventListener("click", () => { load(); });
   newButton.addEventListener("click", () => {
     if (newButton.hidden || newButton.disabled) return;
