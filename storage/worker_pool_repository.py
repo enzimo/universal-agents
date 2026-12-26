@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from storage.config import StorageSettings
 from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
+from storage.sql_dialect import pg_advisory_xact_lock
 
 TEAM_SCOPE = "*"
 IncidentKind = Literal["capacity", "provider_limited", "start_failed"]
@@ -247,16 +248,28 @@ class WorkerPoolRepository(DualBackendStore):
             ),
         )
 
-    def open_incident(self, team_id: str, agent_type: str, kind: IncidentKind) -> Optional[WorkerPoolIncidentV1]:
+    def _read_open_incident(
+        self,
+        conn: Any,
+        team_id: str,
+        agent_type: str,
+        kind: IncidentKind,
+        *,
+        for_update: bool = False,
+    ) -> Optional[WorkerPoolIncidentV1]:
         p = self.dialect.bind
-        with self._connect() as conn:
-            row = conn.execute(
-                f"SELECT payload_json FROM worker_pool_incidents WHERE team_id={p} AND "
-                f"agent_type={p} AND kind={p} AND closed_at IS NULL "
-                "ORDER BY opened_at DESC",
-                (team_id, agent_type, kind),
-            ).fetchone()
+        lock = self.dialect.for_update if for_update else ""
+        row = conn.execute(
+            f"SELECT payload_json FROM worker_pool_incidents WHERE team_id={p} AND "
+            f"agent_type={p} AND kind={p} AND closed_at IS NULL "
+            f"ORDER BY opened_at DESC LIMIT 1{lock}",
+            (team_id, agent_type, kind),
+        ).fetchone()
         return WorkerPoolIncidentV1.model_validate_json(row[0]) if row else None
+
+    def open_incident(self, team_id: str, agent_type: str, kind: IncidentKind) -> Optional[WorkerPoolIncidentV1]:
+        with self._connect() as conn:
+            return self._read_open_incident(conn, team_id, agent_type, kind)
 
     def list_open_incidents(self, team_id: str) -> tuple[WorkerPoolIncidentV1, ...]:
         p = self.dialect.bind
@@ -297,9 +310,14 @@ class WorkerPoolRepository(DualBackendStore):
         """Open an incident or refresh the open one; True when newly opened."""
 
         moment = now or _now()
-        current = self.open_incident(team_id, agent_type, kind)
         with self._connect() as conn:
             conn.begin_write()
+            pg_advisory_xact_lock(
+                conn, self.dialect, f"worker_pool_incident:{team_id}:{agent_type}:{kind}"
+            )
+            current = self._read_open_incident(
+                conn, team_id, agent_type, kind, for_update=True
+            )
             if current is None:
                 incident = WorkerPoolIncidentV1(
                     incident_id=f"pool:{team_id}:{agent_type}:{kind}:{moment.strftime('%Y%m%dT%H%M%S%f')}",

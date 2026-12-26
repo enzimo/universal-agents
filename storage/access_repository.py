@@ -3358,10 +3358,20 @@ class AccessRepository:
             conn.begin_write()
             requests = 0
             for request_id in request_ids:
-                conn.execute(f"DELETE FROM access_decision_recoveries WHERE request_id={p}", (request_id,))
-                conn.execute(f"DELETE FROM access_request_claims WHERE request_id={p}", (request_id,))
+                conn.execute(
+                    f"DELETE FROM access_decision_recoveries WHERE team_id={p} AND request_id={p}",
+                    (team_id, request_id),
+                )
+                conn.execute(
+                    f"DELETE FROM access_request_claims WHERE team_id={p} AND request_id={p}",
+                    (team_id, request_id),
+                )
                 requests += int(
-                    conn.execute(f"DELETE FROM access_requests WHERE request_id={p}", (request_id,)).rowcount or 0
+                    conn.execute(
+                        f"DELETE FROM access_requests WHERE team_id={p} AND request_id={p}",
+                        (team_id, request_id),
+                    ).rowcount
+                    or 0
                 )
             rows = conn.execute(f"SELECT notice_id, payload_json FROM access_notices WHERE team_id={p}", (team_id,)).fetchall()
             notice_ids = [
@@ -3369,8 +3379,17 @@ class AccessRepository:
             ]
             for notice_id in notice_ids:
                 conn.execute(f"DELETE FROM access_notice_reads WHERE notice_id={p}", (notice_id,))
-                conn.execute(f"DELETE FROM access_notices WHERE notice_id={p}", (notice_id,))
-            conn.execute(f"DELETE FROM access_notice_reads WHERE person_id={p}", (person_id,))
+                conn.execute(
+                    f"DELETE FROM access_notices WHERE team_id={p} AND notice_id={p}",
+                    (team_id, notice_id),
+                )
+            # Scope remaining notice-read cleanup to notices owned by this team so
+            # removing a person from one team never resets their unread state in another team.
+            conn.execute(
+                f"DELETE FROM access_notice_reads WHERE person_id={p} "
+                f"AND notice_id IN (SELECT notice_id FROM access_notices WHERE team_id={p})",
+                (person_id, team_id),
+            )
             choice = conn.execute(
                 f"DELETE FROM access_profile_choices WHERE team_id={p} AND person_id={p}", (team_id, person_id)
             ).rowcount

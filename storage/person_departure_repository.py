@@ -865,14 +865,34 @@ class PersonDepartureRepository(DualBackendStore):
                         source_table,
                     )
                     continue
+                try:
+                    payload = json.loads(row[3])
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "A held row contained invalid JSON; the row was kept held. "
+                        "event=person_held_row_unreadable person_id=%s table=%s held_row_id=%s",
+                        person_id,
+                        source_table,
+                        held_row_id,
+                    )
+                    continue
+                if not isinstance(payload, dict):
+                    logger.warning(
+                        "A held row was not a JSON object; the row was kept held. "
+                        "event=person_held_row_unreadable person_id=%s table=%s held_row_id=%s",
+                        person_id,
+                        source_table,
+                        held_row_id,
+                    )
+                    continue
                 restored += self._restore_row(
-                    conn, source_table, json.loads(row[3]), columns_by_table, person_id
+                    conn, source_table, payload, columns_by_table, person_id
                 )
                 consumed_ids.append(held_row_id)
             for held_row_id in consumed_ids:
                 conn.execute(
-                    f"DELETE FROM person_held_rows WHERE held_row_id={p}",
-                    (held_row_id,),
+                    f"DELETE FROM person_held_rows WHERE held_row_id={p} AND team_id={p} AND person_id={p}",
+                    (held_row_id, team_id, person_id),
                 )
             conn.execute(
                 f"DELETE FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
@@ -917,6 +937,14 @@ class PersonDepartureRepository(DualBackendStore):
                 table,
                 ",".join(dropped),
             )
+        if not names:
+            logger.warning(
+                "A held row had no columns matching the current table schema; the row was not restored. "
+                "event=person_held_row_no_known_columns person_id=%s table=%s",
+                person_id,
+                table,
+            )
+            return 0
         p = self.dialect.bind
         cursor = conn.execute(
             f"INSERT INTO {table} ({', '.join(names)}) VALUES ({', '.join(p for _ in names)}) ON CONFLICT DO NOTHING",
@@ -976,7 +1004,25 @@ class PersonDepartureRepository(DualBackendStore):
                 (team_id, person_id, "conversation_artifacts"),
             ).fetchall()
             for row in rows:
-                path = json.loads(row[0]).get("storage_path")
+                try:
+                    payload = json.loads(row[0])
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "A held conversation artifact row contained invalid JSON and was skipped. "
+                        "event=person_held_artifact_row_unreadable team_id=%s person_id=%s",
+                        team_id,
+                        person_id,
+                    )
+                    continue
+                if not isinstance(payload, dict):
+                    logger.warning(
+                        "A held conversation artifact row was not a JSON object and was skipped. "
+                        "event=person_held_artifact_row_unreadable team_id=%s person_id=%s",
+                        team_id,
+                        person_id,
+                    )
+                    continue
+                path = payload.get("storage_path")
                 if path:
                     text = str(path)
                     if text not in seen:

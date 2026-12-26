@@ -343,18 +343,25 @@ class _RelationalAfterActionReportRepository:
 
     def upsert_review(self, record: AfterActionReportReviewRecord) -> AfterActionReportReviewRecord:
         owner_agent_id = self._require_owner_agent_id(record.owner_agent_id)
-        existing_by_report = self.get_review_by_report_id(
-            record.report_id, owner_agent_id=owner_agent_id, person_id=record.person_id
-        )
-        if existing_by_report and record.status != AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
-            return existing_by_report
-        if existing_by_report and existing_by_report.status != AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
-            return existing_by_report
-        if existing_by_report:
-            record.review_id = existing_by_report.review_id
-            record.created_at = existing_by_report.created_at
-
         with self._connect() as conn:
+            conn.begin_write()
+            existing_by_report = self._get_review_by_report_id_in(
+                conn,
+                record.report_id,
+                owner_agent_id=owner_agent_id,
+                person_id=record.person_id,
+                for_update=True,
+            )
+            if existing_by_report and record.status != AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
+                conn.rollback()
+                return existing_by_report
+            if existing_by_report and existing_by_report.status != AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
+                conn.rollback()
+                return existing_by_report
+            if existing_by_report:
+                record.review_id = existing_by_report.review_id
+                record.created_at = existing_by_report.created_at
+
             cursor = conn.execute(
                 f"""
                 INSERT INTO after_action_report_reviews (
@@ -418,6 +425,55 @@ class _RelationalAfterActionReportRepository:
             record.model_dump_json(),
         )
 
+    def _get_review_in(
+        self,
+        conn: object,
+        review_id: str,
+        *,
+        owner_agent_id: str,
+        person_id: Optional[str],
+        for_update: bool = False,
+    ) -> Optional[AfterActionReportReviewRecord]:
+        person_clause, person_params = self._person_clause(person_id)
+        lock = self._dialect.for_update if for_update else ""
+        row = conn.execute(  # type: ignore[attr-defined]
+            f"""
+            SELECT review_data
+            FROM after_action_report_reviews
+            WHERE review_id = {self._dialect.bind} AND owner_agent_id = {self._dialect.bind} AND {person_clause}
+            LIMIT 1{lock}
+            """,
+            (review_id, owner_agent_id, *person_params),
+        ).fetchone()
+        if not row:
+            return None
+        return AfterActionReportReviewRecord.model_validate_json(row[0])
+
+    def _get_review_by_report_id_in(
+        self,
+        conn: object,
+        report_id: str,
+        *,
+        owner_agent_id: str,
+        person_id: Optional[str],
+        for_update: bool = False,
+    ) -> Optional[AfterActionReportReviewRecord]:
+        person_clause, person_params = self._person_clause(person_id)
+        lock = self._dialect.for_update if for_update else ""
+        row = conn.execute(  # type: ignore[attr-defined]
+            f"""
+            SELECT review_data
+            FROM after_action_report_reviews
+            WHERE report_id = {self._dialect.bind} AND owner_agent_id = {self._dialect.bind} AND {person_clause}
+            ORDER BY updated_at DESC
+            LIMIT 1{lock}
+            """,
+            (report_id, owner_agent_id, *person_params),
+        ).fetchone()
+        if not row:
+            return None
+        return AfterActionReportReviewRecord.model_validate_json(row[0])
+
     def get_review(
         self,
         review_id: str,
@@ -426,20 +482,8 @@ class _RelationalAfterActionReportRepository:
         person_id: Optional[str],
     ) -> Optional[AfterActionReportReviewRecord]:
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
-        person_clause, person_params = self._person_clause(person_id)
         with self._connect() as conn:
-            row = conn.execute(
-                f"""
-                SELECT review_data
-                FROM after_action_report_reviews
-                WHERE review_id = {self._dialect.bind} AND owner_agent_id = {self._dialect.bind} AND {person_clause}
-                LIMIT 1
-                """,
-                (review_id, owner_agent_id, *person_params),
-            ).fetchone()
-        if not row:
-            return None
-        return AfterActionReportReviewRecord.model_validate_json(row[0])
+            return self._get_review_in(conn, review_id, owner_agent_id=owner_agent_id, person_id=person_id)
 
     def get_review_by_report_id(
         self,
@@ -449,21 +493,10 @@ class _RelationalAfterActionReportRepository:
         person_id: Optional[str],
     ) -> Optional[AfterActionReportReviewRecord]:
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
-        person_clause, person_params = self._person_clause(person_id)
         with self._connect() as conn:
-            row = conn.execute(
-                f"""
-                SELECT review_data
-                FROM after_action_report_reviews
-                WHERE report_id = {self._dialect.bind} AND owner_agent_id = {self._dialect.bind} AND {person_clause}
-                ORDER BY updated_at DESC
-                LIMIT 1
-                """,
-                (report_id, owner_agent_id, *person_params),
-            ).fetchone()
-        if not row:
-            return None
-        return AfterActionReportReviewRecord.model_validate_json(row[0])
+            return self._get_review_by_report_id_in(
+                conn, report_id, owner_agent_id=owner_agent_id, person_id=person_id
+            )
 
     def list_reviews(
         self,
@@ -491,6 +524,26 @@ class _RelationalAfterActionReportRepository:
             rows = conn.execute(query, tuple(params)).fetchall()
         return [AfterActionReportReviewRecord.model_validate_json(row[0]) for row in rows if row and row[0]]
 
+    def _list_reviews_for_batch_in(
+        self,
+        conn: object,
+        batch_id: str,
+        *,
+        owner_agent_id: str,
+        for_update: bool = False,
+    ) -> List[AfterActionReportReviewRecord]:
+        lock = self._dialect.for_update if for_update else ""
+        rows = conn.execute(  # type: ignore[attr-defined]
+            f"""
+            SELECT review_data
+            FROM after_action_report_reviews
+            WHERE owner_agent_id = {self._dialect.bind} AND batch_id = {self._dialect.bind}
+            ORDER BY created_at ASC{lock}
+            """,
+            (owner_agent_id, batch_id),
+        ).fetchall()
+        return [AfterActionReportReviewRecord.model_validate_json(row[0]) for row in rows if row and row[0]]
+
     def list_reviews_for_batch(
         self,
         batch_id: str,
@@ -499,16 +552,7 @@ class _RelationalAfterActionReportRepository:
     ) -> List[AfterActionReportReviewRecord]:
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
         with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT review_data
-                FROM after_action_report_reviews
-                WHERE owner_agent_id = {self._dialect.bind} AND batch_id = {self._dialect.bind}
-                ORDER BY created_at ASC
-                """,
-                (owner_agent_id, batch_id),
-            ).fetchall()
-        return [AfterActionReportReviewRecord.model_validate_json(row[0]) for row in rows if row and row[0]]
+            return self._list_reviews_for_batch_in(conn, batch_id, owner_agent_id=owner_agent_id)
 
     def resolve_review(
         self,
@@ -523,16 +567,22 @@ class _RelationalAfterActionReportRepository:
         reviewed_at: str,
     ) -> Optional[AfterActionReportReviewRecord]:
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
-        record = self.get_review(review_id, owner_agent_id=owner_agent_id, person_id=person_id)
-        if record is None:
-            return None
-        record.status = status
-        record.decision_summary = decision_summary
-        record.review_rationale = review_rationale
-        record.resolution_history_entry_id = resolution_history_entry_id
-        record.reviewed_at = reviewed_at
-        record.updated_at = reviewed_at
-        self._write_review_state(record)
+        with self._connect() as conn:
+            conn.begin_write()
+            record = self._get_review_in(
+                conn, review_id, owner_agent_id=owner_agent_id, person_id=person_id, for_update=True
+            )
+            if record is None:
+                conn.rollback()
+                return None
+            record.status = status
+            record.decision_summary = decision_summary
+            record.review_rationale = review_rationale
+            record.resolution_history_entry_id = resolution_history_entry_id
+            record.reviewed_at = reviewed_at
+            record.updated_at = reviewed_at
+            self._write_review_state_in(conn, record)
+            conn.commit()
         return record
 
     def ignore_unverified_pending_reviews(
@@ -548,75 +598,88 @@ class _RelationalAfterActionReportRepository:
 
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
         closed = 0
-        for record in self.list_reviews_for_batch(batch_id, owner_agent_id=owner_agent_id):
-            if record.identity_verified or record.status != AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
-                continue
-            record.status = AfterActionReportReviewStatus.IGNORED
-            record.stale_reason = stale_reason
-            record.decision_summary = decision_summary
-            record.reviewed_at = reviewed_at
-            record.updated_at = reviewed_at
-            self._write_review_state(record)
-            closed += 1
+        with self._connect() as conn:
+            conn.begin_write()
+            for record in self._list_reviews_for_batch_in(
+                conn, batch_id, owner_agent_id=owner_agent_id, for_update=True
+            ):
+                if record.identity_verified or record.status != AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
+                    continue
+                record.status = AfterActionReportReviewStatus.IGNORED
+                record.stale_reason = stale_reason
+                record.decision_summary = decision_summary
+                record.reviewed_at = reviewed_at
+                record.updated_at = reviewed_at
+                self._write_review_state_in(conn, record)
+                closed += 1
+            conn.commit()
         return closed
+
+    def _write_review_state_in(self, conn: object, record: AfterActionReportReviewRecord) -> None:
+        conn.execute(  # type: ignore[attr-defined]
+            f"""
+            UPDATE after_action_report_reviews
+            SET status = {self._dialect.bind}, updated_at = {self._dialect.bind}, reviewed_at = {self._dialect.bind}, stale_reason = {self._dialect.bind}, review_data = {self._dialect.bind}
+            WHERE review_id = {self._dialect.bind} AND owner_agent_id = {self._dialect.bind}
+            """,
+            (
+                record.status.value,
+                record.updated_at,
+                record.reviewed_at,
+                record.stale_reason,
+                record.model_dump_json(),
+                record.review_id,
+                record.owner_agent_id,
+            ),
+        )
 
     def _write_review_state(self, record: AfterActionReportReviewRecord) -> None:
         with self._connect() as conn:
-            conn.execute(
-                f"""
-                UPDATE after_action_report_reviews
-                SET status = {self._dialect.bind}, updated_at = {self._dialect.bind}, reviewed_at = {self._dialect.bind}, stale_reason = {self._dialect.bind}, review_data = {self._dialect.bind}
-                WHERE review_id = {self._dialect.bind} AND owner_agent_id = {self._dialect.bind}
-                """,
-                (
-                    record.status.value,
-                    record.updated_at,
-                    record.reviewed_at,
-                    record.stale_reason,
-                    record.model_dump_json(),
-                    record.review_id,
-                    record.owner_agent_id,
-                ),
-            )
+            conn.begin_write()
+            self._write_review_state_in(conn, record)
             conn.commit()
+
+    def _upsert_batch_in(self, conn: object, record: AfterActionReportReviewBatchRecord) -> None:
+        conn.execute(  # type: ignore[attr-defined]
+            f"""
+            INSERT INTO after_action_report_review_batches (
+                batch_record_id, batch_id, owner_agent_id, owner_agent_name,
+                team_id, owner_named_agent_type, parent_task_id, person_id,
+                identity_verified, status,
+                opened_at, accept_until, scheduled_review_at, scheduled_message_id,
+                scheduled_review_task_id,
+                final_history_entry_id, report_count, stale_report_count,
+                created_at, updated_at, closed_at, batch_data
+            )
+            VALUES ({", ".join([self._dialect.bind] * 22)})
+            ON CONFLICT(batch_record_id) DO UPDATE SET
+                owner_agent_name = excluded.owner_agent_name,
+                team_id = excluded.team_id,
+                owner_named_agent_type = excluded.owner_named_agent_type,
+                parent_task_id = excluded.parent_task_id,
+                person_id = excluded.person_id,
+                identity_verified = excluded.identity_verified,
+                status = excluded.status,
+                opened_at = excluded.opened_at,
+                accept_until = excluded.accept_until,
+                scheduled_review_at = excluded.scheduled_review_at,
+                scheduled_message_id = excluded.scheduled_message_id,
+                scheduled_review_task_id = excluded.scheduled_review_task_id,
+                final_history_entry_id = excluded.final_history_entry_id,
+                report_count = excluded.report_count,
+                stale_report_count = excluded.stale_report_count,
+                updated_at = excluded.updated_at,
+                closed_at = excluded.closed_at,
+                batch_data = excluded.batch_data
+            """,
+            self._batch_row_values(record),
+        )
 
     def upsert_batch(self, record: AfterActionReportReviewBatchRecord) -> AfterActionReportReviewBatchRecord:
         self._require_owner_agent_id(record.owner_agent_id)
         with self._connect() as conn:
-            conn.execute(
-                f"""
-                INSERT INTO after_action_report_review_batches (
-                    batch_record_id, batch_id, owner_agent_id, owner_agent_name,
-                    team_id, owner_named_agent_type, parent_task_id, person_id,
-                    identity_verified, status,
-                    opened_at, accept_until, scheduled_review_at, scheduled_message_id,
-                    scheduled_review_task_id,
-                    final_history_entry_id, report_count, stale_report_count,
-                    created_at, updated_at, closed_at, batch_data
-                )
-                VALUES ({", ".join([self._dialect.bind] * 22)})
-                ON CONFLICT(batch_record_id) DO UPDATE SET
-                    owner_agent_name = excluded.owner_agent_name,
-                    team_id = excluded.team_id,
-                    owner_named_agent_type = excluded.owner_named_agent_type,
-                    parent_task_id = excluded.parent_task_id,
-                    person_id = excluded.person_id,
-                    identity_verified = excluded.identity_verified,
-                    status = excluded.status,
-                    opened_at = excluded.opened_at,
-                    accept_until = excluded.accept_until,
-                    scheduled_review_at = excluded.scheduled_review_at,
-                    scheduled_message_id = excluded.scheduled_message_id,
-                    scheduled_review_task_id = excluded.scheduled_review_task_id,
-                    final_history_entry_id = excluded.final_history_entry_id,
-                    report_count = excluded.report_count,
-                    stale_report_count = excluded.stale_report_count,
-                    updated_at = excluded.updated_at,
-                    closed_at = excluded.closed_at,
-                    batch_data = excluded.batch_data
-                """,
-                self._batch_row_values(record),
-            )
+            conn.begin_write()
+            self._upsert_batch_in(conn, record)
             conn.commit()
         return record
 
@@ -646,6 +709,28 @@ class _RelationalAfterActionReportRepository:
             record.model_dump_json(),
         )
 
+    def _get_batch_in(
+        self,
+        conn: object,
+        batch_id: str,
+        *,
+        owner_agent_id: str,
+        for_update: bool = False,
+    ) -> Optional[AfterActionReportReviewBatchRecord]:
+        lock = self._dialect.for_update if for_update else ""
+        row = conn.execute(  # type: ignore[attr-defined]
+            f"""
+            SELECT batch_data
+            FROM after_action_report_review_batches
+            WHERE batch_id = {self._dialect.bind} AND owner_agent_id = {self._dialect.bind}
+            LIMIT 1{lock}
+            """,
+            (batch_id, owner_agent_id),
+        ).fetchone()
+        if not row:
+            return None
+        return AfterActionReportReviewBatchRecord.model_validate_json(row[0])
+
     def get_batch(
         self,
         batch_id: str,
@@ -654,18 +739,7 @@ class _RelationalAfterActionReportRepository:
     ) -> Optional[AfterActionReportReviewBatchRecord]:
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
         with self._connect() as conn:
-            row = conn.execute(
-                f"""
-                SELECT batch_data
-                FROM after_action_report_review_batches
-                WHERE batch_id = {self._dialect.bind} AND owner_agent_id = {self._dialect.bind}
-                LIMIT 1
-                """,
-                (batch_id, owner_agent_id),
-            ).fetchone()
-        if not row:
-            return None
-        return AfterActionReportReviewBatchRecord.model_validate_json(row[0])
+            return self._get_batch_in(conn, batch_id, owner_agent_id=owner_agent_id)
 
     def get_latest_batch_for_task(
         self,
@@ -745,13 +819,19 @@ class _RelationalAfterActionReportRepository:
         scheduled_review_task_id: str,
         updated_at: str,
     ) -> Optional[AfterActionReportReviewBatchRecord]:
-        record = self.get_batch(batch_id, owner_agent_id=owner_agent_id)
-        if record is None:
-            return None
-        record.scheduled_message_id = scheduled_message_id
-        record.scheduled_review_task_id = scheduled_review_task_id
-        record.updated_at = updated_at
-        return self.upsert_batch(record)
+        owner_agent_id = self._require_owner_agent_id(owner_agent_id)
+        with self._connect() as conn:
+            conn.begin_write()
+            record = self._get_batch_in(conn, batch_id, owner_agent_id=owner_agent_id, for_update=True)
+            if record is None:
+                conn.rollback()
+                return None
+            record.scheduled_message_id = scheduled_message_id
+            record.scheduled_review_task_id = scheduled_review_task_id
+            record.updated_at = updated_at
+            self._upsert_batch_in(conn, record)
+            conn.commit()
+        return record
 
     def claim_batch_for_finalizing(
         self,
@@ -760,14 +840,21 @@ class _RelationalAfterActionReportRepository:
         owner_agent_id: str,
         updated_at: str,
     ) -> Optional[AfterActionReportReviewBatchRecord]:
-        record = self.get_batch(batch_id, owner_agent_id=owner_agent_id)
-        if record is None:
-            return None
-        if record.status == AfterActionReportReviewBatchStatus.CLOSED:
-            return record
-        record.status = AfterActionReportReviewBatchStatus.FINALIZING
-        record.updated_at = updated_at
-        return self.upsert_batch(record)
+        owner_agent_id = self._require_owner_agent_id(owner_agent_id)
+        with self._connect() as conn:
+            conn.begin_write()
+            record = self._get_batch_in(conn, batch_id, owner_agent_id=owner_agent_id, for_update=True)
+            if record is None:
+                conn.rollback()
+                return None
+            if record.status == AfterActionReportReviewBatchStatus.CLOSED:
+                conn.rollback()
+                return record
+            record.status = AfterActionReportReviewBatchStatus.FINALIZING
+            record.updated_at = updated_at
+            self._upsert_batch_in(conn, record)
+            conn.commit()
+        return record
 
     def close_batch(
         self,
@@ -779,16 +866,22 @@ class _RelationalAfterActionReportRepository:
         stale_report_count: int,
         closed_at: str,
     ) -> Optional[AfterActionReportReviewBatchRecord]:
-        record = self.get_batch(batch_id, owner_agent_id=owner_agent_id)
-        if record is None:
-            return None
-        record.status = AfterActionReportReviewBatchStatus.CLOSED
-        record.final_history_entry_id = final_history_entry_id
-        record.report_count = report_count
-        record.stale_report_count = stale_report_count
-        record.closed_at = closed_at
-        record.updated_at = closed_at
-        return self.upsert_batch(record)
+        owner_agent_id = self._require_owner_agent_id(owner_agent_id)
+        with self._connect() as conn:
+            conn.begin_write()
+            record = self._get_batch_in(conn, batch_id, owner_agent_id=owner_agent_id, for_update=True)
+            if record is None:
+                conn.rollback()
+                return None
+            record.status = AfterActionReportReviewBatchStatus.CLOSED
+            record.final_history_entry_id = final_history_entry_id
+            record.report_count = report_count
+            record.stale_report_count = stale_report_count
+            record.closed_at = closed_at
+            record.updated_at = closed_at
+            self._upsert_batch_in(conn, record)
+            conn.commit()
+        return record
 
 
 class SqliteAfterActionReportRepository(SqliteRepositoryMixin, _RelationalAfterActionReportRepository):

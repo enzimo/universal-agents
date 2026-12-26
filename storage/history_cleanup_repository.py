@@ -774,14 +774,15 @@ class HistoryCleanupRepository(DualBackendStore):
                 ordered_conversations = sorted(
                     plan.conversations, key=lambda item: item.conversation_id
                 )
-                if self.dialect.name == "postgres" and "conversation_threads" in tables and ordered_conversations:
+                if self.dialect.is_postgres and "conversation_threads" in tables and ordered_conversations:
                     conv_ids = [item.conversation_id for item in ordered_conversations]
-                    marks = ", ".join(p for _ in conv_ids)
-                    conn.execute(
-                        f"SELECT conversation_id FROM conversation_threads "
-                        f"WHERE conversation_id IN ({marks}) ORDER BY conversation_id ASC FOR UPDATE",
-                        tuple(conv_ids),
-                    ).fetchall()
+                    for batch in _batches(conv_ids):
+                        marks = ", ".join(p for _ in batch)
+                        conn.execute(
+                            f"SELECT conversation_id FROM conversation_threads "
+                            f"WHERE conversation_id IN ({marks}) ORDER BY conversation_id ASC FOR UPDATE",
+                            tuple(batch),
+                        ).fetchall()
                 for item in ordered_conversations:
                     self._delete_conversation_turns(conn, item, plan.selected_at, tables, counts)
                 self._delete_memory_graph_rows(conn, plan, turn_tasks, tables, add)
