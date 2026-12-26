@@ -366,6 +366,7 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "esa",
         "esas",
         "escribe",
+        "escribir",
         "escribirme",
         "ese",
         "eso",
@@ -379,6 +380,7 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "esto",
         "estos",
         "explica",
+        "explicar",
         "explicarme",
         "favor",
         "fue",
@@ -414,6 +416,7 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "otro",
         "otros",
         "para",
+        "pedir",
         "pero",
         "podrias",
         "podrías",
@@ -659,6 +662,179 @@ _COMMON_CONVERSATIONAL_WORDS: frozenset[str] = frozenset(
         "wir",
         "wurde",
         "würde",
+        # Portuguese
+        "agora",
+        "ajuda",
+        "ajudar",
+        "ajude",
+        "algum",
+        "alguma",
+        "amanha",
+        "amanhã",
+        "apenas",
+        "aquela",
+        "aquele",
+        "aqui",
+        "ate",
+        "até",
+        "criar",
+        "das",
+        "dizer",
+        "dos",
+        "escrever",
+        "essa",
+        "essas",
+        "esse",
+        "esses",
+        "estar",
+        "fazer",
+        "foi",
+        "hoje",
+        "isso",
+        "isto",
+        "mais",
+        "meu",
+        "meus",
+        "minha",
+        "minhas",
+        "mostrar",
+        "muito",
+        "nas",
+        "nossa",
+        "nosso",
+        "obrigada",
+        "obrigado",
+        "ola",
+        "olá",
+        "olhar",
+        "onde",
+        "ontem",
+        "outra",
+        "outras",
+        "outro",
+        "outros",
+        "pela",
+        "pelo",
+        "pode",
+        "podem",
+        "poderia",
+        "pra",
+        "precisa",
+        "preciso",
+        "procurar",
+        "quais",
+        "qual",
+        "quando",
+        "quem",
+        "queria",
+        "quero",
+        "quê",
+        "sao",
+        "são",
+        "sem",
+        "seu",
+        "seus",
+        "somente",
+        "sua",
+        "suas",
+        "tambem",
+        "também",
+        "tem",
+        "tenho",
+        "ter",
+        "umas",
+        "uns",
+        "voce",
+        "você",
+        "voces",
+        "vocês",
+        # Italian
+        "adesso",
+        "aiutami",
+        "aiutare",
+        "aiuto",
+        "altra",
+        "altre",
+        "altri",
+        "altro",
+        "anche",
+        "avere",
+        "bisogno",
+        "cercare",
+        "che",
+        "chi",
+        "ciao",
+        "controllare",
+        "cosa",
+        "degli",
+        "della",
+        "delle",
+        "dello",
+        "dire",
+        "domani",
+        "dove",
+        "essere",
+        "fare",
+        "favore",
+        "fra",
+        "grazie",
+        "ieri",
+        "mai",
+        "mia",
+        "mie",
+        "miei",
+        "mio",
+        "molto",
+        "mostrare",
+        "nei",
+        "nel",
+        "nella",
+        "nelle",
+        "nostra",
+        "nostro",
+        "oggi",
+        "ora",
+        "perche",
+        "perché",
+        "pero",
+        "però",
+        "piu",
+        "più",
+        "potete",
+        "potresti",
+        "puoi",
+        "qualcosa",
+        "quale",
+        "quali",
+        "quella",
+        "quello",
+        "questa",
+        "queste",
+        "questi",
+        "questo",
+        "qui",
+        "salve",
+        "sapere",
+        "scrivere",
+        "senza",
+        "serve",
+        "sono",
+        "sopra",
+        "sotto",
+        "spiegare",
+        "stessa",
+        "stesso",
+        "tra",
+        "trovare",
+        "tua",
+        "tuo",
+        "tutta",
+        "tutte",
+        "tutti",
+        "tutto",
+        "vedere",
+        "voglio",
+        "vorrei",
         # Japanese polite, auxiliary, and grammatical bigrams
         "あり",
         "ある",
@@ -860,6 +1036,33 @@ def _is_nonspaced_token(tok: str) -> bool:
     return any(_is_nonspaced_script_char(ch) for ch in tok)
 
 
+def _is_supported_filing_script_char(ch: str) -> bool:
+    """Return True for alphabetic characters in scripts covered by the filing common-word list."""
+
+    code = ord(ch)
+    return (
+        (0x0041 <= code <= 0x024F)  # Latin (English, Spanish, French, German, Portuguese, Italian)
+        or (0x1E00 <= code <= 0x1EFF)  # Latin Extended Additional
+        or (0x0400 <= code <= 0x052F)  # Cyrillic (Russian)
+        or (0x3040 <= code <= 0x30FF)  # Japanese Hiragana & Katakana
+        or (0x3400 <= code <= 0x4DBF)  # CJK Extension A
+        or (0x4E00 <= code <= 0x9FFF)  # CJK Unified Ideographs
+        or (0xAC00 <= code <= 0xD7AF)  # Hangul Syllables
+        or (0x1100 <= code <= 0x11FF)  # Hangul Jamo
+        or (0x3130 <= code <= 0x318F)  # Hangul Compatibility Jamo
+    )
+
+
+def _has_unsupported_filing_script(text: str) -> bool:
+    """Return True when ``text`` uses an alphabetic script without a common-word list (e.g. Arabic, Thai, Hindi)."""
+
+    norm = unicodedata.normalize("NFKC", str(text or ""))
+    for ch in norm:
+        if ch.isalpha() and not _is_supported_filing_script_char(ch):
+            return True
+    return False
+
+
 def _is_distinctive_token(tok: str) -> bool:
     if not tok or tok.isdigit():
         return False
@@ -940,10 +1143,13 @@ def texts_share_distinctive_subject(
 
     Requires BOTH at least ``min_units`` non-overlapping distinctive word units AND shared
     distinctive tokens covering at least ``min_coverage`` of the shorter text's distinctive
-    tokens. Used by headingless topic filing so shared polite or request phrasing never merges
-    unrelated requests across English, European, or CJK/Korean scripts.
+    tokens. For scripts without a common-word list (e.g. Arabic, Thai, Hindi), returns
+    ``False`` so headingless filing creates a new topic instead of merging on unindexed
+    request phrasing; slug, alias, tag, and same-conversation continuity still apply.
     """
 
+    if _has_unsupported_filing_script(text_a) or _has_unsupported_filing_script(text_b):
+        return False
     toks_a = _distinctive_tokens(text_a)
     toks_b = _distinctive_tokens(text_b)
     if not toks_a or not toks_b:
@@ -992,7 +1198,13 @@ def topic_matches_query_distinctively(
     title_all_tokens = set(tokenize_dream_text(topic.title))
     exact_title_match = bool(title_all_tokens) and title_all_tokens.issubset(query_tokens)
     exact_tag_match = any(
-        bool(tt := set(tokenize_dream_text(str(tag)))) and tt.issubset(query_tokens)
+        not (
+            ":" in str(tag)
+            and str(tag).split(":", 1)[0].strip().lower()
+            in {"tool", "worker", "sched", "repo", "pr", "issue", "obj", "kb"}
+        )
+        and bool(tt := set(tokenize_dream_text(str(tag))))
+        and tt.issubset(query_tokens)
         for tag in (topic.tags or ())
     )
 
@@ -1038,12 +1250,8 @@ def topic_matches_query_distinctively(
         if not raw_tag:
             continue
         if ":" in raw_tag:
-            prefix, value = raw_tag.split(":", 1)
-            prefix_low = prefix.strip().lower()
-            if prefix_low in {"tool", "worker", "sched"}:
-                continue
-            if prefix_low in {"obj", "repo", "pr", "issue", "kb"}:
-                tag_tokens.update(_distinctive_tokens(value))
+            prefix = raw_tag.split(":", 1)[0].strip().lower()
+            if prefix in {"tool", "worker", "sched", "repo", "pr", "issue", "obj", "kb"}:
                 continue
         tag_tokens.update(_distinctive_tokens(raw_tag))
     dec_tokens: set[str] = set()

@@ -11283,10 +11283,15 @@ TeamLead-only read-only `recall_topic_history` tool.
   chatter, filters out runtime structural tags (`tool:*`, `worker:*`,
   `sched:*`) so they never become topic keys, titles, tags, or attach signals,
   ranks explicit person headings and manual tags ahead of automatic tags (never
-  displaying entity tags such as `obj:*`/`repo:*`/`kb:*` as topic titles),
-  requires distinctive non-common subject-word overlap and >=50% shorter-text
-  coverage before attaching headingless turns across English, European, and
-  CJK/Korean scripts, resolves `merged_into_topic_id` redirects, verifies all
+  displaying entity tags such as `obj:*`/`repo:*`/`kb:*` as topic titles;
+  `repo:*` alone never attaches, `pr:*`/`issue:*` require a matching `repo:*`,
+  `kb:*` requires distinctive subject overlap, and exact `obj:*` attaches),
+  keeps same-conversation follow-ups and decision retractions/replacements in
+  their conversation's topic identically across single-sweep and per-turn
+  sweeps, and requires distinctive non-common subject-word overlap and >=50%
+  shorter-text coverage before cross-conversation headingless attach (skipping
+  word-overlap attach for scripts without a common-word list such as Arabic,
+  Thai, or Hindi), resolves `merged_into_topic_id` redirects, verifies all
   cited conversation, turn, artifact, objective, knowledge-page, and schedule
   references via Gate-1 checks, applies explicit untainted merge directives
   chronologically inside `commit_episode_with_turn_guards`, propagates monotonic

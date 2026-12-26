@@ -2364,6 +2364,19 @@ def test_headingless_requests_do_not_merge_on_common_words_across_languages(tmp_
         "¿Puedes revisar los impuestos de autónomos por favor?",
         "¿Puedes reservar una mesa para cenar el viernes por favor?",
         "¿Puedes preparar el informe trimestral de ventas por favor?",
+        # 3 Arabic "هل يمكنك ... من فضلك" (unsupported script -> skip word-overlap attach)
+        "هل يمكنك حساب فاتورة الكهرباء من فضلك",
+        "هل يمكنك كتابة قصيدة لوالدتي من فضلك",
+        "هل يمكنك حجز موعد طبيب الأسنان من فضلك",
+        # 3 Thai ending in "ให้หน่อยครับ" (unsupported script -> skip word-overlap attach)
+        "ช่วยคำนวณค่าไฟฟ้าเดือนนี้ให้หน่อยครับ",
+        "ช่วยแต่งกลอนวันเกิดให้แม่ให้หน่อยครับ",
+        "ช่วยจองนัดหมอฟันสัปดาห์หน้าให้หน่อยครับ",
+        # 4 Portuguese "Você pode ... por favor" (distinct unrelated subjects)
+        "Você pode calcular a conta de eletricidade por favor?",
+        "Você pode agendar uma consulta no dentista por favor?",
+        "Você pode traduzir esta receita francesa por favor?",
+        "Você pode planejar uma trilha na montanha por favor?",
     ]
 
     # Consolidate one conversation at a time, with no tags, matching production post-turn / sweep filing.
@@ -2409,6 +2422,11 @@ def test_headingless_requests_do_not_merge_on_common_words_across_languages(tmp_
             "Agrega el descuento nocturno a la factura de electricidad por favor",
             "¿Puedes calcular la factura de electricidad por favor?",
         ),
+        (
+            "conv_fu_pt",
+            "Adicione o desconto noturno na conta de eletricidade por favor",
+            "Você pode calcular a conta de eletricidade por favor?",
+        ),
     ]
     for idx, (cid, text, expected_title) in enumerate(followups, start=1):
         _seed_raw_turns(
@@ -2435,4 +2453,349 @@ def test_headingless_requests_do_not_merge_on_common_words_across_languages(tmp_
     by_title = {t.title: t for t in topics_after}
     for _cid, _text, expected_title in followups:
         assert by_title[expected_title].touch_count == 2
+
+
+def test_same_conversation_followups_retract_and_replace_decisions_identically_across_sweep_modes(
+    tmp_path: Path,
+) -> None:
+    """Follow-ups in one conversation stay in their topic and retract/replace decisions identically across single vs per-turn sweeps."""
+
+    from custom_agents.context_engine.dream_context import build_dream_layer4_context
+
+    def _run_scenario(mode: str, conv_id: str, messages: Sequence[str], *, subject_preview: str) -> dict[str, Any]:
+        sub_dir = tmp_path / f"{conv_id}_{mode}"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        settings, art_dir, conv_store, dream_repo, ranker = _make_env(sub_dir, f"{conv_id}_{mode}.db")
+        runtime = DreamConsolidationRuntime(dream_repository=dream_repo, ranker=ranker, conversation_store=conv_store)
+        conv_repo = create_conversation_repository(settings, artifacts_dir=art_dir)
+        conv_repo.ensure_thread(
+            conversation_id=conv_id,
+            team_id=TEAM,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=ALICE,
+            requester_id=ALICE,
+            root_task_id=f"{conv_id}_t1",
+            subject_preview=subject_preview,
+            owner_canonical_user_id=ALICE,
+        )
+        for idx, msg in enumerate(messages, start=1):
+            tid = f"{conv_id}_t{idx}"
+            conv_repo.append_turn(
+                conversation_id=conv_id,
+                task_id=tid,
+                followup_to_task_id=None,
+                owner_agent_id="lead_1",
+                owner_named_agent_type="TeamArchitect",
+                requester_name=ALICE,
+                requester_id=ALICE,
+                requester_type="user_req",
+                correlation_id=f"corr_{tid}",
+                problem_text=msg,
+                task_status="completed",
+                owner_canonical_user_id=ALICE,
+            )
+            conv_repo.update_turn_completion(
+                task_id=tid,
+                task_status="completed",
+                final_answer_text="Done.",
+                turn_summary_text="Done.",
+                external_content_tainted=False,
+                origin_class="person",
+            )
+            if mode == "per_turn":
+                runtime.consolidate_conversation(
+                    team_id=TEAM,
+                    owner_scope_key=ALICE,
+                    conversation_id=conv_id,
+                    now_utc=_iso(-20.0 + idx),
+                )
+        if mode == "single_sweep":
+            runtime.consolidate_conversation(
+                team_id=TEAM,
+                owner_scope_key=ALICE,
+                conversation_id=conv_id,
+                now_utc=_iso(-10.0),
+            )
+        topics = dream_repo.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True)
+        summary: dict[str, Any] = {}
+        for t in topics:
+            decs = dream_repo.list_decisions(
+                team_id=TEAM,
+                owner_scope_key=ALICE,
+                topic_id=t.topic_id,
+                statement_kinds=("assert",),
+            )
+            summary[t.slug] = {
+                "title": t.title,
+                "active": sorted(d.decision_text for d in decs if d.status == "active"),
+                "retracted": sorted(d.decision_text for d in decs if d.status == "retracted"),
+                "superseded": sorted(d.decision_text for d in decs if d.status == "superseded"),
+            }
+        l4_billing = build_dream_layer4_context(
+            dream_repository=dream_repo,
+            dream_ranker=ranker,
+            team_id=TEAM,
+            verified_person=ALICE,
+            query_text="What did we decide about the Billing Engine?",
+        )
+        return {"topics": summary, "l4_billing": l4_billing.text}
+
+    # 1. Explicit heading + unrelated middle follow-up + "Let's drop Stripe" -> Stripe retracted!
+    c1_msgs = [
+        "topic: Billing Engine\nWe decided to use Stripe for payments",
+        "Compare the fees for European cards",
+        "Let's drop Stripe",
+    ]
+    r1_single = _run_scenario("single_sweep", "conv_c1", c1_msgs, subject_preview="Billing Engine")
+    r1_turn = _run_scenario("per_turn", "conv_c1", c1_msgs, subject_preview="Billing Engine")
+    assert r1_single["topics"] == r1_turn["topics"]
+    assert list(r1_single["topics"].keys()) == ["billing-engine"]
+    assert r1_single["topics"]["billing-engine"]["active"] == []
+    assert r1_single["topics"]["billing-engine"]["retracted"] == ["Use Stripe for payments"]
+    assert "NOW: Use Stripe for payments" not in r1_single["l4_billing"]
+    assert "NOW: Use Stripe for payments" not in r1_turn["l4_billing"]
+
+    # 2. Explicit heading + replacement ("We decided to use Adyen for payments") -> Adyen active, Stripe superseded!
+    c2_msgs = [
+        "topic: Billing Engine\nWe decided to use Stripe for payments",
+        "We decided to use Adyen for payments",
+    ]
+    r2_single = _run_scenario("single_sweep", "conv_c2", c2_msgs, subject_preview="Billing Engine")
+    r2_turn = _run_scenario("per_turn", "conv_c2", c2_msgs, subject_preview="Billing Engine")
+    assert r2_single["topics"] == r2_turn["topics"]
+    assert list(r2_single["topics"].keys()) == ["billing-engine"]
+    assert r2_single["topics"]["billing-engine"]["active"] == ["Use Adyen for payments"]
+    assert r2_single["topics"]["billing-engine"]["superseded"] == ["Use Stripe for payments"]
+    assert "NOW: Use Adyen for payments" in r2_single["l4_billing"]
+    assert "NOW: Use Adyen for payments" in r2_turn["l4_billing"]
+
+    # 3. Headingless decision + "Let's drop Postgres" -> Postgres retracted!
+    c3_msgs = [
+        "We decided to use Postgres for storage",
+        "Let's drop Postgres",
+    ]
+    r3_single = _run_scenario("single_sweep", "conv_c3", c3_msgs, subject_preview="We decided to use Postgres for storage")
+    r3_turn = _run_scenario("per_turn", "conv_c3", c3_msgs, subject_preview="We decided to use Postgres for storage")
+    assert r3_single["topics"] == r3_turn["topics"]
+    assert len(r3_single["topics"]) == 1
+    only_c3 = next(iter(r3_single["topics"].values()))
+    assert only_c3["active"] == []
+    assert only_c3["retracted"] == ["Use Postgres for storage"]
+
+    # 4. Six-message Lisbon trip conversation -> stays ONE topic identically in both modes!
+    c4_msgs = [
+        "Help me plan a trip to Lisbon next month",
+        "What neighborhoods are quiet and walkable?",
+        "Can you make the budget 2000 euros",
+        "We prefer boutique hotels near the tram line",
+        "Add a day trip to Sintra on Saturday",
+        "Look for morning return flights on Sunday",
+    ]
+    r4_single = _run_scenario("single_sweep", "conv_c4", c4_msgs, subject_preview="Help me plan a trip to Lisbon next month")
+    r4_turn = _run_scenario("per_turn", "conv_c4", c4_msgs, subject_preview="Help me plan a trip to Lisbon next month")
+    assert r4_single["topics"] == r4_turn["topics"]
+    assert len(r4_single["topics"]) == 1
+
+    # 5. Multi-topic conversation: retraction routes back to the topic holding the active decision!
+    c5_msgs = [
+        "topic: Billing Engine\nWe decided to use Stripe for payments",
+        "topic: Shipping Service\nWe decided to use FedEx for shipping",
+        "Let's drop Stripe",
+    ]
+    r5_single = _run_scenario("single_sweep", "conv_c5", c5_msgs, subject_preview="Billing and Shipping")
+    r5_turn = _run_scenario("per_turn", "conv_c5", c5_msgs, subject_preview="Billing and Shipping")
+    assert r5_single["topics"] == r5_turn["topics"]
+    assert r5_single["topics"]["billing-engine"]["active"] == []
+    assert r5_single["topics"]["billing-engine"]["retracted"] == ["Use Stripe for payments"]
+    assert r5_single["topics"]["shipping-service"]["active"] == ["Use FedEx for shipping"]
+
+
+def test_repository_issue_pr_and_kb_structural_tags_attach_safely(tmp_path: Path) -> None:
+    """repo: alone never merges issues; issue:/pr: require matching repo:; kb: requires subject overlap; obj: attaches."""
+
+    from custom_agents.context_engine.dream_context import build_dream_layer4_context
+    from custom_agents.structural_turn_tagging import (
+        INTERACTION_CLASS_HUMAN_LEAD,
+        persist_structural_tags_for_turn,
+    )
+
+    def _gh_tool_msg(url: str) -> list[dict[str, Any]]:
+        return [{"role": "assistant", "content": [{"toolUse": {"name": "github_get_issue", "input": {"url": url}}}]}]
+
+    # Run 1: Four unrelated issues (11, 12 tainted, 13, 15) in acme/shop stay 4 separate topics; only #12 is tainted!
+    settings1, art1, conv1, repo1, ranker1 = _make_env(tmp_path, "repo_issues_run1.db")
+    rt1 = DreamConsolidationRuntime(dream_repository=repo1, ranker=ranker1, conversation_store=conv1)
+    run1_specs = [
+        ("conv_r1_11", "Fix the flaky login redirect", "https://github.com/acme/shop/issues/11", False, "issue:11"),
+        ("conv_r1_12", "Upgrade the logging library", "https://github.com/acme/shop/issues/12", True, "issue:12"),
+        ("conv_r1_13", "Rewrite the invoice PDF layout", "https://github.com/acme/shop/issues/13", False, "issue:13"),
+        ("conv_r1_15", "Tune the image thumbnail cache", "https://github.com/acme/shop/issues/15", False, "issue:15"),
+    ]
+    for idx, (cid, text, url, tainted, exp_issue) in enumerate(run1_specs, start=1):
+        tids = _seed_raw_turns(
+            settings1,
+            art1,
+            person=ALICE,
+            conversation_id=cid,
+            turns=[{"problem_text": text, "external_content_tainted": tainted, "origin_class": "external_tainted" if tainted else "person"}],
+            subject_preview=text,
+            base_offset_hours=-20.0 + idx,
+        )
+        written = persist_structural_tags_for_turn(
+            conversation_store=conv1,
+            conversation_id=cid,
+            turn_index=1,
+            expected_owner_canonical_user_id=ALICE,
+            interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+            team_id=TEAM,
+            agent_id="lead_1",
+            from_tainted_turn=tainted,
+            strands_messages=_gh_tool_msg(url),
+            expected_task_id=tids[0],
+        )
+        assert "repo:acme/shop" in written and exp_issue in written
+        rt1.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id=cid, now_utc=_iso(-20.0 + idx + 0.1))
+
+    topics1 = repo1.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True)
+    assert len(topics1) == 4, f"Expected 4 separate topics, got {[(t.title, t.external_content_tainted) for t in topics1]}"
+    tainted_titles1 = {t.title for t in topics1 if t.external_content_tainted}
+    assert tainted_titles1 == {"Upgrade the logging library"}
+
+    # Run 2 + Cross-repo same issue #11 + Same-repo same issue #11 follow-up + kb:/obj: rules!
+    settings2, art2, conv2, repo2, ranker2 = _make_env(tmp_path, "repo_issues_run2.db")
+    rt2 = DreamConsolidationRuntime(dream_repository=repo2, ranker=ranker2, conversation_store=conv2)
+    run2_specs = [
+        ("conv_r2_11", "Plan the session cache. We decided to use Redis for storage", "https://github.com/acme/shop/issues/11", "repo:acme/shop", "issue:11"),
+        ("conv_r2_12", "Handle receipt uploads. We decided to use Minio for storage", "https://github.com/acme/shop/issues/12", "repo:acme/shop", "issue:12"),
+        ("conv_r2_other11", "Catalog Renaissance oil paintings", "https://github.com/other/museum/issues/11", "repo:other/museum", "issue:11"),
+    ]
+    for idx, (cid, text, url, exp_repo, exp_issue) in enumerate(run2_specs, start=1):
+        tids = _seed_raw_turns(
+            settings2,
+            art2,
+            person=ALICE,
+            conversation_id=cid,
+            turns=[{"problem_text": text}],
+            subject_preview=text[:80],
+            base_offset_hours=-15.0 + idx,
+        )
+        written = persist_structural_tags_for_turn(
+            conversation_store=conv2,
+            conversation_id=cid,
+            turn_index=1,
+            expected_owner_canonical_user_id=ALICE,
+            interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+            team_id=TEAM,
+            agent_id="lead_1",
+            from_tainted_turn=False,
+            strands_messages=_gh_tool_msg(url),
+            expected_task_id=tids[0],
+        )
+        assert exp_repo in written and exp_issue in written
+        rt2.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id=cid, now_utc=_iso(-15.0 + idx + 0.1))
+
+    topics2 = repo2.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True)
+    assert len(topics2) == 3, f"Expected 3 separate topics, got {[t.title for t in topics2]}"
+
+    l4_cache = build_dream_layer4_context(
+        dream_repository=repo2,
+        dream_ranker=ranker2,
+        team_id=TEAM,
+        verified_person=ALICE,
+        query_text="What did we decide about the session cache?",
+    )
+    assert "NOW: Use Redis for storage" in l4_cache.text
+    assert "Minio" not in l4_cache.text
+
+    # Real follow-up on acme/shop issue #11 MUST attach to the session cache topic!
+    tids_fu = _seed_raw_turns(
+        settings2,
+        art2,
+        person=ALICE,
+        conversation_id="conv_r2_11_fu",
+        turns=[{"problem_text": "Bump eviction TTL to 30 minutes and emit hit-rate metrics."}],
+        subject_preview="Bump eviction TTL",
+        base_offset_hours=-5.0,
+    )
+    written_fu = persist_structural_tags_for_turn(
+        conversation_store=conv2,
+        conversation_id="conv_r2_11_fu",
+        turn_index=1,
+        expected_owner_canonical_user_id=ALICE,
+        interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+        team_id=TEAM,
+        agent_id="lead_1",
+        from_tainted_turn=False,
+        strands_messages=_gh_tool_msg("https://github.com/acme/shop/issues/11"),
+        expected_task_id=tids_fu[0],
+    )
+    assert "repo:acme/shop" in written_fu and "issue:11" in written_fu
+    r_fu = rt2.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_r2_11_fu", now_utc=_iso(-4.5))
+    assert r_fu.topics_created == 0 and r_fu.topics_updated == 1
+    topics2_after = repo2.list_topics(team_id=TEAM, owner_scope_key=ALICE, include_tainted=True)
+    assert len(topics2_after) == 3
+    cache_topic = next(t for t in topics2_after if "session cache" in t.title.lower())
+    assert cache_topic.touch_count == 2
+
+    # Unrelated turns sharing a kb: tag stay separate; turns sharing an exact obj: tag attach.
+    tids_kb1 = _seed_raw_turns(
+        settings2, art2, person=ALICE, conversation_id="conv_kb_1",
+        turns=[{"problem_text": "Rotate warehouse forklift batteries every Friday."}],
+        subject_preview="Warehouse forklift batteries", base_offset_hours=-3.0,
+    )
+    persist_structural_tags_for_turn(
+        conversation_store=conv2, conversation_id="conv_kb_1", turn_index=1,
+        expected_owner_canonical_user_id=ALICE, interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+        team_id=TEAM, agent_id="lead_1", from_tainted_turn=False,
+        work_ledger_labels=[{"label_kind": "kb", "metadata": {"kb_slug": "ops-handbook"}}],
+        expected_task_id=tids_kb1[0],
+    )
+    rt2.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_kb_1", now_utc=_iso(-2.9))
+
+    tids_kb2 = _seed_raw_turns(
+        settings2, art2, person=ALICE, conversation_id="conv_kb_2",
+        turns=[{"problem_text": "Order ergonomic keyboards for the design studio."}],
+        subject_preview="Ergonomic keyboards", base_offset_hours=-2.5,
+    )
+    persist_structural_tags_for_turn(
+        conversation_store=conv2, conversation_id="conv_kb_2", turn_index=1,
+        expected_owner_canonical_user_id=ALICE, interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+        team_id=TEAM, agent_id="lead_1", from_tainted_turn=False,
+        work_ledger_labels=[{"label_kind": "kb", "metadata": {"kb_slug": "ops-handbook"}}],
+        expected_task_id=tids_kb2[0],
+    )
+    r_kb2 = rt2.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_kb_2", now_utc=_iso(-2.4))
+    assert r_kb2.topics_created == 1
+
+    tids_obj1 = _seed_raw_turns(
+        settings2, art2, person=ALICE, conversation_id="conv_obj_1",
+        turns=[{"problem_text": "Kick off quarterly vendor compliance audit."}],
+        subject_preview="Vendor compliance audit", base_offset_hours=-2.0,
+    )
+    persist_structural_tags_for_turn(
+        conversation_store=conv2, conversation_id="conv_obj_1", turn_index=1,
+        expected_owner_canonical_user_id=ALICE, interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+        team_id=TEAM, agent_id="lead_1", from_tainted_turn=False,
+        work_ledger_labels=[{"label_kind": "objective", "metadata": {"objective_id": "obj_42"}}],
+        expected_task_id=tids_obj1[0],
+    )
+    rt2.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_obj_1", now_utc=_iso(-1.9))
+
+    tids_obj2 = _seed_raw_turns(
+        settings2, art2, person=ALICE, conversation_id="conv_obj_2",
+        turns=[{"problem_text": "Upload signed SOC2 questionnaire to archive."}],
+        subject_preview="SOC2 questionnaire", base_offset_hours=-1.5,
+    )
+    persist_structural_tags_for_turn(
+        conversation_store=conv2, conversation_id="conv_obj_2", turn_index=1,
+        expected_owner_canonical_user_id=ALICE, interaction_class=INTERACTION_CLASS_HUMAN_LEAD,
+        team_id=TEAM, agent_id="lead_1", from_tainted_turn=False,
+        work_ledger_labels=[{"label_kind": "objective", "metadata": {"objective_id": "obj_42"}}],
+        expected_task_id=tids_obj2[0],
+    )
+    r_obj2 = rt2.consolidate_conversation(team_id=TEAM, owner_scope_key=ALICE, conversation_id="conv_obj_2", now_utc=_iso(-1.4))
+    assert r_obj2.topics_created == 0 and r_obj2.topics_updated == 1
+
 
