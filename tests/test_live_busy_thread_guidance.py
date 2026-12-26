@@ -435,8 +435,18 @@ async def test_guidance_for_a_queued_thread_is_accepted_before_it_starts(
         _Turn("BRAVO-REQUEST", _answer("Bravo finished with guidance."), release=hold_bravo),
     )
     async with _team(tmp_path, *turns) as team:
-        session = team.gateway.application.start_new_session().session_key
-        other = team.gateway.application.start_new_session().session_key
+        session_rec = team.gateway.application.start_new_session()
+        other_rec = team.gateway.application.start_new_session()
+        session = session_rec.session_key
+        other = other_rec.session_key
+        # New sessions default to Run concurrently on (parallel lanes); turn it off so both
+        # threads share the lead's main lane and BRAVO genuinely queues behind XRAY.
+        team.gateway.state_store.session_repository.set_session_parallel(
+            session, conversation_id=session_rec.conversation_id, parallel_thread=False
+        )
+        team.gateway.state_store.session_repository.set_session_parallel(
+            other, conversation_id=other_rec.conversation_id, parallel_thread=False
+        )
         await asyncio.wait_for(team.send("ALPHA-REQUEST", session_key=session), WAIT_SECONDS)
         xray = team.send("XRAY-REQUEST", session_key=other)
         await asyncio.wait_for(turns[1].started.wait(), WAIT_SECONDS)
