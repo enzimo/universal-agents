@@ -74,6 +74,9 @@ from storage.dream_topic_repository import (
     DreamTopicRecord,
     DreamTopicRepository,
     DreamTopicStateChangedError,
+    PENDING_ASSERT_DECISION_KEY,
+    PENDING_DECISION_KEYS,
+    PENDING_RETRACT_DECISION_KEY,
     SCOPE_KIND_PERSONAL,
     normalize_dream_slug,
     require_personal_scope,
@@ -1005,10 +1008,10 @@ def _extract_turn_decisions(
             return
         clean_key = (
             key
-            if key in ("__pending_retract__", "__pending_assert__")
+            if key in PENDING_DECISION_KEYS
             else normalize_dream_slug(key, fallback="decision")
         )
-        if clean_key not in ("__pending_retract__", "__pending_assert__") and _is_secret_decision_key(clean_key):
+        if clean_key not in PENDING_DECISION_KEYS and _is_secret_decision_key(clean_key):
             return
         clean_own_key = normalize_dream_slug(own_key, fallback="decision")
         clean_text = " ".join(str(text or "").split()).strip()[:200]
@@ -1033,12 +1036,12 @@ def _extract_turn_decisions(
             )
         )
         if action == "retract":
-            if clean_key not in ("__pending_retract__", "__pending_assert__") and (
+            if clean_key not in PENDING_DECISION_KEYS and (
                 target_text is None
                 or _norm_decision_text(active_by_key.get(clean_key, "")) == _norm_decision_text(target_text)
             ):
                 active_by_key.pop(clean_key, None)
-        elif clean_key != "__pending_assert__":
+        elif clean_key != PENDING_ASSERT_DECISION_KEY:
             active_by_key[clean_key] = clean_text
             key_history.setdefault(clean_key, set()).update(_content_tokens(f"{clean_key} {clean_text}"))
 
@@ -1235,7 +1238,7 @@ def _extract_turn_decisions(
                             and not _contains_redacted_marker(frag_src)
                         ):
                             _emit(
-                                key="__pending_assert__",
+                                key=PENDING_ASSERT_DECISION_KEY,
                                 text=f"Use {val}",
                                 action="active",
                                 own_key=normalize_dream_slug(val, fallback="choice"),
@@ -1280,7 +1283,7 @@ def _extract_turn_decisions(
                     elif allow_deferred_unresolved and clean_cancel_frag is not None:
                         last_deferred_retract_frag = clean_cancel_frag
                         _emit(
-                            key="__pending_retract__",
+                            key=PENDING_RETRACT_DECISION_KEY,
                             text=raw_c[:180],
                             action="retract",
                             retraction_reason=raw_c[:180],
@@ -1439,7 +1442,7 @@ def _extract_turn_decisions(
                             and not _contains_redacted_marker(frag_src)
                         ):
                             _emit(
-                                key="__pending_assert__",
+                                key=PENDING_ASSERT_DECISION_KEY,
                                 text=f"Use {val}",
                                 action="active",
                                 own_key=normalize_dream_slug(val, fallback="choice"),
@@ -3133,6 +3136,7 @@ class DreamConsolidationRuntime:
 
                                 active_by_key: dict[str, str] = {}
                                 known_by_key: dict[str, set[str]] = {}
+                                same_conv_prior_keys: set[str] = set()
                                 if existing_topic is not None:
                                     all_prior_decs: Sequence[DreamDecisionRecord] = self._repo.list_decisions(
                                         team_id=clean_team,
@@ -3144,26 +3148,44 @@ class DreamConsolidationRuntime:
                                         known_by_key.setdefault(pdec.decision_key, set()).update(
                                             _content_tokens(f"{pdec.decision_key} {pdec.decision_text}")
                                         )
+                                        if pdec.source_conversation_id == cid:
+                                            same_conv_prior_keys.add(pdec.decision_key)
                                         if pdec.status == "active":
                                             active_by_key[pdec.decision_key] = pdec.decision_text
 
                                 extracted_decisions: list[ExtractedDecision] = []
+                                decision_allow_cross: list[bool] = []
                                 extracted_loops: list[str] = []
                                 for turn in sturns:
                                     t_idx = int(turn["turn_index"])
                                     user_text = cleaned_texts[t_idx]
                                     vf = str(turn.get("created_at") or "").strip() or None
-                                    extracted_decisions.extend(
-                                        _extract_turn_decisions(
-                                            conversation_id=cid,
-                                            turn_index=t_idx,
-                                            user_text=user_text,
-                                            valid_from_utc=vf,
-                                            active_by_key=active_by_key,
-                                            known_by_key=known_by_key,
-                                            allow_deferred_unresolved=_has_older_unconsolidated_turns(vf, t_idx),
-                                        )
+                                    turn_decs = _extract_turn_decisions(
+                                        conversation_id=cid,
+                                        turn_index=t_idx,
+                                        user_text=user_text,
+                                        valid_from_utc=vf,
+                                        active_by_key=active_by_key,
+                                        known_by_key=known_by_key,
+                                        allow_deferred_unresolved=_has_older_unconsolidated_turns(vf, t_idx),
                                     )
+                                    turn_explicit = turn_has_explicit_heading.get(t_idx, False)
+                                    for d in turn_decs:
+                                        extracted_decisions.append(d)
+                                        # Never allow a cross-topic move for a decision that matched
+                                        # an assertion already stated in this same conversation.
+                                        can_cross = bool(
+                                            d.deferred_target_fragment
+                                            and not turn_explicit
+                                            and d.decision_key not in same_conv_prior_keys
+                                        )
+                                        decision_allow_cross.append(can_cross)
+                                        if (
+                                            d.action != "retract"
+                                            and d.decision_key not in PENDING_DECISION_KEYS
+                                            and not d.deferred_target_fragment
+                                        ):
+                                            same_conv_prior_keys.add(d.decision_key)
                                     for loop in _extract_open_loops(user_text):
                                         if loop not in extracted_loops:
                                             extracted_loops.append(loop)
@@ -3215,6 +3237,7 @@ class DreamConsolidationRuntime:
                                                         source_turn_index=ck_turn_idx,
                                                     )
                                                 )
+                                                decision_allow_cross.append(False)
 
                                 raw_cites = _extract_raw_citations(cid, sturns, cleaned_texts=cleaned_texts)
                                 verified_cites = verify_segment_citations_gate1(
@@ -3345,17 +3368,14 @@ class DreamConsolidationRuntime:
                                         target_decision_text=d.target_decision_text,
                                         deferred_target_fragment=d.deferred_target_fragment,
                                         own_decision_key=d.own_decision_key,
-                                        allow_cross_topic_rebind=bool(
-                                            d.deferred_target_fragment
-                                            and not turn_has_explicit_heading.get(d.source_turn_index, False)
-                                        ),
+                                        allow_cross_topic_rebind=allow_cross,
                                         source_conversation_id=d.source_conversation_id,
                                         source_turn_index=d.source_turn_index,
                                         external_content_tainted=seg_tainted,
                                         taint_sources=tuple(seg_taint_sources) if seg_tainted else (),
                                         valid_from_utc=d.valid_from_utc,
                                     )
-                                    for d in extracted_decisions
+                                    for d, allow_cross in zip(extracted_decisions, decision_allow_cross, strict=True)
                                 ]
 
                                 linked_records: dict[str, list[str]] = {"conversation_ids": [cid]}

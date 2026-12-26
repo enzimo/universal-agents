@@ -5189,6 +5189,64 @@ def test_consolidation_guaranteed_forward_progress_under_tight_budget(
     for secret_val in ("hunter-two", "perro99", "hunter2abc"):
         assert secret_val not in stored_blob, f"Leaked {secret_val!r} into stored Dream records: {stored_blob!r}"
 
+    # 7. Spaced card/IBAN next to a long URL redacts end-to-end, while benign 'admin/audit-log for auth events'
+    # keeps its full decision intact.
+    long_url = "https://example.com/" + ("a-" * 400)
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="diana_redaction_e2e",
+        conversation_id="conv_red_e2e_spaced",
+        turns=[
+            {
+                "problem_text": (
+                    "topic: Billing Links\n"
+                    f"Pay with card 4111 1111 1111 1111 on {long_url}\n"
+                    f"Wire iban DE89 3704 0044 0532 0130 00 via {long_url}"
+                )
+            }
+        ],
+    )
+    _seed_raw_turns(
+        settings,
+        art_dir,
+        person="diana_redaction_e2e",
+        conversation_id="conv_red_e2e_audit",
+        turns=[{"problem_text": "topic: Audit Events\nWe decided to use admin/audit-log for auth events."}],
+    )
+    assert (
+        runtime.consolidate_conversation(
+            team_id=TEAM,
+            owner_scope_key="diana_redaction_e2e",
+            conversation_id="conv_red_e2e_spaced",
+            max_seconds=60.0,
+            now_utc=_iso(0),
+        ).episodes_committed
+        == 1
+    )
+    assert (
+        runtime.consolidate_conversation(
+            team_id=TEAM,
+            owner_scope_key="diana_redaction_e2e",
+            conversation_id="conv_red_e2e_audit",
+            max_seconds=60.0,
+            now_utc=_iso(0),
+        ).episodes_committed
+        == 1
+    )
+    t_links = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key="diana_redaction_e2e", slug="billing-links")
+    assert t_links is not None
+    links_blob = f"{t_links.summary_text} {t_links.pretokenized_text}"
+    assert "4111" not in links_blob and "DE89" not in links_blob
+    t_aud = dream_repo.get_topic_by_slug(team_id=TEAM, owner_scope_key="diana_redaction_e2e", slug="audit-events")
+    assert t_aud is not None
+    aud_decs = [
+        d.decision_text
+        for d in dream_repo.list_decisions(team_id=TEAM, owner_scope_key="diana_redaction_e2e", topic_id=t_aud.topic_id)
+        if d.status == "active"
+    ]
+    assert aud_decs == ["Use admin/audit-log for auth events"]
+
 
 
 

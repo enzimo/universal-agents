@@ -63,6 +63,9 @@ SCOPE_KIND_PERSONAL = "personal"
 VALID_TOPIC_STATUSES = frozenset({"active", "dormant", "merged", "deleted"})
 VALID_DECISION_STATUSES = frozenset({"active", "superseded", "retracted"})
 VALID_STATEMENT_KINDS = frozenset({"assert", "retract"})
+PENDING_ASSERT_DECISION_KEY = "__pending_assert__"
+PENDING_RETRACT_DECISION_KEY = "__pending_retract__"
+PENDING_DECISION_KEYS = frozenset({PENDING_ASSERT_DECISION_KEY, PENDING_RETRACT_DECISION_KEY})
 VALID_CUE_ORIGINS = frozenset({"dream", "confirmed"})
 VALID_EDGE_RELATIONS = frozenset({"related", "depends_on", "split_from", "merged_into", "follows"})
 
@@ -1054,7 +1057,7 @@ def _recompute_decision_timeline_in_tx(
     valid_until: list[Optional[str]] = [None] * n
     unmatched_retractions: list[str] = []
 
-    if decision_key == "__pending_assert__":
+    if decision_key == PENDING_ASSERT_DECISION_KEY:
         for idx, row in enumerate(rows):
             vf = str(row["valid_from_utc"])
             conn.execute(
@@ -1167,6 +1170,8 @@ def _rebind_orphaned_decision_key_in_tx(
 ) -> Optional[str]:
     """Re-derive ``decision_key`` for surviving rows when every turn that authored it was deleted."""
 
+    if decision_key in PENDING_DECISION_KEYS:
+        return None
     b = dialect.bind
     rows = conn.execute(
         f"""
@@ -1280,11 +1285,11 @@ def _resolve_deferred_decision_links_in_tx(
                valid_from_utc, source_turn_index, statement_order, source_conversation_id
         FROM dream_topic_decisions
         WHERE topic_id IN ({tid_marks}) AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-          AND statement_kind = 'assert' AND decision_key != '__pending_assert__'
+          AND statement_kind = 'assert' AND decision_key != {b}
         ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC,
                  source_conversation_id ASC, decision_id ASC
         """,
-        (*tid_list, team_id, scope_kind, owner_scope_key),
+        (*tid_list, team_id, scope_kind, owner_scope_key, PENDING_ASSERT_DECISION_KEY),
     ).fetchall()
     if not assert_rows:
         return set(), {}, set()
@@ -1297,6 +1302,21 @@ def _resolve_deferred_decision_links_in_tx(
             str(r["source_conversation_id"] or ""),
             str(r["decision_id"]),
         )
+
+    assert_entries: list[dict[str, Any]] = [
+        {
+            "decision_id": str(r["decision_id"]),
+            "topic_id": str(r["topic_id"]),
+            "decision_key": str(r["decision_key"]),
+            "decision_text": str(r["decision_text"] or ""),
+            "valid_from_utc": str(r["valid_from_utc"]),
+            "source_turn_index": int(r["source_turn_index"] or 0),
+            "statement_order": int(r["statement_order"] or 0),
+            "source_conversation_id": str(r["source_conversation_id"] or ""),
+        }
+        for r in assert_rows
+    ]
+    assert_entry_by_id: dict[str, dict[str, Any]] = {e["decision_id"]: e for e in assert_entries}
 
     touched: set[str] = set()
     rebound_retractions: dict[str, tuple[str, str]] = {}
@@ -1313,28 +1333,28 @@ def _resolve_deferred_decision_links_in_tx(
         allow_cross = bool(drow["allow_cross_topic_rebind"])
 
         matched_assert = None
-        for arow in assert_rows:
-            if str(arow["decision_id"]) == did:
+        for arow in assert_entries:
+            if arow["decision_id"] == did:
                 continue
             if _order_key(arow) >= dord:
                 break
-            atid = str(arow["topic_id"])
+            atid = arow["topic_id"]
             if atid != src_tid and not allow_cross:
                 continue
-            akey = str(arow["decision_key"])
-            atext = str(arow["decision_text"] or "")
+            akey = arow["decision_key"]
+            atext = arow["decision_text"]
             if _deferred_target_matches_assertion(frag, akey, atext):
                 matched_assert = arow
 
         if matched_assert is None:
             continue
 
-        target_tid = str(matched_assert["topic_id"])
+        target_tid = matched_assert["topic_id"]
         moved_topic = src_tid != target_tid
 
         # Once a deferred row is already matched to an earlier assertion on its current topic,
         # never move it backwards to an older assertion (only move forward to a strictly newer target).
-        if dkey not in ("__pending_retract__", "__pending_assert__"):
+        if dkey not in PENDING_DECISION_KEYS:
             cur_asserts = conn.execute(
                 f"""
                 SELECT decision_id, decision_key, decision_text,
@@ -1362,10 +1382,10 @@ def _resolve_deferred_decision_links_in_tx(
             if cur_target is not None and _order_key(matched_assert) <= _order_key(cur_target):
                 continue
 
-        target_key = str(matched_assert["decision_key"])
+        target_key = matched_assert["decision_key"]
         target_sha = _decision_text_sha256(matched_assert["decision_text"])
         if dkind == "retract":
-            if moved_topic or dkey != target_key or dkey == "__pending_retract__":
+            if moved_topic or dkey != target_key or dkey == PENDING_RETRACT_DECISION_KEY:
                 conn.execute(
                     f"""
                     UPDATE dream_topic_decisions
@@ -1398,6 +1418,26 @@ def _resolve_deferred_decision_links_in_tx(
                 """,
                 (target_tid, target_key, now_ts, did),
             )
+            # Keep the in-memory assertion list synchronized so later deferred rows in a multi-step
+            # chain (e.g. A -> B -> C or A -> drop+switch B -> drop B) bind in this same pass.
+            existing_entry = assert_entry_by_id.get(did)
+            if existing_entry is not None:
+                existing_entry["topic_id"] = target_tid
+                existing_entry["decision_key"] = target_key
+            else:
+                new_entry = {
+                    "decision_id": did,
+                    "topic_id": target_tid,
+                    "decision_key": target_key,
+                    "decision_text": str(drow["decision_text"] or ""),
+                    "valid_from_utc": str(drow["valid_from_utc"]),
+                    "source_turn_index": int(drow["source_turn_index"] or 0),
+                    "statement_order": int(drow["statement_order"] or 0),
+                    "source_conversation_id": str(drow["source_conversation_id"] or ""),
+                }
+                assert_entry_by_id[did] = new_entry
+                assert_entries.append(new_entry)
+                assert_entries.sort(key=_order_key)
             if src_tid == topic_id:
                 touched.add(dkey)
             else:
@@ -1523,6 +1563,73 @@ def _rebuild_topic_from_intact_episodes_in_tx(
     ).fetchall()
 
     if not ep_rows:
+        # Before deleting an empty topic, relocate any surviving decisions that had moved here from
+        # an intact episode on another topic back to their own episode's topic and replay timelines.
+        surviving_moved = conn.execute(
+            f"""
+            SELECT d.decision_id, d.decision_key, d.own_decision_key,
+                   ep.topic_id AS home_topic_id
+            FROM dream_topic_decisions d
+            JOIN dream_topic_episodes ep
+              ON ep.episode_id = d.episode_id
+             AND ep.team_id = d.team_id
+             AND ep.scope_kind = d.scope_kind
+             AND ep.owner_scope_key = d.owner_scope_key
+            WHERE d.topic_id = {b}
+              AND d.team_id = {b}
+              AND d.scope_kind = {b}
+              AND d.owner_scope_key = {b}
+              AND ep.topic_id != {b}
+            ORDER BY d.valid_from_utc ASC, d.source_turn_index ASC, d.statement_order ASC,
+                     d.source_conversation_id ASC, d.decision_id ASC
+            """,
+            (topic_id, team_id, scope_kind, owner_scope_key, topic_id),
+        ).fetchall()
+        restored_timelines: set[tuple[str, str]] = set()
+        for mrow in surviving_moved:
+            did = str(mrow["decision_id"])
+            old_key = str(mrow["decision_key"])
+            own_key = str(mrow["own_decision_key"] or "").strip()
+            home_tid = str(mrow["home_topic_id"])
+            new_key = old_key if old_key in PENDING_DECISION_KEYS else (own_key or old_key)
+            conn.execute(
+                f"""
+                UPDATE dream_topic_decisions
+                SET topic_id = {b},
+                    decision_key = {b},
+                    superseded_by_decision_id = NULL,
+                    retracted_by_decision_id = NULL,
+                    target_decision_sha256 = NULL,
+                    target_decision_text = NULL,
+                    updated_at_utc = {b}
+                WHERE decision_id = {b}
+                """,
+                (home_tid, new_key, now_ts, did),
+            )
+            restored_timelines.add((home_tid, new_key))
+        refreshed_home_topics: set[str] = set()
+        for htid, hkey in sorted(restored_timelines):
+            _recompute_decision_timeline_in_tx(
+                conn,
+                dialect,
+                topic_id=htid,
+                team_id=team_id,
+                scope_kind=scope_kind,
+                owner_scope_key=owner_scope_key,
+                decision_key=hkey,
+                now_ts=now_ts,
+            )
+            refreshed_home_topics.add(htid)
+        for htid in sorted(refreshed_home_topics):
+            _refresh_topic_pretokenized_in_tx(
+                conn,
+                dialect,
+                topic_id=htid,
+                team_id=team_id,
+                scope_kind=scope_kind,
+                owner_scope_key=owner_scope_key,
+            )
+
         cur_cues = conn.execute(
             f"DELETE FROM dream_topic_cues WHERE topic_id = {b} AND team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}",
             (topic_id, team_id, scope_kind, owner_scope_key),
@@ -2126,10 +2233,16 @@ class DreamTopicRepository(DualBackendStore):
                     SELECT *
                     FROM dream_topic_decisions
                     WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
-                      AND decision_key NOT IN ('__pending_assert__', '__pending_retract__')
+                      AND decision_key NOT IN ({b}, {b})
                     ORDER BY valid_from_utc ASC, source_turn_index ASC, statement_order ASC, decision_id ASC
                     """,
-                    (clean_team, clean_scope, clean_owner),
+                    (
+                        clean_team,
+                        clean_scope,
+                        clean_owner,
+                        PENDING_ASSERT_DECISION_KEY,
+                        PENDING_RETRACT_DECISION_KEY,
+                    ),
                 ).fetchall()
                 cue_rows = conn.execute(
                     f"""
@@ -2990,7 +3103,8 @@ class DreamTopicRepository(DualBackendStore):
 
         for item in decisions:
             action = str(item.action or "active").strip().lower()
-            d_key = normalize_dream_slug(item.decision_key, fallback="decision")
+            raw_key = str(item.decision_key or "").strip()
+            d_key = raw_key if raw_key in PENDING_DECISION_KEYS else normalize_dream_slug(raw_key, fallback="decision")
             d_text = str(item.decision_text or "").strip()
             src_conv = str(item.source_conversation_id or "").strip()
             src_turn = int(item.source_turn_index or 0)
@@ -4044,9 +4158,17 @@ class DreamTopicRepository(DualBackendStore):
             f"owner_scope_key = {b}",
             f"status IN ({status_marks})",
             f"statement_kind IN ({kind_marks})",
-            "decision_key NOT IN ('__pending_assert__', '__pending_retract__')",
+            f"decision_key NOT IN ({b}, {b})",
         ]
-        params: list[Any] = [clean_team, clean_scope, clean_owner, *valid_statuses, *valid_kinds]
+        params: list[Any] = [
+            clean_team,
+            clean_scope,
+            clean_owner,
+            *valid_statuses,
+            *valid_kinds,
+            PENDING_ASSERT_DECISION_KEY,
+            PENDING_RETRACT_DECISION_KEY,
+        ]
         if topic_id:
             clauses.append(f"topic_id = {b}")
             params.append(str(topic_id).strip())
@@ -4087,10 +4209,17 @@ class DreamTopicRepository(DualBackendStore):
                 WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
                   AND topic_id IN ({marks})
                   AND status = 'active' AND statement_kind = 'assert'
-                  AND decision_key NOT IN ('__pending_assert__', '__pending_retract__')
+                  AND decision_key NOT IN ({b}, {b})
                 ORDER BY valid_from_utc ASC, decision_id ASC
                 """,
-                (clean_team, clean_scope, clean_owner, *clean_ids),
+                (
+                    clean_team,
+                    clean_scope,
+                    clean_owner,
+                    *clean_ids,
+                    PENDING_ASSERT_DECISION_KEY,
+                    PENDING_RETRACT_DECISION_KEY,
+                ),
             ).fetchall()
         by_topic: dict[str, list[DreamDecisionRecord]] = {tid: [] for tid in clean_ids}
         for row in rows:
@@ -4122,9 +4251,15 @@ class DreamTopicRepository(DualBackendStore):
             f"team_id = {b}",
             f"scope_kind = {b}",
             f"owner_scope_key = {b}",
-            "decision_key NOT IN ('__pending_assert__', '__pending_retract__')",
+            f"decision_key NOT IN ({b}, {b})",
         ]
-        params: list[Any] = [clean_team, clean_scope, clean_owner]
+        params: list[Any] = [
+            clean_team,
+            clean_scope,
+            clean_owner,
+            PENDING_ASSERT_DECISION_KEY,
+            PENDING_RETRACT_DECISION_KEY,
+        ]
         if topic_ids is not None:
             clean_ids = sorted({str(t).strip() for t in topic_ids if str(t or "").strip()})
             if not clean_ids:
@@ -5350,6 +5485,9 @@ __all__ = [
     "DreamTopicRepository",
     "DreamTopicStateChangedError",
     "MAX_REDIRECT_HOPS",
+    "PENDING_ASSERT_DECISION_KEY",
+    "PENDING_DECISION_KEYS",
+    "PENDING_RETRACT_DECISION_KEY",
     "SCOPE_KIND_PERSONAL",
     "VALID_CUE_ORIGINS",
     "VALID_DECISION_STATUSES",

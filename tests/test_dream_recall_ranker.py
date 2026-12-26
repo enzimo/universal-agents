@@ -1414,6 +1414,10 @@ def test_redaction_covers_markdown_arrows_slash_creds_localized_labels_and_sensi
         "Check root/child hierarchy and admin/manager role on the admin/billing page.",
         "Use admin/billing-page for refunds and admin/users.py for exports.",
         "Inspect root/child-process, user/profile-page, login/signup-flow, admin/api/v1, and admin/v2.",
+        "We decided to use admin/audit-log for auth events.",
+        "Fix the auth bug on admin/user-settings",
+        "Rename root/feature-flags after login",
+        "ssh into staging and open admin/release-notes",
         "Palabra clave: presupuesto anual",
         "La clave es usar Postgres",
     ]
@@ -1448,6 +1452,20 @@ def test_redaction_long_hyphenated_inputs_stay_linear_and_redact_embedded_secret
     assert "123-45-6789" not in redacted_embedded
     assert "sk-proj-abcdefghijklmnopqrstuvwxyz123456" not in redacted_embedded
     assert "[REDACTED]" in redacted_embedded
+
+    # Spaced card, IBAN, and SSN values on the SAME line as a long (>512-char) URL must still redact cleanly.
+    long_url = "https://example.com/" + ("a-" * 400)
+    for raw_spaced, needle in (
+        (f"card 4111 1111 1111 1111 {long_url}", "4111 1111 1111 1111"),
+        (f"iban DE89 3704 0044 0532 0130 00 {long_url}", "DE89 3704 0044 0532 0130 00"),
+        (f"ssn 123 45 6789 {long_url}", "123 45 6789"),
+    ):
+        t0 = time.perf_counter()
+        red_spaced = redact_dream_text(raw_spaced)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5, f"Spaced secret + long URL took {elapsed:.3f}s"
+        assert needle not in red_spaced, f"Leaked spaced secret {needle!r} next to long URL: {red_spaced[:120]!r}"
+        assert "[REDACTED]" in red_spaced
 
 
 def test_ranker_cache_guards_against_stale_cold_load_overwrite(tmp_path: Path) -> None:

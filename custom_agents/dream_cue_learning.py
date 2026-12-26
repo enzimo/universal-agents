@@ -63,6 +63,17 @@ _USER_SLASH_PASS_RE = re.compile(
 _LOGIN_CONTEXT_RE = re.compile(
     r"(?i)\b(?:log\s+in|(?<!/)login(?!\s*/)|sign\s*in|connect|connecting|auth|authenticate|credentials?|creds?|ssh|sudo|basic\s+auth|username/password|user/pass)\b"
 )
+# Tighter pair-adjacent login-action patterns for hyphenated/dotted slugs after admin/ or root/
+# so nouns like 'auth events' or 'after login' elsewhere on the line never redact page/branch names.
+_SLUG_LOGIN_BEFORE_RE = re.compile(
+    r"(?i)(?:\b(?:log[ \t]+in|(?<!/)login|sign[ \t]*in|connect(?:ing)?|authenticate|ssh|sudo|basic[ \t]+auth|credentials?|creds?|username/password|user/pass)"
+    r"(?:[ \t]+(?:as|with|using|via|to))?|[ \t]*[:=])[ \t]*$"
+)
+_SLUG_LOGIN_AFTER_RE = re.compile(
+    r"(?i)^[ \t]+(?:to[ \t]+(?:connect|log[ \t]*in|sign[ \t]*in|auth(?:enticate)?|ssh|sudo|access)\b"
+    r"|for[ \t]+(?:ssh|sudo|login|log[ \t]*in|sign[ \t]*in|authentication|basic[ \t]+auth)\b"
+    r"|(?:credentials?|creds?)\b)"
+)
 _CJK_SEP = r"(?:(?:是|为|は|です|는|은|입니다)(?:[ \t]*[:：=])?|=>|->|:=|[:=>：])"
 _CJK_SECRET_LABEL_RE = re.compile(
     r"(密码|密碼|口令|密钥|パスワード|비밀번호)[ \t]*"
@@ -1096,9 +1107,16 @@ def _redact_user_slash_pass_on_line(line: str) -> str:
         if not rhs_clean or rhs_clean == "[REDACTED]" or rhs_low in _SAFE_SLASH_RIGHT_WORDS:
             return match.group(0)
         if _is_plain_slash_path_or_slug(rhs_clean):
+            has_sep = any(ch in "-_." for ch in rhs_clean)
+            if has_sep:
+                before = line[: match.start()]
+                after = line[match.end() :]
+                pair_login_ctx = bool(_SLUG_LOGIN_BEFORE_RE.search(before) or _SLUG_LOGIN_AFTER_RE.search(after))
+            else:
+                pair_login_ctx = has_login_ctx
             if (
                 acct in _STRONG_SLASH_ACCOUNTS
-                and has_login_ctx
+                and pair_login_ctx
                 and "/" not in rhs_clean
                 and not _SHORT_VERSION_SEG_RE.match(rhs_clean)
                 and not _is_filename_with_known_ext(rhs_clean)
@@ -1129,25 +1147,39 @@ def _apply_bounded_shared_redaction(line: str) -> str:
         line, _sensitive_findings = _SENSITIVE_CONTENT_RULES.redact(line, replacement="[REDACTED]")
         return line
 
-    # Split oversized unbroken tokens into <=256-char chunks so shared regexes stay strictly O(N).
-    rebuilt_tokens: list[str] = []
-    for tok in line.split():
-        if len(tok) <= 512:
-            t_red = redact_text(tok)
-            t_red, _ = _SENSITIVE_CONTENT_RULES.redact(t_red, replacement="[REDACTED]")
-            rebuilt_tokens.append(t_red)
+    # Split ONLY oversized unbroken tokens (>512 chars) into <=256-char chunks while keeping
+    # every stretch of ordinary words and spaces intact so multi-word card/IBAN/SSN patterns match.
+    out_parts: list[str] = []
+    ordinary_buf: list[str] = []
+
+    def _flush_ordinary() -> None:
+        if not ordinary_buf:
+            return
+        stretch = "".join(ordinary_buf)
+        ordinary_buf.clear()
+        s_red = redact_text(stretch)
+        s_red, _ = _SENSITIVE_CONTENT_RULES.redact(s_red, replacement="[REDACTED]")
+        out_parts.append(s_red)
+
+    for part in re.split(r"(\s+)", line):
+        if not part:
             continue
-        if _is_secret_or_random_chunk(tok.strip(_OUTER_PUNCT)):
-            rebuilt_tokens.append("[REDACTED]")
+        if part.isspace() or len(part) <= 512:
+            ordinary_buf.append(part)
+            continue
+        _flush_ordinary()
+        if _is_secret_or_random_chunk(part.strip(_OUTER_PUNCT)):
+            out_parts.append("[REDACTED]")
             continue
         pieces: list[str] = []
-        for pos in range(0, len(tok), 256):
-            chunk = tok[pos : pos + 256]
+        for pos in range(0, len(part), 256):
+            chunk = part[pos : pos + 256]
             c_red = redact_text(chunk)
             c_red, _ = _SENSITIVE_CONTENT_RULES.redact(c_red, replacement="[REDACTED]")
             pieces.append(c_red)
-        rebuilt_tokens.append("".join(pieces))
-    return " ".join(rebuilt_tokens)
+        out_parts.append("".join(pieces))
+    _flush_ordinary()
+    return "".join(out_parts)
 
 
 def redact_dream_text(text: str) -> str:

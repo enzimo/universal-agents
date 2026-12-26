@@ -3543,10 +3543,14 @@ def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_a
         )
         assert [d.decision_text for d in ret_decs if d.status == "active"] == ["Use Stripe"], tag_id
 
-    # 12. An unmatched bare 'Switch to NonExistentTool.' stays invisible in active and closed decision queries.
+    # 12. An unmatched bare 'Switch to Redis.' writes a pending row under PENDING_ASSERT_DECISION_KEY
+    # that stays invisible in active, closed, list_decisions, and ranker snapshot queries.
+    from custom_agents.context_engine.dream_context import _format_micro_card
+    from storage.dream_topic_repository import PENDING_ASSERT_DECISION_KEY
+
     owner_unm = "karl_unmatched_bare"
     _seed_one(owner_unm, "conv_unm_old", "topic: Unrelated Notes\nReview quarterly budget spreadsheet.", -30.0)
-    _seed_one(owner_unm, "conv_unm_new", "topic: Vendor Work\nSwitch to NonExistentTool.", -10.0)
+    _seed_one(owner_unm, "conv_unm_new", "topic: Vendor Work\nSwitch to Redis.", -10.0)
     runtime.consolidate_conversation(
         team_id=TEAM, owner_scope_key=owner_unm, conversation_id="conv_unm_new", now_utc=_iso(-5.0)
     )
@@ -3555,6 +3559,16 @@ def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_a
     )
     t_unm = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_unm, slug="vendor-work")
     assert t_unm is not None
+    with repo._connect() as conn:
+        b = repo.dialect.bind
+        raw_pending_keys = [
+            str(r["decision_key"])
+            for r in conn.execute(
+                f"SELECT decision_key FROM dream_topic_decisions WHERE topic_id = {b}",
+                (t_unm.topic_id,),
+            ).fetchall()
+        ]
+    assert raw_pending_keys == [PENDING_ASSERT_DECISION_KEY]
     assert repo.list_decisions(team_id=TEAM, owner_scope_key=owner_unm, topic_id=t_unm.topic_id) == []
     assert repo.list_active_decisions_for_topics(
         team_id=TEAM, owner_scope_key=owner_unm, topic_ids=[t_unm.topic_id]
@@ -3562,6 +3576,377 @@ def test_out_of_order_consolidation_swapped_ids_and_compaction_first_on_sqlite_a
     assert repo.list_retracted_or_superseded_decisions(
         team_id=TEAM, owner_scope_key=owner_unm, topic_ids=[t_unm.topic_id]
     ) == []
+    snap_unm = repo.load_owner_ranker_snapshot(team_id=TEAM, owner_scope_key=owner_unm)
+    assert snap_unm.decisions_by_topic == {}
+
+    # 13. Single conversation with bare "Let's use Redis." / "Let's use the meeting room." stays hidden
+    # during a normal consolidate_owner sweep and never surfaces in _format_micro_card.
+    owner_1c = "laura_single_conv_bare"
+    cid_1c = "conv_1c_bare"
+    conv_repo.ensure_thread(
+        conversation_id=cid_1c,
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        owner_named_agent_type="TeamArchitect",
+        requester_name=owner_1c,
+        requester_id=owner_1c,
+        root_task_id=f"{cid_1c}_t1",
+        subject_preview="Vendor Work",
+        owner_canonical_user_id=owner_1c,
+    )
+    for t_i, t_txt, t_off in (
+        (1, "topic: Vendor Work\nPlan the vendor list.", -30.0),
+        (2, "Let's use Redis.", -20.0),
+        (3, "Let's use the meeting room.", -10.0),
+    ):
+        tid_k = f"{cid_1c}_t{t_i}"
+        conv_repo.append_turn(
+            conversation_id=cid_1c,
+            task_id=tid_k,
+            followup_to_task_id=None if t_i == 1 else f"{cid_1c}_t{t_i - 1}",
+            owner_agent_id="lead_1",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner_1c,
+            requester_id=owner_1c,
+            requester_type="user_req",
+            correlation_id=f"corr_{tid_k}",
+            problem_text=t_txt,
+            task_status="completed",
+            owner_canonical_user_id=owner_1c,
+        )
+        conv_repo.update_turn_completion(
+            task_id=tid_k,
+            task_status="completed",
+            final_answer_text="Done.",
+            turn_summary_text="Done.",
+            external_content_tainted=False,
+            origin_class="person",
+        )
+        ts_v = _iso(t_off)
+        with conv_repo._write() as conn:
+            b = conv_repo._dialect.bind
+            conn.execute(
+                f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                (ts_v, ts_v, tid_k),
+            )
+            conn.commit()
+    runtime.consolidate_owner(team_id=TEAM, owner_scope_key=owner_1c, now_utc=_iso(0.0))
+    t_1c = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_1c, slug="vendor-work")
+    assert t_1c is not None
+    assert repo.list_decisions(team_id=TEAM, owner_scope_key=owner_1c, topic_id=t_1c.topic_id) == []
+    act_1c = repo.list_active_decisions_for_topics(
+        team_id=TEAM, owner_scope_key=owner_1c, topic_ids=[t_1c.topic_id]
+    ).get(t_1c.topic_id, [])
+    assert act_1c == []
+    card_1c, _ = _format_micro_card(t_1c, act_1c)
+    assert "NOW: Use the meeting room" not in card_1c
+    assert "NOW: Use Redis" not in card_1c
+    assert "Plan the vendor list" in card_1c
+
+    # 14. Cleaning up one of two conversations with hidden pending rows never rebinds the survivor to active.
+    cleanup_repo_ooo = HistoryCleanupRepository(storage_settings)
+    owner_pc = "mike_pending_cleanup"
+    _seed_one(owner_pc, "conv_pc_older", "topic: Misc Notes\nDraft quarterly roadmap.", -40.0)
+    _seed_one(owner_pc, "conv_pc_1", "topic: Vendor Work\nLet's use Redis.", -20.0)
+    _seed_one(owner_pc, "conv_pc_2", "topic: Vendor Work\nLet's use Bazqux.", -10.0)
+    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_pc, conversation_id="conv_pc_1", now_utc=_iso(-5.0))
+    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_pc, conversation_id="conv_pc_2", now_utc=_iso(-4.0))
+    runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_pc, conversation_id="conv_pc_older", now_utc=_iso(-3.0))
+    sel_pc, _ = select_conversation_turns(
+        cleanup_repo_ooo.person_turns(owner_pc, ["conv_pc_1"]),
+        limit_at=_iso(24.0),
+        selected_at=_iso(24.0),
+        excluded=("other",),
+    )
+    plan_pc = HistoryCleanupPlanV1(
+        order_id=f"ord_pc_{uuid4().hex[:8]}",
+        team_id=TEAM,
+        person_id=owner_pc,
+        actor_agent_id="lead_1",
+        actor_agent_type="TeamArchitect",
+        source_task_id="src_pc_1",
+        authority_mode="agreement",
+        what="conversations",
+        created_at=_iso(0.0),
+        expires_at=_iso(24.0),
+        selected_at=_iso(24.0),
+        conversations=tuple(sel_pc),
+    )
+    cleanup_repo_ooo.save_plan(plan_pc, at=NOW)
+    cleanup_repo_ooo.start_deleting(plan_pc.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+    cleanup_repo_ooo.delete_manager_records(plan_pc, task_ids=[], turn_task_ids=["conv_pc_1_t1"])
+    t_pc = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_pc, slug="vendor-work")
+    assert t_pc is not None
+    assert repo.list_decisions(team_id=TEAM, owner_scope_key=owner_pc, topic_id=t_pc.topic_id) == []
+    with repo._connect() as conn:
+        b = repo.dialect.bind
+        surv_keys = [
+            str(r["decision_key"])
+            for r in conn.execute(
+                f"SELECT decision_key FROM dream_topic_decisions WHERE topic_id = {b}",
+                (t_pc.topic_id,),
+            ).fetchall()
+        ]
+    assert surv_keys == [PENDING_ASSERT_DECISION_KEY]
+
+    # 15. Dropping/replacing/switching a choice in the SAME conversation that made it never moves to another
+    # topic sharing the same objective tag (tested in both arrival orders and as a single consolidate_owner sweep).
+    for act_label, turn2_text, exp_bill_active, exp_bill_closed in (
+        ("drop", "Let's drop Stripe.", [], "retracted"),
+        ("replace", "Use Adyen instead of Stripe.", ["Use Adyen"], "superseded"),
+        ("drop_switch", "Let's drop Stripe and switch to Adyen.", ["Use Adyen"], "retracted"),
+    ):
+        for run_mode in ("in_order", "newer_first", "single_sweep"):
+            owner_sc = f"nora_sameconv_{act_label}_{run_mode}"
+            c_bill = f"conv_sc_bill_{act_label}_{run_mode}"
+            c_inv = f"conv_sc_inv_{act_label}_{run_mode}"
+            conv_repo.ensure_thread(
+                conversation_id=c_bill,
+                team_id=TEAM,
+                owner_agent_id="lead_1",
+                owner_agent_name="TeamArchitect",
+                owner_named_agent_type="TeamArchitect",
+                requester_name=owner_sc,
+                requester_id=owner_sc,
+                root_task_id=f"{c_bill}_t1",
+                subject_preview="Billing Engine",
+                owner_canonical_user_id=owner_sc,
+            )
+            for t_i, t_txt, t_off in (
+                (1, "topic: Billing Engine\nUse Stripe for payments.", -30.0),
+                (2, turn2_text, -10.0),
+            ):
+                tid_k = f"{c_bill}_t{t_i}"
+                conv_repo.append_turn(
+                    conversation_id=c_bill,
+                    task_id=tid_k,
+                    followup_to_task_id=None if t_i == 1 else f"{c_bill}_t1",
+                    owner_agent_id="lead_1",
+                    owner_named_agent_type="TeamArchitect",
+                    requester_name=owner_sc,
+                    requester_id=owner_sc,
+                    requester_type="user_req",
+                    correlation_id=f"corr_{tid_k}",
+                    problem_text=t_txt,
+                    task_status="completed",
+                    owner_canonical_user_id=owner_sc,
+                )
+                conv_repo.update_turn_completion(
+                    task_id=tid_k,
+                    task_status="completed",
+                    final_answer_text="Done.",
+                    turn_summary_text="Done.",
+                    external_content_tainted=False,
+                    origin_class="person",
+                )
+                ts_v = _iso(t_off)
+                with conv_repo._write() as conn:
+                    b = conv_repo._dialect.bind
+                    conn.execute(
+                        f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                        (ts_v, ts_v, tid_k),
+                    )
+                    conn.commit()
+                conv_repo.tag_turn(
+                    conversation_id=c_bill,
+                    turn_index=t_i,
+                    tag="obj:obj_sameconv_share",
+                    team_id=TEAM,
+                    canonical_user_id=owner_sc,
+                    tag_kind="structural",
+                )
+            _seed_one(owner_sc, c_inv, "topic: Invoice Export\nUse Stripe for invoices.", -20.0)
+            conv_repo.tag_turn(
+                conversation_id=c_inv,
+                turn_index=1,
+                tag="obj:obj_sameconv_share",
+                team_id=TEAM,
+                canonical_user_id=owner_sc,
+                tag_kind="structural",
+            )
+            if run_mode == "in_order":
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_sc, conversation_id=c_bill, now_utc=_iso(-5.0))
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_sc, conversation_id=c_inv, now_utc=_iso(-4.0))
+            elif run_mode == "newer_first":
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_sc, conversation_id=c_inv, now_utc=_iso(-5.0))
+                runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_sc, conversation_id=c_bill, now_utc=_iso(-4.0))
+            else:
+                runtime.consolidate_owner(team_id=TEAM, owner_scope_key=owner_sc, now_utc=_iso(0.0))
+
+            t_b = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_sc, slug="billing-engine")
+            t_i = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_sc, slug="invoice-export")
+            assert t_b is not None and t_i is not None
+            b_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=owner_sc, topic_id=t_b.topic_id, statement_kinds=("assert",))
+            i_decs = repo.list_decisions(team_id=TEAM, owner_scope_key=owner_sc, topic_id=t_i.topic_id, statement_kinds=("assert",))
+            assert [d.decision_text for d in b_decs if d.status == "active"] == exp_bill_active, (act_label, run_mode)
+            assert [d.decision_text for d in b_decs if d.status == exp_bill_closed] == ["Use Stripe for payments"], (act_label, run_mode)
+            assert [d.decision_text for d in i_decs if d.status == "active"] == ["Use Stripe for invoices"], (act_label, run_mode)
+
+    # 16. Multi-step 3-change chains converge across ALL 6 arrival permutations on one topic AND across linked topics.
+    chain_specs = (
+        ("rep_rep", "Use Adyen instead of Stripe.", "Use Paddle instead of Adyen.", ["Use Paddle"]),
+        ("rep_drop", "Use Adyen instead of Stripe.", "Let's drop Adyen.", []),
+        ("dropsw_drop", "Let's drop Stripe and switch to Adyen.", "Let's drop Adyen.", []),
+    )
+    for topology in ("same_topic", "linked_topics"):
+        for cname, msg2, msg3, exp_active in chain_specs:
+            for seq in permutations(("c1", "c2", "c3")):
+                tag_ch = f"{topology}_{cname}_{'_'.join(seq)}"
+                owner_ch = f"oscar_ch_{tag_ch}"
+                c_map = {k: f"conv_ch_{k}_{tag_ch}" for k in ("c1", "c2", "c3")}
+                if topology == "same_topic":
+                    _seed_one(owner_ch, c_map["c1"], "topic: Vendor Work\nUse Stripe for payments.", -30.0)
+                    _seed_one(owner_ch, c_map["c2"], f"topic: Vendor Work\n{msg2}", -20.0)
+                    _seed_one(owner_ch, c_map["c3"], f"topic: Vendor Work\n{msg3}", -10.0)
+                else:
+                    _seed_one(owner_ch, c_map["c1"], "topic: Vendor Work\nUse Stripe for payments.", -30.0)
+                    _seed_one(owner_ch, c_map["c2"], msg2, -20.0)
+                    _seed_one(owner_ch, c_map["c3"], msg3, -10.0)
+                    for cid_k in c_map.values():
+                        conv_repo.tag_turn(
+                            conversation_id=cid_k,
+                            turn_index=1,
+                            tag="obj:obj_chain_link",
+                            team_id=TEAM,
+                            canonical_user_id=owner_ch,
+                            tag_kind="structural",
+                        )
+                for step_idx, key_name in enumerate(seq):
+                    runtime.consolidate_conversation(
+                        team_id=TEAM,
+                        owner_scope_key=owner_ch,
+                        conversation_id=c_map[key_name],
+                        now_utc=_iso(-5.0 + step_idx),
+                    )
+                t_vw = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_ch, slug="vendor-work")
+                assert t_vw is not None
+                all_owner_topics = repo.list_topics(team_id=TEAM, owner_scope_key=owner_ch)
+                active_texts = [
+                    d.decision_text
+                    for tp in all_owner_topics
+                    for d in repo.list_decisions(
+                        team_id=TEAM, owner_scope_key=owner_ch, topic_id=tp.topic_id, statement_kinds=("assert",)
+                    )
+                    if d.status == "active"
+                ]
+                assert active_texts == exp_active, tag_ch
+
+    # 17. Deleting an older conversation whose topic absorbed a cross-topic replacement restores that
+    # surviving decision back to its own episode's topic in BOTH arrival orders.
+    for mode in ("in_order", "newer_first"):
+        owner_surv = f"paula_cleanup_surv_{mode}"
+        c_bill = f"conv_surv_bill_{mode}"
+        c_ref = f"conv_surv_ref_{mode}"
+        _seed_one(owner_surv, c_bill, "topic: Billing Engine\nUse Stripe for payments.", -30.0)
+        conv_repo.tag_turn(
+            conversation_id=c_bill,
+            turn_index=1,
+            tag="obj:obj_surv_clean",
+            team_id=TEAM,
+            canonical_user_id=owner_surv,
+            tag_kind="structural",
+        )
+        conv_repo.ensure_thread(
+            conversation_id=c_ref,
+            team_id=TEAM,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamArchitect",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner_surv,
+            requester_id=owner_surv,
+            root_task_id=f"{c_ref}_t1",
+            subject_preview="Refund Flow",
+            owner_canonical_user_id=owner_surv,
+        )
+        for t_i, t_txt, t_off in (
+            (1, "topic: Refund Flow\nPlan the refund checklist.", -12.0),
+            (2, "Use Adyen instead of Stripe.", -10.0),
+        ):
+            tid_k = f"{c_ref}_t{t_i}"
+            conv_repo.append_turn(
+                conversation_id=c_ref,
+                task_id=tid_k,
+                followup_to_task_id=None if t_i == 1 else f"{c_ref}_t1",
+                owner_agent_id="lead_1",
+                owner_named_agent_type="TeamArchitect",
+                requester_name=owner_surv,
+                requester_id=owner_surv,
+                requester_type="user_req",
+                correlation_id=f"corr_{tid_k}",
+                problem_text=t_txt,
+                task_status="completed",
+                owner_canonical_user_id=owner_surv,
+            )
+            conv_repo.update_turn_completion(
+                task_id=tid_k,
+                task_status="completed",
+                final_answer_text="Done.",
+                turn_summary_text="Done.",
+                external_content_tainted=False,
+                origin_class="person",
+            )
+            ts_v = _iso(t_off)
+            with conv_repo._write() as conn:
+                b = conv_repo._dialect.bind
+                conn.execute(
+                    f"UPDATE conversation_task_links SET created_at = {b}, updated_at = {b} WHERE task_id = {b}",
+                    (ts_v, ts_v, tid_k),
+                )
+                conn.commit()
+            conv_repo.tag_turn(
+                conversation_id=c_ref,
+                turn_index=t_i,
+                tag="obj:obj_surv_clean",
+                team_id=TEAM,
+                canonical_user_id=owner_surv,
+                tag_kind="structural",
+            )
+        if mode == "in_order":
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_surv, conversation_id=c_bill, now_utc=_iso(-20.0))
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_surv, conversation_id=c_ref, now_utc=_iso(-5.0))
+        else:
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_surv, conversation_id=c_ref, now_utc=_iso(-5.0))
+            runtime.consolidate_conversation(team_id=TEAM, owner_scope_key=owner_surv, conversation_id=c_bill, now_utc=_iso(-1.0))
+
+        sel_s, _ = select_conversation_turns(
+            cleanup_repo_ooo.person_turns(owner_surv, [c_bill]),
+            limit_at=_iso(24.0),
+            selected_at=_iso(24.0),
+            excluded=("other",),
+        )
+        plan_s = HistoryCleanupPlanV1(
+            order_id=f"ord_surv_{uuid4().hex[:8]}",
+            team_id=TEAM,
+            person_id=owner_surv,
+            actor_agent_id="lead_1",
+            actor_agent_type="TeamArchitect",
+            source_task_id=f"src_{c_bill}",
+            authority_mode="agreement",
+            what="conversations",
+            created_at=_iso(0.0),
+            expires_at=_iso(24.0),
+            selected_at=_iso(24.0),
+            conversations=tuple(sel_s),
+        )
+        cleanup_repo_ooo.save_plan(plan_s, at=NOW)
+        cleanup_repo_ooo.start_deleting(plan_s.order_id, approval={"mode": "agreement"}, artifact_paths=[], at=NOW)
+        cleanup_repo_ooo.delete_manager_records(plan_s, task_ids=[], turn_task_ids=[f"{c_bill}_t1"])
+
+        surv_topics = repo.list_topics(team_id=TEAM, owner_scope_key=owner_surv)
+        surv_active = [
+            (d.decision_key, d.decision_text)
+            for tp in surv_topics
+            for d in repo.list_decisions(
+                team_id=TEAM, owner_scope_key=owner_surv, topic_id=tp.topic_id, statement_kinds=("assert",)
+            )
+            if d.status == "active"
+        ]
+        assert surv_active == [("adyen", "Use Adyen")], mode
+        if mode == "newer_first":
+            t_rf = repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_surv, slug="refund-flow")
+            assert t_rf is not None and "adyen" in t_rf.pretokenized_text.casefold()
+            assert repo.get_topic_by_slug(team_id=TEAM, owner_scope_key=owner_surv, slug="billing-engine") is None
 
 
 def test_newest_kept_caps_over_500_topics_and_snapshot_read_on_sqlite_and_postgres(
