@@ -157,7 +157,7 @@ _COPULA_RE = re.compile(
     r"[ \t]+(?:(?:is|was|are|were)[ \t]+now|(?:(?:is|was|are|were)[ \t]+)?changed[ \t]+to|"
     r"(?:(?:is|was|are|were)[ \t]+)?set[ \t]+to|(?:(?:is|was|are|were)[ \t]+)?updated[ \t]+to|"
     r"should[ \t]+be|will[ \t]+be|must[ \t]+be|equals|lautet|était|etait|were|was|are|war|era|ist|est|это|is|es|é)"
-    r"(?:[ \t]*[:=][ \t]*|[ \t]+)"
+    r"(?:[ \t]*[:=][ \t]*|[ \t]+|$)"
 )
 _SEP_AFTER_LABEL_RE = re.compile(
     r"(?i)^['\"`*]{0,2}(?:[ \t]+(?:for|of|on)[ \t]+[A-Za-z0-9._-]+(?:[ \t]+[A-Za-z0-9._-]+){0,2}|[ \t]*\([^()\n]{1,32}\))?"
