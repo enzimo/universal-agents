@@ -570,6 +570,15 @@ async def test_owner_change_is_inspectable_by_new_owner_withholds_prior_owner_an
     assert "Prior owner private secret task" not in dumped
     assert ("dr_" + "P" * 43) not in dumped
     assert "usr_prior_owner_secret" not in dumped
+    # F2: TeamLead path withholds prior owner's policy, requested_rules, requirements,
+    # observed_requirements, readiness, and launch_attempt while keeping revision and refresh.
+    assert inspection["policy"] is None
+    assert inspection["requested_rules"] is None
+    assert inspection["effective_rules"] is None
+    assert inspection["requirements"] is None
+    assert inspection["observed_requirements"] == []
+    assert inspection["readiness"] is None
+    assert inspection["launch_attempt"] is None
 
     # New owner saves using suggested_refresh -> succeeds at revision 2 and reconciles cleanly.
     refresh = inspection["suggested_refresh"]
@@ -587,6 +596,399 @@ async def test_owner_change_is_inspectable_by_new_owner_withholds_prior_owner_an
     assert inspect_schedule_worker(lead, "job")["execution"]["status"] == "current"
     await ScheduleWorkerController(lead).reconcile()
     assert len(lead.starts) == 1
+
+
+def test_f2_and_f7_cross_owner_worker_after_resave_and_launch_occurrence_redaction(
+    lead, monkeypatch
+):
+    """F2 + F7: old-owner worker sees no new-owner policy/requirements after re-save, and prior-owner launch/occurrence stay redacted even after re-save."""
+    import json
+    from types import SimpleNamespace
+
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_worker_v1 import (
+        AgentLaunchState,
+        AgentLaunchV1,
+        ScheduleCapabilityRequirementV1,
+        ScheduleCapabilityRequirementsV1,
+        ScheduleOccurrenceV1,
+        ScheduleWorkerPolicySpecV1,
+        occurrence_identity,
+    )
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from storage.agent_launch_repository import AgentLaunchRepository, LaunchCapacity
+    from tests.task_work_support import bind_task
+    from tests.test_schedule_worker_service import owner_context
+
+    store = lead.stores.schedule_store
+    records = bindings(lead)
+    lead.task_manager.add_task(
+        Task(
+            task_id="req_prev_owner",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Setup prior owner job",
+        ),
+        MessageHeader(),
+        MessageMeta(gateway_context=owner_context("usr_prev_owner_f2", team_id="team")),
+        owner_person_id="usr_prev_owner_f2",
+    )
+    lead.task_manager.update_main_task_state(
+        "req_prev_owner", ProgressState.IN_PROGRESS, utc_now().isoformat()
+    )
+    bind_task("req_prev_owner")
+    sched = store.get_scheduled_message("job")
+    sched.payload_meta.gateway_context.canonical_user_id = "usr_prev_owner_f2"
+    sched.payload.problem_statement = "Old owner secret task"
+    store.add(sched)
+    configure(
+        lead,
+        capabilities=ScheduleCapabilityRequirementsV1(
+            requirements=(
+                ScheduleCapabilityRequirementV1(
+                    capability_id="fn:prior_secret_tool",
+                    operation="secret_op",
+                ),
+            )
+        ),
+    )
+
+    # Seed a launch, launch_attempt, and occurrence owned by usr_prev_owner_f2.
+    launch_repo = AgentLaunchRepository(lead.task_manager.storage_settings)
+    prev_launch, _ = launch_repo.reserve(
+        AgentLaunchV1(
+            launch_id="launch_prev_owner_f7",
+            agent_id="worker-prev-f7",
+            team_id=lead.team_id,
+            owner_canonical_user_id="usr_prev_owner_f2",
+            named_agent_type="Worker",
+            definition_digest="d" * 64,
+            host_id="host:1:boot",
+            source="schedule",
+            schedule_id="job",
+            lease_expires_at_utc=utc_now() + timedelta(minutes=5),
+            state=AgentLaunchState.READY,
+        ),
+        LaunchCapacity.defaults(),
+        join=False,
+    )
+    occ_id = occurrence_identity("job", sched.next_fire_at)
+    records.record_attempt(
+        occurrence_id=occ_id,
+        schedule_id="job",
+        team_id=lead.team_id,
+        launch_id=prev_launch.launch_id,
+        next_attempt_at=utc_now(),
+        reason="worker_ready_but_occurrence_unclaimed",
+        increment=True,
+    )
+    prev_occ = ScheduleOccurrenceV1(
+        occurrence_id=occ_id,
+        schedule_id="job",
+        due_at=sched.next_fire_at,
+        task_id="req_prev_owner",
+        team_id=lead.team_id,
+        owner_canonical_user_id="usr_prev_owner_f2",
+        named_agent_type="Worker",
+        execution_digest=binding(lead).execution_digest,
+        agent_id="worker-prev-f7",
+        claim_token="tok-prev",
+        state="admitted",
+        admitted_at_utc=utc_now(),
+    )
+    with records._connect() as conn:
+        conn.execute(
+            "INSERT INTO schedule_occurrences("
+            "occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,"
+            "state,due_at,admitted_at,finished_at,payload_json"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                prev_occ.occurrence_id,
+                prev_occ.schedule_id,
+                prev_occ.task_id,
+                prev_occ.team_id,
+                prev_occ.owner_canonical_user_id,
+                prev_occ.agent_id,
+                "admitted",
+                prev_occ.due_at,
+                prev_occ.admitted_at_utc.isoformat(),
+                None,
+                prev_occ.model_dump_json(),
+            ),
+        )
+        conn.commit()
+
+    # Reassign schedule to new owner and inspect as new owner BEFORE re-save.
+    reassigned = store.get_scheduled_message("job")
+    reassigned.payload_meta.gateway_context.canonical_user_id = "usr_new_owner_f2"
+    reassigned.payload.problem_statement = "New owner confidential task"
+    store.add(reassigned)
+
+    lead.task_manager.add_task(
+        Task(
+            task_id="req_new_owner_f2",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Inspect and resave as new owner",
+        ),
+        MessageHeader(),
+        MessageMeta(gateway_context=owner_context("usr_new_owner_f2", team_id="team")),
+        owner_person_id="usr_new_owner_f2",
+    )
+    lead.task_manager.update_main_task_state(
+        "req_new_owner_f2", ProgressState.IN_PROGRESS, utc_now().isoformat()
+    )
+    bind_task("req_new_owner_f2")
+
+    before_resave = inspect_schedule_worker(lead, "job")
+    assert before_resave["requirements"] is None
+    assert before_resave["policy"] is None
+    assert before_resave["readiness"] is None
+    assert before_resave["launch"] is None
+    assert before_resave["last_occurrence"] is None
+    assert "fn:prior_secret_tool" not in json.dumps(before_resave)
+    assert "usr_prev_owner_f2" not in json.dumps(before_resave)
+
+    # New owner re-saves with their own policy and requirements.
+    configure(
+        lead,
+        expected_revision=1,
+        policy=ScheduleWorkerPolicySpecV1(rules={"claim_wait_seconds": 77}),
+        capabilities=ScheduleCapabilityRequirementsV1(
+            requirements=(
+                ScheduleCapabilityRequirementV1(
+                    capability_id="fn:new_owner_secret_tool",
+                    operation="new_secret_op",
+                ),
+            )
+        ),
+    )
+
+    # F2 + F7: even AFTER new-owner re-save (when binding owner == person_id), prior-owner
+    # launch/attempt/last_occurrence stay redacted from the new owner.
+    after_resave = inspect_schedule_worker(lead, "job")
+    assert after_resave["launch"] is None
+    assert after_resave["launch_attempt"] is None
+    assert after_resave["last_occurrence"] is None
+    assert "usr_prev_owner_f2" not in json.dumps(after_resave)
+    assert "launch_prev_owner_f7" not in json.dumps(after_resave)
+
+    # F2: old owner's still-running worker inspecting AFTER new-owner re-save gets minimal
+    # owner-changed response with NONE of the new owner's policy/rules/requirements/readiness/revision.
+    bind_task("req_prev_owner")
+    worker = SimpleNamespace(
+        **{
+            **vars(lead),
+            "id": "worker-prev-f7",
+            "named_agent_type": "Worker",
+            "is_team_lead": False,
+        }
+    )
+    monkeypatch.setattr(records, "for_task", lambda task_id, team_id: prev_occ)
+    worker_view = inspect_schedule_worker(worker, "job")
+    assert worker_view["policy_revision"] == 0
+    assert worker_view["block_reason"] == SCHEDULE_EXECUTION_CHANGED
+    assert worker_view["execution"]["changes"]["owner_changed"] is True
+    assert "policy" not in worker_view
+    assert "requirements" not in worker_view
+    assert "readiness" not in worker_view
+    assert "launch_attempt" not in worker_view
+    worker_dumped = json.dumps(worker_view)
+    assert "fn:new_owner_secret_tool" not in worker_dumped
+    assert "usr_new_owner_f2" not in worker_dumped
+    assert "New owner confidential task" not in worker_dumped
+    assert "77" not in worker_dumped
+
+
+def test_f3_stale_leftover_execution_block_does_not_hide_active_blockers(lead):
+    """F3: leftover SCHEDULE_EXECUTION_CHANGED yields to active eligibility/definition/readiness blockers."""
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from custom_messages.contracts.schedule_worker_v1 import (
+        ScheduleCapabilityRequirementV1,
+        ScheduleCapabilityRequirementsV1,
+    )
+
+    configure(lead)
+    records = bindings(lead)
+    records.mark_blocked("job", lead.team_id, SCHEDULE_EXECUTION_CHANGED)
+
+    # 1. Active capability readiness blocker (invalid catalog tool requirement) takes precedence.
+    configure(
+        lead,
+        expected_revision=1,
+        capabilities=ScheduleCapabilityRequirementsV1(
+            requirements=(
+                ScheduleCapabilityRequirementV1(
+                    capability_id="builtin:removed_group",
+                    operation="search",
+                ),
+            )
+        ),
+    )
+    records.mark_blocked("job", lead.team_id, SCHEDULE_EXECUTION_CHANGED)
+    blocked_readiness_view = inspect_schedule_worker(lead, "job")
+    assert blocked_readiness_view["execution"]["status"] == "current"
+    assert blocked_readiness_view["readiness"]["status"] == "blocked"
+    assert "does not stop the next run" not in blocked_readiness_view["repair_instructions"]
+    assert "readiness.checks" in blocked_readiness_view["repair_instructions"]
+
+    # 2. Active unavailable-definition blocker takes precedence over stale execution block.
+    saved_def = lead.definitions.pop("Worker")
+    try:
+        unavailable_view = inspect_schedule_worker(lead, "job")
+        assert unavailable_view["execution"]["status"] == "current"
+        assert "does not stop the next run" not in unavailable_view["repair_instructions"]
+        assert "no longer registered" in unavailable_view["repair_instructions"]
+    finally:
+        lead.definitions["Worker"] = saved_def
+
+
+def test_f7_inspect_schedule_worker_bounds_oversized_multibyte_execution_diff(lead):
+    """F7: inspect_schedule_worker enforces the 16,384-char wire cap on non-ASCII/emoji diffs."""
+    import json
+
+    from custom_agents.schedule_worker_inspection import inspect_schedule_worker
+    from custom_messages.contracts.schedule_worker_v1 import EXECUTION_JSON_MAX_CHARS
+    from tests.test_message_contract import body_schema_file, validator
+
+    store = lead.stores.schedule_store
+    sched = store.get_scheduled_message("job")
+    sched.payload.problem_statement = "🚀" * 5000
+    store.add(sched)
+    configure(lead)
+
+    edited = store.get_scheduled_message("job")
+    edited.payload.problem_statement = "🔥" * 5000
+    store.add(edited)
+
+    inspection = inspect_schedule_worker(lead, "job")
+    serialized = json.dumps(inspection["execution"])
+    assert len(serialized) <= EXECUTION_JSON_MAX_CHARS
+    assert "more characters not shown" in inspection["execution"]["changes"]["problem_statement_before"]
+    assert "more characters not shown" in inspection["execution"]["changes"]["problem_statement_after"]
+    validator(body_schema_file("schedules.inspect_worker.reply")).validate(
+        {
+            "outcome": "ok",
+            "schedule_id": "job",
+            "seen_version": "a" * 64,
+            "management_class": "user",
+            "worker_configuration_supported": True,
+            "policy_revision": 1,
+            "automation_enabled": True,
+            "schedule_enabled": True,
+            "execution_json": serialized,
+            "repair_instructions": {
+                "type": "inline",
+                "text": inspection["repair_instructions"],
+            },
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_f5_and_f6_local_schedule_runtime_loop_retries_pr411_conversion_across_errors_and_pending_retarget(
+    lead, monkeypatch
+):
+    """F5 + F6: local_schedule_runtime_loop converts PR #411 bindings, retrying transient errors and pending retargets until clean."""
+    from access_control.schedule_execution_identity import (
+        pr411_empty_referenced_conversations_digest,
+    )
+    from custom_agents.schedule_worker_controller import local_schedule_runtime_loop
+
+    store = lead.stores.schedule_store
+    records = bindings(lead)
+    configure(lead, activate_schedule=True)
+
+    # Queue a pending retarget behind a live claim and set the binding's digest to PR #411.
+    claim = store.claim_next_due(
+        claimer_agent_id="worker-active",
+        claimer_named_agent_type="Worker",
+        claimer_team_id=lead.team_id,
+    )
+    assert claim is not None
+    assert configure(lead, target_agent_type="Replacement", expected_revision=1)["pending_current_claim"]
+
+    pending_candidate = records.get_pending_schedule("job", lead.team_id)
+    assert pending_candidate is not None
+    saved = binding(lead)
+    pr411_digest = pr411_empty_referenced_conversations_digest(
+        pending_candidate, saved.definition_digest
+    )
+    assert pr411_digest is not None
+    with records._connect() as conn:
+        conn.execute(
+            "UPDATE schedule_worker_bindings SET payload_json=? WHERE schedule_id='job'",
+            (
+                saved.model_copy(
+                    update={
+                        "execution_digest": pr411_digest,
+                        "blocked_reason": SCHEDULE_EXECUTION_CHANGED,
+                    }
+                ).model_dump_json(),
+            ),
+        )
+        conn.execute("DELETE FROM schedule_worker_execution_records")
+        conn.commit()
+
+    lead.get_exit_event = lambda: lead.should_exit
+    ticks = 0
+    conversion_calls = 0
+    original_list = records.list_bindings
+
+    def list_bindings_with_tick1_error(team_id: str):
+        nonlocal conversion_calls
+        conversion_calls += 1
+        if conversion_calls == 1:
+            raise RuntimeError("transient startup db lock")
+        return original_list(team_id)
+
+    monkeypatch.setattr(records, "list_bindings", list_bindings_with_tick1_error)
+
+    async def fake_reconcile_schedule_workers(_agent):
+        return None
+
+    async def fake_reconcile_worker_pools(_agent):
+        return None
+
+    monkeypatch.setattr(
+        "custom_agents.schedule_worker_controller.reconcile_schedule_workers",
+        fake_reconcile_schedule_workers,
+    )
+    monkeypatch.setattr(
+        "custom_agents.worker_pool_controller.reconcile_worker_pools",
+        fake_reconcile_worker_pools,
+    )
+
+    async def fake_sleep(_delay: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 2:
+            # Release the live claim between tick 2 (pending) and tick 3 (apply_pending + convert).
+            assert store.release_claim(
+                "job",
+                claim_token=str(claim["claim_token"]),
+                claimer_agent_id="worker-active",
+            )
+        if ticks >= 4:
+            lead.should_exit.set()
+
+    import asyncio
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    await asyncio.wait_for(local_schedule_runtime_loop(lead), timeout=10.0)
+
+    # Tick 1 errored, tick 2 saw pending retarget, tick 3 applied pending + converted cleanly,
+    # and tick 4 did NOT re-run conversion (conversion_calls == 3, not 4).
+    assert ticks == 4
+    assert conversion_calls == 3
+    converted = binding(lead)
+    current_sched = store.get_scheduled_message("job")
+    assert current_sched.claim_named_agent_type == "Replacement"
+    assert converted.execution_digest == execution_digest(
+        current_sched, converted.definition_digest
+    )
+    assert converted.blocked_reason is None
+    assert records.get_execution_record("job", lead.team_id) is not None
 
 
 def test_pending_retarget_behind_active_claim_does_not_false_flag_execution_changed(lead):

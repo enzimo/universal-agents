@@ -446,3 +446,17 @@ def test_execution_record_atomic_configure_rebind_cas_and_immediate_delete(store
     assert store.remove(schedule.schedule_id)
     assert records.get_execution_record(schedule.schedule_id, "team") is None
     assert records.get_binding(schedule.schedule_id, team_id="team") is not None
+
+    # F4: save_execution_record and rebind_execution refuse to resurrect deleted task text
+    # when scheduled_messages is gone even while schedule_worker_bindings still exists.
+    assert not records.save_execution_record(reassigned_record)
+    assert records.get_execution_record(schedule.schedule_id, "team") is None
+    assert not records.rebind_execution(
+        schedule.schedule_id,
+        "team",
+        expected_digest=reassigned_digest,
+        new_digest="e" * 64,
+        owner_id="new_owner",
+        execution_record=reassigned_record.model_copy(update={"execution_digest": "e" * 64}),
+    )
+    assert records.get_execution_record(schedule.schedule_id, "team") is None

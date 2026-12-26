@@ -310,6 +310,92 @@ def test_f10_cross_store_concurrent_startup_sharing_replay_ledger(postgres_setti
         _make_older(postgres_settings, {})
 
 
+def test_f1_schedule_stores_acquire_shared_schema_locks_in_consistent_order(monkeypatch) -> None:
+    """F1: ScheduleRepository and ScheduleWorkerRepository lock shared schema tables in identical order."""
+    from storage.sql_dialect import POSTGRES
+
+    def _capture_lock_order(open_fn: Callable[[StorageSettings], object]) -> list[str]:
+        locks: list[str] = []
+
+        class _FakeCursor:
+            def fetchall(self) -> list[tuple[object, ...]]:
+                return []
+
+            def fetchone(self) -> tuple[object, ...] | None:
+                return None
+
+        class _FakePostgresConn:
+            dialect = POSTGRES
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc) -> bool:
+                return False
+
+            def execute(self, sql: str, params: tuple[object, ...] = ()) -> _FakeCursor:
+                if "pg_advisory_xact_lock" in sql and params:
+                    locks.append(str(params[0]))
+                return _FakeCursor()
+
+            def commit(self) -> None:
+                return None
+
+        settings = resolve_storage_settings(
+            {"backend": "postgres", "postgres": {"dsn": "postgresql://postgres:postgres@127.0.0.1:5432/ua_test"}}
+        )
+        monkeypatch.setattr(
+            "storage.postgres_connection.connect_postgres",
+            lambda _dsn, **_kw: _FakePostgresConn(),
+        )
+        monkeypatch.setattr(
+            "storage.repository_base.connect_postgres",
+            lambda _dsn, **_kw: _FakePostgresConn(),
+        )
+        monkeypatch.setattr("storage.table_columns.table_column_names", lambda _conn, _tbl: set())
+        monkeypatch.setattr("storage.schedule_repository.ensure_column", lambda *_a, **_kw: False)
+        monkeypatch.setattr("storage.schedule_occurrences.ensure_column", lambda *_a, **_kw: False)
+        open_fn(settings)
+        return locks
+
+    schedule_locks = _capture_lock_order(create_schedule_repository)
+    worker_locks = _capture_lock_order(ScheduleWorkerRepository)
+
+    occ_key = "schema_setup:storage.schedule_occurrences"
+    exec_key = "schema_setup:storage.schedule_execution_records"
+    assert occ_key in schedule_locks and exec_key in schedule_locks
+    assert occ_key in worker_locks and exec_key in worker_locks
+    assert schedule_locks.index(occ_key) < schedule_locks.index(exec_key)
+    assert worker_locks.index(occ_key) < worker_locks.index(exec_key)
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_f1_cross_store_concurrent_startup_schedule_and_worker_repositories(
+    postgres_settings, tmp_path
+) -> None:
+    """F1: ScheduleRepository and ScheduleWorkerRepository start concurrently on PostgreSQL without deadlock."""
+    store_names = ("schedule", "schedule_worker", "schedule", "schedule_worker")
+    for _round in range(2):
+        start = threading.Barrier(len(store_names))
+        errors: list[str] = []
+
+        def _open(store_name: str) -> None:
+            start.wait(timeout=30)
+            try:
+                STORES[store_name](postgres_settings, tmp_path)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{store_name}: {type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=_open, args=(name,)) for name in store_names]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=120)
+        assert errors == []
+        _make_older(postgres_settings, {})
+
+
 def _open_at_once(store: str, settings: StorageSettings, tmp_path: Path) -> list[str]:
     start = threading.Barrier(OPENERS)
     errors: list[str] = []

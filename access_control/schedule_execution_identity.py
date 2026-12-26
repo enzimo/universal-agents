@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
@@ -495,6 +496,63 @@ def convert_pr411_binding(
     return bool(moved)
 
 
+@dataclass(frozen=True, slots=True)
+class Pr411ConversionPassResult:
+    """Outcome of one startup PR #411 forward-conversion pass for a team."""
+
+    converted: int = 0
+    pending: int = 0
+    failed: int = 0
+
+    @property
+    def complete(self) -> bool:
+        return self.pending == 0 and self.failed == 0
+
+
+def convert_pr411_empty_referenced_conversations_pass(
+    schedule_store: Any, team_id: str
+) -> Pr411ConversionPassResult:
+    """Run one forward-conversion pass for PR #411 empty-referenced_conversations bindings.
+
+    Applies any expired pending retargets first so queued retargets do not hide
+    a PR #411 binding, defers bindings still behind an active claim
+    (``pending > 0``), and isolates per-binding errors (``failed > 0``) so the
+    caller retries on subsequent ticks until a clean pass completes. Remove when
+    the 0.12 cycle opens.
+    """
+    if not team_id:
+        return Pr411ConversionPassResult()
+    worker_records = schedule_store.worker_records
+    converted = 0
+    pending = 0
+    failed = 0
+    for binding in worker_records.list_bindings(team_id):
+        try:
+            worker_records.apply_pending(binding.schedule_id, team_id)
+            if worker_records.get_pending_schedule(binding.schedule_id, team_id) is not None:
+                pending += 1
+                continue
+            current_binding = worker_records.get_binding(
+                binding.schedule_id, team_id=team_id
+            )
+            if current_binding is None:
+                continue
+            schedule = schedule_store.get_scheduled_message(binding.schedule_id)
+            if convert_pr411_binding(worker_records, current_binding, schedule):
+                converted += 1
+        except Exception:
+            failed += 1
+            logger.exception(
+                "Could not convert a scheduled worker binding from the PR #411 digest. "
+                "event=schedule_worker_pr411_digest_conversion_failed schedule_id=%s team_id=%s",
+                binding.schedule_id,
+                team_id,
+            )
+    return Pr411ConversionPassResult(
+        converted=converted, pending=pending, failed=failed
+    )
+
+
 def convert_pr411_empty_referenced_conversations_bindings(
     schedule_store: Any, team_id: str
 ) -> int:
@@ -504,23 +562,9 @@ def convert_pr411_empty_referenced_conversations_bindings(
     one unreadable schedule cannot skip later bindings. Remove when the 0.12
     cycle opens.
     """
-    if not team_id:
-        return 0
-    worker_records = schedule_store.worker_records
-    converted = 0
-    for binding in worker_records.list_bindings(team_id):
-        try:
-            schedule = schedule_store.get_scheduled_message(binding.schedule_id)
-            if convert_pr411_binding(worker_records, binding, schedule):
-                converted += 1
-        except Exception:
-            logger.exception(
-                "Could not convert a scheduled worker binding from the PR #411 digest. "
-                "event=schedule_worker_pr411_digest_conversion_failed schedule_id=%s team_id=%s",
-                binding.schedule_id,
-                team_id,
-            )
-    return converted
+    return convert_pr411_empty_referenced_conversations_pass(
+        schedule_store, team_id
+    ).converted
 
 
 def backfill_execution_record(

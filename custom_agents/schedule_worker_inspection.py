@@ -20,9 +20,11 @@ from custom_agents.schedule_worker_controller import shown_block_reason
 from runtime_settings.schedule_definition_rules import definition_changes
 from runtime_settings.schedule_repair_guidance import (
     AGENT_DEFINITION_CHANGED,
+    KNOWN_CAPABILITY_BLOCKER,
     RESAVE_REPAIR_REASONS,
     SCHEDULE_EXECUTION_CHANGED,
     SCHEDULE_LAUNCH_INTENT_CHANGED,
+    WORKER_POLICY_EXPIRED,
     repair_instructions,
 )
 from custom_messages.contracts.runtime_v1 import (
@@ -30,7 +32,7 @@ from custom_messages.contracts.runtime_v1 import (
     TEAM_ARCHITECT_AGENT_TYPE,
 )
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.schedule_worker_v1 import occurrence_identity
+from custom_messages.contracts.schedule_worker_v1 import occurrence_identity, utc_now
 from custom_messages.enums import ScheduleManagementClass
 from runtime_settings.schedule_workers import SCHEDULE_WORKER_ELIGIBILITY_PATH
 
@@ -222,6 +224,8 @@ def _repair_plan(
     definition: dict[str, Any],
     execution: dict[str, Any],
     reason: str | None,
+    *,
+    readiness: Any = None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Instructions for the current blocker plus a ready re-save when it applies."""
     blocker = shown_block_reason(binding.blocked_reason) or reason
@@ -232,12 +236,23 @@ def _repair_plan(
     elif execution_changed:
         blocker = SCHEDULE_EXECUTION_CHANGED
     elif blocker in {SCHEDULE_EXECUTION_CHANGED, SCHEDULE_LAUNCH_INTENT_CHANGED}:
-        return (
-            "The schedule matches its saved worker policy now, so no re-save is "
-            "needed and the leftover block does not stop the next run; it clears "
-            "when a due run next starts a worker.",
-            None,
-        )
+        # Only report the leftover-block guidance when no other active blocker applies.
+        if reason:
+            blocker = shown_block_reason(reason) or reason
+        elif readiness is not None and readiness.status == "blocked":
+            blocker = KNOWN_CAPABILITY_BLOCKER
+        elif (
+            binding.policy.expires_at_utc is not None
+            and binding.policy.expires_at_utc <= utc_now()
+        ):
+            blocker = WORKER_POLICY_EXPIRED
+        else:
+            return (
+                "The schedule matches its saved worker policy now, so no re-save is "
+                "needed and the leftover block does not stop the next run; it clears "
+                "when a due run next starts a worker.",
+                None,
+            )
     if blocker not in RESAVE_REPAIR_REASONS:
         return repair_instructions(blocker), None
     if not agent.is_team_lead:
@@ -372,6 +387,31 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         and current_schedule_owner
         and current_schedule_owner != person_id
     )
+    if not agent.is_team_lead and (prior_owner_binding or reassigned_away_from_viewer):
+        # Worker custody belongs to a previous owner after the schedule was reassigned
+        # (before or after new-owner re-save): withhold the new owner's binding policy,
+        # rules, requirements, readiness, policy_revision, launch_attempt, and values.
+        return {
+            "schedule_id": schedule_id,
+            "management_class": schedule.management_class.value,
+            "worker_configuration_supported": True,
+            "automation_enabled": False,
+            "schedule_enabled": schedule.enabled,
+            "policy_revision": 0,
+            "block_reason": SCHEDULE_EXECUTION_CHANGED,
+            "execution": {
+                "status": "changed",
+                "recorded_at_utc": None,
+                "changes": {
+                    "requires_review": True,
+                    "saved_record_available": False,
+                    "owner_changed": True,
+                    "changed_fields": ["owner"],
+                },
+            },
+            "suggested_refresh": None,
+            "repair_instructions": "Ask TeamLead to inspect and repair this schedule.",
+        }
     eligibility = _eligibility_diagnostics(
         agent, binding.target_agent_type if binding else schedule.claim_named_agent_type
     )
@@ -401,38 +441,40 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
     reason = None
     readiness = None
     inherited = None
+    rules = None
     try:
         launcher.validate_type(binding.target_agent_type, automatic=True)
-        rules = effective_worker_rules(
-            agent, binding.target_agent_type, binding.policy.rules
-        )
         inherited = effective_worker_rules(agent, binding.target_agent_type, {})
-        from custom_agents.schedule_readiness import (
-            effective_requirements,
-            prepare_schedule_access,
-        )
-
-        preview = schedule.model_copy(
-            update={
-                "claim_named_agent_type": binding.target_agent_type,
-                "claim_agent_id": None,
-            }
-        )
-        from custom_agents.schedule_access import ScheduleAccessCheck
-
-        readiness = prepare_schedule_access(
-            agent,
-            preview,
-            effective_requirements(binding),
-            binding=binding,
-            # TeamLead inspects for the owner, so it also sees missing access;
-            # a worker in a run has its calls decided one by one instead.
-            access=ScheduleAccessCheck.for_agent(
-                agent, worker_type=binding.target_agent_type, schedule_id=binding.schedule_id
+        if not prior_owner_binding:
+            rules = effective_worker_rules(
+                agent, binding.target_agent_type, binding.policy.rules
             )
-            if agent.is_team_lead
-            else None,
-        )
+            from custom_agents.schedule_readiness import (
+                effective_requirements,
+                prepare_schedule_access,
+            )
+
+            preview = schedule.model_copy(
+                update={
+                    "claim_named_agent_type": binding.target_agent_type,
+                    "claim_agent_id": None,
+                }
+            )
+            from custom_agents.schedule_access import ScheduleAccessCheck
+
+            readiness = prepare_schedule_access(
+                agent,
+                preview,
+                effective_requirements(binding),
+                binding=binding,
+                # TeamLead inspects for the owner, so it also sees missing access;
+                # a worker in a run has its calls decided one by one instead.
+                access=ScheduleAccessCheck.for_agent(
+                    agent, worker_type=binding.target_agent_type, schedule_id=binding.schedule_id
+                )
+                if agent.is_team_lead
+                else None,
+            )
     except (ValueError, PermissionError) as exc:
         rules, reason = None, str(exc)
     definition = _definition_inspection(agent, binding)
@@ -444,23 +486,28 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         withhold_current_owner=reassigned_away_from_viewer,
     )
     instructions, suggested_refresh = _repair_plan(
-        agent, binding, definition, execution, reason
+        agent, binding, definition, execution, reason, readiness=readiness
     )
     occurrence_id = (
         occurrence_identity(schedule_id, schedule.next_fire_at)
         if schedule.next_fire_at
         else None
     )
-    attempt = records.attempt(occurrence_id, agent.team_id) if occurrence_id else None
+    attempt = (
+        None
+        if prior_owner_binding
+        else (records.attempt(occurrence_id, agent.team_id) if occurrence_id else None)
+    )
     launch = (
         launcher.repository.get(attempt["launch_id"], agent.team_id)
         if attempt and attempt.get("launch_id")
         else None
     )
     latest = records.latest_occurrence(schedule_id, agent.team_id)
-    if prior_owner_binding or reassigned_away_from_viewer:
+    if person_id:
         if launch is not None and launch.owner_canonical_user_id != person_id:
             launch = None
+            attempt = None
         if latest is not None and latest.owner_canonical_user_id != person_id:
             latest = None
     next_action_at = None
@@ -482,21 +529,23 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         "target_agent_type": schedule.claim_named_agent_type,
         "desired_agent_type": binding.target_agent_type,
         "policy_revision": binding.revision,
-        "policy": binding.policy.model_dump(mode="json"),
+        "policy": None if prior_owner_binding else binding.policy.model_dump(mode="json"),
         "automation_enabled": binding.policy.enabled,
         "schedule_enabled": schedule.enabled,
         "authority_mode": binding.authority_mode,
         "eligibility": eligibility,
         "eligibility_reason": reason,
-        "effective_rules": rules.model_dump(mode="json") if rules else None,
-        "requested_rules": binding.policy.rules,
+        "effective_rules": None if prior_owner_binding else (rules.model_dump(mode="json") if rules else None),
+        "requested_rules": None if prior_owner_binding else binding.policy.rules,
         "inherited_rules": inherited.model_dump(mode="json") if inherited else None,
         "operator_limits": current_worker_limits(agent).model_dump(mode="json"),
-        "readiness": readiness.model_dump(mode="json") if readiness else None,
-        "requirements": binding.capabilities.model_dump(mode="json"),
-        "observed_requirements": [
-            item.model_dump(mode="json") for item in binding.observed_capabilities
-        ],
+        "readiness": None if prior_owner_binding else (readiness.model_dump(mode="json") if readiness else None),
+        "requirements": None if prior_owner_binding else binding.capabilities.model_dump(mode="json"),
+        "observed_requirements": (
+            []
+            if prior_owner_binding
+            else [item.model_dump(mode="json") for item in binding.observed_capabilities]
+        ),
         "block_reason": shown_block_reason(binding.blocked_reason),
         "next_action_at_utc": next_action_at.isoformat() if next_action_at else None,
         "launch_attempt": _shown_start_reason(attempt),

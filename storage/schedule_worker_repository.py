@@ -195,11 +195,14 @@ class ScheduleWorkerRepository(DualBackendStore):
                 schedule_id TEXT PRIMARY KEY, team_id TEXT NOT NULL,
                 payload_json TEXT NOT NULL
             )""")
-            ensure_execution_record_schema(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS schedule_worker_team ON schedule_worker_bindings(team_id,owner_id)"
             )
+            # Keep the exact schema-setup advisory lock order used by ScheduleRepository
+            # (schedule_occurrences -> schedule_execution_records) to avoid AB-BA deadlocks
+            # when both stores initialize concurrently on PostgreSQL.
             ensure_occurrence_schema(conn)
+            ensure_execution_record_schema(conn)
             conn.execute("""CREATE TABLE IF NOT EXISTS schedule_worker_attempts (
                 occurrence_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL,
                 team_id TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -289,11 +292,20 @@ class ScheduleWorkerRepository(DualBackendStore):
             return None
 
     def save_execution_record(self, record: ScheduleExecutionRecordV1) -> bool:
-        """Save execution review evidence only for the current matching binding revision."""
+        """Save execution review evidence only for a live schedule and matching binding revision."""
         p = self.dialect.bind
         suffix = " FOR UPDATE" if self.dialect == POSTGRES else ""
         with self._connect() as conn:
             conn.begin_write()
+            # Lock scheduled_messages before schedule_worker_bindings (matching configure)
+            # so deleted schedules cannot have their task text resurrected by a concurrent backfill.
+            sched_row = conn.execute(
+                f"SELECT 1 FROM scheduled_messages WHERE schedule_id={p}{suffix}",
+                (record.schedule_id,),
+            ).fetchone()
+            if sched_row is None:
+                conn.commit()
+                return False
             row = conn.execute(
                 f"SELECT revision, payload_json, pending_schedule_json "
                 f"FROM schedule_worker_bindings WHERE schedule_id={p} AND team_id={p}{suffix}",
@@ -309,6 +321,13 @@ class ScheduleWorkerRepository(DualBackendStore):
             self._write_execution_record(conn, record)
             conn.commit()
             return True
+
+    def prune_orphaned_execution_records(self, team_id: str) -> None:
+        """Delete execution snapshots whose schedule or binding no longer exists."""
+        with self._connect() as conn:
+            conn.begin_write()
+            prune_orphaned_execution_records_in_tx(conn, self.dialect, team_id)
+            conn.commit()
 
     def _write_execution_record(
         self, conn: Any, record: ScheduleExecutionRecordV1
@@ -812,6 +831,15 @@ class ScheduleWorkerRepository(DualBackendStore):
         suffix = " FOR UPDATE" if self.dialect == POSTGRES else ""
         with self._connect() as conn:
             conn.begin_write()
+            # Lock scheduled_messages before schedule_worker_bindings (matching configure)
+            # so a concurrent schedule deletion cannot have its execution record resurrected.
+            sched_row = conn.execute(
+                f"SELECT 1 FROM scheduled_messages WHERE schedule_id={p}{suffix}",
+                (schedule_id,),
+            ).fetchone()
+            if sched_row is None:
+                conn.commit()
+                return False
             row = conn.execute(
                 f"SELECT payload_json,pending_schedule_json FROM schedule_worker_bindings WHERE schedule_id={p} AND team_id={p}{suffix}",
                 (schedule_id, team_id),

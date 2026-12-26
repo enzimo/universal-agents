@@ -24,7 +24,7 @@ from custom_agents.schedule_definition_identity import refresh_definition_record
 from runtime_settings.schedule_definition_rules import definition_changes, definition_is_current, launch_definition_digest
 from access_control.schedule_execution_identity import (
     backfill_execution_record,
-    convert_pr411_empty_referenced_conversations_bindings,
+    convert_pr411_empty_referenced_conversations_pass,
     execution_changes,
     execution_digest,
 )
@@ -250,6 +250,12 @@ class ScheduleWorkerController:
             limits if limits is not None else current_worker_limits(self.agent)
         )
         if int(effective_limits.retention_days) <= 0:
+            await self.runtime.run(
+                partial(
+                    self.store.worker_records.prune_orphaned_execution_records,
+                    self.agent.team_id,
+                )
+            )
             self._record_prune_state(effective_now, has_more=False)
             return ScheduleOccurrencePruneResult(has_more=False)
         cutoff = effective_now - timedelta(days=effective_limits.retention_days)
@@ -848,21 +854,23 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
     from custom_agents.worker_pool_controller import reconcile_worker_pools
 
     review_cleanup = ReviewCleanupController(agent)
-    try:
-        if agent.team_id:
-            await agent.task_manager.operations_runtime.run(
-                convert_pr411_empty_referenced_conversations_bindings,
-                agent.stores.schedule_store,
-                agent.team_id,
-            )
-    except Exception:
-        agent.logger.exception(
-            "Could not run one-time PR #411 schedule execution digest conversion. "
-            "event=local_schedule_pr411_conversion_failed team_id=%s",
-            agent.team_id,
-        )
+    pr411_conversion_done = False
     while not agent.get_exit_event().is_set():
         try:
+            if not pr411_conversion_done and agent.team_id:
+                try:
+                    conversion = await agent.task_manager.operations_runtime.run(
+                        convert_pr411_empty_referenced_conversations_pass,
+                        agent.stores.schedule_store,
+                        agent.team_id,
+                    )
+                    pr411_conversion_done = conversion.complete
+                except Exception:
+                    agent.logger.exception(
+                        "Could not run one-time PR #411 schedule execution digest conversion. "
+                        "event=local_schedule_pr411_conversion_failed team_id=%s",
+                        agent.team_id,
+                    )
             rows = await agent.task_manager.operations_runtime.run(agent.stores.schedule_store.get_all)
             for row in rows:
                 try:
