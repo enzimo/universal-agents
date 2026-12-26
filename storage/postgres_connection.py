@@ -57,6 +57,9 @@ MEMORY_REVIEW_WRITE_LOCK_KEY = 7_302_211_558
 # Reference-counted artifact metadata, references, and audit log
 # (storage.artifact_repository).
 ARTIFACT_REPOSITORY_WRITE_LOCK_KEY = 7_302_211_559
+# Longitudinal Dream topic graph, episodes, bi-temporal decisions, cues, and index version
+# (storage.dream_topic_repository).
+DREAM_TOPIC_WRITE_LOCK_KEY = 7_302_211_560
 # Conversation threads, turns, and tags (storage.conversation_repository &
 # storage.manager_retention quiet_scheduled_runs).
 CONVERSATION_TAG_WRITE_LOCK_KEY = int.from_bytes(b"uatopics", "big")

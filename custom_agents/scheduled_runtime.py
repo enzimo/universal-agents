@@ -1177,6 +1177,21 @@ def prepare_memory_review_schedule(
                 logger=agent.logger,
             )
         )
+        # Run bounded, strictly deterministic Dream consolidation sweep for this person's unconsolidated turns.
+        try:
+            from custom_agents.dream_consolidation_runtime import run_memory_review_dream_sweep
+            from runtime_settings.memory_config import dream_consolidation_enabled
+
+            if dream_consolidation_enabled(getattr(agent, "memory_config", None)):
+                run_memory_review_dream_sweep(agent, owner_canonical_user_id=owner)
+        except Exception as exc:
+            agent.logger.warning(
+                "[%s] Memory review Dream consolidation sweep failed; continuing schedule preparation. "
+                "event=memory_review_dream_sweep_failed schedule_id=%s error=%s",
+                agent.id,
+                schedule_id,
+                exc,
+            )
 
     # A crash after creating review jobs but before admitting the occurrence
     # must reuse the saved jobs. Claimed jobs are retained for outcome review.

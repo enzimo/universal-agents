@@ -65,12 +65,18 @@ BankReadStatus = Literal["loaded", "skipped", "error"]
 MemoryBankLoader = Callable[[], tuple[Sequence[Any], Sequence[Any], Mapping[str, BankReadStatus]]]
 KBCatalogLoader = Callable[[], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
 KBRemovedPagesChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, str, str]]]
+DreamTopicMapLoader = Callable[[Sequence[str]], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
+DreamRemovedTopicsChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, bool]]]
 
 _UNSET: Any = object()
 
 
 class _KBCatalogReadError(Exception):
     """Internal signal that a transient KB read failed during Layer-2 reconciliation."""
+
+
+class _DreamTopicMapReadError(Exception):
+    """Internal signal that a transient Dream topic read failed during Layer-2 reconciliation."""
 
 
 def neutralize_context_delta_tags(text: str) -> str:
@@ -239,6 +245,7 @@ def build_layer2_snapshot_document(
     coremem_facts: Sequence[Mapping[str, Any]] = (),
     usermem_facts: Sequence[Mapping[str, Any]] = (),
     kb_catalog: Optional[Mapping[str, Any]] = None,
+    dream_topic_map: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Construct a deterministic, zero-non-determinism Layer-2 snapshot document."""
 
@@ -264,6 +271,11 @@ def build_layer2_snapshot_document(
             "topic_counts": [dict(item) for item in (kb_catalog.get("topic_counts") or ())],
             "expanded_pages": [dict(item) for item in (kb_catalog.get("expanded_pages") or ())],
             "rendered_text": str(kb_catalog.get("rendered_text") or ""),
+        }
+    if dream_topic_map is not None:
+        doc["dream_topic_map"] = {
+            "topics": [dict(item) for item in (dream_topic_map.get("topics") or ())],
+            "rendered_text": str(dream_topic_map.get("rendered_text") or ""),
         }
     return doc
 
@@ -325,17 +337,28 @@ def render_layer2_snapshot(
             else:
                 parts.append(wrap_knowledge_catalog_block(rendered_kb))
 
+    dream_map = (
+        snapshot_doc.get("dream_topic_map")
+        if isinstance(snapshot_doc.get("dream_topic_map"), Mapping)
+        else None
+    )
+    if dream_map and "dream_topic_map" not in excluded:
+        rendered_dream = str(dream_map.get("rendered_text") or "").strip()
+        if rendered_dream:
+            parts.append(rendered_dream)
+
     return "\n\n".join(parts)
 
 
 def render_context_deltas(deltas: Sequence[Mapping[str, Any]]) -> str:
-    """Render accumulated bounded Last-Write-Wins ``<context_delta rev="k">`` and ``<kb_delta rev="k">`` entries."""
+    """Render accumulated bounded Last-Write-Wins ``<context_delta>``, ``<kb_delta>``, and ``<topic_delta>`` entries."""
 
     blocks: list[str] = []
     for delta in sorted(deltas, key=lambda item: int(item.get("rev") or 0)):
         rev = int(delta.get("rev") or 0)
         lines: list[str] = []
         kb_lines: list[str] = []
+        topic_lines: list[str] = []
         for change in delta.get("changes") or ():
             if not isinstance(change, Mapping):
                 continue
@@ -371,12 +394,20 @@ def render_context_deltas(deltas: Sequence[Mapping[str, Any]]) -> str:
                 topic_label = neutralize_context_delta_tags(topic or f"{space} (uncategorized)")
                 unit = "page" if count == 1 else "pages"
                 kb_lines.append(f"[kb:topic] {topic_label}: {count} {unit}")
+            elif kind == "dream_topic":
+                action = str(change.get("action") or "update").strip() or "update"
+                raw_line = neutralize_context_delta_tags(str(change.get("line") or "").strip()).lstrip("- ")
+                if raw_line:
+                    topic_lines.append(f"[topic:{action}] {raw_line}")
         if lines:
             body = "\n".join(lines)
             blocks.append(f'<context_delta rev="{rev}">\n{body}\n</context_delta>')
         if kb_lines:
             kb_body = "\n".join(kb_lines)
             blocks.append(f'<kb_delta rev="{rev}">\n{kb_body}\n</kb_delta>')
+        if topic_lines:
+            topic_body = "\n".join(topic_lines)
+            blocks.append(f'<topic_delta rev="{rev}">\n{topic_body}\n</topic_delta>')
     return "\n\n".join(blocks)
 
 
@@ -466,6 +497,19 @@ def consolidate_active_deltas(deltas: Sequence[Mapping[str, Any]]) -> list[dict[
                     "topic_path": topic_path,
                     "count": int(change.get("count") or 0),
                 }
+            elif kind == "dream_topic":
+                tid = str(change.get("topic_id") or "")
+                key = ("dream_topic", tid)
+                by_key[key] = {
+                    "rev": rev,
+                    "kind": "dream_topic",
+                    "key": f"dream_topic:{tid}",
+                    "action": str(change.get("action") or "update"),
+                    "topic_id": tid,
+                    "title": str(change.get("title") or ""),
+                    "active_decisions_sha256": str(change.get("active_decisions_sha256") or ""),
+                    "line": neutralize_context_delta_tags(str(change.get("line") or "").strip()),
+                }
     return sorted(by_key.values(), key=lambda item: (int(item.get("rev") or 0), str(item.get("key") or "")))
 
 
@@ -486,6 +530,8 @@ def _effective_state(
     dict[str, str],
     dict[str, dict[int, dict[str, Any]]],
     dict[tuple[str, str], int],
+    dict[str, dict[str, Any]],
+    bool,
     dict[str, dict[str, Any]],
     bool,
 ]:
@@ -517,6 +563,15 @@ def _effective_state(
             pid = str(entry.get("page_id") or "")
             if pid:
                 kb_pages[pid] = dict(entry)
+
+    has_base_dream_map = isinstance(base_snapshot.get("dream_topic_map"), Mapping)
+    dream_raw = base_snapshot.get("dream_topic_map") if has_base_dream_map else {}
+    dream_topics: dict[str, dict[str, Any]] = {}
+    for entry in (dream_raw.get("topics") or ()) if isinstance(dream_raw, Mapping) else ():
+        if isinstance(entry, Mapping):
+            tid = str(entry.get("topic_id") or "")
+            if tid:
+                dream_topics[tid] = dict(entry)
 
     for delta in sorted(deltas, key=lambda item: int(item.get("rev") or 0)):
         for change in delta.get("changes") or ():
@@ -551,7 +606,20 @@ def _effective_state(
                 pid = str(change.get("page_id") or "")
                 if pid:
                     kb_pages[pid] = dict(change)
-    return sections, section_live_hashes, banks, kb_topics, kb_pages, has_base_kb_catalog
+            elif kind == "dream_topic":
+                tid = str(change.get("topic_id") or "")
+                if tid:
+                    dream_topics[tid] = dict(change)
+    return (
+        sections,
+        section_live_hashes,
+        banks,
+        kb_topics,
+        kb_pages,
+        has_base_kb_catalog,
+        dream_topics,
+        has_base_dream_map,
+    )
 
 
 def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Optional[str]]:
@@ -576,6 +644,16 @@ def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
     )
 
 
+def _dream_topic_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Compare Layer-2 Dream topics strictly by (topic_id, title, active_decisions_sha256)."""
+
+    return (
+        str(entry.get("topic_id") or ""),
+        str(entry.get("title") or ""),
+        str(entry.get("active_decisions_sha256") or ""),
+    )
+
+
 def _diff_against_effective(
     *,
     base_snapshot: Mapping[str, Any],
@@ -585,6 +663,8 @@ def _diff_against_effective(
     kb_catalog_status: BankReadStatus = "skipped",
     kb_catalog_disabled: bool = False,
     check_removed_kb_pages: Optional[KBRemovedPagesChecker] = None,
+    dream_topic_map_status: BankReadStatus = "skipped",
+    check_removed_dream_topics: Optional[DreamRemovedTopicsChecker] = None,
     live_owner: Optional[str] = None,
 ) -> tuple[Optional[str], list[dict[str, Any]]]:
     """Compare live Layer-2 state against effective epoch state.
@@ -601,6 +681,8 @@ def _diff_against_effective(
         eff_kb_topics,
         eff_kb_pages,
         has_base_kb_catalog,
+        eff_dream_topics,
+        has_base_dream_map,
     ) = _effective_state(base_snapshot, deltas)
     base_sections = base_snapshot.get("sections") if isinstance(base_snapshot.get("sections"), Mapping) else {}
     live_sections = live_snapshot.get("sections") if isinstance(live_snapshot.get("sections"), Mapping) else {}
@@ -784,6 +866,69 @@ def _diff_against_effective(
                     }
                 )
 
+    if dream_topic_map_status == "loaded":
+        live_dream_raw = (
+            live_snapshot.get("dream_topic_map")
+            if isinstance(live_snapshot.get("dream_topic_map"), Mapping)
+            else {}
+        )
+        live_dream_list = [
+            dict(entry)
+            for entry in (live_dream_raw.get("topics") or ())
+            if isinstance(entry, Mapping) and str(entry.get("topic_id") or "").strip()
+        ]
+        if not has_base_dream_map and live_dream_list:
+            return "dream_topic_map_init", []
+
+        live_dream_by_id = {str(entry["topic_id"]): entry for entry in live_dream_list}
+        missing_topic_ids = sorted(tid for tid in eff_dream_topics if tid not in live_dream_by_id)
+        if missing_topic_ids:
+            if not callable(check_removed_dream_topics):
+                return "dream_topic_removed", []
+            try:
+                statuses = check_removed_dream_topics(missing_topic_ids)
+            except Exception as exc:
+                raise _DreamTopicMapReadError(str(exc)) from exc
+            for tid in missing_topic_ids:
+                info = statuses.get(tid)
+                if info is None:
+                    return "dream_topic_removed", []
+                status_val, tainted_val = info
+                if bool(tainted_val):
+                    return "dream_topic_tainted", []
+                if str(status_val) == "merged":
+                    return "dream_topic_merged", []
+                if str(status_val) not in {"active", "dormant"}:
+                    return "dream_topic_removed", []
+                # Dormant or budget-evicted untainted topics do NOT trigger rebake;
+                # the frozen epoch prefix stays byte-identical until normal rebake.
+
+        for tid, live_entry in sorted(live_dream_by_id.items()):
+            prev_entry = eff_dream_topics.get(tid)
+            rendered_delta_line = str(live_entry.get("delta_line") or live_entry.get("line") or "")
+            if prev_entry is None:
+                changes.append(
+                    {
+                        "kind": "dream_topic",
+                        "action": "add",
+                        "topic_id": tid,
+                        "title": str(live_entry.get("title") or ""),
+                        "active_decisions_sha256": str(live_entry.get("active_decisions_sha256") or ""),
+                        "line": rendered_delta_line,
+                    }
+                )
+            elif _dream_topic_fingerprint(prev_entry) != _dream_topic_fingerprint(live_entry):
+                changes.append(
+                    {
+                        "kind": "dream_topic",
+                        "action": "update",
+                        "topic_id": tid,
+                        "title": str(live_entry.get("title") or ""),
+                        "active_decisions_sha256": str(live_entry.get("active_decisions_sha256") or ""),
+                        "line": rendered_delta_line,
+                    }
+                )
+
     return None, changes
 
 
@@ -813,6 +958,8 @@ class Layer2SnapshotManager:
         load_kb_catalog: Optional[KBCatalogLoader] = None,
         check_removed_kb_pages: Optional[KBRemovedPagesChecker] = None,
         kb_catalog_disabled: bool = False,
+        load_dream_topic_map: Optional[DreamTopicMapLoader] = None,
+        check_removed_dream_topics: Optional[DreamRemovedTopicsChecker] = None,
         require_coremem: bool = True,
         require_usermem: bool = True,
         thread: Optional[Mapping[str, Any]] = None,
@@ -831,6 +978,11 @@ class Layer2SnapshotManager:
             if load_kb_catalog is None:
                 return None, "skipped"
             return load_kb_catalog()
+
+        def _load_dream_map(pinned_topic_ids: Sequence[str] = ()) -> tuple[Optional[Mapping[str, Any]], BankReadStatus]:
+            if load_dream_topic_map is None:
+                return None, "skipped"
+            return load_dream_topic_map(pinned_topic_ids)
 
         degraded_set = set(degraded_sections or ())
         resolved_thread = self._resolve_thread(
@@ -893,6 +1045,7 @@ class Layer2SnapshotManager:
         if not can_persist_scope:
             coremem_rows, usermem_rows, _bank_status = load_memory_banks()
             kb_catalog, _kb_status = _load_catalog()
+            dream_map, _dream_status = _load_dream_map()
             return self._ephemeral_result(
                 agent_type=agent_type,
                 owner_canonical_user_id=live_owner,
@@ -901,6 +1054,7 @@ class Layer2SnapshotManager:
                 coremem_rows=coremem_rows,
                 usermem_rows=usermem_rows,
                 kb_catalog=kb_catalog,
+                dream_topic_map=dream_map,
                 min_summary_chars=min_summary_chars,
                 degraded_sections=degraded_set,
                 context_epoch_id=(latest_epoch or {}).get("context_epoch_id") if isinstance(latest_epoch, Mapping) else None,
@@ -917,10 +1071,12 @@ class Layer2SnapshotManager:
         if not isinstance(current_epoch, Mapping):
             pre_coremem, pre_usermem, pre_status = load_memory_banks()
             pre_kb, pre_kb_status = _load_catalog()
+            pre_dream, pre_dream_status = _load_dream_map()
             banks_ok, bank_reason = self._bank_status_eligibility(
                 bank_status=pre_status,
                 owner_canonical_user_id=live_owner,
                 kb_catalog_status=pre_kb_status,
+                dream_topic_map_status=pre_dream_status,
                 require_coremem=require_coremem,
                 require_usermem=require_usermem,
             )
@@ -933,6 +1089,7 @@ class Layer2SnapshotManager:
                     coremem_rows=pre_coremem,
                     usermem_rows=pre_usermem,
                     kb_catalog=pre_kb,
+                    dream_topic_map=pre_dream,
                     min_summary_chars=min_summary_chars,
                     degraded_sections=degraded_set,
                     context_epoch_id=None,
@@ -959,20 +1116,29 @@ class Layer2SnapshotManager:
         last_coremem_rows: Sequence[Any] = ()
         last_usermem_rows: Sequence[Any] = ()
         last_kb_catalog: Optional[Mapping[str, Any]] = None
+        last_dream_map: Optional[Mapping[str, Any]] = None
         for _attempt in range(max(1, int(max_cas_retries)) + 1):
             if not isinstance(current_epoch, Mapping):
                 current_epoch = store.get_latest_context_epoch(str(conversation_id))
                 if not isinstance(current_epoch, Mapping):
                     break
 
-            # Always load memory banks and KB catalog strictly AFTER reading current_epoch
-            # (including on CAS retries) so a conflict retry never writes stale rows read
-            # before a concurrent deletion or archive.
+            # Always load memory banks, KB catalog, and Dream topic map strictly AFTER reading
+            # current_epoch (including on CAS retries) so a conflict retry never writes stale rows.
+            stored_doc_peek = current_epoch.get("base_snapshot_json")
+            stored_deltas_peek = list(current_epoch.get("deltas") or [])
+            is_mid_epoch = isinstance(stored_doc_peek, Mapping) and not bool(current_epoch.get("rebake_required"))
+            pinned_dream_ids: tuple[str, ...] = ()
+            if is_mid_epoch:
+                _eff = _effective_state(stored_doc_peek, stored_deltas_peek)
+                pinned_dream_ids = tuple(_eff[6].keys())
             coremem_rows, usermem_rows, bank_status = load_memory_banks()
             kb_catalog, kb_catalog_status = _load_catalog()
+            dream_map, dream_map_status = _load_dream_map(pinned_dream_ids)
             last_coremem_rows = coremem_rows
             last_usermem_rows = usermem_rows
             last_kb_catalog = kb_catalog
+            last_dream_map = dream_map
             banks_ok, bank_reason = self._bank_status_eligibility(
                 bank_status=bank_status,
                 owner_canonical_user_id=live_owner,
@@ -982,6 +1148,7 @@ class Layer2SnapshotManager:
                     isinstance(current_epoch.get("base_snapshot_json"), Mapping)
                     and isinstance(current_epoch["base_snapshot_json"].get("kb_catalog"), Mapping)
                 ),
+                dream_topic_map_status=dream_map_status,
                 require_coremem=require_coremem,
                 require_usermem=require_usermem,
             )
@@ -994,6 +1161,7 @@ class Layer2SnapshotManager:
                     coremem_rows=coremem_rows,
                     usermem_rows=usermem_rows,
                     kb_catalog=kb_catalog,
+                    dream_topic_map=dream_map,
                     min_summary_chars=min_summary_chars,
                     degraded_sections=degraded_set,
                     context_epoch_id=current_epoch.get("context_epoch_id"),
@@ -1018,6 +1186,7 @@ class Layer2SnapshotManager:
                     coremem_rows=coremem_rows,
                     usermem_rows=usermem_rows,
                     kb_catalog=kb_catalog if kb_catalog_status == "loaded" else None,
+                    dream_topic_map=dream_map if dream_map_status == "loaded" else None,
                     min_summary_chars=min_summary_chars,
                 )
                 fresh_sha = canonical_snapshot_sha256(fresh_doc)
@@ -1054,6 +1223,7 @@ class Layer2SnapshotManager:
                     coremem_rows=coremem_rows,
                     usermem_rows=usermem_rows,
                     kb_catalog=kb_catalog,
+                    dream_topic_map=dream_map,
                     min_summary_chars=min_summary_chars,
                     degraded_sections=degraded_set,
                     context_epoch_id=epoch_id,
@@ -1070,6 +1240,7 @@ class Layer2SnapshotManager:
                 coremem_rows=coremem_rows,
                 usermem_rows=usermem_rows,
                 kb_catalog=kb_catalog if kb_catalog_status == "loaded" else None,
+                dream_topic_map=dream_map if dream_map_status == "loaded" else None,
                 min_summary_chars=min_summary_chars,
             )
             try:
@@ -1081,13 +1252,15 @@ class Layer2SnapshotManager:
                     kb_catalog_status=kb_catalog_status,
                     kb_catalog_disabled=kb_catalog_disabled,
                     check_removed_kb_pages=check_removed_kb_pages,
+                    dream_topic_map_status=dream_map_status,
+                    check_removed_dream_topics=check_removed_dream_topics,
                     live_owner=live_owner,
                 )
-            except _KBCatalogReadError as exc:
+            except (_KBCatalogReadError, _DreamTopicMapReadError) as exc:
                 self.logger.warning(
-                    "Transient KB read failed during Layer-2 removed-page verification; "
+                    "Transient read failed during Layer-2 removal verification; "
                     "using ephemeral snapshot and preserving stored epoch. "
-                    "event=layer2_kb_catalog_removal_check_failed conversation_id=%s error=%s",
+                    "event=layer2_removal_check_failed conversation_id=%s error=%s",
                     conversation_id,
                     exc,
                 )
@@ -1099,10 +1272,15 @@ class Layer2SnapshotManager:
                     coremem_rows=coremem_rows,
                     usermem_rows=usermem_rows,
                     kb_catalog=kb_catalog,
+                    dream_topic_map=dream_map,
                     min_summary_chars=min_summary_chars,
                     degraded_sections=degraded_set,
                     context_epoch_id=epoch_id,
-                    ephemeral_reason="kb_catalog_read_error",
+                    ephemeral_reason=(
+                        "dream_topic_map_read_error"
+                        if isinstance(exc, _DreamTopicMapReadError)
+                        else "kb_catalog_read_error"
+                    ),
                 )
 
             # No changes -> reuse frozen snapshot and deltas byte-identically.
@@ -1126,6 +1304,18 @@ class Layer2SnapshotManager:
 
             # Explicit deletion/retraction or delta-cap overflow -> immediate clean rebake.
             effective_reason = rebake_reason or "delta_cap_overflow"
+            rebake_dream_map = dream_map
+            if pinned_dream_ids and dream_map_status == "loaded":
+                fresh_dream_map, fresh_dream_status = _load_dream_map(())
+                if fresh_dream_status == "loaded":
+                    rebake_dream_map = fresh_dream_map
+                else:
+                    self.logger.warning(
+                        "Second Dream topic map read failed during Layer-2 rebake; "
+                        "reusing already-loaded topic map to preserve cache stability. "
+                        "event=layer2_dream_rebake_read_fallback conversation_id=%s",
+                        conversation_id,
+                    )
             fresh_doc = self._build_live_doc(
                 agent_type=agent_type,
                 owner_canonical_user_id=live_owner,
@@ -1134,6 +1324,7 @@ class Layer2SnapshotManager:
                 coremem_rows=coremem_rows,
                 usermem_rows=usermem_rows,
                 kb_catalog=kb_catalog if kb_catalog_status == "loaded" else None,
+                dream_topic_map=rebake_dream_map if dream_map_status == "loaded" else None,
                 min_summary_chars=min_summary_chars,
             )
             fresh_sha = canonical_snapshot_sha256(fresh_doc)
@@ -1178,6 +1369,7 @@ class Layer2SnapshotManager:
             coremem_rows=last_coremem_rows,
             usermem_rows=last_usermem_rows,
             kb_catalog=last_kb_catalog,
+            dream_topic_map=last_dream_map,
             min_summary_chars=min_summary_chars,
             degraded_sections=degraded_set,
             context_epoch_id=(current_epoch or {}).get("context_epoch_id") if isinstance(current_epoch, Mapping) else None,
@@ -1241,6 +1433,7 @@ class Layer2SnapshotManager:
         usermem_rows: Sequence[Any],
         min_summary_chars: int,
         kb_catalog: Optional[Mapping[str, Any]] = None,
+        dream_topic_map: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         return build_layer2_snapshot_document(
             agent_type=agent_type,
@@ -1260,6 +1453,7 @@ class Layer2SnapshotManager:
                 min_summary_chars=min_summary_chars,
             ),
             kb_catalog=kb_catalog,
+            dream_topic_map=dream_topic_map,
         )
 
     def _ephemeral_result(
@@ -1276,6 +1470,7 @@ class Layer2SnapshotManager:
         context_epoch_id: Optional[str],
         ephemeral_reason: Optional[str],
         kb_catalog: Optional[Mapping[str, Any]] = None,
+        dream_topic_map: Optional[Mapping[str, Any]] = None,
     ) -> Layer2ReconcileResult:
         live_doc = self._build_live_doc(
             agent_type=agent_type,
@@ -1285,6 +1480,7 @@ class Layer2SnapshotManager:
             coremem_rows=coremem_rows,
             usermem_rows=usermem_rows,
             kb_catalog=kb_catalog,
+            dream_topic_map=dream_topic_map,
             min_summary_chars=min_summary_chars,
         )
         return Layer2ReconcileResult(
@@ -1373,6 +1569,7 @@ class Layer2SnapshotManager:
         kb_catalog_status: BankReadStatus = "skipped",
         kb_catalog_disabled: bool = False,
         has_stored_kb_catalog: bool = False,
+        dream_topic_map_status: BankReadStatus = "skipped",
         require_coremem: bool = True,
         require_usermem: bool = True,
     ) -> tuple[bool, Optional[str]]:
@@ -1382,6 +1579,8 @@ class Layer2SnapshotManager:
             return False, "memory_read_error"
         if kb_catalog_status == "error":
             return False, "kb_catalog_read_error"
+        if dream_topic_map_status == "error":
+            return False, "dream_topic_map_read_error"
         if require_coremem and coremem_status != "loaded":
             return False, "memory_not_loaded"
         if require_usermem and owner_canonical_user_id and usermem_status != "loaded":
@@ -1390,6 +1589,7 @@ class Layer2SnapshotManager:
             coremem_status != "loaded"
             and usermem_status != "loaded"
             and kb_catalog_status != "loaded"
+            and dream_topic_map_status != "loaded"
             and not (kb_catalog_disabled and has_stored_kb_catalog)
         ):
             return False, "memory_not_loaded"
@@ -1423,6 +1623,8 @@ __all__ = [
     "DEFAULT_FRONTIER_MAX_DELTAS",
     "DEFAULT_SMALL_MODEL_MAX_DELTAS",
     "DEFAULT_SMALL_MODEL_WINDOW_THRESHOLD",
+    "DreamRemovedTopicsChecker",
+    "DreamTopicMapLoader",
     "KBCatalogLoader",
     "KBRemovedPagesChecker",
     "LAYER2_SNAPSHOT_SCHEMA_VERSION",

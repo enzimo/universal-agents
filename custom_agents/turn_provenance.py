@@ -50,6 +50,9 @@ RESEARCH_SOURCES_BRIEF_TAG = "research_sources_brief"
 SYSTEM_RUN_DELTAS_TAG = "system_run_deltas"
 AMBIGUITY_ROUTER_HINT_TAG = "ambiguity_router_hint"
 WORKER_RESPONSE_DIGEST_TAG = "worker_response_digest"
+DREAM_TOPIC_MAP_TAG = "dream_topic_map"
+TOPIC_DELTA_TAG = "topic_delta"
+DREAM_RECALL_CARDS_TAG = "dream_recall_cards"
 
 STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     CONTEXT_DELTA_TAG,
@@ -64,6 +67,9 @@ STRUCTURAL_FENCE_TAGS: tuple[str, ...] = (
     SYSTEM_RUN_DELTAS_TAG,
     AMBIGUITY_ROUTER_HINT_TAG,
     WORKER_RESPONSE_DIGEST_TAG,
+    DREAM_TOPIC_MAP_TAG,
+    TOPIC_DELTA_TAG,
+    DREAM_RECALL_CARDS_TAG,
 )
 
 _FENCE_TAG_PATTERN_CACHE: dict[tuple[str, ...], tuple[re.Pattern[str], re.Pattern[str]]] = {}
@@ -371,11 +377,13 @@ _INSPECT_WITH_SUBAGENT_NAME = "inspect_with_subagent"
 _INSPECT_ARTIFACT_TOOL_NAME = "inspect_tool_result_artifact"
 _SEARCH_PAST_THREADS_TOOL_NAME = "search_past_threads"
 _GET_CONVERSATION_TURNS_TOOL_NAME = "get_conversation_turns"
+_RECALL_TOPIC_HISTORY_TOOL_NAME = "recall_topic_history"
 _OFFLOADED_SCRIPT_MARKER = "run_tool_script:offloaded"
 _OFFLOADED_SUBAGENT_MARKER = "inspect_with_subagent:offloaded"
 _OFFLOADED_INSPECT_MARKER = "inspect_tool_result_artifact:offloaded"
 _OFFLOADED_SEARCH_THREADS_MARKER = "search_past_threads:offloaded"
 _OFFLOADED_CONV_TURNS_MARKER = "get_conversation_turns:offloaded"
+_OFFLOADED_RECALL_TOPIC_HISTORY_MARKER = "recall_topic_history:offloaded"
 _TERMINAL_TURN_STATUSES_PROVENANCE = frozenset({"completed", "failed", "cancelled", ""})
 _TAINT_WRITE_MAX_ATTEMPTS = 3
 _TAINT_WRITE_RETRY_SLEEP_SECONDS = 0.01
@@ -561,6 +569,7 @@ def _classify_readonly_subagent_tool_call(
             _INSPECT_ARTIFACT_TOOL_NAME,
             _SEARCH_PAST_THREADS_TOOL_NAME,
             _GET_CONVERSATION_TURNS_TOOL_NAME,
+            _RECALL_TOPIC_HISTORY_TOOL_NAME,
         ):
             if call.get("tainted") is not False:
                 subagent_sources.add(f"readonly_subagent:{inner_name}")
@@ -630,6 +639,53 @@ def _classify_search_past_threads_call(tool_result: Any) -> tuple[bool, list[str
         if item.get("external_content_tainted") is not False:
             cid = str(item.get("conversation_id") or "unknown").strip() or "unknown"
             sources.add(f"search_past_threads:{cid}")
+    dream_topics = payload.get("dream_topics")
+    if isinstance(dream_topics, list):
+        for item in dream_topics:
+            if not isinstance(item, Mapping):
+                sources.add("search_past_threads:dream_topic_unknown")
+                continue
+            if item.get("external_content_tainted") is not False:
+                tid = str(item.get("topic_id") or "unknown").strip() or "unknown"
+                sources.add(f"search_past_threads:dream_topic:{tid}")
+    if sources:
+        return True, sorted(sources)
+    return False, []
+
+
+def _classify_recall_topic_history_call(tool_result: Any) -> tuple[bool, list[str]]:
+    """Classify provenance taint for ``recall_topic_history`` based on returned topics and linked deltas."""
+    payload = _extract_result_mapping(tool_result)
+    if _is_clean_error_tool_result(tool_result, payload, data_key="topics"):
+        return False, []
+    if not isinstance(payload, Mapping):
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_RECALL_TOPIC_HISTORY_MARKER]
+        return True, ["recall_topic_history:unknown"]
+    sources: set[str] = set()
+    if payload.get("external_content_tainted") is True:
+        raw_sources = payload.get("taint_sources")
+        if isinstance(raw_sources, list):
+            for src in raw_sources:
+                clean = str(src or "").strip()
+                if clean:
+                    sources.add(f"recall_topic_history:{clean}")
+        if not sources:
+            sources.add("recall_topic_history:tainted")
+    topics = payload.get("topics")
+    if not isinstance(topics, list):
+        if sources:
+            return True, sorted(sources)
+        if _is_offloaded_tool_result(tool_result):
+            return True, [_OFFLOADED_RECALL_TOPIC_HISTORY_MARKER]
+        return True, ["recall_topic_history:unknown"]
+    for item in topics:
+        if not isinstance(item, Mapping):
+            sources.add("recall_topic_history:unknown")
+            continue
+        if item.get("external_content_tainted") is not False:
+            tid = str(item.get("topic_id") or "unknown").strip() or "unknown"
+            sources.add(f"recall_topic_history:{tid}")
     if sources:
         return True, sorted(sources)
     return False, []
@@ -700,6 +756,7 @@ def _classify_run_tool_script_call(
             _INSPECT_ARTIFACT_TOOL_NAME,
             _SEARCH_PAST_THREADS_TOOL_NAME,
             _GET_CONVERSATION_TURNS_TOOL_NAME,
+            _RECALL_TOPIC_HISTORY_TOOL_NAME,
         ):
             if call.get("tainted") is False:
                 continue
@@ -808,6 +865,9 @@ def classify_tool_call(
     if name == _GET_CONVERSATION_TURNS_TOOL_NAME:
         return _classify_get_conversation_turns_call(tool_result)
 
+    if name == _RECALL_TOPIC_HISTORY_TOOL_NAME:
+        return _classify_recall_topic_history_call(tool_result)
+
     if name == _INSPECT_ARTIFACT_TOOL_NAME:
         if _depth >= 2:
             return True, ["inspect_tool_result_artifact:unknown"]
@@ -832,7 +892,11 @@ def classify_tool_call(
             if _is_offloaded_tool_result(tool_result):
                 return True, [_OFFLOADED_INSPECT_MARKER]
             return True, ["inspect_tool_result_artifact:unknown"]
-        if origin_tool in (_SEARCH_PAST_THREADS_TOOL_NAME, _GET_CONVERSATION_TURNS_TOOL_NAME):
+        if origin_tool in (
+            _SEARCH_PAST_THREADS_TOOL_NAME,
+            _GET_CONVERSATION_TURNS_TOOL_NAME,
+            _RECALL_TOPIC_HISTORY_TOOL_NAME,
+        ):
             if (
                 isinstance(payload, Mapping)
                 and payload.get("external_content_tainted") is False
@@ -927,6 +991,7 @@ def inspect_strands_messages_provenance(
                 [_OFFLOADED_INSPECT_MARKER],
                 [_OFFLOADED_SEARCH_THREADS_MARKER],
                 [_OFFLOADED_CONV_TURNS_MARKER],
+                [_OFFLOADED_RECALL_TOPIC_HISTORY_MARKER],
             )
         ):
             continue

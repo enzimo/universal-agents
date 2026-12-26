@@ -556,6 +556,8 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.memory.domain.max_tags_per_thread": "Maximum topic tags retained per conversation thread.",
     "agent.memory.domain.max_tags_per_turn": "Maximum topic tags retained per conversation turn.",
     "agent.memory.domain.allow_switch_by_tag": "Allow topic commands to switch active context by tag.",
+    "agent.memory.dream": "Personal longitudinal Dream consolidation, topic-map, cue-learning, and recall settings.",
+    "agent.memory.dream.enabled": "Enable personal Dream consolidation, Layer-2 topic maps, cue learning, and recall.",
     "agent.knowledge": "The shared knowledge base agents search and write: pages in the team space and each person's own space, with revisions, notes and reviewed team contributions.",
     "agent.knowledge.enabled": "Open the knowledge base and give agents its tools; when false the tools say it is not available.",
     "agent.knowledge.limits": "Per-agent write limits the store checks on every agent write, so no agent dominates the knowledge base or rewrites pages in a loop; people's edits are not rate limited.",
