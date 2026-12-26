@@ -499,6 +499,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.token_estimation": "DP2t",
     "custom_agents.tool_calling": "DP7a",
     "custom_agents.tool_index": "DP7a",
+    "custom_agents.tool_input_coercion": "DP7a",
     "custom_agents.tool_loading": "DP7a",
     "custom_agents.tool_presentation": "DP7a",
     "custom_agents.tool_result_hygiene": "DP2t",
