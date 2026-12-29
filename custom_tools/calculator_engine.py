@@ -34,7 +34,6 @@ from typing import Any, Dict, Optional
 import sympy as sp
 from sympy.logic.boolalg import BooleanAtom
 
-from custom_tools.calculator import DEFAULT_PRECISION
 from custom_tools.calculator_parsing import (
     MAX_PRECISION_DIGITS,
     CalculatorInputError,
@@ -46,6 +45,7 @@ from custom_tools.calculator_time_limit import CalculationTimedOut, CalculatorBu
 logger = logging.getLogger(__name__)
 
 CALCULATION_TIME_LIMIT_SECONDS = 10.0
+APPROXIMATE_DIGITS = 10  # shown for an integer too long to print exactly
 MAX_ORDER = 100
 DEFAULT_SERIES_ORDER = 5
 MAX_VARIABLES = 50
@@ -79,7 +79,7 @@ def _text(value: Any) -> str:
 
     if isinstance(value, sp.Integer) and int(value).bit_length() * math.log10(2) > MAX_EXACT_DIGITS:
         digits = int(int(value).bit_length() * math.log10(2)) + 1
-        return f"{sp.N(value, DEFAULT_PRECISION)} (about {digits:,} digits; too long to show exactly)"
+        return f"{sp.N(value, APPROXIMATE_DIGITS)} (about {digits:,} digits; too long to show exactly)"
     text = str(value)
     if len(text) > MAX_RESULT_CHARS:
         return text[:MAX_RESULT_CHARS] + f"... (cut at {MAX_RESULT_CHARS:,} characters)"
