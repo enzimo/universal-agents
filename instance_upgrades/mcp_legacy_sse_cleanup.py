@@ -103,23 +103,28 @@ def _unique_archive_target(archive_dir: Path, filename: str) -> Path:
     return archive_dir / f"{stem}.{new_id_suffix()}{suffix}"
 
 
+def _archive_levels_file(record_name: str, *, paths: MCPConnectionPaths, archive_dir: Path) -> None:
+    """Move the record's operation-level metadata file, when it has one, next to the archived record."""
+
+    levels_source = paths.root / "levels" / record_name
+    if levels_source.is_file():
+        levels_archive_dir = archive_dir / "levels"
+        levels_archive_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.replace(levels_source, _unique_archive_target(levels_archive_dir, record_name))
+
+
 def _archive_record_file(
     record_path: Path,
     *,
-    paths: MCPConnectionPaths,
     archive_dir: Path,
     payload: Mapping[str, Any],
     transport: str,
 ) -> RetiredLegacySseMcpRecord:
+    """Move one record into the archive and say what moved; its levels file follows (``_archive_levels_file``)."""
+
     archive_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     target = _unique_archive_target(archive_dir, record_path.name)
     os.replace(record_path, target)
-
-    levels_source = paths.root / "levels" / record_path.name
-    if levels_source.is_file():
-        levels_archive_dir = archive_dir / "levels"
-        levels_archive_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.replace(levels_source, _unique_archive_target(levels_archive_dir, record_path.name))
 
     descriptor = payload.get("descriptor") if isinstance(payload.get("descriptor"), Mapping) else {}
     connection_id = str(payload.get("connection_id") or record_path.stem).strip()
@@ -341,14 +346,27 @@ def retire_legacy_sse_mcp_records_for_launch(
                 transport = _retired_transport_name(payload)
                 if transport is None:
                     continue
-                retired = _archive_record_file(
-                    record_path,
-                    paths=paths,
-                    archive_dir=archive_dir,
-                    payload=payload,
-                    transport=transport,
-                )
-                archived_now.append(retired)
+                try:
+                    retired = _archive_record_file(
+                        record_path,
+                        archive_dir=archive_dir,
+                        payload=payload,
+                        transport=transport,
+                    )
+                    archived_now.append(retired)
+                    # Noted as soon as the record has moved. A start that fails or is stopped
+                    # at a later record finds this one gone from records/ the next time, so
+                    # only this note still brings administrators its notice.
+                    _save_pending_records(pending_path, _merge_records(pending_before, archived_now))
+                    _archive_levels_file(record_path.name, paths=paths, archive_dir=archive_dir)
+                except OSError as exc:
+                    raise RuntimeError(
+                        "Moving a saved MCP connection record that uses the removed legacy SSE transport "
+                        f"out of the way did not finish ({exc}). Check that {paths.root} can be written and "
+                        f"start again. If {record_path.name} is still in {paths.records}, you can also move "
+                        f"it to {archive_dir} yourself. event=upgrade_retired_legacy_sse_mcp_archive_failed "
+                        f"record={record_path.name}"
+                    ) from exc
                 log.warning(
                     "Archived saved MCP connection record using retired transport '%s' to %s. "
                     "Switch this MCP server to 'websocket', 'streamable_http', or 'stdio' and "

@@ -127,6 +127,7 @@ from env_secrets import (
 from runtime_settings.secret_names import configured_secret_names
 from team_services.profile import team_services_profile
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
+from custom_transport.protocol1.private_files import write_private_file
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
 from custom_agents.agent_host import (
     LEAD_HOST_RUNTIME,
@@ -1102,19 +1103,44 @@ def _ensure_instance_scoped_openshell_env(
 def _managed_openshell_secret(
     config: GatewayInstanceConfig, env: Mapping[str, str], key: str, filename: str
 ) -> str:
+    """The secret ``key``: the operator's own, or one this instance made and keeps in a file only its owner reads.
+
+    The file is written whole and owner-only from the moment it exists
+    (``write_private_file``), so the secret is never readable by other users
+    and a start that stops part-way cannot leave an empty file behind. An
+    empty file is replaced: handing it on would start the gateway with an
+    empty secret.
+    """
+
     existing = str(env.get(key) or "").strip()
     if existing:
         return existing
     secret_file = config.instance_root_path / "runtime" / "openshell" / filename
     secret_file.parent.mkdir(parents=True, exist_ok=True)
-    if secret_file.exists():
-        return secret_file.read_text(encoding="utf-8").strip()
-    value = secrets.token_hex(32)
-    secret_file.write_text(f"{value}\n", encoding="utf-8")
     try:
-        secret_file.chmod(0o600)
-    except OSError:
-        LOGGER.debug("Could not chmod OpenShell secret file %s.", secret_file)
+        stored: str | None = secret_file.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        stored = None
+    if stored:
+        try:
+            # A file an earlier release wrote may still be readable by other users.
+            secret_file.chmod(0o600)
+        except OSError as exc:
+            LOGGER.warning(
+                "Could not limit the OpenShell secret file to its owner. "
+                "event=openshell_secret_file_mode_failed path=%s error=%s",
+                secret_file,
+                exc,
+            )
+        return stored
+    if stored is not None:
+        LOGGER.warning(
+            "The OpenShell secret file was empty; a new secret replaces it. "
+            "event=openshell_secret_file_empty path=%s",
+            secret_file,
+        )
+    value = secrets.token_hex(32)
+    write_private_file(secret_file, f"{value}\n".encode("utf-8"))
     return value
 
 
@@ -3062,7 +3088,10 @@ def main() -> int:
         )
         managed_openshell_gateway = ensure_openshell_gateway(config, env=inherited_env)
         managed_openshell_sandbox = ensure_openshell_sandbox(config, env=inherited_env)
-    except Exception:
+    except BaseException:
+        # BaseException: Ctrl+C while a service gets ready must stop what already started too.
+        # The local NATS server runs in its own session, so nothing else would stop it, and
+        # it would keep its ports for the next start (docker.nats_service).
         if managed_openshell_gateway is not None:
             terminate_process(managed_openshell_gateway.process, "OpenShell gateway")
         if managed_sealbox_service is not None:
