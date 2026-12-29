@@ -20,12 +20,15 @@ if str(PROJECT_ROOT) not in sys.path:
 def _load_env_file(path: str | None) -> None:
     if not path:
         return
+    # An env file that was asked for and not loaded would let the catalog pass
+    # against settings other than the ones named, so refuse instead of skipping it.
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"env file not found: {path}")
     try:
         from dotenv import load_dotenv
-    except ImportError:
-        load_dotenv = None
-    if load_dotenv is not None:
-        load_dotenv(path)
+    except ImportError as exc:
+        raise RuntimeError("--env needs the python-dotenv package, which is not installed") from exc
+    load_dotenv(path)
 
 
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:

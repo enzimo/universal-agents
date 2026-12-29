@@ -37,31 +37,16 @@ if [[ $# -gt 0 ]]; then
     shift
 fi
 
-if [[ -n "${PYTHON:-}" ]]; then
-    python_command=("${PYTHON}")
-elif [[ -x "${ROOT_DIR}/.venv/bin/python" ]]; then
-    python_command=("${ROOT_DIR}/.venv/bin/python")
-else
-    python_command=(python3)
-fi
-
-if [[ -n "${PYTEST:-}" ]]; then
-    pytest_command=("${PYTEST}")
-elif [[ -x "${ROOT_DIR}/.venv/bin/pytest" ]]; then
-    pytest_command=("${ROOT_DIR}/.venv/bin/pytest")
-else
-    pytest_command=("${python_command[@]}" -m pytest)
-fi
-
 run_port_types=false
+run_pytest=true
 case "${profile}" in
     fast)
         run_port_types=true
         profile_args=(-m "not live and not external and not postgres and not nats")
         ;;
     port-types)
-        cd "${ROOT_DIR}"
-        exec "${python_command[@]}" scripts/check_port_types.py "$@"
+        run_port_types=true
+        run_pytest=false
         ;;
     upgrade)
         profile_args=(-m "not live and not external and not postgres and not nats" --upgrade-from "${UPGRADE_FROM}")
@@ -94,7 +79,37 @@ case "${profile}" in
         ;;
 esac
 
+# Which Python runs the profile. PYTHON and PYTEST name it outright. Otherwise
+# scripts/find_dev_python.sh picks this checkout's .venv, the main checkout's
+# .venv (git worktrees share it), an activated environment or PATH, and runs
+# each candidate first: a .venv whose base Python was moved still has
+# executable files, which then fail with "bad interpreter". pytest runs as
+# "python -m pytest" for the same reason (bin/pytest holds an absolute path).
+python_command=()
+if [[ -n "${PYTHON:-}" ]]; then
+    python_command=("${PYTHON}")
+elif [[ "${run_port_types}" == true || -z "${PYTEST:-}" ]]; then
+    required_module=pytest
+    if [[ "${run_pytest}" != true ]]; then
+        required_module=mypy
+    fi
+    if ! found_python="$(sh "${ROOT_DIR}/scripts/find_dev_python.sh" "${required_module}")"; then
+        echo "run_tests.sh: no Python here can run the '${profile}' profile (see above). Create .venv as CONTRIBUTING.md describes, or set PYTHON." >&2
+        exit 1
+    fi
+    python_command=("${found_python}")
+fi
+
+if [[ -n "${PYTEST:-}" ]]; then
+    pytest_command=("${PYTEST}")
+else
+    pytest_command=("${python_command[@]}" -m pytest)
+fi
+
 cd "${ROOT_DIR}"
+if [[ "${run_pytest}" != true ]]; then
+    exec "${python_command[@]}" scripts/check_port_types.py "$@"
+fi
 if [[ "${run_port_types}" == true ]]; then
     "${python_command[@]}" scripts/check_port_types.py
 fi

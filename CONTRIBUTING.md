@@ -65,9 +65,16 @@ depend on review.
   `git config core.hooksPath .githooks`. They check staged files and the
   commit email (pre-commit), the commit message (commit-msg), and every
   commit a push would upload (pre-push). The `pre-push` hook also runs
-  `tests/test_runtime_architecture_boundaries.py` (~25 s) using `.venv/bin/pytest`
-  in the current checkout or main repository (so git worktrees run it too),
-  skipping with a notice to stderr only when no `.venv` is present.
+  `tests/test_runtime_architecture_boundaries.py` (~25 s) with the Python that
+  `scripts/find_dev_python.sh` picks: the `.venv` in the current checkout or
+  main repository (so git worktrees run it too), then an activated environment,
+  then `python3` on `PATH`. Each candidate is run first and must import the
+  project's packages, so a `.venv` whose base Python was moved or removed is
+  skipped with a message; the suite is skipped with a notice to stderr only
+  when no candidate works. `scripts/run_tests.sh` picks its Python the same way.
+  To run the pre-push scan by hand, use
+  `python3 scripts/check_personal_details.py --pushed` (the commits on `HEAD`
+  that no remote branch has) or `--commits origin/main..HEAD`.
 - The **Personal details** workflow runs the checker's tests, then checks
   tracked files and only the commits each push or pull request adds
   (`--github-event`). A manual run checks every commit, and so does a run
