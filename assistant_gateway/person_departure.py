@@ -294,7 +294,13 @@ class GatewayPersonDeparture:
         return len(revoked)
 
     def _delete_uploads(self, paths: tuple[str, ...]) -> list[str]:
-        """Delete chat upload files, only regular files inside the uploads folder (never through a link)."""
+        """Delete chat upload files, only regular files inside the uploads folder (never through a link).
+
+        A file that cannot be examined or deleted is counted and logged, never
+        raised: ``forget`` revokes the person's grants and account links after
+        this, and one unreadable path (a disk that stopped answering, a name
+        the file system refuses) must not leave those in force.
+        """
 
         base = self._layout.uploads_dir.resolve()
         failed = 0
@@ -302,13 +308,12 @@ class GatewayPersonDeparture:
             path = Path(raw)
             try:
                 info = path.lstat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or base not in path.resolve().parents:
-                continue
-            try:
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or base not in path.resolve().parents:
+                    continue
                 path.unlink()
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # already gone, or nothing can be left below a path that is not a folder
+            except (OSError, ValueError):  # ValueError: a recorded path the system cannot name at all
                 failed += 1
                 logger.exception(
                     "Could not delete a removed person's chat upload. event=person_upload_delete_failed path=%s", raw

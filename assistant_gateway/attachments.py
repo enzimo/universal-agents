@@ -88,11 +88,21 @@ STAGED_UNSAFE = "unsafe"
 
 @dataclass(frozen=True)
 class _Source:
-    """A folder attachments may come from; ``only`` limits it to one file in it (a shared file)."""
+    """A folder attachments may come from; ``only`` limits it to one file in it (a shared file).
+
+    ``opened_from`` is set for what another person shared: the real workspaces
+    folder, which the file is then opened from. A shared item lies in its
+    owner's folder, which the owner's agents can write, so its location is
+    taken as the grant names it and never resolved: a link put where the shared
+    item is (or above it) would otherwise share whatever the link points at,
+    another person's folder or the gateway's own files. A registered data
+    folder is an administrator's choice and is resolved as before.
+    """
 
     root: Path
     only: str | None = None
     display_prefix: str | None = None
+    opened_from: Path | None = None
 
 
 def _extra_sources(config: Any, person_id: str | None) -> list[_Source]:
@@ -123,6 +133,7 @@ def _extra_sources(config: Any, person_id: str | None) -> list[_Source]:
     if not person_id:
         return sources
     now = _utc_now()
+    real_workspaces = Path(os.path.realpath(workspaces))
     for grant in store.for_subjects(team_id, [SubjectRefV1(kind=SubjectKind.USER, id=person_id)]):
         shared = (
             grant.kind is GrantKind.ACCESS
@@ -133,8 +144,13 @@ def _extra_sources(config: Any, person_id: str | None) -> list[_Source]:
         )
         if not shared:
             continue
-        path = Path(os.path.realpath(Path(workspaces).joinpath(*grant.target.id.split("/"))))
-        sources.append(_Source(path.parent, path.name) if grant.target.kind is TargetKind.FILE else _Source(path))
+        # As the grant names it below the real workspaces folder, never resolved (_Source).
+        path = real_workspaces.joinpath(*grant.target.id.split("/"))
+        sources.append(
+            _Source(path.parent, path.name, opened_from=real_workspaces)
+            if grant.target.kind is TargetKind.FILE
+            else _Source(path, opened_from=real_workspaces)
+        )
     return sources
 
 
@@ -169,19 +185,29 @@ def _is_sensitive_path(path: Path) -> bool:
 def _located(
     resolved: Path, scope: WorkspaceScope, extra: Iterable[_Source] = ()
 ) -> tuple[Path, tuple[str, ...], str | None] | None:
-    """The allowed folder holding the real path ``resolved``, parts below it, and optional logical prefix."""
+    """The trusted folder to open the real path ``resolved`` from, parts below it, and optional logical prefix.
+
+    ``resolved`` holds no links, so it lies below a shared item's unresolved
+    location only when no link is on the way to that item. What was shared is
+    then opened from the workspaces folder, one component at a time, so a link
+    put there after this check is refused too (``ua_kernel.safe_open``).
+    """
 
     for root in scope.roots:
         real_root = Path(os.path.realpath(root))
         if resolved == real_root or real_root in resolved.parents:
             return real_root, resolved.relative_to(real_root).parts, None
     for source in extra:
-        real_root = Path(os.path.realpath(source.root))
-        if real_root not in resolved.parents:
+        opened_from = source.opened_from
+        source_root = source.root if opened_from is not None else Path(os.path.realpath(source.root))
+        if source_root not in resolved.parents:
             continue
-        parts = resolved.relative_to(real_root).parts
-        if source.only is None or parts == (source.only,):
-            return real_root, parts, source.display_prefix
+        parts = resolved.relative_to(source_root).parts
+        if source.only is not None and parts != (source.only,):
+            continue
+        if opened_from is not None:
+            return opened_from, resolved.relative_to(opened_from).parts, None
+        return source_root, parts, source.display_prefix
     return None
 
 
