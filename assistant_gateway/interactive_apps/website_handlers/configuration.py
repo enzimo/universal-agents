@@ -11,6 +11,7 @@ from config_backup_retention import prune_config_backups
 from config_file_updates import ConfigFileConflict, config_revision, replace_config_file
 from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 from assistant_gateway.interactive_apps.host_ports import (
     InternalWebsiteHostEnvironment,
 )
@@ -157,7 +158,7 @@ class WebsiteConfigurationHandlers:
         if not content.strip():
             raise web.HTTPBadRequest(text="instance_config.yaml content is required.")
         try:
-            parsed = yaml.safe_load(content)
+            parsed = load_yaml(content)
         except yaml.YAMLError as exc:
             raise web.HTTPBadRequest(text=f"Invalid YAML: {exc}") from exc
         if not isinstance(parsed, dict):

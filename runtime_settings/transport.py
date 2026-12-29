@@ -27,6 +27,7 @@ from ua_kernel.nats_endpoints import (
     validate_nats_endpoints_tls_policy,
 )
 from ua_kernel.secrets_source import resolve_launch_env_file_path
+from ua_kernel.yaml_loading import load_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -602,7 +603,7 @@ def precheck_launch_nats_policy(
 
     resolved_path = config_path.expanduser().resolve()
     try:
-        loaded = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
+        loaded = load_yaml(resolved_path.read_text(encoding="utf-8"))
     except yaml.YAMLError:
         return
     raw_saved = dict(loaded) if isinstance(loaded, dict) else {}

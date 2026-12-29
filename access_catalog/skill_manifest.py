@@ -22,6 +22,7 @@ import stat
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import yaml
+from ua_kernel.yaml_loading import load_yaml
 
 
 DEFAULT_SAFE_MAX_SCORE = 20
@@ -151,7 +152,7 @@ def _frontmatter_name(skill_file: Path) -> str:
     except ValueError as exc:
         raise SkillRepositoryError(f"Skill frontmatter is not closed: {skill_file}") from exc
     try:
-        metadata = yaml.safe_load("\n".join(lines[1:closing])) or {}
+        metadata = load_yaml("\n".join(lines[1:closing])) or {}
     except yaml.YAMLError as exc:
         raise SkillRepositoryError(f"Skill frontmatter is invalid YAML: {skill_file}") from exc
     if not isinstance(metadata, Mapping):

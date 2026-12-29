@@ -42,6 +42,7 @@ from runtime_settings.models import (
     XAIOAuthSettings,
 )
 from ua_kernel.secrets_source import normalize_secrets_source
+from ua_kernel.yaml_loading import load_yaml
 from runtime_settings.security import (
     REMOVED_CREDENTIAL_CATALOG_KEYS,
     REMOVED_SEALBOX_KEYS,
@@ -334,7 +335,7 @@ def _parse_mapping(filename: str, content: str) -> dict[str, Any]:
     if not str(content or "").strip():
         raise OnboardingImportError(f"{name} is empty.")
     try:
-        raw = yaml.safe_load(content)
+        raw = load_yaml(content)
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f" near line {mark.line + 1}" if mark is not None else ""
@@ -595,7 +596,7 @@ def _known_top_level_keys() -> frozenset[str]:
 
     example = Path(__file__).resolve().parents[2] / "config.example.yaml"
     try:
-        example_keys = set(yaml.safe_load(example.read_text(encoding="utf-8")) or {})
+        example_keys = set(load_yaml(example.read_text(encoding="utf-8")) or {})
     except (OSError, yaml.YAMLError) as exc:
         # Only the wording of skipped config.yaml sections depends on it.
         LOGGER.warning(

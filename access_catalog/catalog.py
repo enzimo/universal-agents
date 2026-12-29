@@ -42,6 +42,7 @@ from access_catalog.cli_tables import (
 from access_catalog.http_routes import METHOD_DEFAULT_LEVELS, classify_http_request
 from default_values import WEB_SERVICES_DEFAULTS
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 from runtime_settings.services import CRAWL4AI_URL_SETTING
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -516,7 +517,7 @@ class ToolCatalog:
 
     def load_file(self, path: Path, *, instance: bool = False) -> None:
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            data = load_yaml(path.read_text(encoding="utf-8")) or {}
         except yaml.YAMLError as exc:
             raise CatalogError(f"{path} is not valid YAML: {exc}") from exc
         if not isinstance(data, Mapping):
@@ -643,7 +644,7 @@ class ToolCatalog:
     def load_procedures(self, handlers_file: Path) -> None:
         """Trusted installed-procedure handlers, each needing its reviewed level."""
 
-        data = yaml.safe_load(handlers_file.read_text(encoding="utf-8")) or {}
+        data = load_yaml(handlers_file.read_text(encoding="utf-8")) or {}
         for handler_id, raw in (data.get("handlers") or {}).items():
             self.add_tool(
                 ToolDefinitionV1(

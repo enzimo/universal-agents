@@ -72,7 +72,6 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Callable, ClassVar
 
-import yaml
 from pydantic import BaseModel, Field, JsonValue
 
 from custom_messages.contracts.access_v2 import MODEL_KEYS_SHARING_SUBJECT, LinkOwnerKind, LinkPurpose, SubjectKind
@@ -90,6 +89,7 @@ from team_transfer.sections import (
     SectionRecords,
 )
 from ua_kernel.team_ids import TeamIds
+from ua_kernel.yaml_loading import load_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -479,7 +479,7 @@ def _agent_types_in(context: ImportContext, path: str, *, baseline=False) -> set
     if not path.endswith((".yaml", ".yml")):
         return set()
     document = (
-        yaml.safe_load(context.file("control", path, baseline=baseline).decode("utf-8"))
+        load_yaml(context.file("control", path, baseline=baseline).decode("utf-8"))
         or {}
     )
     types = document.get("agent_types") if isinstance(document, dict) else None

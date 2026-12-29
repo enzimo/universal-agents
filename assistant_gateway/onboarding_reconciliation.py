@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Any
+from ua_kernel.yaml_loading import load_yaml
 
-import yaml
 
 
 @dataclass(frozen=True)
@@ -35,7 +35,7 @@ def read_yaml_mapping(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     with path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+        data = load_yaml(handle) or {}
     return dict(data) if isinstance(data, dict) else {}
 
 

@@ -33,6 +33,7 @@ from model_providers.endpoints import (
     PROVIDER_ENDPOINT_KINDS,
     WELL_KNOWN_PROVIDERS,
 )
+from ua_kernel.yaml_loading import load_yaml
 
 LOGGER = logging.getLogger(__name__)
 _OPENAI_COMPATIBLE_EMBEDDINGS = "openai_compatible"
@@ -132,7 +133,7 @@ def _llm_overrides(path: Path) -> Mapping[str, Any]:
     if not path.is_file():
         return {}
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        loaded = load_yaml(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
         LOGGER.warning("LLM_OVERRIDES.yaml could not be read. event=llm_overrides_unreadable error=%s", exc)
         return {}
