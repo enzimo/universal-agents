@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterable, Optional
 
 from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.authority_bindings import (
@@ -94,6 +94,47 @@ class InstallActorCheck:
     gateway_runtime_id: Optional[str] = None
 
 
+def work_decision_roles(
+    roles: Iterable[str],
+    *,
+    root_task_id: Optional[str],
+    request_id: Optional[str],
+) -> tuple[str, ...]:
+    """The roles a person's work is decided with: none under the scheduler's "no roles" marker.
+
+    The scheduler signs a run of a schedule nobody vouched for with a request id (or a permit) that
+    carries the marker (``is_unvouched_authority_binding``), and every receiver then decides that
+    work as if its person held no role, whoever they are (``AuthorityTokenVerifier`` on agent hosts,
+    ``resolve_root_task_caller`` here). A run's token and its custody record both keep the root
+    task and request ids, so the team services apply the same rule wherever they build the person
+    of an agent's work themselves: an access request sent over the wire, the access decision of
+    ``knowledge.merge``, and the access list they sign for a task's holder.
+    """
+
+    if is_unvouched_authority_binding(str(root_task_id or ""), str(request_id or "")):
+        return ()
+    return tuple(roles)
+
+
+def require_command_token_from_sender(verified: VerifiedFrame, logger: logging.Logger) -> None:
+    """Refuse a command token presented by a host other than its signer (README "Who may present a token").
+
+    Raises ``FrameRefused`` (``bad_authority``): the whole request is refused, as the contract has
+    the handler do. ``verify_frame`` has already checked that a gateway host presents the token; with
+    more than one gateway host that alone does not tell the command's sender from another gateway.
+    """
+
+    authority = verified.authority
+    certificate = verified.certificate
+    if authority is None or certificate is None or _signed_by_sender(authority.certificate, certificate):
+        return
+    logger.warning("Refused a command token presented by another host than the one that signed it. "
+                   "event=team_command_token_wrong_sender kind=%s sender=%s signer=%s", verified.frame.kind,
+                   certificate.runtime, authority.certificate.runtime)
+    raise FrameRefused("bad_authority", "a command token is accepted only from the command's sender",
+                       at=AUTHORITY_AT)
+
+
 def command_person(verified: VerifiedFrame, people: PeopleDirectory, logger: logging.Logger) -> PersonCheck:
     """The command's person, or the reason it is refused (logged).
 
@@ -110,13 +151,8 @@ def command_person(verified: VerifiedFrame, people: PeopleDirectory, logger: log
         reason = "Only a person's own commands from the gateway are answered here."
     elif authority.token.bound_to.type != COMMAND_BINDING or not isinstance(authority.token.person, str):
         reason = "The command's authority names no person's command."
-    elif not _signed_by_sender(authority.certificate, certificate):
-        logger.warning("Refused a command token presented by another host than the one that signed it. "
-                       "event=team_command_token_wrong_sender kind=%s sender=%s signer=%s", verified.frame.kind,
-                       certificate.runtime, authority.certificate.runtime)
-        raise FrameRefused("bad_authority", "a command token is accepted only from the command's sender",
-                           at=AUTHORITY_AT)
     else:
+        require_command_token_from_sender(verified, logger)
         now = people.person_by_ref(authority.token.person)
         if now is None:
             reason = "The command names a person this team does not know."

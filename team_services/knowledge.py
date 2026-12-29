@@ -101,7 +101,7 @@ from ua_kernel.knowledge.vocabulary import ActorKind, ContributionKind, Knowledg
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.operation_outcomes import RECEIPT_KEY, CommandOutcome
 from storage.command_outcomes import AnswerUnknown, CommandOnce
-from team_services.people import CommandPerson, PersonCheck, command_person
+from team_services.people import CommandPerson, PersonCheck, command_person, work_decision_roles
 from storage.protocol1_durable_types import OperationFamily
 from visual_language.ask_conversation import (
     SAVED_ASK_CONVERSATION_TAGS,
@@ -554,7 +554,12 @@ class KnowledgeOperations:
         now = self._people.person_by_ref(person_ref)
         if now is None:
             return _ResolvedActor(refusal=_message_reply("not_allowed", "The command names a person this team does not know."))
-        active_person = CommandPerson(now.person_id, self._people.team_id, now.roles) if (now.active and now.roles) else None
+        # A run signed with the scheduler's "no roles" marker is decided as a person holding no role
+        # (work_decision_roles); with the owner's roles the merge got the access those roles give.
+        decision_roles = work_decision_roles(now.roles, root_task_id=task_id, request_id=work_id)
+        active_person = (
+            CommandPerson(now.person_id, self._people.team_id, decision_roles) if (now.active and now.roles) else None
+        )
         if active_person is None:
             return _ResolvedActor(refusal=_message_reply("not_allowed", f"The person is {now.describe()} in this team."))
         denied = self._check_merge_access(

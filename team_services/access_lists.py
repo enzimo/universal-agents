@@ -44,6 +44,7 @@ from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.team_custody_fsm import STATE_CLAIMED
 from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
+from team_services.people import work_decision_roles
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -120,7 +121,9 @@ def _build_principals(
         return agent, None, False
     person = PersonPrincipal(
         person_id=person_now.person_id,
-        roles=person_now.roles,
+        # No roles for a run signed with the scheduler's "no roles" marker: the list a remote holder
+        # decides from must not carry what the owner's roles give, which the run itself never gets.
+        roles=work_decision_roles(person_now.roles, root_task_id=root_task_id, request_id=request_id),
         team_id=team_id,
     )
     return agent, person, False

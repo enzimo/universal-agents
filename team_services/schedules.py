@@ -1602,6 +1602,9 @@ def _parse_json_object(raw: Optional[str], *, field_name: str) -> dict[str, Any]
         parsed = json.loads(str(raw))
     except ValueError as exc:
         raise ScheduleInstallRefused("invalid_request", f"{field_name} must be valid JSON.") from exc
+    except RecursionError as exc:
+        # Not a ValueError: left alone the install was answered as an unexpected failure to retry.
+        raise ScheduleInstallRefused("invalid_request", f"{field_name} is nested too deeply to read.") from exc
     if not isinstance(parsed, dict):
         raise ScheduleInstallRefused("invalid_request", f"{field_name} must be a JSON object.")
     return parsed
