@@ -55,6 +55,15 @@ fields change, and those live in their own columns so updates are atomic:
   ``access_control.account_sharing``), one row per service: whether the
   team's account serves everyone's work. They pick accounts, not access, so
   they do not bump the version; each change is in the event log.
+- several teams may share one store, so a call that names its team writes
+  only that team's records: it raises that team's version, and another
+  team's readers would not see a change made to their records. Such a call
+  refuses a grant, data folder, request or outcome of another team
+  (``revoke_all``, ``apply_together``, ``finish_request``,
+  ``save_decision_recovery``) and deletes only its own team's rows
+  (``forget_person_records``). Calls that name one record by id and no team
+  (``revoke``, ``revoke_link``) raise the record's own team's version; their
+  callers check the team.
 
 The store lives in the manager storage backend (``dbs/`` SQLite or Postgres),
 which agents cannot reach; the broker opens it with the same settings.
@@ -1535,6 +1544,32 @@ class AccessRepository:
         for old_id, new_grant_id in planned.replaced.items():
             self._replace_in(conn, old_id, by_id[new_grant_id], at=at)
 
+    @staticmethod
+    def _require_team(team_id: str, record_team_id: str, what: str) -> None:
+        """Refuse a record of another team in a call that names its team (``apply_together``, an outcome)."""
+
+        if record_team_id != team_id:
+            raise ValueError(f"{what} belongs to another team.")
+
+    def _require_team_grants_in(self, conn: Any, team_id: str, grant_ids: Sequence[str]) -> None:
+        """Check, before a call that names its team writes anything, that every grant it ends is that team's.
+
+        A missing grant raises ``KeyError``, as ``_revoke_in`` does, and a
+        grant of another team ``AccessStoreConflict``: the call raises only
+        its own team's version, so the other team would keep serving the
+        access that was ended. Checking every grant first leaves nothing
+        changed even when the call joined an open write transaction
+        (``_JoinedWrite``) whose owner handles the refusal.
+        """
+
+        p = self.dialect.bind
+        for grant_id in grant_ids:
+            row = conn.execute(f"SELECT team_id FROM access_grants WHERE grant_id={p}", (grant_id,)).fetchone()
+            if row is None:
+                raise KeyError(grant_id)
+            if str(row[0]) != team_id:
+                raise AccessStoreConflict(f"Grant {grant_id} is not one of this team's grants.", grant_id=grant_id)
+
     def _cleanup_removed_tools_in(
         self,
         conn: Any,
@@ -1580,11 +1615,21 @@ class AccessRepository:
         rows are still revoked). ``finish`` builds the request's outcome from
         the plan; it is stored under the deciding claim (``claim_id``, see
         ``finish_request``). Returns the plan and the stored outcome.
+
+        Everything written belongs to ``team_id``, whose version rises: a data
+        folder, a planned grant or an outcome of another team is refused with
+        ``ValueError``, and a grant of another team in ``revoke_ids`` with
+        ``AccessStoreConflict``. Nothing is stored then.
         """
 
         removed_tools = tuple(dict.fromkeys(revoke_tool_ids))
+        ending = tuple(dict.fromkeys(revoke_ids))
+        folders = list(data_folders)
+        for folder in folders:
+            self._require_team(team_id, folder.team_id, f"Data folder {folder.name!r}")
         with self._connect() as conn:
             conn.begin_write()
+            self._require_team_grants_in(conn, team_id, ending)
             matched_removal_grants = (
                 self._grants_for_removed_tools_in(conn, team_id, removed_tools) if removed_tools else []
             )
@@ -1600,16 +1645,21 @@ class AccessRepository:
                 if check_tool_removal_links is not None and matched_removal_links:
                     check_tool_removal_links(matched_removal_links)
                 planned = plan() if plan is not None else None
-            for folder in data_folders:
+            # Only ``team_id``'s version rises below, so a grant stored for
+            # another team would stay unseen by that team's readers.
+            for grant in planned.new if planned is not None else ():
+                self._require_team(team_id, grant.team_id, f"Grant {grant.grant_id}")
+            for folder in folders:
                 self._insert_data_folder(conn, folder)
             self._apply_planned_grants_in(conn, planned, at=at)
             self._cleanup_removed_tools_in(
                 conn, team_id, removed_tools, matched_removal_grants, actor=actor, at=at
             )
-            for grant_id in revoke_ids:
+            for grant_id in ending:
                 self._revoke_in(conn, grant_id, actor=actor, at=at)
             finished = finish(planned) if finish is not None else None
             if finished is not None:
+                self._require_team(team_id, finished.team_id, f"Access request {finished.request_id}")
                 self._finish_in(conn, finished, claim_id=claim_id)
             self._bump(conn, team_id)
             conn.commit()
@@ -1913,12 +1963,19 @@ class AccessRepository:
         return matcher.matches_row(row)
 
     def revoke_all(self, team_id: str, grant_ids: Iterable[str], *, actor: SubjectRefV1, at: datetime) -> list[str]:
-        """Revoke several grants (one entry) and what was handed down from them, in one transaction."""
+        """Revoke several of the team's grants (one entry) and what was handed down from them, in one transaction.
 
+        A grant of another team is refused (``AccessStoreConflict``) and
+        nothing is revoked: only ``team_id``'s version rises here, so ending
+        another team's grant would leave that team serving its old access.
+        """
+
+        targets = tuple(dict.fromkeys(grant_ids))
         revoked: list[str] = []
         with self._connect() as conn:
             conn.begin_write()
-            for grant_id in grant_ids:
+            self._require_team_grants_in(conn, team_id, targets)
+            for grant_id in targets:
                 if grant_id not in revoked:
                     revoked += self._revoke_in(conn, grant_id, actor=actor, at=at)
             self._bump(conn, team_id)
@@ -3351,6 +3408,11 @@ class AccessRepository:
 
         ``request_ids`` are the requests the caller found for the person. The
         access event log is kept. Returns (requests, notices, profile choice deleted).
+
+        Only ``team_id``'s records go. A request id of another team deletes
+        nothing (its waiting request, live claim and the journal of effects
+        still to be reconciled stay), and the person's read marks on another
+        team's notices stay: a person id is unique only within a team.
         """
 
         p = self.dialect.bind
@@ -3358,10 +3420,17 @@ class AccessRepository:
             conn.begin_write()
             requests = 0
             for request_id in request_ids:
-                conn.execute(f"DELETE FROM access_decision_recoveries WHERE request_id={p}", (request_id,))
-                conn.execute(f"DELETE FROM access_request_claims WHERE request_id={p}", (request_id,))
+                conn.execute(
+                    f"DELETE FROM access_decision_recoveries WHERE request_id={p} AND team_id={p}", (request_id, team_id)
+                )
+                conn.execute(
+                    f"DELETE FROM access_request_claims WHERE request_id={p} AND team_id={p}", (request_id, team_id)
+                )
                 requests += int(
-                    conn.execute(f"DELETE FROM access_requests WHERE request_id={p}", (request_id,)).rowcount or 0
+                    conn.execute(
+                        f"DELETE FROM access_requests WHERE request_id={p} AND team_id={p}", (request_id, team_id)
+                    ).rowcount
+                    or 0
                 )
             rows = conn.execute(f"SELECT notice_id, payload_json FROM access_notices WHERE team_id={p}", (team_id,)).fetchall()
             notice_ids = [
@@ -3370,7 +3439,15 @@ class AccessRepository:
             for notice_id in notice_ids:
                 conn.execute(f"DELETE FROM access_notice_reads WHERE notice_id={p}", (notice_id,))
                 conn.execute(f"DELETE FROM access_notices WHERE notice_id={p}", (notice_id,))
-            conn.execute(f"DELETE FROM access_notice_reads WHERE person_id={p}", (person_id,))
+            # Read marks carry no team: the person's marks on this team's
+            # notices go, and those whose notice is gone; marks on another
+            # team's notices are that team's.
+            conn.execute(
+                f"DELETE FROM access_notice_reads WHERE person_id={p} AND NOT EXISTS ("
+                "SELECT 1 FROM access_notices n WHERE n.notice_id = access_notice_reads.notice_id "
+                f"AND n.team_id<>{p})",
+                (person_id, team_id),
+            )
             choice = conn.execute(
                 f"DELETE FROM access_profile_choices WHERE team_id={p} AND person_id={p}", (team_id, person_id)
             ).rowcount
@@ -3496,6 +3573,8 @@ class AccessRepository:
             waiting = self._require_claim_in(conn, DecisionClaim(updated.request_id, claim_id))
         else:
             waiting = self._waiting_in(conn, updated.request_id, message="Access request {request_id} was already decided.")
+        # The outcome replaces the stored record, and the row keeps its team.
+        self._require_team(waiting.team_id, updated.team_id, f"The outcome of access request {updated.request_id}")
         if expected_requester_agent_id is not None and waiting.requester_agent_id != expected_requester_agent_id:
             raise AccessStoreConflict(REQUEST_MOVED_REFUSAL.format(request_id=updated.request_id))
         # A withdrawn request's task ended; no agent waits for a message.
@@ -3615,9 +3694,11 @@ class AccessRepository:
         """
 
         p = self.dialect.bind
+        # Only this team's grants: this decision raises only its own team's
+        # version, as ``grants_without_granted_outcome`` reads only one team.
         rows = conn.execute(
-            f"SELECT grant_id FROM access_grants WHERE approval_id={p} AND status IN ({p},{p})",
-            (request.request_id, GrantStatus.ACTIVE.value, GrantStatus.PENDING.value),
+            f"SELECT grant_id FROM access_grants WHERE approval_id={p} AND team_id={p} AND status IN ({p},{p})",
+            (request.request_id, request.team_id, GrantStatus.ACTIVE.value, GrantStatus.PENDING.value),
         ).fetchall()
         if not rows:
             return
@@ -3731,12 +3812,24 @@ class AccessRepository:
             )
 
     def save_decision_recovery(self, recovery: DecisionRecovery) -> None:
-        """Persist effects before attempting the outcome, independently of its commit or rollback."""
+        """Persist effects before attempting the outcome, independently of its commit or rollback.
+
+        The journal is the claimed request's own: an outcome that names
+        another request or another team is refused with ``ValueError``.
+        ``decision_recoveries`` reads a team's rows and any row blocks a new
+        decision on its request, so a row stored under another team would
+        block the request while its own team's recovery pass never saw it.
+        """
 
         p = self.dialect.bind
+        if recovery.finished.request_id != recovery.claim.request_id:
+            raise ValueError("A decision's recovery record must hold the outcome of the request it claimed.")
         with self._connect() as conn:
             conn.begin_write()
-            self._require_claim_in(conn, recovery.claim)
+            waiting = self._require_claim_in(conn, recovery.claim)
+            self._require_team(
+                waiting.team_id, recovery.finished.team_id, f"The outcome of access request {waiting.request_id}"
+            )
             held_until = conn.execute(
                 f"SELECT claimed_until FROM access_request_claims WHERE request_id={p}", (recovery.claim.request_id,)
             ).fetchone()
