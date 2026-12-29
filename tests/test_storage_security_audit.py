@@ -292,3 +292,84 @@ def test_a_decision_leaves_another_teams_grant_that_names_its_request(access: Ac
     assert access.get("leftover_a").status is GrantStatus.REVOKED
     assert access.get("grant_b").status is GrantStatus.ACTIVE
     assert access.version(TEAM_B) == version_b
+
+
+# -- storage.schedule_repository -------------------------------------------------
+
+# Every 30 days, in milliseconds: past PostgreSQL's 32-bit INTEGER (about 24.8 days).
+THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000
+
+
+def _add_interval_schedule(settings: StorageSettings, schedule_id: str) -> int:
+    from storage.schedule_repository import create_schedule_repository
+
+    repository = create_schedule_repository(settings)
+    added = repository.add_schedule_row_if_absent(
+        schedule_id=schedule_id,
+        payload_json="{}",
+        schedule_json=None,
+        schedule_name="Monthly report",
+        objective_id=None,
+        interval_ms=THIRTY_DAYS_MS,
+        cron_expression=None,
+        repeat_count=None,
+        remaining_count=None,
+        next_fire_at=NOW.isoformat(),
+        paused_until=None,
+        created_at=NOW.isoformat(),
+        enabled=True,
+    )
+    assert added is True
+    stored = {row["schedule_id"]: row for row in repository.get_all()}
+    return int(stored[schedule_id]["interval_ms"])
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.integration
+def test_postgres_stores_a_schedule_that_repeats_every_thirty_days() -> None:
+    """PostgreSQL refused an interval past 2,147,483,647 ms ("integer out of range"); SQLite stored it."""
+
+    with postgres_storage() as settings:
+        assert _add_interval_schedule(settings, "schedule_monthly") == THIRTY_DAYS_MS
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.integration
+def test_postgres_widens_the_interval_column_of_the_previous_releases_table() -> None:
+    """A table the previous release created keeps its 32-bit column unless the store widens it when it opens."""
+
+    from storage.postgres_connection import connect_postgres
+    from tests.upgrade_schemas import previous_minor_postgres_fixture, read_schema_statements
+
+    [older_table] = [
+        statement
+        for statement in read_schema_statements(previous_minor_postgres_fixture())
+        if statement.startswith("CREATE TABLE IF NOT EXISTS scheduled_messages ")
+    ]
+    assert "interval_ms INTEGER" in older_table
+    with postgres_storage() as settings:
+        with connect_postgres(settings.postgres_dsn) as conn:
+            conn.execute(older_table)
+            conn.execute(
+                "INSERT INTO scheduled_messages (schedule_id, payload_json, interval_ms, next_fire_at, created_at) "
+                "VALUES ('schedule_older', '{}', 60000, %s, %s)",
+                (NOW.isoformat(), NOW.isoformat()),
+            )
+
+        assert _add_interval_schedule(settings, "schedule_monthly") == THIRTY_DAYS_MS
+
+        with connect_postgres(settings.postgres_dsn) as conn:
+            rows = conn.execute(
+                "SELECT schedule_id, interval_ms FROM scheduled_messages ORDER BY schedule_id"
+            ).fetchall()
+            column_type = conn.execute(
+                "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                "WHERE attrelid = to_regclass('scheduled_messages') AND attname = 'interval_ms'"
+            ).fetchone()[0]
+        assert [(row[0], int(row[1])) for row in rows] == [
+            ("schedule_monthly", THIRTY_DAYS_MS),
+            ("schedule_older", 60000),
+        ]
+        assert column_type == "bigint"
