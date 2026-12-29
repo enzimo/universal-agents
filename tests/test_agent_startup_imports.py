@@ -46,6 +46,7 @@ def test_an_agent_that_uses_another_provider_never_loads_litellm_or_sympy() -> N
     report = run_fresh_process(
         AGENT_IMPORTS
         + """
+from custom_agents.context_cache_diagnostics import compute_cache_cost_telemetry
 from custom_agents.prompt_caching import build_cache_config
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 built = []
@@ -58,10 +59,14 @@ for provider, model_id, extra in (
     build_cache_config(provider=provider, model_id=model_id, cache_key="k", model=model,
                        litellm_api_mode=extra.get("litellm_api_mode", "chat_completions"))
     built.append(type(model).__name__)
-print(json.dumps({**loaded(), "built": len(built)}))
+cost = compute_cache_cost_telemetry(
+    provider="openai", model_id="gpt-4o", input_tokens=1000, output_tokens=10, total_tokens=1010,
+    cache_read_tokens=0, cache_write_tokens=0)
+print(json.dumps({**loaded(), "built": len(built), "priced": any(k.endswith("_usd") and v for k, v in cost.items())}))
 """
     )
-    assert report == {"litellm": False, "sympy": False, "built": 3}
+    # Pricing a turn reads a table from the LiteLLM package without loading the library.
+    assert report == {"litellm": False, "sympy": False, "built": 3, "priced": True}
 
 
 def test_a_litellm_model_built_later_loads_the_library_with_its_own_catalog() -> None:
