@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
 
+logger = logging.getLogger(__name__)
 
 SECRET_KEY_MARKERS = frozenset(
     {
@@ -83,13 +85,44 @@ PAGING_BOOKMARK_KEYS = frozenset(
 # provider keys, which the broker stores since 2026-10 (secure_tool_broker.
 # model_keys): OpenAI-style "sk-" keys (also sk-ant-, sk-or-, sk-proj-),
 # Google "AIza" keys and xAI "xai-" keys.
+#
+# - GitHub: every token GitHub issues, not only personal ones. The browser
+#   sign-in, which is the default here (ua_kernel.auth_methods), stores a
+#   "gho_" token; apps use "ghu_", "ghs_" and "ghr_". These four are matched
+#   as GitHub writes them (lower-case prefix, then at least 30 letters and
+#   digits), because "GHS" and "GHO" are also ordinary abbreviations: a
+#   column named ghs_classification is not a credential, and this pattern
+#   also decides which knowledge pages are refused.
+# - GitLab and Slack separate the prefix with "-" ("glpat-...", "xoxb-...");
+#   the "_" form is kept so nothing redacted before stops being redacted.
+# - JWTs: three long segments, or three segments whose first two start with
+#   "eyJ" (base64 of '{"'), which also covers a header as short as
+#   {"alg":"HS256"}, 20 characters.
+#
+# Every alternative must stay linear on hostile input. The two JWT shapes need
+# a "." after a run of segment characters, so they may start only where the
+# character before is not a segment character: once per run. The long-segment
+# shape used to start at every word boundary, and "-" is a segment character
+# but not a word character, so a long run such as "a-a-a-..." or base64url
+# data was rescanned from each "-": 80,000 characters took 17 seconds, in the
+# broker and in every caller that redacts text from a web page, a command or a
+# chat message. Starting at the run's first character matches everything the
+# word-boundary start matched, with the same or a longer first segment.
+_SEGMENT = r"[A-Za-z0-9_-]"
 SECRET_VALUE_RE = re.compile(
-    r"(?i)\b(?:ghp|github_pat|glpat|xox[baprs]|stb|acu|aca)_[A-Za-z0-9_=-]{12,}\b|"
-    r"\b[A-Za-z0-9_-]{32,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b|"
+    r"(?i)\b(?:ghp|github_pat|stb|acu|aca)_[A-Za-z0-9_=-]{12,}\b|"
+    r"\b(?-i:gh[ousr]_)[A-Za-z0-9]{30,}\b|"
+    r"\b(?:glpat|xox[baprs])[_-][A-Za-z0-9_=-]{12,}\b|"
+    rf"(?<!{_SEGMENT}){_SEGMENT}{{32,}}\.{_SEGMENT}{{16,}}\.{_SEGMENT}{{16,}}\b|"
+    rf"(?<!{_SEGMENT})eyJ{_SEGMENT}{{10,}}\.eyJ{_SEGMENT}{{4,}}\.{_SEGMENT}{{16,}}\b|"
     r"\b(?:sk|xai)-[A-Za-z0-9_-]{16,}|"
     r"\bAIza[A-Za-z0-9_-]{30,}"
 )
-CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+# Word boundaries inside a key name: "apiKey" (lower then upper) and "APIKey"
+# (the last capital of an acronym starts the next word). Without the second
+# rule "APIKey", "DBPassword" and "IDToken" were one word each, matched no
+# secret marker and kept their values.
+CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 KEY_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 
 
@@ -145,4 +178,14 @@ def parse_and_redact_stdout(stdout: str) -> tuple[Any | None, str]:
     try:
         return redact_json(json.loads(raw)), ""
     except json.JSONDecodeError:
+        return None, redact_text(stdout)
+    except RecursionError:
+        # Output nested deeper than the interpreter recurses (about a thousand levels) cannot
+        # be walked key by key. Treat it as text, as any other output that is not usable JSON,
+        # instead of failing the command with an error no caller expects.
+        logger.warning(
+            "Command output is nested too deeply to redact as JSON; redacting it as text. "
+            "event=redaction_json_too_deep chars=%s",
+            len(raw),
+        )
         return None, redact_text(stdout)

@@ -9,13 +9,21 @@ _LOOPBACK_NATS_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1
 
 
 def nats_endpoint_host(endpoint: str) -> str:
-    """Return the hostname of a NATS endpoint without credentials, or ``<invalid>`` when unparseable."""
+    """Return the hostname of a NATS endpoint without credentials, or ``<invalid>`` when unparseable.
+
+    An address whose port is not a number between 0 and 65535 is unparseable too. The host
+    of such a string says nothing about where a client would connect: two addresses joined
+    by a comma (``nats://localhost:4222,nats://hub.example.com:4222``) parse as one address
+    with the host ``localhost`` and the port ``4222,nats:``, so reading only the host passed
+    a plaintext address on another machine as loopback. ``nats-py`` refuses these strings.
+    """
 
     candidate = str(endpoint or "").strip()
     if not candidate:
         return "<empty>"
     try:
         parsed = urlsplit(candidate if "://" in candidate else f"nats://{candidate}")
+        _ = parsed.port  # raises ValueError for a port that is not a valid number
     except ValueError:
         return "<invalid>"
     return (parsed.hostname or "").strip() or "<invalid>"
@@ -63,8 +71,9 @@ def validate_nats_endpoints_tls_policy(
         host = nats_endpoint_host(endpoint)
         if host in {"<empty>", "<invalid>"}:
             raise ValueError(
-                f"Unreadable NATS address{where}: missing or invalid hostname. "
-                "Provide a valid tls:// address for external NATS servers or a loopback nats:// address."
+                f"Unreadable NATS address{where}: missing or invalid hostname or port. "
+                "Provide one tls:// address for an external NATS server, or one loopback nats:// address, "
+                "per entry; several addresses go in NATS_SERVERS or transport.nats_servers."
             )
         local = host.lower() in _LOOPBACK_NATS_HOSTS
         if scheme == "tls":

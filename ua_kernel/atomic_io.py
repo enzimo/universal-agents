@@ -19,12 +19,21 @@ def sha256_bytes(value: bytes) -> str:
 
 
 def atomic_write_bytes(path: Path, content: bytes, *, immutable: bool = False) -> None:
-    """Atomically replace one file, optionally making the completed artifact read-only."""
+    """Atomically replace one file, optionally making the completed artifact read-only.
+
+    The content is flushed to disk before the rename. A rename can reach the disk before
+    the data it names: after a power loss the file then exists under its final name but is
+    empty or cut short, and the content it replaced is gone too. The instance configuration
+    and its backups are written through here, so that would lose every saved setting.
+    """
 
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:_TEMP_SUFFIX_HEX_LENGTH]}.tmp")
     try:
-        temporary.write_bytes(content)
+        with open(temporary, "wb") as writer:
+            writer.write(content)
+            writer.flush()
+            os.fsync(writer.fileno())  # the content is on disk before the name points at it
         if immutable:
             # Complete permission changes before publication. A failed
             # chmod must not leave a visible record callers treat as committed.
