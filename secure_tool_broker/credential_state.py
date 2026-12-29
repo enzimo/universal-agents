@@ -1,10 +1,17 @@
-"""Broker-owned credential state paths and persistence helpers."""
+"""Broker-owned credential state paths and persistence helpers.
+
+Each owner (a person or the team) has a private folder below the broker's
+credentials folder. ``credential_owner_environment`` builds the environment of
+the password-manager CLIs for one owner from that folder, and
+``github_cli_environment`` narrows it to what the GitHub CLI needs.
+"""
 
 from __future__ import annotations
 
 import os
 import hashlib
 import logging
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -25,6 +32,53 @@ logger = logging.getLogger(__name__)
 USERS_DIRNAME = "users"
 TEAMS_DIRNAME = "teams"
 _CREDENTIALS_DIR_ENV = "SECURE_TOOL_BROKER_CREDENTIALS_DIR"
+
+GITHUB_HOST = "github.com"
+# The operator's GitHub Enterprise Server host for the GitHub CLI (docker/secret_env_vars.yaml).
+GITHUB_HOST_ENV = "GH_HOST"
+# GitHub's own data-residency tenants (``<tenant>.ghe.com``) are run by GitHub.
+_GITHUB_TENANT_SUFFIX = ".ghe.com"
+# A plain DNS name: letters, digits and hyphens in dot-separated labels. A value
+# with a path, port, user or query part (``other.example/x.ghe.com``) is not a
+# host name, whatever it ends with.
+_DNS_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+# A person's own Bitwarden server address (``/auth bitwarden server <url>``), kept
+# in their folder so it applies to them alone (``bitwarden_cli.set_bitwarden_server_url``).
+BITWARDEN_SERVER_URL_FILENAME = "server_url"
+BITWARDEN_SERVER_URL_ENV = "BITWARDEN_SERVER_URL"
+BITWARDEN_SERVER_URL_ALIAS_ENV = "BW_SERVER_URL"
+# Copied from the person's environment into a GitHub CLI run: where to find
+# programs, the home and the folders gh keeps its settings, state and cache in,
+# locale, time zone, CA certificates, proxies, and the operator's GitHub host.
+# Nothing else crosses: gh's ``--jq`` filters can read gh's whole environment,
+# and agents choose those filters, so gh must never hold a password-manager
+# session, another tool's token or the broker's own settings
+# (``github_cli_environment``).
+_GITHUB_CLI_PASSED_ENV = (
+    "PATH",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    GITHUB_HOST_ENV,
+    "GH_CONFIG_DIR",
+    "GH_NO_UPDATE_NOTIFIER",
+    "NO_COLOR",
+)
 
 _ACTIVE_OWNER_ID: ContextVar[str | None] = ContextVar(
     "secure_tool_broker_owner_id", default=None
@@ -198,6 +252,14 @@ def credential_owner_environment(
         value = bw_session.read_text(encoding="utf-8").strip()
         if value:
             result["BW_SESSION"] = value
+    # The owner's own Bitwarden server replaces the operator's default for this
+    # owner only; other owners keep the operator's.
+    bw_server_url = bitwarden / BITWARDEN_SERVER_URL_FILENAME
+    if bw_server_url.is_file():
+        value = bw_server_url.read_text(encoding="utf-8").strip()
+        if value:
+            result[BITWARDEN_SERVER_URL_ENV] = value
+            result.pop(BITWARDEN_SERVER_URL_ALIAS_ENV, None)
     op_token = onepassword / "service_account_token"
     if op_token.is_file():
         value = op_token.read_text(encoding="utf-8").strip()
@@ -223,6 +285,56 @@ def credential_owner_environment(
         result["KEEPASSXC_KEY_FILE"] = str(keepass_key_file)
         result["KEEPASS_KEY_FILE"] = str(keepass_key_file)
     return result
+
+
+def is_github_operated_host(hostname: str | None) -> bool:
+    """Whether ``hostname`` is github.com or one of GitHub's own ``<tenant>.ghe.com`` hosts."""
+
+    host = str(hostname or "").strip().lower().rstrip(".")
+    return host == GITHUB_HOST or (bool(_DNS_NAME.fullmatch(host)) and host.endswith(_GITHUB_TENANT_SUFFIX))
+
+
+def operator_github_host(env: Mapping[str, str] | None = None) -> str:
+    """The GitHub Enterprise Server host the operator set for the GitHub CLI, or ``""``."""
+
+    return str((env if env is not None else os.environ).get(GITHUB_HOST_ENV) or "").strip().lower().rstrip(".")
+
+
+def github_login_host_allowed(hostname: str | None, env: Mapping[str, str] | None = None) -> bool:
+    """Whether a token may be sent to ``hostname`` without the person choosing that host themselves.
+
+    The GitHub CLI checks a token by sending it to the host it is told to sign
+    in to, so a host an agent names would receive the token. Only GitHub's own
+    hosts and the operator's configured host are accepted; a person who signs
+    in on the broker's own form may still name any host.
+    """
+
+    host = str(hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    return is_github_operated_host(host) or host == operator_github_host(env)
+
+
+def github_token_variables(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """The variables that hand a person's stored token to the GitHub CLI.
+
+    ``GH_TOKEN`` is used only for github.com. ``GH_ENTERPRISE_TOKEN`` is used
+    for every other host a command names (a ``HOST/OWNER/REPO`` argument, a
+    pull request address, a full address given to ``gh api``), so setting it
+    offers the token to any host an agent chooses. It is set only when the
+    operator configured a GitHub Enterprise Server host.
+    """
+
+    host = operator_github_host(env)
+    if host and host != GITHUB_HOST:
+        return ("GH_TOKEN", "GH_ENTERPRISE_TOKEN")
+    return ("GH_TOKEN",)
+
+
+def github_cli_environment(owner_env: Mapping[str, str]) -> dict[str, str]:
+    """The GitHub CLI's whole environment, taken from one owner's environment (``_GITHUB_CLI_PASSED_ENV``)."""
+
+    return {key: owner_env[key] for key in _GITHUB_CLI_PASSED_ENV if key in owner_env}
 
 
 def configure_broker_credential_environment(

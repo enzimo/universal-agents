@@ -141,7 +141,7 @@ from secure_tool_broker.credential_catalog import (
     is_secret_credential_field,
     warn_legacy_env_catalog_credentials,
 )
-from secure_tool_broker.credential_state import credential_owner_context
+from secure_tool_broker.credential_state import credential_owner_context, credential_owner_environment
 from ua_kernel.broker_defaults import DEFAULT_BIND_HOST, DEFAULT_BIND_PORT
 from secure_tool_broker.executors import (
     BITWARDEN_RESTART_UNLOCK_ACTION,
@@ -2574,7 +2574,10 @@ class SecureToolBrokerService:
     @staticmethod
     def _bitwarden_auth_form(session: BrokerAuthSession) -> str:
         try:
-            configured_server_url = bitwarden_server_url_from_env()
+            # The address this person's sign-in uses: their own when they set one, else the operator's.
+            configured_server_url = bitwarden_server_url_from_env(
+                credential_owner_environment(session.owner_canonical_user_id)
+            )
         except ValueError:
             configured_server_url = None
         configured_server_html = (

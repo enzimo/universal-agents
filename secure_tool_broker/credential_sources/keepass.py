@@ -18,6 +18,8 @@ from secure_tool_broker.credential_sources.base import (
     CredentialSecretRequest,
     GITHUB_AUTH_AUTOMATION,
     SecretFieldMetadata,
+    refuse_option_like_ref,
+    refuse_option_like_search,
 )
 from ua_kernel.redaction import redact_text
 from secure_tools.providers import ToolResult
@@ -264,6 +266,9 @@ class KeepassCredentialSource:
         )
 
     def search(self, request: CredentialSearchRequest) -> ToolResult:
+        refused = refuse_option_like_search("keepass", request)
+        if refused is not None:
+            return refused
         executable_path = shutil.which("keepassxc-cli")
         if not executable_path:
             return ToolResult(status="error", error="Required CLI is not installed or not on PATH: keepassxc-cli")
@@ -304,6 +309,9 @@ class KeepassCredentialSource:
         return ToolResult(status="success", content=content)
 
     def get_metadata(self, ref: CredentialRef) -> ToolResult:
+        refused = refuse_option_like_ref("keepass", ref)
+        if refused is not None:
+            return refused
         database = ref.vault or _database_path()
         if not database:
             return _auth_required_result({"provider": "keepass", "action": "credential.get_metadata"})
@@ -319,6 +327,9 @@ class KeepassCredentialSource:
         )
 
     def get_secret(self, request: CredentialSecretRequest) -> str | ToolResult:
+        refused = refuse_option_like_ref("keepass", request.ref, field_ref=request.field_ref)
+        if refused is not None:
+            return refused
         executable_path = shutil.which("keepassxc-cli")
         if not executable_path:
             return ToolResult(status="error", error="Required CLI is not installed or not on PATH: keepassxc-cli")

@@ -1,4 +1,11 @@
-"""Runtime helpers for managed Sealbox service wiring."""
+"""Runtime helpers for managed Sealbox service wiring.
+
+The root token and each tenant's private key are written through
+``private_files.write_private_file``: the file is created with mode 0600 and
+published whole in one rename. Writing it first and narrowing its mode
+afterwards left the secret readable by other local accounts in between, and
+for good when the mode change failed.
+"""
 
 from __future__ import annotations
 
@@ -27,6 +34,7 @@ from ua_kernel.broker_defaults import (
     DEFAULT_SEALBOX_STORE_PATH,
     DEFAULT_SEALBOX_TENANT_MATERIAL_DIR,
 )
+from secure_tool_broker.private_files import write_private_file
 from secure_tool_broker.sealbox_cli import chmod_private_file
 
 
@@ -242,8 +250,7 @@ def ensure_sealbox_token_file(path: Path, *, rotate: bool = False) -> bool:
         chmod_private_file(path)
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"{secrets.token_urlsafe(32)}\n", encoding="utf-8")
-    chmod_private_file(path)
+    write_private_file(path.parent, (path.name,), f"{secrets.token_urlsafe(32)}\n".encode("utf-8"))
     return True
 
 
@@ -275,9 +282,8 @@ def ensure_sealbox_key_pair_files(
         encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.PKCS1,
     )
-    private_key_file.write_bytes(private_pem)
+    write_private_file(private_key_file.parent, (private_key_file.name,), private_pem)
     public_key_file.write_bytes(public_pem)
-    chmod_private_file(private_key_file)
     chmod_public_file(public_key_file)
     return True
 
