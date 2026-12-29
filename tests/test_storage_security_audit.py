@@ -373,3 +373,84 @@ def test_postgres_widens_the_interval_column_of_the_previous_releases_table() ->
             ("schedule_older", 60000),
         ]
         assert column_type == "bigint"
+
+
+# -- storage.task_archive_repository ----------------------------------------------
+
+
+def _archive(repository, task_id: str, *, parent_task_id: str | None = None, task_json: str | None = None) -> None:
+    import json
+
+    document = {"task_id": task_id, "parent_task_id": parent_task_id, "problem_statement": f"Work on {task_id}"}
+    repository.save_completed_task(
+        archive_id=f"archive_{task_id}",
+        task_id=task_id,
+        owner_agent_id="agent-audit",
+        owner_agent_name="Agent",
+        team_id=TEAM_A,
+        # Written as the manager writes it (``json.dumps`` of the task).
+        task_json=json.dumps(document) if task_json is None else task_json,
+        status="completed",
+        owner_canonical_user_id=PERSON,
+    )
+
+
+def _parents_of(task_jsons: list[str]) -> list[str]:
+    import json
+
+    return sorted(json.loads(task_json)["task_id"] for task_json in task_jsons)
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.integration
+def test_postgres_finds_subtasks_when_an_archived_task_holds_a_nul_character() -> None:
+    """One archived task with an escaped NUL made PostgreSQL refuse the subtask lookup of every task."""
+
+    import json
+
+    from storage.task_archive_repository import create_task_archive_repository
+
+    with postgres_storage() as settings:
+        repository = create_task_archive_repository(settings)
+        _archive(repository, "task_parent")
+        _archive(repository, "task_child_1", parent_task_id="task_parent")
+        # Tool output read from a binary file: in one of the subtasks, and in an unrelated task.
+        _archive(
+            repository,
+            "task_child_2",
+            task_json=json.dumps({"task_id": "task_child_2", "parent_task_id": "task_parent", "result": "a\x00b"}),
+        )
+        _archive(
+            repository,
+            "task_other",
+            task_json=json.dumps({"task_id": "task_other", "parent_task_id": None, "result": "PK\x00\x03 binary"}),
+        )
+        # A task that only mentions the parent is not one of its subtasks.
+        _archive(
+            repository,
+            "task_mentions",
+            task_json=json.dumps({"task_id": "task_mentions", "parent_task_id": "task_else", "notes": ["task_parent"]}),
+        )
+
+        assert _parents_of(repository.get_subtask_task_jsons("task_parent")) == ["task_child_1", "task_child_2"]
+        assert repository.get_subtask_task_jsons("task_other") == []
+
+
+def test_an_unreadable_archived_task_does_not_hide_the_subtasks_of_others(
+    storage_settings: StorageSettings, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One stored record that is not JSON made the subtask lookup fail for every task, on both backends."""
+
+    from storage.task_archive_repository import create_task_archive_repository
+
+    repository = create_task_archive_repository(storage_settings)
+    _archive(repository, "task_parent")
+    _archive(repository, "task_child", parent_task_id="task_parent")
+    _archive(repository, "task_damaged", task_json='{"task_id": "task_damaged", "parent_task_id": "task_parent"')
+
+    with caplog.at_level("WARNING"):
+        found = repository.get_subtask_task_jsons("task_parent")
+
+    assert _parents_of(found) == ["task_child"]
+    assert "event=archived_task_record_unreadable task_id=task_damaged" in caplog.text
