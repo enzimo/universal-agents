@@ -351,6 +351,69 @@ a {
   font-size: 0.9rem;
 }
 
+/* Sidebar search: one field with a clear button while it holds text and the
+   "/" key hint while it is empty and unfocused. */
+.kb-search-field {
+  position: relative;
+}
+
+.kb-search-field .kb-input {
+  padding-right: 34px;
+}
+
+.kb-search-field input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.kb-search-clear,
+.kb-search-key {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+}
+
+.kb-search-clear {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--kb-ink-muted);
+  font-size: 1.05rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.kb-search-clear:hover {
+  background: var(--kb-surface-muted);
+  color: var(--kb-ink);
+}
+
+.kb-search-key,
+.kb-palette-footer kbd,
+.kb-shortcuts-row kbd {
+  font-family: var(--kb-font-mono);
+  font-size: 0.68rem;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--kb-border-strong);
+  background: var(--kb-bg);
+  color: var(--kb-ink-muted);
+}
+
+.kb-search-key {
+  pointer-events: none;
+}
+
+.kb-search-field .kb-input:focus ~ .kb-search-key {
+  display: none;
+}
+
 .kb-textarea {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.9rem;
@@ -366,6 +429,30 @@ a {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.kb-brand-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Rows stay on screen, dimmed, while a search or page change loads. */
+.kb-dir-list.is-refreshing {
+  opacity: 0.6;
+}
+
+.kb-dir-empty {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.kb-dir-empty p {
+  margin: 0;
 }
 
 .kb-dir-item {
@@ -1335,6 +1422,124 @@ a {
   background: var(--kb-accent-soft);
 }
 
+.kb-palette-group-label {
+  padding: 8px 12px 4px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--kb-ink-muted);
+}
+
+.kb-palette-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--kb-border);
+  font-size: 0.74rem;
+  color: var(--kb-ink-muted);
+}
+
+/* Keyboard shortcut dialog */
+.kb-shortcuts {
+  width: 520px;
+  max-width: calc(100vw - 24px);
+  max-height: 76vh;
+  overflow-y: auto;
+  padding: 18px 20px;
+  background: var(--kb-surface);
+  border: 1px solid var(--kb-border-strong);
+  border-radius: 12px;
+  box-shadow: var(--kb-shadow);
+}
+
+.kb-shortcuts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.kb-shortcuts-head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.kb-shortcuts-list {
+  margin: 0;
+}
+
+.kb-shortcuts-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--kb-border);
+  font-size: 0.9rem;
+}
+
+.kb-shortcuts-row dt,
+.kb-shortcuts-row dd {
+  margin: 0;
+}
+
+.kb-shortcuts-row.is-off dd {
+  color: var(--kb-ink-muted);
+}
+
+.kb-shortcuts-note {
+  margin: 12px 0 0;
+}
+
+.kb-shortcuts-btn {
+  min-width: 30px;
+  font-weight: 600;
+}
+
+/* Editor action bar: Save and Cancel stay in reach while a long page scrolls. */
+.kb-editor-actions-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  align-items: center;
+  margin-bottom: 14px;
+  padding: 10px 0;
+  background: var(--kb-bg);
+  border-bottom: 1px solid var(--kb-border);
+}
+
+.kb-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.kb-editor-save-state {
+  font-size: 0.8rem;
+  color: var(--kb-ink-muted);
+}
+
+.kb-editor-save-state.is-dirty {
+  color: var(--kb-ink);
+  font-weight: 600;
+}
+
+.kb-btn-key {
+  font-family: var(--kb-font-mono);
+  font-size: 0.7rem;
+  opacity: 0.85;
+}
+
+/* Narrow-screen navigation drawer backdrop (shown only by the rules below). */
+.kb-nav-backdrop,
+.kb-drawer-close {
+  display: none;
+}
+
 /* Switch (Publishing without asking) */
 .kb-switch-row {
   display: flex;
@@ -1376,14 +1581,50 @@ a {
   .kb-shell {
     grid-template-columns: minmax(0, 1fr);
   }
-  .kb-sidebar {
-    position: static;
-    height: auto;
-    border-right: none;
-    border-bottom: 1px solid var(--kb-border);
+  /* The article comes first on a narrow screen. The sidebar is a drawer that
+     the top bar's Menu button opens over the page, whatever the saved sidebar
+     preference says (that preference is for the side-by-side layout). */
+  .kb-sidebar,
+  :root[data-sidebar="on"] .kb-sidebar {
+    display: none;
+  }
+  :root .kb-shell[data-nav-drawer="open"] .kb-sidebar {
+    display: flex;
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(320px, 88vw);
+    height: 100vh;
+    height: 100dvh;
+    z-index: 75;
+    box-shadow: var(--kb-shadow);
+  }
+  .kb-nav-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 74;
+    background: rgba(0, 0, 0, 0.45);
+  }
+  .kb-drawer-close {
+    display: inline-flex;
   }
   .kb-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
     padding: 12px 18px;
+  }
+  /* Keyboard-only hints have no use on a touch-sized screen. */
+  .kb-shortcuts-btn,
+  .kb-search-key,
+  .kb-key-hint,
+  .kb-ask-topbar-btn kbd,
+  .kb-palette-footer,
+  .kb-btn-key {
+    display: none;
+  }
+  .kb-editor-actions-bar {
+    position: static;
   }
   .kb-canvas {
     padding: 16px 18px 48px;

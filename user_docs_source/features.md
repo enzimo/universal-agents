@@ -350,17 +350,22 @@ and supports every page, history, note, and proposal workflow from the classic v
   diagrams, syntax-highlighted code blocks, callouts, footnotes, tables, and task lists.
 - **Quick switcher**: press `Cmd+K` (macOS) or `Ctrl+K` (Windows and Linux) anywhere in
   `/knowledge` to search pages, switch between **Wiki Health** and **My proposals**, change
-  themes, or start an export.
+  themes, or start an export. If no page has the title you typed, the last entry creates a page
+  with that title.
 - **Reading preferences and shortcuts**: open **Reading preferences** in the top bar to pick
   **Light**, **Dark**, or **System** appearance, reading width (**Page's choice**, **Comfortable**,
   **Wide** — the default — or **Full**), text size (**S**, **M**, **L**), **High contrast** (which
   also honors your system high-contrast preference), and switches to show or hide the left sidebar,
   the **On this page** rail and margin notes, and page designs. Preferences are saved per browser
   and always override a page's own design. Keyboard shortcuts work anywhere outside text inputs and
-  the editor: `W` cycles reading width, `[` toggles the sidebar, `Cmd/Ctrl+J` opens or minimizes
-  the Ask window, `Esc` closes the preferences popover or minimizes Ask, and `Cmd/Ctrl+K` opens the
-  quick switcher. Inside the Ask window composer, `Cmd+Enter` (macOS) or `Ctrl+Enter` (Windows and
-  Linux) sends your question, while `Enter` and `Shift+Enter` add a new line.
+  the editor: `W` cycles reading width, `[` toggles the sidebar, `/` moves to the sidebar page
+  search, `?` lists every shortcut (the top bar's **?** button does the same), `Cmd/Ctrl+J` opens
+  or minimizes the Ask window, `Esc` closes the preferences popover or minimizes Ask, and
+  `Cmd/Ctrl+K` opens the quick switcher. While you edit a page, `Cmd/Ctrl+S` saves it. Inside the
+  Ask window composer, `Cmd+Enter` (macOS) or `Ctrl+Enter` (Windows and Linux) sends your question,
+  while `Enter` and `Shift+Enter` add a new line.
+- **Phones and narrow windows**: the page comes first. Select **Menu** in the top bar to open the
+  page list, search, and the other sections over the page; it closes when you pick a page.
 - **Page designs and shared content components**: pages can carry a validated `design:` YAML
   front-matter block (`style`, `accent`, `cover`, `type`, `layout`) choosing from 11 light/dark
   styles, 13 accents, 7 generated covers, 7 locally bundled type pairings, and 3 layouts. Open the

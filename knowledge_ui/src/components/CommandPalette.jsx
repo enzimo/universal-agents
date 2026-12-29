@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatFailureMessage } from "../api/session.mjs";
-import { APPEARANCE_MODES, READING_WIDTHS } from "../workspace/preferences.mjs";
+import { APPEARANCE_MODES, READING_WIDTHS, spaceLabel } from "../workspace/preferences.mjs";
+import { SHORTCUT_KEYS, formatShortcut } from "../workspace/shortcuts.mjs";
+
+// With nothing typed the switcher shows a short list of pages so the actions
+// below them stay on screen; typing a query lists every match.
+const IDLE_PAGE_LIMIT = 5;
 
 export function CommandPalette({
   open,
@@ -14,6 +19,7 @@ export function CommandPalette({
   onSelectView,
   onUpdatePrefs,
   onDownloadExport,
+  onShowShortcuts = null,
 }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
@@ -119,7 +125,7 @@ export function CommandPalette({
   const actions = useMemo(() => {
     const q = query.trim().toLowerCase();
     const base = [
-      { id: "new-page", label: "New page", hint: "Create", run: () => onNewPage() },
+      { id: "new-page", label: "New page", hint: "Create", run: () => onNewPage("") },
       { id: "view-health", label: "Open Wiki Health", hint: "View", run: () => onSelectView("health") },
       { id: "view-proposals", label: "Open My Proposals", hint: "View", run: () => onSelectView("proposals") },
       ...APPEARANCE_MODES.map(m => ({
@@ -162,6 +168,16 @@ export function CommandPalette({
               run: () => onUpdatePrefs({ ...prefs, highContrast: !prefs.highContrast }),
             },
           ]),
+      ...(onShowShortcuts
+        ? [
+            {
+              id: "show-shortcuts",
+              label: "Show keyboard shortcuts",
+              hint: formatShortcut(SHORTCUT_KEYS.help),
+              run: () => onShowShortcuts(),
+            },
+          ]
+        : []),
       {
         id: "export-md",
         label: "Export Markdown Vault (.zip)",
@@ -176,17 +192,56 @@ export function CommandPalette({
       },
     ];
     return q ? base.filter(a => a.label.toLowerCase().includes(q)) : base;
-  }, [query, prefs, systemHighContrast, space, onNewPage, onSelectView, onUpdatePrefs, onDownloadExport]);
+  }, [
+    query,
+    prefs,
+    systemHighContrast,
+    space,
+    onNewPage,
+    onSelectView,
+    onUpdatePrefs,
+    onDownloadExport,
+    onShowShortcuts,
+  ]);
 
-  const entries = useMemo(() => {
-    const pageItems = results.map(p => ({
+  // Labeled groups in display order. Each option keeps one running index across
+  // groups, which the arrow keys and `aria-activedescendant` use.
+  const groups = useMemo(() => {
+    const typed = query.trim();
+    const shownPages = typed ? results : results.slice(0, IDLE_PAGE_LIMIT);
+    const pageItems = shownPages.map(p => ({
       id: `page-${p.space}/${p.page}`,
       label: p.title || p.page,
       hint: `${p.space}/${p.page}`,
       run: () => onOpenPage(p.space, p.page),
     }));
-    return [...pageItems, ...actions];
-  }, [results, actions, onOpenPage]);
+    const actionItems = [...actions];
+    // Offer to create the typed page once the search has answered and no page
+    // already carries that title. It sits last so Enter on a fresh query never
+    // creates a page by accident.
+    const typedLower = typed.toLowerCase();
+    const titleTaken = results.some(p => String(p.title || p.page).toLowerCase() === typedLower);
+    if (typed && !searching && !titleTaken) {
+      actionItems.push({
+        id: "create-typed-page",
+        label: `Create page “${typed}”`,
+        hint: `New ${spaceLabel(space)} page`,
+        run: () => onNewPage(typed),
+      });
+    }
+    let index = 0;
+    return [
+      { id: "pages", label: "Pages", items: pageItems },
+      { id: "actions", label: "Actions", items: actionItems },
+    ]
+      .filter(group => group.items.length > 0)
+      .map(group => ({
+        ...group,
+        items: group.items.map(item => ({ ...item, index: index++ })),
+      }));
+  }, [query, results, actions, searching, space, onOpenPage, onNewPage]);
+
+  const entries = useMemo(() => groups.flatMap(group => group.items), [groups]);
 
   useEffect(() => {
     if (activeIndex >= entries.length) setActiveIndex(0);
@@ -285,29 +340,52 @@ export function CommandPalette({
               No matching pages or actions.
             </div>
           ) : (
-            entries.map((item, idx) => (
-              <button
-                key={item.id}
-                id={`kb-palette-opt-${idx}`}
-                ref={el => {
-                  optionRefs.current[idx] = el;
-                }}
-                type="button"
-                role="option"
-                tabIndex={-1}
-                aria-selected={idx === activeIndex}
-                className={`kb-palette-item${idx === activeIndex ? " is-active" : ""}`}
-                onMouseEnter={() => setActiveIndex(idx)}
-                onClick={() => {
-                  onClose();
-                  item.run();
-                }}
+            groups.map(group => (
+              <div
+                key={group.id}
+                role="group"
+                aria-labelledby={`kb-palette-group-${group.id}`}
+                data-testid={`palette-group-${group.id}`}
               >
-                <span>{item.label}</span>
-                <span className="kb-brand-sub">{item.hint}</span>
-              </button>
+                <div id={`kb-palette-group-${group.id}`} className="kb-palette-group-label">
+                  {group.label}
+                </div>
+                {group.items.map(item => (
+                  <button
+                    key={item.id}
+                    id={`kb-palette-opt-${item.index}`}
+                    ref={el => {
+                      optionRefs.current[item.index] = el;
+                    }}
+                    type="button"
+                    role="option"
+                    tabIndex={-1}
+                    aria-selected={item.index === activeIndex}
+                    className={`kb-palette-item${item.index === activeIndex ? " is-active" : ""}`}
+                    onMouseEnter={() => setActiveIndex(item.index)}
+                    onClick={() => {
+                      onClose();
+                      item.run();
+                    }}
+                  >
+                    <span>{item.label}</span>
+                    <span className="kb-brand-sub">{item.hint}</span>
+                  </button>
+                ))}
+              </div>
             ))
           )}
+        </div>
+        <div className="kb-palette-footer" aria-hidden="true">
+          <span>
+            <kbd>↑</kbd> <kbd>↓</kbd> to move
+          </span>
+          <span>
+            <kbd>↵</kbd> to open
+          </span>
+          <span>
+            <kbd>Esc</kbd> to close
+          </span>
         </div>
       </div>
     </div>

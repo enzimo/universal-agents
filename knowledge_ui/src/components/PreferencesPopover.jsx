@@ -5,6 +5,7 @@ import {
   TEXT_SIZES,
   resolveHighContrastSwitchState,
 } from "../workspace/preferences.mjs";
+import { SHORTCUT_KEYS, formatShortcut } from "../workspace/shortcuts.mjs";
 
 export function PreferencesPopover({
   open,
@@ -227,13 +228,14 @@ export function PreferencesPopover({
               >
                 <span className="kb-pref-switch-track" aria-hidden="true" />
                 <span className="kb-pref-switch-copy">
-                  <strong>Single-key shortcuts</strong> — W for width and [ for sidebar
+                  <strong>Single-key shortcuts</strong> — W for width, [ for sidebar, / for search and ? for the shortcut list
                 </span>
               </button>
             </div>
 
             <p className="kb-prefs-hint">
-              <kbd>W</kbd> cycles the width · <kbd>[</kbd> hides the sidebar · <kbd>⌘J</kbd> opens Ask
+              <kbd>W</kbd> cycles the width · <kbd>[</kbd> hides the sidebar ·{" "}
+              <kbd>{formatShortcut(SHORTCUT_KEYS.ask)}</kbd> opens Ask · <kbd>?</kbd> lists every shortcut
             </p>
           </div>
         </div>

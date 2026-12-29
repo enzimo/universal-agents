@@ -13,6 +13,24 @@ import { localTimeFormatter } from "../../../assistant_gateway/onboarding_web/as
 
 export const PREFERENCES_STORAGE_KEY = "ua.knowledge.workspace.prefs.v2";
 
+/**
+ * Below this width the sidebar stops sharing the row with the article and
+ * becomes a navigation drawer opened from the top bar. Must match the
+ * `@media (max-width: 780px)` drawer rules in `styles/workspace.css`.
+ */
+export const NARROW_LAYOUT_MEDIA_QUERY = "(max-width: 780px)";
+
+export function isNarrowLayout(win = globalThis.window) {
+  return Boolean(
+    win && typeof win.matchMedia === "function" && win.matchMedia(NARROW_LAYOUT_MEDIA_QUERY).matches,
+  );
+}
+
+/** Display name of a knowledge space ("Team" or "Personal"). */
+export function spaceLabel(space) {
+  return space === "personal" ? "Personal" : "Team";
+}
+
 export const APPEARANCE_MODES = Object.freeze([
   Object.freeze({ id: "light", label: "Light" }),
   Object.freeze({ id: "dark", label: "Dark" }),

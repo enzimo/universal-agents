@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { titleFromSlug } from "../workspace/preferences.mjs";
+import { spaceLabel, titleFromSlug } from "../workspace/preferences.mjs";
+import { SHORTCUT_KEYS, ariaKeyShortcut, formatShortcut, isSaveShortcut } from "../workspace/shortcuts.mjs";
 import { TEXT, computeProposalFieldChanges, formatRefusalMessage } from "../workspace/proposals.mjs";
 import { DiffBlock, ReviewFlagList } from "./DiffBlock.jsx";
+
+// Local error code for the one check the editor makes itself before calling the gateway.
+const MISSING_TITLE_CODE = "missing_title";
 
 export function PageEditorShell({
   mode, // "edit" | "create"
@@ -49,12 +53,30 @@ export function PageEditorShell({
 
   const editorFlushRef = useRef(null);
   const mountedRef = useRef(true);
+  const titleInputRef = useRef(null);
+  const alertRef = useRef(null);
+  const saveShortcutRef = useRef(null);
 
   useEffect(() => {
     mountedRef.current = true;
+    // A new page starts with the cursor in Title, the one required field. This runs once:
+    // the shell is remounted (by its `key`) whenever the page or mode changes.
+    if (isCreate && !isHomeCreate) titleInputRef.current?.focus?.();
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  // Cmd/Ctrl+S saves from anywhere on the page while the editor is open, in
+  // place of the browser's own "save this web page" dialog.
+  useEffect(() => {
+    function onKeyDown(event) {
+      if (!isSaveShortcut(event)) return;
+      event.preventDefault();
+      saveShortcutRef.current?.();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   const isDirty =
@@ -78,6 +100,12 @@ export function PageEditorShell({
     setLatestPage(null);
     setEditorVisualDirty(false);
   }, [mode, space, initialPage?.page, initialPage?.slug]);
+
+  // A failure shows at the top of the editor; bring it into view when the
+  // person saved from further down a long page.
+  useEffect(() => {
+    if (errorMessage) alertRef.current?.scrollIntoView?.({ block: "center" });
+  }, [errorMessage, errorCode]);
 
   async function loadLatestForConflict() {
     if (isCreate || !initialPage?.page) return;
@@ -103,8 +131,9 @@ export function PageEditorShell({
   } = {}) {
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
-      setErrorMessage("Enter a title before saving.");
-      setErrorCode("invalid_request");
+      setErrorMessage("The page was not saved because it has no title. Enter a title, then save again.");
+      setErrorCode(MISSING_TITLE_CODE);
+      titleInputRef.current?.focus?.();
       return;
     }
 
@@ -187,22 +216,44 @@ export function PageEditorShell({
     onCancel?.();
   }
 
+  saveShortcutRef.current = busy ? null : () => submitSave({ confirmReview: false });
+  const saveStateLabel = busy
+    ? ""
+    : isDirty
+      ? "Unsaved changes"
+      : isCreate
+        ? ""
+        : "No changes yet";
+
   return (
     <section data-testid="page-editor">
-      <div className="kb-article-title-row" style={{ marginBottom: 14 }}>
+      <div className="kb-article-title-row kb-editor-actions-bar">
         <h1 className="kb-article-title" style={{ fontSize: "1.6rem" }}>
-          {isCreate ? `New ${space} page` : `Edit: ${initialPage?.title || initialPage?.page}`}
+          {isCreate ? `New ${spaceLabel(space)} page` : `Edit: ${initialPage?.title || initialPage?.page}`}
         </h1>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div className="kb-editor-actions">
+          <span
+            className={`kb-editor-save-state${isDirty ? " is-dirty" : ""}`}
+            role="status"
+            data-testid="editor-save-state"
+          >
+            {saveStateLabel}
+          </span>
           <button
             type="button"
             className="kb-btn kb-btn-primary kb-btn-sm"
             disabled={busy}
             aria-busy={busy ? "true" : undefined}
+            aria-keyshortcuts={ariaKeyShortcut(SHORTCUT_KEYS.save)}
             onClick={() => submitSave({ confirmReview: false })}
             data-testid="save-page-btn"
           >
             {busy ? "Saving…" : isCreate ? "Create page" : "Save"}
+            {busy ? null : (
+              <kbd className="kb-btn-key" aria-hidden="true">
+                {formatShortcut(SHORTCUT_KEYS.save)}
+              </kbd>
+            )}
           </button>
           <button
             type="button"
@@ -216,7 +267,7 @@ export function PageEditorShell({
       </div>
 
       {errorMessage ? (
-        <div className="kb-banner kb-banner-error" role="alert" data-testid="editor-alert">
+        <div ref={alertRef} className="kb-banner kb-banner-error" role="alert" data-testid="editor-alert">
           <div style={{ flex: "1 1 auto" }}>
             <div>{errorMessage}</div>
             <ReviewFlagList flags={flags} />
@@ -308,11 +359,20 @@ export function PageEditorShell({
         <label>
           <span className="kb-brand-sub">Title</span>
           <input
+            ref={titleInputRef}
             type="text"
             className="kb-input"
             value={title}
+            aria-required="true"
+            aria-invalid={errorCode === MISSING_TITLE_CODE ? "true" : undefined}
             readOnly={isHomeCreate}
-            onChange={e => setTitle(e.target.value)}
+            onChange={e => {
+              setTitle(e.target.value);
+              if (errorCode === MISSING_TITLE_CODE) {
+                setErrorMessage("");
+                setErrorCode("");
+              }
+            }}
             placeholder="Page title"
             data-testid="editor-title-input"
           />

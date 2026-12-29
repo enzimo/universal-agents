@@ -1132,6 +1132,117 @@ async function main() {
     await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
     checks.push("A6.1: Reading preferences (Wide default, Full + hidden sidebar shortcuts, Dark Mermaid, High contrast) and Design panel (Light/Dark Blueprint save + designs-off override)");
 
+    // --- 6a. Usability: "/" search with a way out of an empty result, "?" shortcut list, Cmd/Ctrl+S in the
+    // editor, sticky editor action bar, and the narrow-screen navigation drawer (layout only a browser shows) ---
+    await page.keyboard.press("/");
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "sidebar-search");
+    await page.keyboard.type("no-such-page-zz");
+    await page.waitForSelector('[data-testid="sidebar-empty-action"]');
+    assert.match(
+      await page.locator('[data-testid="sidebar-empty"]').innerText(),
+      /No current Team pages match “no-such-page-zz”\./,
+    );
+    assert.equal(await page.locator(".kb-sidebar .kb-dir-pager").count(), 0, "An empty list shows no 0-0 pager");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.querySelector('[data-testid="sidebar-search"]').value === "");
+    await page.waitForSelector(".kb-sidebar .kb-dir-item");
+    assert.match(await page.locator('[data-testid="sidebar-count"]').innerText(), /^\d+ pages?$/);
+    await page.locator('[data-testid="sidebar-search"]').blur();
+
+    await page.keyboard.press("?");
+    await page.waitForSelector('[data-testid="shortcuts-dialog"]');
+    assert.ok((await page.locator('[data-testid="shortcuts-dialog"] .kb-shortcuts-row').count()) >= 8);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="shortcuts-dialog"]', { state: "detached" });
+
+    // New page: Title has the cursor; Ctrl+S is taken by the editor (no browser save dialog) and, with no
+    // title, shows the reason inline; the action bar stays at the top of the window while the page scrolls.
+    await page.click('[data-testid="new-page-btn"]');
+    await page.waitForSelector('[data-testid="page-editor"]');
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "editor-title-input");
+    await page.keyboard.press("Control+s");
+    await page.waitForSelector('[data-testid="editor-alert"]');
+    assert.match(await page.locator('[data-testid="editor-alert"]').innerText(), /has no title/);
+    assert.equal(await page.locator('[data-testid="editor-title-input"]').getAttribute("aria-invalid"), "true");
+    const stickyBar = await page.evaluate(() => {
+      const spacer = document.createElement("div");
+      spacer.style.height = "2400px";
+      spacer.setAttribute("data-probe-spacer", "true");
+      document.querySelector('[data-testid="page-editor"]').appendChild(spacer);
+      window.scrollTo(0, 900);
+      const bar = document.querySelector(".kb-editor-actions-bar");
+      const out = { top: bar.getBoundingClientRect().top, scrollY: window.scrollY };
+      spacer.remove();
+      window.scrollTo(0, 0);
+      return out;
+    });
+    assert.ok(stickyBar.scrollY > 0, "Expected the editor page to scroll for the sticky check");
+    assert.ok(
+      Math.abs(stickyBar.top) <= 1,
+      `Editor action bar must stay at the top while scrolling, got top=${stickyBar.top}`,
+    );
+    await page.locator('[data-testid="page-editor"] button', { hasText: "Cancel" }).click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+
+    // Narrow screen: the article is first, the sidebar is a drawer behind Menu, and Escape closes it.
+    await page.setViewportSize({ width: 390, height: 780 });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="toggle-sidebar-btn"]')?.textContent === "Menu",
+    );
+    const narrowClosed = await page.evaluate(() => ({
+      sidebarDisplay: getComputedStyle(document.querySelector(".kb-sidebar")).display,
+      titleTop: document.querySelector('[data-testid="article-title"]').getBoundingClientRect().top,
+      topbarPosition: getComputedStyle(document.querySelector(".kb-topbar")).position,
+      helpDisplay: getComputedStyle(document.querySelector('[data-testid="shortcuts-help-btn"]')).display,
+      sidebarPref: document.documentElement.getAttribute("data-sidebar"),
+    }));
+    assert.equal(narrowClosed.sidebarPref, "on");
+    assert.equal(narrowClosed.sidebarDisplay, "none", "Narrow screens hide the sidebar until Menu opens it");
+    assert.ok(
+      narrowClosed.titleTop < 780,
+      `The article title must be on the first screen at 390px, got top=${narrowClosed.titleTop}`,
+    );
+    assert.equal(narrowClosed.topbarPosition, "sticky");
+    assert.equal(narrowClosed.helpDisplay, "none", "Keyboard-only hints are hidden on narrow screens");
+    await page.click('[data-testid="toggle-sidebar-btn"]');
+    await page.waitForSelector('[data-testid="nav-drawer-backdrop"]');
+    const drawer = await page.evaluate(() => {
+      const el = document.querySelector(".kb-sidebar");
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const backdrop = getComputedStyle(document.querySelector('[data-testid="nav-drawer-backdrop"]'));
+      return {
+        display: style.display,
+        position: style.position,
+        left: rect.left,
+        width: rect.width,
+        height: rect.height,
+        aboveBackdrop: Number(style.zIndex) > Number(backdrop.zIndex),
+        closeVisible:
+          getComputedStyle(document.querySelector('[data-testid="nav-drawer-close-btn"]')).display !== "none",
+      };
+    });
+    assert.equal(drawer.display, "flex");
+    assert.equal(drawer.position, "fixed");
+    assert.equal(drawer.left, 0);
+    assert.ok(drawer.width <= 390 * 0.88 + 1 && drawer.width >= 280, `Unexpected drawer width ${drawer.width}`);
+    assert.ok(Math.abs(drawer.height - 780) <= 1, `Drawer must fill the screen height, got ${drawer.height}`);
+    assert.equal(drawer.aboveBackdrop, true);
+    assert.equal(drawer.closeVisible, true);
+    await saveShot(page, "04b-narrow-navigation-drawer.png");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="nav-drawer-backdrop"]', { state: "detached" });
+    await page.waitForFunction(
+      () => document.activeElement?.getAttribute("data-testid") === "toggle-sidebar-btn",
+    );
+    await page.setViewportSize({ width: 1400, height: 920 });
+    // The stylesheet reacts to the width at once; the button label follows on the app's next render.
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".kb-sidebar")).display !== "none");
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="toggle-sidebar-btn"]')?.textContent === "Hide sidebar",
+    );
+    checks.push("U1: / search with Clear path, ? shortcut list, Ctrl+S and sticky action bar in the editor, and the narrow-screen navigation drawer");
+
     // --- 6b. Phase 2 Ask window: selection chip, What's sent preview, drag/dock/minimize, sent knowledge_view, SSE reply + citation chip + proposal card + page divider (A6) ---
     await page.evaluate(() => {
       const sec = document.querySelector('[data-testid="article-body"] section[data-kb-section="reliability-targets"]');
