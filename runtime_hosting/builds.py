@@ -24,10 +24,21 @@ from custom_messages.contracts.execution_v1 import (
 )
 
 
+from ua_kernel import safe_open
 from ua_kernel.instance_layout import BUILD_LOCK_FILENAME
+from ua_kernel.safe_open import UnsafePath
 
 # Attempts to lock a build folder that a cleanup deleted while this build waited.
 BUILD_LOCK_ATTEMPTS = 3
+# Why ``ua_kernel.safe_open`` refuses something an agent put where a build file belongs.
+_NOT_A_FILE_OF_ITS_OWN = frozenset(
+    {
+        safe_open.REASON_LINK,
+        safe_open.REASON_NOT_DIRECTORY,
+        safe_open.REASON_NOT_REGULAR_FILE,
+        safe_open.REASON_SEVERAL_LINKS,
+    }
+)
 
 
 class BuildPolicyError(RuntimeError):
@@ -146,6 +157,9 @@ class OpenShellRustBuilder:
     host_workspace_root: Path
     build_root: Path
     openshell_executable: str = "openshell"
+    # The most the builder reads back as the compiled program: the default
+    # limit of the artifact store that keeps it (``FilesystemArtifactStore``).
+    maximum_output_bytes: int = 268_435_456
 
     def build(
         self,
@@ -261,16 +275,63 @@ class OpenShellRustBuilder:
         if completed.returncode != 0:
             error = completed.stderr.decode("utf-8", errors="replace")[-4000:]
             raise BuildPolicyError(f"Isolated Rust compilation failed: {error}")
+        return (
+            self._read_output(build_dir),
+            f"openshell:{sandbox_name}:{profile.toolchain_identity}",
+            None,
+        )
+
+    def _read_output(self, build_dir: Path) -> bytes:
+        """The compiled program, read without following a link and up to a size limit.
+
+        Build folders sit in ``agents/execution``, which agents can write to
+        (``InstanceLayout.execution_rust_builds_dir``), and their code runs
+        while a build does. Reading the output by name followed a link put in
+        its place: to a host file, which then became the build's artifact, or
+        to an endless device, which filled this process's memory.
+        ``ua_kernel.safe_open`` opens the build folder and the file one step at
+        a time without following links and reads only a regular file.
+        """
+
         try:
-            output = output_path.read_bytes()
+            return safe_open.read_bytes(
+                build_dir.parent,
+                (build_dir.name, "program"),
+                max_bytes=self.maximum_output_bytes,
+            )
+        except UnsafePath as exc:
+            if exc.reason == safe_open.REASON_TOO_LARGE:
+                raise BuildPolicyError(
+                    "The isolated Rust builder's output is larger than "
+                    f"{self.maximum_output_bytes} bytes."
+                ) from exc
+            if exc.reason in _NOT_A_FILE_OF_ITS_OWN:
+                raise BuildPolicyError(
+                    "The isolated Rust builder's output is not a regular file of its own "
+                    "(a link, a folder, a pipe or a file with several names is refused)."
+                ) from exc
+            raise BuildPolicyError("The isolated Rust builder produced no readable output.") from exc
         except OSError as exc:
             raise BuildPolicyError("The isolated Rust builder produced no readable output.") from exc
-        return output, f"openshell:{sandbox_name}:{profile.toolchain_identity}", None
 
     @staticmethod
     def _write_source(path: Path, source: bytes) -> None:
-        if path.exists():
-            if path.is_symlink() or path.read_bytes() != source:
+        # An earlier build of the same source left its copy here. Compare it
+        # without following a link and without waiting on a planted pipe
+        # (``_read_output`` explains why); anything but the same bytes is refused.
+        try:
+            existing = safe_open.read_bytes(
+                path.parent.parent,
+                (path.parent.name, path.name),
+                max_bytes=len(source),
+            )
+        except UnsafePath as exc:
+            if exc.reason != safe_open.REASON_NOT_FOUND:
+                raise BuildPolicyError(
+                    "The content-addressed Rust build directory is inconsistent."
+                ) from exc
+        else:
+            if existing != source:
                 raise BuildPolicyError("The content-addressed Rust build directory is inconsistent.")
             return
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL

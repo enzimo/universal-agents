@@ -16,10 +16,12 @@ from typing import Any, Protocol
 from custom_messages.contracts.common_v1 import contract_sha256
 from runtime_hosting.artifacts import ArtifactStore
 from runtime_hosting.execution_adapters import (
+    OUTPUT_DRAIN_GRACE_SECONDS,
     BatchExecutionResult,
     ExecutionAdapterError,
     OutputCallback,
     StartedCallback,
+    wait_for_process_exit,
 )
 from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
@@ -267,7 +269,16 @@ class KubernetesBatchExecutionAdapter:
                 ) from exc
         while state.active:
             await asyncio.sleep(self.poll_interval_seconds)
-            refreshed = await self.client.get_job(namespace=namespace, name=state.name)
+            try:
+                refreshed = await self.client.get_job(namespace=namespace, name=state.name)
+            except Exception as lookup_error:
+                # The Job was last seen running and still may be. An error
+                # reading it says nothing about how it ended, so the attempt
+                # must not be recorded as failed (the runner records any other
+                # adapter error that way), which would invite a second run.
+                raise KubernetesOutcomeUnknown(
+                    "Kubernetes Job state could not be read while the Job was still active."
+                ) from lookup_error
             if refreshed is None or refreshed.uid != state.uid:
                 raise KubernetesOutcomeUnknown(
                     "Kubernetes Job disappeared or changed UID before terminal observation."
@@ -440,15 +451,54 @@ class KubectlJobClient:
                 timeout=self.request_timeout_seconds,
             )
         except TimeoutError as exc:
-            process.kill()
-            await process.wait()
+            self._kill_if_running(process)
+            # Not process.wait() alone: the time limit cancelled the readers, so
+            # the pipes are not read to their end and that wait would not return.
+            await self._discard_remaining_output(process)
+            await wait_for_process_exit(process)
             raise ExecutionAdapterError("kubectl request timed out.") from exc
+        except BaseException:
+            # The caller was cancelled (the runner cancels the adapter when a
+            # lease is lost) or reading failed: kubectl has no time limit of
+            # its own, so without this it would run on with nobody waiting.
+            self._kill_if_running(process)
+            raise
         if process.returncode != 0:
             raise ExecutionAdapterError(
                 f"kubectl failed with exit {process.returncode}: "
                 f"{stderr.decode('utf-8', errors='replace')[:2000]}"
             )
         return stdout.decode("utf-8", errors="replace")
+
+    @staticmethod
+    async def _discard_remaining_output(process: asyncio.subprocess.Process) -> None:
+        """Read what a killed kubectl left in its pipes, so asyncio closes them.
+
+        Bounded, in case something else still holds a pipe open.
+        """
+
+        async def discard(stream: asyncio.StreamReader | None) -> None:
+            if stream is None:
+                return
+            while await stream.read(65_536):
+                pass
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(discard(process.stdout), discard(process.stderr)),
+                timeout=OUTPUT_DRAIN_GRACE_SECONDS,
+            )
+        except TimeoutError:
+            pass
+
+    @staticmethod
+    def _kill_if_running(process: asyncio.subprocess.Process) -> None:
+        if process.returncode is not None:
+            return
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass  # it ended between the check and the signal
 
     @staticmethod
     def _state(payload: dict[str, Any]) -> KubernetesJobState:

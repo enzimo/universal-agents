@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import secrets
 import stat
 import tempfile
 from typing import Protocol
@@ -144,13 +146,25 @@ class FilesystemArtifactStore:
         executable: bool = False,
     ) -> Path:
         safe_name = self._safe_filename(filename)
-        directory = destination_dir.expanduser().resolve()
+        directory = self._materialization_folder(destination_dir)
         directory.mkdir(parents=True, exist_ok=True)
         destination = directory / safe_name
         if destination.parent != directory:
             raise ValueError("Artifact destination escaped its materialization directory.")
-        payload = self.read_verified(reference)
-        self._write_atomic(destination, payload, mode=0o500 if executable else 0o400)
+        # Run folders sit in ``agents/execution``, which agents can write to
+        # (``InstanceLayout.execution_runs_dir``), and agent code runs while
+        # this does. Open the folder itself, without following a link, before
+        # the artifact is read, and write through that descriptor: a link put
+        # in the folder's place, before or during the read, cannot send the
+        # file anywhere else (``ua_kernel.safe_open`` explains the rule).
+        folder = self._open_folder_without_following(directory)
+        try:
+            payload = self.read_verified(reference)
+            self._write_atomic_in_folder(
+                folder, safe_name, payload, mode=0o500 if executable else 0o400
+            )
+        finally:
+            os.close(folder)
         return destination
 
     def _path_for_reference(self, reference: ArtifactReferenceV1) -> Path:
@@ -216,6 +230,72 @@ class FilesystemArtifactStore:
             if descriptor >= 0:
                 os.close(descriptor)
             temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _materialization_folder(destination_dir: Path) -> Path:
+        """The folder to write into, with only the folders above it resolved.
+
+        An instance root is often reached through a link, so the folders above
+        stay resolved as before. The folder itself keeps its own name, so that
+        opening it can refuse a link there.
+        """
+
+        requested = destination_dir.expanduser()
+        if requested.name in {"", ".", ".."}:
+            return requested.resolve()
+        return requested.parent.resolve() / requested.name
+
+    @staticmethod
+    def _open_folder_without_following(directory: Path) -> int:
+        flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            return os.open(directory, flags)
+        except OSError as exc:
+            # O_NOFOLLOW reports a link as ELOOP, or as ENOTDIR when a folder was expected.
+            if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise ArtifactIntegrityError(
+                    "Artifact materialization folder is a link or is not a folder."
+                ) from exc
+            raise
+
+    @staticmethod
+    def _write_atomic_in_folder(folder: int, name: str, payload: bytes, *, mode: int) -> None:
+        """Write ``name`` inside the already opened ``folder`` and nowhere else.
+
+        Every step names its file relative to the folder's descriptor, so the
+        file lands in the folder that was opened whatever its path names now.
+        """
+
+        temporary = f".{name}.{secrets.token_hex(8)}"
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        descriptor = os.open(temporary, flags, 0o600, dir_fd=folder)
+        try:
+            try:
+                os.fchmod(descriptor, mode)
+                with os.fdopen(descriptor, "wb", closefd=False) as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                os.close(descriptor)
+            os.rename(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=folder)
+            except FileNotFoundError:
+                pass
+            raise
 
     @staticmethod
     def _touch_regular_file_nofollow(path: Path) -> None:
