@@ -74,7 +74,10 @@ def declined_page(eyebrow: str, *, sign_in_may_remain: bool = False) -> str:
         )
         outcome = CARD_OUTCOME_FINISHED
     else:
-        saved = "<p>Nothing was saved, and the page is closed. If an agent asked for it, it is told.</p>"
+        saved = (
+            "<p>Nothing was saved, and the page is closed. If an agent asked for it, it is told.</p>"
+            "<p>To answer it after all, ask the agent again or run the command that opened this page.</p>"
+        )
         outcome = CARD_OUTCOME_DECLINED
     body = (
         f'<section class="content-panel"><p class="eyebrow">{html.escape(eyebrow)}</p>'

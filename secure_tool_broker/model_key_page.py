@@ -91,7 +91,12 @@ from secure_tool_broker.model_keys import (
     StoredModelKey,
     model_keys_status,
 )
-from secure_tool_broker.sign_in_pages import session_status_payload
+from secure_tool_broker.sign_in_pages import (
+    count_words,
+    input_with_attributes,
+    page_extras,
+    session_status_payload,
+)
 from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND
 
 LOGGER = logging.getLogger(__name__)
@@ -117,7 +122,7 @@ _KEY_FORM_ID = "key-form"
 _TOP_ID = "page-top"
 _TYPED_FIELDS = (
     "preset", "kind", "base_url", "purpose", "model", "api_mode",
-    "use_as_model", "supports_images", "supports_files", "context_window",
+    "use_as_model", "supports_images", "supports_files", "context_window", "no_key",
 )
 _REMOVE_MODEL = "remove_model"
 _OWN_MODEL_ID = "your-model"
@@ -263,7 +268,7 @@ class _ModelKeyPage:
         if session.state.get(_STATUS_KEY) == _CLOSED_STATUS:
             return _closed_page(self.display_name)
         return render_broker_auth_page(
-            self.display_name, self._body(session), script=SECRET_INPUT_TOGGLE_SCRIPT + _PRESET_SCRIPT
+            self.display_name, self._body(session), script=SECRET_INPUT_TOGGLE_SCRIPT + page_extras(_PRESET_SCRIPT)
         )
 
     def status_payload(self, session: Any) -> dict[str, Any]:
@@ -306,7 +311,9 @@ class ModelKeyFlow(_ModelKeyPage):
         except ModelKeyStoreError as exc:
             statuses, saved, store_problem = {}, (), str(exc)
         return (
-            _intro_panel(session, store_problem)
+            _intro_panel(
+                session, store_problem, jump=((_ENDPOINTS_ID, "Endpoints"), (_KEY_FORM_ID, _TEAM_FORM_HEADING))
+            )
             + _endpoints_panel(session, uses, statuses)
             + _key_form_panel(session, uses, saved=saved)
             + _closing_panel()
@@ -357,10 +364,16 @@ class PersonalModelKeyFlow(_ModelKeyPage):
         except Exception:  # noqa: BLE001 - shown on the page; nothing is changed
             LOGGER.exception("Could not read a person's settings. event=person_settings_read_failed person_id=%s", person_id)
             record, store_problem = None, store_problem or "Your saved model could not be read. Try again in a minute."
+        keys_panel = _personal_endpoints_panel(session, uses, own)
+        jump = (
+            (_OWN_MODEL_ID, "Your Model"),
+            *(((_ENDPOINTS_ID, "Keys"),) if keys_panel else ()),
+            (_KEY_FORM_ID, _PERSONAL_FORM_HEADING),
+        )
         return (
-            _intro_panel(session, store_problem, personal=True)
+            _intro_panel(session, store_problem, personal=True, jump=jump)
             + _own_model_panel(session, record)
-            + _personal_endpoints_panel(session, uses, own)
+            + keys_panel
             + _key_form_panel(
                 session,
                 uses,
@@ -659,8 +672,57 @@ def _result_notice(session: Any, form_id: str) -> str:
 def _close_button() -> str:
     return (
         f'<div class="page-actions">{_form_start(_TOP_ID, _CLOSE)}'
-        '<button type="submit" class="secondary-action">Close</button></form></div>'
+        '<button type="submit" class="secondary-action" data-busy-label="Closing\u2026">Close</button></form></div>'
     )
+
+
+def _jump_nav(items: tuple[tuple[str, str], ...]) -> str:
+    """Links to the page's parts: the page is long, and a person usually wants one part of it."""
+
+    links = "".join(f'<a href="#{part_id}">{_e(label)}</a>' for part_id, label in items)
+    return (
+        '<nav class="page-jump" aria-label="On this page"><span class="page-jump-label">On this page:</span>'
+        f"{links}</nav>"
+    )
+
+
+def _chip(text: str, kind: str = "") -> str:
+    """A state in words; ``kind`` (ok, warning, problem) only adds the colour that repeats it."""
+
+    return f'<span class="state-chip{" state-" + kind if kind else ""}">{_e(text)}</span>'
+
+
+_ACTIONS_COLUMN = "Actions"
+
+
+def _table(label: str, columns: tuple[str, ...], rows: str) -> str:
+    """A table whose first column is each row's header.
+
+    On a phone each row is shown as a block (``sign_in_pages.PAGE_USABILITY_STYLE``).
+    Some browsers drop a table's built-in roles when its display changes, so
+    the roles are written out and a screen reader still reads it as a table.
+    """
+
+    head = "".join(
+        '<th scope="col" role="columnheader">'
+        + (f'<span class="visually-hidden">{_e(column)}</span>' if column == _ACTIONS_COLUMN else _e(column))
+        + "</th>"
+        for column in columns
+    )
+    return (
+        f'<div class="message-table-wrap"><table class="stack-table" role="table" aria-label="{_e(label)}">'
+        f'<thead role="rowgroup"><tr role="row">{head}</tr></thead>'
+        f'<tbody role="rowgroup">{rows}</tbody></table></div>'
+    )
+
+
+def _table_row(address: str, columns: tuple[str, ...], cells: tuple[str, ...]) -> str:
+    """One row: the address as its header, then one cell per remaining column, named for the phone layout."""
+
+    body = "".join(
+        f'<td role="cell" data-label="{_e(column)}">{cell}</td>' for column, cell in zip(columns[1:], cells, strict=True)
+    )
+    return f'<tr role="row"><th scope="row" role="rowheader">{_e(display_host(address))}</th>{body}</tr>'
 
 
 def _closing_panel() -> str:
@@ -677,7 +739,9 @@ def _closed_page(title: str) -> str:
     return render_broker_auth_page(title, body, script=close_page_script(), card_outcome=CARD_OUTCOME_FINISHED)
 
 
-def _intro_panel(session: Any, store_problem: str, *, personal: bool = False) -> str:
+def _intro_panel(
+    session: Any, store_problem: str, *, personal: bool = False, jump: tuple[tuple[str, str], ...] = ()
+) -> str:
     notices = _result_notice(session, _TOP_ID)
     if store_problem:
         notices += f'<p class="status status-error" role="alert">{_e(store_problem)}</p>'
@@ -700,7 +764,8 @@ def _intro_panel(session: Any, store_problem: str, *, personal: bool = False) ->
         f'<section class="content-panel" id="{_TOP_ID}"><p class="eyebrow">Model provider keys</p>'
         f"<h1>{heading}</h1>"
         f'<p class="lede">{lede}</p>'
-        f"{notices}<p>This page stays open for 24 hours. Close it when you are done.</p>{_close_button()}</section>"
+        f"{notices}<p>This page stays open for 24 hours. Close it when you are done.</p>"
+        f"{_jump_nav(jump) if jump else ''}{_close_button()}</section>"
     )
 
 
@@ -711,40 +776,88 @@ def _endpoints_panel(
     heading = f'<section class="content-panel" id="{_ENDPOINTS_ID}"><h2>Endpoints</h2>{_result_notice(session, _ENDPOINTS_ID)}'
     if not addresses:
         return f"{heading}<p>No endpoint uses a model key yet.</p></section>"
-    rows = "".join(_endpoint_row(address, [use for use in uses if use.address == address], statuses.get(address)) for address in addresses)
+    by_address = {address: [use for use in uses if use.address == address] for address in addresses}
+    rows = "".join(_endpoint_row(address, by_address[address], statuses.get(address)) for address in addresses)
+    waiting = sum(1 for address in addresses if _needs_a_key(statuses.get(address), by_address[address]))
     return (
-        f'{heading}<p>Keys belong to a host, so an address is shown without its path (such as /v1).</p>'
-        '<div class="message-table-wrap"><table>'
-        "<thead><tr><th>Address</th><th>Used for</th><th>Key</th><th>Notes</th><th></th></tr></thead>"
-        f"<tbody>{rows}</tbody></table></div></section>"
+        f"{heading}{_endpoints_summary(len(addresses), waiting)}"
+        "<p>Keys belong to a host, so an address is shown without its path (such as /v1).</p>"
+        f'{_table("Endpoints and their keys", _TEAM_COLUMNS, rows)}</section>'
     )
+
+
+_TEAM_COLUMNS = ("Address", "Used for", "Key", "Notes", _ACTIONS_COLUMN)
+_PERSONAL_COLUMNS = ("Address", "Used for", "Key for your work", _ACTIONS_COLUMN)
+_TEAM_FORM_HEADING = "Save a Key"
+_PERSONAL_FORM_HEADING = "Save Your Model or Key"
+
+
+def _endpoints_summary(total: int, waiting: int) -> str:
+    """The table in one line: how many endpoints wait for a key, and where to save one."""
+
+    endpoints = count_words(total, "endpoint")
+    if not waiting:
+        return f'<p class="part-summary">{endpoints}. None is waiting for a key.</p>'
+    return (
+        f'<p class="part-summary">{waiting} of {endpoints} {"needs" if waiting == 1 else "need"} a key or a new '
+        f'key. Save one under <a href="#{_KEY_FORM_ID}">{_TEAM_FORM_HEADING}</a>.</p>'
+    )
+
+
+def _key_state(status: ModelEndpointStatusV1 | None) -> StoredKeyState:
+    return status.state if status is not None else StoredKeyState.MISSING
+
+
+def _needs_a_key(status: ModelEndpointStatusV1 | None, uses: list[ModelKeyEndpointUseV1]) -> bool:
+    """A used endpoint agents have no key for from anywhere, or one whose key a provider rejected."""
+
+    overrides = status.environment_overrides if status is not None else ()
+    missing = bool(uses) and _key_state(status) is StoredKeyState.MISSING and not overrides
+    return missing or (status is not None and status.last_rejection is not None)
 
 
 def _remove_form(address: str) -> str:
+    """Remove a saved key: named for its address, and asked once more on the same button."""
+
     return (
         f'{_form_start(_ENDPOINTS_ID, _REMOVE)}<input type="hidden" name="base_url" value="{_e(address)}">'
-        '<button type="submit">Remove</button></form>'
+        f'<button type="submit" class="danger-action" aria-label="Remove the key for {_e(display_host(address))}" '
+        'data-confirm-label="Confirm Remove" data-busy-label="Removing\u2026">Remove</button></form>'
     )
+
+
+_STORED_KEY_WORDS = {StoredKeyState.STORED: "Stored", StoredKeyState.NO_KEY_NEEDED: "No key needed"}
+
+
+def _key_cell(status: ModelEndpointStatusV1 | None, uses: list[ModelKeyEndpointUseV1]) -> str:
+    """The Key column: what is stored, as a word, then what changes its effect, then when it was saved.
+
+    "No key stored" is a problem only for an endpoint the configuration uses
+    and no environment variable gives a key for; the Notes column says why.
+    """
+
+    state = _key_state(status)
+    overrides = status.environment_overrides if status is not None else ()
+    if state in _STORED_KEY_WORDS:
+        cell = _chip(_STORED_KEY_WORDS[state], "ok")
+    else:
+        cell = _chip("No key stored", "problem" if uses and not overrides else "")
+    if status is None:
+        return cell
+    if status.last_rejection is not None:
+        cell += _chip("Rejected", "problem")
+    if overrides:
+        cell += _chip("Overridden", "warning")
+    if status.saved_at is not None:
+        cell += f'<span class="state-detail">saved {_e(_when(status.saved_at))}</span>'
+    return cell
 
 
 def _endpoint_row(address: str, uses: list[ModelKeyEndpointUseV1], status: ModelEndpointStatusV1 | None) -> str:
     used_for = "<br>".join(_e(_use_text(use)) for use in uses) or "Not in the current configuration"
-    state = status.state if status is not None else StoredKeyState.MISSING
-    remove = ""
-    if state is StoredKeyState.STORED:
-        key_text = "Stored"
-    elif state is StoredKeyState.NO_KEY_NEEDED:
-        key_text = "No key needed"
-    else:
-        key_text = "No key stored"
-    if status is not None and status.saved_at is not None:
-        key_text += f"<br>saved {_e(_when(status.saved_at))}"
-        remove = _remove_form(address)
-    notes = "<br>".join(_e(note) for note in _notes(status, state, uses))
-    return (
-        f"<tr><td>{_e(display_host(address))}</td><td>{used_for}</td><td>{key_text}</td>"
-        f"<td>{notes}</td><td>{remove}</td></tr>"
-    )
+    remove = _remove_form(address) if status is not None and status.saved_at is not None else ""
+    notes = "<br>".join(_e(note) for note in _notes(status, _key_state(status), uses))
+    return _table_row(address, _TEAM_COLUMNS, (used_for, _key_cell(status, uses), notes, remove))
 
 
 def _use_text(use: ModelKeyEndpointUseV1) -> str:
@@ -781,18 +894,19 @@ def _personal_endpoints_panel(session: Any, uses: list[ModelKeyEndpointUseV1], o
     for address in dict.fromkeys([use.address for use in uses] + sorted(own)):
         used_for = "<br>".join(_e(_use_text(use)) for use in uses if use.address == address) or "Your own model"
         entry = own.get(address)
-        key_text, remove = "The team's key", ""
+        key_text, remove = _chip("The team's key"), ""
         if entry is not None:
-            key_text = ("Yours: no key needed" if entry.no_key_needed else "Yours") + f"<br>saved {_e(_when(entry.saved_at))}"
+            key_text = (
+                _chip("Yours: no key needed" if entry.no_key_needed else "Yours", "ok")
+                + f'<span class="state-detail">saved {_e(_when(entry.saved_at))}</span>'
+            )
             remove = _remove_form(address)
-        rows += f"<tr><td>{_e(display_host(address))}</td><td>{used_for}</td><td>{key_text}</td><td>{remove}</td></tr>"
+        rows += _table_row(address, _PERSONAL_COLUMNS, (used_for, key_text, remove))
     if not rows:
         return ""
     return (
         f'<section class="content-panel" id="{_ENDPOINTS_ID}"><h2>Keys</h2>{_result_notice(session, _ENDPOINTS_ID)}'
-        '<div class="message-table-wrap"><table>'
-        "<thead><tr><th>Address</th><th>Used for</th><th>Key for your work</th><th></th></tr></thead>"
-        f"<tbody>{rows}</tbody></table></div></section>"
+        f'{_table("Keys for your work", _PERSONAL_COLUMNS, rows)}</section>'
     )
 
 
@@ -808,7 +922,8 @@ def _own_model_panel(session: Any, record: PersonSettingsV1 | None) -> str:
             f"<p>All agents' work for you uses <strong>{_e(own.model_id)}</strong> at "
             f"{_e(display_host(own.address))} ({_e(_API_MODE_LABELS.get(own.api_mode, own.api_mode))}). Context "
             f"window: {_e(window)}. Extra input: {_e(', '.join(inputs) or 'none')}. Saved {_e(_when(own.tested_at_utc))}.</p>"
-            f"{_form_start(_OWN_MODEL_ID, _REMOVE_MODEL)}<button type=\"submit\" class=\"secondary-action\">"
+            f"{_form_start(_OWN_MODEL_ID, _REMOVE_MODEL)}<button type=\"submit\" class=\"secondary-action\" "
+            'data-confirm-label="Confirm: Stop Using My Model" data-busy-label="Removing\u2026">'
             "Stop Using My Model</button></form>"
         )
     elif may_use_team_keys:
@@ -828,14 +943,26 @@ def _own_model_panel(session: Any, record: PersonSettingsV1 | None) -> str:
     )
 
 
-def _key_fields(prefix: str) -> str:
+def _key_fields(prefix: str, *, no_key: bool = False) -> str:
+    """The masked key field with its hint, and the box that says the endpoint takes none.
+
+    The page's script turns the key field off while the box is ticked and asks
+    for a key otherwise, so a missing key is caught before the form is sent.
+    """
+
+    hint_id = f"{prefix}key-hint"
     return (
         f'<div><label for="{prefix}key">Key</label>'
-        + render_credential_input(
-            input_id=f"{prefix}key", name="key", input_type="password", autocomplete="new-password"
+        + input_with_attributes(
+            render_credential_input(
+                input_id=f"{prefix}key", name="key", input_type="password", autocomplete="new-password"
+            ),
+            {"aria-describedby": hint_id, "data-model-key-key": "1"},
         )
-        + "</div>"
-        '<label class="broker-confirmation"><input type="checkbox" name="no_key" value="1">'
+        + f'<p class="field-hint" id="{hint_id}">Paste the key as the provider shows it; spaces around it are '
+        "ignored. It is tested, then stored by the secure broker, and this page never shows it again.</p></div>"
+        '<label class="broker-confirmation"><input type="checkbox" name="no_key" value="1" data-model-key-no-key'
+        f'{" checked" if no_key else ""}>'
         "<span>This endpoint needs no key</span></label>"
     )
 
@@ -947,7 +1074,7 @@ def _key_form_panel(
 
     presets = _presets(uses, personal=personal, saved=saved)
     heading = (
-        f'<section class="content-panel" id="{_KEY_FORM_ID}"><h2>{"Save Your Model or Key" if personal else "Save a Key"}</h2>'
+        f'<section class="content-panel" id="{_KEY_FORM_ID}"><h2>{_PERSONAL_FORM_HEADING if personal else _TEAM_FORM_HEADING}</h2>'
         f"{_result_notice(session, _KEY_FORM_ID)}"
     )
     if not presets:
@@ -975,23 +1102,28 @@ def _key_form_panel(
     return (
         f"{heading}<p>Saving replaces the key stored for that address. The test sends one short request to the "
         f"model.</p>{_form_start(_KEY_FORM_ID, _SAVE)}"
-        f'<p class="status" role="status" aria-live="polite" data-model-key-progress hidden>{_e(_TESTING_NOTE)}</p>'
+        '<p class="status" role="status" aria-live="polite" data-form-progress data-model-key-progress hidden>'
+        f"{_e(_TESTING_NOTE)}</p>"
         f'<input type="hidden" name="kind" value="{_e(values["kind"])}" data-model-key-field="kind">'
         "<fieldset><legend>Endpoint and key</legend>"
-        f"<p>{_e(address_note)}</p>"
+        f'<p id="key-form-hint">{_e(address_note)}</p>'
         '<div><label for="key-preset">Endpoint</label>'
         f'<select id="key-preset" name="preset" data-model-key-preset>{options}</select></div>'
         '<div><label for="key-base_url">Endpoint address</label>'
         f'<input id="key-base_url" name="base_url" type="url" autocomplete="off" value="{_e(values["base_url"])}" '
-        f'placeholder="https://example.com" data-model-key-field="base-url"{readonly}></div>'
+        f'placeholder="https://example.com" aria-describedby="key-form-hint" data-model-key-field="base-url"{readonly}>'
+        "</div>"
         f'<div><label for="key-purpose">Used for</label><select id="key-purpose" name="purpose" data-model-key-field="purpose">{purposes}</select></div>'
         '<div><label for="key-model">Model to test with</label>'
         f'<input id="key-model" name="model" type="text" autocomplete="off" value="{_e(values["model"])}" required '
-        'data-model-key-field="model"></div>'
+        'aria-describedby="key-model-hint" data-model-key-field="model">'
+        '<p class="field-hint" id="key-model-hint">The model\'s name as this endpoint knows it. The test sends it '
+        "one short request.</p></div>"
         '<div><label for="key-api_mode">Request API (OpenAI-compatible endpoints)</label>'
         f'<select id="key-api_mode" name="api_mode" data-model-key-field="api-mode">{modes}</select></div>'
         f'{_model_fields(typed, use_as_model_default) if personal else ""}'
-        f'{_key_fields("key-")}<button type="submit">Test and Save</button></fieldset></form></section>'
+        f'{_key_fields("key-", no_key=typed.get("no_key") == "1")}'
+        '<button type="submit" data-busy-label="Testing\u2026">Test and Save</button></fieldset></form></section>'
     )
 
 
@@ -1029,32 +1161,37 @@ _TESTING_NOTE = (
 )
 
 # Fills the key form's fields from the chosen endpoint; a well-known provider's address cannot be edited.
+# It runs before the shared form script (sign_in_pages.page_extras).
 _PRESET_SCRIPT = """
 <script>
 (() => {
-  // Every action shows that it is running and cannot be sent twice; the key test also says what it waits for.
-  for (const form of document.querySelectorAll("form[method=post]")) {
-    form.addEventListener("submit", () => {
-      const button = form.querySelector("button[type=submit]");
-      const progress = form.querySelector("[data-model-key-progress]");
-      if (button) {
-        button.disabled = true;
-        button.setAttribute("aria-busy", "true");
-        button.textContent = progress ? "Testing\u2026" : "Working\u2026";
-      }
-      if (progress) {
-        const address = document.querySelector('[data-model-key-field="base-url"]');
-        if (address && address.value) {
-          progress.textContent = progress.textContent.replace("the endpoint", address.value);
-        }
-        progress.hidden = false;
+  // The key test says which address it waits for (sign_in_pages.FORM_FEEDBACK_SCRIPT shows the note
+  // and marks the button busy).
+  const progress = document.querySelector("[data-model-key-progress]");
+  const keyForm = progress ? progress.closest("form") : null;
+  if (keyForm) {
+    keyForm.addEventListener("submit", () => {
+      const address = document.querySelector('[data-model-key-field="base-url"]');
+      if (address && address.value) {
+        progress.textContent = progress.textContent.replace("the endpoint", address.value);
       }
     });
   }
-  // A page restored from the browser's back cache shows its buttons ready again.
-  window.addEventListener("pageshow", (event) => {
-    if (event.persisted) window.location.reload();
-  });
+  // "This endpoint needs no key" turns the key field off; otherwise the browser asks for a key
+  // before the form is sent, so a missing key costs no round trip.
+  const noKey = document.querySelector("[data-model-key-no-key]");
+  const key = document.querySelector("[data-model-key-key]");
+  if (noKey && key) {
+    const reveal = document.querySelector(`[data-secret-toggle][aria-controls="${key.id}"]`);
+    const sync = () => {
+      key.disabled = noKey.checked;
+      key.required = !noKey.checked;
+      if (noKey.checked) key.value = "";
+      if (reveal) reveal.disabled = noKey.checked;
+    };
+    noKey.addEventListener("change", sync);
+    sync();
+  }
   const preset = document.querySelector("[data-model-key-preset]");
   if (!preset) return;
   const field = (name) => document.querySelector(`[data-model-key-field="${name}"]`);

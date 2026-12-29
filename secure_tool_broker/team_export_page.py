@@ -33,6 +33,13 @@ Lifetimes:
 
 - The page stays open for an hour (``TEAM_EXPORT_PAGE_SECONDS``) and has
   Close buttons at the top and the bottom.
+
+What the page shows, in order (``FLOW_STEPS``): the passphrase form with the
+full explanation of what the file holds; then, with only a short heading above
+it so the outcome is the first thing in view, the wait while the file is
+written and the result. The passphrase form checks its two fields in the page
+before it is sent, because a mismatch found by the broker comes back with both
+fields empty; the broker checks every submission again (``_submission_problem``).
 - A submitted passphrase waits at most ``PICKUP_SECONDS`` for the export
   process, checked when the process collects it and whenever the page or its
   status is read; then it is dropped and the page says no export started in
@@ -49,6 +56,7 @@ from __future__ import annotations
 
 import hmac
 import html
+import json
 import logging
 import os
 import secrets
@@ -77,7 +85,12 @@ from ua_kernel.broker_defaults import (
     TEAM_EXPORT_RESULT_ROUTE,
 )
 from secure_tool_broker.model_key_page import NOT_ACTIVE_MESSAGE, current_person
-from secure_tool_broker.sign_in_pages import SESSION_RESTORED_AFTER_RESTART
+from secure_tool_broker.sign_in_pages import (
+    SESSION_RESTORED_AFTER_RESTART,
+    count_words,
+    input_with_attributes,
+    page_extras,
+)
 from custom_messages.contracts.chat_commands import UPGRADE_COMMAND
 from ua_kernel.size_presentation import size_words
 from ua_kernel.transfer.export_requests import (
@@ -127,6 +140,9 @@ NOT_STARTED_MESSAGE: Final = (
 PASSPHRASE_TOO_LONG_MESSAGE: Final = (
     f"Nothing was exported. Use a passphrase of at most {EXPORT_PASSPHRASE_MAX_CHARS:,} characters."
 )
+PASSPHRASES_DIFFER_MESSAGE: Final = (
+    "Nothing was exported. The two passphrases are different; type the same one twice."
+)
 UNUSABLE_PASSPHRASE_MESSAGE: Final = (
     f"The passphrase could not be handed to the export process, so nothing was written. Run {UPGRADE_COMMAND} again."
 )
@@ -150,6 +166,9 @@ _FORM_ERROR = "form_error"
 _RESULT = "result"
 _EXPORT_ID = "export_id"
 _STATUS = "status"
+# The page's steps, in order; the step cue under the heading marks the current one.
+FLOW_STEPS: Final = ("Choose a Passphrase", "Write the File", "Move the File")
+_STEP_PASSPHRASE, _STEP_WRITING, _STEP_MOVING = 1, 2, 3
 
 
 @dataclass
@@ -439,15 +458,17 @@ class TeamExportFlow:
         if status == STATUS_CLOSED:
             return _closed_page(session.state.get(_RESULT))
         if status == STATUS_EXPORTING:
-            page = _intro_panel(closable=False) + _exporting_panel()
-            return render_broker_auth_page(self.display_name, page, script=_WAIT_SCRIPT)
+            page = _short_intro_panel(closable=False, step=_STEP_WRITING) + _exporting_panel()
+            return render_broker_auth_page(self.display_name, page, script=page_extras(_WAIT_SCRIPT))
         if status == STATUS_RESTARTED:
-            body, script = _restarted_panel(), _BUSY_SCRIPT
+            intro, body, script = _short_intro_panel(closable=True), _restarted_panel(), page_extras()
         elif status in (STATUS_SUCCESS, STATUS_FAILED):
-            body, script = _result_panel(session), _BUSY_SCRIPT
+            step = _STEP_MOVING if status == STATUS_SUCCESS else 0
+            intro, body, script = _short_intro_panel(closable=True, step=step), _result_panel(session), page_extras()
         else:
-            body, script = _form_panel(session), SECRET_INPUT_TOGGLE_SCRIPT + _BUSY_SCRIPT
-        page = _intro_panel(closable=True) + body + f'<section class="content-panel">{_close_form()}</section>'
+            intro = _intro_panel()
+            body, script = _form_panel(session), SECRET_INPUT_TOGGLE_SCRIPT + page_extras(_PASSPHRASE_SCRIPT)
+        page = intro + body + f'<section class="content-panel">{_close_form()}</section>'
         return render_broker_auth_page(self.display_name, page, script=script)
 
     def status_payload(self, session: Any) -> dict[str, Any]:
@@ -497,7 +518,7 @@ def _submission_problem(session: Any, form: Mapping[str, Any]) -> str:
     if len(passphrase) > EXPORT_PASSPHRASE_MAX_CHARS:
         return PASSPHRASE_TOO_LONG_MESSAGE
     if passphrase != str(form.get("passphrase_again") or ""):
-        return "Nothing was exported. The two passphrases are different; type the same one twice."
+        return PASSPHRASES_DIFFER_MESSAGE
     return ""
 
 
@@ -560,26 +581,53 @@ def _close_form() -> str:
     return (
         f'<div class="page-actions"><form method="post" action="#{_TOP_ID}">'
         f'<input type="hidden" name="action" value="{_CLOSE}">'
-        '<button type="submit" class="secondary-action">Close</button></form></div>'
+        '<button type="submit" class="secondary-action" data-busy-label="Closing\u2026">Close</button></form></div>'
     )
 
 
-def _section_items() -> str:
+def _section_items() -> list[str]:
     """What the file holds, from the sections the export writes (via ``TEAM_TRANSFER_BROKER_PORT``)."""
 
     from secure_tool_broker._ports import TEAM_TRANSFER_BROKER_PORT
 
     sections = TEAM_TRANSFER_BROKER_PORT.require().transfer_sections()
-    return "".join(
+    return [
         f"<li>{_e(section_title(section.name))}{' (encrypted)' if section.encrypted else ''}</li>"
         for section in sections
+    ]
+
+
+def _flow_steps(current: int) -> str:
+    """The page's steps with the current one marked; nothing when the page is on none of them (``current`` 0)."""
+
+    if not current:
+        return ""
+    items = ""
+    for number, label in enumerate(FLOW_STEPS, start=1):
+        if number < current:
+            items += f'<li data-done>{_e(label)}<span class="visually-hidden"> (done)</span></li>'
+        elif number == current:
+            items += f'<li aria-current="step">{_e(label)}</li>'
+        else:
+            items += f"<li>{_e(label)}</li>"
+    return f'<ol class="flow-steps" aria-label="Steps of the export">{items}</ol>'
+
+
+def _short_intro_panel(*, closable: bool, step: int = 0) -> str:
+    """The heading alone, once the passphrase is sent: what happens now is the first thing in view."""
+
+    return (
+        f'<section class="content-panel" id="{_TOP_ID}"><p class="eyebrow">Team export</p>'
+        f"<h1>Export the team to move it</h1>{_flow_steps(step)}"
+        f"{_close_form() if closable else ''}</section>"
     )
 
 
-def _intro_panel(*, closable: bool) -> str:
+def _intro_panel() -> str:
+    parts = _section_items()
     return (
         f'<section class="content-panel" id="{_TOP_ID}"><p class="eyebrow">Team export</p>'
-        "<h1>Export the team to move it</h1>"
+        f"<h1>Export the team to move it</h1>{_flow_steps(_STEP_PASSPHRASE)}"
         "<p class=\"lede\">This writes one file that moves this team to a fresh instance, on this machine or "
         "another. On the new instance you choose what to import; everything starts selected.</p>"
         "<p>Conversation and task history, learned memory and workspace files stay behind. To upgrade this "
@@ -588,39 +636,64 @@ def _intro_panel(*, closable: bool) -> str:
         "<p>Your passphrase encrypts the stored sign-ins, keys and secrets in the file. The rest of the team's "
         "records in it, such as people, access, knowledge pages and schedules, can be read by anyone who has the "
         "file, so keep the file private.</p>"
-        f"<p>The file holds:</p><ul>{_section_items()}</ul>"
+        f'<details><summary>What the File Holds ({count_words(len(parts), "Part")})</summary>'
+        f"<ul>{''.join(parts)}</ul></details>"
         "<p>This page stays open for one hour.</p>"
-        f"{_close_form() if closable else ''}</section>"
+        f"{_close_form()}</section>"
     )
 
 
 def _form_panel(session: Any) -> str:
+    """The passphrase form: each field has its rule and its live check beside it (``_PASSPHRASE_SCRIPT``)."""
+
+    from ua_kernel.transfer.crypto import MIN_PASSPHRASE_CHARS
+
     error = str(session.state.get(_FORM_ERROR) or "")
     notice = f'<p class="status status-error" role="alert">{_e(error)}</p>' if error else ""
+
+    def field(input_id: str, attributes: dict[str, str]) -> str:
+        return input_with_attributes(
+            render_credential_input(
+                input_id=input_id, input_type="password", autocomplete="new-password", required=True
+            ),
+            attributes,
+        )
+
     return (
         f'<section class="content-panel" id="{_FORM_ID}"><h2>Choose a passphrase</h2>{notice}'
+        # Filled in by the page's script when the two fields differ, so nothing is sent and both keep what was typed.
+        '<p class="status status-error" role="alert" data-passphrase-problem hidden></p>'
         f'<form method="post" action="#{_FORM_ID}"><input type="hidden" name="action" value="{_EXPORT}">'
         '<div><label for="passphrase">Passphrase</label>'
-        + render_credential_input(input_id="passphrase", input_type="password", autocomplete="new-password", required=True)
-        + '</div><div><label for="passphrase_again">Type it again</label>'
-        + render_credential_input(
-            input_id="passphrase_again", input_type="password", autocomplete="new-password", required=True
+        + field(
+            "passphrase",
+            {"minlength": str(MIN_PASSPHRASE_CHARS), "aria-describedby": "passphrase-hint passphrase-length"},
         )
-        + "</div>"
-        "<p class=\"note\">At least 12 characters. Keep it somewhere safe: you need it to import the file, and "
+        + f'<p class="field-hint" id="passphrase-hint">At least {MIN_PASSPHRASE_CHARS} characters; spaces count.</p>'
+        '<p class="field-feedback" id="passphrase-length" role="status" aria-live="polite" data-passphrase-length></p>'
+        '</div><div><label for="passphrase_again">Type it again</label>'
+        + field("passphrase_again", {"aria-describedby": "passphrase-match"})
+        + '<p class="field-feedback" id="passphrase-match" role="status" aria-live="polite" data-passphrase-match></p>'
+        "</div>"
+        "<p class=\"note\">Keep it somewhere safe: you need it to import the file, and "
         "it is not saved anywhere. Without it nobody can read the stored sign-ins, keys and secrets in the file "
         "or import it. It goes to the secure broker and is never sent to the agent.</p>"
-        '<button type="submit">Export the team</button>'
-        '<p class="status" role="status" data-export-progress hidden>Exporting. This usually takes under a '
-        "minute; a large team can take a few minutes.</p></form></section>"
+        '<button type="submit" data-busy-label="Exporting\u2026">Export the Team</button>'
+        '<p class="status" role="status" aria-live="polite" data-form-progress hidden>Exporting. This usually takes '
+        "under a minute; a large team can take a few minutes.</p></form></section>"
     )
 
 
 def _exporting_panel() -> str:
     return (
         f'<section class="content-panel" id="{_FORM_ID}"><h2>Exporting the team</h2>'
-        '<p class="status" role="status" aria-busy="true">The launcher is writing the file. This page updates '
-        "when it is done; this usually takes under a minute.</p></section>"
+        '<div class="status progress-line" role="status" aria-busy="true">'
+        '<span class="progress-ring" aria-hidden="true"></span>'
+        "<p>The launcher is writing the file. This page updates "
+        "when it is done; this usually takes under a minute.</p></div>"
+        # Filled in by the page's script when the broker stops answering its checks.
+        '<p class="field-feedback" data-state="warn" role="status" aria-live="polite" data-export-wait-problem></p>'
+        "</section>"
     )
 
 
@@ -650,7 +723,13 @@ def _result_panel(session: Any) -> str:
     return (
         f'<section class="content-panel" id="{_FORM_ID}"><h2>The team is exported</h2>'
         f'<p class="status" role="status">Wrote <code>exports/{_e(result.file_name)}</code> in this instance\'s '
-        f"data folder{size}.</p>{note}"
+        f"data folder{size}.</p>"
+        # The copy button shows only where the browser can copy (sign_in_pages.FORM_FEEDBACK_SCRIPT).
+        f'<p class="copy-row"><button type="button" class="secondary-action" data-copy-text="exports/{_e(result.file_name)}" '
+        'hidden>Copy the File Name</button><span role="status" aria-live="polite" data-copy-feedback></span></p>'
+        '<p class="note">Keep the file private. The passphrase protects only the stored sign-ins, keys and secrets '
+        "in it; anyone who has the file can read the rest of the team's records.</p>"
+        f"{note}"
         f"{holds}{notices}<h2>Next steps</h2><ol>{steps}</ol></section>"
     )
 
@@ -688,60 +767,119 @@ def _closed_page(result: Any) -> str:
     )
 
 
-# The export button says it is working and cannot be sent twice (ui/DESIGN.md, broker pages).
-_BUSY_SCRIPT = """
+# The passphrase form checks itself in the page: whether the passphrase is long enough and whether the
+# two fields match, said in words beside each field. A mismatch stops the submission, because the broker
+# would answer it with both fields empty. It runs before the shared form script (sign_in_pages.page_extras),
+# which marks the button busy and keeps the form from being sent twice. Nothing typed leaves the page here.
+_PASSPHRASE_SCRIPT = """
 <script>
 (() => {
-  for (const form of document.querySelectorAll("form[method=post]")) {
-    form.addEventListener("submit", () => {
-      const button = form.querySelector("button[type=submit]");
-      const progress = form.querySelector("[data-export-progress]");
-      if (button) {
-        button.disabled = true;
-        button.setAttribute("aria-busy", "true");
-        button.textContent = progress ? "Exporting\\u2026" : "Working\\u2026";
-      }
-      if (progress) progress.hidden = false;
-    });
+  const first = document.getElementById("passphrase");
+  const again = document.getElementById("passphrase_again");
+  const form = first ? first.closest("form") : null;
+  if (!first || !again || !form) return;
+  const lengthNote = form.querySelector("[data-passphrase-length]");
+  const matchNote = form.querySelector("[data-passphrase-match]");
+  const problem = document.querySelector("[data-passphrase-problem]");
+  const minimum = Number(first.getAttribute("minlength")) || 0;
+  // Each note changes only when its state changes, so a screen reader is not told on every key.
+  function say(node, text, state) {
+    if (!node) return;
+    if (node.textContent !== text) node.textContent = text;
+    node.dataset.state = state;
   }
-  window.addEventListener("pageshow", (event) => {
-    if (event.persisted) window.location.reload();
+  function review() {
+    const typed = first.value;
+    const repeated = again.value;
+    if (!typed) say(lengthNote, "", "");
+    else if (typed.length < minimum) say(lengthNote, `Too short: use at least ${minimum} characters.`, "bad");
+    else say(lengthNote, "Long enough.", "ok");
+    const same = repeated === typed;
+    // While the second field is still being typed it is only the start of the first: not yet a mismatch.
+    const typing = !same && typed.startsWith(repeated);
+    if (!repeated || typing) say(matchNote, "", "");
+    else say(matchNote, same ? "The two passphrases match." : "The two passphrases are different.", same ? "ok" : "bad");
+    again.setAttribute("aria-invalid", repeated && !same && !typing ? "true" : "false");
+    if (same && problem) problem.hidden = true;
+    return same;
+  }
+  first.addEventListener("input", review);
+  again.addEventListener("input", review);
+  form.addEventListener("submit", (event) => {
+    if (review()) return;
+    event.preventDefault();
+    again.setAttribute("aria-invalid", "true");
+    say(matchNote, "The two passphrases are different.", "bad");
+    if (problem) {
+      problem.textContent = __DIFFER_MESSAGE__;
+      problem.hidden = false;
+    }
+    again.focus();
   });
 })();
 </script>
-"""
+""".replace("__DIFFER_MESSAGE__", json.dumps(PASSPHRASES_DIFFER_MESSAGE))
 
-# While the export runs, ask how it stands and show the result once it ended.
-_WAIT_SCRIPT = """
+# How many checks in a row may go unanswered before the page says so.
+_WAIT_SILENT_CHECKS: Final = 3
+
+# While the export runs, ask how it stands and show the result once it ended. A broker that stops
+# answering is said on the page instead of leaving the progress ring turning with no word; a page
+# that is gone (expired, or the broker restarted without it) is loaded again, so it shows why.
+_WAIT_SCRIPT = (
+    """
 <script>
 (() => {
   const statusUrl = `${window.location.pathname}/status`;
+  const problem = document.querySelector("[data-export-wait-problem]");
+  let silentChecks = 0;
+  function say(text) {
+    if (problem && problem.textContent !== text) problem.textContent = text;
+  }
+  // Keep the query: the card view (?view=card) must stay a card.
+  function showOutcome() {
+    window.location.replace(window.location.pathname + window.location.search);
+  }
   async function poll() {
     try {
       const response = await fetch(statusUrl, {cache: "no-store"});
+      if (response.status === 404 || response.status === 410) {
+        showOutcome();
+        return;
+      }
       if (response.ok) {
         const payload = await response.json();
         if (payload.status !== "__EXPORTING__") {
-          // Keep the query: the card view (?view=card) must stay a card.
-          window.location.replace(window.location.pathname + window.location.search);
+          showOutcome();
           return;
         }
+        silentChecks = 0;
+        say("");
+      } else {
+        silentChecks += 1;
       }
     } catch (_error) {
-      // Try again on the next round.
+      silentChecks += 1;
+    }
+    if (silentChecks >= __SILENT_CHECKS__) {
+      say("The secure broker did not answer the last checks. An export that started keeps running; " +
+        "this page keeps checking, so leave it open.");
     }
     window.setTimeout(poll, 2000);
   }
   window.setTimeout(poll, 2000);
 })();
 </script>
-""".replace("__EXPORTING__", EXPORT_PAGE_EXPORTING)
+""".replace("__EXPORTING__", EXPORT_PAGE_EXPORTING).replace("__SILENT_CHECKS__", str(_WAIT_SILENT_CHECKS))
+)
 
 
 __all__ = [
     "ENDED_IGNORED",
     "ENDED_RECORDED",
+    "FLOW_STEPS",
     "NOT_STARTED_MESSAGE",
+    "PASSPHRASES_DIFFER_MESSAGE",
     "PICKUP_SECONDS",
     "RESTARTED_MESSAGE",
     "STATUS_CLOSED",
