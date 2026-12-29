@@ -267,8 +267,8 @@ class SqliteConnection:
         self._thread = threading.get_ident()
         self._db_path = db_path
         self._idle_key = idle_key
-        self._synchronous_level = synchronous_level
-        self._unflushed_path = unflushed_path
+        self.synchronous_level = synchronous_level
+        self.unflushed_path = unflushed_path
         self._wrote = False
         self._changes_before = raw.total_changes
         self._cursors: list[weakref.ref[sqlite3.Cursor]] = []
@@ -323,7 +323,7 @@ class SqliteConnection:
             self._wrote = True
             if _changes_connection(sql):
                 self._idle_key = None
-        level = self._synchronous_level
+        level = self.synchronous_level
         unflushed_setup = bool(level) and not raw.in_transaction and _is_schema_setup(sql)
         try:
             if unflushed_setup:
@@ -380,8 +380,8 @@ class SqliteConnection:
             raw.close()
 
     def _note_unflushed(self) -> None:
-        if self._unflushed_path and (self._wrote or self.total_changes):
-            _note_unflushed_commit(self._unflushed_path)
+        if self.unflushed_path and (self._wrote or self.total_changes):
+            _note_unflushed_commit(self.unflushed_path)
 
     def __enter__(self) -> SqliteConnection:
         self._use()
