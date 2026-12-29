@@ -80,16 +80,43 @@ def _path_policy_result(requested_path: str, exc: PathPolicyError) -> Dict[str, 
     return result
 
 
+# The largest file file_read returns. The whole file becomes one text in the
+# process that runs every person's work, and agents' code can make a file of
+# any size, so a read with no limit could take all of that process's memory.
+FILE_READ_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _file_too_large_result(requested_path: str, exc: PathPolicyError) -> Dict[str, Any]:
+    """Say how to read a file that is over the limit, keeping the reason code."""
+
+    logger.warning(
+        "File tool refused a file over its size limit. event=file_tool_file_too_large "
+        "path=%s limit_bytes=%s",
+        requested_path,
+        FILE_READ_MAX_BYTES,
+    )
+    result = _tool_result(
+        "error",
+        f"{requested_path} is larger than {FILE_READ_MAX_BYTES // (1024 * 1024)} MB, the most file_read returns. "
+        "Read the part you need with shell (head, tail, sed -n or grep).",
+    )
+    result["reason_code"] = exc.reason_code
+    return result
+
+
 @tool
 def file_read(path: str) -> Dict[str, Any]:
     """
     Read a UTF-8 text file and return its contents.
 
     Use this to inspect source files, templates, configs, or generated output.
+    Files over 32 MB are refused; read part of one with shell (head, tail, sed -n or grep).
     """
     try:
-        location, content = file_access.read_text(path)
+        location, content = file_access.read_text(path, max_bytes=FILE_READ_MAX_BYTES)
     except PathPolicyError as exc:
+        if exc.reason_code == file_access.FILE_TOO_LARGE:
+            return _file_too_large_result(path, exc)
         return _path_policy_result(path, exc)
     except FileNotFoundError:
         return _tool_result("error", f"File not found: {path}")

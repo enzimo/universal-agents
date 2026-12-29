@@ -32,7 +32,9 @@ clears:
   ended too (``signal_process_groups``), after checking that the group number
   still belongs to that command. Each check reads /proc once for all groups
   and runs in a worker thread. A process that moves itself into a new session
-  or group (``setsid``, daemonizing) is not reached.
+  or group (``setsid``, daemonizing) is not reached; the supervisor stops
+  waiting for the output it still holds shortly after the stop and logs
+  ``event=process_output_abandoned``, so the tool call ends with its turn.
 - The turn waits with ``wait_until_idle``, at most ``TOOL_STOP_GRACE_SECONDS``,
   until its tool calls have ended, so a stopped turn finishes only after its
   commands did (``custom_agents.sdk.strands.turn_tool_stop``).

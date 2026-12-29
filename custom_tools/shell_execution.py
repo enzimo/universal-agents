@@ -13,9 +13,11 @@ behavior can take this module's place.
 from __future__ import annotations
 
 import codecs
+import logging
 import os
 import queue
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -23,15 +25,23 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Literal, Mapping, Protocol
+from typing import Any, Callable, Literal, Mapping, Protocol
 
 
 StreamName = Literal["stdout", "stderr"]
 TerminationReason = Literal["exited", "timeout", "cancelled", "spawn_error"]
 RtkMode = Literal["rewrite", "proxy", "missing"]
 
+logger = logging.getLogger(__name__)
+
 _ENVIRONMENT_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _READ_CHUNK_BYTES = 65_536
+# Thread names of a command's two output readers start with this (then stream and process id).
+_OUTPUT_READER_THREAD_PREFIX = "process-output:"
+# How often an output reader checks whether the supervisor stopped waiting for its pipe.
+_OUTPUT_POLL_MILLISECONDS = 50
+# The least time the output pipes get to close once the command was stopped.
+_MIN_OUTPUT_DRAIN_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -146,6 +156,43 @@ def _stop_process_tree(process: subprocess.Popen[bytes], grace_seconds: float) -
             pass
 
 
+def _pump_output(
+    stream_name: StreamName,
+    pipe: Any,
+    sink: "queue.Queue[tuple[StreamName, bytes | None]]",
+    abandon: threading.Event,
+) -> None:
+    """Copy one output pipe into ``sink`` until it closes or ``abandon`` is set.
+
+    A pipe closes only when every process holding it has ended. A command can
+    start a process that leaves its process group (``setsid``, a daemon) and
+    keeps the pipe; stopping the group does not reach it, so a reader blocked
+    in ``read`` would wait for as long as that process lives. Where a pipe can
+    be polled (POSIX) the reader therefore waits at most one poll interval at
+    a time and ends once ``abandon`` is set. Elsewhere the read blocks until
+    the pipe closes, as before.
+    """
+
+    try:
+        if not hasattr(select, "poll"):
+            while data := pipe.read(_READ_CHUNK_BYTES):
+                sink.put((stream_name, data))
+            return
+        descriptor = pipe.fileno()
+        poller = select.poll()
+        poller.register(descriptor, select.POLLIN)
+        while not abandon.is_set():
+            if not poller.poll(_OUTPUT_POLL_MILLISECONDS):
+                continue
+            # Readable or closed: one read returns at once, never past what is there.
+            data = os.read(descriptor, _READ_CHUNK_BYTES)
+            if not data:
+                return
+            sink.put((stream_name, data))
+    finally:
+        sink.put((stream_name, None))
+
+
 def run_process(
     request: ProcessRequest,
     *,
@@ -159,6 +206,13 @@ def run_process(
     stop before it began never runs, and every 50 ms while it runs, when the
     whole process group is stopped. ``on_spawn`` gets the child's process id,
     which on POSIX is also its new process group's id, right after it starts.
+
+    Once the command was stopped (timeout, cancellation, or a failing
+    ``on_chunk``), its output pipes get a short time to close and are then
+    given up: a process the command moved out of its group still holds them,
+    and waiting for it would keep the call running past its timeout for as
+    long as that process lives. What was read until then is returned, and the
+    event is logged with the command's process id.
     """
 
     if not request.argv:
@@ -206,20 +260,20 @@ def run_process(
     assert process.stdout is not None
     assert process.stderr is not None
     stream_queue: queue.Queue[tuple[StreamName, bytes | None]] = queue.Queue()
-
-    def pump(stream_name: StreamName, pipe: object) -> None:
-        reader = pipe
-        try:
-            while data := reader.read(_READ_CHUNK_BYTES):  # type: ignore[attr-defined]
-                stream_queue.put((stream_name, data))
-        finally:
-            stream_queue.put((stream_name, None))
-
-    threads = [
-        threading.Thread(target=pump, args=("stdout", process.stdout), daemon=True),
-        threading.Thread(target=pump, args=("stderr", process.stderr), daemon=True),
-    ]
-    for thread in threads:
+    # Set when the supervisor stops waiting for output, so the readers end and
+    # their pipes can be closed without a reader still using them.
+    abandon_output = threading.Event()
+    pipes: dict[StreamName, Any] = {"stdout": process.stdout, "stderr": process.stderr}
+    threads: dict[StreamName, threading.Thread] = {
+        name: threading.Thread(
+            target=_pump_output,
+            args=(name, pipe, stream_queue, abandon_output),
+            name=f"{_OUTPUT_READER_THREAD_PREFIX}{name}:{process.pid}",
+            daemon=True,
+        )
+        for name, pipe in pipes.items()
+    }
+    for thread in threads.values():
         thread.start()
 
     decoders = {
@@ -235,6 +289,8 @@ def run_process(
     )
     termination_reason: TerminationReason = "exited"
     callback_error: BaseException | None = None
+    # When to stop waiting for the output pipes; set once the command was stopped.
+    drain_deadline: float | None = None
 
     def consume(stream_name: StreamName, data: bytes | None) -> None:
         nonlocal callback_error
@@ -270,24 +326,45 @@ def run_process(
                     cancel_event is not None and cancel_event.is_set()
                 ):
                     termination_reason = "cancelled"
-                    _stop_process_tree(process, request.terminate_grace_seconds)
                 elif deadline is not None and time.monotonic() >= deadline:
                     termination_reason = "timeout"
+                if termination_reason != "exited":
                     _stop_process_tree(process, request.terminate_grace_seconds)
-
-        while True:
-            try:
-                stream_name, data = stream_queue.get_nowait()
-            except queue.Empty:
+                    drain_deadline = time.monotonic() + max(
+                        _MIN_OUTPUT_DRAIN_SECONDS, request.terminate_grace_seconds
+                    )
+            elif drain_deadline is not None and time.monotonic() >= drain_deadline:
+                # The whole group was stopped, yet a pipe is still open: a
+                # process outside the group holds it and cannot be reached.
+                logger.warning(
+                    "Stopped waiting for a stopped command's output; a process it started outside "
+                    "its process group still holds the output open and keeps running. "
+                    "event=process_output_abandoned pid=%s termination_reason=%s open_streams=%s",
+                    process.pid,
+                    termination_reason,
+                    ",".join(sorted(open_streams)) or "-",
+                )
                 break
-            consume(stream_name, data)
     finally:
         if process.poll() is None:
             _stop_process_tree(process, request.terminate_grace_seconds)
-        for thread in threads:
+        abandon_output.set()
+        for name, thread in threads.items():
             thread.join(timeout=max(1.0, request.terminate_grace_seconds))
-        process.stdout.close()
-        process.stderr.close()
+            if not thread.is_alive():
+                # A reader that cannot be interrupted (no poll) keeps its pipe:
+                # closing a pipe under a blocked read would block here too.
+                pipes[name].close()
+
+    # The readers have ended: take what they read last, then finish the decoders.
+    while True:
+        try:
+            stream_name, data = stream_queue.get_nowait()
+        except queue.Empty:
+            break
+        consume(stream_name, data)
+    for stream_name in tuple(open_streams):
+        consume(stream_name, None)
 
     if callback_error is not None:
         raise callback_error

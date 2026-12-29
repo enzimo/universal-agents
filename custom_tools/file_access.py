@@ -264,10 +264,21 @@ def _safely(location: FileLocation) -> Iterator[None]:
         raise _translated(exc, location) from exc
 
 
+# The most a whole-file read returns when its caller names no smaller limit.
+# Agents' code can put a file of any size (a sparse one costs no disk) in a
+# folder it may write, and a tool that reads it whole would take that much
+# memory in the process that runs every person's work. ``copy_to`` copies in
+# pieces and is not held to this; ``move_file`` has the same limit of its own.
+MAX_READ_BYTES = 256 * 1024 * 1024
+
+
 def read_bytes(raw: str | Path, *, max_bytes: int | None = None, agent: Any = None) -> tuple[FileLocation, bytes]:
+    """The checked file's bytes; one larger than ``max_bytes`` (``MAX_READ_BYTES`` when None) is refused."""
+
     location = locate(raw, agent=agent)
+    limit = MAX_READ_BYTES if max_bytes is None else max_bytes
     with _safely(location):
-        return location, safe_open.read_bytes(location.root, location.parts, max_bytes=max_bytes)
+        return location, safe_open.read_bytes(location.root, location.parts, max_bytes=limit)
 
 
 def read_text(
@@ -546,6 +557,7 @@ __all__ = [
     "FILE_TOO_LARGE",
     "FileLocation",
     "LINK_NOT_FOLLOWED",
+    "MAX_READ_BYTES",
     "NOT_A_FOLDER",
     "NOT_A_REGULAR_FILE",
     "PATH_SPELLING_MISMATCH",

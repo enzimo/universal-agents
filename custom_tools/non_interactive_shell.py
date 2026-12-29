@@ -344,12 +344,37 @@ def _execute_with_openshell(
     return result
 
 
+def _standalone_cd_target(command: str) -> str | None:
+    """The folder of a command that is nothing but ``cd <folder>``, unquoted; None for any other command.
+
+    Shell operators come back as their own words, so ``cd build && make`` and
+    ``cd build; ls`` are four words and not a standalone ``cd``.
+    """
+
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    if len(words) != 2 or words[0] != "cd":
+        return None
+    target = words[1]
+    # A lone operator after cd ("cd ;") names no folder.
+    return None if not target or target[0] in lexer.punctuation_chars else target
+
+
 def _update_context_dir(current_dir: str, command: str) -> str:
-    stripped = command.strip()
-    if not stripped.startswith("cd "):
-        return current_dir
-    target = stripped[3:].strip()
-    if not target:
+    """The folder the next command of a sequential call starts in.
+
+    Each command runs in its own shell, so only a command that is nothing but
+    ``cd <folder>`` moves the following ones. A ``cd`` inside a longer command
+    changes that command alone: taking the rest of ``cd build && make`` as a
+    folder name gave every later command a folder that does not exist.
+    """
+
+    target = _standalone_cd_target(command)
+    if target is None:
         return current_dir
     expanded = Path(target).expanduser()
     if expanded.is_absolute():
