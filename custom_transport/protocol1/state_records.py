@@ -207,7 +207,9 @@ class StateRecords:
         # but it cannot supply the session requested under a different bucket key.
         try:
             document = json.loads(raw)
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, RecursionError) as error:
+            # RecursionError: nesting deeper than the decoder reads. Readers skip a refused
+            # record and read on; any other error would end their pass over the bucket.
             raise FrameRefused("malformed", at="/key") from error
         if not isinstance(document, dict) or document.get("key") != key:
             raise FrameRefused("invalid_body", "a trust record is stored under another key", at="/key")

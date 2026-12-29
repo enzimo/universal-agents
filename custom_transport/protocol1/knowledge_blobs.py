@@ -678,7 +678,8 @@ async def _fetch_page_json_blob(
     raw = await _get_cached(ref, blobs, max_bytes=MAX_PAGE_JSON_BYTES, cache=cache)
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
+        # Also an integer of more than 4,300 digits (a plain ValueError) and deep nesting.
         raise BlobCorrupted("Knowledge page blob is not valid UTF-8 JSON.") from exc
     try:
         PageInline.model_validate(parsed)

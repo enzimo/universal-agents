@@ -495,7 +495,11 @@ def parse_blob_metadata(
 
     try:
         doc = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
+        # Any host that may write blobs chooses these bytes. Besides text that is not UTF-8
+        # JSON, the decoder raises a plain ValueError for an integer of more than 4,300 digits
+        # and RecursionError for deep nesting; each is corrupt metadata, which writers replace
+        # and the delete and sweep scans pass over.
         raise BlobCorrupted(f"Blob metadata for {expected_name} is not valid UTF-8 JSON.") from exc
     if not isinstance(doc, Mapping):
         raise BlobCorrupted(f"Blob metadata for {expected_name} must be a JSON object.")
