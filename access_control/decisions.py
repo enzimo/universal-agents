@@ -2773,7 +2773,10 @@ class AccessService:
         """The target's approver approves a pending hand-down within the rules."""
 
         grant = self.store.get(grant_id)
-        if grant is None or grant.status is not GrantStatus.PENDING:
+        # The store finds a grant by id alone. The reviewer's authority below is
+        # decided in this team, so another team's hand-down is refused here like
+        # a missing one (as ``revoke_by_person`` does).
+        if grant is None or grant.team_id != self.team_id or grant.status is not GrantStatus.PENDING:
             raise HandDownRefused("That hand-down is not waiting for approval.")
         if self.grant_authority_refusal(person, grant) is not None:
             raise HandDownRefused("Only the target's approver can approve this hand-down.")

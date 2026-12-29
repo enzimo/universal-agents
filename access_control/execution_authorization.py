@@ -12,7 +12,12 @@ owner) and then checks the activation's approval
   or letting a grant expire stops the next run or SSH call. A job runs later
   and unattended, so only access that outlives the task that created it counts
   (task-bound and one-time grants do not). An SSH session is used by its agent
-  inside its task, so the check keeps that task;
+  inside its task, so the check keeps that task. The person is decided as they
+  stand now, read from the team's people copy
+  (``access_control.people_directory``), not as the activation recorded them:
+  a person who was disabled or removed stops the next use, and a demoted
+  administrator's activations lose administrator authority
+  (``_holder_roles_now``);
 - **a person's approval** (managed services, typing into SSH): the approval
   record is the authority for that exact change;
 - **agreement**: honored only while authorization stays off; with it on, the
@@ -38,6 +43,7 @@ from pathlib import Path
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.decisions import AccessService, UNCONFINED_EXECUTION_OPERATION, UNCONFINED_EXECUTION_TOOL_ID
 from access_control.entities import AgentPrincipal, PersonPrincipal
+from access_control.people_directory import PeopleDirectory
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessLevel,
@@ -579,6 +585,7 @@ class ExecutionAccessGuard:
             raise ExecutionAuthorizationDenied("The activation belongs to another team or names no person.")
         try:
             self._catalog()  # decisions use the current catalog
+            person_roles = self._holder_roles_now(activation, team_id)
             return self.access.decide(
                 agent=AgentPrincipal(
                     holder.agent_id,
@@ -587,7 +594,7 @@ class ExecutionAccessGuard:
                     team_id,
                     work_id=task_id,
                 ),
-                person=PersonPrincipal(holder.person_id, team_id, holder.person_roles),
+                person=PersonPrincipal(holder.person_id, team_id, person_roles),
                 resolution=resolution,
                 task_id=task_id,
                 consume=False,  # a re-check never uses up a one-time grant
@@ -603,6 +610,46 @@ class ExecutionAccessGuard:
                 activation.resource_id,
             )
             raise ExecutionAuthorizationDenied("The access check could not run, so the use was refused.") from exc
+
+    def _holder_roles_now(self, activation: ActivationRecordV2, team_id: str) -> tuple[str, ...]:
+        """The roles the activation's person holds now; refuses when they are no longer an active team member.
+
+        An activation records its person's roles when it was made. Deciding
+        with those let a demoted administrator's jobs keep administrator
+        authority, and a disabled or removed person's jobs keep running: the
+        same fault ``access_control.people_directory`` describes for schedules
+        before the people copy existed. So the person is read from that copy at
+        every re-check. An activation recorded with no roles (an unvouched run)
+        keeps none, so a re-check never gives more than the activation had.
+
+        Until the gateway has recorded the team's people once, the copy says
+        nothing about anyone. Then the recorded roles are used and a warning is
+        logged, so an instance that has not synced yet keeps running its jobs.
+        """
+
+        assert self.access is not None
+        holder = activation.holder
+        assert holder.person_id is not None  # _decide_for_holder refused an activation that names no person
+        person = PeopleDirectory(self.access.store, team_id).person(holder.person_id)
+        if person.standing is None:
+            if person.synced:
+                raise ExecutionAuthorizationDenied(
+                    "The person this activation works for is no longer in the team, so it cannot be used."
+                )
+            logger.warning(
+                "The team's people have not been recorded yet, so an execution access re-check used the roles "
+                "its activation recorded. event=execution_holder_standing_unknown activation_id=%s "
+                "resource_id=%s team_id=%s",
+                activation.activation_id,
+                activation.resource_id,
+                team_id,
+            )
+            return holder.person_roles
+        if not person.active:
+            raise ExecutionAuthorizationDenied(
+                f"The person this activation works for is not active ({person.describe()}), so it cannot be used."
+            )
+        return tuple(person.roles) if holder.person_roles else ()
 
     def _catalog(self) -> ToolCatalog:
         assert self.access is not None and self.catalogs is not None
