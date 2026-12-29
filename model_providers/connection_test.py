@@ -12,6 +12,13 @@ an endpoint that cannot route tool calls fails here, not in the first real
 task), or one embedding. Errors never contain the key: every message passes
 through ``_without_key`` before it leaves this module.
 
+The key stays with the address it was typed for. Every header of the request
+(the key among them) is one urllib sends with the first request only, so a
+redirect never carries it to another address, and an answer that came from
+another address is refused instead of counted (``RedirectedElsewhere``): a
+key saved "after a live test" was otherwise tested against whatever the
+redirect led to.
+
 People type an OpenAI-compatible address with or without its ``/v1`` part
 (the endpoint table shows only the host, so nothing tells them which).
 ``check_endpoint_address`` therefore tries the other form when the first one
@@ -23,6 +30,7 @@ and are tested as given.
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 from dataclasses import dataclass, replace
@@ -70,10 +78,21 @@ API_VERSION_PATH = "/v1"
 # Statuses that mean "nothing that takes model requests lives at this path".
 PATH_PROBLEM_STATUS_CODES = frozenset({404, 405})
 KEY_REJECTED_STATUS_CODES = frozenset({401, 403})
+# What ``json.loads`` raises for text it cannot read: not JSON, or JSON nested deeper than the parser goes.
+_UNREADABLE_JSON = (json.JSONDecodeError, RecursionError)
+_REDIRECT_TARGET_MAX_CHARS = 200
 
 
 class NotAModelAnswer(ValueError):
     """The address answered, but not like a model API (for example with a web page)."""
+
+
+class RedirectedElsewhere(ValueError):
+    """The answer came from another address than the one the request was sent to; ``target`` names it."""
+
+    def __init__(self, target: str) -> None:
+        super().__init__(f"The request was redirected to {target}.")
+        self.target = target
 
 
 class ConnectionPurpose(StrEnum):
@@ -117,6 +136,8 @@ class ConnectionTestResult:
     # The address the request went to (never with a key) and how long the answer took.
     url: str = ""
     elapsed_seconds: float | None = None
+    # The address the endpoint redirected to (never with a query), when it answered with a redirect.
+    redirected_to: str = ""
 
     @property
     def key_rejected(self) -> bool:
@@ -210,6 +231,11 @@ def failure_explanation(outcome: AddressTestResult) -> str:
 
     result = outcome.result
     tried = " and ".join(outcome.tried)
+    if result.redirected_to:
+        return (
+            f"The address redirects to {result.redirected_to}. The key is sent only to the address you enter, so "
+            "if that is the right service, enter its address instead (for example with https:// in place of http://)."
+        )
     if result.key_rejected:
         return "The provider refused the key. Check that you copied the whole key and that it is still active."
     if result.may_be_wrong_path:
@@ -279,10 +305,31 @@ def _provider_call_result(
                 "address and network access; a slow model may need a longer llm.request_timeout_seconds."
             ),
         )
+    except RedirectedElsewhere as exc:
+        target = _without_key(exc.target, key)
+        return ConnectionTestResult(
+            ok=False,
+            message=(
+                f"{label} redirected the request to {target}, so the test stopped: the key is sent only to the "
+                "address that was entered."
+            ),
+            redirected_to=target,
+        )
     except NotAModelAnswer as exc:
         return ConnectionTestResult(ok=False, message=_without_key(str(exc), key), not_a_model_answer=True)
     except ValueError as exc:
         return ConnectionTestResult(ok=False, message=_without_key(str(exc), key))
+    except http.client.InvalidURL as exc:
+        return ConnectionTestResult(
+            ok=False, message=_without_key(f"The endpoint address cannot be used: {_short(exc)}", key)
+        )
+    except http.client.HTTPException as exc:
+        # A status line that is not HTTP, an oversized header, an answer cut short: these are not OSError, so
+        # urllib passes them on as they are (it wraps only OSError in URLError).
+        return ConnectionTestResult(
+            ok=False,
+            message=_without_key(f"{label} did not answer like an HTTP service: {_short(exc)}", key),
+        )
     except OSError as exc:
         return ConnectionTestResult(
             ok=False, message=_without_key(f"Connection to {_in_sentence(label)} failed: {exc}", key)
@@ -383,7 +430,11 @@ def _call_chat_completions(request: ConnectionTestRequest) -> dict[str, object]:
 
 
 def _model_answer(payload: dict[str, object], kind: EndpointKind) -> dict[str, object]:
-    """Refuse an answer that is not JSON (a web page at the wrong path answers 200 too)."""
+    """Refuse an answer that is not JSON (a web page at the wrong path answers 200 too).
+
+    Every provider's answer passes through here: a proxy's sign-in page answers
+    a well-known provider's address with HTTP 200 as readily as a wrong path does.
+    """
 
     if "_raw_text" in payload:
         raise NotAModelAnswer(f"{_label(kind)} answered with something that is not a model response, such as a web page.")
@@ -391,20 +442,30 @@ def _model_answer(payload: dict[str, object], kind: EndpointKind) -> dict[str, o
 
 
 def _call_anthropic(request: ConnectionTestRequest) -> dict[str, object]:
-    return post_json(
-        _with_suffix(request.base_url, "/messages"),
-        {"Content-Type": "application/json", "x-api-key": request.key, "anthropic-version": "2023-06-01"},
-        {"model": request.model, "max_tokens": 10, "messages": [{"role": "user", "content": CONNECTION_TEST_PROMPT}]},
-        timeout_seconds=request.timeout_seconds,
+    return _model_answer(
+        post_json(
+            _with_suffix(request.base_url, "/messages"),
+            {"Content-Type": "application/json", "x-api-key": request.key, "anthropic-version": "2023-06-01"},
+            {
+                "model": request.model,
+                "max_tokens": 10,
+                "messages": [{"role": "user", "content": CONNECTION_TEST_PROMPT}],
+            },
+            timeout_seconds=request.timeout_seconds,
+        ),
+        request.kind,
     )
 
 
 def _call_gemini(request: ConnectionTestRequest) -> dict[str, object]:
-    return post_json(
-        _gemini_generate_content_url(request.base_url, request.key, request.model),
-        {"Content-Type": "application/json"},
-        {"contents": [{"parts": [{"text": CONNECTION_TEST_PROMPT}]}], "generationConfig": {"maxOutputTokens": 10}},
-        timeout_seconds=request.timeout_seconds,
+    return _model_answer(
+        post_json(
+            _gemini_generate_content_url(request.base_url, request.key, request.model),
+            {"Content-Type": "application/json"},
+            {"contents": [{"parts": [{"text": CONNECTION_TEST_PROMPT}]}], "generationConfig": {"maxOutputTokens": 10}},
+            timeout_seconds=request.timeout_seconds,
+        ),
+        request.kind,
     )
 
 
@@ -441,14 +502,12 @@ def post_json(
 ) -> dict[str, object]:
     """POST JSON and return the answer as a mapping (raw text under ``_raw_text``)."""
 
-    http_request = urllib_request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-    with urllib_request.urlopen(http_request, timeout=timeout_seconds) as response:
-        body = response.read(CONNECTION_TEST_MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+    body = _post(url, headers, payload, timeout_seconds=timeout_seconds)
     if not body:
         return {}
     try:
         parsed = json.loads(body)
-    except json.JSONDecodeError:
+    except _UNREADABLE_JSON:
         return {"_raw_text": body[:CONNECTION_TEST_MAX_ERROR_CHARS]}
     return parsed if isinstance(parsed, dict) else {"_raw_text": body[:CONNECTION_TEST_MAX_ERROR_CHARS]}
 
@@ -463,10 +522,44 @@ def post_responses_stream(
 ) -> dict[str, object]:
     """POST a streaming Responses request and return the completed response."""
 
-    http_request = urllib_request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-    with urllib_request.urlopen(http_request, timeout=timeout_seconds) as response:
-        body = response.read(CONNECTION_TEST_MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+    body = _post(url, headers, payload, timeout_seconds=timeout_seconds)
     return parse_responses_event_stream(body, provider_label=provider_label)
+
+
+def _post(url: str, headers: dict[str, str], payload: dict[str, object], *, timeout_seconds: float) -> str:
+    """POST ``payload`` and return the first part of the answer's text (module docstring: the key stays put).
+
+    ``add_unredirected_header`` is urllib's own way to keep a header off a
+    redirected request: it follows a 301, 302 or 303 answer to a POST with a
+    GET that copies every ordinary header, ``Authorization`` and ``x-api-key``
+    included, to whatever address the answer names. That GET still happens,
+    without the headers; its answer is refused here.
+    """
+
+    http_request = urllib_request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST")
+    for name, value in headers.items():
+        http_request.add_unredirected_header(name, value)
+    with urllib_request.urlopen(http_request, timeout=timeout_seconds) as response:
+        answered_from = getattr(response, "url", None)
+        if isinstance(answered_from, str) and answered_from != http_request.full_url:
+            raise RedirectedElsewhere(_address_without_query(answered_from))
+        body: str = response.read(CONNECTION_TEST_MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+    return body
+
+
+def _address_without_query(url: str) -> str:
+    """Scheme, host, port and path of ``url``: enough to name it, without a query that may hold a secret."""
+
+    try:
+        parts = urllib_parse.urlsplit(url)
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port is not None else ""
+    except ValueError:
+        return "another address"
+    if not host:
+        return "another address"
+    shown_host = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{shown_host}{port}{parts.path}"[:_REDIRECT_TARGET_MAX_CHARS]
 
 
 def parse_responses_event_stream(body: str, *, provider_label: str) -> dict[str, object]:
@@ -483,7 +576,7 @@ def parse_responses_event_stream(body: str, *, provider_label: str) -> dict[str,
             continue
         try:
             event = json.loads(data)
-        except json.JSONDecodeError as exc:
+        except _UNREADABLE_JSON as exc:
             raise ValueError(f"{provider_label} returned an event stream that is not valid JSON.") from exc
         if not isinstance(event, dict):
             continue
@@ -546,7 +639,7 @@ def read_provider_error(exc: urllib_error.HTTPError) -> str:
 
     try:
         body = exc.read(CONNECTION_TEST_MAX_RESPONSE_BYTES).decode("utf-8", errors="replace").strip()
-    except OSError:
+    except (OSError, http.client.HTTPException):  # the error body was cut short
         body = ""
     finally:
         close = getattr(exc, "close", None)
@@ -559,7 +652,7 @@ def read_provider_error(exc: urllib_error.HTTPError) -> str:
         return str(exc.reason)[:CONNECTION_TEST_MAX_ERROR_CHARS]
     try:
         payload = json.loads(body)
-    except json.JSONDecodeError:
+    except _UNREADABLE_JSON:
         return body[:CONNECTION_TEST_MAX_ERROR_CHARS]
     if not isinstance(payload, dict):
         return body[:CONNECTION_TEST_MAX_ERROR_CHARS]
@@ -645,6 +738,12 @@ def _in_sentence(label: str) -> str:
     return "the" + label[3:] if label.startswith("The ") else label
 
 
+def _short(exc: BaseException) -> str:
+    """An exception's own words, shortened: a peer chooses them (a status line, a path)."""
+
+    return str(exc).strip()[:CONNECTION_TEST_MAX_ERROR_CHARS]
+
+
 def _without_key(message: str, key: str) -> str:
     if not key:
         return message
@@ -661,6 +760,7 @@ __all__ = [
     "ConnectionPurpose",
     "ConnectionTestRequest",
     "ConnectionTestResult",
+    "RedirectedElsewhere",
     "call_endpoint",
     "chat_completions_url",
     "extract_sample",
