@@ -29,10 +29,10 @@ use crate::storage::{
     REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RetentionTable,
     RootDelegationSummary, SqlActionAggregation, SqlDialect, SqlFailoverPair, SqlSpanCounts,
     SqlToolDenialOpRow, SqlToolErrorKindRow, SqlToolOutcomeRow, SqlUsageAggregation,
-    SqlUsageGroupRow, SqliteDiagnostics, StorageError, TableRowCounts, TelemetryQueryFilter,
-    TelemetryVisibilityFilter, TraceStamp, TraceStampLookup, UsageGroupBy,
-    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, parse_span_json_fields,
-    plan_retroactive_update, reconstruct_activity_event,
+    SqlUsageGroupRow, SqliteDiagnostics, StorageError, TURN_CACHE_READS_KNOWN_SQL,
+    TURN_INPUT_TOKENS_SQL, TableRowCounts, TelemetryQueryFilter, TelemetryVisibilityFilter,
+    TraceStamp, TraceStampLookup, UsageGroupBy, aggregate_root_delegations, canonical_schema_sql,
+    decide_span_stamp, parse_span_json_fields, plan_retroactive_update, reconstruct_activity_event,
 };
 use rusqlite::backup::Backup;
 use rusqlite::types::Value as SqlValue;
@@ -1949,7 +1949,7 @@ impl SqliteStore {
                             COALESCE(SUM(CASE WHEN usage_status = 'observed' THEN 1 ELSE 0 END), 0),
                             COALESCE(SUM(CASE WHEN usage_status = 'partial' THEN 1 ELSE 0 END), 0),
                             COALESCE(SUM(CASE WHEN usage_status = 'missing' THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(COALESCE(input_tokens, 0)), 0),
+                            COALESCE(SUM({TURN_INPUT_TOKENS_SQL}), 0),
                             COALESCE(SUM(COALESCE(output_tokens, 0)), 0),
                             COALESCE(SUM(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))), 0),
                             COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
@@ -1962,7 +1962,8 @@ impl SqliteStore {
                             COALESCE(SUM(COALESCE(tool_call_count, 0)), 0),
                             COALESCE(SUM(COALESCE(cycle_count, 0)), 0),
                             COALESCE(SUM(CASE WHEN cycle_count IS NOT NULL THEN 1 ELSE 0 END), 0),
-                            MAX(latency_ms)
+                            MAX(latency_ms),
+                            COALESCE(SUM(CASE WHEN {TURN_CACHE_READS_KNOWN_SQL} THEN {TURN_INPUT_TOKENS_SQL} ELSE 0 END), 0)
                      FROM telemetry_turns{where_clause}
                      GROUP BY gkey"
                 );
@@ -1991,6 +1992,7 @@ impl SqliteStore {
                             cycle_sum: row.get(18)?,
                             cycle_samples: row.get::<_, i64>(19)?.max(0) as u64,
                             latency_max_ms: row.get(20)?,
+                            cache_measured_input_tokens: row.get(21)?,
                         })
                     })
                     .map_err(map_sql_err)?

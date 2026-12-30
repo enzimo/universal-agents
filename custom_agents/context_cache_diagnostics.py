@@ -1287,7 +1287,6 @@ def compute_cache_cost_telemetry(
     model_id: Optional[str],
     input_tokens: Optional[int],
     output_tokens: Optional[int],
-    total_tokens: Optional[int],
     cache_read_tokens: Optional[int],
     cache_write_tokens: Optional[int],
     cache_ttl: Optional[str] = None,
@@ -1299,35 +1298,24 @@ def compute_cache_cost_telemetry(
 ) -> dict[str, Any]:
     """Compute cached vs uncached-equivalent token and USD telemetry for one turn.
 
-    Uses Strands' numeric inclusive/exclusive check
-    (``input_tokens + output_tokens == total_tokens``) rather than provider-name
-    heuristics, and reads offline pricing from LiteLLM's bundled cost table so
-    unknown models degrade cleanly to ``None`` USD fields with zero network I/O.
+    ``input_tokens`` includes cached tokens, as ``extract_strands_turn_usage``
+    records it. When the provider reported no cache reads, the figures that need
+    them are ``None`` rather than a miss. Pricing comes offline from LiteLLM's
+    bundled cost table, so unknown models degrade cleanly to ``None`` USD fields
+    with zero network I/O.
     """
 
-    in_tok = _opt_nonneg_int(input_tokens) or 0
+    effective_input = _opt_nonneg_int(input_tokens)
     out_tok = _opt_nonneg_int(output_tokens) or 0
-    tot_tok = _opt_nonneg_int(total_tokens)
-    cache_read = _opt_nonneg_int(cache_read_tokens) or 0
+    cache_read = _opt_nonneg_int(cache_read_tokens)
     cache_write = _opt_nonneg_int(cache_write_tokens) or 0
 
-    has_usage = any(
-        val is not None
-        for val in (input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens)
-    )
-    if not has_usage:
-        uncached_input: Optional[int] = None
-        effective_input: Optional[int] = None
-        cache_hit_ratio: Optional[float] = None
-    else:
-        if tot_tok is not None and (in_tok + out_tok) == tot_tok:
-            uncached_input = max(in_tok - cache_read - cache_write, 0)
-        else:
-            uncached_input = in_tok
-        effective_input = uncached_input + cache_read + cache_write
-        cache_hit_ratio = (
-            round(cache_read / effective_input, 4) if effective_input > 0 else 0.0
-        )
+    uncached_input: Optional[int] = None
+    cache_hit_ratio: Optional[float] = None
+    if effective_input is not None and cache_read is not None:
+        uncached_input = max(effective_input - cache_read - cache_write, 0)
+        if effective_input > 0:
+            cache_hit_ratio = round(cache_read / effective_input, 4)
 
     pricing = _lookup_model_pricing(
         provider=provider,
@@ -1341,7 +1329,10 @@ def compute_cache_cost_telemetry(
     uncached_equivalent_cost_usd: Optional[float] = None
     estimated_cache_savings_usd: Optional[float] = None
 
-    if has_usage and input_rate is not None and output_rate is not None and uncached_input is not None and effective_input is not None:
+    if input_rate is not None and output_rate is not None and effective_input is not None:
+        uncached_cost = effective_input * input_rate + out_tok * output_rate
+        uncached_equivalent_cost_usd = round(uncached_cost, 8)
+    if uncached_equivalent_cost_usd is not None and uncached_input is not None:
         cache_read_rate = (
             _opt_float(pricing.get("cache_read_input_token_cost")) if pricing else None
         )
@@ -1372,9 +1363,7 @@ def compute_cache_cost_telemetry(
             + cache_write * cache_write_rate
             + out_tok * output_rate
         )
-        uncached_cost = effective_input * input_rate + out_tok * output_rate
         cached_cost_usd = round(cached_cost, 8)
-        uncached_equivalent_cost_usd = round(uncached_cost, 8)
         estimated_cache_savings_usd = round(uncached_cost - cached_cost, 8)
 
     result: dict[str, Any] = {

@@ -187,6 +187,23 @@ impl UsageGroupBy {
     }
 }
 
+/// A turn's input tokens including cached ones (SQLite and PostgreSQL).
+///
+/// Turns are recorded that way now, but older Anthropic and Bedrock rows hold only the
+/// uncached part. Providers always count cached tokens in the total, so a total that needs
+/// them on top of input and output identifies such a row exactly; cached tokens above the
+/// input count identify it when the total is missing. Rows recorded now pass unchanged.
+pub(crate) const TURN_INPUT_TOKENS_SQL: &str = "(COALESCE(input_tokens, 0) + CASE WHEN \
+     COALESCE(total_tokens, 0) = COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
+     + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) \
+     OR COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) > COALESCE(input_tokens, 0) \
+     THEN COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) ELSE 0 END)";
+
+/// Whether a turn's cache reads are known. Older Anthropic and Gemini rows left out a zero
+/// (see `extract_strands_turn_usage`); for other providers a missing count is unknown.
+pub(crate) const TURN_CACHE_READS_KNOWN_SQL: &str =
+    "(cache_read_tokens IS NOT NULL OR LOWER(provider) IN ('anthropic', 'gemini'))";
+
 /// One exact SQL-aggregated usage group row (C94).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SqlUsageGroupRow {
@@ -211,6 +228,8 @@ pub struct SqlUsageGroupRow {
     pub cycle_sum: i64,
     pub cycle_samples: u64,
     pub latency_max_ms: Option<i64>,
+    /// Input tokens of the turns whose cache reads are known.
+    pub cache_measured_input_tokens: i64,
 }
 
 /// Exact failover transition count from SQL.

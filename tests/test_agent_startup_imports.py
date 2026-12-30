@@ -60,7 +60,7 @@ for provider, model_id, extra in (
                        litellm_api_mode=extra.get("litellm_api_mode", "chat_completions"))
     built.append(type(model).__name__)
 cost = compute_cache_cost_telemetry(
-    provider="openai", model_id="gpt-4o", input_tokens=1000, output_tokens=10, total_tokens=1010,
+    provider="openai", model_id="gpt-4o", input_tokens=1000, output_tokens=10,
     cache_read_tokens=0, cache_write_tokens=0)
 print(json.dumps({**loaded(), "built": len(built), "priced": any(k.endswith("_usd") and v for k, v in cost.items())}))
 """

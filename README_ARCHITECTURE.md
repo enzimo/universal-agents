@@ -10951,12 +10951,23 @@ direct database connections or widening trust boundaries:
   - `compute_cache_cost_telemetry` extends turn telemetry in
     `custom_agents/sdk/strands/turn.py` (`event=prompt_cache_turn_telemetry`
     and `TelemetryTurnRecord.metadata["prompt_cache"]` / `["context_manifest"]`)
-    using Strands' numeric inclusive/exclusive check
-    (`input_tokens + output_tokens == total_tokens`) over LiteLLM's offline
-    bundled price table (zero network fetches; USD fields degrade to `None`
-    when pricing is unavailable) to report `effective_input_tokens`,
-    `cache_hit_ratio`, `cached_cost_usd`, `uncached_equivalent_cost_usd`,
-    `estimated_cache_savings_usd`, and the `stable_boundary` estimate.
+    using LiteLLM's offline bundled price table (zero network fetches; USD
+    fields degrade to `None` when pricing is unavailable) to report
+    `effective_input_tokens`, `cache_hit_ratio`, `cached_cost_usd`,
+    `uncached_equivalent_cost_usd`, `estimated_cache_savings_usd`, and the
+    `stable_boundary` estimate.
+  - **One meaning for input tokens:** providers disagree on whether the input
+    count includes cached tokens (OpenAI, xAI, Gemini and LiteLLM: yes;
+    Anthropic and Bedrock: no). `extract_strands_turn_usage` converts every
+    turn when it is recorded, so `input_tokens` always includes cache reads and
+    writes and a hit ratio is `cache_read_tokens / input_tokens`. It tells the
+    two apart by the total, which always includes cached tokens, not by
+    provider name. Strands leaves out a zero cache read for Anthropic and
+    Gemini, so those are recorded as 0; for other providers a missing count
+    stays unknown (`None`) and is left out of ratios instead of counting as a
+    miss. Rows stored before this conversion keep their values: usage reports
+    apply the same rule in SQL (`TURN_INPUT_TOKENS_SQL`), so no upgrade step is
+    needed, and `cache_measured_input_tokens` says how much input a ratio covers.
 - **Plugin-declared volatility and deterministic domain-grouped memory (`custom_agents/memory_plugins/`):**
   `BaseHydrationPlugin` declares `volatility: Literal["stable", "turn"] = "turn"`,
   propagated through `MemoryHydrationSection` and `ContextSection`. Unknown or

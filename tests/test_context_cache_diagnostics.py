@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import importlib
 import json
 import logging
 from pathlib import Path
@@ -39,6 +40,7 @@ from custom_agents.prompt_caching import (
     PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY,
     clear_rejected_extended_ttl_routes,
 )
+from custom_agents.telemetry_capture import extract_strands_turn_usage
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
@@ -648,7 +650,7 @@ def test_middleware_ttl_fallback_and_concurrent_lane_isolation(caplog):
     assert "cache_config" not in shared_model.config
 
 
-def test_compute_cache_cost_telemetry_handles_exclusive_inclusive_unknown_and_stable_boundary():
+def test_compute_cache_cost_telemetry_handles_reads_writes_unknown_and_stable_boundary():
     price_table = {
         "claude-sonnet-4-5-20250929": {
             "input_cost_per_token": 3e-06,
@@ -664,13 +666,12 @@ def test_compute_cache_cost_telemetry_handles_exclusive_inclusive_unknown_and_st
         },
     }
 
-    # 1. Exclusive inputTokens (Anthropic/Bedrock): input(100) + output(50) != total(1250)
+    # 1. Cache reads and writes (Anthropic): input(1200) = uncached(100) + read(900) + write(200)
     excl = compute_cache_cost_telemetry(
         provider="anthropic",
         model_id="claude-sonnet-4-5-20250929",
-        input_tokens=100,
+        input_tokens=1200,
         output_tokens=50,
-        total_tokens=1250,
         cache_read_tokens=900,
         cache_write_tokens=200,
         cache_ttl="5m",
@@ -697,9 +698,8 @@ def test_compute_cache_cost_telemetry_handles_exclusive_inclusive_unknown_and_st
     single_1h = compute_cache_cost_telemetry(
         provider="anthropic",
         model_id="claude-sonnet-4-5-20250929",
-        input_tokens=100,
+        input_tokens=1100,
         output_tokens=50,
-        total_tokens=1150,
         cache_read_tokens=1000,
         cache_write_tokens=0,
         cache_ttl="1h",
@@ -711,13 +711,12 @@ def test_compute_cache_cost_telemetry_handles_exclusive_inclusive_unknown_and_st
     )
     assert single_1h["stable_boundary"]["estimated_net_delta_vs_end_of_message_tokens"] == -2400.0
 
-    # 3. Inclusive inputTokens (OpenAI/LiteLLM): input(1000) + output(50) == total(1050)
+    # 3. Cache reads only (OpenAI/LiteLLM)
     incl = compute_cache_cost_telemetry(
         provider="openai",
         model_id="gpt-4o",
         input_tokens=1000,
         output_tokens=50,
-        total_tokens=1050,
         cache_read_tokens=800,
         cache_write_tokens=0,
         model_cost_map=price_table,
@@ -733,7 +732,6 @@ def test_compute_cache_cost_telemetry_handles_exclusive_inclusive_unknown_and_st
         model_id="my-private-model-v99",
         input_tokens=500,
         output_tokens=100,
-        total_tokens=600,
         cache_read_tokens=250,
         cache_write_tokens=0,
         model_cost_map=price_table,
@@ -743,6 +741,125 @@ def test_compute_cache_cost_telemetry_handles_exclusive_inclusive_unknown_and_st
     assert unknown["cached_cost_usd"] is None
     assert unknown["uncached_equivalent_cost_usd"] is None
     assert unknown["estimated_cache_savings_usd"] is None
+
+    # 5. Cache reads the provider did not report are unknown, not a miss; a reported zero is a miss.
+    for cache_read, ratio, savings in ((None, None, None), (0, 0.0, 0.0)):
+        result = compute_cache_cost_telemetry(
+            provider="openai",
+            model_id="gpt-4o",
+            input_tokens=1000,
+            output_tokens=50,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=None,
+            model_cost_map=price_table,
+        )
+        assert result["cache_hit_ratio"] == ratio
+        assert result["estimated_cache_savings_usd"] == savings
+        assert result["uncached_equivalent_cost_usd"] == pytest.approx(0.003)
+
+
+def _anthropic_usage(cache_read: int, cache_write: int) -> dict[str, Any]:
+    from strands.models.anthropic import _format_usage
+
+    return dict(
+        _format_usage(
+            {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_read_input_tokens": cache_read,
+                "cache_creation_input_tokens": cache_write,
+            }
+        )
+    )
+
+
+def _chunk_usage(module: str, model_class: str, method: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Usage as Strands' own provider model converts it."""
+    model = object.__new__(getattr(importlib.import_module(module), model_class))
+    chunk = getattr(model, method)({"chunk_type": "metadata", "data": SimpleNamespace(**data)})
+    return dict(chunk["metadata"]["usage"])
+
+
+def _openai_usage(cached: int | None, *, total: int = 1050) -> dict[str, Any]:
+    details = None if cached is None else SimpleNamespace(cached_tokens=cached)
+    data = {"prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": total, "prompt_tokens_details": details}
+    return _chunk_usage("strands.models.litellm", "LiteLLMModel", "format_chunk", data)
+
+
+def _responses_usage(cached: int) -> dict[str, Any]:
+    data = {
+        "input_tokens": 1000,
+        "output_tokens": 50,
+        "total_tokens": 1050,
+        "input_tokens_details": SimpleNamespace(cached_tokens=cached),
+    }
+    return _chunk_usage("strands.models.openai_responses", "OpenAIResponsesModel", "_format_chunk", data)
+
+
+def _gemini_usage(cached: int) -> dict[str, Any]:
+    data = {
+        "prompt_token_count": 1000,
+        "tool_use_prompt_token_count": 0,
+        "candidates_token_count": 50,
+        "thoughts_token_count": 0,
+        "total_token_count": 1050,
+        "cached_content_token_count": cached,
+    }
+    return _chunk_usage("strands.models.gemini", "GeminiModel", "_format_chunk", data)
+
+
+@pytest.mark.parametrize(
+    ("provider", "make_usage", "input_tokens", "cache_read", "ratio"),
+    [
+        ("anthropic", lambda: _anthropic_usage(900, 0), 1000, 900, 0.9),
+        ("anthropic", lambda: _anthropic_usage(900, 200), 1200, 900, 0.75),
+        ("Anthropic", lambda: _anthropic_usage(0, 200), 300, 0, 0.0),
+        ("anthropic", lambda: _anthropic_usage(0, 0), 100, 0, 0.0),
+        # Bedrock passes the Converse API's usage through.
+        (
+            "bedrock",
+            lambda: {
+                "inputTokens": 100,
+                "outputTokens": 50,
+                "totalTokens": 1050,
+                "cacheReadInputTokens": 900,
+                "cacheWriteInputTokens": 0,
+            },
+            1000,
+            900,
+            0.9,
+        ),
+        ("gemini", lambda: _gemini_usage(900), 1000, 900, 0.9),
+        ("gemini", lambda: _gemini_usage(0), 1000, 0, 0.0),
+        ("openai", lambda: _responses_usage(900), 1000, 900, 0.9),
+        ("openai-codex", lambda: _responses_usage(0), 1000, 0, 0.0),
+        ("litellm", lambda: _openai_usage(900), 1000, 900, 0.9),
+        ("litellm", lambda: _openai_usage(None), 1000, None, None),
+        # Totals that also hold separately reported reasoning, or are missing, say nothing about caching.
+        ("litellm", lambda: _openai_usage(900, total=1250), 1000, 900, 0.9),
+        ("litellm", lambda: _openai_usage(900, total=0), 1000, 900, 0.9),
+    ],
+)
+def test_recorded_usage_has_one_meaning_for_every_provider(provider, make_usage, input_tokens, cache_read, ratio):
+    metrics = SimpleNamespace(accumulated_usage=make_usage(), accumulated_metrics={}, cycle_count=1, tool_metrics={})
+    usage = extract_strands_turn_usage(SimpleNamespace(metrics=metrics), provider=provider)
+    assert usage["input_tokens"] == input_tokens
+    assert usage["cache_read_tokens"] == cache_read
+    cost = compute_cache_cost_telemetry(
+        provider=provider,
+        model_id="any",
+        input_tokens=usage["input_tokens"],
+        output_tokens=usage["output_tokens"],
+        cache_read_tokens=usage["cache_read_tokens"],
+        cache_write_tokens=usage["cache_write_tokens"],
+    )
+    assert cost["cache_hit_ratio"] == ratio
+
+
+def test_cache_reads_stay_unknown_without_usage():
+    usage = extract_strands_turn_usage(None, provider="anthropic")
+    assert usage["input_tokens"] is None
+    assert usage["cache_read_tokens"] is None
 
 
 def test_build_context_manifest_and_log_with_degraded_sections(caplog):
@@ -884,6 +1001,8 @@ def test_turn_telemetry_attaches_cache_cost_and_manifest_metadata_without_privat
 
     assert len(emitted) == 1
     record = emitted[0]
+    # The stored row includes the 1000 cached tokens Anthropic reports beside its 500 input tokens.
+    assert (record["input_tokens"], record["output_tokens"], record["total_tokens"]) == (1500, 100, 1600)
     prompt_cache_meta = record["metadata"]["prompt_cache"]
     assert prompt_cache_meta["effective_input_tokens"] == 1500
     assert prompt_cache_meta["cache_hit_ratio"] == pytest.approx(1000 / 1500, abs=1e-4)
