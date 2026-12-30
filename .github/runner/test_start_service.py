@@ -66,6 +66,13 @@ class ServiceTests(unittest.TestCase):
             ["-c", start_service.NATS_CONFIG_IN_CONTAINER, "--jetstream"],
         )
 
+    def test_postgres_keeps_its_data_in_memory(self):
+        with patch.object(start_service, "docker", return_value=self.result(stdout="id")) as docker:
+            start_service.start("postgres")
+        args = list(docker.call_args.args)
+        self.assertEqual(args[args.index("--tmpfs") + 1], "/var/lib/postgresql:size=2g")
+        self.assertLess(args.index("--tmpfs"), args.index("postgres:18-alpine"))
+
     def test_port_race_retries_after_removing_only_owned_failed_container(self):
         replies = [
             self.result(1, stderr="address already in use"),

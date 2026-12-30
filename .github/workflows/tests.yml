@@ -454,7 +454,10 @@ jobs:
         # Every test marked postgres: the Postgres variants of the storage,
         # runtime recovery, snapshot and schedule-worker transaction tests,
         # and the knowledge store and curation tests.
-        run: python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+        run: >-
+          .github/runner/with_memory_tmp.sh 2g
+          python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+          -o tmp_path_retention_policy=failed
       - name: Verify all PostgreSQL test steps succeeded
         id: verify-postgres-tests
         if: "!cancelled() && steps.wait-postgres.outcome == 'success'"

@@ -38,7 +38,7 @@ def nats_image_args(config):
 
 
 def postgres_image_args(ssl_dir=None):
-    """Build Postgres 16 container args, optionally enabling TLS via a read-only SSL mount."""
+    """Build the PostgreSQL container args, optionally enabling TLS via a read-only SSL mount."""
     args = []
     if ssl_dir is not None:
         resolved = Path(ssl_dir).resolve()
@@ -53,6 +53,10 @@ def postgres_image_args(ssl_dir=None):
         )
     args.extend(
         [
+            # In memory: the data is thrown away with the job, and writing it to
+            # the runners' hard drive made the PostgreSQL tests four times slower.
+            "--tmpfs",
+            "/var/lib/postgresql:size=2g",
             "--env",
             "POSTGRES_DB=ua_live_tests",
             "--env",
