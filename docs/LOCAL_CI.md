@@ -47,6 +47,12 @@ gate step prints all three outcomes and fails the job if any did not succeed.
 Within the pytest step itself, `-x` stops at the first failure and `--durations=20`
 reports the slowest tests so a later job timeout cannot hide a failure.
 
+Jobs that need the development environment install it with
+`scripts/install_ci_python.py`, which uses uv with the same lock files and
+required hashes as pip. uv's cache is deleted after each install: it contains
+links, which the runner's cache rules reject. Only the runtime-install jobs still
+use pip, to check that an ordinary pip install of the runtime lock works.
+
 Pytest gives each RTK subprocess an in-memory usage-statistics database through
 `RTK_DB_PATH=:memory:`. This keeps SQLite commits and unrelated usage-history
 locks out of shell execution and cancellation deadlines on a busy build disk.
