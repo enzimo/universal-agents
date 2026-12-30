@@ -111,6 +111,7 @@ from custom_agents.sdk.strands.turn import late_guidance_instruction
 from custom_agents.sdk.strands.turn_tool_stop import (
     TURN_CANCELLED_REASON,
     invoke_with_tool_stop,
+    refuse_unfinished_reply,
     stop_tool_calls,
 )
 from storage.task_runtime_state import TurnStartNotes
@@ -1143,6 +1144,7 @@ async def _call_until_guidance_read(
                 )
             guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
             if not guidance:
+                refuse_unfinished_reply(result, tool_stop, agent.logger)
                 return result
             agent.logger.info(
                 "[%s] Calling the resumed turn's model again because guidance arrived before its decision was "

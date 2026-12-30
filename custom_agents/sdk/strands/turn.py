@@ -24,6 +24,7 @@ from custom_agents._task_runtime_ports import TaskOperationRuntimeHandle
 from custom_agents.sdk.strands.turn_tool_stop import (
     TURN_CANCELLED_REASON,
     invoke_with_tool_stop,
+    refuse_unfinished_reply,
     stop_tool_calls,
 )
 from custom_agents.sdk.strands.paused_tool_calls import call_paused
@@ -3531,6 +3532,7 @@ class LLMTurnExecutor:
                         )
                     if await self._reinvoke_for_late_guidance(turn):
                         continue
+                    refuse_unfinished_reply(turn.result, tool_stop, self.logger)
                     break
                 except Exception as invoke_error:
                     try:

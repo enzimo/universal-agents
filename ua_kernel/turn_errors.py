@@ -21,6 +21,7 @@ Raise ``TurnActionRefused`` only when another attempt would meet the same refusa
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from types import MappingProxyType
 
 
@@ -49,11 +50,15 @@ _REPLY_OUT_OF_ROOM_MESSAGE = (
     "The model ran out of room before its reply was complete, so the reply was not used. "
     "Retry with a smaller request or split it into steps."
 )
-# The Strands stop reasons of a reply the provider ended early. Strands returns
-# these as an ordinary result; only ``max_tokens`` raises by itself
-# (``MaxTokensReachedException``).
+_REPLY_OUTPUT_LIMIT_MESSAGE = (
+    "The model reached its output limit before completing this request. "
+    "Please retry with a smaller request or split it into steps."
+)
+OUTPUT_LIMIT_STOP_REASON = "max_tokens"
+# The Strands stop reasons of a reply the provider ended early.
 UNFINISHED_REPLY_MESSAGES = MappingProxyType({
     "content_filtered": _REPLY_FILTERED_MESSAGE,
+    OUTPUT_LIMIT_STOP_REASON: _REPLY_OUTPUT_LIMIT_MESSAGE,
     "guardrail_intervened": _REPLY_FILTERED_MESSAGE,
     "refusal": _REPLY_FILTERED_MESSAGE,
     "model_context_window_exceeded": _REPLY_OUT_OF_ROOM_MESSAGE,
@@ -63,11 +68,17 @@ UNFINISHED_REPLY_MESSAGES = MappingProxyType({
 class ModelReplyUnfinished(RuntimeError):
     """The provider stopped the model's reply early (``stop_reason``), so what arrived is not an answer.
 
-    ``str(error)`` is the plain statement the requester reads.
+    ``str(error)`` is the plain statement the requester reads. It is also how
+    the model learns in its next turn that its tool calls were cut off: the
+    conversation keeps a failed task's error, while the Strands messages of the
+    failed turn are cleared.
     """
 
-    def __init__(self, stop_reason: str) -> None:
-        super().__init__(UNFINISHED_REPLY_MESSAGES[stop_reason])
+    def __init__(self, stop_reason: str, cut_off_tools: Sequence[str] = ()) -> None:
+        message = UNFINISHED_REPLY_MESSAGES[stop_reason]
+        if cut_off_tools:
+            message += f" These tool calls were cut off and did not run: {', '.join(cut_off_tools)}."
+        super().__init__(message)
         self.stop_reason = stop_reason
 
 
@@ -84,6 +95,7 @@ class PeerQuestionRetryDeferred(RuntimeError):
 
 
 __all__ = [
+    "OUTPUT_LIMIT_STOP_REASON",
     "UNFINISHED_REPLY_MESSAGES",
     "ModelReplyUnfinished",
     "PeerQuestionRetryDeferred",

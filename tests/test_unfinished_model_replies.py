@@ -2,19 +2,24 @@
 
 A small local HTTP server plays the provider, so each test runs UA's real model
 adapters (OpenAI Responses, Chat Completions, LiteLLM), the provider SDKs and
-the Strands loop.
+the the Strands loop. The cases that run Strands' own adapters pin behaviour UA
+relies on; only the ``ua-responses`` ones test UA's code.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
 from collections.abc import Iterator
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import pytest
 from strands import Agent, tool
 from strands.models.openai import OpenAIModel
@@ -23,10 +28,11 @@ from strands.types.exceptions import MaxTokensReachedException
 
 from custom_agents.openai_reasoning_responses_model import OpenAIReasoningResponsesModel
 from custom_agents.reasoning_litellm_model import ReasoningAwareLiteLLMModel
-from custom_agents.turn_failure_runtime import task_runtime_error_message
+from custom_agents.turn_failure_runtime import fail_task_after_turn_error, task_runtime_error_message
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
+from custom_tools.runtime_context import task_work
 from ua_kernel.turn_errors import ModelReplyUnfinished
 
 PARTIAL_TEXT = "The three risks are: first,"
@@ -175,22 +181,17 @@ def _agent(model: Any, saved: list[str]) -> Agent:
 @MODEL_PATHS
 @pytest.mark.parametrize("arguments", [CUT_OFF_ARGUMENTS, FULL_ARGUMENTS], ids=["half-arguments", "full-arguments"])
 @pytest.mark.asyncio
-async def test_a_tool_call_cut_off_by_the_output_limit_does_not_run_and_the_model_is_told(
+async def test_a_tool_call_cut_off_by_the_output_limit_does_not_run(
     provider: _Provider, build_model: Any, reply: Any, arguments: str
 ) -> None:
-    provider.replies = [
-        reply(text="Saving.", arguments=arguments, incomplete="max_output_tokens"),
-        reply(text="I will send a shorter note."),
-    ]
+    provider.replies = [reply(text="Saving.", arguments=arguments, incomplete="max_output_tokens"), reply(text="ok")]
     saved: list[str] = []
     agent = _agent(build_model(provider.base_url), saved)
 
     with pytest.raises(MaxTokensReachedException):
         await agent.invoke_async("Save the note")
 
-    assert saved == []
-    await agent.invoke_async("Go on")
-    assert "save_note's tool use was incomplete due to maximum token limits" in json.dumps(provider.requests[1])
+    assert (saved, len(provider.requests)) == ([], 1)
 
 
 @MODEL_PATHS
@@ -250,7 +251,7 @@ async def test_a_filtered_reply_fails_the_turn_and_says_why(
     sdk = _agent(_ua_responses(provider.base_url), [])
     committed: list[Any] = []
     effects: list[Any] = []
-    executor, _ = build_turn_owner(invoke=sdk.invoke_async, guidance=deque([""]), committed=committed, cleared=effects)
+    executor, _ = build_turn_owner(invoke=sdk.invoke_async, guidance=deque(["", ""]), committed=committed, cleared=effects)
 
     async def no_failover(**_kwargs: Any) -> None:
         return None
@@ -262,6 +263,121 @@ async def test_a_filtered_reply_fails_the_turn_and_says_why(
         await executor.process_llm_interaction(task, MessageHeader(), MessageMeta())
 
     assert (committed, len(provider.requests)) == ([], 1)
-    assert "event=model_reply_unfinished agent_id=independent task_id=filtered-turn stop_reason=content_filtered" in caplog.text
+    assert "event=model_reply_unfinished agent_id=independent task_id=filtered-turn stop_reason=content_filtered" in (
+        caplog.text
+    )
     message = task_runtime_error_message(failure.value, task_id="filtered-turn")
     assert "safety filter stopped the reply" in message and PARTIAL_TEXT not in message
+
+
+@pytest.mark.parametrize("arguments", [None, CUT_OFF_ARGUMENTS], ids=["text", "tool-call"])
+@pytest.mark.asyncio
+async def test_a_reply_that_ends_without_its_final_event_is_a_dropped_connection(
+    provider: _Provider, caplog: pytest.LogCaptureFixture, arguments: str | None
+) -> None:
+    provider.replies = [_responses_reply(text=PARTIAL_TEXT, arguments=arguments)[:-1]]
+    saved: list[str] = []
+
+    with caplog.at_level(logging.WARNING), pytest.raises(httpx2.RemoteProtocolError):
+        await _agent(_ua_responses(provider.base_url), saved).invoke_async("List the risks")
+
+    assert saved == []
+    assert "event=openai_response_no_final_event model_id=gpt-5" in caplog.text
+
+
+def test_the_next_turn_tells_the_model_which_tool_call_was_cut_off(
+    provider: _Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two tasks of one conversation on a real agent, which clears the failed turn's Strands messages."""
+
+    from tests import test_readonly_inspection_subagent as agents
+
+    monkeypatch.setattr(agents, "_ScriptedSubagentModel", lambda _steps: _ua_responses(provider.base_url))
+    cut_off = _responses_reply(text="Saving.", arguments=CUT_OFF_ARGUMENTS, incomplete="max_output_tokens")
+    provider.replies = [
+        json.loads(json.dumps(cut_off).replace("save_note", "file_write")),
+        _responses_reply(text=PARTIAL_TEXT, incomplete="content_filter"),
+    ]
+    agent, _layout = agents._build_real_agent(tmp_path, monkeypatch, agent_type="TeamArchitect")
+    told: list[str] = []
+
+    async def send_error(_agent: Any, _task: Any, _header: Any, _meta: Any, message: str, **_kwargs: Any) -> None:
+        told.append(message)
+
+    monkeypatch.setattr(type(agent), "send_task_error_response", send_error)
+
+    async def run_two_tasks() -> None:
+        for task_id in ("task_1", "task_2"):
+            task = agents._bind_verified_person_task(agent, task_id=task_id, person_id=agents.ALICE)
+            info = agent.task_manager.get_task_info(task_id)
+            info.meta.conversation_id = "conversation"
+            agent.stores.conversation_store.append_turn(
+                conversation_id="conversation", task_id=task_id, followup_to_task_id=None, owner_agent_id=agent.id,
+                requester_name=None, requester_id=None, correlation_id=None, problem_text="Inspect files",
+                owner_named_agent_type="TeamArchitect", requester_type="user_req",
+                owner_canonical_user_id=agents.ALICE,
+            )
+            with task_work(task_id), pytest.raises(ModelReplyUnfinished) as failure:
+                await agent.process_llm_interaction(task, info.header, info.meta)
+            with task_work(task_id):
+                await fail_task_after_turn_error(agent, task_id, info, failure.value)
+
+    asyncio.run(run_two_tasks())
+
+    note = "reached its output limit before completing this request"
+    names = "These tool calls were cut off and did not run: file_write."
+    assert note in told[0] and names in told[0]
+    assert names not in json.dumps(provider.requests[0]) and names in json.dumps(provider.requests[1])
+
+
+@pytest.mark.asyncio
+async def test_a_correction_sent_during_a_filtered_reply_is_still_answered(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import deque
+
+    from custom_agents import task_steering_runtime
+    from custom_agents import worker_steering_hold
+    from custom_tools.tool_stop import ToolStop
+    from tests.test_runtime_owner_boundaries import build_turn_owner
+
+    prompts: list[Any] = []
+    filtered = SimpleNamespace(stop_reason="content_filtered", structured_output=None, state={})
+
+    async def invoke(prompt: Any, **_kwargs: Any) -> Any:
+        prompts.append(prompt)
+        return filtered if len(prompts) == 1 else good
+
+    committed: list[Any] = []
+    executor, good = build_turn_owner(
+        invoke=invoke, guidance=deque(["", "Use the new goal", ""]), committed=committed, cleared=[]
+    )
+    task = Task(task_id="first", task_type=MessageMetaType.REQUEST, problem_statement="Old goal")
+    await executor.process_llm_interaction(task, MessageHeader(), MessageMeta())
+    assert (len(prompts), len(committed)) == (2, 1) and "Use the new goal" in str(prompts[1])
+
+    # The same for a turn resumed after a pause.
+    guidance = deque(["Use the new goal", ""])
+
+    async def next_guidance(*_args: Any) -> str:
+        return guidance.popleft()
+
+    async def no_hold(*_args: Any, **_kwargs: Any) -> str:
+        return "clear"
+
+    monkeypatch.setattr(task_steering_runtime, "consume_pending_proactive_guidance_message", next_guidance)
+    monkeypatch.setattr(worker_steering_hold, "wait_for_steering_hold_before_commit", no_hold)
+    monkeypatch.setattr(
+        worker_steering_hold,
+        "attach_hold_registry_to_task_manager",
+        lambda _agent: SimpleNamespace(mark_turn_active=lambda _id: None, mark_turn_ended=lambda _id: None),
+    )
+    prompts.clear()
+    session: Any = SimpleNamespace(
+        task_id="first", strands_agent=SimpleNamespace(invoke_async=invoke), invoke_kwargs={}, callback_handler=None
+    )
+    agent = SimpleNamespace(id="agent", logger=logging.getLogger("tests"))
+    stop = ToolStop(agent_id="agent", task_id="first")
+    assert await task_steering_runtime._call_until_guidance_read(agent, session, "go", stop) is good
+    prompts.clear()
+    guidance.append("")
+    with pytest.raises(ModelReplyUnfinished):
+        await task_steering_runtime._call_until_guidance_read(agent, session, "go", stop)

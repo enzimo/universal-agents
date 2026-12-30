@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
-from strands.types.exceptions import EventLoopException, MaxTokensReachedException
+from strands.types.exceptions import EventLoopException
 
 from custom_agents.strands_parts import task_strands_messages
 from custom_agents._ports import CUSTODY_LOSS_PORT, RUNTIME_RECOVERY_PORT
@@ -62,10 +62,6 @@ from custom_messages.enums import ProgressState
 from runtime_hosting.execution_lanes import executing_parallel_task_ids, lane_for_task
 from runtime_hosting.agent_execution import MAIN_LANE
 
-MODEL_OUTPUT_LIMIT_MESSAGE = (
-    "The model reached its output limit before completing this request. "
-    "Please retry with a smaller request or split it into steps."
-)
 INTERNAL_FAULT_MESSAGE_WITH_TASK = (
     "This request stopped because of an internal fault ({error_type}, task {task_id}). "
     "Send it again if you still need it."
@@ -127,8 +123,6 @@ def task_runtime_error_message(error: Exception, *, task_id: str | None = None) 
         ),
     ):
         return str(error)
-    if isinstance(error, MaxTokensReachedException):
-        return f"Runtime error: {MODEL_OUTPUT_LIMIT_MESSAGE}"
     error_type = _reported_error_type(error)
     clean_task_id = str(task_id or "").strip()
     if clean_task_id:
@@ -181,11 +175,6 @@ def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
         logger.warning(
             "[%s] event=model_reply_unfinished_failed task_id=%s stop_reason=%s outcome=failed",
             agent.id, task_id, error.stop_reason,
-        )
-    elif isinstance(error, MaxTokensReachedException):
-        logger.exception(
-            "[%s] event=model_output_token_limit_reached task_id=%s user_error_sanitized=true",
-            agent.id, task_id,
         )
     else:
         logger.exception(f"[{agent.id}] Error processing task {task_id}: {error}")
@@ -386,7 +375,6 @@ async def release_orphaned_parallel_tasks(agent: Any) -> bool:
 __all__ = [
     "INTERNAL_FAULT_MESSAGE",
     "INTERNAL_FAULT_MESSAGE_WITH_TASK",
-    "MODEL_OUTPUT_LIMIT_MESSAGE",
     "ORPHANED_SLOT_MESSAGE",
     "TURN_HANDED_OFF",
     "UnroutableTaskInterruptError",

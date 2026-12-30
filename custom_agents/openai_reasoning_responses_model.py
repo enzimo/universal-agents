@@ -16,6 +16,7 @@ from collections.abc import AsyncGenerator, Iterable
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import openai
 
 from custom_agents.openai_output_comparison import (
@@ -328,6 +329,22 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
         )
         return finish_reason
 
+    def _ended_without_final_event(self, tool_calls: Iterable[dict[str, str]]) -> httpx2.RemoteProtocolError:
+        """The error for a stream that closed before saying how the reply ended.
+
+        What arrived may stop anywhere, so it is neither an answer nor a tool
+        call to run. This is the error the HTTP client raises when it notices a
+        dropped connection itself, so both are handled the same way.
+        """
+
+        logger.warning(
+            "The model's reply stopped arriving before its final event, so the reply is not used. "
+            "event=openai_response_no_final_event model_id=%s tool_calls_not_run=%s",
+            self.config.get("model_id"),
+            [call["name"] for call in tool_calls],
+        )
+        return httpx2.RemoteProtocolError("The model's reply stream ended before its final event.")
+
     async def stream(
         self,
         messages: Messages,
@@ -478,6 +495,8 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                             completed_output_items,
                         )
                         break
+                else:
+                    raise self._ended_without_final_event(tool_calls.values())
             except (openai.APIError, _OpenAIResponsesStreamError) as error:
                 error_kind = classify_openai_error(error)
                 if error_kind == "throttling":

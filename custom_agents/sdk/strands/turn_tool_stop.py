@@ -18,10 +18,13 @@ Only then does it pass the outcome on. So everything that waits for the turn
 also waits for its commands, without each stop path waiting on its own. A turn
 that ends normally leaves background processes alone, as before.
 
-A reply the provider stopped early (a safety filter, a full context window) is
-not a result: Strands returns its partial text like a finished answer, so this
-is where it becomes ``ModelReplyUnfinished``, before any caller reads it. A
-reply cut off by the output limit already raises inside Strands.
+A reply the provider stopped early is not an answer (``ModelReplyUnfinished``).
+For the output limit Strands raises, and ``invoke_with_tool_stop`` reports it.
+For a safety filter or a full context window Strands returns the partial text
+like a finished answer, so every caller that uses the reply calls
+``refuse_unfinished_reply`` first: after it read waiting guidance, which asks
+for a new reply anyway. The checkpoint pass does not, because it uses only the
+checkpoint its tool saved, never the reply.
 
 The call gets only keywords ``Agent.invoke_async`` declares. Strands treats any
 other keyword as its deprecated ``**kwargs``: it warns, and hands tools and
@@ -51,11 +54,14 @@ import asyncio
 import logging
 import signal
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
+from strands.types.exceptions import MaxTokensReachedException
+
 from custom_agents._ports import TOOL_STOP_PORT
+from custom_agents.runtime_guardrails import CUT_OFF_TOOLS_STATE_KEY
 from ua_kernel.ports.tool_stop import (
     BACKGROUND_KILL_GRACE_SECONDS,
     BACKGROUND_TERM_GRACE_SECONDS,
@@ -65,7 +71,7 @@ from ua_kernel.ports.tool_stop import (
     RunningToolCall,
     ToolStopHandle,
 )
-from ua_kernel.turn_errors import UNFINISHED_REPLY_MESSAGES, ModelReplyUnfinished
+from ua_kernel.turn_errors import OUTPUT_LIMIT_STOP_REASON, UNFINISHED_REPLY_MESSAGES, ModelReplyUnfinished
 
 _POLL_SECONDS = 0.05
 
@@ -147,26 +153,35 @@ async def invoke_with_tool_stop(
         # run here only when the invocation broke off; it belongs to nothing now.
         if tool_stop.running():
             await stop_tool_calls(tool_stop, logger, reason=f"invocation_failed:{type(exc).__name__}")
+        if isinstance(exc, MaxTokensReachedException):
+            request_state = call_kwargs["invocation_state"].get("request_state") or {}
+            cut_off_tools = request_state.get(CUT_OFF_TOOLS_STATE_KEY) or ()
+            raise _unfinished_reply(OUTPUT_LIMIT_STOP_REASON, tool_stop, logger, cut_off_tools) from exc
         raise
     _report_tool_calls_after_return(tool_stop, logger)
-    _refuse_unfinished_reply(result, tool_stop, logger)
     return result
 
 
-def _refuse_unfinished_reply(result: Any, tool_stop: ToolStopHandle, logger: logging.Logger) -> None:
+def refuse_unfinished_reply(result: Any, tool_stop: ToolStopHandle, logger: logging.Logger) -> None:
     """Raise ``ModelReplyUnfinished`` when the provider stopped the reply early."""
 
     stop_reason = str(getattr(result, "stop_reason", None) or "")
-    if stop_reason not in UNFINISHED_REPLY_MESSAGES:
-        return
+    if stop_reason in UNFINISHED_REPLY_MESSAGES:
+        raise _unfinished_reply(stop_reason, tool_stop, logger)
+
+
+def _unfinished_reply(
+    stop_reason: str, tool_stop: ToolStopHandle, logger: logging.Logger, cut_off_tools: Sequence[str] = ()
+) -> ModelReplyUnfinished:
     logger.warning(
         "The provider stopped the model's reply early, so the reply is not used. "
-        "event=model_reply_unfinished agent_id=%s task_id=%s stop_reason=%s",
+        "event=model_reply_unfinished agent_id=%s task_id=%s stop_reason=%s tool_calls_not_run=%s",
         tool_stop.agent_id,
         tool_stop.task_id,
         stop_reason,
+        list(cut_off_tools),
     )
-    raise ModelReplyUnfinished(stop_reason)
+    return ModelReplyUnfinished(stop_reason, cut_off_tools)
 
 
 async def stop_tool_calls(tool_stop: ToolStopHandle, logger: logging.Logger, *, reason: str) -> None:

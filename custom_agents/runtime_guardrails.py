@@ -13,6 +13,7 @@ from custom_agents.structured_llm_messages import (
     CompatibleWorkerTurnDecision,
     ModelWorkerTurnDecision,
 )
+from ua_kernel.turn_errors import OUTPUT_LIMIT_STOP_REASON
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,9 @@ STRUCTURED_OUTPUT_TOOL_NAMES = {
     *MODEL_TURN_DECISION_TOOL_NAMES,
     "StructuredAgentTurnDecision",
 }
+
+# In the call's ``request_state``: the tools whose calls the output limit cut off.
+CUT_OFF_TOOLS_STATE_KEY = "output_limit_cut_off_tools"
 
 MODEL_ACTION_PAYLOAD_FIELD_BY_TYPE = {
     "delegate_task": "task",
@@ -210,7 +214,11 @@ class RuntimeGuardrailsPlugin:
 
     def after_model_call(self, event: AfterModelCallEvent) -> None:
         stop_response = event.stop_response
-        if stop_response is None or stop_response.stop_reason != "end_turn":
+        if stop_response is None:
+            return
+        if stop_response.stop_reason == OUTPUT_LIMIT_STOP_REASON:
+            self._record_cut_off_tools(event)
+        if stop_response.stop_reason != "end_turn":
             return
         turn_context = self._turn_decision_context(event.invocation_state)
         if turn_context is None:
@@ -258,6 +266,22 @@ class RuntimeGuardrailsPlugin:
             message_metrics["reasoning_chars"],
             message_metrics["tool_use_count"],
         )
+
+    @classmethod
+    def _record_cut_off_tools(cls, event: AfterModelCallEvent) -> None:
+        """Keep the names of the tool calls in a reply the output limit cut off.
+
+        Only this hook sees them: Strands then takes the calls out of the
+        message and raises. ``turn_tool_stop`` puts the names in the turn's
+        error. A turn's answer is a tool call too, but means nothing to a reader.
+        """
+
+        content = event.stop_response.message.get("content") or [] if event.stop_response else []
+        names = [str(block["toolUse"].get("name") or "") for block in content if "toolUse" in block]
+        request_state = event.invocation_state.setdefault("request_state", {})
+        request_state[CUT_OFF_TOOLS_STATE_KEY] = [
+            name for name in dict.fromkeys(names) if name and name not in STRUCTURED_OUTPUT_TOOL_NAMES
+        ]
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
         if self._is_structured_output_tool(event):
