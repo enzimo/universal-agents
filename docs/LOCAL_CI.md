@@ -49,7 +49,10 @@ The tests' temporary files are in memory (`.github/runner/with_memory_tmp.sh`, a
 most 2 GB), because the runners' disk is a hard drive. Measured on 2026-12-30 with
 four processes, the fast profile took 36 minutes with those files on the disk and
 under 12 in memory; six processes were hardly faster and left under 600 MB of memory
-free. The peak was 723 MB of files, on the upgrade profile.
+free. The peak was 723 MB of files, on the upgrade profile. The PostgreSQL and NATS
+servers' data is in memory too: their tests went from 23 to 6 and from 35 to 10
+minutes. NATS needs a high size limit because it reserves space for its streams
+in advance; the tests' files stayed under 1 GB.
 
 The PostgreSQL job allows 45 minutes for setup, the complete database profile
 and mandatory cleanup. Shared-disk contention exhausted its former 30-minute

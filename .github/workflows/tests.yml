@@ -277,7 +277,11 @@ jobs:
               raise SystemExit("NATS did not become ready within 30 seconds")
           PY
       - name: Run live NATS profile
-        run: ./scripts/run_tests.sh live-nats -q -x --tb=short --durations=20
+        # 8g is room for what the tests' own NATS servers reserve; they use under 1 GB.
+        run: >-
+          .github/runner/with_memory_tmp.sh 8g
+          ./scripts/run_tests.sh live-nats -q -x --tb=short --durations=20
+          -o tmp_path_retention_policy=failed
 
   postgres-live:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)

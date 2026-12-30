@@ -66,6 +66,12 @@ class ServiceTests(unittest.TestCase):
             ["-c", start_service.NATS_CONFIG_IN_CONTAINER, "--jetstream"],
         )
 
+    def test_nats_keeps_its_store_in_memory_with_room_for_reservations(self):
+        for config in (None, str(self.root / "mappings.conf")):
+            args = start_service.nats_image_args(config)
+            self.assertEqual(args[args.index("--tmpfs") + 1], "/tmp:size=8g")
+            self.assertLess(args.index("--tmpfs"), args.index("nats:2.15.3-alpine"))
+
     def test_postgres_keeps_its_data_in_memory(self):
         with patch.object(start_service, "docker", return_value=self.result(stdout="id")) as docker:
             start_service.start("postgres")

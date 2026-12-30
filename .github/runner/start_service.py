@@ -25,9 +25,14 @@ def nats_image_args(config):
     The live tests need the server to apply the partition mappings
     (scripts/write_nats_mapping_config.py writes them).
     """
+    # The server's store is in memory (/tmp/nats): it is thrown away with the job. The
+    # size is not memory in use. NATS refuses streams whose reserved space does not
+    # fit on its disk, and 1 GB made seven tests fail that way.
+    memory = ["--tmpfs", "/tmp:size=8g"]
     if config is None:
-        return ["nats:2.15.3-alpine", "--jetstream"]
+        return [*memory, "nats:2.15.3-alpine", "--jetstream"]
     return [
+        *memory,
         "--volume",
         f"{Path(config).resolve()}:{NATS_CONFIG_IN_CONTAINER}:ro",
         "nats:2.15.3-alpine",
