@@ -276,7 +276,8 @@ class BrokeredMCPClient(MCPClient):
             operation,
         )
         data = json.dumps(structured, indent=2, sort_keys=True, ensure_ascii=False)
-        result["content"] = [*content, {"text": data}]
+        # First, because a tool script takes the first block as the tool's answer.
+        result["content"] = [{"text": data}, *(block for block in content if "text" not in block)]
         return result
 
     async def call_tool_async(

@@ -18,7 +18,9 @@ from strands.tools.mcp.mcp_agent_tool import MCPAgentTool
 from custom_agents import access_runtime
 from custom_agents.sdk.strands.mcp import BrokeredMCPClient
 from custom_agents.token_estimation import count_text_tokens
-from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader, TaskAwareWorkspaceStorage
+from custom_agents.tool_script_runtime import _result_value
+from custom_agents.turn_provenance import inspect_strands_messages_provenance
 from custom_messages.contracts.mcp_v1 import MCPInvocationResponseV1, MCPToolResultV1
 from storage.config import resolve_storage_settings
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
@@ -121,29 +123,34 @@ async def test_an_mcp_answer_with_only_structured_content_reaches_the_model(
 
 
 @pytest.mark.asyncio
-async def test_structured_content_joins_a_picture_but_never_repeats_text(ask_server: Any) -> None:
+async def test_structured_content_comes_first_and_never_repeats_text(ask_server: Any) -> None:
     picture = types.ImageContent(type="image", data="aGk=", mimeType="image/png")
     text = types.TextContent(type="text", text='{"left": 7}')
 
-    with_picture = await ask_server(types.CallToolResult(content=[picture], structuredContent={"left": 7}))
-    assert [next(iter(block)) for block in with_picture] == ["image", "text"]
+    blank = types.TextContent(type="text", text=" ")
+    mixed = await ask_server(types.CallToolResult(content=[blank, picture], structuredContent={"left": 7}))
+    assert [next(iter(block)) for block in mixed] == ["text", "image"]
+    # A tool script reads the first block as the tool's answer.
+    assert _result_value({"content": mixed}) == ({"left": 7}, [])
     assert await ask_server(types.CallToolResult(content=[text], structuredContent={"left": 7})) == [
         {"text": '{"left": 7}'}
     ]
 
 
+IMAGE = {"image": {"format": "png", "source": {"bytes": b"png"}}}
+CHINESE = "第一步完成。\n" * 4000
 LOG = "\n".join(f"step {number} went fine" for number in range(4000)) + "\nERROR: disk quota exceeded"
 
 
-def _run_offloader(tmp_path: Path, content: list[dict[str, Any]], *, limit: int = 2000) -> tuple[Any, Any, _Model]:
+def _run_offloader(tmp_path: Path, content: list[dict[str, Any]], *, hygiene: bool = False) -> tuple[Any, Any, _Model]:
     bind_task("task_large_result")
     model = _Model()
     # Plain lines: the noise filters leave them alone, so only the per-call limit applies.
     offloader = TaskAwareToolResultOffloader(
-        max_tokens_per_call=limit,
+        max_tokens_per_call=2000,
         model=model,
         artifact_root=tmp_path / "tool_results",
-        inner_loop_context={"enabled": False},
+        inner_loop_context={"enabled": hygiene},
     )
     event = AfterToolCallEvent(
         agent=SimpleNamespace(model=model),
@@ -157,7 +164,7 @@ def _run_offloader(tmp_path: Path, content: list[dict[str, Any]], *, limit: int 
 
 
 def test_the_preview_of_a_saved_result_keeps_the_start_and_the_end(tmp_path: Path) -> None:
-    offloader, event, model = _run_offloader(tmp_path, [{"text": LOG}])
+    offloader, event, model = _run_offloader(tmp_path, [{"text": LOG}, IMAGE])
 
     payload = json.loads(event.result["content"][0]["text"])
     preview = payload["preview"]
@@ -165,30 +172,68 @@ def test_the_preview_of_a_saved_result_keeps_the_start_and_the_end(tmp_path: Pat
     assert "characters left out" in preview
     assert count_text_tokens(model, preview) <= offloader.config.preview_tokens
     assert Path(payload["blocks"][0]["path"]).read_text() == LOG
+    assert event.result["content"][1:] == [IMAGE]
 
 
 def test_a_large_result_that_cannot_be_saved_is_still_limited(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     (tmp_path / "tool_results").write_text("a file where the folder should be")
-    image = {"image": {"format": "png", "source": {"bytes": b"png"}}}
 
     with caplog.at_level(logging.WARNING):
-        offloader, event, model = _run_offloader(tmp_path, [{"text": LOG}, image])
+        offloader, event, model = _run_offloader(tmp_path, [{"text": LOG}, IMAGE])
 
     text, kept_image = event.result["content"]
     payload = json.loads(text["text"])
-    assert (event.result["status"], kept_image) == ("error", image)
+    assert (event.result["status"], kept_image) == ("error", IMAGE)
     assert count_text_tokens(model, text["text"]) <= 2000
     assert payload["preview"].startswith("step 0 went fine")
     assert payload["preview"].endswith("ERROR: disk quota exceeded")
     assert "could not be saved" in payload["message"]
     assert "artifact_manifest_path" not in payload and "inspect_tool_result_artifact" not in text["text"]
     assert "event=tool_result_save_failed tool=build toolUseId=call-1" in caplog.text
-    # The limit holds for the text as sent: quoted as JSON, this script is several times longer.
-    _, wide_event, _ = _run_offloader(tmp_path, [{"text": "第一步完成。\n" * 4000}])
-    assert count_text_tokens(model, wide_event.result["content"][0]["text"]) <= 2000
-
     shortened = event.result
     offloader._after_tool_call(event)
     assert event.result is shortened
+
+
+@pytest.mark.parametrize("can_save", [True, False])
+def test_the_limit_holds_for_text_as_the_model_gets_it(tmp_path: Path, can_save: bool) -> None:
+    """Quoted as ASCII-only JSON, these characters take several times more tokens than they do as text."""
+
+    if not can_save:
+        (tmp_path / "tool_results").write_text("a file where the folder should be")
+    _, event, model = _run_offloader(tmp_path, [{"text": CHINESE + "\udcff"}])
+
+    text = event.result["content"][0]["text"]
+    assert count_text_tokens(model, text) <= 2000
+    assert "第一步完成" in text
+    text.encode("utf-8")  # a lone surrogate would make the provider request fail
+
+
+def test_a_block_saved_before_the_failure_keeps_its_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def disk_full(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(TaskAwareWorkspaceStorage, "store_result", disk_full)
+    page = "<!DOCTYPE html><html><body>" + "<div class='row'><span>cell</span></div>" * 900 + "</body></html>"
+    _, event, _ = _run_offloader(tmp_path, [{"text": page}, {"text": LOG}], hygiene=True)
+
+    unsaved, page_stub = [json.loads(block["text"]) for block in event.result["content"]]
+    assert Path(page_stub["artifact_manifest_path"]).is_file()
+    assert unsaved["preview"].startswith("step 0") and "artifact_manifest_path" not in unsaved["preview"]
+
+
+def test_a_failed_save_does_not_mark_a_clean_tool_script_as_external(tmp_path: Path) -> None:
+    (tmp_path / "tool_results").write_text("a file where the folder should be")
+    script_result = json.dumps({"calls": [{"tool": "file_read"}], "result": LOG})
+    _, event, _ = _run_offloader(tmp_path, [{"text": script_result}])
+    messages = [
+        {"role": "assistant", "content": [{"toolUse": {"toolUseId": "call-1", "name": "run_tool_script", "input": {}}}]},
+        {"role": "user", "content": [{"toolResult": event.result}]},
+    ]
+
+    _, tainted, sources = inspect_strands_messages_provenance(messages, trust_durable_for_offloaded_scripts=True)
+    assert (tainted, list(sources)) == (False, [])

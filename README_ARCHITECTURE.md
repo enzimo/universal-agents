@@ -6488,10 +6488,10 @@ tracking) so forged markers cannot shield sibling or oversized blocks, and
 `storage.artifact_root` whose `tool_use_id` matches the block (saving the
 block's raw text to a new artifact otherwise).
 The preview of an oversized result keeps its start and its end, because errors
-and totals are often in the last lines. When saving fails
-(`event=tool_result_save_failed`), the per-call limit still holds: the model
-gets a longer preview, any images and documents as they were, and is told that
-the rest cannot be read back.
+and totals are often in the last lines, and images and documents stay in the
+result. When saving fails (`event=tool_result_save_failed`), the per-call limit
+still holds: the model gets a longer preview and is told that the rest cannot be
+read back.
 Model providers are sent only a result's `content`, so an MCP answer that holds
 only `structuredContent` gets that data added as text where the agent receives
 it (`custom_agents.sdk.strands.mcp.BrokeredMCPClient`).
