@@ -1448,11 +1448,12 @@ impl SqliteStore {
     ) -> Result<Vec<TelemetryTurnRecord>, StorageError> {
         self.readers
             .with_conn(move |conn| {
-                let mut sql = String::from(
+                let mut sql = format!(
                     "SELECT turn_id, ingest_seq, created_at, team_id, owner_canonical_user_id,
                             visibility_scope, conversation_id, top_level_task_id, task_id,
                             parent_task_id, objective_id, schedule_id, agent_id, agent_name,
-                            named_agent_type, provider, model_id, usage_status, input_tokens,
+                            named_agent_type, provider, model_id, usage_status,
+                            CASE WHEN input_tokens IS NOT NULL THEN {TURN_INPUT_TOKENS_SQL} END,
                             output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
                             reasoning_tokens, latency_ms, first_token_ms, cycle_count,
                             tool_call_count, failover_occurred, failover_from_model,

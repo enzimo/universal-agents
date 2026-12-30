@@ -47,8 +47,6 @@ _REDACTION_BOUNDARY_MARGIN_CHARS = 2048
 _DEFAULT_RULES = SensitiveContentRules()
 
 _SYSTEM_AGENT_TYPES = frozenset({"InternalImprovementAgent"})
-# Strands' Anthropic and Gemini models drop a cache read count of zero from the usage they report.
-_PROVIDERS_OMITTING_ZERO_CACHE_READS = frozenset({"anthropic", "gemini"})
 _MEDIA_BLOCK_KEYS = ("image", "document", "video", "audio")
 _SCHEDULE_PERMIT_PREFIXES = ("schedule_owner_permit:", "schedule_permit:")
 
@@ -859,6 +857,7 @@ def extract_strands_turn_usage(
     result_or_model: Any,
     *,
     provider: Optional[str] = None,
+    model_id: Optional[str] = None,
     before: Optional[StrandsMetricsSnapshot] = None,
 ) -> dict[str, Optional[int]]:
     """Extract per-invocation token, cache, reasoning, delta latency, cycle, and delta tool counts (C88).
@@ -945,9 +944,12 @@ def extract_strands_turn_usage(
         output_tokens = None
         total_tokens = None
 
-    # Strands leaves out cache counts of zero for these providers, so there a missing count is a miss.
+    # A missing cache read count is a miss, not an unknown, where zeros are left out: by Strands for
+    # Anthropic, and by Google's API for Gemini models, also behind LiteLLM.
+    # TURN_CACHE_READS_KNOWN_SQL in ua-telemetry applies the same rule to older rows.
     if input_tokens is not None and cache_read_tokens is None:
-        if normalize_model_provider(provider) in _PROVIDERS_OMITTING_ZERO_CACHE_READS:
+        normalized_provider = normalize_model_provider(provider)
+        if normalized_provider in ("anthropic", "gemini") or "gemini" in str(model_id or "").lower():
             cache_read_tokens = 0
 
     if total_tokens is None and input_tokens is not None and output_tokens is not None:

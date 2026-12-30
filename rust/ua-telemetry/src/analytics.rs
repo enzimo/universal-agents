@@ -2572,7 +2572,7 @@ pub(crate) mod tests {
             Option<i64>,
             Option<f64>,
         );
-        let rows: [Row; 8] = [
+        let rows: [Row; 9] = [
             // Cached tokens are already inside the input count.
             ("openai", 1000, 100, 1100, Some(900), None, Some(0.9)),
             // A reported zero is a real miss, not an unknown.
@@ -2591,8 +2591,9 @@ pub(crate) mod tests {
                 Some(100),
                 Some(0.818),
             ),
-            // Strands leaves out zero cache reads for Gemini (and Anthropic).
+            // Zero cache reads are left out for Gemini, also when another provider serves it.
             ("gemini", 500, 50, 550, None, None, Some(0.0)),
+            ("proxy", 500, 50, 550, None, None, Some(0.0)),
             // Nothing was reported, so the figure is unknown.
             ("litellm", 400, 40, 440, None, None, None),
             // No usable total, but cached tokens cannot exceed an input that includes them.
@@ -2604,7 +2605,11 @@ pub(crate) mod tests {
                 let mut turn = mk_turn(
                     &format!("{team}_{provider}"),
                     &ts,
-                    "model",
+                    if provider == "proxy" {
+                        "google/Gemini-3"
+                    } else {
+                        "model"
+                    },
                     UsageStatus::Observed,
                     Some(input),
                     Some(output),
@@ -2639,10 +2644,21 @@ pub(crate) mod tests {
             assert_eq!(group.cache_hit_ratio, expected, "{provider}");
         }
         // Every input count includes cached tokens; the unknown turn is left out of the ratio.
-        assert_eq!(report.totals.input_tokens, 6_500);
-        assert_eq!(report.totals.cache_measured_input_tokens, 6_100);
+        assert_eq!(report.totals.input_tokens, 7_000);
+        assert_eq!(report.totals.cache_measured_input_tokens, 6_600);
         assert_eq!(report.totals.cache_read_tokens, 3_500);
-        assert_eq!(report.totals.cache_hit_ratio, Some(0.574));
+        assert_eq!(report.totals.cache_hit_ratio, Some(0.53));
+
+        // Single turns show the same input counts.
+        let listed = store
+            .list_turns(TelemetryQueryFilter {
+                team_id: Some(team.into()),
+                ..TelemetryQueryFilter::default()
+            })
+            .await
+            .unwrap();
+        let listed_input: i64 = listed.iter().filter_map(|t| t.input_tokens).sum();
+        assert_eq!(listed_input, report.totals.input_tokens);
     }
 
     #[tokio::test]

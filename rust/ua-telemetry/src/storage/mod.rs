@@ -200,9 +200,9 @@ pub(crate) const TURN_INPUT_TOKENS_SQL: &str = "(COALESCE(input_tokens, 0) + CAS
      THEN COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0) ELSE 0 END)";
 
 /// Whether a turn's cache reads are known. Older Anthropic and Gemini rows left out a zero
-/// (see `extract_strands_turn_usage`); for other providers a missing count is unknown.
-pub(crate) const TURN_CACHE_READS_KNOWN_SQL: &str =
-    "(cache_read_tokens IS NOT NULL OR LOWER(provider) IN ('anthropic', 'gemini'))";
+/// (`extract_strands_turn_usage` has the same rule); elsewhere a missing count is unknown.
+pub(crate) const TURN_CACHE_READS_KNOWN_SQL: &str = "(cache_read_tokens IS NOT NULL OR LOWER(provider) IN ('anthropic', 'gemini') \
+     OR LOWER(model_id) LIKE '%gemini%')";
 
 /// One exact SQL-aggregated usage group row (C94).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

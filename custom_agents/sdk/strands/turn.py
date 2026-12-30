@@ -3119,8 +3119,12 @@ class LLMTurnExecutor:
             if not isinstance(ctx, TelemetryContext):
                 ctx, _ = self._safe_telemetry_prep(turn)
             resolved_provider = provider or self.settings.model_provider
+            resolved_model_id = model_id or self.settings.model_id
             usage = extract_strands_turn_usage(
-                metrics_source, provider=resolved_provider, before=metrics_before
+                metrics_source,
+                provider=resolved_provider,
+                model_id=resolved_model_id,
+                before=metrics_before,
             )
             tool_count = usage["tool_call_count"]
             if tool_count is None:
@@ -3130,7 +3134,6 @@ class LLMTurnExecutor:
             effective_first_token_ms = (
                 first_token_ms if first_token_ms is not None else usage["first_token_ms"]
             )
-            resolved_model_id = model_id or self.settings.model_id
             effective_invocation_state = (
                 invocation_state
                 if invocation_state is not None

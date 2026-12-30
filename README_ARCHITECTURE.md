@@ -10962,12 +10962,15 @@ direct database connections or widening trust boundaries:
     turn when it is recorded, so `input_tokens` always includes cache reads and
     writes and a hit ratio is `cache_read_tokens / input_tokens`. It tells the
     two apart by the total, which always includes cached tokens, not by
-    provider name. Strands leaves out a zero cache read for Anthropic and
-    Gemini, so those are recorded as 0; for other providers a missing count
-    stays unknown (`None`) and is left out of ratios instead of counting as a
-    miss. Rows stored before this conversion keep their values: usage reports
-    apply the same rule in SQL (`TURN_INPUT_TOKENS_SQL`), so no upgrade step is
-    needed, and `cache_measured_input_tokens` says how much input a ratio covers.
+    provider name. Zero cache reads are left out for Anthropic (by Strands) and
+    for Gemini models (by Google's API, also behind LiteLLM), so those are
+    recorded as 0. Elsewhere a missing count stays unknown (`None`) and is left
+    out of ratios instead of counting as a miss, so an endpoint that reports
+    hits but leaves out misses still looks better than it is;
+    `cache_measured_input_tokens` says how much input a ratio covers. Rows
+    stored before this conversion keep their values: the collector applies the
+    same rules when it reads them (`TURN_INPUT_TOKENS_SQL`,
+    `TURN_CACHE_READS_KNOWN_SQL`), so no upgrade step is needed.
 - **Plugin-declared volatility and deterministic domain-grouped memory (`custom_agents/memory_plugins/`):**
   `BaseHydrationPlugin` declares `volatility: Literal["stable", "turn"] = "turn"`,
   propagated through `MemoryHydrationSection` and `ContextSection`. Unknown or

@@ -856,6 +856,22 @@ def test_recorded_usage_has_one_meaning_for_every_provider(provider, make_usage,
     assert cost["cache_hit_ratio"] == ratio
 
 
+def test_gemini_behind_litellm_counts_a_missing_cache_read_as_a_miss():
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    reported = {"promptTokenCount": 1000, "candidatesTokenCount": 50, "totalTokenCount": 1050}
+    chunk = object.__new__(LiteLLMModel).format_chunk(
+        {"chunk_type": "metadata", "data": VertexGeminiConfig._calculate_usage({"usageMetadata": reported})}
+    )
+    strands_usage = chunk["metadata"]["usage"]
+    assert "cacheReadInputTokens" not in strands_usage
+    metrics = SimpleNamespace(accumulated_usage=strands_usage, accumulated_metrics={}, cycle_count=1, tool_metrics={})
+    usage = extract_strands_turn_usage(
+        SimpleNamespace(metrics=metrics), provider="litellm", model_id="gemini/gemini-2.5-pro"
+    )
+    assert usage["cache_read_tokens"] == 0
+
+
 def test_cache_reads_stay_unknown_without_usage():
     usage = extract_strands_turn_usage(None, provider="anthropic")
     assert usage["input_tokens"] is None

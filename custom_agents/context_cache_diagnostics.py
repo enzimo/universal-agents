@@ -1332,7 +1332,13 @@ def compute_cache_cost_telemetry(
     if input_rate is not None and output_rate is not None and effective_input is not None:
         uncached_cost = effective_input * input_rate + out_tok * output_rate
         uncached_equivalent_cost_usd = round(uncached_cost, 8)
-    if uncached_equivalent_cost_usd is not None and uncached_input is not None:
+    if (
+        input_rate is not None
+        and output_rate is not None
+        and uncached_equivalent_cost_usd is not None
+        and uncached_input is not None
+        and cache_read is not None
+    ):
         cache_read_rate = (
             _opt_float(pricing.get("cache_read_input_token_cost")) if pricing else None
         )
