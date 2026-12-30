@@ -10,8 +10,8 @@ their own precedence order. Four rules decide between flags:
 - A refused connection is ``connectivity``, not ``overload``: waiting does not fix
   an address. A connection that broke after it was made is ``overload``.
 - A used-up account is ``out_of_credit``, not ``overload``: waiting adds no credit.
-  Only the provider's code or billing words count, because Gemini words its
-  per-minute limit like OpenAI's used-up quota.
+  Only HTTP 402, the provider's code or billing words count, because Gemini words
+  its per-minute limit like OpenAI's used-up quota.
 - Throttling is decided before ``context_overflow``: Bedrock's rate limit says "too
   many tokens" and some adapters report it as an overflow. The exception is one
   request larger than the limit itself, which only shrinking helps.
@@ -126,25 +126,30 @@ _OVERLOAD_MARKERS = (
     "throttl",
     "ratelimiterror",
     "rate limit",
-    "rate_limit",
+    "rate_limit_e",  # the codes rate_limit_error and rate_limit_exceeded
     "too many requests",
     "please wait before trying again",
     "server is busy",
     "provider is busy",
     "temporarily unavailable",
     "service unavailable",
-    "serviceunavailable",
+    "serviceunavailableexception",
 )
 
 _DROPPED_TYPE_MARKERS = (
+    "clientconnectionreseterror",
     "clientpayloaderror",
     "connectionreseterror",
     "readerror",
     "remoteprotocolerror",
     "serverdisconnectederror",
+    "writeerror",
 )
 _DROPPED_TEXT_MARKERS = (
+    "broken pipe",
+    "connection broken",
     "connection reset by peer",
+    "connection was closed before",
     "incomplete chunked read",
     "peer closed connection",
     "server disconnected",
@@ -153,7 +158,13 @@ _DROPPED_TEXT_MARKERS = (
 _OUT_OF_CREDIT_STATUS = 402
 _OUT_OF_CREDIT_MARKERS = (
     "insufficient_quota",
+    "billing_not_active",
+    "billing hard limit",
     "credit balance is too low",
+    "credit_balance_exhausted",
+    "spend_limit_exceeded",
+    "specified api usage limits",
+    "used all available credits",
     "insufficient credits",
     "insufficient balance",
 )
@@ -207,10 +218,6 @@ _TIMEOUT_TEXT_MARKERS = (
     "timed out",
     "request timeout",
     "timeout error",
-    "error code: 504",
-    "status code: 504",
-    "code': '504",
-    '"code": "504',
 )
 
 _FAILOVER_ONLY_MARKERS = (
@@ -259,16 +266,21 @@ def _matches_chain(
 
 
 def _carried_statuses(chain: tuple[BaseException, ...]) -> Iterator[int]:
-    """HTTP statuses the exceptions carry themselves or on their response (a dictionary in botocore)."""
+    """HTTP statuses the exceptions carry themselves or on their response (a dictionary in botocore).
+
+    Some provider errors have only a numeric ``code``. NATS errors have one too,
+    without the response or body that provider errors keep.
+    """
 
     for current in chain:
         response = getattr(current, "response", None)
         on_response = getattr(response, "status_code", None)
         if isinstance(response, Mapping):
             on_response = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
-        for candidate in (getattr(current, "status_code", None), on_response):
-            if isinstance(candidate, int):
-                yield candidate
+        code = getattr(current, "code", None) if hasattr(current, "response") or hasattr(current, "body") else None
+        for candidate in (getattr(current, "status_code", None), on_response, code):
+            if isinstance(candidate, int) or (isinstance(candidate, str) and candidate.isdecimal()):
+                yield int(candidate)
 
 
 def _entries_and_statuses(chain: tuple[BaseException, ...]) -> tuple[tuple[tuple[str, str], ...], set[int]]:
@@ -276,10 +288,9 @@ def _entries_and_statuses(chain: tuple[BaseException, ...]) -> tuple[tuple[tuple
 
     entries = []
     for current in chain:
-        # A stream error may carry the provider's code ("insufficient_quota") only as an attribute.
-        code = getattr(current, "code", None)
-        text = f"{current} {code}" if isinstance(code, str) else str(current)
-        entries.append((type(current).__name__.lower(), text.lower()))
+        # An SDK may keep the provider's code or type ("insufficient_quota") only as an attribute.
+        named = [value for name in ("code", "type") if isinstance(value := getattr(current, name, None), str)]
+        entries.append((type(current).__name__.lower(), " ".join([str(current), *named]).lower()))
     stated = {int(status) for _type, text in entries for status in _STATED_STATUS.findall(text)}
     return tuple(entries), stated | set(_carried_statuses(chain))
 
@@ -302,15 +313,10 @@ def _context_overflow(error: BaseException, *, throttled: bool) -> bool:
 def _timeout_from_chain(
     chain: tuple[BaseException, ...],
     entries: tuple[tuple[str, str], ...],
+    statuses: set[int],
 ) -> bool:
-    for current in chain:
-        if isinstance(current, ModelStreamTimeoutError):
-            return True
-        status_code = getattr(current, "status_code", None)
-        response = getattr(current, "response", None)
-        response_status_code = getattr(response, "status_code", None)
-        if status_code == 504 or response_status_code == 504:
-            return True
+    if 504 in statuses or any(isinstance(current, ModelStreamTimeoutError) for current in chain):
+        return True
     return _matches_chain(
         entries,
         text_markers=_TIMEOUT_TEXT_MARKERS,
@@ -351,7 +357,7 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
         or _matches_chain(entries, text_markers=_OVERLOAD_MARKERS, type_markers=_OVERLOAD_TYPE_MARKERS)
     )
     overload = throttled and not connectivity and not out_of_credit
-    timeout = _timeout_from_chain(chain, entries)
+    timeout = _timeout_from_chain(chain, entries, statuses)
     key_rejected = status_code == 401 or _matches_chain(
         entries,
         text_markers=_KEY_REJECTED_TEXT_MARKERS,

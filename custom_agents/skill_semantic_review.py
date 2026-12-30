@@ -38,9 +38,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from strands.types.exceptions import (
-    ContextWindowOverflowException,
     MaxTokensReachedException,
-    ModelThrottledException,
     StructuredOutputException,
 )
 
@@ -101,7 +99,7 @@ class AssessmentReason(StrEnum):
     MODEL_KEY_REJECTED = "model_key_rejected"  # the provider refused the key
     MODEL_TIMED_OUT = "model_timed_out"
     MODEL_UNREACHABLE = "model_unreachable"
-    MODEL_BUSY = "model_busy"  # overloaded or throttled
+    MODEL_BUSY = "model_busy"  # overloaded, throttled or out of credit
     MODEL_DID_NOT_FINISH = "model_did_not_finish"  # stopped early: max_tokens, a provider filter, ...
     MODEL_OUTPUT_INVALID = "model_output_invalid"  # no valid SemanticDecision, at once or by the turn limit
     INCOMPLETE_FILE_COVERAGE = "incomplete_file_coverage"
@@ -152,7 +150,7 @@ REASON_HINTS: dict[AssessmentReason, str] = {
         "The model provider could not be reached. Stage the skill again once it is reachable; "
         "if it stays unreachable, an administrator checks the endpoint."
     ),
-    AssessmentReason.MODEL_BUSY: "The model provider is overloaded or limiting requests. Stage the skill again later.",
+    AssessmentReason.MODEL_BUSY: "The model provider is overloaded, limiting requests or out of credit. Stage the skill again later.",
     AssessmentReason.MODEL_DID_NOT_FINISH: (
         "The model stopped before it finished its answer. With max_tokens, an administrator may raise "
         "the model's output token limit, or the skill must get smaller; content_filtered or "
@@ -339,9 +337,7 @@ _FAILURE_TYPES: tuple[tuple[tuple[type[BaseException], ...], AssessmentReason], 
     ((TurnEnded, AgentStopping), AssessmentReason.TURN_FINISHED),
     ((ModelKeyError,), AssessmentReason.MODEL_KEY_REFUSED),
     ((MaxTokensReachedException,), AssessmentReason.MODEL_DID_NOT_FINISH),
-    ((ContextWindowOverflowException,), AssessmentReason.INPUT_TOO_LARGE_FOR_MODEL),
     ((StructuredOutputException, ValidationError), AssessmentReason.MODEL_OUTPUT_INVALID),
-    ((ModelThrottledException,), AssessmentReason.MODEL_BUSY),
 )
 # Provider failures recognised by the single-pass classifier, in review-reason precedence order.
 _FAILURE_FLAG_REASONS: tuple[tuple[str, AssessmentReason], ...] = (
@@ -350,6 +346,7 @@ _FAILURE_FLAG_REASONS: tuple[tuple[str, AssessmentReason], ...] = (
     ("connectivity", AssessmentReason.MODEL_UNREACHABLE),
     ("context_overflow", AssessmentReason.INPUT_TOO_LARGE_FOR_MODEL),
     ("overload", AssessmentReason.MODEL_BUSY),
+    ("out_of_credit", AssessmentReason.MODEL_BUSY),
 )
 
 

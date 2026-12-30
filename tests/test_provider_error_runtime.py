@@ -8,8 +8,11 @@ from urllib.error import HTTPError
 import anthropic
 import httpx
 import httpx2
+import nats.js.errors
 import openai
 import pytest
+from botocore.exceptions import ConnectionClosedError
+from google.genai.errors import ServerError
 from litellm.exceptions import ContextWindowExceededError
 from strands.types.exceptions import (
     ContextWindowOverflowException,
@@ -232,6 +235,10 @@ def _error_from_case(spec: dict[str, Any]) -> BaseException:
     for field in ("status_code", "code"):
         if field in spec:
             setattr(error, field, spec[field])
+    if "error_type" in spec:
+        error.type = spec["error_type"]
+    if "http_code" in spec:  # provider SDK errors that keep the status only here also keep a body
+        error.code, error.body = spec["http_code"], None
     if "response_http_status" in spec:  # botocore keeps its response as a dictionary
         error.response = {"ResponseMetadata": {"HTTPStatusCode": spec["response_http_status"]}}
     if "cause" in spec:
@@ -272,6 +279,12 @@ def test_the_libraries_own_exceptions_are_recognised() -> None:
         (httpx2.ReadError(""), wait),
         (_caused(openai.APIConnectionError(request=request), httpx2.ReadError("")), wait),
         (_caused(anthropic.APIConnectionError(request=request), httpx2.ConnectError("")), ["connectivity", "failover_eligible"]),
+        (_caused(ModelNetworkException("WriteError"), httpx2.WriteError("")), wait),
+        (ConnectionClosedError(endpoint_url="https://model.example"), wait),
+        (ServerError(502, {"message": "<html></html>", "status": "X"}), wait),
+        (openai.APIError("slow down", request=request, body={"code": "429"}), wait),
+        (openai.APIError("x", request=request, body={"type": "insufficient_quota"}), ["failover_eligible", "out_of_credit"]),
+        (nats.js.errors.ServiceUnavailableError(code=503, err_code=10008), []),
         (anthropic.APIStatusError("x", response=httpx2.Response(529, request=request), body=None), wait),
     )
     for error, flags in cases:
