@@ -49,8 +49,7 @@ logger = logging.getLogger(__name__)
 # The end's share of a preview: errors and totals are often in the last lines.
 PREVIEW_TAIL_SHARE = 0.4
 # What a result that could not be saved keeps: more than the preview of a saved
-# one, because the rest is lost, and half the limit, because quoting the text as
-# JSON lengthens it.
+# one, because the rest is lost, with room under the limit for the other fields.
 UNSAVED_PREVIEW_SHARE = 0.5
 # Blocks no preview can stand in for; they do not count toward the text limit.
 _MEDIA_BLOCK_KEYS = ("image", "document")
@@ -740,12 +739,14 @@ class TaskAwareToolResultOffloader:
         model = getattr(getattr(event, "agent", None), "model", None) or self.model
         return count_message_tokens(model, [{"role": "user", "content": [{"toolResult": event.result}]}])
 
-    def _preview(self, event: AfterToolCallEvent, max_tokens: int) -> str:
+    def _preview(self, event: AfterToolCallEvent, max_tokens: int, *, as_sent: bool = False) -> str:
+        """The result's start and end within ``max_tokens``; ``as_sent`` counts the text quoted as JSON."""
+
         model = getattr(getattr(event, "agent", None), "model", None) or self.model
         return _start_and_end(
             self._preview_source(event.result),
             max_tokens=max(0, max_tokens),
-            estimate=lambda text: count_text_tokens(model, text),
+            estimate=lambda text: count_text_tokens(model, json.dumps(text) if as_sent else text),
         )
 
     def _unsaved_payload(
@@ -772,7 +773,7 @@ class TaskAwareToolResultOffloader:
             "original_chars": len(result_text),
             "max_tool_result_tokens_per_call": per_call_limit,
             "preview_tokens": preview_tokens,
-            "preview": self._preview(event, preview_tokens),
+            "preview": self._preview(event, preview_tokens, as_sent=True),
             "mitigation_hints": [
                 "If the missing part matters, get it with narrower parameters. Do not repeat a call that changes something.",
             ],

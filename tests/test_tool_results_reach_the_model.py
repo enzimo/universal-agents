@@ -185,6 +185,10 @@ def test_a_large_result_that_cannot_be_saved_is_still_limited(
     assert "could not be saved" in payload["message"]
     assert "artifact_manifest_path" not in payload and "inspect_tool_result_artifact" not in text["text"]
     assert "event=tool_result_save_failed tool=build toolUseId=call-1" in caplog.text
+    # The limit holds for the text as sent: quoted as JSON, this script is several times longer.
+    _, wide_event, _ = _run_offloader(tmp_path, [{"text": "第一步完成。\n" * 4000}])
+    assert count_text_tokens(model, wide_event.result["content"][0]["text"]) <= 2000
+
     shortened = event.result
     offloader._after_tool_call(event)
     assert event.result is shortened
