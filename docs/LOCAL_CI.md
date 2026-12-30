@@ -38,14 +38,12 @@ reported before a later deadline can hide it, and reports the slowest tests
 after completion.
 
 Both profiles share their test files between four pytest processes
-(`UA_TEST_PROCESSES`, `scripts/run_tests_in_parallel.py`). In one process the
-suite used about one of the host's 12 threads and had outgrown the 75 minutes.
-Each process takes the next unclaimed file when it finishes one, and whole files
-stay in one process, so module fixtures and tests that depend on their file's
-order behave as before. The run fails if the processes together did not run
-exactly the collected tests. Memory sets the number of processes: each needs
-about 1.5 GB. The live NATS and PostgreSQL profiles still use one process,
-because their tests share one server.
+(`UA_TEST_PROCESSES`, pytest-xdist). In one process the suite used about one of
+the host's 12 threads and had outgrown the 75 minutes. Whole files stay in one
+process, so module fixtures and tests that depend on their file's order behave
+as before. Memory sets the number of processes: each needs about 1.5 GB. The
+live NATS and PostgreSQL profiles still use one process, because their tests
+share one server.
 
 The PostgreSQL job allows 45 minutes for setup, the complete database profile
 and mandatory cleanup. Shared-disk contention exhausted its former 30-minute

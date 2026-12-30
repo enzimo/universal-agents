@@ -6400,7 +6400,6 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.release_versions": "Release version helper; stdlib only.",
     "scripts.report_cognitive_complexity": "Complexity reporter; stdlib only.",
     "scripts.retire_memory_plugins": "Standalone SQLite/YAML migration helper; stdlib/yaml only.",
-    "scripts.run_tests_in_parallel": "Launcher that shares test files between pytest processes; stdlib only.",
     "scripts.summarize_local_schedule_upgrade": "Upgrade log summarizer; stdlib only.",
     "scripts.summarize_tool_presentation_report": "Benchmark report summarizer; stdlib only.",
     "scripts.sync_hub_cli_skills": "Skill sync helper; stdlib only.",
