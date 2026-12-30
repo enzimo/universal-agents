@@ -183,7 +183,7 @@ Do not create release tags or run publishing workflows to validate runners.
 
 Provision RTK 0.48.0, system Python 3.12+, Node.js 22+, Git, Rust 1.100.0,
 Docker, Buildx, QEMU/binfmt, and GitHub CLI 2.100.0. Sidecar jobs select Node.js 24.22.3. Runtime
-installation checks use Python 3.12 and 3.13; other Python CI selects 3.13.
+installation checks and other Python CI select Python 3.13.
 The isolated SkillSpector environment uses the provisioned system Python from
 `UA_CI_PYTHON`. Its restricted subprocess environment removes `LD_LIBRARY_PATH`,
 which GitHub's downloaded Python needs to find its shared library. CI checks

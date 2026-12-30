@@ -261,8 +261,8 @@ EOF
 }
 
 native_python() {
-  for candidate in python3.13 python3.12 python3; do
-    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; raise SystemExit(0 if (3, 12) <= sys.version_info < (3, 14) else 1)' 2>/dev/null; then
+  for candidate in python3.13 python3; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; raise SystemExit(0 if (3, 13) <= sys.version_info < (3, 14) else 1)' 2>/dev/null; then
       command -v "$candidate"
       return
     fi
@@ -321,7 +321,7 @@ install_native() {
   warn "Native mode is experimental. The Docker bundle remains the supported and strongly recommended installation."
   command -v git >/dev/null 2>&1 || die "Experimental native mode requires git."
   command -v cargo >/dev/null 2>&1 || die "Experimental native mode requires Rust/Cargo to build the Cedar evaluator, telemetry collector, and managed Sealbox service."
-  python_executable="$(native_python)" || die "Experimental native mode requires Python 3.12 or 3.13."
+  python_executable="$(native_python)" || die "Experimental native mode requires Python 3.13."
 
   mkdir -p "$install_home" "$data_dir"
   install_home="$(cd "$install_home" && pwd -P)"
