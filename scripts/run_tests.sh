@@ -20,6 +20,9 @@ Profiles:
   external   Opt-in tests that call external providers or mutate auth state.
   full       Every collected pytest test; opt-in tests retain their own skip guards.
   collect    Collect every pytest test without executing it.
+
+UA_TEST_PROCESSES=N runs the fast or upgrade profile's test files in N pytest
+processes (scripts/run_tests_in_parallel.py). Each needs about 1.5 GB of memory.
 EOF
 }
 
@@ -97,6 +100,9 @@ esac
 cd "${ROOT_DIR}"
 if [[ "${run_port_types}" == true ]]; then
     "${python_command[@]}" scripts/check_port_types.py
+fi
+if [[ "${UA_TEST_PROCESSES:-1}" != 1 && ( "${profile}" == fast || "${profile}" == upgrade ) ]]; then
+    exec "${python_command[@]}" scripts/run_tests_in_parallel.py --processes "${UA_TEST_PROCESSES}" "${profile_args[@]}" "$@"
 fi
 if [[ ${#profile_args[@]} -gt 0 ]]; then
     exec "${pytest_command[@]}" "${profile_args[@]}" "$@"
