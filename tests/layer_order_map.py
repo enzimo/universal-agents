@@ -540,6 +540,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_tools.broker_execution_ssh": "DP7a",
     "custom_tools.broker_web_requests": "DP7a",
     "custom_tools.calculator": "DP7a",
+    "custom_tools.calculator_engine": "DP7a",
     "custom_tools.calculator_parsing": "DP7a",
     "custom_tools.calculator_time_limit": "DP7a",
     "custom_tools.code_sandbox": "DP7s",

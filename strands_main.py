@@ -1325,10 +1325,17 @@ def run_with_args(args: argparse.Namespace) -> None:
             sys.exit(1)
 
     # Import here to avoid circular imports
-    # Warm the SDK on this main thread before agent construction starts workers.
-    from custom_agents.litellm_runtime import initialize_litellm
+    from custom_agents.litellm_runtime import (
+        initialize_litellm,
+        settings_use_litellm,
+        use_bundled_litellm_catalog,
+    )
 
-    initialize_litellm()
+    # The library is large, so only an agent whose settings can use it loads it,
+    # here on the main thread before agent construction starts workers.
+    use_bundled_litellm_catalog()
+    if settings_use_litellm({**agent_runtime_settings, 'model_provider': model_provider}):
+        initialize_litellm()
     from custom_agents.strands_team import (
         AGENT_TYPE_MAP,
         create_strands_agent,
