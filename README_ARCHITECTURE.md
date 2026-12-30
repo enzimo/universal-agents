@@ -6487,6 +6487,14 @@ tracking) so forged markers cannot shield sibling or oversized blocks, and
 `artifact_manifest_path` only when it resolves to a `manifest.json` file under
 `storage.artifact_root` whose `tool_use_id` matches the block (saving the
 block's raw text to a new artifact otherwise).
+The preview of an oversized result keeps its start and its end, because errors
+and totals are often in the last lines. When saving fails
+(`event=tool_result_save_failed`), the per-call limit still holds: the model
+gets a longer preview, any images and documents as they were, and is told that
+the rest cannot be read back.
+Model providers are sent only a result's `content`, so an MCP answer that holds
+only `structuredContent` gets that data added as text where the agent receives
+it (`custom_agents.sdk.strands.mcp.BrokeredMCPClient`).
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
 (`custom_agents/saved_output_retention.py`). Their readers never retry or make up a

@@ -9,7 +9,7 @@ import json
 import logging
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +45,15 @@ from storage.artifact_repository import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The end's share of a preview: errors and totals are often in the last lines.
+PREVIEW_TAIL_SHARE = 0.4
+# What a result that could not be saved keeps: more than the preview of a saved
+# one, because the rest is lost, and half the limit, because quoting the text as
+# JSON lengthens it.
+UNSAVED_PREVIEW_SHARE = 0.5
+# Blocks no preview can stand in for; they do not count toward the text limit.
+_MEDIA_BLOCK_KEYS = ("image", "document")
 
 STRUCTURED_OUTPUT_TOOL_NAMES = {
     "ModelAgentTurnDecision",
@@ -474,11 +483,29 @@ class TaskAwareToolResultOffloader:
             )
         except Exception as exc:
             self.logger.warning(
-                "Failed to offload oversized tool result: tool=%s toolUseId=%s error=%s",
+                "An oversized tool result could not be saved, so the model gets only its start and end. "
+                "event=tool_result_save_failed tool=%s toolUseId=%s result_tokens=%s max_tokens=%s "
+                "error_type=%s error=%s",
                 tool_name,
                 tool_use_id,
+                result_tokens,
+                per_call_limit,
+                type(exc).__name__,
                 exc,
             )
+            media = [
+                block
+                for block in (content if isinstance(content, list) else [])
+                if isinstance(block, dict) and any(key in block for key in _MEDIA_BLOCK_KEYS)
+            ]
+            payload = self._unsaved_payload(
+                event=event,
+                tool_name=tool_name,
+                result_tokens=result_tokens,
+                result_text=result_text,
+                per_call_limit=per_call_limit,
+            )
+            self._replace_result(event, tool_use_id, replacement_status, payload, media)
             return
 
         payload = self._replacement_payload(
@@ -514,12 +541,24 @@ class TaskAwareToolResultOffloader:
             stored.get("artifact_manifest_path"),
         )
 
+        self._replace_result(event, tool_use_id, replacement_status, payload)
+
+    def _replace_result(
+        self,
+        event: AfterToolCallEvent,
+        tool_use_id: Any,
+        status: Literal["success", "error"],
+        payload: Dict[str, Any],
+        media: Sequence[Any] = (),
+    ) -> None:
+        """Give the model ``payload`` as the result's text, followed by the blocks kept as they were."""
+
         serialized_replacement = json.dumps(payload, indent=2, sort_keys=True)
-        self._record_produced_replacement(tool_use_id_key, serialized_replacement)
+        self._record_produced_replacement(str(tool_use_id or ""), serialized_replacement)
         event.result = {
             "toolUseId": tool_use_id,
-            "status": replacement_status,
-            "content": [{"text": serialized_replacement}],
+            "status": status,
+            "content": [{"text": serialized_replacement}, *media],
         }
 
     def _apply_ingestion_hygiene(
@@ -701,6 +740,44 @@ class TaskAwareToolResultOffloader:
         model = getattr(getattr(event, "agent", None), "model", None) or self.model
         return count_message_tokens(model, [{"role": "user", "content": [{"toolResult": event.result}]}])
 
+    def _preview(self, event: AfterToolCallEvent, max_tokens: int) -> str:
+        model = getattr(getattr(event, "agent", None), "model", None) or self.model
+        return _start_and_end(
+            self._preview_source(event.result),
+            max_tokens=max(0, max_tokens),
+            estimate=lambda text: count_text_tokens(model, text),
+        )
+
+    def _unsaved_payload(
+        self,
+        *,
+        event: AfterToolCallEvent,
+        tool_name: str,
+        result_tokens: int,
+        result_text: str,
+        per_call_limit: int,
+    ) -> Dict[str, Any]:
+        """What the model reads when saving failed: a preview, and that the rest is lost."""
+
+        preview_tokens = int(per_call_limit * UNSAVED_PREVIEW_SHARE)
+        return {
+            "status": "shortened_not_saved",
+            "message": (
+                "This tool result was larger than the per-call limit and could not be saved. "
+                "Only the preview is left; the rest cannot be read back."
+            ),
+            "tool_name": tool_name,
+            "tool_use_id": event.tool_use.get("toolUseId") or self._result_value(event.result, "toolUseId"),
+            "original_tokens": result_tokens,
+            "original_chars": len(result_text),
+            "max_tool_result_tokens_per_call": per_call_limit,
+            "preview_tokens": preview_tokens,
+            "preview": self._preview(event, preview_tokens),
+            "mitigation_hints": [
+                "If the missing part matters, get it with narrower parameters. Do not repeat a call that changes something.",
+            ],
+        }
+
     def _replacement_payload(
         self,
         *,
@@ -726,14 +803,7 @@ class TaskAwareToolResultOffloader:
             "original_chars": len(result_text),
             "max_tool_result_tokens_per_call": per_call_limit,
             "preview_tokens": self.config.preview_tokens,
-            "preview": truncate_to_token_budget(
-                self._preview_source(event.result),
-                max_tokens=max(0, int(self.config.preview_tokens)),
-                estimate=lambda text: count_message_tokens(
-                    getattr(getattr(event, "agent", None), "model", None) or self.model,
-                    [{"role": "user", "content": [{"text": text}]}],
-                ),
-            ),
+            "preview": self._preview(event, int(self.config.preview_tokens)),
             "blocks": [
                 {
                     "index": block.get("index"),
@@ -822,6 +892,25 @@ class TaskAwareToolResultOffloader:
     @staticmethod
     def _result_value(result: Any, key: str) -> Any:
         return result.get(key) if isinstance(result, dict) else None
+
+
+def _start_and_end(text: str, *, max_tokens: int, estimate: Callable[[str], int]) -> str:
+    """``text`` within ``max_tokens``: whole, or its start and end around a note of what is missing."""
+
+    if estimate(text) <= max_tokens:
+        return text
+
+    def note(characters: int) -> str:
+        return f"\n[... {characters} characters left out ...]\n"
+
+    budget = max_tokens - estimate(note(len(text)))
+    tail_tokens = int(budget * PREVIEW_TAIL_SHARE)
+    if tail_tokens <= 0:
+        # Too small a budget for both ends and the note.
+        return truncate_to_token_budget(text, max_tokens=max_tokens, estimate=estimate)
+    head = truncate_to_token_budget(text, max_tokens=budget - tail_tokens, estimate=estimate)
+    tail = truncate_to_token_budget(text[len(head):], max_tokens=tail_tokens, estimate=estimate, from_tail=True)
+    return f"{head}{note(len(text) - len(head) - len(tail))}{tail}"
 
 
 def _is_structured_output_tool(event: AfterToolCallEvent) -> bool:
