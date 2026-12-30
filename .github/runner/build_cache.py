@@ -115,15 +115,21 @@ def entries(config: dict, remove) -> list[tuple[Path, dict, int]]:
         if (row["repository"] not in config["repositories"]
                 or path.name != key(row["repository"], row["scope"])):
             raise ValueError("Invalid build cache ownership")
-        # npm's cache option also redirects npx execution environments. Keep
-        # only download data between jobs. rmtree removes internal links without
-        # following them; reject links at the deletion boundary itself.
-        reject_link(path / "npm")
-        for name in ("_npx", "_logs"):
-            disposable = path / "npm" / name
-            reject_link(disposable)
-            remove(disposable)
-        result.append((path, row, size(path)))
+        # Only the job that uses a cache changes it, and prepare() then forgets its
+        # size. So every other cache keeps the size measured after its last job:
+        # reading all of them from a hard drive took over three minutes per job.
+        if "bytes" not in row:
+            # npm's cache option also redirects npx execution environments. Keep
+            # only download data between jobs. rmtree removes internal links without
+            # following them; reject links at the deletion boundary itself.
+            reject_link(path / "npm")
+            for name in ("_npx", "_logs"):
+                disposable = path / "npm" / name
+                reject_link(disposable)
+                remove(disposable)
+            row["bytes"] = size(path)
+            write_json(metadata, row)
+        result.append((path, row, row["bytes"]))
     return sorted(result, key=lambda entry: entry[1]["last_used"])
 
 
@@ -153,6 +159,7 @@ def prepare(config: dict) -> dict[str, str]:
     path = root(config) / key(repository, cache_scope)
     reject_link(path)
     path.mkdir(exist_ok=True)
+    # No "bytes": the job is about to change this cache, so entries() measures it again.
     write_json(path / "entry.json", {
         "repository": repository, "scope": cache_scope, "last_used": time.time(),
     })
