@@ -3416,7 +3416,6 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "AgentCatalogLookup": "ua_kernel.ports.agent_catalog",
     "bundled_nats_store_dir": "ua_kernel.nats_service_config",
     "local_nats_enabled_from_env": "ua_kernel.nats_service_config",
-    "resolve_nats_service_root": "ua_kernel.nats_service_config",
     "BUNDLED_NATS_STORE_DIR_ENV": "ua_kernel.nats_service_config",
     "LOCAL_NATS_ENABLED_ENV": "ua_kernel.nats_service_config",
     "atomic_write_bytes": "ua_kernel.atomic_io",

@@ -22,7 +22,6 @@ from runtime_settings.services import Crawl4AIServiceSettings, SearXNGServiceSet
 from runtime_settings.telemetry import ActivityCollectorSettings
 from runtime_settings.values import _normalize_positive_float
 from ua_kernel import safe_open
-from ua_kernel.nats_service_config import resolve_nats_service_root
 from ua_kernel.skill_urls import validate_github_repository_url
 from ua_kernel.transfer.container import TransferFileError, TransferReader
 from ua_kernel.transfer.private_files import write_private_json
@@ -214,12 +213,6 @@ class TestExplicitEmptyEnvIsolation:
             )
             is None
         )
-
-    def test_resolve_nats_service_root_respects_empty_env(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("TEAM_NATS_SERVICE_ROOT", str(tmp_path / "ambient-nats"))
-        assert resolve_nats_service_root(env={}) == Path("/data/services/nats").resolve()
 
 
 class TestFinitePositiveFloatValidation:

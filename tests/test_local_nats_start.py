@@ -33,6 +33,8 @@ import pytest
 import docker.nats_service as nats_service
 from tests.own_nats_server import own_nats_server_process
 from tests.owned_processes import record_started_processes, stop_owned_process, stopped_at_exit
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.nats_service_config import BUNDLED_NATS_STORE_DIR_ENV
 
 _LOGGER = logging.getLogger("test_local_nats_start")
 _LISTENING = re.compile(r"Listening for client connections on 127\.0\.0\.1:(\d+)")
@@ -41,8 +43,6 @@ needs_nats_server = pytest.mark.skipif(find_nats_server_binary() is None, reason
 
 
 def _start(tmp_path: Path) -> subprocess.Popen[bytes]:
-    from ua_kernel.instance_layout import InstanceLayout
-
     # Like the launcher, pass a full environment without NATS credentials.
     env = {key: value for key, value in os.environ.items() if not key.startswith("NATS_")}
     return nats_service.start_local_nats(
@@ -95,6 +95,28 @@ def other_server(tmp_path: Path) -> Iterator[tuple[int, subprocess.Popen[bytes]]
         require_nats_server_binary(skip_reason="nats-server binary is not installed"), folder
     ) as (url, process):
         yield int(url.rsplit(":", 1)[1]), process
+
+
+@needs_nats_server
+def test_the_server_keeps_its_files_inside_the_instance_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native install's instance is anywhere; only in Docker is it /data."""
+
+    monkeypatch.setattr(nats_service, "INTERNAL_NATS_PORT", -1)
+    monkeypatch.setattr(nats_service, "INTERNAL_NATS_MONITOR_PORT", -1)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("NATS_")}
+    layout = InstanceLayout.at(tmp_path / "instance")
+
+    process = nats_service.start_local_nats(
+        env=env, logger=_LOGGER, cwd=tmp_path, partitions=96, layout=layout
+    )
+
+    with stopped_at_exit(process, name="nats-server of the instance"):
+        folder = layout.root / "services" / "nats"
+        assert env[BUNDLED_NATS_STORE_DIR_ENV] == str(folder / "data")
+        assert (folder / "data" / "jetstream").is_dir()
+        assert (folder / "log" / "nats-server-startup.log").is_file()
 
 
 @needs_nats_server
