@@ -1643,21 +1643,6 @@ class LLMTurnExecutor:
         except (TypeError, ValueError):
             return 1
 
-    def _is_provider_context_overflow_error(self, error: BaseException) -> bool:
-        text = str(error).lower()
-        markers = [
-            "input length",
-            "context length",
-            "maximum context",
-            "maximum allowed length",
-            "prompt is too long",
-            "too many tokens",
-            "context_length_exceeded",
-            "request too large",
-            "413",
-        ]
-        return any(marker in text for marker in markers)
-
     def _configured_provider_endpoint_host(self) -> Optional[str]:
         if str(self.settings.model_provider or "").strip().lower() != "litellm":
             return None
@@ -1834,7 +1819,7 @@ class LLMTurnExecutor:
         decision = decide_provider_context_retry(
             budget_state,
             recovery_enabled=self._should_recover_context_overflow(),
-            is_context_overflow=self._is_provider_context_overflow_error(error),
+            is_context_overflow=classify_provider_error(error).context_overflow,
             tool_calls_started=tool_calls_started,
             provider_retry_attempt=provider_retry_attempt,
             max_provider_retry_attempts=self._max_provider_context_retry_attempts(),
@@ -2641,6 +2626,7 @@ class LLMTurnExecutor:
             if turn.is_peer_answer_turn:
                 raise
             trigger = RecoverablePauseTrigger.PROVIDER_OVERLOADED
+            provider_refused = classified.overload or classified.out_of_credit
             task_info = (
                 await self.tasks.runtime.run(
                     self.tasks.get_task_info, turn.active_task_id
@@ -2649,17 +2635,18 @@ class LLMTurnExecutor:
                 else None
             )
             if (
-                classified.overload
+                provider_refused
                 and task_info is not None
                 and isinstance(turn.msg_content, Task)
                 and turn.msg_content.parent_task_id
             ):
                 # Delegated work waits out the limit and retries without asking
-                # anyone; it raises a hand-off or a typed failure
+                # anyone (or fails at once when the account is out of credit);
+                # it raises a hand-off or a typed failure
                 # (custom_agents.provider_limits).
                 await self.effects.handle_delegated_provider_limit(task_info=task_info, error=e)
             if (
-                classified.overload
+                provider_refused
                 and task_info is not None
                 and self.effects.runtime_budget_trigger_enabled(trigger)
                 and (

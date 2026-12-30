@@ -18,7 +18,8 @@ hit the same limit. Now, for delegated work (owner's decision 2026-10-04):
    call, so retrying it repeats nothing.
 3. After ``provider_limit.max_retries`` waits the task fails with a typed
    failure (``TaskFailureV1``, category ``provider_limited``), so the requester's
-   trusted code knows why without reading error text.
+   trusted code knows why without reading error text. An account that is out
+   of credit or quota fails this way at once, because waiting does not help.
 
 TeamArchitect's own tasks keep the person-guided pause.
 """
@@ -86,7 +87,8 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
     """Wait out a provider limit on a delegated task; always raises.
 
     Raises ``ProviderCooldownScheduled`` after pausing the task with a retry
-    timer, or ``ProviderLimitExhausted`` once retries are used up.
+    timer, or ``ProviderLimitExhausted`` once retries are used up or when the
+    account is out of credit.
     """
 
     from custom_agents.worker_pool_settings import current_worker_pool_settings
@@ -94,7 +96,8 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
     settings = current_worker_pool_settings(agent).provider_limit
     task_id = task_info.task.task_id
     run = agent.task_manager.operations_runtime.run
-    status_code = classify_provider_error(error).status_code
+    classified = classify_provider_error(error)
+    status_code = classified.status_code
     try:
         await run(partial(_record_event, agent, task_id=task_id, status_code=status_code))
     except Exception:
@@ -105,7 +108,7 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
             task_id,
         )
     waited = _cooldowns_so_far(task_info)
-    if waited >= settings.max_retries:
+    if classified.out_of_credit or waited >= settings.max_retries:
         failure = TaskFailureV1(
             category=TaskFailureCategory.PROVIDER_LIMITED,
             provider=getattr(agent, "model_provider", None),
@@ -116,16 +119,20 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
         agent.logger.error(
             "The model provider kept refusing calls; the delegated task fails as provider-limited. "
             "event=provider_limit_retries_exhausted agent_id=%s task_id=%s retries=%s provider=%s "
-            "model=%s status_code=%s",
+            "model=%s status_code=%s out_of_credit=%s",
             agent.id,
             task_id,
             waited,
             failure.provider,
             failure.model_id,
             status_code,
+            classified.out_of_credit,
         )
         raise ProviderLimitExhausted(
-            "The model provider kept refusing calls (rate limit, quota or overload) after "
+            "The model provider account is out of credit or quota, so this task could not be finished. "
+            "Add credit with the provider or choose another model, then try again."
+            if classified.out_of_credit
+            else "The model provider kept refusing calls (rate limit, quota or overload) after "
             f"{waited} retries, so this task could not be finished now.",
             failure,
         ) from error

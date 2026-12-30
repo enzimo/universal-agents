@@ -106,6 +106,21 @@ async def test_retries_used_up_fail_the_task_with_a_typed_reason(tmp_path):
     assert states == []
 
 
+@pytest.mark.asyncio
+async def test_a_used_up_quota_fails_the_task_without_waiting(tmp_path):
+    agent, task_info, states, entries, storage = _worker(tmp_path)
+    with pytest.raises(ProviderLimitExhausted, match="out of credit") as raised:
+        await handle_delegated_provider_limit(
+            agent, task_info=task_info, error=_Overloaded("Error code: 429 - {'code': 'insufficient_quota'}")
+        )
+    failure = raised.value.failure
+    assert (failure.category, failure.status_code, failure.attempts) == (TaskFailureCategory.PROVIDER_LIMITED, 429, 0)
+    assert states == [] and entries == []
+    agent.schedule_provider_cooldown_retry.assert_not_awaited()
+    # The controller still hears of it, so it starts no more workers of the type.
+    assert len(WorkerPoolRepository(storage).provider_limit_events("team_t", since=datetime(2000, 1, 1, tzinfo=timezone.utc))) == 1
+
+
 # -- claims on the requester ---------------------------------------------------------
 
 

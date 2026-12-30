@@ -348,6 +348,7 @@ _FAILURE_FLAG_REASONS: tuple[tuple[str, AssessmentReason], ...] = (
     ("key_rejected", AssessmentReason.MODEL_KEY_REJECTED),
     ("timeout", AssessmentReason.MODEL_TIMED_OUT),
     ("connectivity", AssessmentReason.MODEL_UNREACHABLE),
+    ("context_overflow", AssessmentReason.INPUT_TOO_LARGE_FOR_MODEL),
     ("overload", AssessmentReason.MODEL_BUSY),
 )
 

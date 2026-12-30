@@ -4,12 +4,25 @@ Every boolean flag on ``ProviderErrorClassification`` is evaluated independently
 in one pass over ``iter_exception_chain(error)`` with exact non-exclusive parity
 (C02) so failures matching multiple markers (e.g., connectivity + timeout or
 overload + timeout) preserve every applicable flag and callers read flags in
-their own precedence order.
+their own precedence order. Four rules decide between flags:
+
+- A ``ModelKeyError`` in the chain is a local key problem, never the provider's.
+- A refused connection is ``connectivity``, not ``overload``: waiting does not fix
+  an address. A connection that broke after it was made is ``overload``.
+- A used-up account is ``out_of_credit``, not ``overload``: waiting adds no credit.
+  Only the provider's code or billing words count, because Gemini words its
+  per-minute limit like OpenAI's used-up quota.
+- Throttling is decided before ``context_overflow``: Bedrock's rate limit says "too
+  many tokens" and some adapters report it as an overflow. The exception is one
+  request larger than the limit itself, which only shrinking helps.
+
+``tests/fixtures/provider_error_cases.json`` lists the expected flags per provider.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Optional
 
@@ -63,7 +76,7 @@ class ModelStreamTimeoutError(TimeoutError):
     ``limit``: no model output within the idle limit (``idle``), the whole call
     ran past its limit (``call``), or the provider's HTTP client gave up while
     reading the open stream (``read``). The message carries no numbers on
-    purpose: other classifiers match text such as "413", and the limits are
+    purpose: other code matches numbers in error text, and the limits are
     kept as attributes and in the watchdog's log line instead.
     """
 
@@ -86,7 +99,11 @@ class ModelStreamTimeoutError(TimeoutError):
 
 @dataclass(frozen=True)
 class ProviderErrorClassification:
-    """Independent non-exclusive provider-error classification flags (C02, C23)."""
+    """Independent non-exclusive provider-error classification flags (C02, C23).
+
+    ``overload`` means the provider cannot answer now and waiting helps: a rate
+    limit, an overload, a gateway error or a dropped connection.
+    """
 
     model_key: bool
     connectivity: bool
@@ -95,32 +112,73 @@ class ProviderErrorClassification:
     key_rejected: bool
     failover_eligible: bool
     status_code: int | None
+    context_overflow: bool = False
+    out_of_credit: bool = False
 
 
+# An HTTP status written out in an error's text, such as "Error code: 429" or "'code': 502".
+_STATED_STATUS = re.compile(r"""(?:(?:error|status)[ _]code|code['"])\s*[:=]\s*['"]?(\d{3})\b""")
+
+_OVERLOAD_STATUSES = frozenset({429, 502, 503, 529})
+_OVERLOAD_TYPE_MARKERS = ("modelthrottledexception",)
 _OVERLOAD_MARKERS = (
-    "engine is currently overloaded",
-    "currently overloaded",
-    "overloaded. please try again later",
-    "provider overloaded",
-    "throttling_error",
+    "overloaded",
     "throttl",
     "ratelimiterror",
     "rate limit",
+    "rate_limit",
     "too many requests",
+    "please wait before trying again",
     "server is busy",
     "provider is busy",
     "temporarily unavailable",
     "service unavailable",
-    "error code: 429",
-    "status code: 429",
-    "code': '429",
-    '"code": "429',
-    "error code: 503",
-    "status code: 503",
+    "serviceunavailable",
 )
 
+_DROPPED_TYPE_MARKERS = (
+    "clientpayloaderror",
+    "connectionreseterror",
+    "readerror",
+    "remoteprotocolerror",
+    "serverdisconnectederror",
+)
+_DROPPED_TEXT_MARKERS = (
+    "connection reset by peer",
+    "incomplete chunked read",
+    "peer closed connection",
+    "server disconnected",
+)
+
+_OUT_OF_CREDIT_STATUS = 402
+_OUT_OF_CREDIT_MARKERS = (
+    "insufficient_quota",
+    "credit balance is too low",
+    "insufficient credits",
+    "insufficient balance",
+)
+
+_OVERSIZED_REQUEST_STATUS = 413
+_OVERSIZED_REQUEST_MARKERS = ("request too large",)
+_OVERFLOW_TYPE_MARKERS = ("contextwindowexceedederror", "contextwindowoverflowexception")
+_OVERFLOW_TEXT_MARKERS = (
+    "input length",
+    "input is too long",
+    "context length",
+    "context_length_exceeded",
+    "context window exceeded",
+    "exceeds the context window",
+    "maximum context",
+    "maximum allowed length",
+    "prompt is too long",
+    "too many tokens",
+)
+
+# SDK wrappers used for refused and dropped connections alike; their cause tells which.
+_CONNECTION_TYPE_MARKERS = ("apiconnectionerror", "modelnetworkexception")
+_CONNECTION_TEXT_MARKERS = ("litellm_proxyexception - connection error",)
+
 _CONNECTIVITY_TYPE_MARKERS = (
-    "apiconnectionerror",
     "clientconnectorerror",
     "connectionrefusederror",
     "connecterror",
@@ -139,7 +197,6 @@ _CONNECTIVITY_TEXT_MARKERS = (
     "network is unreachable",
     "no route to host",
     "certificate verify failed",
-    "litellm_proxyexception - connection error",
 )
 
 _TIMEOUT_TYPE_MARKERS = ("apitimeouterror",)
@@ -159,10 +216,6 @@ _TIMEOUT_TEXT_MARKERS = (
 _FAILOVER_ONLY_MARKERS = (
     "midstreamfallbackerror",
     "an error occurred during streaming",
-    "error code: 500",
-    "status code: 500",
-    "code': '500",
-    '"code": "500',
 )
 
 _KEY_REJECTED_TYPE_MARKERS = ("authenticationerror",)
@@ -176,8 +229,8 @@ _KEY_REJECTED_TEXT_MARKERS = (
 )
 
 
-def iter_exception_chain(error: BaseException) -> Iterator[BaseException]:
-    """Yield an exception and its explicit/implicit causes without looping."""
+def iter_exception_chain(error: BaseException, *, explicit_only: bool = False) -> Iterator[BaseException]:
+    """Yield an exception and its explicit (and, by default, implicit) causes without looping."""
 
     seen: set[int] = set()
     current: Optional[BaseException] = error
@@ -186,7 +239,8 @@ def iter_exception_chain(error: BaseException) -> Iterator[BaseException]:
         yield current
         # Strands also retains the original error on wrappers constructed
         # outside an except block, where Python sets neither cause nor context.
-        wrapped = current.__cause__ or current.__context__ or getattr(current, "original_exception", None)
+        implicit = None if explicit_only else current.__context__
+        wrapped = current.__cause__ or implicit or getattr(current, "original_exception", None)
         current = wrapped if isinstance(wrapped, BaseException) else None
 
 
@@ -204,15 +258,45 @@ def _matches_chain(
     return False
 
 
-def _status_code_from_chain(chain: tuple[BaseException, ...]) -> int | None:
+def _carried_statuses(chain: tuple[BaseException, ...]) -> Iterator[int]:
+    """HTTP statuses the exceptions carry themselves or on their response (a dictionary in botocore)."""
+
     for current in chain:
-        for candidate in (
-            getattr(current, "status_code", None),
-            getattr(getattr(current, "response", None), "status_code", None),
-        ):
+        response = getattr(current, "response", None)
+        on_response = getattr(response, "status_code", None)
+        if isinstance(response, Mapping):
+            on_response = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        for candidate in (getattr(current, "status_code", None), on_response):
             if isinstance(candidate, int):
-                return candidate
-    return None
+                yield candidate
+
+
+def _entries_and_statuses(chain: tuple[BaseException, ...]) -> tuple[tuple[tuple[str, str], ...], set[int]]:
+    """Each exception's lower-case type name and text, and every HTTP status carried or written out."""
+
+    entries = []
+    for current in chain:
+        # A stream error may carry the provider's code ("insufficient_quota") only as an attribute.
+        code = getattr(current, "code", None)
+        text = f"{current} {code}" if isinstance(code, str) else str(current)
+        entries.append((type(current).__name__.lower(), text.lower()))
+    stated = {int(status) for _type, text in entries for status in _STATED_STATUS.findall(text)}
+    return tuple(entries), stated | set(_carried_statuses(chain))
+
+
+def _context_overflow(error: BaseException, *, throttled: bool) -> bool:
+    """Whether the model refused the input as too large.
+
+    Reads only explicit causes: Strands calls the model again while it handles an
+    overflow, so a later, unrelated failure has that overflow as implicit context.
+    """
+
+    entries, statuses = _entries_and_statuses(tuple(iter_exception_chain(error, explicit_only=True)))
+    if _OVERSIZED_REQUEST_STATUS in statuses or _matches_chain(entries, text_markers=_OVERSIZED_REQUEST_MARKERS):
+        return True
+    return not throttled and _matches_chain(
+        entries, text_markers=_OVERFLOW_TEXT_MARKERS, type_markers=_OVERFLOW_TYPE_MARKERS
+    )
 
 
 def _timeout_from_chain(
@@ -249,14 +333,24 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
             status_code=None,
         )
 
-    entries = tuple((type(current).__name__.lower(), str(current).lower()) for current in chain)
-    status_code = _status_code_from_chain(chain)
+    entries, statuses = _entries_and_statuses(chain)
+    status_code = next(_carried_statuses(chain), None)
+    dropped = _matches_chain(entries, text_markers=_DROPPED_TEXT_MARKERS, type_markers=_DROPPED_TYPE_MARKERS)
     connectivity = _matches_chain(
         entries,
         text_markers=_CONNECTIVITY_TEXT_MARKERS,
         type_markers=_CONNECTIVITY_TYPE_MARKERS,
+    ) or (
+        not dropped
+        and _matches_chain(entries, text_markers=_CONNECTION_TEXT_MARKERS, type_markers=_CONNECTION_TYPE_MARKERS)
     )
-    overload = (not connectivity) and _matches_chain(entries, text_markers=_OVERLOAD_MARKERS)
+    out_of_credit = _OUT_OF_CREDIT_STATUS in statuses or _matches_chain(entries, text_markers=_OUT_OF_CREDIT_MARKERS)
+    throttled = (
+        dropped
+        or not statuses.isdisjoint(_OVERLOAD_STATUSES)
+        or _matches_chain(entries, text_markers=_OVERLOAD_MARKERS, type_markers=_OVERLOAD_TYPE_MARKERS)
+    )
+    overload = throttled and not connectivity and not out_of_credit
     timeout = _timeout_from_chain(chain, entries)
     key_rejected = status_code == 401 or _matches_chain(
         entries,
@@ -264,9 +358,11 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
         type_markers=_KEY_REJECTED_TYPE_MARKERS,
     )
     failover_eligible = (
-        overload
+        throttled
         or connectivity
+        or out_of_credit
         or timeout
+        or 500 in statuses
         or _matches_chain(entries, text_markers=_FAILOVER_ONLY_MARKERS)
     )
     return ProviderErrorClassification(
@@ -277,6 +373,8 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
         key_rejected=key_rejected,
         failover_eligible=failover_eligible,
         status_code=status_code,
+        context_overflow=_context_overflow(error, throttled=throttled),
+        out_of_credit=out_of_credit,
     )
 
 

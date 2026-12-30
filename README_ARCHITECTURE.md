@@ -707,6 +707,13 @@ each. They run in parallel on as many workers as the team allows:
   added. After `provider_limit.max_retries` the task fails with a typed
   `TaskFailureV1` (`provider_limited`), which wakes the requester
   (`custom_agents/provider_limits.py`).
+  An account that is out of credit or quota fails this way at once, because
+  waiting does not help. One classifier decides what a provider error means
+  for compaction, waiting, failover and messages to people
+  (`ua_kernel.provider_errors.classify_provider_error`); its rules and their
+  reasons are in the module's docstring, and
+  `tests/fixtures/provider_error_cases.json` lists the expected result per
+  provider. Add a case there before changing what it matches.
 - **Lost workers.** A task whose worker died is taken over by a replacement, or
   handed back to the queue after a lost lease; each move to another worker is
   counted from claims, and after `max_retries_after_worker_loss` (3) moves the
