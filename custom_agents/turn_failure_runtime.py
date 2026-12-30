@@ -56,7 +56,7 @@ from ua_kernel.provider_errors import (
 )
 from custom_agents.provider_limits import ProviderLimitExhausted
 from ua_kernel.task_wait_limit import TaskWaitLimitReached
-from ua_kernel.turn_errors import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import ModelReplyUnfinished, TurnActionRecoveryScheduled
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_messages.enums import ProgressState
 from runtime_hosting.execution_lanes import executing_parallel_task_ids, lane_for_task
@@ -120,6 +120,7 @@ def task_runtime_error_message(error: Exception, *, task_id: str | None = None) 
         (
             ProviderConnectivityError,
             ProviderTimeoutError,
+            ModelReplyUnfinished,
             ObjectiveWorkCompletionError,
             ProviderLimitExhausted,
             TaskWaitLimitReached,
@@ -175,6 +176,11 @@ def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
         logger.warning(
             "[%s] event=model_provider_limited task_id=%s outcome=failed attempts=%s",
             agent.id, task_id, error.failure.attempts,
+        )
+    elif isinstance(error, ModelReplyUnfinished):
+        logger.warning(
+            "[%s] event=model_reply_unfinished_failed task_id=%s stop_reason=%s outcome=failed",
+            agent.id, task_id, error.stop_reason,
         )
     elif isinstance(error, MaxTokensReachedException):
         logger.exception(

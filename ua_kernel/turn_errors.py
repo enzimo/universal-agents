@@ -1,4 +1,4 @@
-"""Shared turn-lifecycle exceptions (``TurnActionRefused``, ``TurnEnded``).
+"""Shared turn-lifecycle exceptions (``TurnActionRefused``, ``TurnEnded``, ``ModelReplyUnfinished``).
 
 Why ``TurnActionRefused`` is terminal: the outbox's model recovery runs the task
 again with a recovery note, and each such turn records a new action batch. The
@@ -21,6 +21,8 @@ Raise ``TurnActionRefused`` only when another attempt would meet the same refusa
 
 from __future__ import annotations
 
+from types import MappingProxyType
+
 
 class TurnActionRefused(RuntimeError):
     """Trusted code refused this turn action for good; another model turn would meet the same refusal.
@@ -39,6 +41,36 @@ class TurnEnded(RuntimeError):
     """The bound task's model turn ended or was asked to stop (or none runs), so its work did not run to the end."""
 
 
+_REPLY_FILTERED_MESSAGE = (
+    "The model provider's safety filter stopped the reply before it was complete, so the reply was not used. "
+    "Rephrase the request and send it again."
+)
+_REPLY_OUT_OF_ROOM_MESSAGE = (
+    "The model ran out of room before its reply was complete, so the reply was not used. "
+    "Retry with a smaller request or split it into steps."
+)
+# The Strands stop reasons of a reply the provider ended early. Strands returns
+# these as an ordinary result; only ``max_tokens`` raises by itself
+# (``MaxTokensReachedException``).
+UNFINISHED_REPLY_MESSAGES = MappingProxyType({
+    "content_filtered": _REPLY_FILTERED_MESSAGE,
+    "guardrail_intervened": _REPLY_FILTERED_MESSAGE,
+    "refusal": _REPLY_FILTERED_MESSAGE,
+    "model_context_window_exceeded": _REPLY_OUT_OF_ROOM_MESSAGE,
+})
+
+
+class ModelReplyUnfinished(RuntimeError):
+    """The provider stopped the model's reply early (``stop_reason``), so what arrived is not an answer.
+
+    ``str(error)`` is the plain statement the requester reads.
+    """
+
+    def __init__(self, stop_reason: str) -> None:
+        super().__init__(UNFINISHED_REPLY_MESSAGES[stop_reason])
+        self.stop_reason = stop_reason
+
+
 class TurnActionRecoveryScheduled(RuntimeError):
     """Raised when runtime action execution has been durably paused for recovery."""
 
@@ -52,6 +84,8 @@ class PeerQuestionRetryDeferred(RuntimeError):
 
 
 __all__ = [
+    "UNFINISHED_REPLY_MESSAGES",
+    "ModelReplyUnfinished",
     "PeerQuestionRetryDeferred",
     "TurnActionRecoveryScheduled",
     "TurnActionRefused",

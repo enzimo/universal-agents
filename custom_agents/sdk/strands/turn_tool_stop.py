@@ -18,6 +18,11 @@ Only then does it pass the outcome on. So everything that waits for the turn
 also waits for its commands, without each stop path waiting on its own. A turn
 that ends normally leaves background processes alone, as before.
 
+A reply the provider stopped early (a safety filter, a full context window) is
+not a result: Strands returns its partial text like a finished answer, so this
+is where it becomes ``ModelReplyUnfinished``, before any caller reads it. A
+reply cut off by the output limit already raises inside Strands.
+
 The call gets only keywords ``Agent.invoke_async`` declares. Strands treats any
 other keyword as its deprecated ``**kwargs``: it warns, and hands tools and
 hooks ``{**kwargs, "invocation_state": <the turn's dict>}``, with the turn's
@@ -60,6 +65,7 @@ from ua_kernel.ports.tool_stop import (
     RunningToolCall,
     ToolStopHandle,
 )
+from ua_kernel.turn_errors import UNFINISHED_REPLY_MESSAGES, ModelReplyUnfinished
 
 _POLL_SECONDS = 0.05
 
@@ -143,7 +149,24 @@ async def invoke_with_tool_stop(
             await stop_tool_calls(tool_stop, logger, reason=f"invocation_failed:{type(exc).__name__}")
         raise
     _report_tool_calls_after_return(tool_stop, logger)
+    _refuse_unfinished_reply(result, tool_stop, logger)
     return result
+
+
+def _refuse_unfinished_reply(result: Any, tool_stop: ToolStopHandle, logger: logging.Logger) -> None:
+    """Raise ``ModelReplyUnfinished`` when the provider stopped the reply early."""
+
+    stop_reason = str(getattr(result, "stop_reason", None) or "")
+    if stop_reason not in UNFINISHED_REPLY_MESSAGES:
+        return
+    logger.warning(
+        "The provider stopped the model's reply early, so the reply is not used. "
+        "event=model_reply_unfinished agent_id=%s task_id=%s stop_reason=%s",
+        tool_stop.agent_id,
+        tool_stop.task_id,
+        stop_reason,
+    )
+    raise ModelReplyUnfinished(stop_reason)
 
 
 async def stop_tool_calls(tool_stop: ToolStopHandle, logger: logging.Logger, *, reason: str) -> None:

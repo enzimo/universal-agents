@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError
 from ua_kernel.task_wait_limit import TaskWaitLimitReached
-from ua_kernel.turn_errors import TurnActionRefused
+from ua_kernel.turn_errors import ModelReplyUnfinished, TurnActionRefused
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
 import asyncio
@@ -2621,7 +2621,14 @@ class LLMTurnExecutor:
                 invocation_state=self._post_invocation_state(turn),
             )
             if isinstance(
-                e, (ProviderTimeoutError, UnroutableTaskInterruptError, TaskWaitLimitReached, TurnActionRefused)
+                e,
+                (
+                    ModelReplyUnfinished,
+                    ProviderTimeoutError,
+                    UnroutableTaskInterruptError,
+                    TaskWaitLimitReached,
+                    TurnActionRefused,
+                ),
             ):
                 # The task owner records and reports this classified failure once.
                 raise
