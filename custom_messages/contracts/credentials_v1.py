@@ -1,6 +1,7 @@
 """credentials v1 contracts, independent of runtime hosts and SDKs."""
 
-from datetime import datetime, timezone
+from datetime import datetime
+from custom_messages.contracts.common_v1 import as_utc
 from custom_messages.enums import MessageMetaType
 from id_generation import new_id
 from pydantic import BaseModel
@@ -33,7 +34,7 @@ def _normalize_utc_datetime(value: Optional[datetime]) -> Optional[datetime]:
         return None
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("expires_at must be a timezone-aware UTC datetime.")
-    return value.astimezone(timezone.utc)
+    return as_utc(value, field_name="expires_at")
 
 
 SecureCredentialResultStatus = Literal[

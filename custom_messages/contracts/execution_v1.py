@@ -22,7 +22,7 @@ from croniter import croniter  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
-from custom_messages.contracts.common_v1 import contract_sha256
+from custom_messages.contracts.common_v1 import as_utc, contract_sha256
 from id_generation import new_id
 
 
@@ -48,7 +48,7 @@ def utc_now() -> datetime:
 def _require_aware(value: datetime, *, field_name: str) -> datetime:
     if value.tzinfo is None:
         raise ValueError(f"{field_name} must include a timezone.")
-    return value.astimezone(timezone.utc)
+    return as_utc(value, field_name=field_name)
 
 
 class OwnerScopeKind(StrEnum):
@@ -664,6 +664,9 @@ class ActivationRecordV2(BaseModel):
         self._validate_authority()
         if self.expires_at_utc is not None:
             _require_aware(self.expires_at_utc, field_name="expires_at_utc")
+            # Comparing an aware time with a naive one raises TypeError, so the
+            # activation time must carry a timezone too whenever there is an expiry.
+            _require_aware(self.activated_at_utc, field_name="activated_at_utc")
             if self.expires_at_utc <= self.activated_at_utc:
                 raise ValueError("Activation expiry must be after activation time.")
         if self.revoked_at_utc is not None:

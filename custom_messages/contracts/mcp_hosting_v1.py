@@ -1,4 +1,12 @@
-"""Pure declarative MCP hosting contract models and start-failure types (DT, CP6d)."""
+"""Pure declarative MCP hosting contract models and start-failure types (DT, CP6d).
+
+A hosted tool's schemas may refer only to their own parts (``#/$defs/...``)
+and to the JSON Schema meta-schemas the library ships. With its default
+settings ``jsonschema`` fetches a ``$ref`` that names an address or a file
+while it validates, and quotes what it found in the validation error. A hosted
+definition is written by an agent and checked here in every process that
+loads one, so checking it must never open an address or a file.
+"""
 
 from __future__ import annotations
 
@@ -8,8 +16,11 @@ import json
 import re
 from typing import Any
 
+from jsonschema.exceptions import SchemaError, best_match
 from jsonschema.validators import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from custom_messages.contracts.common_v1 import (
     contract_sha256,
@@ -28,6 +39,48 @@ HOSTED_MCP_START_FAILED_STATUS = 503
 _HOSTED_SOURCE_LOCATOR_PREFIX = "hosted:"
 _NAME = re.compile(r"[a-z][a-z0-9_.-]{0,119}\Z")
 _TOOL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}\Z")
+# An empty registry has no way to retrieve a schema, so a reference outside the
+# tool's own schema is refused as unresolvable instead of being fetched (module
+# docstring). ``referencing`` is the library ``jsonschema`` resolves references with.
+_OWN_SCHEMA_ONLY: Registry[Any] = Registry()
+UNUSABLE_OUTPUT_SCHEMA_REFERENCE = (
+    "output_schema has a reference that cannot be followed. A hosted tool's schema may refer only to its own "
+    "parts, never to an address or a file, and a reference must not lead back to itself."
+)
+
+
+def _check_schema(field_name: str, schema: dict[str, Any]) -> None:
+    """Raise ``ValueError`` when ``schema`` is not a valid JSON Schema (draft 2020-12).
+
+    ``SchemaError`` is not a ``ValueError``, so pydantic would let it escape as
+    an unexpected error instead of reporting an invalid definition; neither is the
+    ``RecursionError`` a schema nested thousands of levels deep raises.
+    """
+
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        raise ValueError(f"{field_name} is not a valid JSON Schema: {exc.message}") from None
+    except RecursionError:
+        raise ValueError(f"{field_name} is nested too deeply to check.") from None
+
+
+def _check_static_response(output_schema: dict[str, Any], static_response: dict[str, Any]) -> None:
+    """Raise ``ValueError`` when ``static_response`` does not fit ``output_schema``.
+
+    References resolve only inside ``output_schema`` (``_OWN_SCHEMA_ONLY``). One
+    outside it or to a part it does not have raises ``Unresolvable``, and one
+    that leads back to itself (``{"$ref": "#"}``) raises ``RecursionError``;
+    both are reported as an unusable reference.
+    """
+
+    validator = Draft202012Validator(output_schema, registry=_OWN_SCHEMA_ONLY)
+    try:
+        problem = best_match(validator.iter_errors(static_response))
+    except (Unresolvable, RecursionError):
+        raise ValueError(UNUSABLE_OUTPUT_SCHEMA_REFERENCE) from None
+    if problem is not None:
+        raise ValueError(f"static_response does not match output_schema: {problem.message}")
 
 
 class HostedMCPBehavior(StrEnum):
@@ -64,14 +117,14 @@ class HostedMCPToolDefinitionV1(BaseModel):
 
     @model_validator(mode="after")
     def _validate_contract(self) -> "HostedMCPToolDefinitionV1":
-        Draft202012Validator.check_schema(self.input_schema)
+        _check_schema("input_schema", self.input_schema)
         if self.output_schema is not None:
-            Draft202012Validator.check_schema(self.output_schema)
+            _check_schema("output_schema", self.output_schema)
         if self.behavior == HostedMCPBehavior.STATIC_RESPONSE:
             if self.static_response is None:
                 raise ValueError("static_response behavior requires a response object.")
             if self.output_schema is not None:
-                Draft202012Validator(self.output_schema).validate(self.static_response)
+                _check_static_response(self.output_schema, self.static_response)
         elif self.static_response is not None:
             raise ValueError("Only static_response behavior accepts static_response data.")
         return self
