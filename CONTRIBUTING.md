@@ -82,8 +82,7 @@ depend on review.
 
 ## Development setup
 
-Use Python 3.13 and the repository virtual environment. Python 3.12 remains the
-supported fallback for experimental native installs:
+Use Python 3.13 and the repository virtual environment:
 
 ```bash
 python3 -m venv .venv
@@ -94,7 +93,7 @@ python3 -m venv .venv
 `requirements.lock.txt`. `requirements-dev.txt` adds documentation, tests, lint,
 typing, and audit tools. Its generated lock constrains shared packages to the
 runtime lock, so verification exercises the production versions. CI also installs
-only the runtime lock into a fresh environment on Python 3.12 and 3.13, checks the
+only the runtime lock into a fresh environment on Python 3.13, checks the
 installed graph, and exercises entry-point imports, configuration, and SQLite.
 
 Both Dockerfiles build documentation in the disposable `user-docs-builder` stage

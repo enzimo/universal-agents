@@ -17,7 +17,7 @@ cd "${repo_root}"
 
 compile_args=(
   --universal
-  --python-version 3.12
+  --python-version 3.13
   --generate-hashes
   --no-progress
   --custom-compile-command "./scripts/regenerate_python_lockfiles.sh"
