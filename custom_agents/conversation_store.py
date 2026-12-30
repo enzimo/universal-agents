@@ -466,6 +466,7 @@ class ConversationStore:
         canonical_user_id: Optional[str] = None,
         source: str = "manual",
         created_by_agent_id: Optional[str] = None,
+        from_tainted_turn: bool = False,
     ) -> dict[str, Any]:
         return self._repository.tag_thread(
             conversation_id=conversation_id,
@@ -474,15 +475,18 @@ class ConversationStore:
             canonical_user_id=canonical_user_id,
             source=source,
             created_by_agent_id=created_by_agent_id,
+            from_tainted_turn=from_tainted_turn,
         )
 
     def tag_thread_with_tags(self, *, conversation_id: str, tags: list[str], team_id: Optional[str] = None,
                              canonical_user_id: Optional[str] = None, source: str = "manual",
                              created_by_agent_id: Optional[str] = None,
+                             from_tainted_turn: bool = False,
                              command_outcome: Optional[CommandOutcome] = None) -> list[dict[str, Any]]:
         return self._repository.tag_thread_with_tags(
             conversation_id=conversation_id, tags=tags, team_id=team_id, canonical_user_id=canonical_user_id,
-            source=source, created_by_agent_id=created_by_agent_id, command_outcome=command_outcome,
+            source=source, created_by_agent_id=created_by_agent_id,
+            from_tainted_turn=from_tainted_turn, command_outcome=command_outcome,
         )
 
     def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]:
@@ -698,6 +702,40 @@ class ConversationStore:
             review_job_id=review_job_id,
         )
 
+    def list_dream_consolidation_candidates(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        exclude_conversation_ids: Optional[Sequence[str]] = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        return self._repository.list_dream_consolidation_candidates(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            conversation_id=conversation_id,
+            exclude_conversation_ids=exclude_conversation_ids,
+            limit=limit,
+        )
+
+    def has_older_unconsolidated_dream_turn(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        team_id: Optional[str] = None,
+        before_created_at: str = "",
+        current_conversation_id: Optional[str] = None,
+        current_turn_index: int = 0,
+    ) -> bool:
+        return self._repository.has_older_unconsolidated_dream_turn(
+            owner_canonical_user_id=owner_canonical_user_id,
+            team_id=team_id,
+            before_created_at=before_created_at,
+            current_conversation_id=current_conversation_id,
+            current_turn_index=current_turn_index,
+        )
+
     def offload_large_text(
         self,
         *,
@@ -801,6 +839,16 @@ class ConversationStore:
 
     def mark_context_epoch_failed(self, context_epoch_id: str, *, error_text: str) -> Optional[dict[str, Any]]:
         return self._repository.mark_context_epoch_failed(context_epoch_id, error_text=error_text)
+
+    def update_context_epoch_dream_breadcrumbs(
+        self,
+        context_epoch_id: str,
+        dream_breadcrumbs: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        return self._repository.update_context_epoch_dream_breadcrumbs(
+            context_epoch_id,
+            dream_breadcrumbs,
+        )
 
     def upsert_working_brief(self, **kwargs: Any) -> dict[str, Any]:
         return self._repository.upsert_working_brief(**kwargs)

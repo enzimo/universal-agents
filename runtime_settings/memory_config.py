@@ -89,6 +89,9 @@ DEFAULT_MEMORY_CONFIG: dict[str, Any] = {
         "max_tags_per_turn": 5,
         "allow_switch_by_tag": True,
     },
+    "dream": {
+        "enabled": True,
+    },
 }
 
 
@@ -133,7 +136,27 @@ def normalize_memory_config(config: dict[str, Any] | None) -> dict[str, Any]:
         notifications.get("delivery_target", MEMORY_NOTIFICATION_DELIVERY_TARGET_DEFAULT)
     )
     normalized["notifications"] = notifications
+    dream = normalized.get("dream")
+    if dream is not None and not isinstance(dream, dict):
+        raise ValueError("agent.memory.dream must be a mapping.")
+    dream_map = dict(dream or {})
+    raw_dream_enabled = dream_map.get("enabled", True)
+    if not isinstance(raw_dream_enabled, bool):
+        raise ValueError(f"agent.memory.dream.enabled must be a boolean, got {raw_dream_enabled!r}.")
+    dream_map["enabled"] = raw_dream_enabled
+    normalized["dream"] = dream_map
     return normalized
+
+
+def dream_consolidation_enabled(config: dict[str, Any] | None) -> bool:
+    """Return True when Dream consolidation, topic maps, cue learning, and recall are enabled."""
+
+    normalized = normalize_memory_config(config)
+    manager = dict(normalized.get("plugin_manager") or {})
+    if not bool(manager.get("enabled", True)):
+        return False
+    dream = dict(normalized.get("dream") or {})
+    return bool(dream.get("enabled", True))
 
 
 def memory_notification_delivery_target(config: dict[str, Any] | None) -> str:
