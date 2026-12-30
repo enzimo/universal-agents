@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -615,6 +616,38 @@ def test_tests_workflow_postgres_live_runs_test_steps_independently_with_final_g
         assert proc.returncode == expected_rc, (outcomes, proc.stdout, proc.stderr)
         for value in outcomes:
             assert value in proc.stdout
+
+
+def _dockerfile_stage(filename: str, stage: str) -> str:
+    text = (Path(__file__).resolve().parents[1] / filename).read_text(encoding="utf-8")
+    matches = [part for part in re.split(r"(?m)^(?=FROM )", text) if part.partition("\n")[0].endswith(f" AS {stage}")]
+    assert len(matches) == 1, f"{filename} must define the stage {stage} once"
+    return matches[0]
+
+
+def test_ci_builds_every_image_stage_both_dockerfiles_share() -> None:
+    """tests.yml builds these stages from one Dockerfile, which covers both only while they are the same."""
+
+    steps = _load_tests_workflow()["jobs"]["docs-image-build"]["steps"]
+    script = "\n".join(str(step.get("run") or "") for step in steps)
+    built = re.findall(r"--dockerfile (\S+) --target (\S+)", script)
+    assert sorted(built) == [("Dockerfile.bundle", "rust-tools-builder"), ("Dockerfile.bundle", "user-docs-builder")]
+    for _dockerfile, stage in built:
+        assert _dockerfile_stage("Dockerfile", stage) == _dockerfile_stage("Dockerfile.bundle", stage), (
+            f"The stage {stage} differs between the Dockerfiles, so tests.yml must build it from both"
+        )
+
+
+def test_policy_and_port_type_checks_run_in_one_workflow() -> None:
+    """Both workflows start together, so each of these checks belongs to the fast test job only."""
+
+    fast = "\n".join(str(step.get("run") or "") for step in _load_tests_workflow()["jobs"]["fast"]["steps"])
+    assert "validate-access" in fast
+    assert "scripts/run_tests.sh" in fast  # Its fast profile starts with scripts/check_port_types.py.
+    security = _load_workflow("security-quality.yml")["jobs"]["security-quality"]["steps"]
+    security_script = "\n".join(str(step.get("run") or "") for step in security)
+    assert "validate-access" not in security_script
+    assert "check_port_types" not in security_script
 
 
 def test_run_tests_script_hermetic_profiles_exclude_postgres_and_nats(tmp_path: Path) -> None:

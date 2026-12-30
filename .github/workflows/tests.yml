@@ -24,9 +24,8 @@ jobs:
   docs-image-build:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-heavy, ua-linux]
-    strategy:
-      matrix:
-        dockerfile: [Dockerfile, Dockerfile.bundle]
+    # Dockerfile and Dockerfile.bundle hold the same two stages, which
+    # tests/test_ci_test_profiles.py checks, so building one file covers both.
     timeout-minutes: 30
     steps:
       - name: Require managed local runner
@@ -41,11 +40,11 @@ jobs:
         with:
           name: ${{ env.UA_CI_BUILDER }}
       - name: Build the image documentation stage
-        run: '"$UA_CI_PYTHON" .github/runner/image_cache.py --dockerfile "${{ matrix.dockerfile }}" --target user-docs-builder --tag "ua-ci-docs:$UA_CI_ID"'
+        run: '"$UA_CI_PYTHON" .github/runner/image_cache.py --dockerfile Dockerfile.bundle --target user-docs-builder --tag "ua-ci-docs:$UA_CI_ID"'
       - name: Verify generated documentation
         run: docker run --rm --label "com.universalagents.ci.job=$UA_CI_ID" "ua-ci-docs:$UA_CI_ID" python -c "from pathlib import Path; assert Path('/app/user_docs/site/index.html').is_file(); assert Path('/app/user_docs/site/search/search_index.json').is_file()"
       - name: Build the Rust tools image stage
-        run: '"$UA_CI_PYTHON" .github/runner/image_cache.py --dockerfile "${{ matrix.dockerfile }}" --target rust-tools-builder --tag "ua-ci-rust:$UA_CI_ID"'
+        run: '"$UA_CI_PYTHON" .github/runner/image_cache.py --dockerfile Dockerfile.bundle --target rust-tools-builder --tag "ua-ci-rust:$UA_CI_ID"'
       - name: Verify the container Rust binaries
         run: |
           docker run --rm --label "com.universalagents.ci.job=$UA_CI_ID" "ua-ci-rust:$UA_CI_ID" /src/target/release/anydoc --version
