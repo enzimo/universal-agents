@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import ipaddress
 import json
-import shutil
+from tests.live_nats_support import require_nats_server_binary
 import socket
 import subprocess
 import time
@@ -156,9 +156,7 @@ def _generate_tls_certs(tls_dir: Path) -> tuple[Path, Path, Path]:
 
 
 def _start_nats_with_config(conf_path: Path, port: int) -> subprocess.Popen[bytes]:
-    binary = shutil.which("nats-server")
-    if binary is None:
-        pytest.skip("nats-server not on PATH")
+    binary = require_nats_server_binary(skip_reason="nats-server not on PATH or LIVE_TEST_NATS_SERVER")
     proc = subprocess.Popen(
         [binary, "-c", str(conf_path)],
         stdout=subprocess.DEVNULL,

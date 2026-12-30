@@ -53,7 +53,7 @@ from team_services.access_lists import (
 from team_services.block_list import TeamBlockListPublisher, build_block_list_body
 
 import contextlib
-import shutil
+from tests.live_nats_support import require_nats_server_binary
 import socket
 import subprocess
 import time
@@ -61,9 +61,7 @@ import time
 
 @contextlib.contextmanager
 def _run_nats_server(store_dir: Path):
-    binary = shutil.which("nats-server")
-    if binary is None:
-        pytest.skip("nats-server not on PATH")
+    binary = require_nats_server_binary(skip_reason="nats-server not on PATH or LIVE_TEST_NATS_SERVER")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]

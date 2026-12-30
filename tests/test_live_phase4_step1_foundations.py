@@ -98,6 +98,7 @@ from custom_agents.agent_host import (
 )
 from custom_agents.agent_runtime_state import (
     AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
 )
 from custom_agents.runtime_state_store import RuntimeStateStore
@@ -351,6 +352,8 @@ def _standin_agent(
         _recovered_previous_agent_ids=(),
         turn_execution=AgentTurnExecutionState(runtime_loop=loop),
         known_agents=AgentStatusMap(agent_map={}),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        should_exit=asyncio.Event(),
         paused=False,
         is_executing=False,
         task_manager=SimpleNamespace(

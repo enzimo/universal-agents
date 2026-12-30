@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import shutil
+from tests.live_nats_support import find_nats_server_binary, require_nats_server_binary
 import socket
 import stat
 import subprocess
@@ -56,7 +56,7 @@ from runtime_settings.transport import QueueSettings
 from ua_kernel.instance_layout import InstanceLayout
 
 needs_nats_server = pytest.mark.skipif(
-    shutil.which("nats-server") is None,
+    find_nats_server_binary() is None,
     reason="nats-server binary is not installed",
 )
 
@@ -86,8 +86,7 @@ def _start_operator_nats(
     partitions: int = 8,
     port: int | None = None,
 ) -> tuple[subprocess.Popen[bytes], str, int]:
-    nats_bin = shutil.which("nats-server")
-    assert nats_bin is not None
+    nats_bin = require_nats_server_binary()
     listen_port = port or _free_port()
     config_path = write_local_nats_server_config(
         service_root,

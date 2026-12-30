@@ -127,7 +127,8 @@ async def test_operator_mode_blob_permissions_tampered_digest_and_s2_enforcement
         bare_store = await edge.nc.jetstream(timeout=1).object_store("UA1_BLOBS")
         with pytest.raises(nats.errors.TimeoutError):
             await bare_store.get(blob_object_name(OP_TEAM, put_res.sha256))
-        await edge.refused("$JS.API.STREAM.NAMES")
+        await edge.refused(f"$JS.API.CONSUMER.CREATE.{STREAM_NAME}")
+        await edge.publish_refused("$JS.API.STREAM.NAMES")
 
         # Writers cannot purge or use Nats-Rollup headers.
         await worker.publish_refused(f"$JS.API.STREAM.PURGE.{STREAM_NAME}")

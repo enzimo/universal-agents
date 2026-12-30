@@ -576,3 +576,37 @@ async def test_liveness_loop_waits_only_remaining_interval_after_recent_publish(
         timedelta(seconds=10),
         timedelta(seconds=20),
     ]
+
+
+@pytest.mark.asyncio
+async def test_message_host_exposes_read_only_started_at_property(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [START]
+    host = MessageHost(
+        layout=SimpleNamespace(trust_bootstrap_path="bootstrap.json", host_trust_dir=lambda _rt: "trust"),
+        profile=SimpleNamespace(runtime="lead-host"),
+        nc=SimpleNamespace(),
+        clock=lambda: now[0],
+    )
+    assert host.started_at is None
+
+    fake_trust = SimpleNamespace(store=SimpleNamespace(contract_sha256=""))
+    monkeypatch.setattr(host_runtime, "load_host_keys", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(host_runtime, "read_bundle", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(host_runtime.PersistentTrustStore, "open", staticmethod(lambda *_a, **_kw: fake_trust))
+    monkeypatch.setattr(host_runtime.StateRecords, "on_connection", staticmethod(lambda *_a, **_kw: _Records()))
+    monkeypatch.setattr(host_runtime, "HostIdentity", lambda keys, cert: SimpleNamespace(keys=keys, certificate=cert))
+    monkeypatch.setattr(host_runtime, "LiveHost", lambda *a, **kw: SimpleNamespace(identity=a[1]))
+
+    async def fake_join(keys, _trust):
+        return SimpleNamespace(), keys, False
+
+    async def noop() -> None:
+        return None
+
+    monkeypatch.setattr(host, "_join_recovering_revoked_nats_key", fake_join)
+    monkeypatch.setattr(host, "refresh_trust", noop)
+
+    await host.start(report=False)
+    assert host.started_at == START
+    with pytest.raises(AttributeError):
+        host.started_at = START + timedelta(seconds=1)  # type: ignore[misc]

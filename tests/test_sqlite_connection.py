@@ -170,6 +170,36 @@ def test_open_waits_for_an_exclusive_lock_released_within_the_busy_timeout(tmp_p
         timer.join()
 
 
+def test_begin_write_default_busy_timeout_survives_multi_second_write_contention(tmp_path):
+    """Default busy_timeout must absorb multi-second writer queues on slow disks instead of failing at 2.5s."""
+
+    path = _wal_database(tmp_path / "contended_write.db")
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    holder.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    holder.execute("PRAGMA synchronous=OFF")
+    holder.execute("BEGIN IMMEDIATE")
+    holder.execute("INSERT INTO work VALUES ('holder')")
+
+    def release_holder() -> None:
+        holder.execute("COMMIT")
+        holder.close()
+
+    timer = threading.Timer(3.0, release_holder)
+    timer.start()
+    try:
+        started = time.monotonic()
+        with connect_sqlite(path) as conn:
+            conn.begin_write()
+            conn.execute("INSERT INTO work VALUES ('waiter')")
+            conn.commit()
+        elapsed = time.monotonic() - started
+        assert elapsed >= 2.8
+        with connect_sqlite(path) as check:
+            assert check.execute("SELECT value FROM work ORDER BY rowid").fetchall() == [("holder",), ("waiter",)]
+    finally:
+        timer.join()
+
+
 # --- startup preparation before several processes open a file ----------------
 
 
