@@ -18,7 +18,6 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, Literal
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from ua_kernel.agent_instructions import (
     shared_agent_base_prompt,
@@ -43,6 +42,7 @@ from custom_agents._ports import DEFAULT_TOOLS_CATALOG_PORT, TOOL_FUNCTIONS_CATA
 from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from ua_kernel.agent_constants import RELEASE_DEFINITION_ROOT
 from ua_kernel.agent_constants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
+from ua_kernel.yaml_loading import load_yaml
 
 
 # Definitions under this folder ship with the installed code and change only
@@ -380,7 +380,7 @@ class HydratedAgentCatalog:
 
 def _read_yaml_mapping(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
+        raw = load_yaml(handle) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"Agent catalog file must contain a YAML mapping: {path}")
     return raw

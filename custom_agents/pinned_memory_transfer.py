@@ -63,7 +63,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Iterable, Literal, Optional
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from runtime_settings.memory_config import normalize_memory_config
@@ -82,6 +81,7 @@ from custom_agents.pinned_memory_runtime import (
 )
 from custom_messages.contracts.access_v2 import PersonStanding
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.yaml_loading import load_yaml
 from storage.config import StorageSettings
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import (
@@ -190,7 +190,7 @@ def open_memory_instance(config_path: str) -> MemoryInstance:
     path = Path(config_path).expanduser().resolve()
     if not path.is_file():
         raise SystemExit(f"There is no configuration file at {path}.")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = load_yaml(path.read_text(encoding="utf-8")) or {}
     if isinstance(raw, dict) and is_instance_config_document(raw):
         instance_config = GatewayInstanceConfig.load_for_process(path)
         config = build_runtime_config_from_instance_config(instance_config)

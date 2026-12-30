@@ -54,6 +54,7 @@ import yaml
 from config_backup_retention import prune_config_backups
 from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 from ua_kernel.model_request_options import DEFAULT_MAX_TOOLS_PER_REQUEST, MODEL_TOOL_LIMIT_FIELD
+from ua_kernel.yaml_loading import load_yaml
 from custom_messages.contracts.access_v2 import summary_line
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 
@@ -95,7 +96,7 @@ def model_from_path(actual_path: str) -> ModelRef:
 def _read_mapping(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    payload = load_yaml(path.read_text(encoding="utf-8")) or {}
     if not isinstance(payload, dict):
         raise ValueError(f"{path} must contain a mapping.")
     return payload

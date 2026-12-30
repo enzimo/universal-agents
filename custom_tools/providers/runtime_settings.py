@@ -29,6 +29,7 @@ from ua_kernel.ports.folder_sandbox import PathPolicyError
 from ua_kernel.instance_layout import InstanceLayout
 from custom_tools.agent_team_port import current_agent_type_map
 from ua_kernel.provider_contract import ToolProvider
+from ua_kernel.yaml_loading import load_yaml
 from custom_tools.providers._configuration import (
     _resolve_notify_user_instance_config_path,
 )
@@ -276,7 +277,7 @@ def validate_llm_overrides_yaml(content: str = "", path: str = "") -> str:
                 return json.dumps({"valid": False, "error": str(exc), "target_path": str(target_path)})
 
         try:
-            raw = yaml.safe_load(yaml_text) if yaml_text.strip() else {}
+            raw = load_yaml(yaml_text) if yaml_text.strip() else {}
         except yaml.YAMLError as exc:
             return json.dumps(
                 {

@@ -80,6 +80,7 @@ from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
     STORAGE_BACKEND_SQLITE,
 )
+from ua_kernel.yaml_loading import load_yaml
 from storage.pinned_memory_repository import COREMEM_BANK, PinnedMemoryFactRow, utc_now_iso
 from storage.postgres_connection import connect_postgres
 
@@ -180,7 +181,7 @@ def read_config_document(config_path: str) -> tuple[Path, dict[str, Any]]:
     if not path.is_file():
         raise SystemExit(f"There is no configuration file at {path}.")
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = load_yaml(path.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as exc:
         raise SystemExit(f"{path} is not readable YAML ({exc}). {_NAME_THE_DATABASE}") from exc
     if not isinstance(data, dict):

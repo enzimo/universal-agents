@@ -25,7 +25,6 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-import yaml
 
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal, agent_type_id
@@ -39,6 +38,7 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
+from ua_kernel.yaml_loading import load_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,7 @@ class StarterProfile:
 
 @lru_cache(maxsize=1)
 def starter_profiles() -> dict[str, StarterProfile]:
-    data = yaml.safe_load(PROFILES_FILE.read_text(encoding="utf-8")) or {}
+    data = load_yaml(PROFILES_FILE.read_text(encoding="utf-8")) or {}
     profiles: dict[str, StarterProfile] = {}
     for name, raw in (data.get("profiles") or {}).items():
         profiles[str(name)] = StarterProfile(

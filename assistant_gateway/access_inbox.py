@@ -142,6 +142,7 @@ from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalApplier
 from access_control.tool_setup_states import ToolSetupStates
 from mcp_control.registry import MCPConnectionStore, resolve_mcp_connection_paths
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 from runtime_settings.services import web_service_urls
 from id_generation import new_id
 from storage.access_repository import AccessRepository
@@ -418,10 +419,9 @@ class GatewayAccessInbox:
             if self._muted_cache_key == cache_key:
                 return self._muted_cache_value
         try:
-            import yaml
             from custom_messages.contracts.access_v2 import normalize_muted_inbox_notice_kinds
 
-            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            raw = load_yaml(config_path.read_text(encoding="utf-8"))
             gateway_section = raw.get("gateway") if isinstance(raw, Mapping) else None
             raw_muted = (
                 gateway_section.get("inbox_muted_notice_kinds")

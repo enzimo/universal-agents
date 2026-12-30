@@ -49,6 +49,8 @@ from typing import Any, Literal, Mapping, MutableMapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 import yaml
 
+from ua_kernel.yaml_loading import SafeYamlLoader, load_yaml
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -176,7 +178,7 @@ class SecretEnvList(BaseModel):
         return [item for group in self.groups for item in group.variables.items()]
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
+class _UniqueKeyLoader(SafeYamlLoader):
     """A YAML loader that refuses a repeated key instead of keeping the last one."""
 
 
@@ -209,7 +211,7 @@ def parse_secret_env_list(text: str, *, source: Path) -> SecretEnvList:
     """Validate the list's YAML text; raise ``ValueError`` naming the bad entry."""
 
     try:
-        data = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
+        data = load_yaml(text, loader=_UniqueKeyLoader)
     except yaml.YAMLError as exc:
         raise ValueError(f"Invalid secret variable list {source}: {exc}") from exc
     try:

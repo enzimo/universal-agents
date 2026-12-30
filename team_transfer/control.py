@@ -58,6 +58,7 @@ from ua_kernel.instance_layout import (
 from ua_kernel.transfer.container import TransferFileError, TransferReader, check_member_name, iter_files
 from ua_kernel.transfer.format import TransferModel, section_files_prefix
 from ua_kernel.team_ids import TeamIds
+from ua_kernel.yaml_loading import load_yaml
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,
@@ -414,9 +415,9 @@ def _model_choices(source: ExportSource, data: bytes) -> bytes | None:
     from assistant_gateway.bootstrap import render_bootstrap_control_file
     from team_transfer.settings import changed_settings, _set_path
 
-    saved = yaml.safe_load(data) or {}
+    saved = load_yaml(data) or {}
     baseline = (
-        yaml.safe_load(
+        load_yaml(
             render_bootstrap_control_file(source.config, LLM_OVERRIDES_FILENAME)
         )
         or {}
@@ -443,7 +444,7 @@ def _check_llm_overrides(path: Path, _shadow: Path) -> None:
     from config_loader import validate_llm_override_payload
 
     result = validate_llm_override_payload(
-        yaml.safe_load(path.read_text(encoding="utf-8"))
+        load_yaml(path.read_text(encoding="utf-8"))
     )
     if not result["valid"]:
         raise ValueError("; ".join(result["errors"]))

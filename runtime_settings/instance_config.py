@@ -119,6 +119,7 @@ from runtime_settings.upgrade_policy import (
 from runtime_settings.voice import VoiceSettings
 from runtime_settings.workspace import WorkspaceSettings
 from ua_kernel.chat_commands import ACCOUNTS_MODEL_SUBJECT, ACCOUNTS_PRIVATE, ACCOUNTS_SHARE, accounts_command
+from ua_kernel.yaml_loading import load_yaml
 
 
 logger = logging.getLogger(__name__)
@@ -1419,7 +1420,7 @@ def _parse_instance_config_yaml(content: bytes, config_path: Path) -> Dict[str, 
     """
 
     try:
-        data = yaml.safe_load(content.decode("utf-8")) or {}
+        data = load_yaml(content.decode("utf-8")) or {}
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         place = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""

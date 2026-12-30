@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ua_kernel import safe_open
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 from secure_tool_broker.private_files import write_private_file
 from secure_tools.providers import ToolResult
 
@@ -262,7 +263,7 @@ def _parse_template_registry_yaml(
     source_label: str,
 ) -> CredentialTemplateRegistry:
     try:
-        raw = yaml.safe_load(content) or {}
+        raw = load_yaml(content) or {}
     except yaml.YAMLError as exc:
         raise ValueError(f"Invalid credential template YAML in {source_label}: {exc}") from exc
     if not isinstance(raw, Mapping):
