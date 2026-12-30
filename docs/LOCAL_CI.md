@@ -45,6 +45,12 @@ as before. Memory sets the number of processes: each needs about 1.5 GB. The
 live NATS and PostgreSQL profiles still use one process, because their tests
 share one server.
 
+The tests' temporary files are in memory (`.github/runner/with_memory_tmp.sh`, at
+most 2 GB), because the runners' disk is a hard drive. Measured on 2026-12-30 with
+four processes, the fast profile took 36 minutes with those files on the disk and
+under 12 in memory; six processes were hardly faster and left under 600 MB of memory
+free. The peak was 723 MB of files, on the upgrade profile.
+
 The PostgreSQL job allows 45 minutes for setup, the complete database profile
 and mandatory cleanup. Shared-disk contention exhausted its former 30-minute
 budget while tests were still passing and progressing. Once PostgreSQL is ready,
