@@ -27,7 +27,7 @@ from custom_tools.providers.objectives import create_objective, record_objective
 from custom_tools.runtime_context import set_agent_ref
 from tests.change_approval_support import use_signed_contexts
 from tests import message_contract_support as fixtures
-from tests.test_message_contract import EXPORT, checked, validator
+from tests.test_message_contract import EXPORT, checked, loaded_schemas, validator
 from tests.test_objective_work_sessions import _manager, _objective, _tool_agent
 from tests.tool_result_support import tool_json
 
@@ -38,7 +38,7 @@ def record_payload(value: Any, schema_file: str, schema: dict[str, Any]) -> Any:
     Only the documented name/unit changes, text references and timestamp
     normalization happen here. The dispatcher remains future work.
     """
-    schemas = EXPORT.load_schemas()
+    schemas = loaded_schemas()
     resolver = EXPORT.ModelWriter(schemas)
 
     def mapped(value: Any, file: str, node: dict[str, Any]) -> Any:
@@ -92,7 +92,7 @@ def test_real_objective_work_records_preserve_durable_manager_owners(
         session.session_id, observe="Inspected the change.", orient="The goal is parity.", decide="Verify the records.",
         act="Ran contract checks.", health=ObjectiveHealthDisposition.ON_TRACK, evidence_delta=["SQLite record saved."],
     )
-    schemas = EXPORT.load_schemas()
+    schemas = loaded_schemas()
     for kind, field, record in [
         ("objectives.work_sessions.enable", "policy", policy),
         ("objectives.work_sessions.start", "session", session),
@@ -122,7 +122,7 @@ def test_durable_owner_ids_preserve_long_scopes_without_weakening_routing_ids() 
 
 def _checked_record(kind: str, field: str, record: Any, extra: dict[str, Any] | None = None) -> Any:
     file = f"bodies/{kind}.reply.schema.json"
-    node = EXPORT.load_schemas()[file]["oneOf"][0]["properties"][field]
+    node = loaded_schemas()[file]["oneOf"][0]["properties"][field]
     payload = record_payload(record, file, node)
     checked(kind + ".reply", {"outcome": "ok", field: payload, **(extra or {})})
     return payload["value"]
@@ -194,7 +194,7 @@ def test_large_stored_checkpoint_collections_survive_reply_and_status_files(
             ("objectives.work_sessions.status", "snapshot", snapshot),
         ]:
             file = f"bodies/{kind}.reply.schema.json"
-            node = EXPORT.load_schemas()[file]["oneOf"][0]["properties"][field]
+            node = loaded_schemas()[file]["oneOf"][0]["properties"][field]
             payload = record_payload(raw, file, node)["value"]
             restored = verified_record_file(tmp_path, kind, field, payload)
             stored = restored if field == "checkpoint" else restored["checkpoints"][0]
@@ -223,7 +223,7 @@ def test_complete_objective_files_keep_existing_large_criteria_and_constraints(
         saved = manager.objective_coordinator.get_objective(result["objective"]["objective_id"])
         assert saved is not None
         file = "bodies/objectives.get.reply.schema.json"
-        node = EXPORT.load_schemas()[file]["oneOf"][0]["properties"]["objective"]
+        node = loaded_schemas()[file]["oneOf"][0]["properties"]["objective"]
         payload = record_payload(saved.model_dump(mode="json"), file, node)["value"]
         markdown = manager.objective_coordinator.render_objective_markdown(saved.objective_id).encode()
         extra = {"objective_id": saved.objective_id, "seen_version": objective_version(saved), "markdown": {
@@ -316,7 +316,7 @@ def test_profile_propose_catalog_remove_keep_persisted_records_and_ownership(
             "request_id": "request-propose", "task_id": task.task_id, "profile_name": proposal["profile_name"],
             "scope": "reusable", "profile": record_payload(
                 proposal["profile"], "bodies/objectives.work_profiles.propose.schema.json",
-                EXPORT.load_schemas()["bodies/objectives.work_profiles.propose.schema.json"]["properties"]["profile"],
+                loaded_schemas()["bodies/objectives.work_profiles.propose.schema.json"]["properties"]["profile"],
             ), "rationale": {"type": "inline", "text": proposal["rationale"]},
         })
         _checked_record("objectives.work_profiles.propose", "proposal", proposal)
