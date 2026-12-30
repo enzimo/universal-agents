@@ -11,11 +11,12 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-import importlib.resources
+import importlib.util
 import json
 import logging
 import sys
 import threading
+from pathlib import Path
 from typing import Any, Literal, Optional
 import weakref
 
@@ -1198,7 +1199,12 @@ def register_prompt_cache_middleware(
 
 
 def _load_offline_model_cost_map() -> Mapping[str, Any]:
-    """Return LiteLLM's offline bundled price table without ever making network fetches."""
+    """Return LiteLLM's offline bundled price table without network fetches or loading LiteLLM.
+
+    Agents on other providers read the table too. ``find_spec`` only locates the
+    package; ``importlib.resources.files`` would import it, which costs about
+    200 MiB and two seconds in the middle of an agent's first turn.
+    """
 
     litellm_mod = sys.modules.get("litellm")
     if litellm_mod is not None:
@@ -1211,10 +1217,11 @@ def _load_offline_model_cost_map() -> Mapping[str, Any]:
         if _OFFLINE_MODEL_COST_MAP is not None:
             return _OFFLINE_MODEL_COST_MAP
         try:
-            resource = importlib.resources.files("litellm").joinpath(
-                "model_prices_and_context_window_backup.json"
-            )
-            parsed = json.loads(resource.read_text(encoding="utf-8"))
+            package = importlib.util.find_spec("litellm")
+            if package is None or package.origin is None:
+                raise ModuleNotFoundError("litellm is not installed")
+            table = Path(package.origin).with_name("model_prices_and_context_window_backup.json")
+            parsed = json.loads(table.read_text(encoding="utf-8"))
             _OFFLINE_MODEL_COST_MAP = parsed if isinstance(parsed, dict) else {}
         except (OSError, ValueError, ImportError, ModuleNotFoundError) as exc:
             logger.debug("Could not load offline LiteLLM model cost map: %s", exc)

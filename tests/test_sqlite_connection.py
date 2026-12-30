@@ -128,7 +128,7 @@ def _exclusive_holder(path: str) -> sqlite3.Connection:
 def test_closing_a_connection_keeps_the_wal_instead_of_checkpointing_it(tmp_path):
     path = _wal_database(tmp_path / "kept.db")
     with connect_sqlite(path) as conn:
-        assert conn.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE) is True
+        assert conn._raw.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE) is True
         conn.execute("INSERT INTO work VALUES ('committed')")
     # The last connection closed: without the setting SQLite would have
     # checkpointed and deleted the WAL under an exclusive lock.
@@ -391,7 +391,7 @@ def test_schema_setup_commits_without_a_flush_and_data_still_with_one(tmp_path, 
     monkeypatch.setattr(sqlite_connection, "SQLITE_SYNCHRONOUS", "FULL")
     statements: list[str] = []
     with connect_sqlite(str(tmp_path / "store.db")) as conn:
-        conn.set_trace_callback(statements.append)
+        conn._raw.set_trace_callback(statements.append)
         conn.execute("CREATE TABLE IF NOT EXISTS work (value TEXT)")
         conn.execute("ALTER TABLE work ADD COLUMN detail TEXT")
         conn.execute("INSERT INTO work (value) VALUES ('kept')")

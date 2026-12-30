@@ -23,6 +23,7 @@ from ua_kernel.instance_layout import (
     GENERATED_AGENT_BUNDLES_DIRNAME,
     TEAM_COMPOSITION_FILENAME,
 )
+from ua_kernel.yaml_loading import load_yaml
 
 LOGGER = logging.getLogger(__name__)
 
@@ -299,7 +300,7 @@ def load_team_composition(path: str | Path) -> TeamCompositionConfig:
     if not composition_path.exists():
         return TeamCompositionConfig()
     with composition_path.open("r", encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
+        raw = load_yaml(handle) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"TEAM_AGENTS.yaml must contain a YAML mapping: {composition_path}")
     if REMOVED_ATTACHMENTS_KEY in raw:

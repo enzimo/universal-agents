@@ -1181,10 +1181,12 @@ def _list_tags(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, An
 
 def _tag_thread(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any]:
     store = _conversation_store_for_agent(agent)
+    from_tainted = _is_active_task_tainted_for_tag_write(agent, store)
     rows = store.tag_thread_with_tags(
         conversation_id=inputs["conversation_id"], tags=normalize_topic_tags(inputs["tags"]),
         team_id=getattr(agent, "team_id", None), canonical_user_id=person,
         source="agent_tool", created_by_agent_id=getattr(agent, "id", None),
+        from_tainted_turn=from_tainted,
     )
     return {"conversation_id": inputs["conversation_id"], "tags": rows}
 
@@ -1219,6 +1221,30 @@ def _is_active_task_tainted_for_tag_write(agent: Any, store: Any) -> bool:
         for row in rows.values():
             if isinstance(row, dict) and bool(row.get("external_content_tainted")):
                 return True
+    get_turn = getattr(store, "get_turn_by_task_id", None)
+    get_earliest = getattr(store, "get_earliest_tainted_turn_index", None)
+    if callable(get_turn) and callable(get_earliest):
+        try:
+            for tid in root_ids:
+                trow = get_turn(tid)
+                if not isinstance(trow, dict):
+                    continue
+                if bool(trow.get("external_content_tainted")):
+                    return True
+                t_cid = str(trow.get("conversation_id") or "").strip()
+                t_idx = int(trow.get("turn_index") or 0)
+                if t_cid and t_idx > 0:
+                    earliest = get_earliest(t_cid)
+                    if earliest is not None and t_idx >= int(earliest):
+                        return True
+        except Exception:
+            logger.warning(
+                "Failed to read conversation taint history while tagging; failing closed as tainted. "
+                "event=tag_turn_conv_taint_read_failed agent_id=%s root_task_ids=%s",
+                getattr(agent, "id", None),
+                root_ids,
+            )
+            return True
     return False
 
 

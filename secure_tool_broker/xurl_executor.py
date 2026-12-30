@@ -23,6 +23,7 @@ from secure_tool_broker.credential_state_store import (
 from secure_tool_broker.cli_process import CliFailure, child_environment, run_cli
 from secure_tools.hub_providers import POST_CREATE
 from secure_tools.providers import ToolResult, ValidatedAction
+from ua_kernel.yaml_loading import load_yaml
 
 XURL_STATE_KEY = "xurl.sessions_json"
 _LOGGER = logging.getLogger(__name__)
@@ -127,7 +128,7 @@ def _execute_locked(
     )
     sessions[key] = {
         "source_sha256": fingerprint,
-        "store": yaml.safe_load(auth_path.read_text()),
+        "store": load_yaml(auth_path.read_text()),
     }
     _persist(sessions)
     write = action.action == POST_CREATE
@@ -152,7 +153,7 @@ def _execute_locked(
         # A refresh can also occur during the request. Save it even on HTTP
         # failure, and make persistence failure observable without hiding a
         # successful post receipt or inviting a duplicate publish.
-        updated = yaml.safe_load(auth_path.read_text())
+        updated = load_yaml(auth_path.read_text())
         if updated != sessions[key]["store"]:
             sessions[key]["store"] = updated
             try:

@@ -22,6 +22,7 @@ from typing import Any
 import yaml
 
 from ua_kernel.agent_constants import RELEASE_DEFINITION_ROOT
+from ua_kernel.yaml_loading import load_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +40,7 @@ def _definition_files() -> list[Path]:
 
 def _system_types_in(path: Path) -> set[str]:
     try:
-        document: Any = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        document: Any = load_yaml(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError) as exc:
         # A broken release file would also stop the agent catalog; say which.
         logger.warning("system_agent_definition_unreadable path=%s error=%s", path, exc)

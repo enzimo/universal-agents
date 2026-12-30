@@ -209,6 +209,10 @@ class ScheduleWriter:
     def _binding(self, document: dict[str, Any]) -> None:
         """Through the repository's guarded ``configure``, as the first revision, not waiting for review."""
 
+        from access_control.schedule_execution_identity import (
+            build_execution_record,
+            execution_digest,
+        )
         from storage.schedule_permits import schedule_control_state_digest
         from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerBindingV1
 
@@ -222,11 +226,25 @@ class ScheduleWriter:
             }
         )
         stored = self.store.get_scheduled_message(binding.schedule_id)
+        execution_record = (
+            build_execution_record(
+                stored,
+                schedule_id=binding.schedule_id,
+                team_id=binding.team_id,
+                policy_revision=binding.revision,
+                definition_digest=binding.definition_digest,
+            )
+            if stored is not None
+            and execution_digest(stored, binding.definition_digest)
+            == binding.execution_digest
+            else None
+        )
         self.store.worker_records.configure(
             binding,
             stored,
             expected_revision=0,
             expected_control_digest=schedule_control_state_digest(stored),
+            execution_record=execution_record,
         )
 
     def _pool_limit(self, document: dict[str, Any]) -> None:

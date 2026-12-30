@@ -76,6 +76,7 @@ from ua_kernel.skill_urls import (
     normalize_external_skill_repository_urls,
     validate_github_repository_url as validate_external_skill_repository_url,
 )
+from ua_kernel.yaml_loading import load_yaml
 from default_values import (
     GATEWAY_DEFAULTS,
     LLM_DEFAULTS,
@@ -448,7 +449,7 @@ class OnboardingWebService:
         if not config_path.is_file():
             return None
         try:
-            raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            raw = load_yaml(config_path.read_text(encoding="utf-8")) or {}
             launch = raw.get("launch") if isinstance(raw, dict) else None
             source = launch.get("secrets_source") if isinstance(launch, dict) else None
             return normalize_secrets_source(source) if source else None

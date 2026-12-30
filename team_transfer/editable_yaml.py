@@ -3,9 +3,10 @@
 import yaml
 
 from ua_kernel.transfer.errors import TransferError
+from ua_kernel.yaml_loading import SafeYamlLoader, load_yaml
 
 
-class _UniqueLoader(yaml.SafeLoader):
+class _UniqueLoader(SafeYamlLoader):
     def construct_mapping(self, node, deep=False):
         self.flatten_mapping(node)
         keys = set()
@@ -25,7 +26,7 @@ class _UniqueLoader(yaml.SafeLoader):
 
 def load_editable_yaml(text):
     try:
-        return yaml.load(text, Loader=_UniqueLoader)
+        return load_yaml(text, loader=_UniqueLoader)
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""

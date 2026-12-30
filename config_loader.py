@@ -51,6 +51,7 @@ from ua_kernel.model_request_options import (
     normalize_reasoning_summary,
     resolve_xai_oauth_model_id,
 )
+from ua_kernel.yaml_loading import load_yaml
 from runtime_settings.environment import _apply_env_overrides
 from runtime_settings.governance import refuse_removed_access_settings
 from runtime_settings.agents import (
@@ -309,7 +310,7 @@ def _detect_config_version(data: Any) -> int:
 def inspect_config_version(path: str | Path) -> ConfigVersionStatus:
     config_path = Path(path).expanduser().resolve()
     with config_path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+        data = load_yaml(handle) or {}
     detected_version = _detect_config_version(data)
     if detected_version > CONFIG_SCHEMA_VERSION:
         raise ValueError(
@@ -499,7 +500,7 @@ def migrate_config_file(
 ) -> ConfigMigrationResult:
     config_path = Path(path).expanduser().resolve()
     original_bytes = config_path.read_bytes()
-    raw = yaml.safe_load(original_bytes.decode("utf-8")) or {}
+    raw = load_yaml(original_bytes.decode("utf-8")) or {}
     original_version = _detect_config_version(raw)
     migrated, applied_steps = _migrate_config_dict(raw, source_path=config_path)
     migrated_version = _detect_config_version(migrated)
@@ -556,7 +557,7 @@ def load_config(
     if config_file:
         try:
             with open(config_file, "r", encoding="utf-8") as f:
-                raw_data = yaml.safe_load(f) or {}
+                raw_data = load_yaml(f) or {}
             config_data, applied_steps = _migrate_config_dict(
                 raw_data, source_path=config_file
             )
@@ -1050,7 +1051,7 @@ def load_persistent_llm_override(
 
     try:
         with override_path.open("r", encoding="utf-8") as handle:
-            raw = yaml.safe_load(handle) or {}
+            raw = load_yaml(handle) or {}
     except Exception as exc:
         logger.warning(
             f"Failed to load persistent LLM overrides from {override_path}: {exc}"
@@ -1568,7 +1569,7 @@ def load_runtime_config_file(path: str | Path) -> Config:
 
     config_path = Path(path).expanduser().resolve()
     with config_path.open("r", encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
+        raw = load_yaml(handle) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"Expected a mapping config document in {config_path}.")
     if is_instance_config_document(raw):

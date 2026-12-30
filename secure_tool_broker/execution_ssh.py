@@ -40,7 +40,6 @@ import time
 from typing import Any
 
 from aiohttp import web
-import yaml
 
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from default_values import EXECUTION_CONTROL_DEFAULTS
@@ -81,6 +80,7 @@ from ua_kernel.broker_defaults import (
     EXECUTION_SSH_REVOKE_TARGET_ROUTE,
 )
 from ua_kernel.redaction import redact_text
+from ua_kernel.yaml_loading import load_yaml
 from secure_tools.providers import ToolContext, ValidatedAction
 from storage.config import StorageSettings
 from storage.execution_control_repository import (
@@ -244,7 +244,7 @@ class ExecutionSSHSettingsSource:
         raw_bytes: bytes,
     ) -> tuple[ExecutionSSHSettings, dict[str, SSHCredentialMaterial]]:
         raw_text = raw_bytes.decode("utf-8")
-        parsed = yaml.safe_load(raw_text)
+        parsed = load_yaml(raw_text)
         if not isinstance(parsed, Mapping):
             raise ValueError(
                 "Instance configuration file is empty or incomplete (must be a YAML mapping with schema_version)."

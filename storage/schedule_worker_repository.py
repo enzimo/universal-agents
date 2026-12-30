@@ -8,6 +8,11 @@ only that commit can establish executable custody.
 from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
+from storage.schedule_execution_records import (
+    ensure_execution_record_schema,
+    prune_orphaned_execution_records_in_tx,
+    write_execution_record_in_tx,
+)
 from storage.schedule_occurrences import (
     canonical_utc_iso,
     ensure_occurrence_schema,
@@ -29,6 +34,7 @@ from ua_kernel.identity_defaults import DEFAULT_CONTEXT_LIFETIME
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
     SCHEDULE_WORKER_BINDING_SCHEMA_VERSION,
+    ScheduleExecutionRecordV1,
     ScheduleOccurrenceV1,
     ScheduleWorkerBindingV1,
     WorkerDefinitionRecordV1,
@@ -192,7 +198,11 @@ class ScheduleWorkerRepository(DualBackendStore):
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS schedule_worker_team ON schedule_worker_bindings(team_id,owner_id)"
             )
+            # Keep the exact schema-setup advisory lock order used by ScheduleRepository
+            # (schedule_occurrences -> schedule_execution_records) to avoid AB-BA deadlocks
+            # when both stores initialize concurrently on PostgreSQL.
             ensure_occurrence_schema(conn)
+            ensure_execution_record_schema(conn)
             conn.execute("""CREATE TABLE IF NOT EXISTS schedule_worker_attempts (
                 occurrence_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL,
                 team_id TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -257,6 +267,86 @@ class ScheduleWorkerRepository(DualBackendStore):
             f"INSERT INTO schedule_worker_definition_records(schedule_id,team_id,payload_json) VALUES ({p},{p},{p}) ON CONFLICT(schedule_id) DO UPDATE SET team_id=excluded.team_id,payload_json=excluded.payload_json",
             (record.schedule_id, record.team_id, record.model_dump_json()),
         )
+
+    def get_execution_record(
+        self, schedule_id: str, team_id: str
+    ) -> ScheduleExecutionRecordV1 | None:
+        """Return the saved execution-identity snapshot, or None when absent or unreadable."""
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT payload_json FROM schedule_worker_execution_records WHERE schedule_id={p} AND team_id={p}",
+                (schedule_id, team_id),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            return ScheduleExecutionRecordV1.model_validate_json(row[0])
+        except (ValidationError, ValueError):
+            logger.warning(
+                "A scheduled worker's saved execution record could not be read; treating it as missing. "
+                "event=schedule_worker_execution_record_unreadable schedule_id=%s team_id=%s",
+                schedule_id,
+                team_id,
+            )
+            return None
+
+    def save_execution_record(self, record: ScheduleExecutionRecordV1) -> bool:
+        """Save execution review evidence only for a live schedule and matching binding revision."""
+        p = self.dialect.bind
+        suffix = " FOR UPDATE" if self.dialect == POSTGRES else ""
+        with self._connect() as conn:
+            conn.begin_write()
+            # Lock scheduled_messages before schedule_worker_bindings (matching configure)
+            # so deleted schedules cannot have their task text resurrected by a concurrent backfill.
+            sched_row = conn.execute(
+                f"SELECT 1 FROM scheduled_messages WHERE schedule_id={p}{suffix}",
+                (record.schedule_id,),
+            ).fetchone()
+            if sched_row is None:
+                conn.commit()
+                return False
+            row = conn.execute(
+                f"SELECT revision, payload_json, pending_schedule_json "
+                f"FROM schedule_worker_bindings WHERE schedule_id={p} AND team_id={p}{suffix}",
+                (record.schedule_id, record.team_id),
+            ).fetchone()
+            if row is None or int(row[0]) != record.policy_revision or row[2]:
+                conn.commit()
+                return False
+            current_binding = binding_from_json(row[1])
+            if current_binding.execution_digest != record.execution_digest:
+                conn.commit()
+                return False
+            self._write_execution_record(conn, record)
+            conn.commit()
+            return True
+
+    def prune_orphaned_execution_records(self, team_id: str) -> None:
+        """Delete execution snapshots whose schedule or binding no longer exists."""
+        with self._connect() as conn:
+            conn.begin_write()
+            prune_orphaned_execution_records_in_tx(conn, self.dialect, team_id)
+            conn.commit()
+
+    def _write_execution_record(
+        self, conn: Any, record: ScheduleExecutionRecordV1
+    ) -> None:
+        write_execution_record_in_tx(conn, self.dialect, record)
+
+    def get_pending_schedule(
+        self, schedule_id: str, team_id: str
+    ) -> ScheduledMessage | None:
+        """Return the queued target candidate when a retarget waits behind a live claim."""
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT pending_schedule_json FROM schedule_worker_bindings WHERE schedule_id={p} AND team_id={p}",
+                (schedule_id, team_id),
+            ).fetchone()
+        if not row or not row[0]:
+            return None
+        return ScheduledMessage.model_validate_json(row[0])
 
     @staticmethod
     def transfer_custody(
@@ -349,6 +439,7 @@ class ScheduleWorkerRepository(DualBackendStore):
         require_unclaimed: bool = False,
         system_request_binding: dict[str, Any] | None = None,
         definition_record: WorkerDefinitionRecordV1 | None = None,
+        execution_record: ScheduleExecutionRecordV1 | None = None,
     ) -> bool:
         from storage.schedule_permits import schedule_control_state_digest
 
@@ -357,6 +448,7 @@ class ScheduleWorkerRepository(DualBackendStore):
         if binding.revision != expected_revision + 1:
             raise ScheduleWorkerConflict("policy_revision_must_advance")
         _require_record_for(binding, definition_record)
+        _require_execution_record_for(binding, execution_record)
         with self._connect() as conn:
             conn.begin_write()
             row = conn.execute(
@@ -396,7 +488,7 @@ class ScheduleWorkerRepository(DualBackendStore):
             if pending and require_unclaimed:
                 raise ScheduleWorkerConflict("schedule_upgrade_requires_no_active_claim")
             conn.execute(
-                f"INSERT INTO schedule_worker_bindings(schedule_id,team_id,owner_id,revision,payload_json,pending_schedule_json) VALUES ({','.join([p] * 6)}) ON CONFLICT(schedule_id) DO UPDATE SET revision=excluded.revision,payload_json=excluded.payload_json,pending_schedule_json=excluded.pending_schedule_json",
+                f"INSERT INTO schedule_worker_bindings(schedule_id,team_id,owner_id,revision,payload_json,pending_schedule_json) VALUES ({','.join([p] * 6)}) ON CONFLICT(schedule_id) DO UPDATE SET owner_id=excluded.owner_id,revision=excluded.revision,payload_json=excluded.payload_json,pending_schedule_json=excluded.pending_schedule_json",
                 (
                     binding.schedule_id,
                     binding.team_id,
@@ -412,6 +504,8 @@ class ScheduleWorkerRepository(DualBackendStore):
             )
             if definition_record is not None:
                 self._write_definition_record(conn, definition_record)
+            if execution_record is not None:
+                self._write_execution_record(conn, execution_record)
             if not pending:
                 # Run notes are not control state: keep the ones runs wrote
                 # since the candidate was read, rather than the candidate's copy.
@@ -713,6 +807,7 @@ class ScheduleWorkerRepository(DualBackendStore):
         new_digest: str,
         owner_id: str,
         clear_reasons: frozenset[str] = frozenset(),
+        execution_record: ScheduleExecutionRecordV1 | None = None,
     ) -> bool:
         """Point the saved policy at a schedule changed by an authorized path; True if done.
 
@@ -725,11 +820,26 @@ class ScheduleWorkerRepository(DualBackendStore):
         ``clear_reasons`` is lifted because its cause is gone. A binding with a
         retarget waiting behind a claim is left alone.
         """
+        if execution_record is not None and (
+            execution_record.schedule_id,
+            execution_record.team_id,
+            execution_record.execution_digest,
+        ) != (schedule_id, team_id, new_digest):
+            raise ScheduleWorkerConflict("execution_record_does_not_match_policy")
 
         p = self.dialect.bind
         suffix = " FOR UPDATE" if self.dialect == POSTGRES else ""
         with self._connect() as conn:
             conn.begin_write()
+            # Lock scheduled_messages before schedule_worker_bindings (matching configure)
+            # so a concurrent schedule deletion cannot have its execution record resurrected.
+            sched_row = conn.execute(
+                f"SELECT 1 FROM scheduled_messages WHERE schedule_id={p}{suffix}",
+                (schedule_id,),
+            ).fetchone()
+            if sched_row is None:
+                conn.commit()
+                return False
             row = conn.execute(
                 f"SELECT payload_json,pending_schedule_json FROM schedule_worker_bindings WHERE schedule_id={p} AND team_id={p}{suffix}",
                 (schedule_id, team_id),
@@ -750,8 +860,14 @@ class ScheduleWorkerRepository(DualBackendStore):
                 f"UPDATE schedule_worker_bindings SET payload_json={p} WHERE schedule_id={p} AND revision={p}",
                 (binding.model_dump_json(), schedule_id, binding.revision),
             )
+            moved = int(cursor.rowcount) == 1
+            if moved and execution_record is not None:
+                self._write_execution_record(
+                    conn,
+                    execution_record.model_copy(update={"policy_revision": current.revision}),
+                )
             conn.commit()
-            return int(cursor.rowcount) == 1
+            return moved
 
     def rewrite_old_bindings(self) -> tuple[str, ...]:
         """Rewrite every old-format binding in place; returns the schedule ids changed.
@@ -1455,6 +1571,7 @@ class ScheduleWorkerRepository(DualBackendStore):
                 f"AND NOT EXISTS (SELECT 1 FROM schedule_worker_bindings b WHERE b.schedule_id = schedule_worker_definition_records.schedule_id)",
                 (team_id,),
             )
+            prune_orphaned_execution_records_in_tx(conn, self.dialect, team_id)
             conn.commit()
 
 
@@ -1467,6 +1584,23 @@ def _require_record_for(
         record.policy_revision,
     ) != (binding.schedule_id, binding.team_id, binding.revision):
         raise ScheduleWorkerConflict("definition_record_does_not_match_policy")
+
+
+def _require_execution_record_for(
+    binding: ScheduleWorkerBindingV1, record: ScheduleExecutionRecordV1 | None
+) -> None:
+    if record is not None and (
+        record.schedule_id,
+        record.team_id,
+        record.policy_revision,
+        record.execution_digest,
+    ) != (
+        binding.schedule_id,
+        binding.team_id,
+        binding.revision,
+        binding.execution_digest,
+    ):
+        raise ScheduleWorkerConflict("execution_record_does_not_match_policy")
 
 
 def _is_later_own_run(payload_json: str, cutoff: datetime) -> bool:

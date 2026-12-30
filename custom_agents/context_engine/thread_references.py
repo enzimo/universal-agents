@@ -543,6 +543,133 @@ def resolve_and_render_thread_references(
     )
 
 
+def _record_dragged_thread_confirmed_cues(
+    agent: Any,
+    *,
+    authorized_conversation_ids: Sequence[str],
+    verified_person: Optional[str],
+    current_conversation_id: Optional[str],
+    task_id: Optional[str],
+    user_request_text: str,
+    turn_tainted: bool,
+    logger: logging.Logger,
+) -> int:
+    """Harvest redacted rare user words from an untainted dragged-thread turn as confirmed cues."""
+
+    clean_person = str(verified_person or "").strip()
+    clean_conv = str(current_conversation_id or "").strip()
+    clean_text = str(user_request_text or "").strip()
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    stores = getattr(agent, "stores", None)
+    dream_repo = getattr(stores, "dream_topic_repository", None)
+    dream_ranker = getattr(stores, "dream_recall_ranker", None)
+    conv_store = getattr(stores, "conversation_store", None)
+    if (
+        turn_tainted
+        or not authorized_conversation_ids
+        or not clean_person
+        or not clean_conv
+        or not clean_text
+        or not team_id
+        or dream_repo is None
+        or conv_store is None
+    ):
+        return 0
+
+    try:
+        from custom_agents.dream_cue_learning import harvest_word_cues
+        from custom_agents.turn_provenance import peek_unpersisted_taint
+        from runtime_settings.memory_config import dream_consolidation_enabled
+
+        if not dream_consolidation_enabled(getattr(agent, "memory_config", None)):
+            return 0
+
+        if task_id and peek_unpersisted_taint([task_id]):
+            return 0
+
+        source_turn_index = 0
+        if task_id and callable(getattr(conv_store, "get_turn_by_task_id", None)):
+            turn_row = conv_store.get_turn_by_task_id(task_id)
+            if isinstance(turn_row, Mapping):
+                if bool(turn_row.get("external_content_tainted")):
+                    return 0
+                row_conv = str(turn_row.get("conversation_id") or "").strip()
+                if row_conv and row_conv != clean_conv:
+                    return 0
+                source_turn_index = int(turn_row.get("turn_index") or 0)
+        if source_turn_index <= 0:
+            return 0
+
+        get_earliest_tainted = getattr(conv_store, "get_earliest_tainted_turn_index", None)
+        if callable(get_earliest_tainted):
+            earliest_tainted = get_earliest_tainted(clean_conv)
+            if earliest_tainted is not None and source_turn_index >= int(earliest_tainted):
+                return 0
+
+        owner_df = (
+            dream_ranker.get_owner_term_doc_freq(team_id=team_id, owner_scope_key=clean_person)
+            if dream_ranker is not None and callable(getattr(dream_ranker, "get_owner_term_doc_freq", None))
+            else {}
+        )
+        total_added = 0
+        for ref_cid in authorized_conversation_ids:
+            episodes = dream_repo.list_episodes(
+                team_id=team_id,
+                owner_scope_key=clean_person,
+                conversation_id=ref_cid,
+                limit=20,
+                order_by="newest",
+            )
+            seen_topics: set[str] = set()
+            for ep in episodes:
+                if ep.external_content_tainted or not ep.topic_id or ep.topic_id in seen_topics:
+                    continue
+                topic = dream_repo.get_topic(
+                    team_id=team_id,
+                    owner_scope_key=clean_person,
+                    topic_id=ep.topic_id,
+                    resolve_redirect=True,
+                )
+                if topic is None or topic.external_content_tainted:
+                    continue
+                seen_topics.add(topic.topic_id)
+                existing_tokens = (
+                    topic.pretokenized_text.split()
+                    if topic.pretokenized_text
+                    else ()
+                )
+                cues = harvest_word_cues(
+                    clean_text,
+                    source_conversation_id=clean_conv,
+                    source_turn_index=source_turn_index,
+                    origin="confirmed",
+                    external_content_tainted=False,
+                    existing_topic_tokens=existing_tokens,
+                    owner_term_doc_freq=owner_df,
+                    max_cues=6,
+                )
+                if cues:
+                    total_added += int(
+                        dream_repo.add_cues(
+                            team_id=team_id,
+                            owner_scope_key=clean_person,
+                            topic_id=topic.topic_id,
+                            episode_id=ep.episode_id,
+                            cues=cues,
+                        )
+                        or 0
+                    )
+        return total_added
+    except Exception as exc:  # noqa: BLE001 - cue learning must never block thread reference rendering
+        logger.warning(
+            "Failed to record dragged-thread confirmed Dream cues; continuing without cues. "
+            "event=dragged_thread_dream_cues_failed task_id=%s error=%s",
+            task_id or "-",
+            exc,
+        )
+        return 0
+
+
 def render_referenced_conversations_block_for_agent(
     agent: Any,
     referenced_conversations: Sequence[ConversationReferenceV1 | Mapping[str, Any]],
@@ -550,6 +677,7 @@ def render_referenced_conversations_block_for_agent(
     identity_meta: Any = None,
     verified_person: Optional[str] = None,
     task_id: Optional[str] = None,
+    user_request_text: str = "",
     max_tokens: int = DEFAULT_THREAD_REFERENCES_MAX_TOKENS,
 ) -> ThreadReferenceCardsResult:
     """Authorize, record monotonic durable taint BEFORE model invocation, and render reference cards for ``agent``."""
@@ -620,6 +748,17 @@ def render_referenced_conversations_block_for_agent(
             tainted=True,
             taint_sources=result.taint_sources,
             task_id=task_id,
+        )
+    if result.authorized_conversation_ids and user_request_text:
+        _record_dragged_thread_confirmed_cues(
+            agent,
+            authorized_conversation_ids=result.authorized_conversation_ids,
+            verified_person=resolved_person,
+            current_conversation_id=current_cid,
+            task_id=task_id,
+            user_request_text=user_request_text,
+            turn_tainted=bool(result.taint_sources),
+            logger=log,
         )
     return result
 
@@ -770,11 +909,17 @@ def build_thread_reference_cards_for_agent(
             estimate_fn = getattr(engine, "estimate_tokens", _approx_tokens)
             effective_budget = max(1, effective_budget - estimate_fn(overflow_notice) - 2)
 
+    user_request_text = (
+        str(getattr(incoming, "problem_statement", "") or "").strip()
+        if isinstance(incoming, Task)
+        else ""
+    )
     result = render_referenced_conversations_block_for_agent(
         agent,
         selected_refs,
         identity_meta=request.identity_meta,
         task_id=task_id,
+        user_request_text=user_request_text,
         max_tokens=effective_budget,
     )
     if overflow_notice:

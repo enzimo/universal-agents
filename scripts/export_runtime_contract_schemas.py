@@ -11,7 +11,8 @@ if str(ROOT) not in sys.path:
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3  # noqa: E402
 from custom_messages.contracts.schedule_worker_v1 import (  # noqa: E402
     AgentLaunchV1, AgentCreationResultV1, ScheduleWorkerBindingV1,
-    ScheduleReadinessV1, ScheduleOccurrenceV1, WorkerDefinitionRecordV1,
+    ScheduleReadinessV1, ScheduleOccurrenceV1, ScheduleExecutionRecordV1,
+    WorkerDefinitionRecordV1,
 )
 from scripts.contract_schema_export import render_contract_schema_files  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
@@ -25,7 +26,7 @@ def render_schema_files() -> dict[str, str]:
         ("scheduled-workers", 1, (
             AgentLaunchV1, AgentCreationResultV1, ScheduleWorkerBindingV1,
             ScheduleReadinessV1, ScheduleOccurrenceV1,
-            WorkerDefinitionRecordV1,
+            WorkerDefinitionRecordV1, ScheduleExecutionRecordV1,
         )),
     ]
     for area, version, models in contracts:

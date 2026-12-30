@@ -28,7 +28,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-import yaml
 
 try:
     from dotenv import load_dotenv
@@ -57,6 +56,7 @@ from config_loader import (
     set_config,
 )
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 from custom_agents.agent_host import process_host_for
 from custom_transport.unexpected_close import (
     DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
@@ -234,7 +234,7 @@ def _resolve_operator_target_task_id(rows, requested_task_id: str | None) -> str
 def _load_yaml_mapping(path: str | Path) -> dict:
     config_path = Path(path).expanduser().resolve()
     with config_path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+        data = load_yaml(handle) or {}
     if not isinstance(data, dict):
         raise ValueError(f"Expected a mapping config document in {config_path}.")
     return data
@@ -1325,10 +1325,17 @@ def run_with_args(args: argparse.Namespace) -> None:
             sys.exit(1)
 
     # Import here to avoid circular imports
-    # Warm the SDK on this main thread before agent construction starts workers.
-    from custom_agents.litellm_runtime import initialize_litellm
+    from custom_agents.litellm_runtime import (
+        initialize_litellm,
+        settings_use_litellm,
+        use_bundled_litellm_catalog,
+    )
 
-    initialize_litellm()
+    # The library is large, so only an agent whose settings can use it loads it,
+    # here on the main thread before agent construction starts workers.
+    use_bundled_litellm_catalog()
+    if settings_use_litellm({**agent_runtime_settings, 'model_provider': model_provider}):
+        initialize_litellm()
     from custom_agents.strands_team import (
         AGENT_TYPE_MAP,
         create_strands_agent,

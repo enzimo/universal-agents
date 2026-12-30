@@ -52,6 +52,7 @@ from custom_agents.governance.authorized_operations import (
     model_digest,
 )
 from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
+from ua_kernel.yaml_loading import load_yaml
 from custom_agents.governance.runtime_adapters import LoggingGovernanceAuditSink
 from custom_agents.runtime_settings_summary import summarize_runtime_settings
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeProposalV1
@@ -1271,7 +1272,7 @@ class RuntimeSettingsService:
                 )
             return {}
         try:
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            loaded = load_yaml(path.read_text(encoding="utf-8")) or {}
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid YAML in settings source {path}: {exc}") from exc
         if not isinstance(loaded, dict):

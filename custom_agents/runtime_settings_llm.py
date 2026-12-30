@@ -37,6 +37,7 @@ from ua_kernel.model_request_options import (
     MODEL_TUNING_FIELDS,
 )
 from ua_kernel.redaction import redact_text
+from ua_kernel.yaml_loading import load_yaml
 
 
 LOGGER = logging.getLogger(__name__)
@@ -87,7 +88,7 @@ def _read_yaml_mapping(path: Path, *, must_exist: bool = False) -> dict[str, Any
             raise FileNotFoundError(f"Required settings source does not exist: {path}")
         return {}
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        loaded = load_yaml(path.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as exc:
         raise ValueError(f"Invalid YAML in settings source {path}: {exc}") from exc
     if not isinstance(loaded, dict):

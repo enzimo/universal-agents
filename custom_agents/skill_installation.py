@@ -68,6 +68,7 @@ from access_catalog.skill_manifest import (
 from ua_kernel.skill_urls import validate_github_repository_url
 from id_generation import new_id, new_id_suffix
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 from runtime_settings.skill_assessment import SkillSemanticReviewSettings
 from custom_agents.skill_semantic_review import (
     assess_skill,
@@ -427,7 +428,7 @@ def _declared_skill_name(definition: Path) -> str:
         if not text.startswith("---"):
             return definition.parent.name
         lines = text.splitlines()
-        metadata = yaml.safe_load("\n".join(lines[1 : lines.index("---", 1)])) or {}
+        metadata = load_yaml("\n".join(lines[1 : lines.index("---", 1)])) or {}
         return str(metadata.get("name") or definition.parent.name).strip()
     except (OSError, ValueError, yaml.YAMLError, AttributeError) as exc:
         logger.warning(

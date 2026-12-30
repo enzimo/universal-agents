@@ -19,6 +19,7 @@ import yaml
 
 from custom_messages.contracts.access_v2 import AccessLevel
 from custom_messages.contracts.common_v1 import PermissionRisk, contract_sha256
+from ua_kernel.yaml_loading import load_yaml
 
 
 # Access to a handler is the catalog tool procedure:<handler_id>, decided per
@@ -138,7 +139,7 @@ def load_trusted_installed_permission_registry(
         .resolve()
     )
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        raw = load_yaml(path.read_text(encoding="utf-8")) or {}
     except OSError as exc:
         raise ValueError(
             f"Unable to read installed permission registry {path}: {exc}"

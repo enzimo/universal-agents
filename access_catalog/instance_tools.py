@@ -42,6 +42,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.cli_tool_v1 import InstalledCliV1
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,7 @@ def read_proposed_tool_file(
         )
         raise CatalogError(f"Cannot safely read the tool file for {tool_id}: {exc}") from exc
     try:
-        parsed = yaml.safe_load(raw_bytes.decode("utf-8"))
+        parsed = load_yaml(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, yaml.YAMLError) as exc:
         raise CatalogError(f"The catalog file {filename} for {tool_id} is not valid YAML: {exc}") from exc
     if not isinstance(parsed, dict) or not isinstance(parsed.get("tools"), list):

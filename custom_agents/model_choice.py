@@ -54,6 +54,7 @@ from typing import Any, Iterable, Mapping, Protocol, Sequence
 import yaml
 
 from custom_agents.runtime_setting_registry import SettingTargetScope, next_turn_note
+from ua_kernel.yaml_loading import load_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +129,7 @@ def _llm_providers(llm: Any) -> Iterable[Any]:
 
 def _override_entries(overrides_path: Path) -> Iterable[Any]:
     try:
-        payload = yaml.safe_load(overrides_path.read_text(encoding="utf-8")) if overrides_path.is_file() else {}
+        payload = load_yaml(overrides_path.read_text(encoding="utf-8")) if overrides_path.is_file() else {}
     except (OSError, yaml.YAMLError):
         logger.warning(
             "Could not read the LLM override file for usable providers. event=model_choice_overrides_unreadable path=%s",
