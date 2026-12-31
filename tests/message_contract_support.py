@@ -13,6 +13,7 @@ import json
 import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
@@ -100,9 +101,28 @@ def current_revocations(now: datetime, sequence: int = 100) -> bytes:
     return json.dumps(sign_state(document, private_key(document["writer"]["key_id"]))).encode()
 
 
-def valid_frames() -> dict[str, dict[str, Any]]:
-    return {path.relative_to(EXAMPLES / "valid").as_posix(): json.loads(path.read_text(encoding="utf-8"))
+@lru_cache(maxsize=1)
+def _valid_example_texts() -> dict[str, str]:
+    """Every valid example's text, read once: the files do not change during a test run."""
+
+    return {path.relative_to(EXAMPLES / "valid").as_posix(): path.read_text(encoding="utf-8")
             for path in sorted((EXAMPLES / "valid").rglob("*.json"))}
+
+
+@lru_cache(maxsize=1)
+def _valid_example_names() -> dict[str, str]:
+    """The first valid example with each message id, so finding a reply's request does not parse every example."""
+
+    names: dict[str, str] = {}
+    for name, text in _valid_example_texts().items():
+        names.setdefault(json.loads(text)["message_id"], name)
+    return names
+
+
+def valid_frames() -> dict[str, dict[str, Any]]:
+    """Every valid example, parsed anew so that a test may change its copy."""
+
+    return {name: json.loads(text) for name, text in _valid_example_texts().items()}
 
 
 def agent_roles() -> dict[tuple[str, str], str]:
@@ -134,13 +154,11 @@ def answered_request(frame: Mapping[str, Any], name: Any = _UNSET) -> Optional[F
 
     if name is None or not str(frame.get("kind", "")).endswith(".reply"):
         return None
-    frames = valid_frames()
-    if name is not _UNSET:
-        return Frame.model_validate(frames[name])
-    for candidate in frames.values():
-        if candidate["message_id"] == frame.get("causation_id"):
-            return Frame.model_validate(candidate)
-    return None
+    if name is _UNSET:
+        name = _valid_example_names().get(str(frame.get("causation_id")))
+        if name is None:
+            return None
+    return Frame.model_validate(json.loads(_valid_example_texts()[name]))
 
 
 def resign(frame: Mapping[str, Any]) -> bytes:

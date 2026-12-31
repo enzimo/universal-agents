@@ -16,6 +16,7 @@ import dataclasses
 import hashlib
 import importlib.util
 import json
+import pickle
 import re
 from copy import deepcopy
 from datetime import timedelta
@@ -71,6 +72,18 @@ def _exporter():
 
 
 EXPORT = _exporter()
+_SCHEMAS_ONCE = pickle.dumps(EXPORT.load_schemas())
+
+
+def loaded_schemas() -> dict[str, dict]:
+    """The contract's schemas, loaded and checked once; each call returns its own copy to change.
+
+    ``EXPORT.load_schemas`` checks some 300 schemas in over two seconds, always with the same result.
+    """
+
+    return pickle.loads(_SCHEMAS_ONCE)
+
+
 REGISTRY = json.loads((CONTRACT / "generated" / "registry.json").read_text(encoding="utf-8"))
 
 
@@ -285,7 +298,7 @@ def test_export_refuses_a_retry_key_based_on_an_optional_field() -> None:
     registry["kinds"]["tasks.steer"]["idempotency"] = ["/body/replied_message/author"]
     with pytest.raises(EXPORT.ContractError, match="is not supplied by every request"):
         EXPORT.check_registry(registry, EXPORT.load_yaml("transport.yaml"),
-                              EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+                              EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 def closed(**properties) -> dict:
@@ -366,7 +379,7 @@ def test_two_kinds_with_one_generated_name_are_refused() -> None:
     for kind in ("audit.log_entry", "audit_log.entry"):
         registry["kinds"][kind] = dict(registry["kinds"]["skills.changed"], address=f"evt.{kind.replace('.', '_')}")
     with pytest.raises(EXPORT.ContractError, match="same model names"):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 def test_two_schemas_with_one_generated_name_are_refused() -> None:
@@ -415,7 +428,7 @@ def test_change_refusals_are_the_stores_refusal_codes() -> None:
 
 
 TRANSPORT = json.loads((CONTRACT / "generated" / "transport.json").read_text(encoding="utf-8"))
-CONTRACT_SCHEMAS = EXPORT.load_schemas()
+CONTRACT_SCHEMAS = loaded_schemas()
 
 
 def test_covered_record_kinds_are_the_stores_record_kinds() -> None:
@@ -672,7 +685,7 @@ def test_a_kind_cannot_outlive_its_delivery_class() -> None:
     registry = EXPORT.load_yaml("registry.yaml")
     registry["kinds"]["agent.pause"]["expiry_seconds"] = TRANSPORT["classes"]["request_reply"]["max_expiry_seconds"] + 1
     with pytest.raises(EXPORT.ContractError, match="max_expiry_seconds"):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 def test_every_kind_has_a_model_and_every_model_a_kind() -> None:
@@ -837,7 +850,7 @@ def test_every_roles_templates_fill_to_exact_ids(role: str) -> None:
 def test_a_credential_fits_the_limit_servers_read_and_the_jwt_field_allows() -> None:
     """README, "Credential size": max_credential_bytes and the jwt field's maxLength are one limit."""
 
-    schemas = EXPORT.load_schemas()
+    schemas = loaded_schemas()
     jwt = schemas["common.schema.json"]["$defs"]["connection_credential"]["properties"]["jwt"]
     assert jwt["maxLength"] == TRANSPORT["limits"]["max_credential_bytes"] == 65536
     transport = copy.deepcopy(TRANSPORT)
@@ -1069,7 +1082,7 @@ def test_the_generator_refuses_a_record_key_its_writers_cannot_write() -> None:
     registry["state_records"]["agent"]["key"] = "<team>.<agent>"
     with pytest.raises(EXPORT.ContractError, match="fits none of lead_host's key templates"):
         EXPORT.check_key_value(registry, TRANSPORT)
-    schemas = copy.deepcopy(EXPORT.load_schemas())
+    schemas = copy.deepcopy(loaded_schemas())
     schemas["common.schema.json"]["$defs"]["partition"]["maximum"] = kinds.MAX_PARTITION_COUNT
     with pytest.raises(EXPORT.ContractError, match="partition is a whole number"):
         EXPORT.check_state_records(REGISTRY, TRANSPORT, schemas)
@@ -1224,7 +1237,7 @@ def test_a_kind_sent_to_an_agent_waits_in_its_inbox_only_when_it_needs_a_free_sl
     registry = copy.deepcopy(EXPORT.load_yaml("registry.yaml"))
     change(registry)
     with pytest.raises(EXPORT.ContractError, match=re.escape(problem)):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 def test_a_receiver_role_gets_only_the_addresses_it_serves() -> None:
@@ -1349,7 +1362,7 @@ def test_the_generator_refuses_broken_key_parts_copies_and_idle_receivers(change
     registry = copy.deepcopy(EXPORT.load_yaml("registry.yaml"))
     registry["kinds"]["task.result"].update(change)
     with pytest.raises(EXPORT.ContractError, match=problem):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 @pytest.mark.parametrize("rule", [
@@ -1359,7 +1372,7 @@ def test_the_generator_refuses_broken_key_parts_copies_and_idle_receivers(change
 def test_the_generator_accepts_an_ends_within_rule_between_timestamps(rule: dict) -> None:
     registry = copy.deepcopy(EXPORT.load_yaml("registry.yaml"))
     registry["kinds"]["custody.confirmed"]["body_rules"] = [rule]
-    EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+    EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 @pytest.mark.parametrize("rule", [
@@ -1375,7 +1388,7 @@ def test_the_generator_refuses_a_broken_ends_within_rule(rule: dict) -> None:
     registry = copy.deepcopy(EXPORT.load_yaml("registry.yaml"))
     registry["kinds"]["custody.confirmed"]["body_rules"] = [rule]
     with pytest.raises(EXPORT.ContractError, match="is not a unique, requires, forbids, any_of, allowed or ends_within rule"):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 def test_an_allowed_rule_checks_a_single_value_and_each_item_of_a_list() -> None:
@@ -1489,7 +1502,7 @@ def notice_reader(registry: dict, _transport: dict, _schemas: dict) -> None:
 ])
 def test_the_generator_refuses_records_and_notices_that_break_the_contract(change, problem: str) -> None:
     registry, transport, schemas = (copy.deepcopy(EXPORT.load_yaml("registry.yaml")), copy.deepcopy(TRANSPORT),
-                                    copy.deepcopy(EXPORT.load_schemas()))
+                                    copy.deepcopy(loaded_schemas()))
     change(registry, transport, schemas)
     with pytest.raises(EXPORT.ContractError, match=problem):
         EXPORT.check_registry(registry, transport, EXPORT.load_yaml("team-topologies.yaml"), schemas)
@@ -1628,7 +1641,7 @@ def test_requester_kinds_name_kinds_that_are_sent_down(kinds: list[str]) -> None
     topologies = copy.deepcopy(EXPORT.load_yaml("team-topologies.yaml"))
     topologies["requester_kinds"] = kinds
     with pytest.raises(EXPORT.ContractError, match="requester_kinds names"):
-        EXPORT.check_registry(EXPORT.load_yaml("registry.yaml"), TRANSPORT, topologies, EXPORT.load_schemas())
+        EXPORT.check_registry(EXPORT.load_yaml("registry.yaml"), TRANSPORT, topologies, loaded_schemas())
 
 
 @pytest.mark.parametrize("kind", ["agent.resume", "agent.exit", "agent.status", "task.probe"])
@@ -1639,7 +1652,7 @@ def test_a_kind_agent_hosts_send_to_an_agent_names_its_edges(kind: str) -> None:
     assert registry["kinds"][kind]["topology_edge"] == "down"
     registry["kinds"][kind]["topology_edge"] = "none"
     with pytest.raises(EXPORT.ContractError, match="so it is a topology check"):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 def test_a_lead_control_sent_to_several_agents_gets_one_key_per_agent() -> None:
@@ -1656,7 +1669,7 @@ def test_a_token_binding_must_name_a_field_every_body_carries() -> None:
     registry = copy.deepcopy(EXPORT.load_yaml("registry.yaml"))
     registry["kinds"]["tool.setup.request"]["authority_binding"] = {"type": "root_task", "at": "/body/delivery_ref"}
     with pytest.raises(EXPORT.ContractError, match="names no field every body carries"):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 GATEWAY_COMMAND = {"type": "command", "at": "/body/request_id", "senders": ["gateway"]}
@@ -1674,14 +1687,14 @@ def test_token_bindings_name_known_types_and_who_presents_them(kind: str, bindin
     registry = copy.deepcopy(EXPORT.load_yaml("registry.yaml"))
     registry["kinds"][kind]["authority_binding"] = binding
     with pytest.raises(EXPORT.ContractError, match=problem):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 def test_a_command_token_lasts_no_longer_than_other_tokens() -> None:
     registry = copy.deepcopy(EXPORT.load_yaml("registry.yaml"))
     registry["command_token_max_seconds"] = registry["authority_token_max_seconds"] + 1
     with pytest.raises(EXPORT.ContractError, match="command_token_max_seconds"):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 # The four root-task authority-token request id forms (README, "On behalf of a person"),
@@ -1717,7 +1730,7 @@ def test_only_a_root_task_token_names_the_persons_request_and_it_must() -> None:
     # root task names its request in one of today's context id forms, each form at least once.
     frames = [json.loads(path.read_text(encoding="utf-8")) for path in valid_examples()]
     assert {frame["authority"]["bound_to"]["type"] for frame in frames if "authority" in frame} == \
-        set(EXPORT.token_binding_types(EXPORT.load_schemas()))
+        set(EXPORT.token_binding_types(loaded_schemas()))
     root_task = [token for frame in frames for _, token in carried_tokens(frame, "")
                  if token["bound_to"]["type"] == "root_task"]
     assert len(root_task) > 100
@@ -1736,7 +1749,7 @@ def test_only_a_root_task_token_names_the_persons_request_and_it_must() -> None:
     ("command", lambda variant: variant["properties"].update(request_id={"$ref": "#/$defs/record_id"})),
 ])
 def test_the_generator_keeps_the_request_id_on_root_task_tokens_only(binding: str, edit) -> None:
-    schemas = copy.deepcopy(EXPORT.load_schemas())
+    schemas = copy.deepcopy(loaded_schemas())
     bound_to = schemas["common.schema.json"]["$defs"]["authority_token"]["properties"]["bound_to"]
     edit(next(variant for variant in bound_to["oneOf"] if variant["properties"]["type"]["const"] == binding))
     with pytest.raises(EXPORT.ContractError, match="carries and requires request_id"):
@@ -1939,7 +1952,7 @@ def test_blob_grants_follow_who_receives_writes_and_deletes_blobs() -> None:
     """README, "Blobs": readers are exactly the roles that receive a blob reference; only the team services delete."""
 
     blobs = TRANSPORT["object_store"]["UA1_BLOBS"]
-    receivers = EXPORT.blob_receivers(REGISTRY, TRANSPORT, EXPORT.load_schemas())
+    receivers = EXPORT.blob_receivers(REGISTRY, TRANSPORT, loaded_schemas())
     assert set(blobs["readers"]) == receivers == {"gateway", "lead_host", "worker_host", "team_services", "edge_adapter"}
     assert set(blobs["writers"]) == {"gateway", "lead_host", "worker_host", "team_services"}
     assert blobs["deleters"] == ["team_services"]
@@ -2046,7 +2059,7 @@ def test_the_readme_metadata_example_follows_the_nats_object_store_format() -> N
 def test_the_generator_refuses_blob_grants_it_cannot_justify(change, problem: str | None) -> None:
     transport = copy.deepcopy(TRANSPORT)
     change(transport)
-    check = lambda: EXPORT.check_object_store(REGISTRY, transport, EXPORT.load_schemas())  # noqa: E731
+    check = lambda: EXPORT.check_object_store(REGISTRY, transport, loaded_schemas())  # noqa: E731
     if problem is None:
         check()
         return
@@ -2057,7 +2070,7 @@ def test_the_generator_refuses_blob_grants_it_cannot_justify(change, problem: st
 def test_a_kind_that_starts_carrying_a_blob_needs_its_receivers_to_read() -> None:
     """A role that would receive a blob reference without the read grant is refused, through the schema, not a list."""
 
-    schemas = copy.deepcopy(EXPORT.load_schemas())
+    schemas = copy.deepcopy(loaded_schemas())
     registry = copy.deepcopy(REGISTRY)
     # The scheduler receives no blob today; give one kind it receives a blob reference.
     kind = next(name for name, entry in registry["kinds"].items()
@@ -2288,7 +2301,7 @@ def test_the_edge_adapter_neither_presents_nor_receives_a_persons_token() -> Non
     registry = copy.deepcopy(EXPORT.load_yaml("registry.yaml"))
     registry["kinds"]["task.answer"]["authority_binding"] = {"type": "root_task"}
     with pytest.raises(EXPORT.ContractError, match="presents no token"):
-        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), EXPORT.load_schemas())
+        EXPORT.check_registry(registry, TRANSPORT, EXPORT.load_yaml("team-topologies.yaml"), loaded_schemas())
 
 
 def test_a_move_and_the_confirmations_share_one_numbering_per_task() -> None:
@@ -2371,7 +2384,7 @@ def test_every_kind_has_an_invalid_example() -> None:
     assert set(REGISTRY["kinds"]) <= refused, sorted(set(REGISTRY["kinds"]) - refused)
 
 
-RESOLVER = EXPORT.ModelWriter(EXPORT.load_schemas())
+RESOLVER = EXPORT.ModelWriter(loaded_schemas())
 
 
 def variant_values(file: str, node: dict, path: str, found: dict, depth: int = 0) -> None:
@@ -3174,14 +3187,14 @@ def test_nats_account_settings_and_users_the_contract_cannot_keep_are_refused(ch
     transport = copy.deepcopy(TRANSPORT)
     change(transport)
     with pytest.raises(EXPORT.ContractError, match=re.escape(problem)):
-        EXPORT.check_nats_account(REGISTRY, transport, EXPORT.load_schemas())
+        EXPORT.check_nats_account(REGISTRY, transport, loaded_schemas())
 
 
 def test_only_the_authority_may_answer_a_kind_whose_reply_carries_a_credential() -> None:
     registry = copy.deepcopy(REGISTRY)
     registry["kinds"]["host.renew"]["receivers"] = ["installation_authority", "team_services"]
     with pytest.raises(EXPORT.ContractError, match="only installation_authority answers host.renew"):
-        EXPORT.check_nats_account(registry, TRANSPORT, EXPORT.load_schemas())
+        EXPORT.check_nats_account(registry, TRANSPORT, loaded_schemas())
 
 
 def text_content_forms(node: object) -> set[str]:
@@ -3199,7 +3212,7 @@ def text_content_forms(node: object) -> set[str]:
 def test_knowledge_text_that_may_be_long_has_a_blob_form_and_examples_show_both() -> None:
     """README, "Knowledge" (A6): long text is text_content, and every other text is bounded at long_text."""
 
-    schemas = EXPORT.load_schemas()
+    schemas = loaded_schemas()
     EXPORT.check_knowledge_text(REGISTRY, schemas)
     resolver = EXPORT.ModelWriter(schemas)
     carrying = [label for name, entry in REGISTRY["kinds"].items() if name.startswith(EXPORT.KNOWLEDGE_PREFIX)
@@ -3239,7 +3252,7 @@ def test_knowledge_text_that_may_be_long_has_a_blob_form_and_examples_show_both(
     ],
 )
 def test_a_knowledge_text_that_could_exceed_long_text_inline_is_refused(field: str, change: dict) -> None:
-    schemas = copy.deepcopy(EXPORT.load_schemas())
+    schemas = copy.deepcopy(loaded_schemas())
     file = REGISTRY["kinds"]["knowledge.write"]["body"]
     schemas[file]["properties"][field] = change
     with pytest.raises(EXPORT.ContractError, match=re.escape(f"knowledge.write text at ['/{field}")):
@@ -3247,7 +3260,7 @@ def test_a_knowledge_text_that_could_exceed_long_text_inline_is_refused(field: s
 
 
 def test_bounded_knowledge_text_patterns_pass() -> None:
-    schemas = copy.deepcopy(EXPORT.load_schemas())
+    schemas = copy.deepcopy(loaded_schemas())
     file = REGISTRY["kinds"]["knowledge.write"]["body"]
     # A + inside a character class is a literal, and {1,80} has an upper bound.
     schemas[file]["properties"]["summary"] = {"type": "string", "pattern": "^[a-z+*]{1,80}$"}
@@ -4377,7 +4390,7 @@ def test_reply_error_refs_inline_to_valid_closed_error_objects() -> None:
     (c) every reply schema's resolved outcome set matches KINDS[kind].reply_errors.
     (Exact inline-expansion equivalence with 953a290c was proven once during the Phase 1.1 cutover.)"""
 
-    schemas = EXPORT.load_schemas()
+    schemas = loaded_schemas()
     common = schemas["common.schema.json"]
     reply_error_defs = {
         name: spec
@@ -4506,6 +4519,7 @@ def test_concurrent_first_use_of_lazy_adapter_and_deferred_model_in_fresh_interp
 
     script = r"""
 import json
+import pickle
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
