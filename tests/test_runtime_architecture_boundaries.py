@@ -7204,9 +7204,7 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
 def test_no_private_port_slot_impl_access_outside_port_slot() -> None:
     """Forbid touching private PortSlot._impl outside ua_kernel/port_slot.py; use PortSlot.override() in tests (C44)."""
     offenders: list[str] = []
-    for path in sorted(REPO_ROOT.rglob("*.py")):
-        if any(part in {".git", ".venv", "__pycache__", "target", "node_modules"} for part in path.parts):
-            continue
+    for path in _project_python_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
         if rel in {"ua_kernel/port_slot.py", "tests/test_runtime_architecture_boundaries.py"}:
             continue
