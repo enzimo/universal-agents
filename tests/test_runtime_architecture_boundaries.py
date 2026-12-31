@@ -6395,6 +6395,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.export_xurl_credential": "Local xurl credential converter; reaches no PortSlot.",
     "scripts.generate_gog_command_table": "CLI command table generator; stdlib only.",
     "scripts.generate_internal_credentials": "Internal credential generator; reaches no PortSlot.",
+    "scripts.install_ci_python": "CI Python environment installer; stdlib only.",
     "scripts.nightly_release": "Release automation script; stdlib only.",
     "scripts.propose_desktop_compatibility": "Release compatibility script; stdlib only.",
     "scripts.release_versions": "Release version helper; stdlib only.",

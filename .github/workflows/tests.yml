@@ -118,14 +118,14 @@ jobs:
           --policy ua_definitions/access/cedar/policies.cedar
           --schema ua_definitions/access/cedar/schema.cedarschema
       - name: Install dependencies
-        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+        run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Install and smoke-test isolated SkillSpector
         if: matrix.profile == 'fast'
         run: |
           # The scanner removes LD_LIBRARY_PATH at its process boundary. The
           # provisioned system Python works without setup-python's loader path.
           "$UA_CI_PYTHON" -m venv .ci-skillspector
-          .ci-skillspector/bin/python -m pip install --require-hashes -r requirements.skillspector.lock.txt
+          python scripts/install_ci_python.py requirements.skillspector.lock.txt --python .ci-skillspector/bin/python
           env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector --version
           env -u LD_LIBRARY_PATH python scripts/verify_skillspector_smoke.py \
             --scanner .ci-skillspector/bin/skillspector \
@@ -233,7 +233,7 @@ jobs:
       - name: Build Cedar evaluator
         run: cargo build --locked --workspace
       - name: Install dependencies
-        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+        run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Write the partition mappings for the live NATS server
         # Protocol 1 hosts subscribe to agents' live control addresses with the partition
         # token, and the installation authority refuses a server without the mappings.
@@ -300,7 +300,7 @@ jobs:
       - name: Build Cedar evaluator
         run: cargo build --locked --workspace
       - name: Install dependencies
-        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+        run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Start PostgreSQL with pull retries
         run: |
           touch "$UA_CI_CACHE/docker-used"
