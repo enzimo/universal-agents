@@ -141,7 +141,14 @@ jobs:
         run: python -m unittest discover -s .github/runner -v
       - name: Run hermetic test profile
         # Report the first failure before a later timeout can hide its details.
-        run: ./scripts/run_tests.sh "${{ matrix.profile }}" -q -x --tb=short --durations=20
+        env:
+          # One process used about one of the host's 12 threads. Memory sets
+          # the limit: each process needs about 1.5 GB of the runner's 8 GB.
+          UA_TEST_PROCESSES: "4"
+        run: >-
+          .github/runner/with_memory_tmp.sh 2g
+          ./scripts/run_tests.sh "${{ matrix.profile }}" -q -x --tb=short --durations=20
+          -o tmp_path_retention_policy=failed
       # Verification above is mandatory. Archiving its evidence is optional.
       - name: Upload reviewed skill-installation evidence
         id: canary-evidence
@@ -269,7 +276,11 @@ jobs:
               raise SystemExit("NATS did not become ready within 30 seconds")
           PY
       - name: Run live NATS profile
-        run: ./scripts/run_tests.sh live-nats -q -x --tb=short --durations=20
+        # 8g is room for what the tests' own NATS servers reserve; they use under 1 GB.
+        run: >-
+          .github/runner/with_memory_tmp.sh 8g
+          ./scripts/run_tests.sh live-nats -q -x --tb=short --durations=20
+          -o tmp_path_retention_policy=failed
 
   postgres-live:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -446,7 +457,10 @@ jobs:
         # Every test marked postgres: the Postgres variants of the storage,
         # runtime recovery, snapshot and schedule-worker transaction tests,
         # and the knowledge store and curation tests.
-        run: python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+        run: >-
+          .github/runner/with_memory_tmp.sh 2g
+          python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+          -o tmp_path_retention_policy=failed
       - name: Verify all PostgreSQL test steps succeeded
         id: verify-postgres-tests
         if: "!cancelled() && steps.wait-postgres.outcome == 'success'"

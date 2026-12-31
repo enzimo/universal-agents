@@ -37,6 +37,23 @@ previous one-hour deadline. It stops at the first failure so its traceback is
 reported before a later deadline can hide it, and reports the slowest tests
 after completion.
 
+Both profiles share their test files between four pytest processes
+(`UA_TEST_PROCESSES`, pytest-xdist). In one process the suite used about one of
+the host's 12 threads and had outgrown the 75 minutes. Whole files stay in one
+process, so module fixtures and tests that depend on their file's order behave
+as before. Memory sets the number of processes: each needs about 1.5 GB. The
+live NATS and PostgreSQL profiles still use one process, because their tests
+share one server.
+
+The tests' temporary files are in memory (`.github/runner/with_memory_tmp.sh`, at
+most 2 GB), because the runners' disk is a hard drive. Measured on 2026-12-30 with
+four processes, the fast profile took 36 minutes with those files on the disk and
+under 12 in memory; six processes were hardly faster and left under 600 MB of memory
+free. The peak was 723 MB of files, on the upgrade profile. The PostgreSQL and NATS
+servers' data is in memory too: their tests went from 23 to 6 and from 35 to 10
+minutes. NATS needs a high size limit because it reserves space for its streams
+in advance; the tests' files stayed under 1 GB.
+
 The PostgreSQL job allows 45 minutes for setup, the complete database profile
 and mandatory cleanup. Shared-disk contention exhausted its former 30-minute
 budget while tests were still passing and progressing. Once PostgreSQL is ready,

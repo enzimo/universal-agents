@@ -79,6 +79,9 @@ def pytest_configure(config: pytest.Config) -> None:
     capture_path = config.getoption("--capture-schema")
     if not seed_path and not capture_path:
         return
+    if capture_path and (getattr(config.option, "numprocesses", None) or hasattr(config, "workerinput")):
+        # Each process would see only the tables its own tests create.
+        raise pytest.UsageError("--capture-schema needs one process: run it without -n")
     schemas = _Schemas(
         seed=read_schema_statements(Path(seed_path)) if seed_path else (),
         capture=Path(capture_path) if capture_path else None,
@@ -239,7 +242,16 @@ class _Schemas:
         elif report.skipped and not hasattr(report, "wasxfail"):
             self._skipped.setdefault(report.nodeid, None)
 
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: Any, error: object | None) -> None:
+        """Collect what a pytest-xdist process reported, because only this process sets the run's result."""
+
+        self._seed_errors.extend(getattr(node, "workeroutput", {}).get(_WORKER_SEED_ERRORS, ()))
+
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        worker_output = getattr(session.config, "workeroutput", None)
+        if worker_output is not None:
+            worker_output[_WORKER_SEED_ERRORS] = list(self._seed_errors)
         if self._seed_errors:
             # The test may still have passed, if product code caught the error.
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
@@ -280,6 +292,7 @@ class _Schemas:
 
 
 _PRODUCT, _TEST, _OTHER = "product", "test", "other"
+_WORKER_SEED_ERRORS = "upgrade_seed_errors"
 # Connection wrappers and fixture tooling do not own runtime schemas. Their
 # caller decides ownership, so tests of the capture utility cannot pollute a
 # later release's capture with the utility tests' invented tables.

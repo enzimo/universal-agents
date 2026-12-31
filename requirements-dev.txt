@@ -14,6 +14,7 @@ setuptools>=84.2.1
 pytest>=9.2.0
 pytest-asyncio>=1.5.0
 pytest-timeout>=2.4.0  # fails a hung test instead of stalling the run (pytest.ini timeout)
+pytest-xdist>=3.9.0  # shares test files between processes (UA_TEST_PROCESSES in scripts/run_tests.sh)
 ruff>=0.17.7
 types-jsonschema>=4.26.0.20260518
 types-PyYAML>=6.0.12.20261206
