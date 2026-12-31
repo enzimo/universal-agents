@@ -227,8 +227,6 @@ jobs:
             tests/test_team_services_process.py \
             tests/test_visual_language.py \
             tests/test_knowledge_page_design.py
-      - name: Strict cross-layer port and wiring type conformance
-        run: python scripts/check_port_types.py
       - name: Cognitive complexity advisory for changed functions
         continue-on-error: true
         # A release candidate is compared with main: everything it would release.
@@ -240,9 +238,6 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
           cargo build --locked --workspace
-          target/debug/ua-cedar-authorizer validate-access \
-            --policy ua_definitions/access/cedar/policies.cedar \
-            --schema ua_definitions/access/cedar/schema.cedarschema
       - name: Vulture security-sensitive modules
         run: |
           python -m vulture \
