@@ -188,8 +188,8 @@ def prepare_scheduled_job_access(
     requirements_json is {"requirements":[{"capability_id":"<tool catalog id, e.g.
     fn:web_research>","operation":"<one of its operations, e.g. exa_search>",
     "necessity":"required"}],"runtime_discovery":true}; find_tools lists tool ids and
-    operations. Omit it to inspect the saved requirements; a previous owner's are not
-    used. missing_access lists each tool the worker type or the schedule's
+    operations. Omit it to inspect the saved requirements (a previous owner's are
+    never used). missing_access lists each tool the worker type or the schedule's
     owner does not hold yet (access that outlasts one task); give it with
     authorize_scheduled_job_access. Unknown needs are decided when the tool runs.
     """
