@@ -495,6 +495,10 @@ removed with a warning instead, since browsing the cache root on a runner used
 to stop the next job. Never share this directory between runner processes or
 remove its ownership marker.
 
+Each cache's size is stored in its `entry.json` after the job that used it, and only
+that cache is measured again. Do not change files in a retained cache by hand; to make
+the hooks measure it again, delete `bytes` from its `entry.json`.
+
 Each job starts a dedicated compiler-cache server and stops it before cleanup
 or eviction. Unix hosts use a socket inside job state. Windows reserves TCP
 port 48227 for this runner; change `--cache-server-port` if that port is already

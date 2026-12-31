@@ -90,6 +90,25 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(new.exists())
         self.assertEqual(neighbor.read_text(), "keep")
 
+    def test_only_a_cache_used_since_the_last_measurement_is_measured_again(self):
+        _, old = self.prepare()
+        os.environ["GITHUB_REF"] = "refs/heads/feature"
+        _, new = self.prepare()
+        (new / "pip" / "data").write_bytes(b"x" * 3000)
+        with patch.object(build_cache, "size", wraps=build_cache.size) as size:
+            build_cache.prune(self.config, ci_hook.remove)
+            self.assertEqual({call.args[0] for call in size.call_args_list}, {old, new})
+            size.reset_mock()
+            build_cache.prune(self.config, ci_hook.remove)
+            size.assert_not_called()
+            # The next job on this cache fills it past the budget.
+            self.prepare()
+            (new / "pip" / "more").write_bytes(b"x" * 8000)
+            build_cache.prune(self.config, ci_hook.remove)
+            size.assert_called_once_with(new)
+        self.assertFalse(old.exists())
+        self.assertFalse(new.exists())
+
     def test_expiry_and_oversized_single_entry(self):
         _, path = self.prepare()
         metadata = path / "entry.json"
