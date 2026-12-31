@@ -538,9 +538,9 @@ Apache License 2.0.
 
 ## Local CI runners
 
-Security coverage runs the hermetic test profile. Tests marked `live` or
-`external` need their dedicated service jobs; the NATS job starts a broker
-before running live message and permission tests.
+The fast profile runs the hermetic tests, the security tests among them. Tests
+marked `live` or `external` need their dedicated service jobs; the NATS job starts
+a broker before running live message and permission tests.
 
 All workflows select the local Linux runner, including audits, docs, and publishing. Install the reviewed job hooks before enabling its labels. Dependencies, build output, and job Docker resources are reclaimed after each job; failed cleanup blocks the next job. [Local CI](docs/LOCAL_CI.md) describes the shared Windows, macOS, and WSL 2 hosts and their setup. The runtime remains a Linux container on all three host platforms.
 
