@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -25,6 +26,7 @@ OWNER = "universal-agents-ci-build-cache-v1"
 # (v0.8.4, 2026-10-09). They hold no cache data, so cleanup removes them with
 # a warning; any other unexpected file in the root still stops the job.
 DESKTOP_METADATA_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+RELEASE_CANDIDATE_REF = re.compile(r"refs/tags/v\d+\.\d+\.\d+-rc\.\d+")
 
 
 def is_desktop_metadata(path: Path) -> bool:
@@ -69,10 +71,18 @@ def key(repository: str, scope: str) -> str:
 
 
 def scope() -> str:
-    # PR merge refs, feature pushes and tag builds never write main's cache.
+    """The cache this job uses: main's, or one for its event and ref alone.
+
+    Release-candidate tags share main's cache. They are signed tags on main, and
+    a scope per tag made every candidate build from nothing. Whoever can push
+    such a tag can also push to main, so sharing admits no new writer. PR merge
+    refs, feature branches and every other tag never write main's cache.
+    """
     ref = os.environ.get("GITHUB_REF", "")
     event = os.environ.get("GITHUB_EVENT_NAME", "")
-    if ref == "refs/heads/main" and event in {"push", "workflow_dispatch"}:
+    if ref == "refs/heads/main" and event in {"push", "schedule", "workflow_dispatch"}:
+        return "main"
+    if event == "push" and RELEASE_CANDIDATE_REF.fullmatch(ref):
         return "main"
     return f"{event}:{ref}"
 

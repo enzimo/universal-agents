@@ -53,6 +53,26 @@ class CacheTests(unittest.TestCase):
         os.environ["GITHUB_REF"] = "refs/heads/main"
         self.assertNotEqual(build_cache.scope(), "main")
 
+    def test_only_main_and_release_candidate_tags_use_mains_cache(self):
+        cases = {
+            ("push", "refs/heads/main"): True,
+            ("schedule", "refs/heads/main"): True,
+            ("workflow_dispatch", "refs/heads/main"): True,
+            ("push", "refs/tags/v0.12.0-rc.1"): True,
+            ("push", "refs/tags/v0.12.0"): False,
+            ("push", "refs/tags/v0.12.0-beta.1"): False,
+            ("push", "refs/tags/v0.12.0-rc.1-extra"): False,
+            ("push", "refs/heads/v0.12.0-rc.1"): False,
+            ("push", "refs/heads/feature"): False,
+            ("workflow_dispatch", "refs/tags/v0.12.0-rc.1"): False,
+            ("pull_request", "refs/heads/main"): False,
+            ("pull_request", "refs/pull/1/merge"): False,
+        }
+        for (event, ref), shared in cases.items():
+            os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"] = event, ref
+            with self.subTest(event=event, ref=ref):
+                self.assertEqual(build_cache.scope() == "main", shared)
+
     def test_total_budget_evicts_oldest_scope_and_keeps_neighbor(self):
         _, old = self.prepare()
         metadata = old / "entry.json"
