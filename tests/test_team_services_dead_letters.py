@@ -1494,22 +1494,12 @@ async def test_f3_untrusted_text_blocked_in_invalid_subject_original_subject_old
     assert len(formatted_long.text) <= 4000 and formatted_long.text.endswith("...")
 
 
-def test_c29_dlq_reported_original_keys_uses_full_primary_key_index(tmp_path: Path) -> None:
-    """C29: dlq_reported_original_keys queries by the full 4-column primary key via VALUES so SQLite never scans the team."""
+def test_c29_dlq_reported_original_keys_uses_full_primary_key_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C29: dlq_reported_original_keys finds every key by the full 4-column primary key, on any SQLite version."""
 
-    # Verify full 4-column PK index search in SQLite and 100-row chunking across >200 keys.
     access = AccessRepository(_storage(tmp_path, "c29_pk.db"))
-    with sqlite3.connect(str(tmp_path / "c29_pk.db")) as con:
-        plan = con.execute(
-            "EXPLAIN QUERY PLAN "
-            "SELECT original_stream, original_stream_sequence, raw_sha256, notice_id "
-            "FROM protocol1_dlq_reported_originals "
-            "WHERE (team_id, original_stream, original_stream_sequence, raw_sha256) IN (VALUES (?,?,?,?),(?,?,?,?))",
-            (TEAM, "S1", 1, "h1", TEAM, "S1", 2, "h2"),
-        ).fetchall()
-    assert "team_id=? AND original_stream=? AND original_stream_sequence=? AND raw_sha256=?" in " ".join(
-        str(row) for row in plan
-    )
 
     notice = AccessNoticeV1(
         notice_id="p1_dlq:c29_batch",
@@ -1526,8 +1516,29 @@ def test_c29_dlq_reported_original_keys_uses_full_primary_key_index(tmp_path: Pa
         TEAM, notice, receipts, original_keys=dict(zip(receipts, keys)), reported_at_utc=NOW
     )
     assert created is True and inserted == 250
-    found = access.dlq_reported_original_keys(TEAM, [*keys, ("UA1_PART_team_example~0", 999, "missing")])
+
+    # Keep the statements it runs: their plans are what matters, and 251 keys make three chunks.
+    statements: list[str] = []
+    original_connect = AccessRepository._connect
+
+    def _traced_connect(self: AccessRepository) -> Any:
+        conn = original_connect(self)
+        conn._raw.set_trace_callback(statements.append)
+        return conn
+
+    with monkeypatch.context() as patched:
+        patched.setattr(AccessRepository, "_connect", _traced_connect)
+        found = access.dlq_reported_original_keys(TEAM, [*keys, ("UA1_PART_team_example~0", 999, "missing")])
     assert len(found) == 250 and ("UA1_PART_team_example~0", 999, "missing") not in found
+
+    lookups = [sql for sql in statements if "FROM protocol1_dlq_reported_originals" in sql]
+    assert len(lookups) == 3
+    full_key = "(team_id=? AND original_stream=? AND original_stream_sequence=? AND raw_sha256=?)"
+    with sqlite3.connect(str(tmp_path / "c29_pk.db")) as con:
+        for sql in lookups:
+            plan = [str(row[3]) for row in con.execute(f"EXPLAIN QUERY PLAN {sql}")]
+            reads = [step for step in plan if "protocol1_dlq_reported_originals" in step]
+            assert reads and all(step.startswith("SEARCH ") and full_key in step for step in reads), plan
 
 
 @pytest.mark.asyncio
