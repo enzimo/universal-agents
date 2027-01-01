@@ -651,6 +651,46 @@ def test_release_candidates_run_the_upgrade_tests_and_image_stages_and_manual_ru
     )
 
 
+def test_nightly_checks_call_both_workflows_without_cancelling_each_other() -> None:
+    nightly = _load_workflow("nightly-checks.yml")
+    assert nightly[True]["schedule"] == [{"cron": "0 1 * * *", "timezone": "America/Chicago"}]
+    called = {job["uses"].rsplit("/", 1)[1] for job in nightly["jobs"].values() if "uses" in job}
+    assert called == {"tests.yml", "security-quality.yml"}
+    groups = set()
+    for name in called:
+        workflow = _load_workflow(name)
+        assert "workflow_call" in workflow[True]
+        # In a called workflow github.workflow is the caller's name, the same for both.
+        assert "github.workflow" not in workflow["concurrency"]["group"]
+        groups.add(workflow["concurrency"]["group"])
+    assert len(groups) == len(called)
+
+
+@pytest.mark.parametrize(("passed_runs", "expected"), [("0", "run=true"), ("1", "run=false")])
+def test_nightly_checks_skip_only_a_commit_that_already_passed(
+    tmp_path: Path, passed_runs: str, expected: str
+) -> None:
+    job = _load_workflow("nightly-checks.yml")["jobs"]["needed"]
+    script = next(step["run"] for step in job["steps"] if step.get("id") == "passed")
+    gh = tmp_path / "gh"
+    gh.write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/request\necho {passed_runs}\n', encoding="utf-8")
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "GITHUB_REPOSITORY": "example/repo",
+            "GITHUB_SHA": "abc123",
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    assert output.read_text(encoding="utf-8").strip() == expected
+    request = (tmp_path / "request").read_text(encoding="utf-8")
+    assert "head_sha=abc123" in request and "status=success" in request
+
+
 def test_policy_and_port_type_checks_run_in_one_workflow() -> None:
     """Both workflows start together, so each of these checks belongs to the fast test job only."""
 

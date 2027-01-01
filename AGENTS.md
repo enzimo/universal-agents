@@ -220,8 +220,9 @@ For each change, define a verification plan that matches that strategy. Generate
 - Pull requests target `main`, including the bottom of a stack. Testing
   candidates (`v0.10.0-beta.N`, `v0.10.0-rc.N`) and releases are signed tags on
   `main` (or a dedicated release branch when explicitly cut for a release). CI
-  runs only for release-candidate tags (`vX.Y.Z-rc.N`) and when started by hand
-  (without the upgrade tests and image stages unless `release_checks` is ticked):
+  runs only for release-candidate tags (`vX.Y.Z-rc.N`), at night on `main`
+  (`nightly-checks.yml`) and when started by hand (both without the upgrade tests
+  and image stages, unless `release_checks` is ticked in a manual run):
   pull requests and branch pushes start none, so run the relevant tests locally
   before pushing.
 - Interpret release requests as semantic-version increments from the current

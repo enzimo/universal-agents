@@ -96,9 +96,9 @@ runner administration role while their base organization membership remains
 
 The test, security, dependency-audit and personal-details workflows run only when
 a release-candidate tag (`vX.Y.Z-rc.N`) is pushed, or when someone starts them by
-hand (`workflow_dispatch`). Pull requests, branch pushes, beta and stable tags
-start none of them, and nothing runs on a schedule except the nightly check of
-`main`. The runner is shared and the full set takes over an hour, so it is spent
+hand (`workflow_dispatch`). The test and security workflows also run at night, as
+described below. Pull requests, branch pushes, beta and stable tags
+start none of them. The runner is shared and the full set takes over an hour, so it is spent
 on candidates that are published.
 
 A manual **Test Profiles** run leaves out the two parts that mostly repeat others:
@@ -106,6 +106,18 @@ the upgrade profile (the fast tests again, on the previous minor version's
 databases) and the image stages (26 minutes without a cache). Release candidates
 always run both. Tick **release_checks** when starting a run by hand to include
 them, for example after changing a store's tables or a Dockerfile.
+
+`nightly-checks.yml` runs **Test Profiles** (without those two parts) and
+**Security Quality** on `main` at 01:00 Chicago time, so that a broken test on
+`main` is noticed the next morning and not at the next release candidate. It skips
+a commit that has already passed; one that failed runs again the next night. It
+publishes nothing and is separate from the nightly pre-releases of `nightly.yml`.
+GitHub notifies the person who last changed the schedule when a night fails.
+
+The unused-code step of Security Quality is `scripts/check_unused_code.py`. It runs
+Vulture and leaves out the parameters of `Protocol` methods that have no body,
+which nothing can use; everything else in those files is still checked. Intentional
+exceptions belong in `vulture_whitelist.py`.
 
 The real-browser probes (`tests/test_*_browser.py`, such as
 `tests/test_broker_card_browser.py` for the broker cards in Web Chat, and
