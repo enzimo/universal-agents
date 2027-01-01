@@ -230,7 +230,11 @@ real process via `tests/cedar_test_support.py`, which checks
 this checkout's `target/`, and (in a git worktree whose `rust/ua-cedar-authorizer/`
 sources match the main checkout) a compatible binary in the main checkout's
 `target/`. Pytest prints a terminal warning whenever Cedar tests skip; pass
-`UA_REQUIRE_CEDAR=1` to fail instead of skipping. After changing the Cedar files in
+`UA_REQUIRE_CEDAR=1` to fail instead of skipping. The real-converter
+document-reading test in `tests/test_document_reading.py` resolves `anydoc`
+through `UA_ANYDOC_BINARY` (failing immediately if set to a missing or
+non-executable path), `CARGO_TARGET_DIR`, this checkout's `target/`, and `PATH`.
+After changing the Cedar files in
 `ua_definitions/access/cedar/`, check that they still validate strictly:
 
 ```bash

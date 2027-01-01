@@ -9,6 +9,7 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1662,31 +1663,69 @@ with open(out_path, "w", encoding="utf-8") as f:
 # --- Real anydoc end-to-end tests ------------------------------------------------------------------
 
 UA_ANYDOC_BINARY_ENV = "UA_ANYDOC_BINARY"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _resolve_real_anydoc_for_test() -> tuple[str, bool]:
-    """Return ``(binary_path, from_env)`` for the real anydoc executable.
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
 
-    Fails immediately if ``UA_ANYDOC_BINARY`` is set to a missing or
-    non-executable path. Skips with a clear reason only when neither
-    ``UA_ANYDOC_BINARY`` nor ``PATH`` provides ``anydoc``.
+
+def _resolve_real_anydoc_for_test(
+    *,
+    repo_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, bool]:
+    """Return ``(binary_path, needs_resolve_override)`` for the real anydoc executable.
+
+    Resolution order mirrors ``tests/cedar_test_support.py``:
+    1. Explicit ``UA_ANYDOC_BINARY`` override (fails immediately if missing or non-executable).
+    2. ``CARGO_TARGET_DIR`` (``debug`` then ``release``).
+    3. This checkout's ``target/debug`` then ``target/release``.
+    4. ``PATH`` (``needs_resolve_override=False`` so production PATH lookup is exercised).
+
+    Skips with a clear reason only when none of those locations provide ``anydoc``.
     """
 
     import shutil
 
-    raw = os.environ.get(UA_ANYDOC_BINARY_ENV, "").strip()
+    root = (repo_root or _REPO_ROOT).resolve()
+    source_env = os.environ if env is None else env
+
+    raw = str(source_env.get(UA_ANYDOC_BINARY_ENV) or "").strip()
     if raw:
         candidate = Path(raw).expanduser()
-        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+        if not _is_executable_file(candidate):
             pytest.fail(
                 f"{UA_ANYDOC_BINARY_ENV} points to a missing or non-executable binary: {candidate}"
             )
         return str(candidate.resolve()), True
-    found = shutil.which("anydoc")
+
+    raw_cargo_target = str(source_env.get("CARGO_TARGET_DIR") or "").strip()
+    if raw_cargo_target:
+        target_dir = Path(raw_cargo_target).expanduser()
+        if not target_dir.is_absolute():
+            target_dir = root / target_dir
+        for profile in ("debug", "release"):
+            candidate = target_dir / profile / "anydoc"
+            if _is_executable_file(candidate):
+                return str(candidate.resolve()), True
+
+    for profile in ("debug", "release"):
+        candidate = root / "target" / profile / "anydoc"
+        if _is_executable_file(candidate):
+            return str(candidate.resolve()), True
+
+    if env is None:
+        found = shutil.which("anydoc")
+    else:
+        path_env = str(source_env.get("PATH") or "")
+        found = shutil.which("anydoc", path=path_env) if path_env else None
     if found:
         return os.path.realpath(found), False
+
     pytest.skip(
-        f"Real anydoc binary not found on PATH and {UA_ANYDOC_BINARY_ENV} is not set"
+        f"Real anydoc binary not found via {UA_ANYDOC_BINARY_ENV}, CARGO_TARGET_DIR, "
+        f"checkout target/, or PATH"
     )
 
 
@@ -1816,13 +1855,77 @@ def _build_minimal_docx(heading: str, body: str) -> bytes:
     return buf.getvalue()
 
 
-def test_resolve_real_anydoc_fails_when_named_binary_is_missing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def _touch_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_resolve_real_anydoc_discovery_order_and_missing_override(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
     missing = tmp_path / "does-not-exist-anydoc"
-    monkeypatch.setenv(UA_ANYDOC_BINARY_ENV, str(missing))
+
+    # 1. Explicit UA_ANYDOC_BINARY fails immediately if missing or non-executable.
     with pytest.raises(pytest.fail.Exception, match=UA_ANYDOC_BINARY_ENV):
-        _resolve_real_anydoc_for_test()
+        _resolve_real_anydoc_for_test(repo_root=repo_root, env={UA_ANYDOC_BINARY_ENV: str(missing)})
+
+    non_exec = tmp_path / "non-exec-anydoc"
+    non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    non_exec.chmod(0o644)
+    with pytest.raises(pytest.fail.Exception, match=UA_ANYDOC_BINARY_ENV):
+        _resolve_real_anydoc_for_test(repo_root=repo_root, env={UA_ANYDOC_BINARY_ENV: str(non_exec)})
+
+    # 2. Skips cleanly when none of UA_ANYDOC_BINARY, CARGO_TARGET_DIR, target/, or PATH has anydoc.
+    with pytest.raises(pytest.skip.Exception, match="CARGO_TARGET_DIR"):
+        _resolve_real_anydoc_for_test(repo_root=repo_root, env={})
+
+    # 3. PATH fallback exercises production lookup (needs_override=False).
+    path_bin_dir = tmp_path / "path_bin"
+    path_anydoc = _touch_executable(path_bin_dir / "anydoc")
+    assert _resolve_real_anydoc_for_test(
+        repo_root=repo_root,
+        env={"PATH": str(path_bin_dir)},
+    ) == (str(path_anydoc.resolve()), False)
+
+    # 4. Checkout target/release then target/debug take precedence over PATH.
+    target_release = _touch_executable(repo_root / "target" / "release" / "anydoc")
+    assert _resolve_real_anydoc_for_test(
+        repo_root=repo_root,
+        env={"PATH": str(path_bin_dir)},
+    ) == (str(target_release.resolve()), True)
+
+    target_debug = _touch_executable(repo_root / "target" / "debug" / "anydoc")
+    assert _resolve_real_anydoc_for_test(
+        repo_root=repo_root,
+        env={"PATH": str(path_bin_dir)},
+    ) == (str(target_debug.resolve()), True)
+
+    # 5. CARGO_TARGET_DIR (relative or absolute) takes precedence over checkout target/.
+    cargo_rel_release = _touch_executable(repo_root / "custom-target" / "release" / "anydoc")
+    assert _resolve_real_anydoc_for_test(
+        repo_root=repo_root,
+        env={"CARGO_TARGET_DIR": "custom-target", "PATH": str(path_bin_dir)},
+    ) == (str(cargo_rel_release.resolve()), True)
+
+    _touch_executable(tmp_path / "cargo-abs" / "release" / "anydoc")
+    cargo_debug = _touch_executable(tmp_path / "cargo-abs" / "debug" / "anydoc")
+    assert _resolve_real_anydoc_for_test(
+        repo_root=repo_root,
+        env={"CARGO_TARGET_DIR": str(tmp_path / "cargo-abs"), "PATH": str(path_bin_dir)},
+    ) == (str(cargo_debug.resolve()), True)
+
+    # 6. Explicit UA_ANYDOC_BINARY overrides CARGO_TARGET_DIR, target/, and PATH.
+    override_bin = _touch_executable(tmp_path / "explicit" / "anydoc")
+    assert _resolve_real_anydoc_for_test(
+        repo_root=repo_root,
+        env={
+            UA_ANYDOC_BINARY_ENV: str(override_bin),
+            "CARGO_TARGET_DIR": str(tmp_path / "cargo-abs"),
+            "PATH": str(path_bin_dir),
+        },
+    ) == (str(override_bin.resolve()), True)
 
 
 def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
@@ -1834,21 +1937,27 @@ def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
     from custom_tools.user_attachment_tools import inspect_user_attachment
 
     _require_strict_sandbox()
-    real_anydoc, from_env = _resolve_real_anydoc_for_test()
-    if from_env:
+    real_anydoc, needs_override = _resolve_real_anydoc_for_test()
+    if needs_override:
         monkeypatch.setattr(
             "custom_tools.document_conversion.resolve_anydoc_binary",
             lambda _binary_path=None: real_anydoc,
         )
     monkeypatch.setenv(ENV_CODE_SANDBOX_MODE, "required")
 
-    # Build a 400-page PDF without starting lines with "Page N" (which pdf extraction strips as headers/footers).
+    # Build a 400-page PDF with 25 lines per page (~1 MB) so conversion exercises the
+    # allocator/thread-pool bounds (MALLOC_ARENA_MAX/RAYON_NUM_THREADS) under the default
+    # 512 MiB RLIMIT_AS; avoid starting lines with "Page N", which PDF extraction strips.
     page_count = 400
+    entry_lines_per_page = 24
     pages = [
         [
             f"Section {i:03d}: Operations Digest",
-            f"Entry {i:03d}-01: Quarterly metrics for region {i % 7 + 1} remained steady across cohorts.",
-            f"Entry {i:03d}-02: Automated audit checkpoint {i:03d} verified ledger reconciliation cleanly.",
+            *(
+                f"Entry {i:03d}-{j:02d}: Quarterly metrics for region {(i + j) % 7 + 1} "
+                f"verified ledger reconciliation cleanly across cohort {(i * 3 + j) % 11 + 1}."
+                for j in range(1, entry_lines_per_page + 1)
+            ),
         ]
         for i in range(1, page_count + 1)
     ]
@@ -1917,10 +2026,11 @@ def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
         assert reconstructed == cache_files[0].read_text(encoding="utf-8")
         last_pos = -1
         for i in range(1, page_count + 1):
-            marker = f"Entry {i:03d}-01:"
-            pos = reconstructed.find(marker, last_pos + 1)
-            assert pos > last_pos, f"Missing or out-of-order marker {marker}"
-            last_pos = pos
+            for entry_idx in (1, entry_lines_per_page):
+                marker = f"Entry {i:03d}-{entry_idx:02d}:"
+                pos = reconstructed.find(marker, last_pos + 1)
+                assert pos > last_pos, f"Missing or out-of-order marker {marker}"
+                last_pos = pos
 
         past = json.loads(
             inspect_user_attachment._tool_func(
