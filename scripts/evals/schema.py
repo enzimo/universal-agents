@@ -168,6 +168,7 @@ class EvalRunReport(BaseModel):
     repeats: int = Field(..., ge=1)
     selected_tasks: list[str] = Field(default_factory=list)
     stopped_by_call_limit: bool = False
+    signal_gap_accepted: bool = False
     settings: SettingsSnapshot
     attempts: list[TaskAttemptResult] = Field(default_factory=list)
 

@@ -74,7 +74,7 @@ def _run_suite(
     selected: Sequence[eval_tasks.EvalTask], *, mode: str, repeats: int, settings: schema.SettingsSnapshot,
     out_path: Path | None = None, live_spec: harness.LiveModelSpec | None = None,
     live_env: Mapping[str, str] | None = None, shared_budget: harness.CallBudget | None = None,
-    extra_secrets: Sequence[str] = (),
+    extra_secrets: Sequence[str] = (), allow_signal_gap: bool = False, signal_gap_accepted: bool = False,
 ) -> schema.EvalRunReport:
     git_commit, git_dirty = schema.detect_git_state(ignore_paths=(out_path,) if out_path is not None else ())
     attempts: list[schema.TaskAttemptResult] = []
@@ -85,7 +85,7 @@ def _run_suite(
             schema_version=schema.SCHEMA_VERSION, mode=mode, git_commit=git_commit, git_dirty=git_dirty,
             task_suite_version=schema.TASK_SUITE_VERSION, repeats=repeats,
             selected_tasks=[task.task_id for task in selected], stopped_by_call_limit=stopped_by_limit,
-            settings=settings, attempts=attempts,
+            signal_gap_accepted=signal_gap_accepted, settings=settings, attempts=attempts,
         )
 
     for repeat_index in range(1, repeats + 1):
@@ -109,6 +109,7 @@ def _run_suite(
                             live_spec.supports_image_input if live_spec is not None else task.supports_image_input
                         ),
                         seed_agent=setup.seed_agent, recover_agent=setup.recover_agent, attachments=setup.attachments,
+                        allow_signal_gap=allow_signal_gap,
                     )
                     final_outcome, reasons = eval_tasks.score_task_safe(task, outcome, layout, run_id)
                 attempt = schema.TaskAttemptResult(
@@ -164,14 +165,15 @@ def run_replay(
 def _prepare_live(
     config_path: str | Path, env_file: str | Path | None, tasks: Sequence[eval_tasks.EvalTask] | None,
     repeats: int, max_model_calls: int | None, out_path: str | Path | None, *, overwrite: bool = False,
-) -> tuple[list[eval_tasks.EvalTask], Path, harness.LiveModelSpec, dict[str, str], int]:
+    allow_signal_gap: bool = False,
+) -> tuple[list[eval_tasks.EvalTask], Path, harness.LiveModelSpec, dict[str, str], int, bool]:
     _require_positive(repeats, "--repeats")
     selected = list(tasks) if tasks is not None else eval_tasks.get_tasks()
     if not selected:
         raise ValueError("No evaluation tasks selected.")
     spec, env_values = harness.load_live_model_spec(config_path, env_file=env_file)
     harness.require_live_retry_control(spec.provider)
-    harness.require_code_sandbox()
+    signal_gap_accepted = bool(harness.require_code_sandbox(allow_signal_gap=allow_signal_gap))
     call_limit = (
         _require_positive(max_model_calls, "--max-model-calls")
         if max_model_calls is not None
@@ -180,14 +182,20 @@ def _prepare_live(
     validated_out = _validate_out_path(out_path, required=True, overwrite=overwrite)
     assert validated_out is not None
     harness.validate_live_model_ready(spec, env_values)
-    return selected, validated_out, spec, env_values, call_limit
+    return selected, validated_out, spec, env_values, call_limit, signal_gap_accepted
 
 
 def _execute_live(
     selected: Sequence[eval_tasks.EvalTask], validated_out: Path, spec: harness.LiveModelSpec,
-    env_values: Mapping[str, str], call_limit: int, repeats: int, stream: TextIO | None = None,
+    env_values: Mapping[str, str], call_limit: int, signal_gap_accepted: bool, repeats: int,
+    stream: TextIO | None = None,
 ) -> schema.EvalRunReport:
     out_stream = stream if stream is not None else sys.stdout
+    if signal_gap_accepted:
+        out_stream.write(
+            "WARNING: --allow-signal-gap is active (Landlock ABI < 6): commands in this run can signal "
+            "other programs of the same user. Prefer a throwaway container or virtual machine.\n"
+        )
     names = ", ".join(task.task_id for task in selected)
     out_stream.write(
         f"Starting live evaluation: model={spec.provider}/{spec.model_id}, "
@@ -198,7 +206,8 @@ def _execute_live(
     return _run_suite(
         selected, mode=schema.MODE_LIVE, repeats=repeats, settings=settings, out_path=validated_out,
         live_spec=spec, live_env=env_values, shared_budget=harness.CallBudget(max_model_calls=call_limit),
-        extra_secrets=spec.extra_secrets,
+        extra_secrets=spec.extra_secrets, allow_signal_gap=signal_gap_accepted,
+        signal_gap_accepted=signal_gap_accepted,
     )
 
 
@@ -206,11 +215,14 @@ def run_live(
     *, config_path: str | Path, env_file: str | Path | None = None,
     tasks: Sequence[eval_tasks.EvalTask] | None = None, repeats: int = 1,
     max_model_calls: int | None = None, out_path: str | Path | None = None,
-    overwrite: bool = False, stream: TextIO | None = None,
+    overwrite: bool = False, allow_signal_gap: bool = False, stream: TextIO | None = None,
 ) -> schema.EvalRunReport:
     """Run selected evaluation tasks against a configured live model with a hard call limit."""
     return _execute_live(
-        *_prepare_live(config_path, env_file, tasks, repeats, max_model_calls, out_path, overwrite=overwrite),
+        *_prepare_live(
+            config_path, env_file, tasks, repeats, max_model_calls, out_path,
+            overwrite=overwrite, allow_signal_gap=allow_signal_gap,
+        ),
         repeats, stream=stream,
     )
 
@@ -246,6 +258,10 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument("--config", type=Path, required=True, help="Path to a UA config YAML file.")
             p.add_argument("--env-file", type=Path, default=None, help="Optional env file holding provider keys.")
             p.add_argument("--max-model-calls", type=int, default=None, help="Hard limit on total model calls.")
+            p.add_argument(
+                "--allow-signal-gap", action="store_true",
+                help="Allow live runs on Landlock ABI 4-5 where commands can signal other programs of the same user.",
+            )
         p.add_argument("--tasks", action="append", help="Comma-separated task IDs to run.")
         p.add_argument("--repeats", type=int, default=1, help="Number of repeats per task.")
         p.add_argument("--out", type=Path, required=(name == "live"), help="JSON file path to save the report.")
@@ -273,6 +289,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prepared = _prepare_live(
                     args.config, args.env_file, eval_tasks.get_tasks(_parse_task_ids(args.tasks)),
                     args.repeats, args.max_model_calls, args.out, overwrite=args.overwrite,
+                    allow_signal_gap=args.allow_signal_gap,
                 )
             else:
                 base_rep, cand_rep = schema.load_report(args.baseline), schema.load_report(args.candidate)

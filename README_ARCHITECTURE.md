@@ -9698,16 +9698,23 @@ runner that scores agents on 10 small, code-checked tasks without changing
 production agent behavior. Each attempt runs through the real turn execution
 path (`custom_agents.sdk.strands`) and real tools inside a fresh throwaway
 instance folder with isolated `HOME`/`XDG_*` and `config_loader`, allowlisted
-command environments (keeping host proxy variables strictly for the host-side
-model client), Landlock network-blocked code execution (`network=False`,
-seccomp socket blocking), refusal of host-process network/external tools on
-call (while keeping them visible to the model), and attempt-wide metering
-across every model built during the turn. Offline replay runs in the fast test
-suite (`tests/test_agent_evals.py`) with scripted replies and normalized
+command environments with standard system `PATH` entries applied before `rtk`
+planning and again at sandbox launch (keeping host proxy variables strictly for
+the host-side model client), narrowed Landlock filesystem paths (dropping
+`/proc` and `/sys` and allowing only `/dev/null`, `/dev/zero`, `/dev/full`,
+`/dev/random`, and `/dev/urandom`), network-blocked code execution
+(`network=False`, seccomp socket blocking), refusal of host-process
+network/external tools on call (while keeping them visible to the model), and
+attempt-wide metering across every model built during the turn. Offline replay
+runs in the fast test suite (`tests/test_agent_evals.py`) with scripted replies,
+fixed replay shell durations before output measurement, and normalized
 request-derived token estimates; opt-in live runs validate settings, provider,
 API keys (including `*_FILE`), and non-existing `--out` up front, refuse
-personal sign-in and unbounded-retry providers, require Landlock ABI >= 4 and
-the seccomp socket filter, and save results atomically after every attempt;
+personal sign-in and unbounded-retry providers, require Landlock ABI >= 6
+(Linux 6.12+, or ABI >= 4 with the CLI-only `--allow-signal-gap` flag, which
+warns before starting and records `signal_gap_accepted` in the report without
+relaxing any other check) and the seccomp socket filter, and save results
+atomically after every attempt;
 `compare` compares two versioned JSON reports using Fisher exact for per-task
 completion, baseline spread + non-overlap (plus a documented minimum change
 for `seconds`) for overall completion and figures, and marks errored, cut-off,

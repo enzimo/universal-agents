@@ -53,10 +53,11 @@ from ua_kernel.model_request_options import (
     OPENAI_CODEX_PROVIDER, XAI_OAUTH_PROVIDER, normalize_litellm_api_mode, normalize_model_provider,
 )
 from ua_kernel.provider_errors import (
-    ModelKeyError, ModelStreamTimeoutError, ProviderConnectivityError, ProviderTimeoutError,
-    classify_provider_error, iter_exception_chain,
+    ModelKeyError, ModelStreamTimeoutError, ProviderConnectivityError, ProviderTimeoutError, iter_exception_chain,
 )
 
+SIGNAL_SCOPE_LANDLOCK_ABI = 6
+_EVAL_SANDBOX_DEVICE_PATHS = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom")
 _SUPPORTED_LIVE_PROVIDERS = frozenset({"anthropic", "litellm", "openai", "xai"})
 _PERSONAL_SIGNIN_PROVIDERS = frozenset({OPENAI_CODEX_PROVIDER, XAI_OAUTH_PROVIDER})
 _UNBOUNDED_RETRY_PROVIDERS = frozenset({"bedrock", "gemini"})
@@ -99,7 +100,6 @@ _ESTIMATE_NORMALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bagent_id_[0-9a-f]{12}\b"), "agent_id_000000000000"),
     (re.compile(r"\b\d{8}T\d{6}Z_eval_tu_\d+_\d+_[a-z0-9_]+_[0-9a-f]{16}\b"), "20260101T000000Z_eval_tu_0_0_tool_0000000000000000"),
     (re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b"), "2026-01-01T00:00:00.000000+00:00"),
-    (re.compile(r"Duration Seconds:\s*[0-9.eE+-]+"), "Duration Seconds: 0.0000"),
     (re.compile(r"\b(eval_[a-z0-9_]+)_r\d+\b"), r"\1_r0"),
 )
 _DIRECT_LITELLM_PROVIDER_ENV_VARS: Mapping[str, str] = {
@@ -175,6 +175,7 @@ class UsageAccumulator:
     output_tokens: int = 0
     failed_calls: int = 0
     failed_call_tokens: int = 0
+    last_call_failed: bool = False
     last_error: BaseException | None = None
     errors_by_model: dict[int, BaseException] = field(default_factory=dict)
     image_delivered_to_model: bool = False
@@ -189,6 +190,8 @@ class UsageAccumulator:
     def record_failed_call(self, *, tokens: int = 0) -> None:
         self.failed_calls += 1
         self.failed_call_tokens += max(0, tokens)
+        self.last_call_failed = True
+        self.last_error = None
 
     def record_error(self, model_tag: int, exc: BaseException, *, tokens: int = 0) -> None:
         self.record_failed_call(tokens=tokens)
@@ -196,6 +199,7 @@ class UsageAccumulator:
         self.errors_by_model[model_tag] = exc
 
     def record_success(self, model_tag: int) -> None:
+        self.last_call_failed = False
         self.last_error = None
         self.errors_by_model.pop(model_tag, None)
 
@@ -215,10 +219,7 @@ def _exception_chain_contains(exc: BaseException, target: BaseException | None) 
 
 
 def _is_provider_error(exc: BaseException) -> bool:
-    if any(isinstance(c, (ProviderTimeoutError, ModelStreamTimeoutError, ProviderConnectivityError, ModelKeyError)) for c in iter_exception_chain(exc)):
-        return True
-    cl = classify_provider_error(exc)
-    return cl.timeout or cl.overload or cl.connectivity or cl.key_rejected or cl.model_key
+    return any(isinstance(c, (ProviderTimeoutError, ModelStreamTimeoutError, ProviderConnectivityError, ModelKeyError)) for c in iter_exception_chain(exc))
 
 
 def _stream_event_has_content(event: Mapping[str, Any]) -> bool:
@@ -753,13 +754,25 @@ def load_live_model_spec(config_path: str | Path, *, env_file: str | Path | None
     return spec, env_values
 
 
-def require_code_sandbox(env: Mapping[str, str] | None = None) -> None:
-    """Refuse live evaluation runs when Landlock ABI >= 4 or the seccomp socket filter is unavailable."""
+def require_code_sandbox(env: Mapping[str, str] | None = None, *, allow_signal_gap: bool = False) -> bool:
+    """Refuse live runs unless Landlock (ABI >= 6, or >= 4 with ``allow_signal_gap``) and seccomp socket filter are active.
+
+    Returns ``True`` when running on ABI < 6 with ``allow_signal_gap=True``, ``False`` otherwise.
+    """
     status = code_sandbox_status(env)
     if status.mode == CODE_SANDBOX_OFF or not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
         raise RuntimeError(f"Live evaluations require an active code sandbox (Landlock ABI >= {NETWORK_LANDLOCK_ABI}, got mode={status.mode}, available={status.available}, abi={status.landlock_abi}): {status.detail}")
     if not socket_block_available():
         raise RuntimeError("Live evaluations require the seccomp socket filter (block_sockets) to block UDP and Unix sockets, but it is unavailable on this host.")
+    if status.landlock_abi < SIGNAL_SCOPE_LANDLOCK_ABI:
+        if not allow_signal_gap:
+            raise RuntimeError(
+                f"Live evaluations require Landlock ABI >= {SIGNAL_SCOPE_LANDLOCK_ABI} (Linux 6.12+) because below it a command "
+                f"could stop other programs of the same user (got ABI {status.landlock_abi}). "
+                "Run inside a throwaway container or virtual machine, or pass --allow-signal-gap to accept this gap."
+            )
+        return True
+    return False
 
 
 def _disable_model_retries(model: Any) -> None:
@@ -870,25 +883,51 @@ def _safe_sandbox_path(raw_path: str | None) -> str:
     return os.pathsep.join(dict.fromkeys(entries)) if entries else "/usr/local/bin:/usr/bin:/bin"
 
 
+def _filter_sandbox_command_env(env: Mapping[str, Any] | None) -> dict[str, str]:
+    filtered = {k: str(v) for k, v in (env or {}).items() if k in _SANDBOX_COMMAND_ALLOWED_ENV_VARS}
+    filtered["PATH"] = _safe_sandbox_path(filtered.get("PATH"))
+    return filtered
+
+
 @contextmanager
-def _patch_code_sandbox_no_network(*, require_socket_block: bool = False) -> Iterator[None]:
-    """Force allowlisted command env, network=False, unconfined=False, and seccomp socket blocking."""
+def _patch_code_sandbox_no_network(*, require_socket_block: bool = False, fix_shell_duration: bool = False) -> Iterator[None]:
+    """Force allowlisted command env, narrowed /proc|/sys|/dev, network=False, unconfined=False, and seccomp socket blocking."""
     import custom_tools.code_sandbox as code_sandbox_mod
     import custom_tools.non_interactive_shell as shell_mod
 
-    raw_prepare, use_socket_block = code_sandbox_mod.prepare_sandboxed_command, require_socket_block or socket_block_available()
+    raw_prepare, raw_build_env = code_sandbox_mod.prepare_sandboxed_command, shell_mod._build_env
+    use_socket_block = require_socket_block or socket_block_available()
+    narrow_system_read = tuple(p for p in code_sandbox_mod.SYSTEM_READ_PATHS if p not in {"/proc", "/sys"})
+
+    def _isolated_build_env() -> dict[str, str]:
+        return _filter_sandbox_command_env(raw_build_env())
 
     def _isolated_prepare(*args: Any, **kwargs: Any) -> Any:
-        cmd_env = {k: str(v) for k, v in (kwargs.get("env") or {}).items() if k in _SANDBOX_COMMAND_ALLOWED_ENV_VARS}
-        cmd_env["PATH"] = _safe_sandbox_path(cmd_env.get("PATH"))
         src = os.environ if kwargs.get("settings_env") is None else kwargs["settings_env"]
         safe_settings = {k: src[k] for k in (ENV_CODE_SANDBOX_MODE, "TEAM_INSTANCE_ROOT", "SECURE_TOOL_BROKER_CREDENTIALS_DIR") if k in src}
-        kwargs.update({"env": cmd_env, "settings_env": safe_settings, "network": False, "unconfined": False, **({"block_sockets": True} if use_socket_block else {})})
+        kwargs.update({
+            "env": _filter_sandbox_command_env(kwargs.get("env")),
+            "settings_env": safe_settings,
+            "network": False,
+            "unconfined": False,
+            **({"block_sockets": True} if use_socket_block else {}),
+        })
         return raw_prepare(*args, **kwargs)
 
-    with patch.object(code_sandbox_mod, "prepare_sandboxed_command", _isolated_prepare), patch.object(
-        shell_mod, "prepare_sandboxed_command", _isolated_prepare
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(code_sandbox_mod, "SYSTEM_READ_PATHS", narrow_system_read))
+        stack.enter_context(patch.object(code_sandbox_mod, "DEVICE_PATHS", _EVAL_SANDBOX_DEVICE_PATHS))
+        stack.enter_context(patch.object(shell_mod, "_build_env", _isolated_build_env))
+        stack.enter_context(patch.object(code_sandbox_mod, "prepare_sandboxed_command", _isolated_prepare))
+        stack.enter_context(patch.object(shell_mod, "prepare_sandboxed_command", _isolated_prepare))
+        if fix_shell_duration:
+            raw_run_in_sandbox = shell_mod._run_in_sandbox
+
+            def _replay_run_in_sandbox(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                result = raw_run_in_sandbox(*args, **kwargs)
+                return {**result, "duration_seconds": 0.0} if isinstance(result, dict) and "duration_seconds" in result else result
+
+            stack.enter_context(patch.object(shell_mod, "_run_in_sandbox", _replay_run_in_sandbox))
         yield
 
 
@@ -958,7 +997,7 @@ def run_agent_turn(
     tool_presentation: str = DEFAULT_TOOL_PRESENTATION, max_tool_calls: int | None = None,
     supports_image_input: bool = True, seed_agent: Callable[[Any, InstanceLayout, str], Any] | None = None,
     recover_agent: Callable[[Any, InstanceLayout, str], Any] | None = None, attachments: Sequence[Any] = (),
-    is_anthropic_usage: bool | None = None,
+    is_anthropic_usage: bool | None = None, allow_signal_gap: bool = False,
 ) -> TurnExecutionOutcome:
     """Run one real UA turn inside ``isolated_eval_environment``."""
 
@@ -989,7 +1028,7 @@ def run_agent_turn(
         config["plugins"] = [*list(config.get("plugins") or ()), hook, isolation_plugin]
         started, agent, response, turn_exc = time.perf_counter(), None, None, None
         try:
-            with _patch_code_sandbox_no_network(require_socket_block=is_live), _patch_attempt_models(
+            with _patch_code_sandbox_no_network(require_socket_block=is_live, fix_shell_duration=not is_live), _patch_attempt_models(
                 model=model, live_spec=live_spec, live_env=live_env,
                 budget=budget, usage=usage, is_anthropic_usage=is_anthropic_usage, instance_root=str(layout.root),
             ):
@@ -1037,7 +1076,7 @@ def run_agent_turn(
             outcome, answer_text, failure_reasons = OUTCOME_BUDGET_EXCEEDED, "", ["model_call_budget_exceeded"]
         elif turn_exc is not None:
             from_metered = _exception_chain_contains(turn_exc, usage.last_error)
-            is_model = from_metered or _is_provider_error(turn_exc)
+            is_model = from_metered or usage.last_call_failed or _is_provider_error(turn_exc)
             err_obj = usage.last_error if from_metered and usage.last_error is not None else turn_exc
             label = "model_error" if is_model else "runtime_error"
             outcome, answer_text, failure_reasons = OUTCOME_ERROR, "", [format_exception_failure_reason(err_obj, label=label)]
@@ -1062,5 +1101,5 @@ def run_agent_turn(
     is_live = model is None and live_spec is not None
     with isolated_eval_environment(layout, allow_proxy=is_live):
         if is_live:
-            require_code_sandbox()
+            require_code_sandbox(allow_signal_gap=allow_signal_gap)
         return asyncio.run(_run())

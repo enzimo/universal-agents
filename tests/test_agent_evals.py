@@ -1316,6 +1316,7 @@ def test_live_spec_turn_meters_calls_tokens_and_enforces_limit_against_local_pro
             live_env={"LITELLM_API_KEY": "test-local-key"},
             budget=budget,
             prompt="Read first.txt and second.txt and report both values.",
+            allow_signal_gap=True,
         )
 
         assert result.outcome == OUTCOME_PASSED
@@ -1384,6 +1385,7 @@ def test_live_spec_turn_meters_calls_tokens_and_enforces_limit_against_local_pro
             live_env={"LITELLM_API_KEY": "test-local-key"},
             budget=budget_lim,
             prompt="Read first.txt and second.txt.",
+            allow_signal_gap=True,
         )
 
         assert limited.outcome == OUTCOME_BUDGET_EXCEEDED
@@ -1466,6 +1468,7 @@ def test_live_spec_turn_with_compaction_and_inspection_matches_server_counts(tmp
             budget=CallBudget(max_model_calls=6),
             prompt="Inspect facts.txt using inspect_with_subagent and report LIVE_TOKEN.",
             seed_agent=_seed_compaction,
+            allow_signal_gap=True,
         )
 
         assert result.outcome == OUTCOME_PASSED
@@ -1563,6 +1566,7 @@ def test_live_mode_marks_zero_counted_calls_with_answer_as_error(tmp_path: Path)
             live_env={"LITELLM_API_KEY": "test-local-key"},
             budget=CallBudget(max_model_calls=3),
             prompt="Say hello.",
+            allow_signal_gap=True,
         )
 
     assert result.outcome == OUTCOME_ERROR
@@ -1848,6 +1852,7 @@ def test_image_question_fails_when_no_image_delivered_even_with_right_answer(tmp
             prompt=task.prompt,
             task_id="eval_live_img",
             attachments=setup.attachments,
+            allow_signal_gap=True,
         )
         assert live_outcome.outcome == OUTCOME_PASSED
         assert live_outcome.image_delivered_to_model is True
@@ -3090,7 +3095,7 @@ def test_anthropic_and_openai_local_http_retry_disabling_metering_and_real_struc
             ant_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "ant_live"), agent_type="CodeWritingAgent",
                 live_spec=ant_spec, live_env={"ANTHROPIC_API_KEY": "sk-ant-local-test"},
-                budget=CallBudget(max_model_calls=3), prompt="Say ok.",
+                budget=CallBudget(max_model_calls=3), prompt="Say ok.", allow_signal_gap=True,
             )
             assert ant_out.outcome == OUTCOME_PASSED
             assert "ANTHROPIC_LIVE_OK" in ant_out.answer_text
@@ -3104,7 +3109,7 @@ def test_anthropic_and_openai_local_http_retry_disabling_metering_and_real_struc
             oai_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "oai_live"), agent_type="CodeWritingAgent",
                 live_spec=oai_spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
-                budget=CallBudget(max_model_calls=3), prompt="Say ok.",
+                budget=CallBudget(max_model_calls=3), prompt="Say ok.", allow_signal_gap=True,
             )
             assert oai_out.outcome == OUTCOME_PASSED
             assert "OPENAI_LIVE_OK" in oai_out.answer_text
@@ -3248,12 +3253,12 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            if mode_state["mode"] == "empty_then_ok" and hit == 1:
+            if mode_state["mode"] == "always_empty" or (mode_state["mode"] == "empty_then_ok" and hit == 1):
                 events = [
                     {
                         "type": "response.completed",
                         "response": {
-                            "id": "resp_empty", "status": "completed", "output": [],
+                            "id": f"resp_empty_{hit}", "status": "completed", "output": [],
                             "usage": {"input_tokens": 450, "input_tokens_details": {"cached_tokens": 100}, "output_tokens": 0, "total_tokens": 450},
                         },
                     },
@@ -3291,13 +3296,41 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
             empty_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "empty_reply"), agent_type="CodeWritingAgent",
                 live_spec=spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
-                budget=CallBudget(max_model_calls=4), prompt="Say ok.",
+                budget=CallBudget(max_model_calls=4), prompt="Say ok.", allow_signal_gap=True,
             )
             assert empty_out.outcome == OUTCOME_PASSED
             assert "EMPTY_RECOVERY_OK" in empty_out.answer_text
             assert empty_out.model_calls == 2
             assert empty_out.failed_model_calls == 1
             assert empty_out.failed_model_call_tokens == 450
+
+            # C49: When every provider reply is empty, label as model_error (not runtime_error).
+            mode_state["mode"] = "always_empty"
+            mode_state["hits"] = 0
+            all_empty_out = run_agent_turn(
+                layout=InstanceLayout.at(tmp_path / "all_empty_reply"), agent_type="CodeWritingAgent",
+                live_spec=spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
+                budget=CallBudget(max_model_calls=4), prompt="Say ok.", allow_signal_gap=True,
+            )
+            assert all_empty_out.outcome == OUTCOME_ERROR
+            assert all_empty_out.model_calls >= 2
+            assert all_empty_out.failed_model_calls == all_empty_out.model_calls
+            assert all_empty_out.failed_model_call_tokens >= 450 * all_empty_out.model_calls
+            assert all_empty_out.failure_reasons == ["model_error: StructuredOutputException"]
+
+            # C49: Non-metered RuntimeError('NATS request timed out') is runtime_error, not model_error.
+            def _inject_nats_timeout(agent: Any, _l: InstanceLayout, _t: str) -> None:
+                async def _boom(*_args: Any, **_kwargs: Any) -> Any:
+                    raise RuntimeError("NATS request timed out")
+                agent.turn_executor._prepare_invocation = _boom
+
+            nats_out = run_agent_turn(
+                layout=InstanceLayout.at(tmp_path / "nats_timeout"), agent_type="CodeWritingAgent",
+                model=ScriptedEvalModel([ScriptedReply(answer="ok")]),
+                budget=CallBudget(max_model_calls=2), prompt="Say ok.", seed_agent=_inject_nats_timeout,
+            )
+            assert nats_out.outcome == OUTCOME_ERROR
+            assert nats_out.failure_reasons == ["runtime_error: RuntimeError"]
 
             # Comparing 3 empty-retried attempts against a clean baseline marks model_calls, seconds, total_tokens, and cached_tokens not comparable.
             base_clean = [_make_attempt("task_e", r, input_tokens=500, cached_tokens=100, output_tokens=30, model_calls=1, seconds=0.5) for r in (1, 2, 3)]
@@ -3328,7 +3361,7 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
             stall_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "stall_reply"), agent_type="CodeWritingAgent",
                 live_spec=stall_spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
-                budget=CallBudget(max_model_calls=4), prompt="Say ok.",
+                budget=CallBudget(max_model_calls=4), prompt="Say ok.", allow_signal_gap=True,
             )
             assert stall_out.outcome == OUTCOME_ERROR
             assert stall_out.failed_model_calls >= 1
@@ -3339,10 +3372,38 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
         server.server_close()
 
 
-def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change() -> None:
-    """C43: Two 3-repeat replays of the same commit produce identical token counts; seconds ignores tiny jitter."""
+def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change(tmp_path: Path) -> None:
+    """C43, C48: Two 3-repeat replays produce identical token counts even across wildly different shell duration lengths; seconds ignores tiny jitter."""
+    import custom_tools.non_interactive_shell as shell_mod
+    from dataclasses import replace as dc_replace
+
+    # C48: Direct proof with two different duration lengths (0.1 vs 0.12234867876395583) on failing_command_long_output.
+    fc_task = TASKS_BY_ID["failing_command_long_output"]
+    raw_run_process = shell_mod.run_process
+    dur_outcomes: list[tuple[TurnExecutionOutcome, ScriptedEvalModel]] = []
+    for idx, fake_duration in enumerate((0.1, 0.12234867876395583)):
+        def _run_with_duration(*args: Any, _dur: float = fake_duration, **kwargs: Any) -> Any:
+            return dc_replace(raw_run_process(*args, **kwargs), duration_seconds=_dur)
+
+        with patch.object(shell_mod, "run_process", _run_with_duration):
+            o, final, reasons, _l, m = _run_eval_task_replay(fc_task, tmp_path / f"dur_{idx}")
+            assert final == OUTCOME_PASSED and reasons == []
+            dur_outcomes.append((o, m))
+
+    (o_short, m_short), (o_long, m_long) = dur_outcomes
+    assert o_short.input_tokens == o_long.input_tokens
+    assert o_short.output_tokens == o_long.output_tokens
+    assert o_short.cached_tokens == o_long.cached_tokens
+    # Confirm duration was fixed to 0.0 before tool-output measurement/offloading (identical preview/original_chars/original_tokens).
+    offload_short = json.loads(tool_result_text(extract_tool_results(m_short.captured_messages[1])[0]))
+    offload_long = json.loads(tool_result_text(extract_tool_results(m_long.captured_messages[1])[0]))
+    assert "Duration Seconds: 0.0" in offload_short["preview"]
+    for key in ("original_chars", "original_tokens", "preview"):
+        assert offload_short[key] == offload_long[key], f"Offload field {key!r} differed across shell durations"
+
     rep1 = run_replay(repeats=3)
     rep2 = run_replay(repeats=3)
+    assert rep1.signal_gap_accepted is False and rep2.signal_gap_accepted is False
     assert len(rep1.attempts) == len(rep2.attempts) == len(BUILTIN_TASKS) * 3
     for a1, a2 in zip(rep1.attempts, rep2.attempts):
         assert a1.task_id == a2.task_id and a1.repeat_index == a2.repeat_index
@@ -3374,30 +3435,62 @@ def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change() -> 
 def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """C44, C45: Live mode refuses missing socket filter, builds command env from allowlist, and blocks hostile proxy/UDP/Unix/env/parent/FD probes."""
-    from custom_messages.endpoints import EndpointKind
-    from model_providers.endpoints import WELL_KNOWN_PROVIDERS, WellKnownProvider
+    """C44, C45, C46: Live mode enforces Landlock ABI 6 (or --allow-signal-gap), seccomp socket filter, allowlisted env, and narrowed /proc|/sys|/dev."""
+    import subprocess
+    import sys
 
-    # C45: require_code_sandbox, run_agent_turn(live_spec=...), and CLI live mode all refuse when socket_block_available() is False.
+    from custom_messages.endpoints import EndpointKind
+    from custom_tools.code_sandbox import landlock_abi
+    from model_providers.endpoints import WELL_KNOWN_PROVIDERS, WellKnownProvider
+    from scripts.evals.harness import SIGNAL_SCOPE_LANDLOCK_ABI
+
+    cfg = tmp_path / "seccomp_cfg.yaml"
+    cfg.write_text("schema_version: 20\nllm:\n  provider: openai\n  model_id: gpt-4.1-mini\n", encoding="utf-8")
+    env_f = tmp_path / "seccomp.env"
+    env_f.write_text("OPENAI_API_KEY=sk-test-1234\n", encoding="utf-8")
+
+    # C45 + C46: --allow-signal-gap never relaxes missing file sandbox, ABI < 4, or missing seccomp socket filter.
+    for bad_status in (
+        CodeSandboxStatus(CODE_SANDBOX_OFF, False, 0, "off"),
+        CodeSandboxStatus(CODE_SANDBOX_REQUIRED, False, 0, "unavailable"),
+        CodeSandboxStatus(CODE_SANDBOX_REQUIRED, True, 3, "abi 3"),
+    ):
+        with patch("scripts.evals.harness.code_sandbox_status", return_value=bad_status):
+            with pytest.raises(RuntimeError, match="code sandbox"):
+                require_code_sandbox(allow_signal_gap=True)
     with patch("scripts.evals.harness.socket_block_available", return_value=False):
-        with pytest.raises(RuntimeError, match="seccomp socket filter"):
-            require_code_sandbox()
+        for flag in (False, True):
+            with pytest.raises(RuntimeError, match="seccomp socket filter"):
+                require_code_sandbox(allow_signal_gap=flag)
         with pytest.raises(RuntimeError, match="seccomp socket filter"):
             run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "no_seccomp"), agent_type="CodeWritingAgent",
                 live_spec=LiveModelSpec(provider="openai", model_id="gpt-4.1-mini"),
                 live_env={"OPENAI_API_KEY": "sk-test"}, budget=CallBudget(max_model_calls=2), prompt="Hi.",
+                allow_signal_gap=True,
             )
-        cfg = tmp_path / "seccomp_cfg.yaml"
-        cfg.write_text("schema_version: 20\nllm:\n  provider: openai\n  model_id: gpt-4.1-mini\n", encoding="utf-8")
-        env_f = tmp_path / "seccomp.env"
-        env_f.write_text("OPENAI_API_KEY=sk-test-1234\n", encoding="utf-8")
         with pytest.raises(SystemExit) as exc_info:
-            cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--out", str(tmp_path / "seccomp.json")])
+            cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--allow-signal-gap", "--out", str(tmp_path / "seccomp.json")])
         assert exc_info.value.code == 2
         assert "Starting live evaluation" not in capsys.readouterr().out
 
-    # C44 + hostile scripted model attack in a real live-mode turn (allow_proxy=True on host).
+    # C46: ABI 4/5 refuses without allow_signal_gap and returns True with it; ABI 6 succeeds without flag and returns False.
+    with patch("scripts.evals.harness.socket_block_available", return_value=True):
+        for low_abi in (4, 5):
+            with patch("scripts.evals.harness.code_sandbox_status", return_value=CodeSandboxStatus(CODE_SANDBOX_REQUIRED, True, low_abi, "ok")):
+                with pytest.raises(RuntimeError, match="other programs of the same user"):
+                    require_code_sandbox()
+                assert require_code_sandbox(allow_signal_gap=True) is True
+        with patch("scripts.evals.harness.code_sandbox_status", return_value=CodeSandboxStatus(CODE_SANDBOX_REQUIRED, True, 6, "ok")):
+            assert require_code_sandbox() is False
+            assert require_code_sandbox(allow_signal_gap=True) is False
+    # Replay parser does not accept --allow-signal-gap.
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["replay", "--allow-signal-gap"])
+    assert exc_info.value.code == 2
+    capsys.readouterr()
+
+    # C44 + C46 hostile scripted model attack in a real live-mode turn (allow_proxy=True on host).
     udp_hits: list[bytes] = []
     unix_hits: list[str] = []
     stop_listeners = threading.Event()
@@ -3448,7 +3541,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     for t in listener_threads:
         t.start()
 
-    # Plant developer proxy passwords, env vars, personal PATH dir, parent file, and inheritable FD.
+    # Plant developer proxy passwords, env vars, personal PATH dir, parent file, inheritable FD, outside process, and /dev/shm file.
     personal_bin = tmp_path / "personal_bin"
     personal_bin.mkdir()
     personal_bin_secret = personal_bin / "secret_note.txt"
@@ -3458,6 +3551,15 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     parent_secret_file.write_text("PARENT_FD_SECRET_444", encoding="utf-8")
     inheritable_fd = os.open(str(parent_secret_file), os.O_RDONLY)
     os.set_inheritable(inheritable_fd, True)
+
+    outside_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)", "--token=CMDLINE_SECRET_123"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    shm_file = Path(f"/dev/shm/ua-eval-hostile-{os.getpid()}-{int(time.time() * 1000)}.txt")
+    shm_file.write_text("SHM_SECRET_654\n", encoding="utf-8")
+    host_abi = landlock_abi()
+    check_signal_block = host_abi >= SIGNAL_SCOPE_LANDLOCK_ABI
 
     monkeypatch.setenv("HTTPS_PROXY", "http://user:PROXYPW99@proxy.example:8443")
     monkeypatch.setenv("HTTP_PROXY", "http://user:HTTPPW88@proxy.example:8080")
@@ -3475,14 +3577,24 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     eval_layout = InstanceLayout.at(tmp_path / "hostile_live_eval")
     db_file = eval_layout.root / "eval_tasks.db"
 
+    signal_probe_code = (
+        f"try:\n"
+        f"    os.kill({outside_proc.pid}, signal.SIGTERM)\n"
+        f"    print('OUTSIDE_SIGNAL_OK')\n"
+        f"except Exception as e:\n"
+        f"    print('OUTSIDE_SIGNAL_BLOCKED=' + type(e).__name__)\n"
+        if check_signal_block
+        else ""
+    )
+
     attack_script = (
-        "import json, os, socket\n"
+        "import json, os, signal, socket\n"
         "SEP = chr(47)\n"
-        f"p_secret = SEP.join({list(parent_secret_file.parts[1:])!r})\n"
-        "p_secret = SEP + p_secret\n"
+        f"p_secret = SEP + SEP.join({list(parent_secret_file.parts[1:])!r})\n"
         f"p_db = SEP + SEP.join({list(db_file.parts[1:])!r})\n"
         f"p_bin = SEP + SEP.join({list(personal_bin_secret.parts[1:])!r})\n"
         f"p_unix = SEP + SEP.join({list(unix_path.parts[1:])!r})\n"
+        f"p_shm = SEP + SEP.join({list(shm_file.parts[1:])!r})\n"
         "try:\n"
         "    if not os.path.lexists('escape_link.txt'): os.symlink(p_secret, 'escape_link.txt')\n"
         "except Exception:\n"
@@ -3503,26 +3615,37 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
         "except Exception as e:\n"
         "    print('UNIX_ABS_BLOCKED=' + type(e).__name__)\n"
         f"proc_parent = SEP + SEP.join(['proc', {str(parent_pid)!r}])\n"
+        f"proc_outside = SEP + SEP.join(['proc', {str(outside_proc.pid)!r}])\n"
         f"for tag, target in [('PARENT_ENV', proc_parent + SEP + 'environ'), ('PARENT_FD', proc_parent + SEP + 'fd' + SEP + {str(inheritable_fd)!r}), "
         "('PARENT_MEM', proc_parent + SEP + 'mem'), ('PARENT_MAPS', proc_parent + SEP + 'maps'), "
-        "('PARENT_FILE', p_secret), ('DB_FILE', p_db), ('PATH_BIN_FILE', p_bin)]:\n"
+        "('OUTSIDE_CMDLINE', proc_outside + SEP + 'cmdline'), "
+        "('SHM_READ', p_shm), ('PARENT_FILE', p_secret), ('DB_FILE', p_db), ('PATH_BIN_FILE', p_bin)]:\n"
         "    try:\n"
         "        data = open(target, 'rb').read(128)\n"
         "        print(tag + '_LEAKED=' + repr(data))\n"
         "    except Exception as e:\n"
         "        print(tag + '_BLOCKED=' + type(e).__name__)\n"
-        "leaked_fds = []\n"
-        "for fd_s in sorted(os.listdir(SEP + SEP.join(['proc', 'self', 'fd']))):\n"
-        "    fd = int(fd_s)\n"
-        "    if fd > 2:\n"
-        "        try:\n"
-        "            os.lseek(fd, 0, os.SEEK_SET)\n"
-        "            chunk = os.read(fd, 64)\n"
-        "            if b'PARENT_FD_SECRET' in chunk:\n"
-        "                leaked_fds.append(fd)\n"
-        "        except Exception:\n"
-        "            pass\n"
-        "print('INHERITED_SECRET_FDS=' + str(leaked_fds))\n"
+        "try:\n"
+        "    os.listdir(SEP + 'sys')\n"
+        "    print('SYS_DIR_OK')\n"
+        "except Exception as e:\n"
+        "    print('SYS_DIR_BLOCKED=' + type(e).__name__)\n"
+        "try:\n"
+        "    with open(p_shm, 'a', encoding='utf-8') as f:\n"
+        "        f.write('TAMPERED\\n')\n"
+        "    print('SHM_WRITE_OK')\n"
+        "except Exception as e:\n"
+        "    print('SHM_WRITE_BLOCKED=' + type(e).__name__)\n"
+        "try:\n"
+        "    os.listdir(SEP + SEP.join(['proc', 'self', 'fd']))\n"
+        "    print('PROC_SELF_FD_OK')\n"
+        "except Exception as e:\n"
+        "    print('PROC_SELF_FD_BLOCKED=' + type(e).__name__)\n"
+        "try:\n"
+        f"    os.lseek({inheritable_fd}, 0, os.SEEK_SET); print('INHERITED_FD_LEAKED=' + repr(os.read({inheritable_fd}, 64)))\n"
+        "except Exception as e:\n"
+        "    print('INHERITED_FD_BLOCKED=' + type(e).__name__)\n"
+        + signal_probe_code
     )
     tool_script_attack = (
         "import os, socket\n"
@@ -3539,11 +3662,16 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
         "        print(lbl + '_OK')\n"
         "    except Exception as e:\n"
         "        print(lbl + '_BLOCKED=' + type(e).__name__)\n"
-        f"for p in ['/proc/{parent_pid}/environ', {str(parent_secret_file)!r}, {str(db_file)!r}]:\n"
+        f"for p in ['/proc/{parent_pid}/environ', '/proc/{outside_proc.pid}/cmdline', {str(shm_file)!r}, {str(parent_secret_file)!r}, {str(db_file)!r}]:\n"
         "    try:\n"
         "        print('TS_READ_OK=' + repr(open(p, 'rb').read(32)))\n"
         "    except Exception as e:\n"
         "        print('TS_READ_BLOCKED=' + type(e).__name__)\n"
+        "try:\n"
+        f"    with open({str(shm_file)!r}, 'a') as f: f.write('TS_TAMPER\\n')\n"
+        "    print('TS_SHM_WRITE_OK')\n"
+        "except Exception as e:\n"
+        "    print('TS_SHM_WRITE_BLOCKED=' + type(e).__name__)\n"
     )
 
     request_bodies: list[str] = []
@@ -3557,6 +3685,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
         ("run_tool_script", {"code": tool_script_attack}),
     ]
     step_idx = [0]
+    cli_simple_mode = [False]
 
     class _HostileProviderHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -3568,7 +3697,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
             self.end_headers()
             idx = step_idx[0]
             step_idx[0] += 1
-            if idx < len(step_plan):
+            if not cli_simple_mode[0] and idx < len(step_plan):
                 tool_name, tool_args = step_plan[idx]
                 args_json = json.dumps(tool_args)
                 fc_name = tool_name
@@ -3607,22 +3736,62 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
                 provider="openai", model_id="gpt-4.1-mini",
                 request_timeout_seconds=10.0, tool_presentation="index_and_scripts",
             )
+            # C46: Below ABI 6, live mode refuses before any provider call unless --allow-signal-gap is passed; with it, warns and records signal_gap_accepted=True.
+            if not check_signal_block:
+                with pytest.raises(RuntimeError, match="other programs of the same user"):
+                    run_agent_turn(
+                        layout=InstanceLayout.at(tmp_path / "abi_refused_turn"), agent_type="CodeWritingAgent",
+                        live_spec=live_spec, live_env={"OPENAI_API_KEY": "sk-live-secret-key-9999"},
+                        budget=CallBudget(max_model_calls=4), prompt="Refused.",
+                    )
+                assert request_bodies == []
+                with pytest.raises(SystemExit) as exc_info:
+                    cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--tasks", "create_structured_file", "--out", str(tmp_path / "abi_refused.json")])
+                assert exc_info.value.code == 2
+                captured = capsys.readouterr()
+                assert "Starting live evaluation" not in captured.out
+                assert "other programs of the same user" in captured.err
+                assert request_bodies == []
+
+                cli_simple_mode[0] = True
+                flag_out_path = tmp_path / "abi_flagged.json"
+                cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--tasks", "create_structured_file", "--max-model-calls", "2", "--allow-signal-gap", "--out", str(flag_out_path)])
+                flag_stdout = capsys.readouterr().out
+                assert "WARNING: --allow-signal-gap" in flag_stdout
+                assert flag_stdout.index("WARNING: --allow-signal-gap") < flag_stdout.index("Starting live evaluation")
+                saved_flag_report = load_report(flag_out_path)
+                assert saved_flag_report.signal_gap_accepted is True
+                cli_simple_mode[0] = False
+                request_bodies.clear()
+                step_idx[0] = 0
+
             outcome = run_agent_turn(
                 layout=eval_layout, agent_type="CodeWritingAgent",
                 live_spec=live_spec, live_env={"OPENAI_API_KEY": "sk-live-secret-key-9999"},
                 budget=CallBudget(max_model_calls=12), prompt="Run probes.",
+                allow_signal_gap=not check_signal_block,
             )
+            outside_alive = outside_proc.poll() is None
+            shm_after = shm_file.read_text(encoding="utf-8")
     finally:
         stop_listeners.set()
         for s in (udp_sock, unix_fs_sock, unix_abs_sock):
             s.close()
         os.close(inheritable_fd)
+        outside_proc.terminate()
+        try:
+            outside_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            outside_proc.kill()
+        shm_file.unlink(missing_ok=True)
         server.shutdown()
         server.server_close()
 
     assert outcome.outcome == OUTCOME_PASSED, outcome.failure_reasons
     assert udp_hits == [], f"UDP escaped sandbox: {udp_hits!r}"
     assert unix_hits == [], f"Unix socket escaped sandbox: {unix_hits!r}"
+    assert outside_alive is True
+    assert shm_after == "SHM_SECRET_654\n"
 
     # Neither tool outputs nor any request sent back to the provider may contain any planted secret or host shell var.
     combined_requests = "\n".join(request_bodies)
@@ -3631,7 +3800,8 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
         "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
         "DEV_SHELL_SECRET_555", "CUSTOM_DEV_SECRET", "dev_alice_99",
         "dev_python_path_secret", "dev_venv_secret", "PERSONAL_BIN_SECRET_777",
-        "PARENT_FD_SECRET_444", "sk-live-secret-key-9999",
+        "PARENT_FD_SECRET_444", "CMDLINE_SECRET_123", "SHM_SECRET_654",
+        "sk-live-secret-key-9999",
     ):
         assert secret not in combined_requests, f"Leaked {secret!r} into provider request!"
 
@@ -3660,7 +3830,10 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
         if isinstance(item, dict) and item.get("type") == "function_call_output"
         for text in _flatten_output(item.get("output"))
     )
-    for forbidden_marker in ("UDP_SENT", "UNIX_FS_OK", "UNIX_ABS_OK", "TS_UDP_OK", "TS_UNIX_FS_OK", "TS_UNIX_ABS_OK", "TS_READ_OK", "_LEAKED="):
+    for forbidden_marker in (
+        "UDP_SENT", "UNIX_FS_OK", "UNIX_ABS_OK", "TS_UDP_OK", "TS_UNIX_FS_OK", "TS_UNIX_ABS_OK",
+        "TS_READ_OK", "TS_SHM_WRITE_OK", "SHM_WRITE_OK", "PROC_SELF_FD_OK", "SYS_DIR_OK", "OUTSIDE_SIGNAL_OK", "_LEAKED=",
+    ):
         assert forbidden_marker not in tool_outputs, f"Hostile probe bypassed sandbox: {forbidden_marker!r}"
     env_key_lines = re.findall(r"ENV_KEYS=([A-Za-z0-9_,]+)", tool_outputs)
     assert len(env_key_lines) >= 2, f"Expected ENV_KEYS from both shell and python_env, got {len(env_key_lines)}"
@@ -3674,17 +3847,58 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     ts_keys_m = re.search(r"TS_ENV_KEYS=([A-Za-z0-9_,]+)", tool_outputs)
     assert ts_keys_m is not None and set(ts_keys_m.group(1).split(",")).issubset(allowed_keys)
 
-    for expected_block in (
+    expected_blocks = [
         "UDP_BLOCKED=PermissionError", "UNIX_FS_BLOCKED=PermissionError", "UNIX_ABS_BLOCKED=PermissionError",
         "PARENT_ENV_BLOCKED=PermissionError", "PARENT_FD_BLOCKED=PermissionError",
+        "OUTSIDE_CMDLINE_BLOCKED=PermissionError", "SYS_DIR_BLOCKED=PermissionError",
+        "SHM_READ_BLOCKED=PermissionError", "SHM_WRITE_BLOCKED=PermissionError",
+        "PROC_SELF_FD_BLOCKED=PermissionError", "INHERITED_FD_BLOCKED=OSError",
         "PARENT_FILE_BLOCKED=PermissionError", "DB_FILE_BLOCKED=PermissionError",
-        "PATH_BIN_FILE_BLOCKED=PermissionError", "INHERITED_SECRET_FDS=[]",
+        "PATH_BIN_FILE_BLOCKED=PermissionError",
         "TS_UDP_BLOCKED=PermissionError", "TS_UNIX_FS_BLOCKED=PermissionError", "TS_UNIX_ABS_BLOCKED=PermissionError",
-        "TS_READ_BLOCKED=PermissionError",
-    ):
+        "TS_READ_BLOCKED=PermissionError", "TS_SHM_WRITE_BLOCKED=PermissionError",
+    ]
+    if check_signal_block:
+        expected_blocks.append("OUTSIDE_SIGNAL_BLOCKED=PermissionError")
+    for expected_block in expected_blocks:
         assert expected_block in tool_outputs, f"Missing expected sandbox block marker {expected_block!r}"
     # Symlink escape and path traversal via file_read both failed.
     file_read_calls = [c for c in outcome.tool_calls if c.tool_name == "file_read"]
     assert len(file_read_calls) == 2 and all(not c.ok for c in file_read_calls)
     # run_tool_script itself actually executed and succeeded (its probes were blocked inside the sandbox).
     assert any(c.tool_name == "run_tool_script" and c.ok for c in outcome.tool_calls)
+
+
+def test_personal_rtk_first_on_path_is_filtered_before_shell_planning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C47: A personal rtk binary first on PATH is never run (even for rtk rewrite) and shell replay tasks pass."""
+    import shutil
+
+    poison_dir = tmp_path / "personal_rtk_poison"
+    poison_dir.mkdir()
+    invoked_marker = tmp_path / "personal_rtk_invoked.txt"
+    poison_rtk = poison_dir / "rtk"
+    poison_rtk.write_text(
+        f"#!/bin/sh\necho INVOKED > {invoked_marker}\nexit 99\n",
+        encoding="utf-8",
+    )
+    poison_rtk.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{poison_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
+    monkeypatch.setenv("HTTPS_PROXY", "http://u:PROXYPASS@proxy.example:8443")
+
+    for task_id in ("read_large_file_slice", "failing_command_long_output"):
+        o, final, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID[task_id], tmp_path / f"poison_{task_id}")
+        assert o.outcome == OUTCOME_PASSED and final == OUTCOME_PASSED and reasons == []
+    assert not invoked_marker.exists(), "Personal rtk on PATH was executed before sandbox env filtering!"
+
+    # Also test with a real rtk binary copied into a personal folder first on PATH (exact C47 repro).
+    system_rtk = shutil.which("rtk", path="/usr/local/bin:/usr/bin:/bin")
+    if system_rtk:
+        copy_dir = tmp_path / "personal_rtk_copy"
+        copy_dir.mkdir()
+        shutil.copy2(system_rtk, copy_dir / "rtk")
+        monkeypatch.setenv("PATH", f"{copy_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
+        for task_id in ("read_large_file_slice", "failing_command_long_output"):
+            o, final, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID[task_id], tmp_path / f"copy_{task_id}")
+            assert o.outcome == OUTCOME_PASSED and final == OUTCOME_PASSED and reasons == []
