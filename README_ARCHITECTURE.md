@@ -6702,7 +6702,9 @@ concurrency, and `ToolStop` cancellation, with no unsandboxed fallback and no
 OCR (only converter-reported image-only/scanned PDFs report
 `pdf_no_extractable_text`, vendored `anydoc` disables `pdf-inspector`'s
 page-number and header/footer stripping so text is not deleted silently, and
-PDF parts note that page numbers are not included). Conversion uses the tool's
+PDF parts note that there are no page markers, printed page numbers, headers,
+and footers are kept as ordinary text and may be joined to nearby sentences,
+and scanned or image-only pages are not OCRed). Conversion uses the tool's
 existing `fn:local_context` read access rather than shell/Python grants; in
 OpenShell mode conversion still runs only in the host Landlock+seccomp sandbox
 and returns `sandbox_unavailable` when the host lacks it. Converted Markdown is

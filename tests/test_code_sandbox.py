@@ -26,6 +26,7 @@ from custom_tools.code_sandbox import (
 from custom_tools.code_sandbox_exec import SANDBOX_FAILURE_EXIT_CODE
 from custom_tools.non_interactive_shell import _execute_single_command
 from runtime_settings.code_sandbox_contract import (
+    CodeSandboxUnavailable,
     ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
     ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
     ENV_CODE_SANDBOX_MODE,
@@ -632,20 +633,29 @@ def test_sandbox_policy_includes_and_validates_resource_limits(tmp_path: Path) -
 
 def test_document_conversion_sandbox_refusal_checks_mode_abi_and_seccomp(monkeypatch) -> None:
     monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: code_sandbox.NETWORK_LANDLOCK_ABI)
-    monkeypatch.setattr(code_sandbox, "socket_block_available", lambda: True)
+    monkeypatch.setattr(code_sandbox, "_probe_socket_block", lambda: "available")
 
     assert code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"}) is None
     off_reason = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "off"})
-    assert off_reason is not None and "turned it off" in off_reason and "copy_to_workspace=true" in off_reason
+    assert (
+        off_reason is not None
+        and off_reason.transient is False
+        and "turned it off" in off_reason.message
+        and "copy_to_workspace=true" in off_reason.message
+    )
 
     monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: 3)
     abi_reason = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
-    assert abi_reason is not None and "ABI 4" in abi_reason
+    assert abi_reason is not None and abi_reason.transient is False and "ABI 4" in abi_reason.message
 
     monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: code_sandbox.NETWORK_LANDLOCK_ABI)
-    monkeypatch.setattr(code_sandbox, "socket_block_available", lambda: False)
+    monkeypatch.setattr(code_sandbox, "_probe_socket_block", lambda: "unavailable")
     seccomp_reason = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
-    assert seccomp_reason is not None and "seccomp" in seccomp_reason
+    assert seccomp_reason is not None and seccomp_reason.transient is False and "seccomp" in seccomp_reason.message
+
+    monkeypatch.setattr(code_sandbox, "_probe_socket_block", lambda: "transient")
+    transient_reason = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
+    assert transient_reason is not None and transient_reason.transient is True and "seccomp" in transient_reason.message
 
 
 @requires_landlock
@@ -749,12 +759,14 @@ def test_socket_block_transient_error_not_cached_and_definitive_no_is_cached(
     with caplog.at_level("WARNING", logger="custom_tools.code_sandbox"):
         refusal_timeout = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
         assert refusal_timeout is not None
-        assert "try again" in refusal_timeout.lower()
+        assert refusal_timeout.transient is True
+        assert "try again" in refusal_timeout.message.lower()
         assert code_sandbox._socket_block_cache is None
 
         refusal_oserror = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
         assert refusal_oserror is not None
-        assert "try again" in refusal_oserror.lower()
+        assert refusal_oserror.transient is True
+        assert "try again" in refusal_oserror.message.lower()
         assert code_sandbox._socket_block_cache is None
 
         # Third call succeeds and caches True.
@@ -766,6 +778,25 @@ def test_socket_block_transient_error_not_cached_and_definitive_no_is_cached(
         assert calls == 3
 
     assert caplog.text.count("event=code_sandbox_socket_block_check_failed") == 2
+
+    # Transient failure in prepare_sandboxed_command carries transient=True on CodeSandboxUnavailable.
+    monkeypatch.setattr(code_sandbox, "_socket_block_cache", None)
+    monkeypatch.setattr(
+        code_sandbox.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd="check", timeout=10)),
+    )
+    with pytest.raises(CodeSandboxUnavailable) as exc_info:
+        prepare_sandboxed_command(
+            ("/bin/true",),
+            task_roots=(),
+            env={"PATH": "/usr/bin:/bin"},
+            settings_env={ENV_CODE_SANDBOX_MODE: "required"},
+            network=False,
+            block_sockets=True,
+        )
+    assert exc_info.value.transient is True
+    assert code_sandbox._socket_block_cache is None
 
     # When the helper runs and exits 126 (definitive refusal), cache False and do not re-run.
     monkeypatch.setattr(code_sandbox, "_socket_block_cache", None)
@@ -784,11 +815,23 @@ def test_socket_block_transient_error_not_cached_and_definitive_no_is_cached(
     monkeypatch.setattr(code_sandbox.subprocess, "run", _definitive_no)
     refusal_no = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
     assert refusal_no is not None
-    assert "cannot apply it" in refusal_no
-    assert "try again" not in refusal_no.lower()
+    assert refusal_no.transient is False
+    assert "cannot apply it" in refusal_no.message
+    assert "try again" not in refusal_no.message.lower()
     assert code_sandbox._socket_block_cache is False
     assert fail_calls == 1
     assert code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"}) is not None
+    assert fail_calls == 1
+    with pytest.raises(CodeSandboxUnavailable) as perm_exc:
+        prepare_sandboxed_command(
+            ("/bin/true",),
+            task_roots=(),
+            env={"PATH": "/usr/bin:/bin"},
+            settings_env={ENV_CODE_SANDBOX_MODE: "required"},
+            network=False,
+            block_sockets=True,
+        )
+    assert perm_exc.value.transient is False
     assert fail_calls == 1
 
 
@@ -837,7 +880,7 @@ def test_sandbox_enforces_max_cpu_seconds_and_parent_death_signal(tmp_path: Path
         timeout=10,
         check=False,
     )
-    assert ran.returncode in (-signal.SIGXCPU, 128 + signal.SIGXCPU, -signal.SIGKILL, 128 + signal.SIGKILL)
+    assert ran.returncode in (-signal.SIGXCPU, 128 + signal.SIGXCPU)
 
     # 2. PR_SET_PDEATHSIG kills the sandboxed child when its spawning parent is SIGKILLed.
     child_scratch = tmp_path / "pdeath_scratch"

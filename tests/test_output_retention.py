@@ -1335,3 +1335,61 @@ def test_converted_document_cleanup_failure_prevents_advancing_last_success_at_i
     assert not blocked_file.exists()
     record_ok = read_run_record(layout.output_retention_record_path)
     assert record_ok["last_success_at"] is not None
+
+
+def test_note_trusted_cleanups_at_start_sweeps_expired_converted_cache_when_maintenance_off(
+    layout: InstanceLayout,
+) -> None:
+    """Manager startup sweeps expired converted-document caches and abandoned staging even with maintenance off."""
+
+    import logging
+    import shutil
+    from types import SimpleNamespace
+
+    from custom_agents.internal_improvement_runtime import note_trusted_cleanups_at_start
+    from old_file_cleanup import (
+        CONVERSION_STAGING_LOCK_FILENAME,
+        CONVERSION_STAGING_PREFIX,
+        CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
+        converted_documents_staging_dir,
+        ensure_private_staging_dir,
+    )
+
+    now_ts = time.time()
+    expired_cache = _file(
+        layout.converted_documents_dir / ("c" * 64) / "v1.md",
+        "expired startup cache",
+        mtime=now_ts - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 2) * SECONDS_PER_DAY,
+    )
+    fresh_cache = _file(
+        layout.converted_documents_dir / ("d" * 64) / "v1.md",
+        "fresh startup cache",
+        mtime=now_ts - 1 * SECONDS_PER_DAY,
+    )
+    staging_root = ensure_private_staging_dir(
+        converted_documents_staging_dir(layout.converted_documents_dir)
+    )
+    abandoned = staging_root / f"{CONVERSION_STAGING_PREFIX}abandoned_startup"
+    (abandoned / "in").mkdir(parents=True, exist_ok=True)
+    (abandoned / "in" / "document.pdf").write_bytes(b"stale-staging")
+    (abandoned / CONVERSION_STAGING_LOCK_FILENAME).write_text("999999\n", encoding="utf-8")
+
+    lead = SimpleNamespace(
+        id="agent_lead",
+        team_id="team-1",
+        instance_root=str(layout.root),
+        workspace_dir=str(layout.workspaces_dir),
+        scratch_retention_days=0,
+        output_retention_days=0,
+        row_retention={},
+        schedule_maintenance={"internal_improvement_review_interval_seconds": 0},
+        logger=logging.getLogger("test.startup_converted_sweep"),
+    )
+
+    try:
+        note_trusted_cleanups_at_start(lead)
+        assert not expired_cache.exists() and not expired_cache.parent.exists()
+        assert fresh_cache.is_file()
+        assert not abandoned.exists()
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)

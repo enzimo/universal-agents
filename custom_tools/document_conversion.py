@@ -157,6 +157,26 @@ class ConversionResult:
         return payload
 
 
+def _sandbox_unavailable_next_step(*, transient: bool) -> str:
+    if transient:
+        return (
+            "Try inspecting the file again shortly, or use copy_to_workspace=true and the "
+            "convert-documents-to-markdown skill if you have shell access."
+        )
+    return (
+        "Use copy_to_workspace=true and the convert-documents-to-markdown skill if you "
+        "have shell access, or tell the person this host cannot convert the file safely."
+    )
+
+
+def _conversion_cpu_limit_seconds(timeout_seconds: float) -> int:
+    # RLIMIT_CPU sums CPU time across all threads (RAYON_NUM_THREADS=2), so
+    # scale slightly above timeout_seconds * threads; combined with parent_pid
+    # (PR_SET_PDEATHSIG), an orphaned converter ends on its own even if the
+    # agent process is SIGKILLed.
+    return max(2, math.ceil(timeout_seconds * _CONVERSION_RAYON_THREADS) + 5)
+
+
 def _failure(
     reason: str,
     error: str,
@@ -629,19 +649,10 @@ def convert_document_to_markdown(
     minimal_settings = _minimal_sandbox_settings(settings_env)
     sandbox_refusal = document_conversion_sandbox_refusal(minimal_settings)
     if sandbox_refusal is not None:
-        is_transient = "try again" in sandbox_refusal.lower()
         return _failure(
             REASON_SANDBOX_UNAVAILABLE,
-            sandbox_refusal,
-            (
-                "Try inspecting the file again shortly, or use copy_to_workspace=true and the "
-                "convert-documents-to-markdown skill if you have shell access."
-                if is_transient
-                else (
-                    "Use copy_to_workspace=true and the convert-documents-to-markdown skill if you "
-                    "have shell access, or tell the person this host cannot convert the file safely."
-                )
-            ),
+            sandbox_refusal.message,
+            _sandbox_unavailable_next_step(transient=sandbox_refusal.transient),
             content_sha256=content_sha256,
         )
 
@@ -816,11 +827,7 @@ def _run_sandboxed_conversion(
             "MALLOC_ARENA_MAX": "1",
             "RAYON_NUM_THREADS": str(_CONVERSION_RAYON_THREADS),
         }
-        # RLIMIT_CPU sums CPU time across all threads (RAYON_NUM_THREADS=2), so
-        # scale slightly above timeout_seconds * threads; combined with parent_pid
-        # (PR_SET_PDEATHSIG), an orphaned converter ends on its own even if the
-        # agent process is SIGKILLed.
-        max_cpu_seconds = max(2, math.ceil(timeout_seconds * _CONVERSION_RAYON_THREADS) + 5)
+        max_cpu_seconds = _conversion_cpu_limit_seconds(timeout_seconds)
         try:
             command = prepare_sandboxed_command(
                 (resolved_bin, str(input_file), "--output", str(output_file)),
@@ -839,19 +846,10 @@ def _run_sandboxed_conversion(
                 parent_pid=os.getpid(),
             )
         except CodeSandboxUnavailable as exc:
-            is_transient = "try again" in str(exc).lower()
             return _failure(
                 REASON_SANDBOX_UNAVAILABLE,
                 str(exc),
-                (
-                    "Try inspecting the file again shortly, or use copy_to_workspace=true and the "
-                    "convert-documents-to-markdown skill if you have shell access."
-                    if is_transient
-                    else (
-                        "Use copy_to_workspace=true and the convert-documents-to-markdown skill if "
-                        "you have shell access, or tell the person this host cannot convert the file."
-                    )
-                ),
+                _sandbox_unavailable_next_step(transient=exc.transient),
                 content_sha256=content_sha256,
                 version_hash=version_hash,
             )

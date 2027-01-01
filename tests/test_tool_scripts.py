@@ -359,7 +359,7 @@ def test_the_socket_filter_denies_socket_calls_other_abis_and_x32_calls(monkeypa
             lambda env=None: SimpleNamespace(mode="required", available=True, landlock_abi=3),
             "Landlock ABI 4",
         ),
-        ("socket_block_available", lambda: False, "seccomp socket filter"),
+        ("_probe_socket_block", lambda: "unavailable", "seccomp socket filter"),
     ],
 )
 def test_scripts_are_treated_as_off_with_one_warning_when_host_cannot_isolate_them(

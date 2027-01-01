@@ -113,8 +113,10 @@ Markdown with `start_char`, `end_char`, `total_chars`, and `next_start_char`
 (pass `next_start_char` as `start_char` to continue reading), plus a short
 heading `outline` on the first part of long truncated files. Office,
 OpenDocument, RTF, EPUB, and PDF files are converted on demand with the bundled
-`anydoc` program inside the code sandbox and cached for repeated reads (PDFs do
-not include page numbers, and scanned image-only PDFs are not OCRed). Images,
+`anydoc` program inside the code sandbox and cached for repeated reads (PDF text
+has no page markers — printed page numbers, headers, and footers are kept as
+ordinary text and may be joined to nearby sentences — and scanned image-only
+PDFs are not OCRed). Images,
 audio, video, and other binary files return metadata only; pass
 `copy_to_workspace=true` with an `attachment_id` when shell or Python needs a
 copy in `uploads/`. If

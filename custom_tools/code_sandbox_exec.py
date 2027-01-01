@@ -120,6 +120,9 @@ _FILE_RIGHTS = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE | _IOCTL_DEV
 
 SANDBOX_FAILURE_EXIT_CODE = 126
 SANDBOX_LINK_REFUSAL_PREFIX = "code sandbox: refusing path with symbolic link: "
+# Extra headroom above the soft RLIMIT_CPU limit so Linux delivers SIGXCPU first
+# (instead of immediate SIGKILL when soft == hard) while keeping a hard kill backstop.
+_CPU_HARD_LIMIT_GRACE_SECONDS = 5
 
 
 def _fail(message: str) -> NoReturn:
@@ -395,11 +398,19 @@ def _parse_positive_limit(policy: dict[str, Any], key: str) -> int | None:
     return raw
 
 
-def _set_rlimit_capped(limit_kind: int, requested: int, label: str) -> None:
+def _set_rlimit_capped(
+    limit_kind: int,
+    requested: int,
+    label: str,
+    *,
+    hard_extra: int = 0,
+) -> None:
     try:
         _, cur_hard = resource.getrlimit(limit_kind)
-        effective = requested if cur_hard == resource.RLIM_INFINITY else min(requested, cur_hard)
-        resource.setrlimit(limit_kind, (effective, effective))
+        soft = requested if cur_hard == resource.RLIM_INFINITY else min(requested, cur_hard)
+        hard_target = soft + hard_extra
+        hard = hard_target if cur_hard == resource.RLIM_INFINITY else min(hard_target, cur_hard)
+        resource.setrlimit(limit_kind, (soft, hard))
     except (OSError, ValueError) as exc:
         _fail(f"could not apply {label} limit: {exc}")
 
@@ -436,7 +447,12 @@ def _apply_resource_limits(
     if max_memory_bytes is not None:
         _set_rlimit_capped(resource.RLIMIT_AS, max_memory_bytes, "max_memory_bytes")
     if max_cpu_seconds is not None:
-        _set_rlimit_capped(resource.RLIMIT_CPU, max_cpu_seconds, "max_cpu_seconds")
+        _set_rlimit_capped(
+            resource.RLIMIT_CPU,
+            max_cpu_seconds,
+            "max_cpu_seconds",
+            hard_extra=_CPU_HARD_LIMIT_GRACE_SECONDS,
+        )
         signal.signal(signal.SIGXCPU, signal.SIG_DFL)
 
 

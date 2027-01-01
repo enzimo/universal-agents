@@ -18,8 +18,9 @@ Design invariants:
   tool-result token limit while still allowing exact character-for-character
   reassembly.
 - PDFs go through the same sandboxed ``anydoc`` conversion as Office files and
-  carry an explicit note that page numbers are not included and scanned pages
-  are not OCRed.
+  carry an explicit note that there are no page markers, printed page numbers,
+  headers, and footers are kept as ordinary text (and may be joined to nearby
+  sentences), and scanned pages are not OCRed.
 - Outline extraction is strictly linear and bounded to the first
   ``MAX_OUTLINE_SCAN_CHARS`` characters so crafted inputs cannot stall the
   agent process.
@@ -133,7 +134,8 @@ CONVERTIBLE_CONTENT_TYPES: dict[str, tuple[str, str]] = {
 }
 
 PDF_CONVERSION_NOTE = (
-    "PDF text was converted to Markdown without page numbers. "
+    "PDF text has no page markers. Printed page numbers, headers, and footers "
+    "are kept as ordinary text and may be joined to nearby sentences. "
     "Scanned or image-only pages are not OCRed and may be missing."
 )
 

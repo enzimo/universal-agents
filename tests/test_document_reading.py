@@ -68,7 +68,7 @@ from default_values import AGENT_DEFAULTS
 def _require_strict_sandbox() -> None:
     refusal = document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
     if refusal is not None:
-        pytest.skip(f"Strict Landlock+seccomp sandbox unavailable on this host: {refusal}")
+        pytest.skip(f"Strict Landlock+seccomp sandbox unavailable on this host: {refusal.message}")
 
 
 def _write_fake_anydoc(path: Path, body: str) -> Path:
@@ -2715,3 +2715,212 @@ def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
         assert img_insp["reason"] == REASON_PDF_NO_TEXT
     finally:
         _agent_ctx.set(None)
+
+
+def test_live_conversion_holds_staging_lock_against_concurrent_sweep(tmp_path: Path) -> None:
+    """A concurrent sweep during a real conversion removes expired/abandoned data without harming the live folder."""
+
+    import shutil
+
+    from old_file_cleanup import (
+        CONVERSION_STAGING_LOCK_FILENAME,
+        CONVERSION_STAGING_PREFIX,
+        CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
+        SECONDS_PER_DAY,
+        converted_documents_staging_dir,
+        ensure_private_staging_dir,
+        sweep_converted_documents,
+    )
+
+    _require_strict_sandbox()
+    cache_dir = tmp_path / "cache"
+    staging_root = ensure_private_staging_dir(converted_documents_staging_dir(cache_dir))
+
+    # Populate an expired cache entry and an abandoned staging folder alongside the live run.
+    expired_md = cache_dir / ("e" * 64) / "v1.md"
+    expired_md.parent.mkdir(parents=True, exist_ok=True)
+    expired_md.write_text("expired", encoding="utf-8")
+    old_ts = time.time() - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 2) * SECONDS_PER_DAY
+    os.utime(expired_md, (old_ts, old_ts))
+
+    abandoned = staging_root / f"{CONVERSION_STAGING_PREFIX}abandoned"
+    (abandoned / "in").mkdir(parents=True, exist_ok=True)
+    (abandoned / "in" / "document.docx").write_bytes(b"stale")
+    (abandoned / CONVERSION_STAGING_LOCK_FILENAME).write_text("999999\n", encoding="utf-8")
+
+    # Stand-in converter signals readiness inside its sandboxed out/ folder, waits for go, then converts.
+    slow_bin = _write_fake_anydoc(
+        tmp_path / "slow_locked_anydoc.py",
+        """
+import os, sys, time
+in_path = sys.argv[1]
+out_path = sys.argv[sys.argv.index("--output") + 1]
+out_dir = os.path.dirname(out_path)
+with open(os.path.join(out_dir, "started"), "w", encoding="utf-8") as f:
+    f.write("ready\\n")
+go_path = os.path.join(out_dir, "go")
+deadline = time.monotonic() + 5.0
+while not os.path.exists(go_path):
+    if not os.path.isdir(out_dir) or time.monotonic() > deadline:
+        sys.stderr.write("staging folder disappeared or timed out\\n")
+        sys.exit(1)
+    time.sleep(0.02)
+with open(in_path, "rb") as src:
+    payload = src.read().decode("utf-8")
+with open(out_path, "w", encoding="utf-8") as dst:
+    dst.write(f"# Survived sweep\\n\\n{payload}\\n")
+""",
+    )
+
+    results: list[Any] = []
+
+    def _run_conversion() -> None:
+        results.append(
+            convert_document_to_markdown(
+                b"live-conversion-body",
+                staging_extension=".docx",
+                cache_dir=cache_dir,
+                anydoc_binary=slow_bin,
+                settings_env={ENV_CODE_SANDBOX_MODE: "required"},
+                timeout_seconds=10.0,
+            )
+        )
+
+    thread = threading.Thread(target=_run_conversion)
+    thread.start()
+    live_dir: Path | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            candidates = [
+                p
+                for p in staging_root.glob(f"{CONVERSION_STAGING_PREFIX}*")
+                if p != abandoned and (p / "out" / "started").is_file()
+            ]
+            if candidates:
+                live_dir = candidates[0]
+                break
+            time.sleep(0.02)
+        assert live_dir is not None, "live conversion never created its staging folder"
+
+        sweep = sweep_converted_documents(cache_dir, max_age_days=CONVERTED_DOCUMENTS_MAX_AGE_DAYS)
+        assert sweep.failures == 0
+        assert not expired_md.exists() and not expired_md.parent.exists()
+        assert not abandoned.exists()
+        assert live_dir.is_dir() and (live_dir / "in" / "document.docx").is_file()
+
+        (live_dir / "out" / "go").write_text("go\n", encoding="utf-8")
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+        assert len(results) == 1
+        assert results[0].ok is True, results[0]
+        assert "# Survived sweep" in results[0].markdown
+        assert "live-conversion-body" in results[0].markdown
+        assert not live_dir.exists()
+    finally:
+        if live_dir is not None and (live_dir / "out").is_dir():
+            try:
+                (live_dir / "out" / "go").write_text("go\n", encoding="utf-8")
+            except OSError:
+                pass
+        thread.join(timeout=5.0)
+        shutil.rmtree(staging_root, ignore_errors=True)
+
+
+def test_conversion_cpu_limit_reports_conversion_timeout_and_uses_transient_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RLIMIT_CPU delivers SIGXCPU -> conversion_timeout; transient sandbox refusals use the flag, not text."""
+
+    from custom_tools import document_conversion
+    from custom_tools.code_sandbox import SandboxRefusal
+    from runtime_settings.code_sandbox_contract import CodeSandboxUnavailable
+
+    _require_strict_sandbox()
+    settings_env = {ENV_CODE_SANDBOX_MODE: "required"}
+
+    # 1. Busy converter hitting RLIMIT_CPU gets SIGXCPU -> conversion_timeout (not document_too_complex).
+    cpu_spin_bin = _write_fake_anydoc(
+        tmp_path / "cpu_spin_anydoc.py",
+        "x = 0\nwhile True:\n    x += 1\n",
+    )
+    monkeypatch.setattr(document_conversion, "_conversion_cpu_limit_seconds", lambda _t: 1)
+    cpu_res = convert_document_to_markdown(
+        b"cpu-spin-doc",
+        staging_extension=".docx",
+        anydoc_binary=cpu_spin_bin,
+        settings_env=settings_env,
+        timeout_seconds=10.0,
+    )
+    assert cpu_res.ok is False
+    assert cpu_res.reason == REASON_CONVERSION_TIMEOUT
+    monkeypatch.undo()
+
+    # 2. document_conversion_sandbox_refusal transient flag drives next_step without searching text.
+    ok_bin = _write_fake_anydoc(tmp_path / "ok_flag_anydoc.py", "import sys\nsys.exit(0)\n")
+    monkeypatch.setattr(
+        document_conversion,
+        "document_conversion_sandbox_refusal",
+        lambda _env: SandboxRefusal(message="probe busy right now", transient=True),
+    )
+    transient_refusal = convert_document_to_markdown(
+        b"flag-transient-1",
+        staging_extension=".docx",
+        anydoc_binary=ok_bin,
+        settings_env=settings_env,
+    )
+    assert transient_refusal.ok is False
+    assert transient_refusal.reason == REASON_SANDBOX_UNAVAILABLE
+    assert "try inspecting the file again shortly" in transient_refusal.next_step.lower()
+
+    monkeypatch.setattr(
+        document_conversion,
+        "document_conversion_sandbox_refusal",
+        lambda _env: SandboxRefusal(message="please try again never", transient=False),
+    )
+    perm_refusal = convert_document_to_markdown(
+        b"flag-permanent-1",
+        staging_extension=".docx",
+        anydoc_binary=ok_bin,
+        settings_env=settings_env,
+    )
+    assert perm_refusal.ok is False
+    assert perm_refusal.reason == REASON_SANDBOX_UNAVAILABLE
+    assert "try inspecting the file again shortly" not in perm_refusal.next_step.lower()
+    monkeypatch.undo()
+
+    # 3. CodeSandboxUnavailable.transient drives next_step without searching exception text.
+    monkeypatch.setattr(document_conversion, "document_conversion_sandbox_refusal", lambda _env: None)
+    monkeypatch.setattr(
+        document_conversion,
+        "prepare_sandboxed_command",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            CodeSandboxUnavailable("probe busy right now", transient=True)
+        ),
+    )
+    transient_exc = convert_document_to_markdown(
+        b"flag-transient-2",
+        staging_extension=".docx",
+        anydoc_binary=ok_bin,
+        settings_env=settings_env,
+    )
+    assert transient_exc.ok is False
+    assert transient_exc.reason == REASON_SANDBOX_UNAVAILABLE
+    assert "try inspecting the file again shortly" in transient_exc.next_step.lower()
+
+    monkeypatch.setattr(
+        document_conversion,
+        "prepare_sandboxed_command",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            CodeSandboxUnavailable("please try again never", transient=False)
+        ),
+    )
+    perm_exc = convert_document_to_markdown(
+        b"flag-permanent-2",
+        staging_extension=".docx",
+        anydoc_binary=ok_bin,
+        settings_env=settings_env,
+    )
+    assert perm_exc.ok is False
+    assert perm_exc.reason == REASON_SANDBOX_UNAVAILABLE
+    assert "try inspecting the file again shortly" not in perm_exc.next_step.lower()

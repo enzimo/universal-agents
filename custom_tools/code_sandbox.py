@@ -233,13 +233,12 @@ def socket_block_available() -> bool:
     return _probe_socket_block() == "available"
 
 
-_DEFAULT_SOCKET_BLOCK_AVAILABLE = socket_block_available
+@dataclass(frozen=True)
+class SandboxRefusal:
+    """Why the strict Landlock + seccomp sandbox cannot run on this host."""
 
-
-def _socket_block_state() -> _SocketBlockState:
-    if socket_block_available is _DEFAULT_SOCKET_BLOCK_AVAILABLE:
-        return _probe_socket_block()
-    return "available" if socket_block_available() else "unavailable"
+    message: str
+    transient: bool = False
 
 
 def _strict_sandbox_refusal(
@@ -248,31 +247,43 @@ def _strict_sandbox_refusal(
     subject: str,
     subject_clause: str,
     next_step: str,
-) -> str | None:
+) -> SandboxRefusal | None:
     """Why the strict Landlock + seccomp sandbox cannot run here, or None when ready."""
 
     status = code_sandbox_status(env)
     if status.mode != CODE_SANDBOX_REQUIRED:
-        return (
-            f"{subject} need the code sandbox, and the operator turned it off "
-            f"(security_layer.code_execution.sandbox). {next_step}"
+        return SandboxRefusal(
+            message=(
+                f"{subject} need the code sandbox, and the operator turned it off "
+                f"(security_layer.code_execution.sandbox). {next_step}"
+            ),
+            transient=False,
         )
     if not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
-        return (
-            f"{subject} need a sandbox that also closes the network (Landlock ABI "
-            f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
-            f"{next_step}"
+        return SandboxRefusal(
+            message=(
+                f"{subject} need a sandbox that also closes the network (Landlock ABI "
+                f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
+                f"{next_step}"
+            ),
+            transient=False,
         )
-    sock_state = _socket_block_state()
+    sock_state = _probe_socket_block()
     if sock_state == "transient":
-        return (
-            f"{subject} could not check the seccomp socket filter on this host right now "
-            f"(the check timed out or could not start); try again shortly. {next_step}"
+        return SandboxRefusal(
+            message=(
+                f"{subject} could not check the seccomp socket filter on this host right now "
+                f"(the check timed out or could not start); try again shortly. {next_step}"
+            ),
+            transient=True,
         )
     if sock_state != "available":
-        return (
-            f"{subject} need a seccomp socket filter so {subject_clause} cannot open UDP or other "
-            f"network sockets; this system cannot apply it. {next_step}"
+        return SandboxRefusal(
+            message=(
+                f"{subject} need a seccomp socket filter so {subject_clause} cannot open UDP or other "
+                f"network sockets; this system cannot apply it. {next_step}"
+            ),
+            transient=False,
         )
     return None
 
@@ -280,15 +291,18 @@ def _strict_sandbox_refusal(
 def tool_script_sandbox_refusal(env: Mapping[str, str] | None = None) -> str | None:
     """Why the sandbox cannot isolate a tool script here, or None when Landlock and seccomp socket blocking hold."""
 
-    return _strict_sandbox_refusal(
+    refusal = _strict_sandbox_refusal(
         env,
         subject="Tool scripts",
         subject_clause="scripts",
         next_step="Call the tools directly instead.",
     )
+    return None if refusal is None else refusal.message
 
 
-def document_conversion_sandbox_refusal(env: Mapping[str, str] | None = None) -> str | None:
+def document_conversion_sandbox_refusal(
+    env: Mapping[str, str] | None = None,
+) -> SandboxRefusal | None:
     """Why the sandbox cannot isolate document conversion here, or None when Landlock and seccomp socket blocking hold."""
 
     return _strict_sandbox_refusal(
@@ -652,11 +666,12 @@ def prepare_sandboxed_command(
             "the block, or ask the operator to run a newer kernel."
         )
     if block_sockets:
-        sock_state = _socket_block_state()
+        sock_state = _probe_socket_block()
         if sock_state == "transient":
             raise CodeSandboxUnavailable(
                 "Could not verify the seccomp socket filter on this host right now "
-                "(the check timed out or could not start); try again shortly."
+                "(the check timed out or could not start); try again shortly.",
+                transient=True,
             )
         if sock_state != "available":
             raise CodeSandboxUnavailable(
@@ -775,6 +790,7 @@ __all__ = [
     "ENV_CODE_SANDBOX_MODE",
     "SANDBOX_FAILURE_EXIT_CODE",
     "SANDBOX_LINK_REFUSAL_PREFIX",
+    "SandboxRefusal",
     "SandboxedCommand",
     "code_sandbox_status",
     "configured_mode",
