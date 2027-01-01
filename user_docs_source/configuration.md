@@ -2684,6 +2684,33 @@ authoritative session limit, while `checkpoint_reserve_tool_calls` holds at most
 five attempts for the checkpoint-only `record_objective_work_checkpoint` pass.
 The reserve does not fund research, shell, delegation, or other material work.
 
+`agent.repeated_call_guard` controls the guard that catches an agent calling the
+same tool with the exact same arguments and getting the same result repeatedly
+within one task turn. Allowed values are:
+
+- `observe` (default): counts consecutive identical calls and logs
+  `event=repeated_call_guard_would_warn` (on call 3) and
+  `event=repeated_call_guard_would_refuse` (on call 4 and later) with the tool
+  name, repeat count, and task id (never argument text), without changing what
+  the model sees. `observe` is the default so operators can measure real-world
+  repeat counts first before turning on refusals.
+- `enforce`: appends a plain-language notice to the 3rd identical result and
+  refuses the 4th and later identical calls before the tool or access checks
+  run, so no one-time access grant is spent. Any changed arguments, changed
+  result, wait call, or successful different call in between resets the count.
+  `wait`, `long_wait`, the structured turn answer, and read-only status checks
+  on running work are never refused.
+- `off`: disables the guard completely.
+
+You can set `agent.repeated_call_guard` as a team default or override it per
+agent type under `agent_types.<type>.agent`. When comparing results, timing
+values, generated runtime ids, and saved-output paths are ignored only where
+Universal Agents marks them (as a known JSON key or a known label at the start
+of a line); unlabelled free text and any text after a labelled value are
+compared as they are. Because free text is never guessed at, a repeat may be
+missed when a tool prints a changing path, timing value, or generated id in
+plain text.
+
 `agent.max_wait_minutes_without_approval` (default `20`) and
 `agent.max_wait_minutes_with_approval` (default `1440`, hard ceiling `1440` =
 24 hours) set how many total minutes a single task may pause itself using

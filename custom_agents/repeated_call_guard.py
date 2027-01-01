@@ -28,6 +28,17 @@ Reset rules:
 - Calls cancelled by a hook (including this guard or an access refusal) do not
   reset the active streak.
 
+Result comparison:
+- Timing values, generated runtime IDs, and saved-output paths are ignored only
+  where Universal Agents marks them: as a known JSON key in a structured result
+  (``_IGNORED_RESULT_KEYS``) or as a known label at the start of a line in plain
+  text (such as ``Duration Seconds:`` from the shell tool).
+- Any text after a labelled value on the same line, and all unlabelled free
+  text, is compared as it is. A repeat may therefore be missed when a tool
+  prints a changing path, timing value, or generated ID in unlabelled plain text;
+  that trade-off is intentional because a false match that refuses a changing
+  result is worse than a missed repeat.
+
 Hook ordering:
 - ``BeforeToolCallEvent`` at ``REPEATED_CALL_GUARD_BEFORE_TOOL_ORDER = 50.0``:
   runs after ``CallToolHook`` (``-200.0``), ``WorkerSteeringHoldPlugin``
@@ -89,7 +100,6 @@ REPEATED_CALL_GUARD_AFTER_WARN_ORDER = 50.0
 
 REPEAT_WARNING_THRESHOLD = 3
 _MAX_PENDING_TRACKED = 128
-_MAX_SAVED_PATH_TOKEN_LEN = 1024
 _WARNING_PREFIX = "Repeated call notice:"
 
 # Wait tools that pause a task so time elapses: never refused, and clear the streak on completion.
@@ -163,6 +173,7 @@ _IGNORED_RESULT_KEYS: frozenset[str] = frozenset(
         # Saved-output paths
         "artifact_path",
         "artifact_dir",
+        "artifact_manifest_path",
         "manifest_path",
         "saved_path",
         "saved_output_path",
@@ -172,42 +183,32 @@ _IGNORED_RESULT_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Linear plain-text normalizers (applied only to non-JSON text blocks, never to kept JSON values).
-_LABELED_TIMING_RE = re.compile(
-    r"(?i)(\b(?:duration|elapsed|latency|took)(?:[_\s](?:ms|s|sec|seconds))?"
-    r"[ \t]{0,4}[:=][ \t]{0,4})[0-9]+(?:\.[0-9]+)?(?:[ \t]{0,4}(?:ms|s|sec|secs|seconds))?\b"
+# Linear plain-text normalizers anchored strictly to the start of a line (applied
+# only to non-JSON text blocks, never to unlabelled free text or kept JSON values).
+# Each labelled value stops where the producing tool ends it so any text after
+# the value on the same line stays in the comparison.
+_LINE_LABELED_TIMING_RE = re.compile(
+    r"(?im)^((?:duration|elapsed|latency)(?:[ _](?:ms|s|sec|seconds))?"
+    r"[ \t]{0,4}[:=][ \t]{0,4})[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    r"(?:[ \t]{0,4}(?:ms|s|sec|secs|seconds))?(?=$|[ \t\r\n])"
 )
-_LABELED_META_RE = re.compile(
-    r"(?i)(\b(?:tool[_\s]?use|request|trace|span|correlation|call|action|artifact)[_\s]?id\b"
-    r"|\b(?:artifact|manifest|saved(?:[_\s]?output)?|output|screenshot|offload)[_\s]?(?:path|dir)\b"
-    r"|\bsaved[_\s]?to\b)([ \t]{0,4}[:=][ \t]{0,4})[^\s,;\"'<>}\]]+"
+_LINE_LABELED_ID_RE = re.compile(
+    r"(?im)^((?:tool[ _]?use|request|trace|span|correlation|call|action|artifact)[ _]?id"
+    r"[ \t]{0,4}[:=][ \t]{0,4})[A-Za-z0-9_-]+"
 )
-_RUNTIME_PREFIXED_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:tooluse|act|art|req)_[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])"
+_LINE_LABELED_PATH_RE = re.compile(
+    r"(?im)^((?:artifact(?:[ _]manifest)?|manifest|saved(?:[ _]?output)?|output|screenshot|offload)[ _]?(?:path|dir)"
+    r"|saved[ _]?to)"
+    r"([ \t]{0,4}[:=][ \t]{0,4})(?:[A-Za-z]:[\\/])?[^\s\"'<>|:;,=()\[\]{}&]+"
 )
-_NON_DELIM_TOKEN_RE = re.compile(r"[^\s\"'<>|]+")
-
-
-def _replace_saved_output_path(match: re.Match[str]) -> str:
-    token = match.group(0)
-    if len(token) <= _MAX_SAVED_PATH_TOKEN_LEN and (
-        token.startswith(("tool_results/", "web_research/"))
-        or "/tool_results/" in token
-        or "/web_research/" in token
-        or "/tmp/ua-" in token
-    ):
-        return "<SAVED_PATH>"
-    return token
 
 
 def _normalize_plain_text(text: str) -> str:
-    """Replace only per-call timing, generated runtime IDs, and saved-output paths in linear time."""
+    """Replace only line-start labelled timing, runtime IDs, and saved-output paths in linear time."""
 
-    normalized = _LABELED_TIMING_RE.sub(r"\1<TIMING>", text)
-    normalized = _LABELED_META_RE.sub(r"\1\2<META>", normalized)
-    normalized = _RUNTIME_PREFIXED_ID_RE.sub("<RT_ID>", normalized)
-    if "tool_results/" in normalized or "web_research/" in normalized or "/tmp/ua-" in normalized:
-        normalized = _NON_DELIM_TOKEN_RE.sub(_replace_saved_output_path, normalized)
+    normalized = _LINE_LABELED_TIMING_RE.sub(r"\1<TIMING>", text)
+    normalized = _LINE_LABELED_ID_RE.sub(r"\1<ID>", normalized)
+    normalized = _LINE_LABELED_PATH_RE.sub(r"\1\2<PATH>", normalized)
     return normalized
 
 

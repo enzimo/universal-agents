@@ -788,9 +788,9 @@ def test_parallel_calls_passing_third_both_get_warning_and_warning_survives_offl
 
 
 def test_result_normalization_ignores_only_per_call_metadata() -> None:
-    """Timing, generated runtime IDs, and saved-output paths normalize equal."""
+    """Known JSON metadata keys and line-start metadata labels normalize equal."""
 
-    # JSON block differing only in timing, generated runtime IDs, and saved-output paths.
+    # JSON block differing only in known timing, generated runtime ID, and saved-output path keys.
     r1 = {
         "toolUseId": "tooluse_11111111",
         "status": "success",
@@ -806,6 +806,7 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
                     "tool_use_id": "tooluse_11111111",
                     "artifact_id": "art_111111",
                     "artifact_path": "/state/tool_results/20270101T010101Z_aaa/out.json",
+                    "artifact_manifest_path": "/state/tool_results/20270101T010101Z_aaa/manifest.json",
                     "saved_path": "/tmp/ua-out-1/file.txt",
                 }
             }
@@ -826,6 +827,7 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
                     "tool_use_id": "tooluse_22222222",
                     "artifact_id": "art_222222",
                     "artifact_path": "/state/tool_results/20270101T020202Z_bbb/out.json",
+                    "artifact_manifest_path": "/state/tool_results/20270101T020202Z_bbb/manifest.json",
                     "saved_path": "/tmp/ua-out-2/file.txt",
                 }
             }
@@ -838,18 +840,156 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
     t2 = _text_result(json.dumps(r2["content"][0]["json"]))
     assert compute_result_hash(t1) == compute_result_hash(t2)
 
-    # Plain text differing only in labeled timing, labeled/prefixed runtime IDs, and saved-output paths.
+    # Plain text differing only in known labels at the start of a line (including real shell output).
+    from custom_tools.non_interactive_shell import _format_tool_content
+
+    shell_status_1, shell_content_1 = _format_tool_content(
+        [
+            {
+                "command": "echo ok",
+                "executed_command": "echo ok",
+                "status": "success",
+                "exit_code": 0,
+                "rtk_mode": "bypass",
+                "termination_reason": "completed",
+                "duration_seconds": 5.12e-05,
+                "warning": "",
+                "output": "ok\n",
+                "error": "",
+            }
+        ]
+    )
+    shell_status_2, shell_content_2 = _format_tool_content(
+        [
+            {
+                "command": "echo ok",
+                "executed_command": "echo ok",
+                "status": "success",
+                "exit_code": 0,
+                "rtk_mode": "bypass",
+                "termination_reason": "completed",
+                "duration_seconds": 0.483,
+                "warning": "",
+                "output": "ok\n",
+                "error": "",
+            }
+        ]
+    )
+    assert compute_result_hash({"status": shell_status_1, "content": shell_content_1}) == compute_result_hash(
+        {"status": shell_status_2, "content": shell_content_2}
+    )
+
     p1 = _text_result(
         "Status: empty\nDuration Seconds: 0.11\nrequest_id=req_abcdef12\n"
         "Saved Path: /var/lib/ua/tool_results/20270101T000001Z_111/out.txt\n"
-        "Ref: tooluse_11111111"
+        "Tool Use ID: tooluse_11111111"
     )
     p2 = _text_result(
         "Status: empty\nDuration Seconds: 2.49\nrequest_id=req_99999999\n"
         "Saved Path: /var/lib/ua/tool_results/20270101T000009Z_222/out.txt\n"
-        "Ref: tooluse_22222222"
+        "Tool Use ID: tooluse_22222222"
     )
     assert compute_result_hash(p1) == compute_result_hash(p2)
+
+
+def test_result_normalization_leaves_free_text_and_trailing_line_text_intact() -> None:
+    """Unlabelled free text and any text after a labelled value always count as different."""
+
+    must_differ_pairs: list[tuple[str, str]] = [
+        # Growing grep -c counts next to saved-output paths
+        (
+            "workspace/tool_results/a.log:1\n/tmp/ua-build/run.log:7",
+            "workspace/tool_results/a.log:2\n/tmp/ua-build/run.log:8",
+        ),
+        # Values joined to saved-output paths with ':', ';', '=', or ','
+        (
+            "/tmp/ua-build/state.txt:12:status=running",
+            "/tmp/ua-build/state.txt:12:status=failed",
+        ),
+        (
+            "exit=1;log=/tmp/ua-x/log",
+            "exit=0;log=/tmp/ua-x/log",
+        ),
+        (
+            "42,running,/tmp/ua-x/log",
+            "42,failed,/tmp/ua-x/log",
+        ),
+        # Unlabelled prefixed IDs and unlabelled saved paths in free text are compared as-is
+        ("state: req_pending", "state: req_approved"),
+        ("Ref: tooluse_11111111", "Ref: tooluse_22222222"),
+        ("Saved in /tmp/ua-1/out.txt", "Saved in /tmp/ua-2/out.txt"),
+        ("workspace/tool_results/run1/out.txt", "workspace/tool_results/run2/out.txt"),
+        # Mid-line labels are not at line start, so free text stays intact
+        ("status=ok duration_ms=10", "status=ok duration_ms=20"),
+        ("note request_id=req_11111111", "note request_id=req_22222222"),
+        ("file Saved Path: /tmp/ua-1/out.txt", "file Saved Path: /tmp/ua-2/out.txt"),
+        # Text after a labelled value on the same line stays in the comparison
+        (
+            "Duration Seconds: 0.142 status=running",
+            "Duration Seconds: 0.991 status=failed",
+        ),
+        (
+            "Saved Path: /tmp/ua-build/state.txt:12:status=running",
+            "Saved Path: /tmp/ua-build/state.txt:12:status=failed",
+        ),
+        (
+            "Saved Path: /tmp/ua-1/out.txt;exit=1",
+            "Saved Path: /tmp/ua-2/out.txt;exit=0",
+        ),
+        (
+            "Saved Path: /tmp/ua-1/out.txt (2 errors)",
+            "Saved Path: /tmp/ua-2/out.txt (5 errors)",
+        ),
+        (
+            "request_id=req_11111111:pending",
+            "request_id=req_22222222:approved",
+        ),
+        (
+            "request_id=req_11111111 status=pending",
+            "request_id=req_22222222 status=approved",
+        ),
+        # Non-metadata labels such as file_read Path: and shell Output: are preserved
+        ("Path: /workspace/a.py", "Path: /workspace/b.py"),
+        ("Output: hello", "Output: world"),
+    ]
+    for first, second in must_differ_pairs:
+        assert compute_result_hash(_text_result(first)) != compute_result_hash(_text_result(second)), (
+            f"Pair wrongly hashed equal: {first!r} vs {second!r}"
+        )
+
+
+def test_growing_grep_counts_next_to_saved_paths_never_warn_or_refuse_in_real_agent() -> None:
+    """Real Strands Agent in enforce mode: rising grep -c counts on saved paths are never warned or refused."""
+
+    call_num = 0
+
+    @tool
+    def count_matches(pattern: str) -> str:
+        """Return grep -c style counts that rise on every call."""
+        nonlocal call_num
+        call_num += 1
+        return f"workspace/tool_results/a.log:{call_num}\n/tmp/ua-build/run.log:{call_num + 6}"
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    steps = [[(f"g_{i}", "count_matches", {"pattern": "ERROR"})] for i in range(1, 6)]
+    strands_agent = Agent(
+        model=_ScriptedStepsModel(steps),
+        tools=[count_matches],
+        hooks=[guard],
+        callback_handler=None,
+    )
+    asyncio.run(strands_agent.invoke_async("watch logs"))
+
+    assert call_num == 5
+    results = _collect_tool_results(strands_agent)
+    assert set(results) == {f"g_{i}" for i in range(1, 6)}
+    for i in range(1, 6):
+        res = results[f"g_{i}"]
+        assert res["status"] == "success"
+        text = _result_text(res)
+        assert text == f"workspace/tool_results/a.log:{i}\n/tmp/ua-build/run.log:{i + 6}"
+        assert "Repeated call notice:" not in text
+        assert "Refused repeated call" not in text
 
 
 def test_result_normalization_preserves_domain_ids_timestamps_run_id_and_deep_changes() -> None:
@@ -1015,8 +1155,8 @@ def test_normalization_is_linear_on_one_million_char_results() -> None:
     minified_with_marker_changed = minified_with_marker[:-1] + "!"
 
     para = (
-        "The service completed its check on workspace/app/main.py with zero errors. "
-        "Duration Seconds: 0.14 Saved Path: /tmp/ua-1/out.txt\n"
+        "The service completed its check on workspace/app/main.py with zero errors.\n"
+        "Duration Seconds: 0.14\nSaved Path: /tmp/ua-1/out.txt\n"
     )
     prose_1m = (para * (1_000_000 // len(para) + 1))[:1_000_000]
 
