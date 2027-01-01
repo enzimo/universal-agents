@@ -655,7 +655,11 @@ def test_sandbox_enforces_max_file_bytes_and_disables_core_dumps(tmp_path: Path)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     prepared = prepare_sandboxed_command(
-        ("/bin/sh", "-c", 'dd if=/dev/zero of="$HOME/big.bin" bs=512 count=16 2>/dev/null'),
+        (
+            "/bin/sh",
+            "-c",
+            'ulimit -Hc; dd if=/dev/zero of="$HOME/big.bin" bs=512 count=16 2>/dev/null',
+        ),
         task_roots=(),
         env={"PATH": "/usr/bin:/bin"},
         settings_env={ENV_CODE_SANDBOX_MODE: "required"},
@@ -664,10 +668,8 @@ def test_sandbox_enforces_max_file_bytes_and_disables_core_dumps(tmp_path: Path)
         max_file_bytes=1024,
     )
     ran = subprocess.run(prepared.argv, env=prepared.env, capture_output=True, text=True, check=False)
-    assert ran.returncode != 0
-    assert ran.returncode == -signal.SIGXFSZ or ran.returncode == 128 + signal.SIGXFSZ or (
-        (scratch / "big.bin").exists() and (scratch / "big.bin").stat().st_size <= 1024
-    )
+    assert ran.stdout.strip() == "0"
+    assert ran.returncode in (-signal.SIGXFSZ, 128 + signal.SIGXFSZ)
     assert (scratch / "big.bin").stat().st_size <= 1024
 
 
