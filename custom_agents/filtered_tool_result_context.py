@@ -240,18 +240,18 @@ class FilteredToolResultConversationManager(ConversationManager):
         self._active_invocation_state.set(event.invocation_state)
         if not self.enabled:
             return
-        self._maybe_replace_old_images(event.agent, force_to_limit=False)
+        replaced = self._maybe_replace_old_images(event.agent, force_to_limit=False)
+        messages = getattr(event.agent, "messages", None)
+        has_baseline = self._has_assistant_usage_baseline(messages)
+        if not has_baseline:
+            # Cold start: Strands recounts current messages per attempt, so subtract only this attempt's replacement.
+            self._pending_replaced_image_tokens_freed = 0
+        freed = self._pending_replaced_image_tokens_freed if has_baseline else max(0, replaced.estimated_tokens_freed)
         raw_projected = self._positive_int(getattr(event, "projected_input_tokens", None))
         adjusted_projected = raw_projected
-        if raw_projected is not None and self._pending_replaced_image_tokens_freed > 0:
-            messages = getattr(event.agent, "messages", None)
+        if raw_projected is not None and freed > 0:
             remaining_tokens = self._message_token_count(messages, agent=event.agent) if isinstance(messages, list) else 0
-            # Never raise above raw_projected (e.g. when provider usage was lower than our image
-            # estimate) and keep pending freed tokens across retries until a call succeeds.
-            adjusted_projected = min(
-                raw_projected,
-                max(remaining_tokens, raw_projected - self._pending_replaced_image_tokens_freed),
-            )
+            adjusted_projected = min(raw_projected, max(remaining_tokens, raw_projected - freed))
 
         self._record_projected_accounting(event, projected_input_tokens=adjusted_projected)
         pressure_metadata = self._projected_pressure_metadata(event, projected_input_tokens=adjusted_projected)
@@ -1038,6 +1038,14 @@ class FilteredToolResultConversationManager(ConversationManager):
             isinstance(parsed, dict)
             and (parsed.get("filtered_tool_result") or parsed.get("offloaded_tool_result"))
             and not parsed.get("artifact_only")
+        )
+
+    @staticmethod
+    def _has_assistant_usage_baseline(messages: Any) -> bool:
+        return isinstance(messages, list) and any(
+            isinstance(m, Mapping) and str(m.get("role") or "").lower() == "assistant"
+            and isinstance(meta := m.get("metadata"), Mapping) and bool(meta.get("usage"))
+            for m in messages
         )
 
     @staticmethod

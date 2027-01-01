@@ -372,11 +372,11 @@ def _image_replacement_text(
     return _generic_image_replacement_text(image_block, tool_name)
 
 
-def _mark_omitted_sibling_labels(tool_result: Mapping[str, Any]) -> int:
+def _mark_omitted_sibling_labels(tool_result: Mapping[str, Any], tool_uses: Mapping[str, tuple[str, Mapping[str, Any]]]) -> int:
+    if tool_uses.get(_clean_text(tool_result.get("toolUseId")), ("", {}))[0] != _LOCAL_MEDIA_TOOL_NAME:
+        return 0
     content = tool_result.get("content")
-    if not isinstance(content, list) or any(
-        isinstance(b, Mapping) and ("image" in b or "document" in b) for b in content
-    ):
+    if not isinstance(content, list) or any(isinstance(b, Mapping) and ("image" in b or "document" in b) for b in content):
         return 0
     delta = 0
     for item in content:
@@ -384,15 +384,20 @@ def _mark_omitted_sibling_labels(tool_result: Mapping[str, Any]) -> int:
             continue
         try:
             parsed = json.loads(item["text"])
-        except (TypeError, ValueError, RecursionError):
-            continue
-        if isinstance(parsed, dict) and parsed.get("loaded_into_model_context") is True:
+            if not (isinstance(parsed, dict) and parsed.get("loaded_into_model_context") is True):
+                continue
+            if not all(v is None or isinstance(v, (bool, int, float, str)) for v in parsed.values()):
+                continue
             before_tok = max(1, math.ceil(len(item["text"]) / 4))
             parsed["loaded_into_model_context"] = False
             if "message" in parsed:
                 parsed["message"] = _OMITTED_SIBLING_MESSAGE
-            item["text"] = json.dumps(parsed, indent=2, sort_keys=True)
-            delta += before_tok - max(1, math.ceil(len(item["text"]) / 4))
+            updated = json.dumps(parsed, indent=2, sort_keys=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Skipping omitted sibling label update after error: %s", exc)
+            continue
+        item["text"] = updated
+        delta += before_tok - max(1, math.ceil(len(updated) / 4))
     return delta
 
 
@@ -446,11 +451,11 @@ def replace_old_context_images(
         touched[id(tr)] = tr
         replaced += 1
         if overflow_free_tokens > 0:
-            tokens_freed += _mark_omitted_sibling_labels(tr)
+            tokens_freed += _mark_omitted_sibling_labels(tr, tool_uses)
             if tokens_freed >= overflow_free_tokens:
                 break
     if overflow_free_tokens <= 0:
-        tokens_freed += sum(_mark_omitted_sibling_labels(tr) for tr in touched.values())
+        tokens_freed += sum(_mark_omitted_sibling_labels(tr, tool_uses) for tr in touched.values())
     return ImageReplacementSummary(
         replaced, total_live - replaced, total_live, max_images, batch_size, tokens_freed, bytes_freed
     )
